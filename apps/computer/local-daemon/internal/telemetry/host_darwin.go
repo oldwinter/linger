@@ -36,25 +36,25 @@ func newHostSampler() *hostSampler {
 
 func (h *hostSampler) initStatic(ctx context.Context) {
 	h.staticOnce.Do(func() {
-		prodName, _ := runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/sw_vers", "-productName")
-		prodVer, _ := runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/sw_vers", "-productVersion")
-		h.osLabel = strings.TrimSpace(strings.TrimSpace(prodName) + " " + strings.TrimSpace(prodVer))
+		if ver, ok := darwinSysctlString("kern.osproductversion"); ok {
+			h.osLabel = "macOS " + ver
+		} else {
+			prodName, _ := runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/sw_vers", "-productName")
+			prodVer, _ := runCommandBounded(ctx, hostCommandTimeout, "/usr/bin/sw_vers", "-productVersion")
+			h.osLabel = strings.TrimSpace(strings.TrimSpace(prodName) + " " + strings.TrimSpace(prodVer))
+		}
 		if h.osLabel == "" {
 			h.osLabel = "macOS"
 		}
 
-		if brand, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"); ok {
-			h.chipName = strings.TrimSpace(brand)
+		if brand, ok := darwinSysctlString("machdep.cpu.brand_string"); ok {
+			h.chipName = brand
 		}
-		if rawMem, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", "hw.memsize"); ok {
-			if n, err := strconv.ParseUint(strings.TrimSpace(rawMem), 10, 64); err == nil {
-				h.memSize = n
-			}
+		if n, ok := darwinSysctlUint64("hw.memsize"); ok {
+			h.memSize = n
 		}
-		if rawCPU, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", "hw.ncpu"); ok {
-			if n, err := strconv.ParseUint(strings.TrimSpace(rawCPU), 10, 64); err == nil {
-				h.totalCores = n
-			}
+		if n, ok := darwinSysctlUint64("hw.ncpu"); ok {
+			h.totalCores = n
 		}
 		if h.totalCores == 0 {
 			h.totalCores = uint64(max(runtime.NumCPU(), 1))
@@ -62,19 +62,13 @@ func (h *hostSampler) initStatic(ctx context.Context) {
 
 		for level := range 4 {
 			prefix := "hw.perflevel" + strconv.Itoa(level)
-			rawCores, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", prefix+".logicalcpu")
-			if !ok {
-				continue
-			}
-			cores, err := strconv.ParseUint(strings.TrimSpace(rawCores), 10, 64)
-			if err != nil || cores == 0 {
+			cores, ok := darwinSysctlUint64(prefix + ".logicalcpu")
+			if !ok || cores == 0 {
 				continue
 			}
 			name := "Cluster " + strconv.Itoa(level)
-			if rawName, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", prefix+".name"); ok {
-				if trimmed := strings.TrimSpace(rawName); trimmed != "" {
-					name = trimmed
-				}
+			if rawName, ok := darwinSysctlString(prefix + ".name"); ok {
+				name = rawName
 			}
 			h.clusters = append(h.clusters, wire.SystemTelemetryCpuCluster{
 				ID:    "perflevel" + strconv.Itoa(level),
@@ -125,28 +119,21 @@ func (h *hostSampler) sample(ctx context.Context, diskPath string, now time.Time
 		sample.RecommendedWorkingSetBytes = &ws
 	}
 
-	// Dynamic sysctl values: iogpu.wired_limit_mb, vm.loadavg, vm.swapusage, memory pressure.
-	if rawLimit, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", "iogpu.wired_limit_mb"); ok {
-		if mb, err := strconv.ParseUint(strings.TrimSpace(rawLimit), 10, 64); err == nil && mb > 0 {
-			ws := mb << 20
-			sample.RecommendedWorkingSetBytes = &ws
-		}
+	// Dynamic sysctl values via native zero-fork syscalls: iogpu.wired_limit_mb,
+	// vm.loadavg, vm.swapusage, and kern.memorystatus_vm_pressure_level.
+	if mb, ok := darwinSysctlUint64("iogpu.wired_limit_mb"); ok && mb > 0 {
+		ws := mb << 20
+		sample.RecommendedWorkingSetBytes = &ws
 	}
-	if rawLoad, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", "vm.loadavg"); ok {
-		if avg, ok := ParseLoadAvg(rawLoad); ok {
-			sample.LoadAvg = avg
-		}
+	if avg, ok := darwinSysctlLoadAvg(); ok {
+		sample.LoadAvg = avg
 	}
-	if rawSwap, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", "vm.swapusage"); ok {
-		if used, total, ok := ParseSwapUsage(rawSwap); ok {
-			sample.SwapUsedBytes = &used
-			sample.SwapTotalBytes = &total
-		}
+	if used, total, ok := darwinSysctlSwapUsage(); ok {
+		sample.SwapUsedBytes = &used
+		sample.SwapTotalBytes = &total
 	}
-	if rawPressure, ok := runCommandBounded(ctx, hostCommandTimeout, "/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"); ok {
-		if pressure, ok := ParseMemoryPressureLevel(rawPressure); ok {
-			sample.MemoryPressure = pressure
-		}
+	if pressure, ok := darwinSysctlMemoryPressure(); ok {
+		sample.MemoryPressure = pressure
 	}
 
 	// vm_stat page breakdown + swap I/O rate.

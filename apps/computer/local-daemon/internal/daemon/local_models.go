@@ -697,6 +697,9 @@ func (d *Daemon) localModelsSendTimeout() time.Duration {
 // connection when its Agent Service accepts them. Otherwise it does nothing:
 // every connection starts with a fresh read.
 func (d *Daemon) PublishLocalModels(snapshot wire.LocalModelsSnapshot) {
+	if d.localAiControl != nil {
+		d.localAiControl.NotifyComputeMeshLocalModels(snapshot)
+	}
 	d.localModelsMu.Lock()
 	defer d.localModelsMu.Unlock()
 	d.connectionMu.Lock()
