@@ -2839,6 +2839,9 @@
     "syncConflictCompareAction": "对比并解决",
     "syncConflictPathMeta": "冲突副本：{path}",
     "syncConflictRemoteDevice": "来自设备 {device}",
+    "syncConflictStatusDismissed": "已忽略",
+    "syncConflictStatusOpen": "待解决",
+    "syncConflictStatusResolved": "已解决",
     "syncConflictsEmpty": "当前没有待解决的同步冲突。",
     "syncConflictsHeading": "无损同步冲突",
     "syncConflictsOpenBadge": {

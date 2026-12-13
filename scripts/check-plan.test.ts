@@ -96,6 +96,13 @@ describe("CI outputs", () => {
       "Makefile",
       ".github/workflows/ci.yml",
     ],
+    "companion-cloud": [
+      "services/companion-cloud/cmd/companion-cloud/main.go",
+      "services/companion-cloud/internal/compliance/isolation_test.go",
+      "services/companion-cloud/go.mod",
+      "Makefile",
+      ".github/workflows/ci.yml",
+    ],
     "computer-go": [
       "apps/computer/package.json",
       "apps/computer/tools/pi-mcp.mjs",
@@ -154,6 +161,7 @@ describe("CI outputs", () => {
       [
         ...nodeKeys,
         "relay",
+        "companion-cloud",
         "teamhub",
         "computer-go",
         "teamhub-migrations",
@@ -192,6 +200,19 @@ describe("CI outputs", () => {
       "check-docs",
       "check-relay",
     ]);
+  });
+
+  it("scopes Companion Cloud changes to check (companion-cloud) and check-companion-cloud", () => {
+    const outputs = ci([
+      "services/companion-cloud/internal/compliance/isolation_test.go",
+    ]);
+    expect(outputs["companion-cloud"]).toBe("true");
+    expect(outputs.relay).toBe("false");
+    expect(outputs.teamhub).toBe("false");
+    expect(outputs.web).toBe("false");
+    expect(
+      local(["services/companion-cloud/internal/compliance/isolation_test.go"]),
+    ).toEqual(["check-repository", "check-docs", "check-companion-cloud"]);
   });
 
   it("scopes Node Services changes to check (node-services)", () => {
