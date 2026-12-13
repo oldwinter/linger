@@ -236,6 +236,13 @@ describe("design-system guardrails", () => {
     const darkCss = visualTheme.slice(darkSplit);
 
     const lightBg = parseHslTriplet(readCssVar(lightCss, "--town-background"));
+    const lightMuted = parseHslTriplet(readCssVar(lightCss, "--town-muted"));
+    const lightMutedFg = parseHslTriplet(
+      readCssVar(lightCss, "--town-muted-foreground"),
+    );
+    const lightSidebarMuted = parseHslTriplet(
+      readCssVar(lightCss, "--town-sidebar-muted"),
+    );
     const lightSuccess = parseHslTriplet(
       readCssVar(lightCss, "--town-success"),
     );
@@ -253,13 +260,37 @@ describe("design-system guardrails", () => {
     const lightDanger = parseHslTriplet(
       readCssVar(lightCss, "--town-destructive"),
     );
+    const lightDangerFg = parseHslTriplet(
+      readCssVar(lightCss, "--town-destructive-foreground"),
+    );
     const lightSuccessSurface = blendRgb(lightSuccess, lightBg, 0.1);
+    const lightSuccessSidebarSurface = blendRgb(
+      lightSuccess,
+      lightSidebarMuted,
+      0.1,
+    );
     const lightWarningSurface = blendRgb(lightWarning, lightBg, 0.1);
     const lightDangerSurface = blendRgb(lightDanger, lightBg, 0.08);
 
     expect(
+      contrastRatio(lightMutedFg, lightMuted),
+      "Light --town-muted-foreground on --town-muted",
+    ).toBeGreaterThanOrEqual(4.7);
+    expect(
+      contrastRatio(lightMutedFg, lightSidebarMuted),
+      "Light --town-muted-foreground on --town-sidebar-muted",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
       contrastRatio(lightSuccess, lightSuccessSurface),
       "Light --app-status-success-text on --app-status-success-surface",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(lightSuccess, lightSuccessSidebarSurface),
+      "Light --app-status-success-text on green avatar badge over --town-sidebar-muted",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(lightDangerFg, lightDanger),
+      "Light --town-destructive-foreground on --town-destructive",
     ).toBeGreaterThanOrEqual(4.5);
     expect(
       contrastRatio(lightWarningText, lightWarningSurface),
@@ -276,6 +307,9 @@ describe("design-system guardrails", () => {
     const darkWarning = parseHslTriplet(readCssVar(darkCss, "--town-warning"));
     const darkDestructive = parseHslTriplet(
       readCssVar(darkCss, "--town-destructive"),
+    );
+    const darkDestructiveFg = parseHslTriplet(
+      readCssVar(darkCss, "--town-destructive-foreground"),
     );
     const darkDangerTextValue = readOptionalCssVar(
       darkCss,
@@ -310,6 +344,10 @@ describe("design-system guardrails", () => {
       contrastRatio(darkDangerText, darkDangerCardSurface),
       "Dark --app-status-danger-text on --app-status-danger-surface (card)",
     ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(darkDestructiveFg, darkDestructive),
+      "Dark --town-destructive-foreground on --town-destructive",
+    ).toBeGreaterThanOrEqual(4.5);
   });
 
   it("uses data-theme status tokens instead of OS-media dark: utilities across Look Around, Antigravity Accounts, Agent Package, and Live Topology", async () => {
@@ -343,13 +381,18 @@ describe("design-system guardrails", () => {
     ).toEqual([]);
   });
 
-  it("never pairs bg-app-success with hardcoded text-white that loses contrast in Town Dark", async () => {
-    const violations = await scanFiles(srcRoot, /\.tsx?$/u, (file, text) =>
-      matchingLines(file, text, LOW_CONTRAST_SUCCESS_WHITE),
-    );
+  it("never pairs bg-app-success or bg-[var(--app-danger)]/bg-destructive with hardcoded text-white", async () => {
+    const violations = await scanFiles(srcRoot, /\.tsx?$/u, (file, text) => [
+      ...matchingLines(file, text, LOW_CONTRAST_SUCCESS_WHITE),
+      ...matchingLines(
+        file,
+        text,
+        /(?:bg-\[var\(--app-danger\)\]|bg-destructive)[^\n"'`]*\btext-white\b|\btext-white\b[^\n"'`]*(?:bg-\[var\(--app-danger\)\]|bg-destructive)/u,
+      ),
+    ]);
     expect(
       violations,
-      "Use `text-primary-foreground` instead of `text-white` on `bg-app-success` badges so Town Dark keeps WCAG contrast.",
+      "Use semantic foreground tokens (`text-primary-foreground` / `text-destructive-foreground`) instead of hardcoded `text-white` so Town Dark and Pure Black keep WCAG AA contrast.",
     ).toEqual([]);
   });
 

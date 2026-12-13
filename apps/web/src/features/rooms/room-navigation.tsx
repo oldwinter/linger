@@ -491,17 +491,14 @@ export function RoomNavigation({
                     ? "connectors"
                     : null;
 
-  const activeSidebarModule:
-    | "messages"
-    | "library"
-    | "wiki"
-    | "dashboard"
-    | "settings"
-    | null =
+  const onDashboardRoute =
+    effectivePathname === `${tenantPrefix}/dashboard` ||
+    effectivePathname.startsWith(`${tenantPrefix}/dashboard/`);
+  const activeSidebarModule =
     activeRouteItemId === "messages" ||
     activeRouteItemId === "library" ||
     activeRouteItemId === "wiki" ||
-    activeRouteItemId === "dashboard"
+    (activeRouteItemId === "dashboard" && onDashboardRoute)
       ? activeRouteItemId
       : settingsVisible
         ? "settings"

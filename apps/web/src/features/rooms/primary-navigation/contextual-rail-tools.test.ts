@@ -103,7 +103,7 @@ describe("resolveContextualRailTools", () => {
     });
   });
 
-  it("toggles Dashboard between Board and List while preserving existing query parameters", () => {
+  it("toggles Dashboard between List (default) and Board while preserving query params and hides tools on /work-items/:id (#938)", () => {
     expect(
       resolveContextualRailTools({
         activeRouteItemId: "dashboard",
@@ -114,8 +114,23 @@ describe("resolveContextualRailTools", () => {
     ).toEqual({
       reveal: null,
       viewSwitch: {
+        id: "dashboard-board",
+        to: "/t/tenant-northstar/dashboard?scope=active&priority=urgent&view=board",
+      },
+    });
+
+    expect(
+      resolveContextualRailTools({
+        activeRouteItemId: "dashboard",
+        pathname: "/t/tenant-northstar/dashboard",
+        search: "?scope=active&view=board",
+        tenantId,
+      }),
+    ).toEqual({
+      reveal: null,
+      viewSwitch: {
         id: "dashboard-list",
-        to: "/t/tenant-northstar/dashboard?scope=active&priority=urgent&view=list",
+        to: "/t/tenant-northstar/dashboard?scope=active&view=list",
       },
     });
 
@@ -132,6 +147,18 @@ describe("resolveContextualRailTools", () => {
         id: "dashboard-board",
         to: "/t/tenant-northstar/dashboard?scope=active&view=board",
       },
+    });
+
+    expect(
+      resolveContextualRailTools({
+        activeRouteItemId: "dashboard",
+        pathname: "/t/tenant-northstar/work-items/wi-42",
+        search: "",
+        tenantId,
+      }),
+    ).toEqual({
+      reveal: null,
+      viewSwitch: null,
     });
   });
 

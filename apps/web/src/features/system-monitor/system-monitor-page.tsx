@@ -177,7 +177,7 @@ export function SystemMonitorPage({
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-col pb-6">
-      <div className="mb-4 flex items-center justify-between gap-2">
+      <div className="mb-4 flex min-w-0 items-center justify-between gap-2">
         <SegmentedTabs
           items={surfaceTabs}
           label={t(usageTelemetryMessages.surfaceTabsAria)}

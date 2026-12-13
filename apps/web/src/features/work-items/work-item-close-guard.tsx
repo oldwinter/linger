@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   type DragEvent as ReactDragEvent,
   type MutableRefObject,
+  useRef,
   useState,
 } from "react";
 
@@ -25,7 +26,10 @@ import {
   transitionWorkItemRequest,
   type useWorkItemTransition,
 } from "./work-item-queries";
-import type { DashboardColumnId } from "./work-item-transitions";
+import {
+  type DashboardColumnId,
+  useBoardWorkItemTransition,
+} from "./work-item-transitions";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 import { workItemsMessages as m } from "./work-items.messages";
 
@@ -130,9 +134,11 @@ export function useWorkItemBoardCloseGuard({
   const queryClient = useQueryClient();
   const [block, setBlock] = useState<WorkItemBoardCloseGuardBlock | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   async function forceClose(reason: string) {
-    if (!block || submitting) return;
+    if (!block || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     onDragError(null);
     try {
@@ -153,11 +159,38 @@ export function useWorkItemBoardCloseGuard({
       setBlock(null);
       onDragError(updateFailureMessage(cause, t) || t(vm.dragTransitionFailed));
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
 
   return { block, forceClose, setBlock, submitting };
+}
+
+export function useWorkItemBoardDragState({
+  t,
+  tenantId,
+}: {
+  t: Translate;
+  tenantId: string;
+}) {
+  const transitionMutation = useBoardWorkItemTransition(tenantId);
+  const [dragError, setDragError] = useState<string | null>(null);
+  const closeGuard = useWorkItemBoardCloseGuard({
+    onDragError: setDragError,
+    t,
+    tenantId,
+  });
+  return {
+    closeGuard,
+    dragError,
+    isBusy:
+      transitionMutation.isPending ||
+      closeGuard.block !== null ||
+      dragError !== null,
+    setDragError,
+    transitionMutation,
+  };
 }
 
 export function WorkItemBoardStatusBanners({

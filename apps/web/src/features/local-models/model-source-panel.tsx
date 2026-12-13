@@ -62,10 +62,10 @@ export function activeSourceLabel(
   magpie?: MagpieSourceContext,
 ) {
   const runtime = safeRuntimeLabel(status.runtime);
-  if (status.mode === "byok")
-    return t(m.sourceByok, {
-      model: status.byok?.model_id || runtime || t(m.modeByok),
-    });
+  if (status.mode === "byok") {
+    const model = status.byok?.model_id || runtime;
+    return model ? t(m.sourceByok, { model }) : t(m.modeByok);
+  }
   if (status.mode === "subscription") {
     if (magpie?.magpieActive) {
       if (
@@ -80,9 +80,9 @@ export function activeSourceLabel(
         runtime: runtime || t(m.modeAgentRuntimes),
       });
     }
-    return t(m.sourceSubscription, {
-      runtime: runtime || t(m.modeSubscription),
-    });
+    return runtime
+      ? t(m.sourceSubscription, { runtime })
+      : t(m.modeSubscription);
   }
   return t(m.modeLocal);
 }

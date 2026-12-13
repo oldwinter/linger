@@ -11,6 +11,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -60,6 +61,8 @@ export interface BtwSideCabinProps {
   insertComposerDraft: (text: string) => boolean;
   mainRunSteerable: MainRunSteerableInfo | null;
   onClose: () => void;
+  /** Render as a right-edge overlay instead of taking inline flex width. */
+  overlay?: boolean;
   parentRoomId: string;
   tenantId: string;
 }
@@ -119,6 +122,7 @@ export function BtwSideCabin({
   insertComposerDraft,
   mainRunSteerable,
   onClose,
+  overlay = false,
   parentRoomId,
   tenantId,
 }: BtwSideCabinProps) {
@@ -156,6 +160,7 @@ export function BtwSideCabin({
   const [recapReviewOpen, setRecapReviewOpen] = useState(false);
   const [recapSummary, setRecapSummary] = useState("");
 
+  const cabinRef = useRef<HTMLElement>(null);
   const composingRef = useRef(false);
   const recapComposingRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -394,6 +399,7 @@ export function BtwSideCabin({
     }
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       handleClose();
       return;
     }
@@ -414,6 +420,7 @@ export function BtwSideCabin({
     }
     if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       setRecapReviewOpen(false);
     }
   }
@@ -502,14 +509,50 @@ export function BtwSideCabin({
     onClose();
   }
 
+  const handleCabinKeyDown = useEffectEvent(
+    (event: globalThis.KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        composingRef.current ||
+        recapComposingRef.current ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (recapReviewOpen) {
+          setRecapReviewOpen(false);
+        } else {
+          handleClose();
+        }
+      }
+    },
+  );
+
+  useEffect(() => {
+    const cabin = cabinRef.current;
+    if (!cabin) return;
+    cabin.addEventListener("keydown", handleCabinKeyDown);
+    return () => cabin.removeEventListener("keydown", handleCabinKeyDown);
+  }, []);
+
   const showAgentSelector = !directPeer && agentMembers.length > 1 && !cabinId;
 
   return (
     <aside
       aria-label={t(m.regionLabel)}
-      className="fixed inset-0 z-40 flex h-full min-h-0 w-full flex-col border-l border-border bg-app-surface-soft text-foreground md:static md:inset-auto md:z-auto md:w-[360px] md:shrink-0 lg:w-[400px]"
+      className={cn(
+        "fixed inset-0 z-40 flex h-full min-h-0 w-full flex-col border-l border-border bg-app-surface-soft text-foreground md:w-[360px] lg:w-[400px]",
+        overlay
+          ? "md:absolute md:inset-y-0 md:left-auto md:right-0 md:z-30 md:shadow-xl"
+          : "md:static md:inset-auto md:z-auto md:shrink-0",
+      )}
       data-messages-loaded={messagesQuery.isSuccess ? "true" : "false"}
+      data-overlay={overlay ? "true" : undefined}
       data-testid="btw-side-cabin"
+      ref={cabinRef}
     >
       <header className="shrink-0 border-b border-border px-3.5 py-2.5">
         <div className="flex items-center justify-between gap-2">

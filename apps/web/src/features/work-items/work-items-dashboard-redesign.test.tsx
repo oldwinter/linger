@@ -683,6 +683,12 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     expect(
       within(table).getByRole("columnheader", { name: "Origin Room" }),
     ).toHaveClass("hidden", "2xl:table-cell");
+    expect(
+      within(table).getByRole("columnheader", { name: "Agent execution" }),
+    ).toHaveClass("hidden", "2xl:table-cell");
+    expect(
+      within(table).queryByRole("link", { name: "What happened" }),
+    ).toBeNull();
 
     // Verify zh-CN renders disambiguated Active tab label cleanly.
     await setLanguage("zh-CN");

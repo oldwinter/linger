@@ -149,6 +149,7 @@ export function WorkItemPeek({
     resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
   } | null>(null);
   const [transitionError, setTransitionError] = useState<unknown>(null);
+  const transitionPendingRef = useRef(false);
   const dismissalFocus = useRef<HTMLElement | null>(null);
   const draftPending = editStatus === "pending" || commentStatus === "pending";
 
@@ -170,6 +171,8 @@ export function WorkItemPeek({
     resolution?: NonNullable<TeamHubWorkItem["resolution"]>,
     forceOpts?: { force: true; forceReason: string },
   ) {
+    if (transitionPendingRef.current) return;
+    transitionPendingRef.current = true;
     setTransitionError(null);
     if (!forceOpts) setCloseGuardBlock(null);
     try {
@@ -192,6 +195,8 @@ export function WorkItemPeek({
       }
       setCloseGuardBlock(null);
       setTransitionError(cause);
+    } finally {
+      transitionPendingRef.current = false;
     }
   }
 
@@ -390,7 +395,17 @@ export function WorkItemPeek({
           <WorkItemShareAction item={item} tenantId={tenantId} />
         </>
       }
-      onCancel={() => requestDismissal(editing ? "cancel-edit" : "close")}
+      onCancel={() => {
+        if (editing) {
+          requestDismissal("cancel-edit");
+          return;
+        }
+        if (closeGuardBlock) {
+          setCloseGuardBlock(null);
+          return;
+        }
+        requestDismissal("close");
+      }}
       onClose={() => requestDismissal("close")}
       title={item.title}
     >

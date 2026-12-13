@@ -327,11 +327,13 @@ export function WikiRefreshDiagnosticsBar({
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <div
-          className="flex min-w-0 flex-1 items-center gap-2 text-foreground"
+          className="flex min-w-[min(100%,14rem)] flex-1 items-center gap-2 text-foreground"
           data-status={refreshing ? "refreshing" : hasFailure ? "failed" : "ok"}
         >
           <Icon className={statusIconClass} icon={statusIcon} size={15} />
-          <span className="min-w-0 truncate font-medium">{summaryText}</span>
+          <span className="min-w-0 font-medium leading-snug">
+            {summaryText}
+          </span>
         </div>
 
         {sources ? (

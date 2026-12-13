@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { SegmentedTabs } from "./segmented-tabs";
 
@@ -112,7 +112,63 @@ describe("SegmentedTabs", () => {
     );
 
     for (const tab of screen.getAllByRole("tab")) {
-      expect(tab).toHaveClass("shrink-0", "whitespace-nowrap");
+      expect(tab).toHaveClass(
+        "shrink-0",
+        "whitespace-nowrap",
+        "px-2",
+        "text-[11px]",
+        "sm:px-3",
+        "sm:text-xs",
+      );
     }
+  });
+
+  it("auto-scrolls the active tab into view when the tablist overflows horizontally (#938)", () => {
+    const { rerender } = render(
+      <SegmentedTabs
+        items={[
+          { id: "hardware", label: "Hardware Monitor" },
+          { id: "network", label: "Network" },
+          { id: "usage", label: "Usage & Context" },
+        ]}
+        label="System telemetry view"
+        onChange={() => {}}
+        value="hardware"
+      />,
+    );
+
+    const tablist = screen.getByRole("tablist", {
+      name: "System telemetry view",
+    });
+    Object.defineProperty(tablist, "scrollWidth", {
+      configurable: true,
+      value: 378,
+    });
+    Object.defineProperty(tablist, "clientWidth", {
+      configurable: true,
+      value: 348,
+    });
+
+    const usageTab = screen.getByRole("tab", { name: "Usage & Context" });
+    const scrollIntoView = vi.fn();
+    usageTab.scrollIntoView = scrollIntoView;
+
+    rerender(
+      <SegmentedTabs
+        items={[
+          { id: "hardware", label: "Hardware Monitor" },
+          { id: "network", label: "Network" },
+          { id: "usage", label: "Usage & Context" },
+        ]}
+        label="System telemetry view"
+        onChange={() => {}}
+        value="usage"
+      />,
+    );
+
+    expect(scrollIntoView).toHaveBeenCalledWith({
+      block: "nearest",
+      inline: "nearest",
+    });
   });
 });

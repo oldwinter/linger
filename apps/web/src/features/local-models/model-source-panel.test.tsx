@@ -476,4 +476,28 @@ describe("useModelSourceSwitch hardening", () => {
     expect(protoRuntimeLabel).toContain("toString");
     expect(protoRuntimeLabel).not.toContain("function");
   });
+
+  it("avoids duplicating the mode label when subscription runtime or byok model is null (#1157)", () => {
+    const subNullLabel = activeSourceLabel(
+      {
+        byok: null,
+        mode: "subscription",
+        runtime: null,
+        runtime_model: "",
+      } as unknown as ModelSourceStatus,
+      translate,
+    );
+    expect(subNullLabel).toBe("Subscription");
+
+    const byokEmptyLabel = activeSourceLabel(
+      {
+        byok: null,
+        mode: "byok",
+        runtime: null,
+        runtime_model: "",
+      } as unknown as ModelSourceStatus,
+      translate,
+    );
+    expect(byokEmptyLabel).toBe("BYOK");
+  });
 });

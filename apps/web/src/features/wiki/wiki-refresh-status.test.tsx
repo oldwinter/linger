@@ -554,4 +554,28 @@ describe("WikiRefreshDiagnosticsBar", () => {
       container.querySelector('[data-segment-id="excluded"]'),
     ).toBeInTheDocument();
   });
+
+  it("keeps the pipeline status headline readable without mid-word truncation on narrow viewports (#938)", () => {
+    const { container } = renderBar({
+      diagnostics: {
+        ...failedDiagnostics,
+        last_succeeded_at: undefined,
+        latest_refresh: undefined,
+        sources: {
+          ...failedDiagnostics.sources,
+          published_count: 0,
+          pending_count: 2,
+          deferred_count: 0,
+          excluded_count: 0,
+        },
+      },
+      failed: false,
+      failureReason: undefined,
+    });
+
+    const statusRow = container.querySelector('[data-status="ok"]');
+    expect(statusRow).toHaveClass("min-w-[min(100%,14rem)]");
+    const headline = screen.getByText("Wiki has not been published yet");
+    expect(headline).not.toHaveClass("truncate");
+  });
 });

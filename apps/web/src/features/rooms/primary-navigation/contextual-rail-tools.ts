@@ -1,4 +1,5 @@
 import { dashboardPath } from "@/features/work-items/work-item-routes";
+import { resolveWorkItemViewMode } from "@/features/work-items/work-item-view-mode";
 
 import type { PrimaryNavItemId } from "./primary-nav-registry";
 import type { RevealCurrentScope } from "./shell-navigation-bridge";
@@ -104,8 +105,17 @@ export function resolveContextualRailTools({
     }
 
     case "dashboard": {
+      const dashboardRoot = dashboardPath(tenantId);
+      const onDashboardRoute =
+        pathname === dashboardRoot || pathname.startsWith(`${dashboardRoot}/`);
+      if (!onDashboardRoute) {
+        return {
+          reveal: null,
+          viewSwitch: null,
+        };
+      }
       const params = new URLSearchParams(search);
-      const currentView = params.get("view") === "list" ? "list" : "board";
+      const currentView = resolveWorkItemViewMode(params.get("view"));
       return {
         reveal: null,
         viewSwitch:

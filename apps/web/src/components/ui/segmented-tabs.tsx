@@ -1,4 +1,10 @@
-import type { KeyboardEvent, ReactElement, ReactNode } from "react";
+import {
+  type KeyboardEvent,
+  type ReactElement,
+  type ReactNode,
+  useEffect,
+  useRef,
+} from "react";
 
 import { cn } from "@/lib/cn";
 
@@ -11,12 +17,12 @@ export interface SegmentedTab<K extends string> {
 
 /** The muted track of a segmented control, shared by tabs and radio switches. */
 export const segmentedTrackClassName =
-  "inline-flex w-fit max-w-full shrink-0 items-center gap-0.5 self-start overflow-x-auto rounded-lg bg-muted p-[3px]";
+  "inline-flex w-fit max-w-full shrink-0 items-center gap-0.5 self-start overflow-x-auto rounded-lg bg-muted p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
 
 /** One segment; the selected one is raised and nothing else about it changes, so labels never move. */
 export function segmentedItemClassName(selected: boolean) {
   return cn(
-    "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed motion-reduce:transition-none",
+    "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed motion-reduce:transition-none sm:px-3 sm:text-xs",
     selected
       ? "bg-card text-foreground shadow-sm"
       : "text-muted-foreground hover:text-foreground",
@@ -49,6 +55,21 @@ export function SegmentedTabs<K extends string>({
   onChange: (id: K) => void;
   value: K;
 }) {
+  const tablistRef = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    const list = tablistRef.current;
+    const activeIndex = items.findIndex((item) => item.id === value);
+    const activeTab = activeIndex >= 0 ? tabRefs.current[activeIndex] : null;
+    if (!list || !activeTab) return;
+    if (list.scrollWidth <= list.clientWidth) return;
+    activeTab.scrollIntoView?.({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [items, value]);
+
   function handleKeyDown(
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
@@ -84,6 +105,7 @@ export function SegmentedTabs<K extends string>({
     <div
       aria-label={label}
       className={cn(segmentedTrackClassName, className)}
+      ref={tablistRef}
       role="tablist"
     >
       {items.map((item, index) => {
@@ -98,6 +120,9 @@ export function SegmentedTabs<K extends string>({
               onChange(item.id);
             }}
             onKeyDown={(event) => handleKeyDown(event, index)}
+            ref={(node) => {
+              tabRefs.current[index] = node;
+            }}
             role="tab"
             tabIndex={selected ? 0 : -1}
             type="button"

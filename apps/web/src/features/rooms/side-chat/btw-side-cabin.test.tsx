@@ -313,4 +313,16 @@ describe("BtwSideCabin", () => {
       "Effort · High",
     );
   });
+
+  it("supports overlay mode and closes on Escape from anywhere inside the cabin (#938)", () => {
+    const { props } = renderCabin({ overlay: true });
+    const cabin = screen.getByTestId("btw-side-cabin");
+    expect(cabin).toHaveAttribute("data-overlay", "true");
+    expect(cabin).toHaveClass("md:absolute", "md:right-0", "md:z-30");
+
+    const closeBtn = screen.getByTestId("btw-side-cabin-close");
+    closeBtn.focus();
+    fireEvent.keyDown(closeBtn, { key: "Escape" });
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+  });
 });
