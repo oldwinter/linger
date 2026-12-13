@@ -4,59 +4,99 @@
  * transcript, or diagnostic artifact to disk.
  */
 
+const SENSITIVE_KEY_SUFFIX =
+  "(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|private[_-]?key(?:[_-]?pem)?|encryption[_-]?key|signing[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|api[_-]?token|auth[_-]?token|bot[_-]?token|service[_-]?token|private[_-]?token|oauth[_-]?token|id[_-]?token|csrf[_-]?token|github[_-]?token|gitlab[_-]?token|slack[_-]?token|teamhub[_-]?token|hf[_-]?token|npm[_-]?token|extension[_-]?token|context[_-]?token|password|passwd|secret|token)";
+
+const JSON_SENSITIVE_KEY_SUFFIX =
+  "(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|private[_-]?key(?:[_-]?pem)?|encryption[_-]?key|signing[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|api[_-]?token|auth[_-]?token|bot[_-]?token|service[_-]?token|private[_-]?token|oauth[_-]?token|id[_-]?token|csrf[_-]?token|github[_-]?token|gitlab[_-]?token|slack[_-]?token|teamhub[_-]?token|hf[_-]?token|npm[_-]?token|extension[_-]?token|context[_-]?token|(?:proxy[_-])?authorization|(?:set[_-])?cookie|session[_-]?cookie|password|passwd|secret|token)";
+
+const ENV_KEY_PATTERN = `(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}${SENSITIVE_KEY_SUFFIX}(?:[_-](?:hex|b64|base64))?`;
+
+const BENIGN_UNQUOTED_VALUE_LOOKAHEAD =
+  "(?!(?:true|false|null|undefined|string|number|boolean|unknown|any|never|void)(?=$|[\\s,;&#})\\].]))";
+
 const SECRET_RULES = [
   {
     name: "private_key_block",
     pattern:
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
     replacement: "[REDACTED:PRIVATE_KEY]",
   },
   {
     name: "private_key_header_truncated",
     pattern:
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\n|\r?\n)[ \t]*){1,3}(?:[A-Za-z0-9+/]{8,}={0,2}|[A-Za-z-]+:[ \t]*[^\r\n\\]*)(?=$|\r?\n|\\n))*/g,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\n|\r?\n)[ \t]*){1,3}(?:[A-Za-z0-9+/]{8,}={0,2}|[A-Za-z-]+:[ \t]*[^\r\n\\]*)(?=$|\r?\n|\\n|"|'))*/g,
     replacement: "[REDACTED:PRIVATE_KEY]",
+  },
+  {
+    name: "data_uri_base64",
+    pattern: /\bdata:[^\s,;:"']{1,120};base64,[A-Za-z0-9+/=_-]{8,}/gi,
+    replacement: "[REDACTED:BINARY_DATA]",
   },
   {
     name: "url_credentials",
     pattern:
-      /\b((?:postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|https?|s?ftp|smtps?|ldaps?):\/\/)([^/\s:@]*):(?!\[REDACTED:)([^/\s@]+)@/gi,
+      /\b([a-z][a-z0-9+.-]{1,20}:\/\/)([^/\s:@]*):(?!\[REDACTED:)([^/\s@]+)@/gi,
     replacement: "$1$2:[REDACTED:URL_PASSWORD]@",
+  },
+  {
+    name: "url_encoded_auth",
+    pattern:
+      /\b((?:Proxy-)?Authorization(?:%3A|:)(?:%20|\+|[ \t])*(?:Bearer|Basic|Token|Api-?Key|PAT|Bot|OAuth|Digest|AWS4-HMAC-SHA256)(?:%20|\+)+)(?!%20|\+|\[REDACTED:)[^\s,;"'&]+/gi,
+    replacement: "$1[REDACTED:AUTH_TOKEN]",
   },
   {
     name: "bearer_token",
     pattern:
-      /\b(Bearer\s+)(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=-])/gi,
+      /\b(Bearer(?:[ \t]+|\r?\n[ \t]+|%20))(?!\[REDACTED:)([^\s,;"'&\]})<>]{8,})/gi,
     replacement: "$1[REDACTED:BEARER_TOKEN]",
   },
   {
     name: "basic_auth",
     pattern:
-      /\b(Basic\s+)(?!\[REDACTED:)[A-Za-z0-9+/=-]{8,}(?![A-Za-z0-9+/=-])/gi,
+      /\b((?:Proxy-)?Authorization[ \t]*[:=](?:[ \t]*|\r?\n[ \t]+)Basic(?:[ \t]+|\r?\n[ \t]+))(?!\[REDACTED:)([^\s,;"'&\]})<>]{6,})/gi,
     replacement: "$1[REDACTED:BASIC_AUTH]",
   },
   {
     name: "auth_token_scheme",
     pattern:
-      /\b(Authorization\s*:[ \t]*(?:Token|Api-?Key|PAT|Bot|OAuth)\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi,
+      /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*(?:Token|Api-?Key|PAT|Bot|OAuth)(?:[ \t]+|\r?\n[ \t]+))(?!\[REDACTED:)([^\s,;"'&\]})<>]{6,})/gi,
     replacement: "$1[REDACTED:AUTH_TOKEN]",
+  },
+  {
+    name: "authorization_header",
+    pattern:
+      /\b((?:Proxy-)?Authorization[ \t]*[:=][ \t]*)(?!(?:Bearer|Basic|Token|Api-?Key|PAT|Bot|OAuth)(?:[ \t]+|\r?\n[ \t]+|(?:%20|\+)+)\[REDACTED:[A-Z0-9_]+\](?=$|[\s,;"'}\])<>]))(?!["'[\r\n])(?!\[REDACTED:)(?!(?:true|false|null)(?=$|[\s,;&#]))[^\s\r\n][^\r\n]*/gi,
+    replacement: "$1[REDACTED:AUTH_HEADER]",
   },
   {
     name: "cookie_header",
     pattern:
-      /\b((?:Set-)?Cookie\s*:[ \t]*)(?!\[REDACTED:)([^\s\r\n][^\r\n]{3,})/gi,
+      /\b((?:Set-)?Cookie[ \t]*[:=][ \t]*)(?!["'[\r\n])(?!\[REDACTED:)(?!(?:true|false|null)(?=$|[\s,;&#]))([^\s\r\n][^\r\n]{2,})/gi,
     replacement: "$1[REDACTED:COOKIE]",
   },
   {
     name: "api_key_header",
     pattern:
-      /\b(X-(?:API|Auth|Access|Secret|Session)-Key\s*:[ \t]*)(?!\[REDACTED:)([^\s\r\n]{6,})/gi,
+      /\b((?:X-(?:(?:API|Auth|Access|Secret|Session|Refresh|CSRF|Service|Private)-(?:Key|Token)|Amz-Security-Token)|Private-Token)[ \t]*:[ \t]*)(?!\[REDACTED:)([^\s\r\n"',;]{6,})/gi,
     replacement: "$1[REDACTED:API_KEY_HEADER]",
+  },
+  {
+    name: "cli_user_credentials",
+    pattern:
+      /((?:^|[\s;|&])(?:-u|--user)(?:[ \t]+|=)(?:["'])?)([^\s,;"':]*):(?!\[REDACTED:)([^\s,;"']+)/gi,
+    replacement: "$1$2:[REDACTED:CLI_SECRET]",
+  },
+  {
+    name: "cli_secret_flag",
+    pattern:
+      /((?:^|[\s;|&])--(?:password|passwd|api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|secret)(?:[ \t]+|[ \t]*=[ \t]*))(?!\[REDACTED:)(?!["']\[REDACTED:)(?!(?:true|false|null)(?=$|[\s,;&#]))(?!-[A-Za-z-])(?:"(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+'|[^\s,;"'#]{4,})/gi,
+    replacement: "$1[REDACTED:CLI_SECRET]",
   },
   {
     name: "linger_token",
     pattern:
-      /\b(?:th_run|th_agent|th_sess|lmc)_[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g,
+      /\b(?:th_run|th_agent|th_sess|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g,
     replacement: "[REDACTED:LINGER_TOKEN]",
   },
   {
@@ -72,10 +112,20 @@ const SECRET_RULES = [
     replacement: "[REDACTED:API_KEY]",
   },
   {
+    name: "stripe_key",
+    pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])/g,
+    replacement: "[REDACTED:STRIPE_KEY]",
+  },
+  {
     name: "github_token",
     pattern:
-      /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+      /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}(?![A-Za-z0-9])|\bgithub_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])/g,
     replacement: "[REDACTED:GITHUB_TOKEN]",
+  },
+  {
+    name: "gitlab_token",
+    pattern: /\bglpat-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED:GITLAB_TOKEN]",
   },
   {
     name: "google_api_key",
@@ -93,39 +143,81 @@ const SECRET_RULES = [
     replacement: "[REDACTED:AWS_ACCESS_KEY]",
   },
   {
-    name: "env_secret_assignment_double_quoted",
+    name: "hf_token",
+    pattern: /\bhf_[A-Za-z0-9]{24,}(?![A-Za-z0-9])/g,
+    replacement: "[REDACTED:HF_TOKEN]",
+  },
+  {
+    name: "npm_token",
+    pattern: /\bnpm_[A-Za-z0-9]{24,}(?![A-Za-z0-9])/g,
+    replacement: "[REDACTED:NPM_TOKEN]",
+  },
+  {
+    name: "url_query_secret",
     pattern:
-      /\b((?:[A-Za-z][A-Za-z0-9_]*_)?(?:API_KEY|SECRET_KEY|CLIENT_SECRET|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_TOKEN|BEARER_TOKEN|API_TOKEN|GITHUB_TOKEN|SLACK_TOKEN|TEAMHUB_TOKEN|PRIVATE_KEY|ENCRYPTION_KEY|AUTH_TOKEN|BOT_TOKEN|SIGNING_KEY))\s*([=:])\s*"(?!\[REDACTED:)((?:\\.|[^"\\\r\n]){4,})"/gi,
-    replacement: '$1$2"[REDACTED:ENV_SECRET]"',
+      /([?&#](?:access[_-]?token|api[_-]?key|client[_-]?secret|refresh[_-]?token|id[_-]?token|auth[_-]?token|private[_-]?token|session[_-]?token|x-amz-signature|x-amz-security-token|password|passwd|secret|token|key)=)(?!\[REDACTED:)[^&#\s"'`,;)\]}]+/gi,
+    replacement: "$1[REDACTED:URL_SECRET]",
+  },
+  {
+    name: "env_secret_assignment_double_quoted",
+    pattern: new RegExp(
+      `(${ENV_KEY_PATTERN}[ \\t]*[=:][ \\t]*)"(?!\\[REDACTED:)((?:\\\\.|[^"\\\\\\r\\n]){4,})"`,
+      "gi",
+    ),
+    replacement: '$1"[REDACTED:ENV_SECRET]"',
   },
   {
     name: "env_secret_assignment_single_quoted",
-    pattern:
-      /\b((?:[A-Za-z][A-Za-z0-9_]*_)?(?:API_KEY|SECRET_KEY|CLIENT_SECRET|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_TOKEN|BEARER_TOKEN|API_TOKEN|GITHUB_TOKEN|SLACK_TOKEN|TEAMHUB_TOKEN|PRIVATE_KEY|ENCRYPTION_KEY|AUTH_TOKEN|BOT_TOKEN|SIGNING_KEY))\s*([=:])\s*'(?!\[REDACTED:)((?:\\.|[^'\\\r\n]){4,})'/gi,
-    replacement: "$1$2'[REDACTED:ENV_SECRET]'",
+    pattern: new RegExp(
+      `(${ENV_KEY_PATTERN}[ \\t]*[=:][ \\t]*)'(?!\\[REDACTED:)((?:\\\\.|[^'\\\\\\r\\n]){4,})'`,
+      "gi",
+    ),
+    replacement: "$1'[REDACTED:ENV_SECRET]'",
   },
   {
     name: "env_secret_assignment",
+    pattern: new RegExp(
+      `(${ENV_KEY_PATTERN}[ \\t]*[=:][ \\t]*)(?!["'])(?!\\[REDACTED:)${BENIGN_UNQUOTED_VALUE_LOOKAHEAD}([^\\s"'\`,;\\\\&#}\\]]{6,})`,
+      "gi",
+    ),
+    replacement: "$1[REDACTED:ENV_SECRET]",
+  },
+  {
+    name: "docker_auth_base64",
     pattern:
-      /\b((?:[A-Za-z][A-Za-z0-9_]*_)?(?:API_KEY|SECRET_KEY|CLIENT_SECRET|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_TOKEN|BEARER_TOKEN|API_TOKEN|GITHUB_TOKEN|SLACK_TOKEN|TEAMHUB_TOKEN|PRIVATE_KEY|ENCRYPTION_KEY|AUTH_TOKEN|BOT_TOKEN|SIGNING_KEY))\s*([=:])\s*(?!["'])(?!\[REDACTED:)([^\s"'`,;\\]{6,})/gi,
-    replacement: "$1$2[REDACTED:ENV_SECRET]",
+      /("auth"[ \t]*:[ \t]*")(?!\[REDACTED:)[A-Za-z0-9+/]{16,}={0,2}(")/g,
+    replacement: "$1[REDACTED:BASIC_AUTH]$2",
   },
   {
     name: "escaped_json_secret_field",
-    pattern:
-      /(((?:\\){1,4}")(?:[A-Za-z0-9_-]*?(?:api_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|slack_?token|teamhub_?token|password|passwd|secret|client_?secret|private_?key|signing_?key|authorization|auth_?token|cookie|session_?cookie))\2\s*:\s*\2)(?!\[REDACTED:)((?:\\\\.|(?!\2)[^"\r\n]){4,})(\2)/gi,
+    pattern: new RegExp(
+      `(((?:\\\\){1,4}")(?:[A-Za-z0-9_-]{0,64}${JSON_SENSITIVE_KEY_SUFFIX}(?:[_-](?:hex|b64|base64))?)\\2[ \\t]*:[ \\t]*\\2)(?!\\[REDACTED:)((?:(?!\\2)[^"\\r\\n]){4,})(\\2)`,
+      "gi",
+    ),
     replacement: "$1[REDACTED:JSON_SECRET]$4",
   },
   {
+    name: "json_secret_array_field",
+    pattern: new RegExp(
+      `((?:"|')(?:[A-Za-z0-9_-]{0,64}${JSON_SENSITIVE_KEY_SUFFIX}(?:[_-](?:hex|b64|base64))?)(?:"|')[ \\t]*:[ \\t]*)\\[(?!\\s*\\])(?!\\s*"\\[REDACTED:)(?:"(?:\\\\.|[^"\\\\\\r\\n])*"|'(?:\\\\.|[^'\\\\\\r\\n])*'|[^"'[\\]\\r\\n])+\\]`,
+      "gi",
+    ),
+    replacement: '$1["[REDACTED:JSON_SECRET]"]',
+  },
+  {
     name: "json_secret_field",
-    pattern:
-      /("(?:[A-Za-z0-9_-]*?(?:api_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|slack_?token|teamhub_?token|password|passwd|secret|client_?secret|private_?key|signing_?key|authorization|auth_?token|cookie|session_?cookie))"\s*:\s*")(?!\[REDACTED:)((?:\\.|[^"\\\r\n]){4,})(")/gi,
+    pattern: new RegExp(
+      `("(?:[A-Za-z0-9_-]{0,64}${JSON_SENSITIVE_KEY_SUFFIX}(?:[_-](?:hex|b64|base64))?)"[ \\t]*:[ \\t]*")(?!\\[REDACTED:)((?:\\\\.|[^"\\\\\\r\\n]){4,})(")`,
+      "gi",
+    ),
     replacement: "$1[REDACTED:JSON_SECRET]$3",
   },
   {
     name: "single_quoted_secret_field",
-    pattern:
-      /('(?:[A-Za-z0-9_-]*?(?:api_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|slack_?token|teamhub_?token|password|passwd|secret|client_?secret|private_?key|signing_?key|authorization|auth_?token|cookie|session_?cookie))'\s*:\s*')(?!\[REDACTED:)((?:\\.|[^'\\\r\n]){4,})(')/gi,
+    pattern: new RegExp(
+      `('(?:[A-Za-z0-9_-]{0,64}${JSON_SENSITIVE_KEY_SUFFIX}(?:[_-](?:hex|b64|base64))?)'[ \\t]*:[ \\t]*')(?!\\[REDACTED:)((?:\\\\.|[^'\\\\\\r\\n]){4,})(')`,
+      "gi",
+    ),
     replacement: "$1[REDACTED:JSON_SECRET]$3",
   },
   {
@@ -137,13 +229,15 @@ const SECRET_RULES = [
 ];
 
 const SENSITIVE_OBJECT_KEY_RE =
-  /(?:^|[_-])(?:api_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|slack_?token|teamhub_?token|oauth_?token|id_?token|csrf_?token|password|passwd|secret|client_?secret|private_?key(?:_?pem)?|authorization|auth_?token|bot_?token|cookie|set_?cookie|session_?cookie|encryption_?key|signing_?key|secret_?seed|x_?api_?key|x_?auth_?token)$/i;
+  /(?:^|_)(?:api_?key|secret_?access_?key|secret_?key|access_?token|refresh_?token|session_?token|bearer_?token|api_?token|github_?token|gitlab_?token|slack_?token|teamhub_?token|hf_?token|npm_?token|oauth_?token|id_?token|csrf_?token|service_?token|private_?token|extension_?token|context_?token|password|passwd|secret|client_?secret|webhook_?secret|private_?key(?:_?pem)?|(?:proxy_?)?authorization|auth_?token|bot_?token|cookie|set_?cookie|session_?cookie|encryption_?key|signing_?key|secret_?seed|x_?api_?key|x_?auth_?token|x_?amz_?security_?token|x_?amz_?signature)(?:_(?:hex|b64|base64))?$/i;
 
 function isSensitiveObjectKey(key) {
   if (typeof key !== "string" || key.length === 0) {
     return false;
   }
-  const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  const normalized = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replaceAll("-", "_");
   return SENSITIVE_OBJECT_KEY_RE.test(normalized);
 }
 
