@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/winprocess"
 )
@@ -33,6 +35,66 @@ func nodeBinaryName() string {
 	return "node"
 }
 
+func stagedRuntimeHome(toolsDir string) string {
+	parent := filepath.Dir(toolsDir)
+	if filepath.Base(parent) != "computer-tools" {
+		return ""
+	}
+	runtimeDir := filepath.Dir(parent)
+	if filepath.Base(runtimeDir) != "runtime" {
+		return ""
+	}
+	storeDir := filepath.Dir(runtimeDir)
+	if filepath.Base(storeDir) != "store" {
+		return ""
+	}
+	return filepath.Dir(storeDir)
+}
+
+func resolveStagedHomeNode(toolsDir, nodeName string) string {
+	home := stagedRuntimeHome(toolsDir)
+	if home == "" {
+		return ""
+	}
+	desktopNodeRoot := filepath.Join(home, "desktop", "node")
+	if entries, err := os.ReadDir(desktopNodeRoot); err == nil {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() {
+				names = append(names, entry.Name())
+			}
+		}
+		sort.Sort(sort.Reverse(sort.StringSlice(names)))
+		for _, name := range names {
+			for _, candidate := range []string{
+				filepath.Join(desktopNodeRoot, name, "bin", nodeName),
+				filepath.Join(desktopNodeRoot, name, nodeName),
+			} {
+				if isRegularFile(candidate) {
+					return candidate
+				}
+			}
+		}
+	}
+	stagedNodeRoot := filepath.Join(home, "store", "runtime", "node")
+	if entries, err := os.ReadDir(stagedNodeRoot); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			for _, candidate := range []string{
+				filepath.Join(stagedNodeRoot, entry.Name(), nodeName),
+				filepath.Join(stagedNodeRoot, entry.Name(), "bin", nodeName),
+			} {
+				if isRegularFile(candidate) {
+					return candidate
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func resolvePiTarget(executable string) (piTarget, error) {
 	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
 		executable = resolved
@@ -45,6 +107,11 @@ func resolvePiTarget(executable string) (piTarget, error) {
 		return piTarget{}, fmt.Errorf("%s: cli entrypoint not found at %s", launcherName, entry)
 	}
 	nodeName := nodeBinaryName()
+	if rawToolsNode, ok := os.LookupEnv("LINGER_TOOLS_NODE_PATH"); ok {
+		if toolsNode := strings.TrimSpace(rawToolsNode); toolsNode != "" && filepath.IsAbs(toolsNode) && isRegularFile(toolsNode) {
+			return piTarget{node: filepath.Clean(toolsNode), entry: entry}, nil
+		}
+	}
 	candidates := []string{
 		filepath.Join(filepath.Dir(filepath.Dir(tools)), "runtime", "bin", nodeName),
 		filepath.Join(filepath.Dir(tools), "runtime", "bin", nodeName),
@@ -53,6 +120,9 @@ func resolvePiTarget(executable string) (piTarget, error) {
 		if isRegularFile(candidate) {
 			return piTarget{node: candidate, entry: entry}, nil
 		}
+	}
+	if stagedNode := resolveStagedHomeNode(tools, nodeName); stagedNode != "" {
+		return piTarget{node: stagedNode, entry: entry}, nil
 	}
 	return piTarget{}, fmt.Errorf("%s: runtime/bin/%s not found", launcherName, nodeName)
 }

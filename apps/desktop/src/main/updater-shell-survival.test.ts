@@ -1,0 +1,416 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+
+import { describe, expect, it, vi } from "vitest";
+
+import type { ComputerDaemonModule } from "./computer-daemon.js";
+import type { DesktopConfig } from "./config.js";
+import { stubModule, tempDirectory, testHost } from "./test-support.js";
+import {
+  UpdaterModule,
+  type UpdateState,
+  type UpdaterOptions,
+} from "./updater.js";
+
+const RELEASES = "https://github.com/oldwinter/linger/releases";
+const PACKAGE = Buffer.from("new app archive");
+
+function writeValidMacApp(
+  appDir: string,
+  versionContent: string | Buffer,
+): void {
+  mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+  writeFileSync(
+    path.join(appDir, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>LingerX</string>
+</dict>
+</plist>
+`,
+  );
+  const bin = path.join(appDir, "Contents", "MacOS", "LingerX");
+  writeFileSync(bin, "#!/bin/sh\necho lingerx\n", { mode: 0o755 });
+  if (process.platform !== "win32") chmodSync(bin, 0o755);
+  writeFileSync(path.join(appDir, "version"), versionContent);
+}
+
+const signedRelease = (
+  version: string,
+  extra: {
+    requiresCleanRestart?: boolean;
+    minCompatibleBridgeProtocol?: number;
+    minCompatibleBackendVersion?: string;
+  } = {},
+) => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const file = `LingerX-${version}-macos-arm64.app.tar.gz`;
+  const manifest = Buffer.from(
+    JSON.stringify({
+      schema: 2,
+      version,
+      ...(extra.requiresCleanRestart !== undefined
+        ? { requiresCleanRestart: extra.requiresCleanRestart }
+        : {}),
+      ...(extra.minCompatibleBridgeProtocol !== undefined
+        ? { minCompatibleBridgeProtocol: extra.minCompatibleBridgeProtocol }
+        : {}),
+      ...(extra.minCompatibleBackendVersion !== undefined
+        ? { minCompatibleBackendVersion: extra.minCompatibleBackendVersion }
+        : {}),
+      packages: {
+        "darwin-arm64": {
+          file,
+          sha256: createHash("sha256").update(PACKAGE).digest("hex"),
+          size: PACKAGE.length,
+        },
+      },
+    }),
+  );
+  const files: Record<string, Buffer> = {
+    [`${RELEASES}/download/desktop-channel-stable/manifest.json`]: manifest,
+    [`${RELEASES}/download/desktop-channel-stable/manifest.json.sig`]:
+      Buffer.from(sign(null, manifest, privateKey).toString("base64")),
+    [`${RELEASES}/download/v${version}/${file}`]: PACKAGE,
+  };
+  const requested: string[] = [];
+  const fetch = (async (url: URL) => {
+    requested.push(url.toString());
+    const content = files[url.toString()];
+    return content
+      ? new Response(new Uint8Array(content))
+      : new Response("missing", { status: 404 });
+  }) as unknown as typeof globalThis.fetch;
+  return {
+    fetch,
+    files,
+    requested,
+    publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+  };
+};
+
+const setup = async (
+  feed: ReturnType<typeof signedRelease>,
+  options: Partial<UpdaterOptions> = {},
+  config: Partial<DesktopConfig> = {},
+) => {
+  const root = tempDirectory();
+  const applications = path.join(root, "Applications");
+  const bundle = path.join(applications, "LingerX.app");
+  mkdirSync(bundle, { recursive: true });
+  writeFileSync(path.join(bundle, "version"), "0.16.7");
+  const downloads = path.join(root, "updates");
+  const logs = path.join(root, "logs");
+  let running = 0;
+  let modelInvokes = 0;
+  const restartCalls: Array<{ readonly cleanRestart?: boolean } | undefined> =
+    [];
+  const announced: UpdateState[] = [];
+  const runtime = {
+    ...stubModule("ComputerDaemon"),
+    running: () => running,
+    modelInvokes: () => modelInvokes,
+  } as unknown as ComputerDaemonModule;
+  const updater = new UpdaterModule({
+    version: "0.16.7",
+    platform: "darwin",
+    arch: "arm64",
+    install: { kind: "app-bundle", appBundle: bundle },
+    downloadDirectory: downloads,
+    logDirectory: logs,
+    restart: async (opts) => {
+      restartCalls.push(opts);
+    },
+    quit: async () => {},
+    openExternal: async () => {},
+    announce: (state) => announced.push(state),
+    fetch: feed.fetch,
+    publicKey: feed.publicKey,
+    checkDelayMs: 60 * 60_000,
+    idleDebounceMs: 0,
+    downloadRetryDelayMs: 0,
+    extract: async (archive, directory) => {
+      const app = path.join(directory, "LingerX.app");
+      writeValidMacApp(app, readFileSync(archive));
+    },
+    verifyMacAppSignature: async () => {},
+    ...options,
+  });
+  const host = testHost([stubModule("Config"), runtime, updater], {
+    autoInstallUpdatesWhenIdle: false,
+    ...config,
+  });
+  await host.start();
+  const setRunning = (n: number) => {
+    running = n;
+    host.ctx.bus.emit("runtime.activity", n);
+  };
+  const setModelInvokes = (n: number) => {
+    modelInvokes = n;
+    host.ctx.bus.emit("runtime.model_activity", n);
+  };
+  return {
+    host,
+    updater,
+    bundle,
+    setRunning,
+    setModelInvokes,
+    restarts: () => restartCalls.length,
+    restartCalls,
+  };
+};
+
+describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", () => {
+  it("installs immediately without waiting, draining, or stopping tasks when canSurviveShellRestart is eligible", async () => {
+    const feed = signedRelease("0.20.0");
+    const enterDrain = vi.fn();
+    const exitDrain = vi.fn();
+    const stopTasks = vi.fn(async () => {});
+    const canSurvive = vi.fn(() => ({ eligible: true as const }));
+    const { updater, host, setRunning, setModelInvokes, restarts, bundle } =
+      await setup(feed, {
+        enterUpdateDrain: enterDrain,
+        exitUpdateDrain: exitDrain,
+        stopTasksBeforeUpdate: stopTasks,
+        canSurviveShellRestart: canSurvive,
+      });
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.20.0" });
+
+      setRunning(2);
+      setModelInvokes(1);
+
+      await updater.install({ userInitiated: true });
+
+      expect(canSurvive).toHaveBeenCalledOnce();
+      expect(enterDrain).not.toHaveBeenCalled();
+      expect(exitDrain).not.toHaveBeenCalled();
+      expect(stopTasks).not.toHaveBeenCalled();
+      expect(restarts()).toBe(1);
+      expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+        PACKAGE.toString("utf8"),
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("fails closed to waiting with waitingReason when manifest requiresCleanRestart or survival check declines", async () => {
+    // Case 1: manifest explicitly marks requiresCleanRestart: true.
+    {
+      const feed = signedRelease("0.21.0", { requiresCleanRestart: true });
+      const stopTasks = vi.fn(async () => {});
+      const canSurvive = vi.fn(() => ({ eligible: true as const }));
+      const { updater, host, setRunning, restarts } = await setup(feed, {
+        stopTasksBeforeUpdate: stopTasks,
+        canSurviveShellRestart: canSurvive,
+      });
+      try {
+        await updater.check();
+        setRunning(1);
+
+        await updater.install({ userInitiated: true });
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.21.0",
+          waitingReason: "breaking_update",
+        });
+        expect(stopTasks).not.toHaveBeenCalled();
+        expect(restarts()).toBe(0);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // Case 2: runtime not yet staged in safe directory -> unsafe_runtime_path.
+    {
+      const feed = signedRelease("0.22.0");
+      const stopTasks = vi.fn(async () => {});
+      const { updater, host, setRunning, restarts } = await setup(feed, {
+        stopTasksBeforeUpdate: stopTasks,
+        canSurviveShellRestart: () => ({
+          eligible: false,
+          reason: "unsafe_runtime_path",
+        }),
+      });
+      try {
+        await updater.check();
+        setRunning(1);
+
+        await updater.install({ userInitiated: true });
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.22.0",
+          waitingReason: "unsafe_runtime_path",
+        });
+        expect(stopTasks).not.toHaveBeenCalled();
+        expect(restarts()).toBe(0);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+  });
+
+  it("defers removing .LingerX-old-* bundles while canCleanupReplacedBundles returns false and cleans on requestDeferredCleanup", async () => {
+    const feed = signedRelease("0.23.0");
+    let allowCleanup = false;
+    const root = tempDirectory();
+    const applications = path.join(root, "Applications");
+    const bundle = path.join(applications, "LingerX.app");
+    const downloads = path.join(root, "updates");
+    const staleOld = path.join(applications, ".LingerX-old-12345");
+    const staleOldInDownloads = path.join(downloads, ".LingerX-old-67890");
+    mkdirSync(bundle, { recursive: true });
+    mkdirSync(staleOld, { recursive: true });
+    mkdirSync(staleOldInDownloads, { recursive: true });
+    writeFileSync(path.join(bundle, "version"), "0.22.0");
+    writeFileSync(path.join(staleOld, "marker"), "old-bundle");
+    writeFileSync(
+      path.join(staleOldInDownloads, "marker"),
+      "old-bundle-in-downloads",
+    );
+
+    const runtime = {
+      ...stubModule("ComputerDaemon"),
+      running: () => 0,
+      modelInvokes: () => 0,
+    } as unknown as ComputerDaemonModule;
+    const updater = new UpdaterModule({
+      version: "0.22.0",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: bundle },
+      downloadDirectory: downloads,
+      logDirectory: path.join(root, "logs"),
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      announce: () => {},
+      fetch: feed.fetch,
+      publicKey: feed.publicKey,
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+      canCleanupReplacedBundles: () => allowCleanup,
+    });
+    const host = testHost([stubModule("Config"), runtime, updater], {
+      autoInstallUpdatesWhenIdle: false,
+    });
+    await host.start();
+    try {
+      // Held during startup while old background services may still be active.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(existsSync(staleOld)).toBe(true);
+      expect(existsSync(staleOldInDownloads)).toBe(true);
+
+      // Releasing the lease and requesting deferred cleanup removes both stale bundles.
+      allowCleanup = true;
+      updater.requestDeferredCleanup();
+      await vi.waitFor(() => {
+        expect(existsSync(staleOld)).toBe(false);
+        expect(existsSync(staleOldInDownloads)).toBe(false);
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("passes cleanRestart: true to restart() when requiresCleanRestart or survival check declines even after tasks become idle (P1-3)", async () => {
+    const feed = signedRelease("0.24.0", { requiresCleanRestart: true });
+    const { updater, host, setRunning, restartCalls } = await setup(feed, {
+      canSurviveShellRestart: () => ({ eligible: true }),
+    });
+    try {
+      await updater.check();
+      setRunning(1);
+      await updater.install({ userInitiated: true });
+      expect(updater.state()).toMatchObject({
+        kind: "waiting",
+        waitingReason: "breaking_update",
+      });
+      expect(restartCalls).toEqual([]);
+
+      // Tasks become idle -> installs and requests cleanRestart (no daemon detach).
+      setRunning(0);
+      await vi.waitFor(() => expect(restartCalls).toHaveLength(1));
+      expect(restartCalls[0]).toEqual({ cleanRestart: true });
+    } finally {
+      await host.stop("quit");
+    }
+
+    // Ineligible survival (e.g. unsafe_runtime_path) also forces cleanRestart when idle.
+    const feed2 = signedRelease("0.24.1");
+    const setup2 = await setup(feed2, {
+      canSurviveShellRestart: () => ({
+        eligible: false,
+        reason: "unsafe_runtime_path",
+      }),
+    });
+    try {
+      await setup2.updater.check();
+      await setup2.updater.install({ userInitiated: true });
+      expect(setup2.restartCalls).toEqual([{ cleanRestart: true }]);
+    } finally {
+      await setup2.host.stop("quit");
+    }
+  });
+
+  it("invokes onCleanupReplacedBundlesAllowed only when replaced-bundle cleanup is permitted (P2-3)", async () => {
+    const feed = signedRelease("0.25.0");
+    let allowCleanup = false;
+    const onCleanupAllowed = vi.fn();
+    const { updater, host } = await setup(feed, {
+      cleanupDelayMs: 0,
+      canCleanupReplacedBundles: () => allowCleanup,
+      onCleanupReplacedBundlesAllowed: onCleanupAllowed,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      expect(onCleanupAllowed).not.toHaveBeenCalled();
+
+      allowCleanup = true;
+      updater.requestDeferredCleanup();
+      await vi.waitFor(() => expect(onCleanupAllowed).toHaveBeenCalledTimes(1));
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("checks canSurviveShellRestart when autoInstallUpdatesWhenIdle is enabled on an already-ready update (P2-4)", async () => {
+    const feed = signedRelease("0.26.0");
+    const canSurvive = vi.fn(() => ({
+      eligible: false as const,
+      reason: "unsafe_runtime_path" as const,
+    }));
+    const { updater, host, setRunning } = await setup(feed, {
+      canSurviveShellRestart: canSurvive,
+    });
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.26.0" });
+      setRunning(1);
+
+      updater.onAutoInstallPreferenceChanged(true);
+      await vi.waitFor(() =>
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.26.0",
+          waitingReason: "unsafe_runtime_path",
+        }),
+      );
+      expect(canSurvive).toHaveBeenCalledOnce();
+    } finally {
+      await host.stop("quit");
+    }
+  });
+});

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -37,9 +38,11 @@ type Options struct {
 	ComputerID           string
 	DisplayName          string
 	NativeHostExecutable string
-	// CuaEmbedded requires an already-running Cua child owned by the trusted
-	// embedding host. Its real OS grants must be attributed to that host.
-	// The ordinary signed-app installation never enables this option.
+	// CuaEmbedded requires an embedded Cua child whose OS grants are attributed
+	// to Linger. When CuaSocket is empty on macOS, Manager itself supervises the
+	// signed `cua-driver serve --embedded` child so Computer Use survives
+	// Desktop shell restarts across updates while staying attributed to Linger.
+	// When CuaSocket is non-empty, an external embedding host owns the process.
 	CuaEmbedded bool
 	CuaSocket   string
 	// WindowShareHelperPath optionally points to the macOS ScreenCaptureKit
@@ -63,6 +66,17 @@ type Manager struct {
 	mu                 sync.Mutex
 	cuaLaunch          sync.Mutex
 	cuaInputGeneration atomic.Uint64
+	// cuaEmbedded* tracks the daemon-hosted macOS embedded `cua-driver` child
+	// when CuaEmbedded is true and CuaSocket is empty. Guarded by cuaEmbeddedMu.
+	cuaEmbeddedMu      sync.Mutex
+	cuaEmbeddedCmd     *exec.Cmd
+	cuaEmbeddedIn      io.WriteCloser
+	cuaEmbeddedDir     string
+	cuaEmbeddedSocket  string
+	cuaEmbeddedDone    chan struct{}
+	cuaEmbeddedStopped bool
+	// verifyCuaBinaryFn is a test seam; nil runs macOS codesign --verify --strict.
+	verifyCuaBinaryFn func(ctx context.Context, executable string) error
 	// cuaGrant is the running `cua-driver permissions grant`, at most one.
 	cuaGrantMu sync.Mutex
 	cuaGrant   *exec.Cmd
@@ -1002,10 +1016,14 @@ func (m *Manager) Close() error {
 	}
 	errs = append(errs, m.closeUserChrome(), m.closeAgentBrowserSessions(), m.closeIdleCua(true), m.closeIdleLinux(true))
 	m.closePairingStreams()
-	// A trusted embedding host owns its Cua service and stops it itself.
+	// Stop whichever Cua service this Daemon owns: standalone CuaDriver.app or
+	// daemon-hosted embedded `cua-driver`. An external embedding host that
+	// supplied an explicit CuaSocket owns and stops its own service.
 	if !m.options.CuaEmbedded {
 		m.stopCuaGrant()
 		errs = append(errs, m.stopCuaService())
+	} else if m.options.CuaSocket == "" {
+		errs = append(errs, m.stopEmbeddedCuaService(true))
 	}
 	m.mu.Lock()
 	for _, browser := range m.browsers {

@@ -383,4 +383,19 @@ describe("AppLifecycle", () => {
     expect(keepServices.beginQuit()).toBe("update");
     expect(keepServices.quitStartedAt()).toBeUndefined();
   });
+
+  it("controls daemon detach behavior on requestRestart via detachDaemon option (P1-3 / P1-4)", () => {
+    const defaultRestart = new AppLifecycle({ quit: vi.fn() });
+    expect(defaultRestart.shouldDetachDaemonOnUpdate()).toBe(true);
+    defaultRestart.requestRestart();
+    expect(defaultRestart.shouldDetachDaemonOnUpdate()).toBe(true);
+    expect(defaultRestart.beginQuit()).toBe("update");
+
+    // Clean restart (breaking update, macOS TCC permission relaunch, About restart) disables detach.
+    const cleanRestart = new AppLifecycle({ quit: vi.fn() });
+    cleanRestart.requestRestart({ detachDaemon: false });
+    expect(cleanRestart.shouldDetachDaemonOnUpdate()).toBe(false);
+    expect(cleanRestart.shouldRelaunch()).toBe(true);
+    expect(cleanRestart.beginQuit()).toBe("update");
+  });
 });
