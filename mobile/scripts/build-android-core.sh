@@ -102,6 +102,8 @@ build_abi() {
   echo "Building liblingercore.so (${abi}, api=${ANDROID_API})..."
   # -soname: without it the NDK linker records this file's absolute host path
   # as DT_NEEDED in liblingercore_jni.so, so dlopen fails on every device.
+  # -tags sqlite_fts5: select native CGo SQLite3 with FTS5 instead of modernc.org/sqlite,
+  # and keep temp B-trees in memory (-DSQLITE_TEMP_STORE=3) since Android has no /tmp.
   (
     cd "${MOBILE_DIR}"
     GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" \
@@ -109,9 +111,11 @@ build_abi() {
       GOARCH="${goarch}" \
       CGO_ENABLED=1 \
       CC="${cc}" \
+      CGO_CFLAGS="-Os -DSQLITE_TEMP_STORE=3" \
       CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
       go build \
         -trimpath \
+        -tags sqlite_fts5 \
         -buildmode=c-shared \
         -ldflags "-s -w -extldflags '-Wl,-z,max-page-size=16384 -Wl,-soname,liblingercore.so'" \
         -o "${out_so}" \
