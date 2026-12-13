@@ -246,6 +246,7 @@ describe("VaultMirrorStorage (POSIX security & containment)", () => {
       { openPath, showItemInFolder },
       undefined,
       openExternal,
+      { env: { DISPLAY: ":0" } },
     );
 
     const expectedRealDir = await fs.realpath(teamHubMirrorDir);

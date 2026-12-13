@@ -307,7 +307,7 @@ export function VaultMirrorBrowser({
               </label>
             </div>
 
-            <div className="max-h-140 flex-1 overflow-y-auto p-2">
+            <div className="max-h-[32rem] flex-1 overflow-y-auto p-2">
               {visibleEntries.length === 0 && hiddenAdvancedCount === 0 ? (
                 <p className="px-2.5 py-6 text-center text-xs text-app-muted">
                   {t(m.mirrorEmpty)}
@@ -341,7 +341,7 @@ export function VaultMirrorBrowser({
                       </div>
                       {agentGroups.map((group) => (
                         <div className="space-y-0.5" key={group.key}>
-                          <div className="truncate px-2 pb-0.5 text-[11px] font-medium text-app-ink/80">
+                          <div className="truncate px-2 pb-0.5 text-[11px] font-medium text-app-ink">
                             {group.label}
                           </div>
                           {group.entries.map((entry) => (
@@ -563,7 +563,7 @@ export function VaultMirrorBrowser({
                       />
                     ) : (
                       <div className="overflow-hidden rounded-lg border border-app-border bg-app-surface-soft">
-                        <pre className="max-h-104 overflow-auto p-3.5 font-mono text-xs leading-5 whitespace-pre-wrap break-words text-app-ink">
+                        <pre className="max-h-[420px] overflow-auto p-3.5 font-mono text-xs leading-5 whitespace-pre-wrap break-words text-app-ink">
                           {detail.disk_content ?? detail.authority_content}
                         </pre>
                       </div>
@@ -571,7 +571,7 @@ export function VaultMirrorBrowser({
                   </div>
                 ) : (
                   <div className="overflow-hidden rounded-lg border border-app-border bg-app-surface-soft">
-                    <pre className="max-h-104 overflow-auto p-3.5 font-mono text-xs leading-5 whitespace-pre-wrap break-words text-app-ink">
+                    <pre className="max-h-[420px] overflow-auto p-3.5 font-mono text-xs leading-5 whitespace-pre-wrap break-words text-app-ink">
                       {detail.authority_content}
                     </pre>
                   </div>

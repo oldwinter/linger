@@ -8,11 +8,11 @@ export function RecoverySplitPane({
   readonly right: ReactNode;
 }) {
   return (
-    <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-12">
-      <section className="flex min-w-0 flex-col rounded-xl border border-app-border bg-app-surface lg:col-span-4">
+    <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,21rem)_minmax(0,1fr)]">
+      <section className="flex min-w-0 flex-col rounded-xl border border-app-border bg-app-surface">
         {left}
       </section>
-      <section className="flex min-w-0 flex-col rounded-xl border border-app-border bg-app-surface lg:col-span-8">
+      <section className="flex min-w-0 flex-col rounded-xl border border-app-border bg-app-surface">
         {right}
       </section>
     </div>

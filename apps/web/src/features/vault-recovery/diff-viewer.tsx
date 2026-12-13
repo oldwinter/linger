@@ -65,7 +65,7 @@ export function DiffViewer({
         </div>
       ) : null}
 
-      <div className="max-h-96 overflow-auto font-mono text-xs leading-5">
+      <div className="max-h-[360px] overflow-auto font-mono text-xs leading-5">
         <table className="w-full border-collapse">
           <tbody>
             {hunks.map((hunk, hunkIdx) => (
@@ -104,10 +104,10 @@ function DiffHunkRows({ hunk }: { readonly hunk: VaultMirrorDiffHunk }) {
             )}
             key={`${hunk.old_start}-${hunk.new_start}-${idx}`}
           >
-            <td className="w-10 select-none border-r border-app-border/40 px-2 py-0.5 text-right text-[11px] text-app-muted/80">
+            <td className="w-10 select-none border-r border-app-border px-2 py-0.5 text-right text-[11px] text-app-muted">
               {line.old_line ?? ""}
             </td>
-            <td className="w-10 select-none border-r border-app-border/40 px-2 py-0.5 text-right text-[11px] text-app-muted/80">
+            <td className="w-10 select-none border-r border-app-border px-2 py-0.5 text-right text-[11px] text-app-muted">
               {line.new_line ?? ""}
             </td>
             <td

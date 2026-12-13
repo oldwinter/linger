@@ -244,7 +244,7 @@ export function RecoveryTimelinePanel({
               </div>
             ) : null}
 
-            <div className="max-h-140 flex-1 overflow-y-auto p-2">
+            <div className="max-h-[32rem] flex-1 overflow-y-auto p-2">
               {isLoading ? (
                 <div className="space-y-2 p-2">
                   <Skeleton className="h-14 w-full" />

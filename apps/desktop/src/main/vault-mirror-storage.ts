@@ -64,6 +64,10 @@ export function storageHosts(
   },
   openWithXdg: ((directoryPath: string) => Promise<void>) | undefined,
   openExternal: (url: string) => Promise<void>,
+  runtime?: {
+    readonly platform?: NodeJS.Platform;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
 ) {
   const openPath = (d: string) => shell.openPath(d);
   const showItemInFolder = (f: string) => shell.showItemInFolder(f);
@@ -75,6 +79,8 @@ export function storageHosts(
       showItemInFolder,
     }),
     vaultMirrorStorage: new VaultMirrorStorage({
+      platform: runtime?.platform,
+      env: runtime?.env,
       resolveLocalHomeDir: async () => {
         const home = localServer.activeHome
           ? await localServer.activeHome()
