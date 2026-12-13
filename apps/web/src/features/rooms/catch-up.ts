@@ -5,9 +5,14 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { translate, type Translate } from "@/i18n/language";
 
 import { roomActionsMessages as m } from "./room-actions.messages";
+import { roomLastActivityMs } from "./room-deck/room-deck-reasons";
+import type { TenantRunningTask } from "./use-room-activity";
 
 const previewLimit = 160;
 const storagePrefix = "linger.catch-up.";
+
+export type CatchUpSortMode = "priority" | "list";
+export type CatchUpScopeFilter = "all" | "mentions" | "direct" | "groups";
 
 /** One chat frozen when a catch-up walk starts. */
 export interface CatchUpRoom {
@@ -24,14 +29,29 @@ export interface CatchUpWalk {
   rooms: CatchUpRoom[];
 }
 
-/** Chats with new messages or mentions, in list order. Thread rooms stay out. */
+export interface CatchUpQueueEntry {
+  readonly frozen: CatchUpRoom;
+  readonly live?: TeamHubRoomListItem;
+  readonly waitingApproval: boolean;
+  readonly running: boolean;
+  readonly lastActivityMs: number;
+  readonly cleared: boolean;
+}
+
+/** Chats with new messages or mentions, in list order. Thread, archived, and left rooms stay out. */
 export function beginCatchUp(
   rooms: readonly TeamHubRoomListItem[],
 ): CatchUpWalk {
   return {
     index: 0,
     rooms: rooms.flatMap((room) => {
-      if (room.kind === "thread" || room.archived_at) return [];
+      if (
+        room.kind === "thread" ||
+        room.archived_at ||
+        room.participation === "left"
+      ) {
+        return [];
+      }
       if (room.unread_message_count === 0 && room.unread_mention_count === 0) {
         return [];
       }
@@ -51,6 +71,93 @@ export function beginCatchUp(
         },
       ];
     }),
+  };
+}
+
+export function buildCatchUpEntries(
+  walkRooms: readonly CatchUpRoom[],
+  liveRoomsById: ReadonlyMap<string, TeamHubRoomListItem>,
+  runningRoomIds: ReadonlySet<string>,
+  runningTasksByRoom: ReadonlyMap<string, readonly TenantRunningTask[]>,
+  clearedIds: ReadonlySet<string>,
+): CatchUpQueueEntry[] {
+  return walkRooms.map((frozen) => {
+    const live = liveRoomsById.get(frozen.id);
+    const tasks = runningTasksByRoom.get(frozen.id) ?? [];
+    const waitingApproval = tasks.some(
+      (task) => task.status === "waiting_for_approval",
+    );
+    const running = runningRoomIds.has(frozen.id) || tasks.length > 0;
+    const lastActivityMs = live ? roomLastActivityMs(live) : 0;
+    const cleared =
+      clearedIds.has(frozen.id) ||
+      Boolean(
+        live &&
+        live.unread_message_count === 0 &&
+        live.unread_mention_count === 0,
+      );
+    return {
+      cleared,
+      frozen,
+      lastActivityMs,
+      live,
+      running,
+      waitingApproval,
+    };
+  });
+}
+
+export function sortCatchUpEntries(
+  entries: readonly CatchUpQueueEntry[],
+  sortMode: CatchUpSortMode,
+): CatchUpQueueEntry[] {
+  if (sortMode === "list") return [...entries];
+  return entries
+    .map((entry, originalIndex) => ({ entry, originalIndex }))
+    .sort((left, right) => {
+      const leftUrgent =
+        (left.entry.waitingApproval ? 2 : 0) +
+        (left.entry.frozen.unreadMentions > 0 ? 1 : 0);
+      const rightUrgent =
+        (right.entry.waitingApproval ? 2 : 0) +
+        (right.entry.frozen.unreadMentions > 0 ? 1 : 0);
+      if (leftUrgent !== rightUrgent) return rightUrgent - leftUrgent;
+      if (left.entry.lastActivityMs !== right.entry.lastActivityMs) {
+        return right.entry.lastActivityMs - left.entry.lastActivityMs;
+      }
+      return left.originalIndex - right.originalIndex;
+    })
+    .map(({ entry }) => entry);
+}
+
+export function filterCatchUpEntries(
+  entries: readonly CatchUpQueueEntry[],
+  scope: CatchUpScopeFilter,
+): CatchUpQueueEntry[] {
+  switch (scope) {
+    case "all":
+      return [...entries];
+    case "mentions":
+      return entries.filter(
+        (entry) =>
+          entry.frozen.unreadMentions > 0 ||
+          (entry.live?.unread_mention_count ?? 0) > 0,
+      );
+    case "direct":
+      return entries.filter((entry) => entry.live?.kind === "direct");
+    case "groups":
+      return entries.filter((entry) => entry.live?.kind === "room");
+  }
+}
+
+export function countCatchUpScopes(
+  entries: readonly CatchUpQueueEntry[],
+): Record<CatchUpScopeFilter, number> {
+  return {
+    all: entries.length,
+    direct: filterCatchUpEntries(entries, "direct").length,
+    groups: filterCatchUpEntries(entries, "groups").length,
+    mentions: filterCatchUpEntries(entries, "mentions").length,
   };
 }
 
