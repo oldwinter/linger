@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/crypto/curve25519"
 )
@@ -192,8 +193,8 @@ func TestCheckRelayDialAddressEnforcesPublicOnly(t *testing.T) {
 			t.Errorf("public address %q rejected: %v", addr, err)
 		}
 	}
-	if dialer := relayDialer(true); dialer.Proxy != nil {
-		t.Error("relayDialer(true).Proxy must be nil")
+	if dialer := relayDialer(true, nil); dialer.Proxy != nil {
+		t.Error("relayDialer(true, nil).Proxy must be nil")
 	}
 }
 
@@ -639,4 +640,76 @@ func TestRelayAirGappedBlocksDialsAndRecordsNetworkActivity(t *testing.T) {
 			t.Fatalf("unexpected Air-Gapped relay event: %+v", e)
 		}
 	}
+}
+
+func TestGatewayRunDisconnectsActiveRelayOnAirgapEnable(t *testing.T) {
+	_, _ = airgap.SetEnabled(false, "test", false)
+	t.Cleanup(func() { _, _ = airgap.SetEnabled(false, "test", false) })
+
+	connected := make(chan struct{}, 1)
+	disconnected := make(chan struct{}, 1)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				select {
+				case disconnected <- struct{}{}:
+				default:
+				}
+				return
+			}
+		}
+	}))
+	defer relaySrv.Close()
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	key, err := NewStaticKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := New(Config{
+		Key:          key,
+		ComputerName: "airgap-disconnect-host",
+		Relays:       []Relay{{ID: "r1", URL: relayWS, Label: "Test"}},
+	}, http.NotFoundHandler(), nil, slog.Default())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gw.Run(ctx)
+	}()
+
+	select {
+	case <-connected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay did not connect before airgap toggle")
+	}
+
+	if _, err := airgap.SetEnabled(true, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active mobilegateway relay WS did not close immediately when Air-Gapped Mode turned ON")
+	}
+	if len(gw.Relays()) != 1 {
+		t.Fatalf("expected configured relays preserved across Air-Gap toggle, got %d", len(gw.Relays()))
+	}
+
+	cancel()
+	<-done
 }

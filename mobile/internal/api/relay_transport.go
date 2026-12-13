@@ -13,7 +13,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
-func buildRelayTransport(cfg ClientConfig) (*relaytransport.Transport, string, error) {
+func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport, string, error) {
 	pubRaw := strings.TrimSpace(cfg.HostPublicKey)
 	allRelays := mergeRelayURLs(cfg.RelayURL, cfg.RelayURLs)
 	lanNoise, tsNoise := splitNoiseDirectURLs(cfg.LANNoiseURLs)
@@ -30,15 +30,57 @@ func buildRelayTransport(cfg ClientConfig) (*relaytransport.Transport, string, e
 		return nil, "", fmt.Errorf("api: invalid phone private key: %w", err)
 	}
 	tr, err := relaytransport.NewTransport(relaytransport.TransportConfig{
-		HostPublicKey:      hostPub,
-		PhoneKey:           phoneKey,
-		LANEndpoints:       lanNoise,
-		TailscaleEndpoints: tsNoise,
-		RelayEndpoints:     allRelays,
-		RelaySPKIPins:      cfg.RelaySPKIPins,
-		PreferredRoute:     cfg.PreferredRoute,
-		OnWelcome:          cfg.OnRelayWelcome,
-		OnApproved:         cfg.OnRelayApproved,
+		HostPublicKey:         hostPub,
+		PhoneKey:              phoneKey,
+		LANEndpoints:          lanNoise,
+		TailscaleEndpoints:    tsNoise,
+		RelayEndpoints:        allRelays,
+		RelaySPKIPins:         cfg.RelaySPKIPins,
+		RelayStaticPublicKeys: cfg.RelayStaticPublicKeys,
+		PreferredRoute:        cfg.PreferredRoute,
+		OnRouteChanged: func(tier, endpoint string) {
+			if c != nil {
+				c.mu.Lock()
+				if c.useRelayTransportLocked() {
+					c.activeEndpoint = endpoint
+				}
+				cb := c.onRouteChanged
+				c.mu.Unlock()
+				if cb != nil {
+					cb(tier, endpoint)
+				}
+			}
+		},
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			if c != nil {
+				c.mu.Lock()
+				evCopy := ev
+				c.lastRouteEvent = &evCopy
+				c.routeUpdatedAt = ev.Timestamp
+				if ev.RTTMs > 0 {
+					c.lastRTT = time.Duration(ev.RTTMs) * time.Millisecond
+				}
+				cb := c.onRouteEvent
+				c.mu.Unlock()
+				if cb != nil {
+					cb(ev)
+				}
+			}
+		},
+		OnRTTUpdated: func(rtt time.Duration) {
+			if c != nil {
+				c.mu.Lock()
+				c.lastRTT = rtt
+				c.routeUpdatedAt = time.Now().UTC()
+				cb := c.onRTTUpdated
+				c.mu.Unlock()
+				if cb != nil {
+					cb(rtt)
+				}
+			}
+		},
+		OnWelcome:  cfg.OnRelayWelcome,
+		OnApproved: cfg.OnRelayApproved,
 	})
 	if err != nil {
 		return nil, "", err
@@ -191,6 +233,167 @@ func (c *Client) RelayPendingCode() string {
 		return ""
 	}
 	return tr.PendingCode()
+}
+
+// RouteDiagnostics returns a unified 3-tier route diagnostic snapshot across
+// Noise_XK Relay, Tailscale, and LAN transports.
+func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
+	c.mu.RLock()
+	useRelay := c.useRelayTransportLocked()
+	relayTr := c.relayTransport
+	via := c.activeVia
+	ep := c.activeEndpoint
+	base := c.baseURL
+	pref := c.preferredRoute
+	lastRTT := c.lastRTT
+	lastEv := c.lastRouteEvent
+	upgrades := c.upgradeCount
+	downgrades := c.downgradeCount
+	updatedAt := c.routeUpdatedAt
+	tlsPinned := strings.TrimSpace(c.tlsFingerprint) != ""
+	c.mu.RUnlock()
+
+	if useRelay && relayTr != nil {
+		diag := relayTr.Diagnostics()
+		if diag.RTTMs <= 0 && lastRTT > 0 {
+			diag.RTTMs = lastRTT.Milliseconds()
+		}
+		if diag.ActiveTier == "" {
+			diag.ActiveTier = relaytransport.RouteRelay
+		}
+		if diag.ActiveEndpoint == "" && ep != "" {
+			diag.ActiveEndpoint = ep
+			if diag.ActiveTier == relaytransport.RouteRelay {
+				diag.RelayHost = relaytransport.ExtractEndpointHost(ep)
+			}
+		}
+		return diag
+	}
+
+	if ep == "" {
+		ep = base
+	}
+	tier := relaytransport.RouteLAN
+	switch via {
+	case "fallback", "tailscale":
+		tier = relaytransport.RouteTailscale
+	case "relay":
+		tier = relaytransport.RouteRelay
+	}
+	encrypted := strings.HasPrefix(strings.ToLower(ep), "https://") || strings.HasPrefix(strings.ToLower(ep), "wss://")
+	diag := relaytransport.RouteDiagnostics{
+		ActiveTier:        tier,
+		ActiveEndpoint:    ep,
+		PreferredRoute:    pref,
+		EndToEndEncrypted: encrypted,
+		SPKIPinned:        encrypted && tlsPinned,
+		RTTMs:             lastRTT.Milliseconds(),
+		UpgradeCount:      upgrades,
+		DowngradeCount:    downgrades,
+		UpdatedAt:         updatedAt,
+	}
+	if diag.SPKIPinned {
+		diag.SPKIPinCount = 1
+	}
+	if tier == relaytransport.RouteRelay && ep != "" {
+		diag.RelayHost = relaytransport.ExtractEndpointHost(ep)
+	}
+	if lastEv != nil {
+		ev := *lastEv
+		diag.LastTransition = &ev
+	}
+	return diag
+}
+
+// TryLANUpgrade probes Tier-1 LAN when the client is currently operating on
+// Tailscale or Relay in Auto mode, upgrading seamlessly without disturbing the
+// active session if LAN is still unreachable.
+func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteDiagnostics, error) {
+	c.mu.RLock()
+	primary := c.primaryURL
+	mode := c.mode
+	pref := c.preferredRoute
+	via := c.activeVia
+	prevEp := c.activeEndpoint
+	relayTr := c.relayTransport
+	onRouteChanged := c.onRouteChanged
+	onRouteEvent := c.onRouteEvent
+	c.mu.RUnlock()
+
+	if pref != relaytransport.RouteAuto {
+		return false, c.RouteDiagnostics(), nil
+	}
+	if mode == AuthModeRelay && primary == "" {
+		if relayTr == nil {
+			return false, c.RouteDiagnostics(), errors.New("api: relay transport is not configured")
+		}
+		upgraded, diag, err := relayTr.TryLANUpgrade(ctx)
+		if upgraded {
+			c.mu.Lock()
+			c.activeVia = "relay"
+			c.activeEndpoint = diag.ActiveEndpoint
+			if diag.RTTMs > 0 {
+				c.lastRTT = time.Duration(diag.RTTMs) * time.Millisecond
+			}
+			c.mu.Unlock()
+		}
+		return upgraded, diag, err
+	}
+
+	if primary == "" || c.ActiveRouteTier() == relaytransport.RouteLAN {
+		return false, c.RouteDiagnostics(), nil
+	}
+	prevTier := c.ActiveRouteTier()
+	probePath := "/companion/v1/info"
+	if mode == AuthModeDirect {
+		probePath = "/v0/session"
+	}
+	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
+	req, err := c.buildRequest(ctx, http.MethodGet, primary+probePath, nil, nil)
+	if err != nil {
+		return false, c.RouteDiagnostics(), err
+	}
+	start := time.Now()
+	resp, err := directHTTP.Do(req)
+	if err != nil {
+		return false, c.RouteDiagnostics(), err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode >= 500 {
+		return false, c.RouteDiagnostics(), fmt.Errorf("probe status %d", resp.StatusCode)
+	}
+	rtt := time.Since(start)
+	now := time.Now().UTC()
+	ev := relaytransport.RouteEvent{
+		Kind:         relaytransport.RouteTransitionUpgrade,
+		FromTier:     prevTier,
+		ToTier:       relaytransport.RouteLAN,
+		FromEndpoint: prevEp,
+		ToEndpoint:   primary,
+		RTTMs:        rtt.Milliseconds(),
+		SPKIPinned:   strings.HasPrefix(strings.ToLower(primary), "https://") && strings.TrimSpace(c.tlsFingerprint) != "",
+		Reason:       "try_lan_upgrade",
+		Timestamp:    now,
+	}
+	c.mu.Lock()
+	c.baseURL = primary
+	c.activeVia = "primary"
+	c.activeEndpoint = primary
+	c.lastRTT = rtt
+	c.upgradeCount++
+	c.routeUpdatedAt = now
+	evCopy := ev
+	c.lastRouteEvent = &evCopy
+	c.mu.Unlock()
+
+	if via != "primary" && onRouteChanged != nil {
+		onRouteChanged("primary", primary)
+	}
+	if onRouteEvent != nil {
+		onRouteEvent(ev)
+	}
+	return true, c.RouteDiagnostics(), nil
 }
 
 // SetPreferredRoute updates the 3-tier route preference ("auto", "lan",

@@ -217,6 +217,12 @@ export function createAppRoutes(
     {
       ErrorBoundary: FullPageRouteErrorSurface,
       HydrateFallback: InitialAppLoading,
+      path: "/remote",
+      lazy: lazySecondaryRoute("remote-relay"),
+    },
+    {
+      ErrorBoundary: FullPageRouteErrorSurface,
+      HydrateFallback: InitialAppLoading,
       lazy: lazySecondaryRoute("oauth-complete"),
       path: OAUTH_COMPLETE_PATH,
     },
@@ -1034,6 +1040,7 @@ function createSettingsRoute(): RouteObject {
       { index: true, loader: openGeneral },
       { lazy: lazySettingsRoute("general"), path: "general" },
       { lazy: lazySettingsRoute("data"), path: "data" },
+      { lazy: lazySettingsRoute("companion"), path: "companion" },
       { lazy: lazySettingsRoute("my-rules-review"), path: "my-rules/review" },
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
       { lazy: lazySettingsRoute("skills"), path: "skills" },
@@ -1073,6 +1080,7 @@ function createSettingsRoute(): RouteObject {
       { loader: openGeneral, path: "ambient-recall" },
       // Legacy settings URL redirects to the top-level Briefing workspace.
       { loader: openBriefing, path: "voice-companion" },
+      { lazy: lazySettingsRoute("modules"), path: "modules" },
       { lazy: lazySettingsRoute("labs"), path: "labs" },
       { lazy: lazySettingsRoute("about"), path: "about" },
       { loader: openGeneral, path: "account" },

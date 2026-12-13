@@ -844,4 +844,117 @@ describe("WikiGardenExportDialog", () => {
     expect(snapshotsTab).toHaveAttribute("aria-selected", "true");
     expect(snapshotsTab).toHaveFocus();
   });
+
+  it("publishes hosted Public Garden to Companion and reuses 422 secret scan blocking alert", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let blockHosted = true;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      () => ({
+        items: [
+          {
+            page_key: "topics/hybrid-search.md",
+            document_id: "doc_topic_1",
+            slug: "hybrid-search",
+            title: "Hybrid Search ADR",
+            collection: "topics",
+            eligible: true,
+            publish_approved: true,
+            frontmatter_publish: false,
+            allowlisted: true,
+            updated_at: "2026-12-09T08:00:00Z",
+          },
+        ],
+      }),
+    );
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      () => ({ items: [] }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/gardens/publish",
+      () => {
+        if (blockHosted) {
+          return new Response(
+            JSON.stringify({
+              code: "GARDEN_SECRET_SCAN_BLOCKED",
+              message: "Public Garden publish blocked due to secret findings.",
+              findings: [
+                {
+                  file: "topics/hybrid-search.md",
+                  line: 9,
+                  column: 4,
+                  rule: "openai_api_key",
+                  severity: "critical",
+                  masked_location:
+                    "topics/hybrid-search.md:9:4 [redacted 42 chars]",
+                },
+              ],
+            }),
+            {
+              status: 422,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return {
+          slug: "hybrid-garden",
+          title: "Hybrid Garden",
+          local_only: false,
+          public_url: "https://garden.companion.example/hybrid-garden",
+          page_count: 1,
+          bundle_sha256: "a".repeat(64),
+          csp_policy: "default-src 'none'; style-src 'unsafe-inline'",
+          published_at: "2026-12-13T12:00:00Z",
+          files: [],
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiGardenExportDialog
+            initialSection="snapshots"
+            onClose={vi.fn()}
+            tenantId="tenant_1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Pages included in next snapshot (1)");
+    const hostedButton = screen.getByRole("button", {
+      name: "Publish hosted to Companion",
+    });
+
+    // 1. HTTP 422 GARDEN_SECRET_SCAN_BLOCKED reuses GardenBlockedAlertCard.
+    fireEvent.click(hostedButton);
+    await screen.findByText("Export blocked: potential secrets detected");
+    expect(
+      screen.getByText("topics/hybrid-search.md:9:4 [redacted 42 chars]"),
+    ).toBeTruthy();
+
+    // 2. Clean hosted publish shows live URL and Settings › Companion link.
+    blockHosted = false;
+    fireEvent.click(hostedButton);
+    await screen.findByText("Hosted Public Garden published");
+    expect(
+      screen.getByText("https://garden.companion.example/hybrid-garden"),
+    ).toBeTruthy();
+    expect(
+      screen
+        .getByRole("link", { name: "Manage in Settings › Companion" })
+        .getAttribute("href"),
+    ).toBe("/t/tenant_1/settings/companion");
+  });
 });

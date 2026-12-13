@@ -474,6 +474,9 @@ func (d *demoState) fillCore(dto *CoreScopeDTO) {
 	dto.ActiveVia = "lan"
 	dto.ActiveRouteTier = "lan"
 	dto.ActiveEndpoint = d.host.PrimaryURL
+	dto.SPKIPinned = true
+	demoDiag := demoRouteDiagnostics()
+	dto.RouteDiagnostics = &demoDiag
 	dto.TenantID = demoTenantID
 	dto.NeedsYouAvailable = true
 	dto.PendingDecisionCnt = len(d.pendingDecisions)

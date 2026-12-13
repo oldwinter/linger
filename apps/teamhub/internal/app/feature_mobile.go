@@ -12,6 +12,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // registerMobile builds the Paired Phones store and, when the deployment has a
@@ -40,7 +41,7 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		VoiceBridgeToken: a.cfg.NodeServicesInternalToken,
 		ActivityLedger:   &a.activity.ledger,
 		AirGapped: func() bool {
-			return a.isCompanionAirGapped(context.Background())
+			return airgap.Enabled() || a.isCompanionAirGapped(context.Background())
 		},
 	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.handler.ServeHTTP(w, r)

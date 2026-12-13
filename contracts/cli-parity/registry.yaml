@@ -877,6 +877,34 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Only a Human can approve sending a pending search or change the local confirmation preference.
+  - method: GET
+    path: /v0/local/airgap
+    operation_id: getLocalAirgapStatus
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local loopback-only Air-Gapped Mode status for this computer.
+  - method: PUT
+    path: /v0/local/airgap
+    operation_id: setLocalAirgapStatus
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Only the local Human or local CLI may toggle Air-Gapped Mode on this device.
+  - method: GET
+    path: /v0/local/runtime-modules
+    operation_id: getLocalRuntimeModules
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local loopback-only Core Modules runtime pause state for this computer.
+  - method: PUT
+    path: /v0/local/runtime-modules
+    operation_id: setLocalRuntimeModules
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Only the local Human may pause or resume local Core Modules on this computer.
   - method: POST
     path: /v0/local/session
     operation_id: createLocalSession

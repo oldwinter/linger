@@ -6,6 +6,7 @@ import {
   BubbleChatIcon,
   Building03Icon,
   Clock01Icon,
+  CloudIcon,
   DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
@@ -17,6 +18,7 @@ import {
   SparklesIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
+import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import { useQuery } from "@tanstack/react-query";
 import {
   Suspense,
@@ -34,6 +36,7 @@ import {
   useSecondaryNavigationWidth,
   useSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import {
   canViewEnterpriseConsole,
   enterpriseStatusQueryOptions,
@@ -79,6 +82,7 @@ function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
 const ROUTES_WITH_OWN_MAIN = new Set([
   "general",
   "data",
+  "companion",
   "computers",
   "phones",
   "channels",
@@ -86,6 +90,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "voice",
   "services",
   "recovery",
+  "modules",
   "labs",
 ]);
 
@@ -183,8 +188,10 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
+  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
+    enabled: companionMeshEnabled,
     retry: false,
   });
   const localHealthSummary = useQuery({
@@ -287,6 +294,16 @@ export function SettingsLayout() {
                     icon={<Icon icon={Clock01Icon} size={14} />}
                     label={t(settingsMessages.recovery)}
                     to="recovery"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Layers01Icon} size={14} />}
+                    label={t(settingsMessages.modules)}
+                    to="modules"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={CloudIcon} size={14} />}
+                    label={t(settingsMessages.companion)}
+                    to="companion"
                   />
                 </div>
 

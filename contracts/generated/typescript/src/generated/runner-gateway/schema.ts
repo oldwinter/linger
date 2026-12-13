@@ -11518,6 +11518,7 @@ export const runnerGatewayEnvelopeSchema = {
             "model_not_offered",
             "local_model_unavailable",
             "model_gateway_unavailable",
+            "airgap_cloud_model_blocked",
             "context_too_long",
             "model_service_error",
             "timeout",

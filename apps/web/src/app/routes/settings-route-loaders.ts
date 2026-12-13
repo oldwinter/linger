@@ -4,6 +4,7 @@ export type SettingsRouteKey =
   | "layout"
   | "general"
   | "data"
+  | "companion"
   | "my-rules-review"
   | "my-rules"
   | "skills"
@@ -20,6 +21,7 @@ export type SettingsRouteKey =
   | "system"
   | "privacy-router"
   | "enterprise"
+  | "modules"
   | "labs"
   | "about";
 
@@ -42,6 +44,12 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/settings/data-migration-settings-page")
         ).DataMigrationSettingsPage,
+      };
+    case "companion":
+      return {
+        Component: (
+          await import("@/features/companion/companion-settings-page")
+        ).CompanionSettingsPage,
       };
     case "my-rules-review":
       return {
@@ -128,6 +136,12 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/enterprise/enterprise-settings-page")
         ).EnterpriseSettingsPage,
+      };
+    case "modules":
+      return {
+        Component: (
+          await import("@/features/core-modules/core-modules-settings-page")
+        ).CoreModulesSettingsPage,
       };
     case "labs":
       return {

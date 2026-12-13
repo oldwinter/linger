@@ -43,6 +43,7 @@ func (a *App) registerExternalChannels(cfg config.Config) error {
 		Ingest:           a.externalChannels.IngestInbound,
 		Routes:           a.externalChannels.ListActiveRelayRoutes,
 		Logger:           a.logger,
+		ActivityLedger:   &a.activity.ledger,
 	})
 	if err != nil {
 		return fmt.Errorf("configure external channel relay tunnel: %w", err)

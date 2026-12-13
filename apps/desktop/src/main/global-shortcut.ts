@@ -100,9 +100,13 @@ export class GlobalShortcutModule implements Module {
     conflict: false,
   };
   #quickAskReasoningEffort = DEFAULT_QUICK_ASK_REASONING_EFFORT;
+  #moduleSuspended = false;
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
+    );
     const saved = ctx.config.get().shortcuts;
     this.#quickNote.enabled = saved?.quickNoteEnabled ?? true;
     const noteCandidate = saved?.quickNoteAccelerator;
@@ -129,6 +133,21 @@ export class GlobalShortcutModule implements Module {
 
   async stop(): Promise<void> {
     this.#unregisterAll();
+  }
+
+  setModuleSuspended(suspended: boolean): void {
+    if (this.#moduleSuspended === suspended) return;
+    this.#moduleSuspended = suspended;
+    if (suspended) {
+      this.#unregisterAll();
+    } else {
+      this.#applyRegistrations();
+    }
+    this.#ctx?.bus.emit("shortcuts.changed");
+  }
+
+  isModuleSuspended(): boolean {
+    return this.#moduleSuspended;
   }
 
   state(): DesktopQuickNoteShortcutState {
@@ -218,6 +237,7 @@ export class GlobalShortcutModule implements Module {
 
   #applyRegistrations(): void {
     this.#unregisterAll();
+    if (this.#moduleSuspended) return;
     this.#quickNote.conflict = false;
     this.#quickPanel.conflict = false;
     if (headlessDisplay() || !this.#ctx) return;

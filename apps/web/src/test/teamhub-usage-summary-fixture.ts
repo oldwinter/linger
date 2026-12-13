@@ -36,6 +36,35 @@ export function installUsageTelemetrySeedRoutes(
   server: TeamHubTestServer,
 ): void {
   server
+    .on("GET", "/v0/local/airgap", () => ({
+      enabled: false,
+      blocked_count: 0,
+      enforcement: {
+        teamhub: "inactive",
+        node_services: "inactive",
+      },
+    }))
+    .on("PUT", "/v0/local/airgap", ({ body }) => {
+      const enabled = Boolean((body as { enabled?: boolean } | null)?.enabled);
+      return {
+        enabled,
+        blocked_count: 0,
+        enforcement: {
+          teamhub: enabled ? "active" : "inactive",
+          node_services: enabled ? "active" : "inactive",
+        },
+      };
+    })
+    .on("GET", "/v0/local/runtime-modules", () => ({
+      disabled_ids: [],
+    }))
+    .on("PUT", "/v0/local/runtime-modules", ({ body }) => ({
+      disabled_ids: Array.isArray(
+        (body as { disabled_ids?: unknown[] } | null)?.disabled_ids,
+      )
+        ? (body as { disabled_ids: string[] }).disabled_ids
+        : [],
+    }))
     .on("GET", "/v0/local/network-activity", () => ({
       events: [],
       pending: [],

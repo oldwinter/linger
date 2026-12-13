@@ -34,6 +34,8 @@ export interface Module {
 
 // In-process events between modules. Payloads never carry credentials.
 export interface BusEvents {
+  "airgap.changed": [];
+  "core-modules.changed": [];
   "computer.changed": [computerId: string | undefined];
   "computer.connection": [state: string];
   // Why the Computer service keeps exiting at start, or undefined once it ran.

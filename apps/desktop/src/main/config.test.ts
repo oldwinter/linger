@@ -61,6 +61,8 @@ describe("ConfigStore", () => {
       autoDownloadUpdates: true,
       autoInstallUpdatesWhenIdle: true,
       imessage: { enabled: false, handles: [], automationAsked: false },
+      airgap: { enabled: false },
+      coreModules: { disabledIds: [] },
     });
     expect(fs.existsSync(file)).toBe(false);
 
@@ -112,6 +114,8 @@ describe("ConfigStore", () => {
         autoDownloadUpdates: true,
         autoInstallUpdatesWhenIdle: true,
         imessage: { enabled: false, handles: [], automationAsked: false },
+        airgap: { enabled: false },
+        coreModules: { disabledIds: [] },
       });
       expect(fs.readFileSync(file, "utf8")).toBe(damaged);
     },

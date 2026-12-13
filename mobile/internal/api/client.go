@@ -224,24 +224,27 @@ func (e *APIError) IsConflict() bool {
 
 // ClientConfig configures a unified Linger Mobile API client.
 type ClientConfig struct {
-	BaseURL         string
-	FallbackURL     string
-	RelayURL        string
-	RelayURLs       []string
-	RelaySPKIPins   map[string][]string
-	LANNoiseURLs    []string
-	HostPublicKey   string
-	PhonePrivateKey []byte
-	PreferredRoute  string
-	Mode            AuthMode
-	Token           string
-	TLSFingerprint  string
-	AllowPlainHTTP  bool
-	Timeout         time.Duration
-	OnTokenChanged  func(newToken string)
-	OnRouteChanged  func(via, endpoint string)
-	OnRelayWelcome  func(relaytransport.WelcomePayload)
-	OnRelayApproved func()
+	BaseURL               string
+	FallbackURL           string
+	RelayURL              string
+	RelayURLs             []string
+	RelaySPKIPins         map[string][]string
+	RelayStaticPublicKeys map[string]string
+	LANNoiseURLs          []string
+	HostPublicKey         string
+	PhonePrivateKey       []byte
+	PreferredRoute        string
+	Mode                  AuthMode
+	Token                 string
+	TLSFingerprint        string
+	AllowPlainHTTP        bool
+	Timeout               time.Duration
+	OnTokenChanged        func(newToken string)
+	OnRouteChanged        func(via, endpoint string)
+	OnRouteEvent          func(relaytransport.RouteEvent)
+	OnRTTUpdated          func(time.Duration)
+	OnRelayWelcome        func(relaytransport.WelcomePayload)
+	OnRelayApproved       func()
 }
 
 // Client is a thread-safe HTTP/SSE client for Companion Gateway, Direct TeamHub,
@@ -261,7 +264,13 @@ type Client struct {
 	allowPlainHTTP bool
 	onTokenChanged func(string)
 	onRouteChanged func(via, endpoint string)
+	onRouteEvent   func(relaytransport.RouteEvent)
+	onRTTUpdated   func(time.Duration)
 	lastRTT        time.Duration
+	lastRouteEvent *relaytransport.RouteEvent
+	upgradeCount   int
+	downgradeCount int
+	routeUpdatedAt time.Time
 
 	transport      *http.Transport
 	relayTransport *relaytransport.Transport
@@ -335,19 +344,32 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		}
 	}
 
-	relayTr, relayPrimaryURL, err := buildRelayTransport(cfg)
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	transport := newPinnedTransport(cfg.TLSFingerprint)
+
+	c := &Client{
+		primaryURL:     primary,
+		fallbackURL:    fallback,
+		preferredRoute: relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
+		token:          cfg.Token,
+		tlsFingerprint: cfg.TLSFingerprint,
+		allowPlainHTTP: cfg.AllowPlainHTTP,
+		onTokenChanged: cfg.OnTokenChanged,
+		onRouteChanged: cfg.OnRouteChanged,
+		onRouteEvent:   cfg.OnRouteEvent,
+		onRTTUpdated:   cfg.OnRTTUpdated,
+		transport:      transport,
+	}
+	relayTr, relayPrimaryURL, err := buildRelayTransport(cfg, c)
 	if err != nil {
 		return nil, err
 	}
 	if primary == "" && relayTr == nil {
 		return nil, errors.New("api: base URL is required")
 	}
-
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 20 * time.Second
-	}
-	transport := newPinnedTransport(cfg.TLSFingerprint)
 
 	mode := cfg.Mode
 	if mode == "" {
@@ -368,23 +390,12 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		activeEndpoint = relayPrimaryURL
 	}
 
-	c := &Client{
-		baseURL:        baseURL,
-		primaryURL:     primary,
-		fallbackURL:    fallback,
-		relayURL:       relayPrimaryURL,
-		preferredRoute: relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
-		activeVia:      activeVia,
-		activeEndpoint: activeEndpoint,
-		mode:           mode,
-		token:          cfg.Token,
-		tlsFingerprint: cfg.TLSFingerprint,
-		allowPlainHTTP: cfg.AllowPlainHTTP,
-		onTokenChanged: cfg.OnTokenChanged,
-		onRouteChanged: cfg.OnRouteChanged,
-		transport:      transport,
-		relayTransport: relayTr,
-	}
+	c.baseURL = baseURL
+	c.relayURL = relayPrimaryURL
+	c.activeVia = activeVia
+	c.activeEndpoint = activeEndpoint
+	c.mode = mode
+	c.relayTransport = relayTr
 	rt := &clientRoundTripper{client: c}
 	c.http = &http.Client{Transport: rt, Timeout: timeout, CheckRedirect: disallowRedirects}
 	c.sseHTTP = &http.Client{Transport: rt, CheckRedirect: disallowRedirects}

@@ -1,6 +1,12 @@
+import { Alert02Icon } from "@hugeicons/core-free-icons";
+import LockIcon from "@hugeicons/core-free-icons/LockIcon";
+import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
 import { useState } from "react";
 import { useLocation } from "react-router";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { useAirgap } from "@/features/airgap/airgap-context";
+import { airgapMessages } from "@/features/airgap/airgap.messages";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { formatLocale } from "@/i18n/language";
@@ -47,9 +53,22 @@ function Detail({ event: e }: { event: ActivityEvent }) {
               {t(label(e.boundary))}
             </span>
           </span>
-          {e.state === "blocked" ? t(m.noSend) : <Transfer {...totals([e])} />}
+          {e.reason === "blocked_by_airgap" ? (
+            <span className="font-medium text-[var(--app-status-warning-text)]">
+              {t(airgapMessages.reasonBlockedByAirgap)}
+            </span>
+          ) : e.state === "blocked" ? (
+            t(m.noSend)
+          ) : (
+            <Transfer {...totals([e])} />
+          )}
         </span>
       </summary>
+      {e.reason === "blocked_by_airgap" && (
+        <p className="px-2 pb-2 text-[var(--app-status-warning-text)]">
+          {t(airgapMessages.reasonBlockedByAirgap)}
+        </p>
+      )}
       {e.boundary === "proxy" && <p className="p-2">{t(m.proxyHint)}</p>}
       {e.boundary === "unknown" && <p className="p-2">{t(m.noPeer)}</p>}
       <dl className="grid grid-cols-2 gap-3 rounded-lg bg-muted/40 p-3 sm:grid-cols-4">
@@ -62,11 +81,13 @@ function Detail({ event: e }: { event: ActivityEvent }) {
           [t(m.received), byteLabel(e.received)],
           [
             t(m.evidence),
-            e.state === "blocked"
-              ? t(m.noSend)
-              : e.estimated
-                ? t(m.estimate)
-                : t(m.measured),
+            e.reason === "blocked_by_airgap"
+              ? t(airgapMessages.reasonBlockedByAirgap)
+              : e.state === "blocked"
+                ? t(m.noSend)
+                : e.estimated
+                  ? t(m.estimate)
+                  : t(m.measured),
           ],
           [t(m.turn), e.turn ? t(m.run, { id: e.turn.slice(-8) }) : "—"],
         ].map(([key, value]) => (
@@ -87,6 +108,7 @@ export default function NetworkActivityPanel({
   tenantId: string;
 }) {
   const t = useT();
+  const airgap = useAirgap();
   const activity = useActivity(client, tenantId);
   const { query, control, local } = activity;
   const live = query.data;
@@ -147,6 +169,73 @@ export default function NetworkActivityPanel({
           {t(!local ? m.remote : live?.interrupted ? m.interrupted : m.partial)}
         </span>
       </div>
+      {airgap.available ? (
+        <div
+          className={
+            airgap.enabled
+              ? "rounded-xl border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] p-3.5"
+              : "rounded-xl border border-border bg-card p-3.5"
+          }
+          data-testid="network-airgap-strip"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <span
+                className={
+                  airgap.enabled
+                    ? "mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--app-status-success-border)] bg-background/70 text-[var(--app-status-success-text)]"
+                    : "mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/60 text-muted-foreground"
+                }
+              >
+                <Icon
+                  icon={airgap.enabled ? LockIcon : Shield01Icon}
+                  size={16}
+                />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-foreground">
+                  {t(airgapMessages.networkStripTitle)}
+                </p>
+                <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                  {airgap.enabled
+                    ? t(airgapMessages.networkStripOnSummary, {
+                        count: airgap.blockedCount,
+                      })
+                    : t(airgapMessages.networkStripOffSummary)}
+                </p>
+              </div>
+            </div>
+            <Button
+              data-testid="network-airgap-toggle"
+              disabled={airgap.busy}
+              onClick={() => void airgap.toggle("network-panel")}
+              size="compact"
+              tone={airgap.enabled ? "secondary" : "primary"}
+            >
+              {airgap.busy
+                ? t(airgapMessages.toggleBusy)
+                : airgap.enabled
+                  ? t(airgapMessages.toggleDisable)
+                  : t(airgapMessages.toggleEnable)}
+            </Button>
+          </div>
+          {airgap.hasUnreachableProcess ? (
+            <div
+              className="mt-2.5 flex items-start gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-2.5 py-2 text-[11px] leading-4 text-[var(--app-status-warning-text)]"
+              role="alert"
+            >
+              <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={13} />
+              <span>{t(airgapMessages.unreachableWarning)}</span>
+            </div>
+          ) : null}
+          <p className="mt-2.5 border-t border-border/60 pt-2 text-[11px] leading-4 text-muted-foreground">
+            <span className="font-medium text-foreground/90">
+              {t(airgapMessages.boundaryOutsideLabel)}:
+            </span>{" "}
+            {t(airgapMessages.boundaryOutsideBody)}
+          </p>
+        </div>
+      ) : null}
       {server?.pending.map((e) => (
         <Approval key={e.id} activity={activity} request={e} />
       ))}

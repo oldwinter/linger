@@ -554,6 +554,9 @@ export class WindowManagerModule implements Module {
   hasVoiceWindow(): boolean {
     return Boolean(this.#voiceWindow && !this.#voiceWindow.child.isDestroyed());
   }
+  closeFloatingVoiceWindow(): void {
+    this.#voiceWindow?.close();
+  }
 
   // Delivers an in-app navigation intent to the SPA, queueing it until the
   // configured server document finishes loading during cold start or recovery.
@@ -1009,9 +1012,8 @@ export class WindowManagerModule implements Module {
       if (cleanedUp) return;
       cleanedUp = true;
       clearLayoutTimers();
-      if (!window.isDestroyed()) {
+      if (!window.isDestroyed())
         window.contentView.off?.("bounds-changed", layout);
-      }
       this.#voiceWindow?.close();
       this.#previews.closeAll();
       if (titlebar && !titlebar.webContents.isDestroyed())

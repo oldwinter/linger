@@ -1,5 +1,6 @@
 import type { Translate } from "../i18n/language.js";
 import type {
+  CoreModuleId,
   DeferredBackgroundUpgradeState,
   DesktopInterfaceMode,
   UpdateScope,
@@ -48,6 +49,7 @@ export type TrayMenuIconName =
   | "privacy-alert"
   | "local-model-checkup"
   | "local-model-checkup-alert"
+  | "airgap"
   | "terminal"
   | "devices"
   | "pinned-cards"
@@ -84,6 +86,7 @@ export type TrayAction =
   | "open-terminal-workspace"
   | "open-network-activity"
   | "open-local-model-checkup"
+  | "toggle-airgap"
   | "open-pinned-cards"
   | "close-all-pinned-cards"
   | "quick-panel"
@@ -178,6 +181,11 @@ export interface TrayMenuState {
   // Active account interface mode synced from the main window; null when the
   // main window is unloaded or signed out so other accounts are never mutated.
   readonly interfaceMode?: DesktopInterfaceMode | null;
+  // Pure Local Air-Gapped Mode state and blocked attempt count.
+  readonly airgapEnabled?: boolean;
+  readonly airgapBlockedCount?: number;
+  // Built-in Core Modules currently turned off in Settings > Modules.
+  readonly disabledCoreModules?: readonly CoreModuleId[];
 }
 
 export interface TrayCounts {
@@ -627,10 +635,31 @@ function terminalsMenuItem(
   };
 }
 
+function airgapModeItem(state: TrayMenuState, t: Translate): TrayMenuItem {
+  const enabled = Boolean(state.airgapEnabled);
+  const blocked = Math.max(0, Math.floor(state.airgapBlockedCount ?? 0));
+  return {
+    kind: "action",
+    action: "toggle-airgap",
+    icon: "airgap",
+    label: t(m.airgapMode),
+    checked: enabled,
+    ...(enabled
+      ? {
+          sublabel:
+            blocked > 0
+              ? t(m.airgapSublabelBlocked, { count: blocked })
+              : t(m.airgapSublabelActive),
+        }
+      : {}),
+  };
+}
+
 function devicesAndToolsSubmenu(
   state: TrayMenuState,
   anotherMeName: string | undefined,
   elevateConnectionAction: boolean,
+  disabled: ReadonlySet<CoreModuleId>,
   t: Translate,
 ): TrayMenuItem {
   const pinnedCount = Math.max(0, Math.floor(state.pinnedCardCount ?? 0));
@@ -650,14 +679,18 @@ function devicesAndToolsSubmenu(
           },
         ]
       : []),
-    {
-      kind: "action",
-      action: "quick-dispatch",
-      icon: "quick-dispatch",
-      label: anotherMeName
-        ? t(m.quickDispatchNamed, { name: anotherMeName })
-        : t(m.quickDispatchDefault),
-    },
+    ...(!disabled.has("quick-capture")
+      ? [
+          {
+            kind: "action" as const,
+            action: "quick-dispatch" as const,
+            icon: "quick-dispatch" as const,
+            label: anotherMeName
+              ? t(m.quickDispatchNamed, { name: anotherMeName })
+              : t(m.quickDispatchDefault),
+          },
+        ]
+      : []),
     { kind: "separator" },
     {
       kind: "action",
@@ -665,12 +698,16 @@ function devicesAndToolsSubmenu(
       label: t(m.preventSleep),
       checked: state.preventSleep,
     },
-    {
-      kind: "action",
-      action: "mobile-companion",
-      icon: "mobile-companion",
-      label: t(m.mobileCompanion),
-    },
+    ...(!disabled.has("companion-mesh")
+      ? [
+          {
+            kind: "action" as const,
+            action: "mobile-companion" as const,
+            icon: "mobile-companion" as const,
+            label: t(m.mobileCompanion),
+          },
+        ]
+      : []),
     ...(!elevateConnectionAction
       ? [
           {
@@ -681,7 +718,8 @@ function devicesAndToolsSubmenu(
           },
         ]
       : []),
-    ...(state.hudIslandVisible || state.hudIslandCustomPosition
+    ...(!disabled.has("hud-island") &&
+    (state.hudIslandVisible || state.hudIslandCustomPosition)
       ? [
           {
             kind: "action" as const,
@@ -734,6 +772,9 @@ export const trayMenu = (
 ): TrayMenuItem[] => {
   const isMac = (state.platform ?? process.platform) === "darwin";
   const now = state.now ?? Date.now();
+  const disabledModules = new Set<CoreModuleId>(
+    state.disabledCoreModules ?? [],
+  );
   const counts = resolveTrayCounts(state.status, state.activity);
   const anotherMeName = resolveAnotherMeName(state.activity);
   const needsConnectionAttention =
@@ -841,47 +882,68 @@ export const trayMenu = (
   // Group 2: Primary launch & quick capture.
   const group2: TrayMenuItem[] = [
     { kind: "action", action: "open", label: t(m.open) },
-    {
-      kind: "action",
-      action: "quick-panel",
-      icon: "quick-ask",
-      label: anotherMeName
-        ? t(m.quickAskNamed, { name: anotherMeName })
-        : t(m.quickAskDefault),
-      ...(state.quickPanelAccelerator
-        ? { accelerator: state.quickPanelAccelerator }
-        : {}),
-    },
-    {
-      kind: "action",
-      action: "quick-note",
-      icon: "quick-note",
-      label: t(m.newNote),
-      ...(state.quickNoteAccelerator
-        ? { accelerator: state.quickNoteAccelerator }
-        : {}),
-    },
+    ...(!disabledModules.has("quick-capture")
+      ? [
+          {
+            kind: "action" as const,
+            action: "quick-panel" as const,
+            icon: "quick-ask" as const,
+            label: anotherMeName
+              ? t(m.quickAskNamed, { name: anotherMeName })
+              : t(m.quickAskDefault),
+            ...(state.quickPanelAccelerator
+              ? { accelerator: state.quickPanelAccelerator }
+              : {}),
+          },
+          {
+            kind: "action" as const,
+            action: "quick-note" as const,
+            icon: "quick-note" as const,
+            label: t(m.newNote),
+            ...(state.quickNoteAccelerator
+              ? { accelerator: state.quickNoteAccelerator }
+              : {}),
+          },
+        ]
+      : []),
   ];
 
-  // Group 3: Desktop synergy, privacy, local model checkup, terminal workspace & devices submenu.
+  // Group 3: Desktop synergy, privacy, local model checkup, air-gapped lock, terminal workspace & devices submenu.
   const checkupItem = localModelCheckupItem(state, isMac, t);
   const group3: TrayMenuItem[] = [
-    {
-      kind: "action",
-      action: "toggle-hud-island",
-      label: t(m.hudIsland),
-      checked: Boolean(state.hudIslandVisible),
-    },
+    ...(!disabledModules.has("hud-island")
+      ? [
+          {
+            kind: "action" as const,
+            action: "toggle-hud-island" as const,
+            label: t(m.hudIsland),
+            checked: Boolean(state.hudIslandVisible),
+          },
+        ]
+      : []),
     privacyNetworkItem(state, isMac, t),
     ...(checkupItem ? [checkupItem] : []),
-    terminalsMenuItem(state, isMac, t),
-    {
-      kind: "action",
-      action: "pair-phone",
-      icon: "pair-phone",
-      label: t(m.pairPhone),
-    },
-    devicesAndToolsSubmenu(state, anotherMeName, needsConnectionAttention, t),
+    airgapModeItem(state, t),
+    ...(!disabledModules.has("terminal-workspace")
+      ? [terminalsMenuItem(state, isMac, t)]
+      : []),
+    ...(!disabledModules.has("companion-mesh")
+      ? [
+          {
+            kind: "action" as const,
+            action: "pair-phone" as const,
+            icon: "pair-phone" as const,
+            label: t(m.pairPhone),
+          },
+        ]
+      : []),
+    devicesAndToolsSubmenu(
+      state,
+      anotherMeName,
+      needsConnectionAttention,
+      disabledModules,
+      t,
+    ),
   ];
 
   // Group 4: App info, updates & settings (Raycast cadence).
