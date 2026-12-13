@@ -247,19 +247,12 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	requestDone := make(chan struct{})
-	go func() {
-		select {
-		case <-p.ctx.Done():
-			_ = request.Body.Close()
-		case <-requestDone:
-		}
-	}()
-	defer close(requestDone)
-	body, err := readBody(request)
+	body, err := readBodyWithContext(p.ctx, request)
 	if err != nil {
 		if errors.Is(err, errBodyLimit) {
 			writer.WriteHeader(http.StatusRequestEntityTooLarge)
+		} else if p.ctx.Err() != nil {
+			writer.WriteHeader(http.StatusServiceUnavailable)
 		} else {
 			writer.WriteHeader(http.StatusBadGateway)
 		}
@@ -299,6 +292,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 				return
 			}
 		}
+		if p.ctx.Err() != nil {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		upstream, err := http.NewRequestWithContext(upstreamCtx, request.Method, p.upstream.String(), bytes.NewReader(body))
 		if err != nil {
 			writer.WriteHeader(http.StatusBadGateway)
@@ -310,6 +307,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		upstream.Header.Set("X-Linger-Execution-Lease-Id", p.operation.ExecutionLeaseID)
 		response, err = p.client.Do(upstream)
 		if err != nil {
+			if p.ctx.Err() != nil {
+				writer.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			writer.WriteHeader(http.StatusBadGateway)
 			return
 		}
@@ -386,6 +387,33 @@ func (w sseResponseWriter) Write(content []byte) (int, error) {
 }
 
 var errBodyLimit = errors.New("Local MCP request body exceeds one MiB")
+
+func readBodyWithContext(ctx context.Context, request *http.Request) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if request.Method == http.MethodGet {
+		return nil, nil
+	}
+	bodyCloseDone := make(chan struct{})
+	stopBodyClose := context.AfterFunc(ctx, func() {
+		defer close(bodyCloseDone)
+		if request.Body != nil {
+			_ = request.Body.Close()
+		}
+	})
+	body, err := readBody(request)
+	if !stopBodyClose() {
+		<-bodyCloseDone
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
 
 func readBody(request *http.Request) ([]byte, error) {
 	if request.Method == http.MethodGet {
