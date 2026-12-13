@@ -68,8 +68,10 @@ export function CompanionRecoveryDialog({
     readonly text: string;
   } | null>(null);
   const [unlockInput, setUnlockInput] = useState("");
+  const [unlockVaultId, setUnlockVaultId] = useState("");
   const [unlockSuccess, setUnlockSuccess] = useState(false);
   const unlockInputId = useId();
+  const unlockVaultIdInputId = useId();
   const copyTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(
@@ -111,11 +113,20 @@ export function CompanionRecoveryDialog({
   });
 
   const unlockMutation = useMutation({
-    mutationFn: (mnemonic: string) =>
-      initializeCompanionRecoveryPhrase(client, tenantId, {
+    mutationFn: ({
+      mnemonic,
+      vaultId,
+    }: {
+      readonly mnemonic: string;
+      readonly vaultId: string;
+    }) => {
+      const trimmedVaultId = vaultId.trim();
+      return initializeCompanionRecoveryPhrase(client, tenantId, {
         action: "unlock",
         mnemonic: mnemonic.trim(),
-      }),
+        ...(trimmedVaultId ? { vault_id: trimmedVaultId } : {}),
+      });
+    },
     onSuccess: () => {
       setUnlockSuccess(true);
       void invalidateCompanionQueries(queryClient, tenantId);
@@ -217,7 +228,12 @@ export function CompanionRecoveryDialog({
             <Button
               disabled={unlockWordCount !== 24}
               loading={unlockMutation.isPending}
-              onClick={() => unlockMutation.mutate(unlockInput)}
+              onClick={() =>
+                unlockMutation.mutate({
+                  mnemonic: unlockInput,
+                  vaultId: unlockVaultId,
+                })
+              }
               tone="primary"
             >
               <Icon icon={Shield01Icon} size={14} />
@@ -385,6 +401,28 @@ export function CompanionRecoveryDialog({
                 rows={4}
                 value={unlockInput}
               />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label
+                className="text-sm font-medium text-foreground"
+                htmlFor={unlockVaultIdInputId}
+              >
+                {t(m.recoveryVaultIdInputLabel)}
+              </label>
+              <input
+                autoComplete="off"
+                className="h-9 w-full rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                disabled={unlockMutation.isPending || unlockSuccess}
+                id={unlockVaultIdInputId}
+                onChange={(event) => setUnlockVaultId(event.target.value)}
+                placeholder={t(m.recoveryVaultIdInputPlaceholder)}
+                spellCheck={false}
+                type="text"
+                value={unlockVaultId}
+              />
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t(m.recoveryVaultIdInputHint)}
+              </p>
             </div>
             {unlockMutation.isError ? (
               <FormFeedback tone="danger">

@@ -557,7 +557,11 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	if err != nil {
 		return err
 	}
-	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
+	var headers http.Header
+	if tok := strings.TrimSpace(link.authToken); tok != "" {
+		headers = http.Header{"Authorization": []string{"Bearer " + tok}}
+	}
+	conn, response, err := dialer.DialContext(ctx, endpoint, headers)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
 	}

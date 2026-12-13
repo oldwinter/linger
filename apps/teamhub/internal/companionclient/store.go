@@ -25,6 +25,7 @@ type Repository interface {
 	GetClientState(ctx context.Context, tenantID, accountID string) (ClientState, bool, error)
 	UpsertClientState(ctx context.Context, state ClientState) (ClientState, error)
 	ListEnabledRelays(ctx context.Context) ([]RelayNodeSpec, error)
+	ListAutoSyncTargets(ctx context.Context) ([]SyncTarget, error)
 	HasAnyAirGapped(ctx context.Context) (bool, error)
 
 	CreateConflict(ctx context.Context, record SyncConflictRecord) (SyncConflictRecord, error)
@@ -117,6 +118,8 @@ func (r *PostgresRepository) UpsertClientState(ctx context.Context, state Client
 		AuthTokenSealed:            state.AuthTokenSealed,
 		MasterKeySealed:            state.MasterKeySealed,
 		RecoverySalt:               state.RecoverySalt,
+		RecoveryWrappedMasterKey:   state.RecoveryWrappedMasterKey,
+		RecoveryVerifyTag:          state.RecoveryVerifyTag,
 		EntitlementTokenSealed:     state.EntitlementTokenSealed,
 		CustomEntitlementPublicKey: state.CustomEntitlementPublicKey,
 		RelayUrl:                   state.RelayURL,
@@ -148,6 +151,8 @@ func (r *PostgresRepository) ListEnabledRelays(ctx context.Context) ([]RelayNode
 		var pins []string
 		_ = json.Unmarshal(row.RelaySpkiPins, &pins)
 		out = append(out, RelayNodeSpec{
+			TenantID:        row.TenantID,
+			AccountID:       row.AccountID,
 			URL:             row.RelayUrl,
 			StaticPublicKey: row.RelayStaticPublicKey,
 			SPKIPins:        nonNilStrings(pins),
@@ -162,6 +167,25 @@ func (r *PostgresRepository) HasAnyAirGapped(ctx context.Context) (bool, error) 
 		return false, err
 	}
 	return r.queries.HasAnyCompanionAirGapped(ctx)
+}
+
+// ListAutoSyncTargets returns all tenant/account pairs eligible for background auto-sync.
+func (r *PostgresRepository) ListAutoSyncTargets(ctx context.Context) ([]SyncTarget, error) {
+	if err := r.ready(); err != nil {
+		return nil, err
+	}
+	rows, err := r.queries.ListAutoSyncCompanionStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SyncTarget, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, SyncTarget{
+			TenantID:  row.TenantID,
+			AccountID: row.AccountID,
+		})
+	}
+	return out, nil
 }
 
 // CreateConflict inserts a new open lossless sync conflict record.
@@ -501,6 +525,8 @@ func clientStateFromRow(row store.CompanionClientState) ClientState {
 		AuthTokenSealed:            slices.Clone(row.AuthTokenSealed),
 		MasterKeySealed:            slices.Clone(row.MasterKeySealed),
 		RecoverySalt:               slices.Clone(row.RecoverySalt),
+		RecoveryWrappedMasterKey:   slices.Clone(row.RecoveryWrappedMasterKey),
+		RecoveryVerifyTag:          row.RecoveryVerifyTag,
 		EntitlementTokenSealed:     slices.Clone(row.EntitlementTokenSealed),
 		CustomEntitlementPublicKey: row.CustomEntitlementPublicKey,
 		RelayURL:                   row.RelayUrl,
@@ -622,6 +648,7 @@ func cloneState(s ClientState) ClientState {
 	out.AuthTokenSealed = slices.Clone(s.AuthTokenSealed)
 	out.MasterKeySealed = slices.Clone(s.MasterKeySealed)
 	out.RecoverySalt = slices.Clone(s.RecoverySalt)
+	out.RecoveryWrappedMasterKey = slices.Clone(s.RecoveryWrappedMasterKey)
 	out.EntitlementTokenSealed = slices.Clone(s.EntitlementTokenSealed)
 	out.RelaySPKIPins = nonNilStrings(s.RelaySPKIPins)
 	out.VectorClock = maps.Clone(s.VectorClock)
@@ -671,6 +698,8 @@ func (m *MemoryRepository) ListEnabledRelays(_ context.Context) ([]RelayNodeSpec
 	for _, s := range m.states {
 		if s.RelayEnabled && !s.AirGapped && s.RelayURL != "" {
 			out = append(out, RelayNodeSpec{
+				TenantID:        s.TenantID,
+				AccountID:       s.AccountID,
 				URL:             s.RelayURL,
 				StaticPublicKey: s.RelayStaticPublicKey,
 				SPKIPins:        nonNilStrings(s.RelaySPKIPins),
@@ -690,6 +719,42 @@ func (m *MemoryRepository) HasAnyAirGapped(_ context.Context) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// ListAutoSyncTargets returns all in-memory states eligible for background auto-sync.
+func (m *MemoryRepository) ListAutoSyncTargets(_ context.Context) ([]SyncTarget, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []SyncTarget{}
+	for _, s := range m.states {
+		if s.SyncEnabled &&
+			!s.AirGapped &&
+			s.Mode != ModeLocalOnly &&
+			s.EndpointURL != "" &&
+			len(s.AuthTokenSealed) > 0 &&
+			len(s.MasterKeySealed) > 0 {
+			out = append(out, SyncTarget{
+				TenantID:  s.TenantID,
+				AccountID: s.AccountID,
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b SyncTarget) int {
+		if a.TenantID != b.TenantID {
+			if a.TenantID < b.TenantID {
+				return -1
+			}
+			return 1
+		}
+		if a.AccountID < b.AccountID {
+			return -1
+		}
+		if a.AccountID > b.AccountID {
+			return 1
+		}
+		return 0
+	})
+	return out, nil
 }
 
 // CreateConflict stores a conflict record in memory.

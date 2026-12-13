@@ -766,37 +766,7 @@ func createWikiPageDocument(
 	tenantID, wikiID, refreshID, generatorActorID, pageKey string,
 	object wikiPageObject,
 ) (string, error) {
-	documentID := stableCreateID("document_", refreshID, pageKey)
-	versionID := stableCreateID("document_version_wiki_page_", documentID, "1", object.SHA256)
-	if _, err := tx.Exec(ctx, `INSERT INTO documents(
-		id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,
-		creator_actor_kind,status
-	) VALUES($1,$2,$3,'markdown',$4,'agent',$4,'agent','active')`,
-		documentID, tenantID, wikiPageTitle(pageKey), generatorActorID); err != nil {
-		return "", err
-	}
-	if err := insertWikiPageVersion(ctx, tx, tenantID, documentID, versionID, 1,
-		pageKey, generatorActorID, object); err != nil {
-		return "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE documents SET current_version_id=$2
-		WHERE id=$1 AND tenant_id=$3 AND current_version_id IS NULL`,
-		documentID, versionID, tenantID); err != nil {
-		return "", err
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO document_context_bindings(
-		id,tenant_id,document_id,binding_kind,wiki_id,status,role
-	) VALUES($1,$2,$3,'wiki_page',$4,'active','viewer')`,
-		stableCreateID("document_binding_wiki_", refreshID, pageKey), tenantID, documentID, wikiID); err != nil {
-		return "", err
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO document_wiki_pages(
-		wiki_id,tenant_id,page_key,document_id
-	) VALUES($1,$2,$3,$4)`, wikiID, tenantID, pageKey, documentID); err != nil {
-		return "", err
-	}
-	return documentID, appendLifecycleEvent(ctx, tx, tenantID, documentID, generatorActorID,
-		versionID, "document_version", "document.created")
+	return createWikiPageDocumentWithOwnerKind(ctx, tx, tenantID, wikiID, refreshID, generatorActorID, "agent", pageKey, object)
 }
 
 // writeWikiPageVersion makes changed Markdown the page Document's current

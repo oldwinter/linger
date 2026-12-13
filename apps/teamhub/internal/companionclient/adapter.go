@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path"
@@ -98,8 +99,9 @@ func (a *AgentPackageSyncAdapter) Collect(ctx context.Context, tenantID, account
 		if zf.FileInfo().IsDir() {
 			continue
 		}
-		clean := normalizeSyncPath("agents-bundle/" + zf.Name)
-		if clean == "" {
+		rel := normalizeSyncPath(zf.Name)
+		clean := normalizeSyncPath("agents-bundle/" + rel)
+		if rel == "" || clean == "" {
 			continue
 		}
 		rc, openErr := zf.Open()
@@ -111,6 +113,7 @@ func (a *AgentPackageSyncAdapter) Collect(ctx context.Context, tenantID, account
 		if readErr != nil {
 			return nil, readErr
 		}
+		data = canonicalizeAgentBundleFile(rel, data)
 		files = append(files, SyncFile{
 			Path:      clean,
 			Content:   data,
@@ -120,38 +123,102 @@ func (a *AgentPackageSyncAdapter) Collect(ctx context.Context, tenantID, account
 	return files, nil
 }
 
-// Apply re-packages synced "agents-bundle/" files into a v2.0 ZIP archive and
-// imports them through agentpackage.Service with safe merge semantics.
+// Apply re-packages synced "agents-bundle/" files into a valid v2.0 ZIP archive
+// and imports them through agentpackage.Service with overwrite merge semantics.
+// When files contains only incremental deltas (for example a single modified
+// agents/<slug>/MEMORY.md without bundle.json), Apply overlays those changes
+// onto the current locally exported bundle so ParseAndValidateUpload always
+// receives a complete, self-consistent v2.0 bundle archive.
 func (a *AgentPackageSyncAdapter) Apply(ctx context.Context, tenantID, accountID string, files []SyncFile) error {
 	if a == nil || a.bridge == nil {
 		return nil
 	}
-	var bundleEntries []SyncFile
+	incoming := make([]SyncFile, 0)
+	incomingLive := make(map[string][]byte)
 	for _, f := range files {
-		if f.Deleted || !strings.HasPrefix(f.Path, "agents-bundle/") {
+		if !strings.HasPrefix(f.Path, "agents-bundle/") {
 			continue
 		}
-		rel := strings.TrimPrefix(f.Path, "agents-bundle/")
+		rel := normalizeSyncPath(strings.TrimPrefix(f.Path, "agents-bundle/"))
 		if rel == "" || strings.Contains(rel, ".conflict-") {
 			continue
 		}
-		bundleEntries = append(bundleEntries, SyncFile{Path: rel, Content: f.Content})
+		incoming = append(incoming, SyncFile{
+			Path:      rel,
+			Content:   slices.Clone(f.Content),
+			UpdatedAt: f.UpdatedAt,
+			Deleted:   f.Deleted,
+		})
+		if !f.Deleted {
+			incomingLive[rel] = f.Content
+		}
 	}
-	if len(bundleEntries) == 0 {
+	if len(incoming) == 0 {
 		return nil
 	}
+
+	merged := make(map[string][]byte, len(incomingLive))
+	if !isCompleteAgentBundleMap(incomingLive) {
+		baseline, err := a.Collect(ctx, tenantID, accountID)
+		if err != nil {
+			return fmt.Errorf("collect local agent bundle baseline for incremental apply: %w", err)
+		}
+		for _, bf := range baseline {
+			if !strings.HasPrefix(bf.Path, "agents-bundle/") {
+				continue
+			}
+			rel := normalizeSyncPath(strings.TrimPrefix(bf.Path, "agents-bundle/"))
+			if rel == "" || strings.Contains(rel, ".conflict-") {
+				continue
+			}
+			merged[rel] = slices.Clone(bf.Content)
+		}
+	}
+
+	for _, f := range incoming {
+		if f.Deleted {
+			delete(merged, f.Path)
+			continue
+		}
+		merged[f.Path] = slices.Clone(f.Content)
+	}
+
+	reconcileMergedAgentBundle(merged)
+	if len(merged) == 0 {
+		return nil
+	}
+	if _, hasBundle := merged[agentpackage.BundleManifestFilename]; !hasBundle {
+		if _, hasSingle := merged[agentpackage.ManifestFilename]; !hasSingle {
+			// All incoming entries were deletions or lacked any bundle/manifest root.
+			hasNonDeleted := false
+			for _, f := range incoming {
+				if !f.Deleted {
+					hasNonDeleted = true
+					break
+				}
+			}
+			if !hasNonDeleted {
+				return nil
+			}
+			return fmt.Errorf("cannot apply incomplete agent bundle delta without %s", agentpackage.BundleManifestFilename)
+		}
+	}
+
+	paths := make([]string, 0, len(merged))
+	for rel := range merged {
+		paths = append(paths, rel)
+	}
+	slices.Sort(paths)
+
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	slices.SortFunc(bundleEntries, func(x, y SyncFile) int {
-		return strings.Compare(x.Path, y.Path)
-	})
-	for _, entry := range bundleEntries {
-		fw, err := zw.Create(entry.Path)
+	for _, rel := range paths {
+		fw, err := zw.Create(rel)
 		if err != nil {
 			_ = zw.Close()
 			return err
 		}
-		if _, err := fw.Write(entry.Content); err != nil {
+		if _, err := fw.Write(merged[rel]); err != nil {
 			_ = zw.Close()
 			return err
 		}
@@ -163,6 +230,138 @@ func (a *AgentPackageSyncAdapter) Apply(ctx context.Context, tenantID, accountID
 	opts.ConflictPolicy = agentpackage.ConflictPolicyOverwrite
 	_, err := a.bridge.ImportForSponsor(ctx, accountID, tenantID, buf.Bytes(), opts)
 	return err
+}
+
+const canonicalBundleExportedAt = "2000-01-01T00:00:00Z"
+
+// canonicalizeAgentBundleFile strips non-deterministic exported_at timestamps
+// from bundle.json and agents/<slug>/manifest.json so unchanged workspaces hash
+// identically across exports and never trigger spurious sync conflicts.
+func canonicalizeAgentBundleFile(relPath string, data []byte) []byte {
+	isManifest := relPath == agentpackage.BundleManifestFilename ||
+		relPath == agentpackage.ManifestFilename ||
+		(strings.HasPrefix(relPath, "agents/") && strings.HasSuffix(relPath, "/"+agentpackage.ManifestFilename))
+	if !isManifest || len(data) == 0 {
+		return data
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return data
+	}
+	if _, hasExportedAt := obj["exported_at"]; !hasExportedAt {
+		return data
+	}
+	obj["exported_at"] = canonicalBundleExportedAt
+	encoded, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return data
+	}
+	return append(encoded, '\n')
+}
+
+func isCompleteAgentBundleMap(entries map[string][]byte) bool {
+	rawBundle, hasBundle := entries[agentpackage.BundleManifestFilename]
+	if !hasBundle || len(rawBundle) == 0 {
+		return false
+	}
+	var manifest agentpackage.BundleManifest
+	if err := json.Unmarshal(rawBundle, &manifest); err != nil {
+		return false
+	}
+	for _, item := range manifest.Agents {
+		slug := strings.TrimSpace(item.Slug)
+		if slug == "" {
+			return false
+		}
+		if _, ok := entries["agents/"+slug+"/"+agentpackage.ManifestFilename]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func reconcileMergedAgentBundle(merged map[string][]byte) {
+	rawBundle, hasBundle := merged[agentpackage.BundleManifestFilename]
+	if !hasBundle || len(rawBundle) == 0 {
+		return
+	}
+	var manifest agentpackage.BundleManifest
+	if err := json.Unmarshal(rawBundle, &manifest); err != nil {
+		return
+	}
+
+	presentSlugs := map[string]agentpackage.Manifest{}
+	for rel, raw := range merged {
+		if !strings.HasPrefix(rel, "agents/") || !strings.HasSuffix(rel, "/"+agentpackage.ManifestFilename) {
+			continue
+		}
+		trimmed := strings.TrimPrefix(rel, "agents/")
+		trimmed = strings.TrimSuffix(trimmed, "/"+agentpackage.ManifestFilename)
+		if trimmed == "" || strings.Contains(trimmed, "/") {
+			continue
+		}
+		var am agentpackage.Manifest
+		if err := json.Unmarshal(raw, &am); err == nil {
+			presentSlugs[trimmed] = am
+		}
+	}
+
+	// Prune orphan files under agents/<slug>/... whose manifest.json no longer exists.
+	for rel := range merged {
+		if !strings.HasPrefix(rel, "agents/") {
+			continue
+		}
+		rest := strings.TrimPrefix(rel, "agents/")
+		slug, _, hasSlash := strings.Cut(rest, "/")
+		if !hasSlash || slug == "" {
+			continue
+		}
+		if _, exists := presentSlugs[slug]; !exists {
+			delete(merged, rel)
+		}
+	}
+
+	// Keep bundle.json agents index aligned with present agent manifests.
+	kept := make([]agentpackage.BundleAgentIndexEntry, 0, len(presentSlugs))
+	seen := make(map[string]struct{}, len(presentSlugs))
+	changed := false
+	for _, entry := range manifest.Agents {
+		if _, ok := presentSlugs[entry.Slug]; !ok {
+			changed = true
+			continue
+		}
+		kept = append(kept, entry)
+		seen[entry.Slug] = struct{}{}
+	}
+	extraSlugs := make([]string, 0)
+	for slug := range presentSlugs {
+		if _, ok := seen[slug]; !ok {
+			extraSlugs = append(extraSlugs, slug)
+		}
+	}
+	slices.Sort(extraSlugs)
+	for _, slug := range extraSlugs {
+		am := presentSlugs[slug]
+		kept = append(kept, agentpackage.BundleAgentIndexEntry{
+			Slug:           slug,
+			Name:           am.Agent.Name,
+			AgentType:      am.Agent.AgentType,
+			Description:    am.Agent.Description,
+			AvatarKey:      am.Agent.AvatarKey,
+			HasAvatarImage: am.Includes.HasAvatarImage,
+		})
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	manifest.Agents = kept
+	if encoded, err := json.MarshalIndent(manifest, "", "  "); err == nil {
+		merged[agentpackage.BundleManifestFilename] = canonicalizeAgentBundleFile(
+			agentpackage.BundleManifestFilename,
+			append(encoded, '\n'),
+		)
+	}
 }
 
 // WikiAssetBridge abstracts reading and writing Living Wiki Markdown assets.

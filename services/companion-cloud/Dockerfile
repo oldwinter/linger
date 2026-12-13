@@ -31,4 +31,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/companion-cloud"]
-CMD ["serve", "--mode", "self-hosted", "--listen", ":8080", "--data-dir", "/var/lib/companion-cloud"]
+CMD ["serve"]

@@ -124,6 +124,10 @@ export const companionMessages = defineMessages("companion", {
   recoveryVerifyTagLabel: "Verification tag: {tag}",
   recoveryPhraseInputLabel: "24-word recovery phrase",
   recoveryPhraseInputPlaceholder: "Enter all 24 space-separated English words…",
+  recoveryVaultIdInputLabel: "Vault ID (optional)",
+  recoveryVaultIdInputPlaceholder: "cmpv_… (leave blank to auto-detect)",
+  recoveryVaultIdInputHint:
+    "Leave blank when signed into Companion Cloud to automatically join your account's primary vault, or paste the Vault ID from your Recovery Kit.",
   recoveryWordCount: "{count} / 24 words",
   recoveryUnlockButton: "Unlock vault",
   recoveryUnlockingButton: "Unlocking…",

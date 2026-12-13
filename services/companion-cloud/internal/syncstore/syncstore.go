@@ -80,6 +80,17 @@ type VaultHeader struct {
 	UpdatedAt            string          `json:"updated_at"`
 }
 
+// VaultSummary describes one initialized E2EE vault owned by the caller so a
+// second device can discover its primary vault_id without guessing.
+type VaultSummary struct {
+	VaultID       string `json:"vault_id"`
+	HeaderVersion int    `json:"header_version"`
+	HeadServerSeq int64  `json:"head_server_seq"`
+	HeadCommitID  string `json:"head_commit_id"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
 // MissingBlobsRequest queries which blob IDs are absent from a vault.
 type MissingBlobsRequest struct {
 	BlobIDs []string `json:"blob_ids"`
@@ -305,6 +316,35 @@ func (s *Service) GetHeader(ctx context.Context, userID, vaultID string) (*Vault
 	}
 	hdr.KDFParams = json.RawMessage(kdfJSON)
 	return &hdr, nil
+}
+
+// ListVaults returns all initialized E2EE vaults owned by userID ordered by
+// most active/recently updated first.
+func (s *Service) ListVaults(ctx context.Context, userID string) ([]VaultSummary, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT vault_id, header_version, latest_seq, latest_commit_id, created_at, updated_at
+		 FROM sync_vaults
+		 WHERE user_id = ?
+		 ORDER BY latest_seq DESC, updated_at DESC, vault_id ASC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []VaultSummary{}
+	for rows.Next() {
+		var item VaultSummary
+		if err := rows.Scan(
+			&item.VaultID, &item.HeaderVersion, &item.HeadServerSeq,
+			&item.HeadCommitID, &item.CreatedAt, &item.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // MissingBlobs reports which blob IDs are not yet stored in vaultID.
@@ -903,6 +943,7 @@ func (s *Service) PruneExpiredSnapshots(ctx context.Context, vaultID string) (in
 
 // RegisterRoutes attaches all /v1/sync/vaults/* endpoints to mux.
 func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
+	mux.HandleFunc("GET /v1/sync/vaults", authSvc.RequireAuth(s.handleListVaults))
 	mux.HandleFunc("PUT /v1/sync/vaults/{vault_id}/header", authSvc.RequireAuth(s.handlePutHeader))
 	mux.HandleFunc("GET /v1/sync/vaults/{vault_id}/header", authSvc.RequireAuth(s.handleGetHeader))
 	mux.HandleFunc("POST /v1/sync/vaults/{vault_id}/blobs/missing", authSvc.RequireAuth(s.handleMissingBlobs))
@@ -915,6 +956,19 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
 	mux.HandleFunc("POST /v1/sync/vaults/{vault_id}/snapshots", authSvc.RequireAuth(s.handleCreateSnapshot))
 	mux.HandleFunc("GET /v1/sync/vaults/{vault_id}/snapshots/{snapshot_id}", authSvc.RequireAuth(s.handleGetSnapshot))
 	mux.HandleFunc("POST /v1/sync/vaults/{vault_id}/snapshots/prune", authSvc.RequireAuth(s.handlePruneSnapshots))
+}
+
+func (s *Service) handleListVaults(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	vaults, err := s.ListVaults(r.Context(), p.UserID)
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"vaults": vaults})
 }
 
 func (s *Service) handlePutHeader(w http.ResponseWriter, r *http.Request) {

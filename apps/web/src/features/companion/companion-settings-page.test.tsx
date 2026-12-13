@@ -430,7 +430,11 @@ describe("CompanionSettingsPage", () => {
       writable: true,
     });
 
-    const seenActions: string[] = [];
+    const seenBodies: {
+      action: string;
+      mnemonic?: string;
+      vault_id?: string;
+    }[] = [];
     runtime.server.on(
       "POST",
       "/v0/tenants/{tenantId}/companion/recovery-phrase",
@@ -438,15 +442,19 @@ describe("CompanionSettingsPage", () => {
         const body = (await request.json()) as {
           action: string;
           mnemonic?: string;
+          vault_id?: string;
         };
-        seenActions.push(body.action);
+        seenBodies.push(body);
         state.setStatus(
-          baseStatus({ vault_id: "vault_new", vault_unlocked: true }),
+          baseStatus({
+            vault_id: body.vault_id ?? "vault_new",
+            vault_unlocked: true,
+          }),
         );
         return {
           mnemonic: body.action === "generate" ? TEST_MNEMONIC : undefined,
           unlocked: true,
-          vault_id: "vault_new",
+          vault_id: body.vault_id ?? "vault_new",
           verify_tag: "vtag_1234",
         };
       },
@@ -481,12 +489,15 @@ describe("CompanionSettingsPage", () => {
       ),
     ).toBeVisible();
 
-    // Switch to unlock tab and submit 24-word phrase
+    // Switch to unlock tab and submit 24-word phrase with optional vault_id
     fireEvent.click(
       within(dialog).getByRole("tab", { name: "Unlock existing vault" }),
     );
     fireEvent.change(within(dialog).getByLabelText("24-word recovery phrase"), {
       target: { value: TEST_MNEMONIC },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Vault ID (optional)"), {
+      target: { value: "cmpv_device_a_existing" },
     });
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Unlock vault" }),
@@ -494,7 +505,8 @@ describe("CompanionSettingsPage", () => {
     expect(
       await within(dialog).findByText("E2EE Vault unlocked on this device."),
     ).toBeVisible();
-    expect(seenActions).toEqual(["generate", "unlock"]);
+    expect(seenBodies.map((b) => b.action)).toEqual(["generate", "unlock"]);
+    expect(seenBodies[1]?.vault_id).toBe("cmpv_device_a_existing");
   });
 
   it("resolves lossless sync conflicts, rolls back snapshots with safety checkpoint, and handles sync 422", async () => {

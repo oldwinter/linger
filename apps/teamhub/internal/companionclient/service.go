@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
+
+const defaultAutoSyncInterval = 60 * time.Second
 
 // Options configures a Companion Service instance.
 type Options struct {
@@ -32,6 +35,7 @@ type Options struct {
 	Logger                 *slog.Logger
 	Adapters               []SyncSourceAdapter
 	ExtraEntitlementPubKey map[string][]byte
+	AutoSyncInterval       time.Duration
 }
 
 // Service owns TeamHub's local LingerX Companion workflows (config, E2EE vault
@@ -50,10 +54,22 @@ type Service struct {
 	externalAirGapChecker AirGapChecker
 	now                   func() time.Time
 	logger                *slog.Logger
+	autoSyncInterval      time.Duration
+	autoSyncWake          chan struct{}
 
 	mu                   sync.RWMutex
 	adapters             []SyncSourceAdapter
 	extraEntitlementKeys map[string][]byte
+
+	syncLocksMu     sync.Mutex
+	syncLocks       map[string]*sync.Mutex
+	autoSyncDigests map[string]autoSyncDigest
+}
+
+type autoSyncDigest struct {
+	vaultID  string
+	commitID string
+	digest   string
 }
 
 // NewService constructs a Service backed by repo and local secretbox.
@@ -71,6 +87,11 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 		deviceName = "Linger"
 	}
 
+	autoSyncInterval := opts.AutoSyncInterval
+	if autoSyncInterval <= 0 {
+		autoSyncInterval = defaultAutoSyncInterval
+	}
+
 	s := &Service{
 		repo:                  repo,
 		box:                   box,
@@ -82,8 +103,12 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 		externalAirGapChecker: opts.ExternalAirGapChecker,
 		now:                   nowFn,
 		logger:                logger,
+		autoSyncInterval:      autoSyncInterval,
+		autoSyncWake:          make(chan struct{}, 1),
 		adapters:              append([]SyncSourceAdapter(nil), opts.Adapters...),
 		extraEntitlementKeys:  opts.ExtraEntitlementPubKey,
+		syncLocks:             map[string]*sync.Mutex{},
+		autoSyncDigests:       map[string]autoSyncDigest{},
 	}
 	s.cloud = NewCloudClient(opts.HTTPTransport, opts.ActivityLedger, func(ctx context.Context, _ networkactivity.Event) bool {
 		return !s.IsAirGapped(ctx, "", "")
@@ -261,6 +286,9 @@ func (s *Service) UpdateConfig(ctx context.Context, tenantID, accountID string, 
 	if _, err := s.repo.UpsertClientState(ctx, state); err != nil {
 		return StatusView{}, err
 	}
+	if state.SyncEnabled && !state.AirGapped && state.Mode != ModeLocalOnly && state.EndpointURL != "" && len(state.AuthTokenSealed) > 0 && len(state.MasterKeySealed) > 0 {
+		s.TriggerAutoSync()
+	}
 	return s.Status(ctx, tenantID, accountID)
 }
 
@@ -302,16 +330,36 @@ func (s *Service) Authenticate(ctx context.Context, tenantID, accountID string, 
 		return StatusView{}, err
 	}
 	state.AuthTokenSealed = sealed
+	if !s.IsAirGapped(ctx, tenantID, accountID) {
+		if vaults, listErr := s.cloud.ListVaults(ctx, state.EndpointURL, resp.Token); listErr == nil {
+			switch {
+			case len(vaults) > 0 && len(state.MasterKeySealed) == 0 && len(state.RecoveryWrappedMasterKey) == 0 && state.LastHeadCommitID == "":
+				// Adopt the authenticated account's primary cloud vault so a
+				// second device immediately sees the existing vault ID before unlock.
+				state.VaultID = vaults[0].VaultID
+			case len(vaults) == 0 && hasLocalRecoveryEnvelope(state):
+				// Backfill a vault header generated earlier offline/local-only once
+				// the user signs into an empty Companion Cloud account.
+				if putErr := s.publishLocalVaultHeader(ctx, state, resp.Token); putErr != nil {
+					s.logger.Warn("companion backfill local vault header failed", "vault_id", state.VaultID, "error", putErr)
+				}
+			}
+		}
+	}
 	if _, err := s.repo.UpsertClientState(ctx, state); err != nil {
 		return StatusView{}, err
+	}
+	if state.SyncEnabled && !state.AirGapped && len(state.MasterKeySealed) > 0 {
+		s.TriggerAutoSync()
 	}
 	return s.Status(ctx, tenantID, accountID)
 }
 
 // SetupRecoveryPhrase generates a brand-new 24-word BIP-39 recovery phrase and
 // vault key envelope ("generate"), or unlocks an existing vault from a user-
-// supplied 24-word phrase ("unlock"), verifying K_sync_verify when a remote
-// header exists and sealing K_master locally with secretbox.SealWithAAD.
+// supplied 24-word phrase ("unlock"), verifying K_sync_verify against the remote
+// or locally persisted wrapped-master-key envelope and sealing K_master locally
+// with secretbox.SealWithAAD.
 func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID string, input RecoveryPhraseInput) (RecoveryPhraseResult, error) {
 	state, err := s.loadOrInitState(ctx, tenantID, accountID)
 	if err != nil {
@@ -374,9 +422,14 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 			return RecoveryPhraseResult{}, err
 		}
 		state.MasterKeySealed = sealedMaster
-		state.RecoverySalt = salt
+		state.RecoverySalt = slices.Clone(salt)
+		state.RecoveryWrappedMasterKey = slices.Clone(wrappedMaster)
+		state.RecoveryVerifyTag = verifyTag
 		if _, err := s.repo.UpsertClientState(ctx, state); err != nil {
 			return RecoveryPhraseResult{}, err
+		}
+		if state.SyncEnabled && !state.AirGapped && state.Mode != ModeLocalOnly && state.EndpointURL != "" && len(state.AuthTokenSealed) > 0 {
+			s.TriggerAutoSync()
 		}
 		return RecoveryPhraseResult{
 			VaultID:   state.VaultID,
@@ -389,84 +442,154 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 		if err := companioncrypto.ValidateMnemonic24(input.Mnemonic); err != nil {
 			return RecoveryPhraseResult{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
-		if explicitVaultID := strings.TrimSpace(input.VaultID); explicitVaultID != "" {
-			state.VaultID = explicitVaultID
-		}
+		explicitVaultID := strings.TrimSpace(input.VaultID)
+		prevVaultID := state.VaultID
+
 		var (
-			masterKey []byte
-			salt      []byte
-			verifyTag string
+			targetVaultID string
+			masterKey     []byte
+			salt          []byte
+			wrapped       []byte
+			verifyTag     string
 		)
-		// Prefer remote vault header when configured & online so a second device
-		// unwraps the exact shared K_master.
-		if state.EndpointURL != "" && state.Mode != ModeLocalOnly && !s.IsAirGapped(ctx, tenantID, accountID) {
-			if bearer, bErr := s.openBearerToken(state); bErr == nil {
-				header, found, hErr := s.cloud.GetVaultHeader(ctx, state.EndpointURL, bearer, state.VaultID)
-				if hErr != nil {
-					return RecoveryPhraseResult{}, hErr
-				}
-				if found {
-					salt, err = base64.RawURLEncoding.DecodeString(header.Salt)
-					if err != nil {
-						return RecoveryPhraseResult{}, fmt.Errorf("decode vault header salt: %w", err)
-					}
-					wrapped, err := base64.RawURLEncoding.DecodeString(header.WrappedMasterKey)
-					if err != nil {
-						return RecoveryPhraseResult{}, fmt.Errorf("decode wrapped master key: %w", err)
-					}
-					wk, err := companioncrypto.DeriveWrappingKey(input.Mnemonic, salt)
-					if err != nil {
-						return RecoveryPhraseResult{}, err
-					}
-					defer clear(wk)
-					masterKey, err = companioncrypto.UnwrapMasterKey(wrapped, wk, vaultHeaderAAD(state.VaultID))
-					if err != nil {
-						return RecoveryPhraseResult{}, ErrVerifyTagMismatch
-					}
-					defer clear(masterKey)
-					keys, err := companioncrypto.DeriveKeySet(masterKey)
-					if err != nil {
-						return RecoveryPhraseResult{}, err
-					}
-					defer keys.Zeroize()
-					verifyTag = companioncrypto.VerifyTag(keys.SyncVerify, state.VaultID)
-					if header.VerifyTag != "" && subtle.ConstantTimeCompare([]byte(verifyTag), []byte(header.VerifyTag)) != 1 {
-						return RecoveryPhraseResult{}, ErrVerifyTagMismatch
-					}
-				}
+		defer func() { clear(masterKey) }()
+
+		canUseCloud := state.EndpointURL != "" && state.Mode != ModeLocalOnly && !s.IsAirGapped(ctx, tenantID, accountID)
+		var bearer string
+		if canUseCloud {
+			if tok, bErr := s.openBearerToken(state); bErr == nil {
+				bearer = tok
 			}
 		}
 
-		// Offline or first-device local unlock fallback using stored salt (or new salt).
+		// Online unlock: prefer remote vault header(s). When no explicit vault_id
+		// is supplied, discover the account's existing cloud vault(s) via
+		// GET /v1/sync/vaults so a second device joins the exact shared vault.
+		if bearer != "" {
+			candidates := make([]string, 0, 4)
+			seen := map[string]struct{}{}
+			addCandidate := func(id string) {
+				id = strings.TrimSpace(id)
+				if id == "" {
+					return
+				}
+				if _, ok := seen[id]; ok {
+					return
+				}
+				seen[id] = struct{}{}
+				candidates = append(candidates, id)
+			}
+			if explicitVaultID != "" {
+				addCandidate(explicitVaultID)
+			} else {
+				vaults, listErr := s.cloud.ListVaults(ctx, state.EndpointURL, bearer)
+				if listErr != nil {
+					return RecoveryPhraseResult{}, listErr
+				}
+				for _, v := range vaults {
+					addCandidate(v.VaultID)
+				}
+				addCandidate(state.VaultID)
+			}
+
+			foundRemoteHeader := false
+			for _, candidateID := range candidates {
+				header, found, hErr := s.cloud.GetVaultHeader(ctx, state.EndpointURL, bearer, candidateID)
+				if hErr != nil {
+					return RecoveryPhraseResult{}, hErr
+				}
+				if !found {
+					continue
+				}
+				foundRemoteHeader = true
+				hSalt, decErr := base64.RawURLEncoding.DecodeString(header.Salt)
+				if decErr != nil {
+					return RecoveryPhraseResult{}, fmt.Errorf("decode vault header salt: %w", decErr)
+				}
+				hWrapped, decErr := base64.RawURLEncoding.DecodeString(header.WrappedMasterKey)
+				if decErr != nil {
+					return RecoveryPhraseResult{}, fmt.Errorf("decode wrapped master key: %w", decErr)
+				}
+				mk, tag, unwrapErr := unwrapVaultMasterKey(input.Mnemonic, candidateID, hSalt, hWrapped, header.VerifyTag)
+				if unwrapErr != nil {
+					if explicitVaultID != "" {
+						return RecoveryPhraseResult{}, unwrapErr
+					}
+					continue
+				}
+				targetVaultID = candidateID
+				masterKey = mk
+				salt = hSalt
+				wrapped = hWrapped
+				verifyTag = tag
+				break
+			}
+			if len(masterKey) == 0 && foundRemoteHeader {
+				return RecoveryPhraseResult{}, ErrVerifyTagMismatch
+			}
+		}
+
+		// Local envelope unlock (offline, ModeLocalOnly, Air-Gapped, or a vault
+		// generated locally before signing into an empty Companion Cloud account).
+		// NEVER derive wrappingKey as masterKey; always unwrap the persisted
+		// wrappedMaster ciphertext and verify VerifyTag.
 		if len(masterKey) == 0 {
-			salt = state.RecoverySalt
-			if len(salt) < companioncrypto.MinSaltBytes {
-				salt, err = companioncrypto.NewSalt()
-				if err != nil {
-					return RecoveryPhraseResult{}, err
+			if explicitVaultID != "" && state.VaultID != "" && explicitVaultID != state.VaultID {
+				return RecoveryPhraseResult{}, ErrVaultNotFound
+			}
+			if !hasLocalRecoveryEnvelope(state) {
+				return RecoveryPhraseResult{}, ErrVaultNotFound
+			}
+			mk, tag, unwrapErr := unwrapVaultMasterKey(
+				input.Mnemonic,
+				state.VaultID,
+				state.RecoverySalt,
+				state.RecoveryWrappedMasterKey,
+				state.RecoveryVerifyTag,
+			)
+			if unwrapErr != nil {
+				return RecoveryPhraseResult{}, unwrapErr
+			}
+			targetVaultID = state.VaultID
+			masterKey = mk
+			salt = slices.Clone(state.RecoverySalt)
+			wrapped = slices.Clone(state.RecoveryWrappedMasterKey)
+			verifyTag = tag
+
+			// If we unlocked a locally-generated envelope while online and the
+			// cloud had no vault yet, upload the header so other devices can join.
+			if bearer != "" {
+				if putErr := s.cloud.PutVaultHeader(ctx, state.EndpointURL, bearer, targetVaultID, CloudVaultHeader{
+					VaultID:          targetVaultID,
+					Salt:             base64.RawURLEncoding.EncodeToString(salt),
+					WrappedMasterKey: base64.RawURLEncoding.EncodeToString(wrapped),
+					VerifyTag:        verifyTag,
+				}); putErr != nil {
+					return RecoveryPhraseResult{}, putErr
 				}
 			}
-			masterKey, err = companioncrypto.DeriveWrappingKey(input.Mnemonic, salt)
-			if err != nil {
-				return RecoveryPhraseResult{}, err
-			}
-			defer clear(masterKey)
-			keys, err := companioncrypto.DeriveKeySet(masterKey)
-			if err != nil {
-				return RecoveryPhraseResult{}, err
-			}
-			defer keys.Zeroize()
-			verifyTag = companioncrypto.VerifyTag(keys.SyncVerify, state.VaultID)
 		}
 
 		sealedMaster, err := sealStateSecret(s.box, tenantID, accountID, "master_key", masterKey)
 		if err != nil {
 			return RecoveryPhraseResult{}, err
 		}
+		if targetVaultID != "" && targetVaultID != prevVaultID {
+			state.VaultID = targetVaultID
+			state.LastHeadCommitID = ""
+			state.LastServerSeq = 0
+			state.VectorClock = map[string]int64{}
+			state.LastSyncError = ""
+		}
 		state.MasterKeySealed = sealedMaster
-		state.RecoverySalt = salt
+		state.RecoverySalt = slices.Clone(salt)
+		state.RecoveryWrappedMasterKey = slices.Clone(wrapped)
+		state.RecoveryVerifyTag = verifyTag
 		if _, err := s.repo.UpsertClientState(ctx, state); err != nil {
 			return RecoveryPhraseResult{}, err
+		}
+		if state.SyncEnabled && !state.AirGapped && state.Mode != ModeLocalOnly && state.EndpointURL != "" && len(state.AuthTokenSealed) > 0 {
+			s.TriggerAutoSync()
 		}
 		return RecoveryPhraseResult{
 			VaultID:   state.VaultID,
@@ -477,6 +600,173 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 	default:
 		return RecoveryPhraseResult{}, fmt.Errorf("%w: action must be generate or unlock", ErrInvalidConfig)
 	}
+}
+
+func hasLocalRecoveryEnvelope(state ClientState) bool {
+	return state.VaultID != "" &&
+		len(state.RecoverySalt) >= companioncrypto.MinSaltBytes &&
+		len(state.RecoveryWrappedMasterKey) > 0 &&
+		state.RecoveryVerifyTag != ""
+}
+
+func (s *Service) publishLocalVaultHeader(ctx context.Context, state ClientState, bearer string) error {
+	return s.cloud.PutVaultHeader(ctx, state.EndpointURL, bearer, state.VaultID, CloudVaultHeader{
+		VaultID:          state.VaultID,
+		Salt:             base64.RawURLEncoding.EncodeToString(state.RecoverySalt),
+		WrappedMasterKey: base64.RawURLEncoding.EncodeToString(state.RecoveryWrappedMasterKey),
+		VerifyTag:        state.RecoveryVerifyTag,
+	})
+}
+
+func unwrapVaultMasterKey(mnemonic, vaultID string, salt, wrapped []byte, expectedVerifyTag string) ([]byte, string, error) {
+	if len(salt) < companioncrypto.MinSaltBytes || len(wrapped) == 0 || strings.TrimSpace(expectedVerifyTag) == "" {
+		return nil, "", ErrVerifyTagMismatch
+	}
+	wk, err := companioncrypto.DeriveWrappingKey(mnemonic, salt)
+	if err != nil {
+		return nil, "", err
+	}
+	defer clear(wk)
+
+	masterKey, err := companioncrypto.UnwrapMasterKey(wrapped, wk, vaultHeaderAAD(vaultID))
+	if err != nil {
+		return nil, "", ErrVerifyTagMismatch
+	}
+	keys, err := companioncrypto.DeriveKeySet(masterKey)
+	if err != nil {
+		clear(masterKey)
+		return nil, "", err
+	}
+	defer keys.Zeroize()
+
+	verifyTag := companioncrypto.VerifyTag(keys.SyncVerify, vaultID)
+	if subtle.ConstantTimeCompare([]byte(verifyTag), []byte(expectedVerifyTag)) != 1 {
+		clear(masterKey)
+		return nil, "", ErrVerifyTagMismatch
+	}
+	return masterKey, verifyTag, nil
+}
+
+// TriggerAutoSync signals the background auto-sync worker to run a pass soon.
+func (s *Service) TriggerAutoSync() {
+	if s == nil || s.autoSyncWake == nil {
+		return
+	}
+	select {
+	case s.autoSyncWake <- struct{}{}:
+	default:
+	}
+}
+
+// StartAutoSync runs the periodic background sync scheduler for all accounts
+// with sync_enabled = true until ctx is cancelled.
+func (s *Service) StartAutoSync(ctx context.Context, interval time.Duration) {
+	if s == nil || s.repo == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = s.autoSyncInterval
+	}
+	if interval <= 0 {
+		interval = defaultAutoSyncInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.RunAutoSyncOnce(ctx)
+		case <-s.autoSyncWake:
+			s.RunAutoSyncOnce(ctx)
+		}
+	}
+}
+
+// RunAutoSyncOnce executes one background sync pass across all eligible
+// accounts (sync_enabled=true, not air-gapped, configured, authenticated, and
+// unlocked), returning the number of accounts synced cleanly.
+func (s *Service) RunAutoSyncOnce(ctx context.Context) int {
+	if s == nil || s.repo == nil || ctx.Err() != nil {
+		return 0
+	}
+	if s.IsAirGapped(ctx, "", "") {
+		return 0
+	}
+	targets, err := s.repo.ListAutoSyncTargets(ctx)
+	if err != nil {
+		s.logger.Warn("companion auto-sync list targets failed", "error", err)
+		return 0
+	}
+	synced := 0
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		lock := s.syncLockFor(target.TenantID, target.AccountID)
+		if !lock.TryLock() {
+			continue
+		}
+		_, didSync, syncErr := s.autoSyncWithLockHeld(ctx, target.TenantID, target.AccountID)
+		lock.Unlock()
+		if syncErr != nil {
+			s.logger.Debug("companion auto-sync pass skipped or failed",
+				"tenant_id", target.TenantID,
+				"account_id", target.AccountID,
+				"error", syncErr,
+			)
+			continue
+		}
+		if didSync {
+			synced++
+		}
+	}
+	return synced
+}
+
+func (s *Service) recordAutoSyncDigest(tenantID, accountID, vaultID, commitID, digest string) {
+	if s == nil || vaultID == "" || commitID == "" || digest == "" {
+		return
+	}
+	key := stateKey(tenantID, accountID)
+	s.syncLocksMu.Lock()
+	defer s.syncLocksMu.Unlock()
+	if s.autoSyncDigests == nil {
+		s.autoSyncDigests = map[string]autoSyncDigest{}
+	}
+	s.autoSyncDigests[key] = autoSyncDigest{
+		vaultID:  vaultID,
+		commitID: commitID,
+		digest:   digest,
+	}
+}
+
+func (s *Service) matchesAutoSyncDigest(tenantID, accountID, vaultID, commitID, digest string) bool {
+	if s == nil || vaultID == "" || commitID == "" || digest == "" {
+		return false
+	}
+	key := stateKey(tenantID, accountID)
+	s.syncLocksMu.Lock()
+	defer s.syncLocksMu.Unlock()
+	cached, ok := s.autoSyncDigests[key]
+	return ok && cached.vaultID == vaultID && cached.commitID == commitID && cached.digest == digest
+}
+
+func (s *Service) syncLockFor(tenantID, accountID string) *sync.Mutex {
+	key := stateKey(tenantID, accountID)
+	s.syncLocksMu.Lock()
+	defer s.syncLocksMu.Unlock()
+	if s.syncLocks == nil {
+		s.syncLocks = map[string]*sync.Mutex{}
+	}
+	mu, ok := s.syncLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.syncLocks[key] = mu
+	}
+	return mu
 }
 
 // PublishGarden builds a fail-closed, secret-scanned, zero-CDN strict-CSP
@@ -718,8 +1008,8 @@ func (s *Service) RevokeRelayHost(ctx context.Context, tenantID, accountID, host
 	return s.cloud.RevokeRelayHost(ctx, state.EndpointURL, bearerToken, hostID)
 }
 
-// ActiveRelayNodes returns enabled Companion Relay nodes (with StaticPublicKey
-// and SPKIPins) to inject into Mobile Gateway, or nil when Air-Gapped.
+// ActiveRelayNodes returns enabled Companion Relay nodes (with StaticPublicKey,
+// SPKIPins, and decrypted AuthToken) to inject into Mobile Gateway, or nil when Air-Gapped.
 func (s *Service) ActiveRelayNodes(ctx context.Context) ([]RelayNodeSpec, error) {
 	if s == nil || s.repo == nil {
 		return nil, nil
@@ -727,7 +1017,23 @@ func (s *Service) ActiveRelayNodes(ctx context.Context) ([]RelayNodeSpec, error)
 	if s.IsAirGapped(ctx, "", "") {
 		return nil, nil
 	}
-	return s.repo.ListEnabledRelays(ctx)
+	nodes, err := s.repo.ListEnabledRelays(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		if nodes[i].TenantID == "" || nodes[i].AccountID == "" {
+			continue
+		}
+		st, found, stErr := s.repo.GetClientState(ctx, nodes[i].TenantID, nodes[i].AccountID)
+		if stErr != nil || !found {
+			continue
+		}
+		if tok, tokErr := s.openBearerToken(st); tokErr == nil {
+			nodes[i].AuthToken = tok
+		}
+	}
+	return nodes, nil
 }
 
 // Entitlement evaluates the caller's LGRENT1 token completely offline (or

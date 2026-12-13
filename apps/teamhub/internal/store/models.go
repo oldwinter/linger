@@ -669,6 +669,8 @@ type CompanionClientState struct {
 	LastSyncError              string             `json:"last_sync_error"`
 	CreatedAt                  pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                  pgtype.Timestamptz `json:"updated_at"`
+	RecoveryWrappedMasterKey   []byte             `json:"recovery_wrapped_master_key"`
+	RecoveryVerifyTag          string             `json:"recovery_verify_tag"`
 }
 
 type CompanionGardenDeployment struct {
