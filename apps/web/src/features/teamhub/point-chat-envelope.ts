@@ -1,4 +1,4 @@
-import type { TeamHubMessageSegment } from "@/features/teamhub/teamhub-types";
+import type { TeamHubMessageSegment } from "./teamhub-types";
 
 export const POINT_CHAT_ENVELOPE_PREFIX = "<!-- lingerx:point-chat:v1 ";
 export const POINT_CHAT_ENVELOPE_SUFFIX = " -->";

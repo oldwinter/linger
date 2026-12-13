@@ -32,7 +32,7 @@ import { PointChatContextChip } from "@/features/rooms/chat/point-chat-context-c
 import {
   parsePointChatContext,
   stripPointChatEnvelopeForPreview,
-} from "@/features/rooms/chat/point-chat-envelope";
+} from "@/features/teamhub/point-chat-envelope";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";

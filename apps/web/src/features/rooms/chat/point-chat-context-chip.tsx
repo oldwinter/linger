@@ -7,10 +7,10 @@ import {
 import { useEffect, useId, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import type { PointChatEnvelopeV1 } from "@/features/teamhub/point-chat-envelope";
 import { useT } from "@/i18n/use-translation";
 
 import { pointChatContextMessages as m } from "./point-chat-context.messages";
-import type { PointChatEnvelopeV1 } from "./point-chat-envelope";
 
 export {
   POINT_CHAT_ENVELOPE_PREFIX,
@@ -22,7 +22,7 @@ export {
   type ParsedPointChatContext,
   type PointChatEnvelopeBounds,
   type PointChatEnvelopeV1,
-} from "./point-chat-envelope";
+} from "@/features/teamhub/point-chat-envelope";
 
 export interface PointChatContextChipProps {
   readonly context: PointChatEnvelopeV1;

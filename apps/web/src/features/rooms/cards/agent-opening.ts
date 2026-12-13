@@ -1,3 +1,4 @@
+import { stripPointChatEnvelopeForPreview } from "@/features/teamhub/point-chat-envelope";
 import type {
   TeamHubMessage,
   TeamHubRoomListItem,
@@ -8,7 +9,6 @@ import {
   type Translate,
 } from "@/i18n/language";
 
-import { stripPointChatEnvelopeForPreview } from "../chat/point-chat-envelope";
 import { agentOpeningMessages as m } from "./agent-opening.messages";
 import { cardPromptsMessages } from "./card-prompts.messages";
 import type { DecisionMessageCard } from "./room-message-card-contract";

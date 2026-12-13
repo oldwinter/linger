@@ -1,4 +1,4 @@
-import { stripPointChatEnvelopeForPreview } from "@/features/rooms/chat/point-chat-envelope";
+import { stripPointChatEnvelopeForPreview } from "./point-chat-envelope";
 
 const fenceMarker = /^\s{0,3}(`{3,}|~{3,})/;
 const tableDelimiter = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
