@@ -42,6 +42,8 @@ export interface AttachDesktopSocketOptions {
   readonly features?: readonly string[];
   readonly expectedUid?: number;
   readonly stopGraceMs?: number;
+  readonly tokenPath?: string;
+  readonly platform?: NodeJS.Platform;
 }
 export type AttachDesktopSocket = (
   socketPath: string,
@@ -56,6 +58,10 @@ export const MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION = 0;
 
 export const DESKTOP_BRIDGE_SOCKET_NAME = "desktop-bridge.sock";
 export const DESKTOP_BRIDGE_TOKEN_NAME = "desktop-bridge.token";
+export const DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX =
+  "\\\\.\\pipe\\linger-desktop-bridge-";
+const DESKTOP_BRIDGE_WINDOWS_PIPE_DIGEST_LEN = 32;
+const WINDOWS_NAMED_PIPE_PATTERN = /^\\\\\.\\pipe\\[^\\/\0\r\n]+$/i;
 const DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES = 100;
 const DESKTOP_BRIDGE_FALLBACK_DIR_PREFIX = "lx-db-";
 const DESKTOP_BRIDGE_HOME_DIR_PREFIX = ".lx-db-";
@@ -76,7 +82,52 @@ export interface DesktopBridgeSocketPathOptions {
   readonly tmpDir?: string;
 }
 
-export function desktopBridgeTokenPath(socketPath: string): string {
+export function stripWinExtendedPathPrefix(value: string): string {
+  if (value.startsWith("\\\\?\\UNC\\") || value.startsWith("\\\\?\\unc\\")) {
+    return `\\\\${value.slice(8)}`;
+  }
+  if (value.startsWith("\\\\?\\")) {
+    return value.slice(4);
+  }
+  return value;
+}
+
+function isWindowsDriveOrUncPath(value: string): boolean {
+  const cleaned = stripWinExtendedPathPrefix(value);
+  return /^[a-zA-Z]:[\\/]/.test(cleaned) || cleaned.startsWith("\\\\");
+}
+
+function stripNonRootTrailingSlashes(normalizedPosixPath: string): string {
+  let out = normalizedPosixPath;
+  while (out.length > 1 && out.endsWith("/") && !/^[a-zA-Z]:\/$/.test(out)) {
+    out = out.slice(0, -1);
+  }
+  return out;
+}
+
+function nativeRealpathSync(target: string): string {
+  const realpathFn =
+    process.platform === "win32" && typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+  return stripWinExtendedPathPrefix(realpathFn(target));
+}
+
+export function isWindowsNamedPipePath(socketPath: string): boolean {
+  return WINDOWS_NAMED_PIPE_PATTERN.test(socketPath);
+}
+
+export function desktopBridgeTokenPath(
+  socketPath: string,
+  stateDirectory?: string,
+): string {
+  if (isWindowsNamedPipePath(socketPath)) {
+    const trimmedState = stateDirectory?.trim();
+    if (!trimmedState) return "";
+    return isWindowsDriveOrUncPath(trimmedState) && process.platform !== "win32"
+      ? path.win32.join(trimmedState, DESKTOP_BRIDGE_TOKEN_NAME)
+      : path.join(path.resolve(trimmedState), DESKTOP_BRIDGE_TOKEN_NAME);
+  }
   return path.join(
     path.dirname(path.resolve(socketPath)),
     DESKTOP_BRIDGE_TOKEN_NAME,
@@ -148,20 +199,40 @@ function isReusablePrivateSubdir(dir: string, expectedUid: number): boolean {
   return (info.mode & 0o077) === 0;
 }
 
-// Computes the private Unix domain socket path for Desktop <-> Daemon control.
-// Mirrors Go's desktopBridgeSocketPath() priority chain and digest format:
-// 1. <stateDir>/desktop-bridge.sock when within the 100-byte sun_path budget
-// 2. $XDG_RUNTIME_DIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
-// 3. $TMPDIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
-// 4. $HOME/.lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, non-group/world-writable)
-// 5. Last-resort sticky/private tmpDir/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock
-//    when the subdirectory either does not exist or is an owned 0700 non-symlink directory.
+// Computes the private control bridge address for Desktop <-> Daemon control:
+// - Windows: Owner-ACL Named Pipe `\\.\pipe\linger-desktop-bridge-<sha256[:32]>`
+// - macOS/Linux: Unix domain socket mirroring Go's desktopBridgeSocketPath()
+//   priority chain and digest format:
+//   1. <stateDir>/desktop-bridge.sock when within the 100-byte sun_path budget
+//   2. $XDG_RUNTIME_DIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
+//   3. $TMPDIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
+//   4. $HOME/.lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, non-group/world-writable)
+//   5. Last-resort sticky/private tmpDir/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock
+//      when the subdirectory either does not exist or is an owned 0700 non-symlink directory.
 export function desktopBridgeSocketPath(
   stateDirectory: string,
   options?: DesktopBridgeSocketPathOptions,
 ): string | undefined {
   const platform = options?.platform ?? process.platform;
-  if (platform === "win32") return undefined;
+  if (platform === "win32") {
+    const trimmed = stateDirectory.trim();
+    if (!trimmed || hasControlChars(trimmed)) return undefined;
+    const cleaned = stripWinExtendedPathPrefix(trimmed);
+    const absolute =
+      process.platform === "win32"
+        ? path.resolve(cleaned)
+        : isWindowsDriveOrUncPath(cleaned)
+          ? path.win32.resolve(cleaned)
+          : path.resolve(cleaned);
+    const normalized = stripNonRootTrailingSlashes(
+      absolute.replace(/\\/g, "/").toLowerCase(),
+    );
+    const digest = createHash("sha256")
+      .update(normalized)
+      .digest("hex")
+      .slice(0, DESKTOP_BRIDGE_WINDOWS_PIPE_DIGEST_LEN);
+    return `${DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX}${digest}`;
+  }
   const absolute = path.resolve(stateDirectory);
   const colocated = path.join(absolute, DESKTOP_BRIDGE_SOCKET_NAME);
   if (Buffer.byteLength(colocated) <= DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES) {
@@ -287,12 +358,68 @@ export function parseStatusFrame(line: string): ParsedDaemonStatus | undefined {
 }
 
 export function canonicalPath(filePath: string): string {
-  const resolved = path.resolve(filePath);
+  const cleaned = stripWinExtendedPathPrefix(filePath);
+  const resolved =
+    process.platform !== "win32" && isWindowsDriveOrUncPath(cleaned)
+      ? path.win32.resolve(cleaned)
+      : path.resolve(cleaned);
   try {
-    return realpathSync(resolved);
+    return nativeRealpathSync(resolved);
   } catch {
     return resolved;
   }
+}
+
+/**
+ * Normalizes a filesystem path for cross-process comparisons (such as
+ * `isPathInsideRoots`, GC lease matching, and attached-binary identity checks).
+ *
+ * On Windows, uses `realpathSync.native` (`GetFinalPathNameByHandleW`) to expand
+ * 8.3 short paths (`RUNNER~1`, `JOHNDO~1`, `PROGRA~1`) and junctions, strips
+ * extended-length `\\?\` prefixes, unifies path separators to `/`, strips
+ * non-root trailing slashes, and folds case so TS comparisons match Go's
+ * `filepath.EvalSymlinks()`.
+ */
+export function canonicalPathForComparison(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const cleaned = stripWinExtendedPathPrefix(filePath);
+  const isWinPath =
+    platform === "win32" &&
+    (process.platform === "win32" || isWindowsDriveOrUncPath(cleaned));
+  const pathOps = isWinPath ? path.win32 : path;
+  const abs = pathOps.resolve(cleaned);
+  let resolved = abs;
+  if (process.platform === "win32" || !isWindowsDriveOrUncPath(cleaned)) {
+    try {
+      resolved = nativeRealpathSync(abs);
+    } catch {
+      // Walk up to the deepest existing ancestor so macOS `/tmp -> /private/tmp`
+      // symlinks and Windows 8.3 short-path parent directories still resolve
+      // even if the leaf does not exist yet or was moved during a swap.
+      const suffix: string[] = [];
+      let cursor = abs;
+      while (true) {
+        const parent = pathOps.dirname(cursor);
+        if (parent === cursor) break;
+        suffix.unshift(pathOps.basename(cursor));
+        cursor = parent;
+        try {
+          resolved = pathOps.join(nativeRealpathSync(cursor), ...suffix);
+          break;
+        } catch {
+          // Keep walking up.
+        }
+      }
+    }
+  }
+  if (platform === "win32") {
+    return stripNonRootTrailingSlashes(
+      stripWinExtendedPathPrefix(resolved).replace(/\\/g, "/").toLowerCase(),
+    );
+  }
+  return platform === "darwin" ? resolved.toLowerCase() : resolved;
 }
 
 export async function computeFileSha256(
@@ -309,6 +436,7 @@ export async function computeFileSha256(
 
 export function isSafeExecutablePath(
   filePath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
 ): filePath is string {
   if (typeof filePath !== "string") return false;
   if (
@@ -318,8 +446,13 @@ export function isSafeExecutablePath(
   ) {
     return false;
   }
-  if (!path.isAbsolute(filePath)) return false;
-  return !filePath.split(/[\\/]/).includes("..");
+  const cleaned = stripWinExtendedPathPrefix(filePath);
+  const isAbs =
+    platform === "win32"
+      ? isWindowsDriveOrUncPath(cleaned) || path.isAbsolute(cleaned)
+      : path.isAbsolute(cleaned);
+  if (!isAbs) return false;
+  return !cleaned.split(/[\\/]/).includes("..");
 }
 
 export function isSafeKillableChildPid(pid: number | undefined): pid is number {
@@ -341,6 +474,12 @@ export function validatePrivateSocketPath(
 ): PrivateSocketValidation {
   if (!socketPath || hasControlChars(socketPath)) {
     return { ok: false, reason: "invalid socket path" };
+  }
+  if (isWindowsNamedPipePath(socketPath)) {
+    // Windows Named Pipes live in the kernel pipe namespace rather than the
+    // filesystem; never call lstatSync/unlinkSync/chmod on them. Access control
+    // is enforced by the kernel Owner-only DACL plus the 256-bit auth token.
+    return { ok: true, parentDir: "" };
   }
   const resolvedSocket = path.resolve(socketPath);
   const parentDir = path.dirname(resolvedSocket);
@@ -406,6 +545,7 @@ export function validatePrivateSocketPath(
 export function readDesktopBridgeToken(
   tokenPath: string,
   expectedUid = defaultEffectiveUid(),
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   if (!tokenPath || hasControlChars(tokenPath)) return undefined;
   const resolvedToken = path.resolve(tokenPath);
@@ -415,10 +555,16 @@ export function readDesktopBridgeToken(
     if (
       parentInfo.isSymbolicLink() ||
       !parentInfo.isDirectory() ||
-      parentInfo.uid !== expectedUid ||
-      (parentInfo.mode & 0o077) !== 0
+      (platform !== "win32" &&
+        (parentInfo.uid !== expectedUid || (parentInfo.mode & 0o077) !== 0))
     ) {
       return undefined;
+    }
+    if (platform === "win32") {
+      const tokenInfo = lstatSync(resolvedToken);
+      if (tokenInfo.isSymbolicLink() || !tokenInfo.isFile()) {
+        return undefined;
+      }
     }
   } catch {
     return undefined;
@@ -435,8 +581,8 @@ export function readDesktopBridgeToken(
     if (
       !info.isFile() ||
       info.nlink !== 1 ||
-      info.uid !== expectedUid ||
-      (info.mode & 0o077) !== 0 ||
+      (platform !== "win32" &&
+        (info.uid !== expectedUid || (info.mode & 0o077) !== 0)) ||
       info.size <= 0 ||
       info.size > 4096
     ) {
@@ -458,11 +604,18 @@ export function readDesktopBridgeToken(
 export async function waitForSocketRemoval(
   socketPath: string,
   timeoutMs: number,
+  tokenPath?: string,
 ): Promise<void> {
+  const probePath = isWindowsNamedPipePath(socketPath)
+    ? tokenPath && !isWindowsNamedPipePath(tokenPath)
+      ? tokenPath
+      : undefined
+    : socketPath;
+  if (!probePath) return;
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (Date.now() < deadline) {
     try {
-      lstatSync(socketPath);
+      lstatSync(probePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       return;
@@ -478,6 +631,7 @@ export function removeStaleSocketQuietly(
   socketPath: string,
   expectedUid = defaultEffectiveUid(),
 ): void {
+  if (isWindowsNamedPipePath(socketPath)) return;
   if (!validatePrivateSocketPath(socketPath, expectedUid).ok) return;
   try {
     unlinkSync(socketPath);
@@ -529,12 +683,15 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
   socketPath,
   options,
 ) => {
+  const platform = options?.platform ?? process.platform;
   const expectedUid = options?.expectedUid ?? defaultEffectiveUid();
-  if (!validatePrivateSocketPath(socketPath, expectedUid).ok) return undefined;
-  const authToken = readDesktopBridgeToken(
-    desktopBridgeTokenPath(socketPath),
-    expectedUid,
-  );
+  const isNamedPipe = isWindowsNamedPipePath(socketPath);
+  if (!isNamedPipe && !validatePrivateSocketPath(socketPath, expectedUid).ok) {
+    return undefined;
+  }
+  const tokenPath = options?.tokenPath ?? desktopBridgeTokenPath(socketPath);
+  if (!tokenPath) return undefined;
+  const authToken = readDesktopBridgeToken(tokenPath, expectedUid, platform);
   if (!authToken) return undefined;
 
   const timeoutMs = options?.connectTimeoutMs ?? ATTACH_CONNECT_TIMEOUT_MS;
@@ -554,7 +711,7 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
     const onConnect = (): void => finish(conn);
     const onError = (error: NodeJS.ErrnoException): void => {
       conn.destroy();
-      if (error.code === "ECONNREFUSED") {
+      if (!isNamedPipe && error.code === "ECONNREFUSED") {
         removeStaleSocketQuietly(socketPath, expectedUid);
       }
       finish(undefined);
@@ -597,8 +754,8 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
     rl.close();
     if (detached) return;
     if (stopping) {
-      void waitForSocketRemoval(socketPath, stopGraceMs).finally(() =>
-        notifyExit(0),
+      void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).finally(
+        () => notifyExit(0),
       );
       return;
     }
@@ -645,8 +802,8 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
         socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
       }
       if (socket.destroyed) {
-        void waitForSocketRemoval(socketPath, stopGraceMs).finally(() =>
-          notifyExit(0),
+        void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).finally(
+          () => notifyExit(0),
         );
       }
     },

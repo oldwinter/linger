@@ -60,6 +60,14 @@ export class AppLifecycle {
       const alreadyRequested = this.#quitRequested || this.#replacing;
       if (keepServices) {
         this.#replacing = true;
+        // External NSIS uninstall (`Uninstall LingerX.exe`) and manual setup
+        // (`LingerX-Setup.exe`) invoke `--quit --keep-services` without calling
+        // `requestUpdateQuit()` first; cleanly terminate the daemon instead of
+        // detaching an orphan while still returning `"update"` from beginQuit()
+        // so we do not race NSIS's own `--stop` teardown.
+        if (!this.#updating) {
+          this.#detachDaemonOnRestart = false;
+        }
       } else {
         this.#quitRequested = true;
         this.#quitStartedAt ??= this.#now();
@@ -104,9 +112,25 @@ export class AppLifecycle {
     return this.#detachDaemonOnRestart;
   }
 
-  requestUpdateQuit(): void {
+  // Locks the daemon detach decision before spawning an external Windows
+  // installer/helper so a racing `--quit --keep-services` second-instance
+  // signal cannot override cleanRestart or hot-survival semantics.
+  prepareUpdateQuit(options: { readonly detachDaemon: boolean }): void {
     this.#updating = true;
     this.#relaunch = false;
+    this.#detachDaemonOnRestart = options.detachDaemon;
+  }
+
+  cancelPreparedUpdateQuit(): void {
+    if (this.#phase === "quitting") return;
+    this.#updating = false;
+    this.#detachDaemonOnRestart = true;
+  }
+
+  requestUpdateQuit(options?: { readonly detachDaemon?: boolean }): void {
+    this.#updating = true;
+    this.#relaunch = false;
+    this.#detachDaemonOnRestart = options?.detachDaemon ?? true;
     if (this.#phase !== "quitting") this.#quit();
   }
 

@@ -398,4 +398,64 @@ describe("AppLifecycle", () => {
     expect(cleanRestart.shouldRelaunch()).toBe(true);
     expect(cleanRestart.beginQuit()).toBe("update");
   });
+
+  it("disables daemon detach for external --quit --keep-services and honors prepared in-app update quit (P1-1)", () => {
+    // 1) External uninstaller / manual setup.exe sending --quit --keep-services
+    // without an in-app update quit MUST terminate the daemon (no orphan).
+    const externalReplace = new AppLifecycle({ quit: vi.fn() });
+    externalReplace.handleSecondInstance([
+      "LingerX.exe",
+      "--quit",
+      "--keep-services",
+    ]);
+    expect(externalReplace.shouldDetachDaemonOnUpdate()).toBe(false);
+    expect(externalReplace.beginQuit()).toBe("update");
+
+    // 2) In-app hot-survival update quit (requestUpdateQuit or prepareUpdateQuit)
+    // followed by setup.exe's --quit --keep-services preserves detach = true.
+    const inAppUpdate = new AppLifecycle({ quit: vi.fn() });
+    inAppUpdate.requestUpdateQuit({ detachDaemon: true });
+    inAppUpdate.handleSecondInstance([
+      "LingerX.exe",
+      "--quit",
+      "--keep-services",
+    ]);
+    expect(inAppUpdate.shouldDetachDaemonOnUpdate()).toBe(true);
+    expect(inAppUpdate.beginQuit()).toBe("update");
+
+    const preparedHot = new AppLifecycle({ quit: vi.fn() });
+    preparedHot.prepareUpdateQuit({ detachDaemon: true });
+    preparedHot.handleSecondInstance([
+      "LingerX.exe",
+      "--quit",
+      "--keep-services",
+    ]);
+    expect(preparedHot.shouldDetachDaemonOnUpdate()).toBe(true);
+    expect(preparedHot.beginQuit()).toBe("update");
+
+    // 3) Prepared clean restart locks detach = false BEFORE setup.exe races in
+    // with --quit --keep-services, and cancelPreparedUpdateQuit restores defaults.
+    const preparedClean = new AppLifecycle({ quit: vi.fn() });
+    preparedClean.prepareUpdateQuit({ detachDaemon: false });
+    preparedClean.handleSecondInstance([
+      "LingerX.exe",
+      "--quit",
+      "--keep-services",
+    ]);
+    expect(preparedClean.shouldDetachDaemonOnUpdate()).toBe(false);
+    expect(preparedClean.beginQuit()).toBe("update");
+
+    const cancelled = new AppLifecycle({ quit: vi.fn() });
+    cancelled.prepareUpdateQuit({ detachDaemon: false });
+    expect(cancelled.shouldDetachDaemonOnUpdate()).toBe(false);
+    cancelled.cancelPreparedUpdateQuit();
+    expect(cancelled.shouldDetachDaemonOnUpdate()).toBe(true);
+    // After reset, an external --quit --keep-services again cleanly stops daemon.
+    cancelled.handleSecondInstance([
+      "LingerX.exe",
+      "--quit",
+      "--keep-services",
+    ]);
+    expect(cancelled.shouldDetachDaemonOnUpdate()).toBe(false);
+  });
 });

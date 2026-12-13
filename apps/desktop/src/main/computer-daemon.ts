@@ -24,12 +24,14 @@ import {
   DESKTOP_BRIDGE_PROTOCOL_VERSION,
   DESKTOP_BRIDGE_SOCKET_NAME,
   DESKTOP_BRIDGE_TOKEN_NAME,
+  DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX,
   DETACH_FLUSH_TIMEOUT_MS,
   MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
   SPAWN_SOCKET_CONNECT_TIMEOUT_MS,
   STOP_GRACE_MS,
   attachDesktopBridgeSocket,
   canonicalPath,
+  canonicalPathForComparison,
   computeFileSha256,
   defaultEffectiveUid,
   desktopBridgeSocketPath,
@@ -37,6 +39,7 @@ import {
   flushDetachAndClose,
   isSafeExecutablePath,
   isSafeKillableChildPid,
+  isWindowsNamedPipePath,
   parseStatusFrame,
   readDesktopBridgeToken,
   validatePrivateSocketPath,
@@ -54,13 +57,16 @@ export {
   DESKTOP_BRIDGE_PROTOCOL_VERSION,
   DESKTOP_BRIDGE_SOCKET_NAME,
   DESKTOP_BRIDGE_TOKEN_NAME,
+  DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX,
   DETACH_FLUSH_TIMEOUT_MS,
   MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
   SPAWN_SOCKET_CONNECT_TIMEOUT_MS,
   STOP_GRACE_MS,
   attachDesktopBridgeSocket,
+  canonicalPathForComparison,
   desktopBridgeSocketPath,
   desktopBridgeTokenPath,
+  isWindowsNamedPipePath,
   readDesktopBridgeToken,
   validatePrivateSocketPath,
   type AttachDesktopSocket,
@@ -108,6 +114,7 @@ import { processProxyEnv } from "./system-proxy.js";
 
 export interface SpawnDaemonLaunchOptions {
   readonly desktopSocket?: string;
+  readonly desktopTokenPath?: string;
 }
 export type SpawnDaemon = (
   configFile: string,
@@ -573,6 +580,7 @@ export class ComputerDaemonModule implements Module {
     readonly teamhubCliDirectory?: string;
     readonly cliNodePath?: string;
     readonly toolsNodePath?: string;
+    readonly windowsRuntimeDir?: string;
   } {
     const executablePath = this.currentExecutablePath();
     const effectiveEnv = this.#env
@@ -581,6 +589,7 @@ export class ComputerDaemonModule implements Module {
     const computerToolsDir = effectiveEnv?.LINGER_COMPUTER_TOOLS_DIR?.trim();
     const cliNodePath = effectiveEnv?.LINGER_CLI_NODE_PATH?.trim();
     const toolsNodePath = effectiveEnv?.LINGER_TOOLS_NODE_PATH?.trim();
+    const windowsRuntimeDir = effectiveEnv?.LINGER_WINDOWS_RUNTIME_DIR?.trim();
     const teamhubCliDirectory =
       this.#teamhubCliOverride ?? this.#options.teamhubCliDirectory;
     return {
@@ -589,6 +598,7 @@ export class ComputerDaemonModule implements Module {
       ...(teamhubCliDirectory ? { teamhubCliDirectory } : {}),
       ...(cliNodePath ? { cliNodePath } : {}),
       ...(toolsNodePath ? { toolsNodePath } : {}),
+      ...(windowsRuntimeDir ? { windowsRuntimeDir } : {}),
     };
   }
 
@@ -617,8 +627,8 @@ export class ComputerDaemonModule implements Module {
     return path.join(this.#options.directory, "state");
   }
 
-  // Private Unix domain socket path for Desktop <-> Daemon control, or
-  // undefined on Windows or when detached socket mode is disabled.
+  // Private control bridge address (Unix domain socket on macOS/Linux,
+  // Owner-ACL Named Pipe on Windows), or undefined when detached socket mode is disabled.
   desktopSocketPath(): string | undefined {
     if (!this.#useDesktopSocket()) return undefined;
     return (
@@ -629,14 +639,19 @@ export class ComputerDaemonModule implements Module {
     );
   }
 
+  desktopTokenPath(socketPath?: string): string | undefined {
+    const resolvedSocket = socketPath ?? this.desktopSocketPath();
+    if (!resolvedSocket) return undefined;
+    const token = desktopBridgeTokenPath(resolvedSocket, this.stateDirectory());
+    return token || undefined;
+  }
+
   #platform(): NodeJS.Platform {
     return this.#options.platform ?? process.platform;
   }
 
   #useDesktopSocket(): boolean {
-    return (
-      this.#options.detachedSocket === true && this.#platform() !== "win32"
-    );
+    return this.#options.detachedSocket === true;
   }
 
   // Operations the daemon is executing right now.
@@ -1240,12 +1255,13 @@ export class ComputerDaemonModule implements Module {
       }
     }
     if (this.#expectedDaemonExecutable) {
-      if (!isSafeExecutablePath(status.executable_path)) {
+      const platform = this.#platform();
+      if (!isSafeExecutablePath(status.executable_path, platform)) {
         return true;
       }
       if (
-        canonicalPath(status.executable_path) !==
-        canonicalPath(this.#expectedDaemonExecutable)
+        canonicalPathForComparison(status.executable_path, platform) !==
+        canonicalPathForComparison(this.#expectedDaemonExecutable, platform)
       ) {
         return true;
       }
@@ -1264,10 +1280,13 @@ export class ComputerDaemonModule implements Module {
     | { readonly outcome: "fallback" }
   > {
     const attach = this.#options.attachSocket ?? attachDesktopBridgeSocket;
+    const tokenPath = this.desktopTokenPath(socketPath);
     let attached: DaemonChild | undefined;
     try {
       attached = await attach(socketPath, {
         features: this.#options.permissions ? DAEMON_FEATURES : [],
+        ...(tokenPath ? { tokenPath } : {}),
+        platform: this.#platform(),
       });
     } catch (error) {
       this.#ctx?.log.warn("computer_daemon.attach_failed", {
@@ -1566,8 +1585,14 @@ export class ComputerDaemonModule implements Module {
         ...env,
         [TOKEN_ENV]: credential.token,
       };
+      const tokenPath = socketPath
+        ? this.desktopTokenPath(socketPath)
+        : undefined;
       child = socketPath
-        ? spawnFn(configFile, launchEnv, { desktopSocket: socketPath })
+        ? spawnFn(configFile, launchEnv, {
+            desktopSocket: socketPath,
+            ...(tokenPath ? { desktopTokenPath: tokenPath } : {}),
+          })
         : spawnFn(configFile, launchEnv);
     } catch (error) {
       if (startingDriver && this.#driver !== startingDriver) return;
@@ -1843,6 +1868,7 @@ export class ComputerDaemonModule implements Module {
     const child = this.#child;
     if (!child) return this.#waitDriver(closingDriver);
     this.#child = undefined;
+    this.#resolvePendingDrainAcksUnconfirmed();
     this.#setRunning(0);
     this.#setModelInvokes(0);
     this.#setComputerUseApps([]);
@@ -1990,6 +2016,10 @@ function readDetachedLogReason(
 ): string | undefined {
   let fd: number | undefined;
   try {
+    if (fsConstants.O_NOFOLLOW === undefined) {
+      const preInfo = lstatSync(logFile);
+      if (preInfo.isSymbolicLink() || !preInfo.isFile()) return undefined;
+    }
     const flags =
       fsConstants.O_RDONLY |
       (fsConstants.O_NOFOLLOW ?? 0) |
@@ -2031,7 +2061,9 @@ function spawnDetachedSocketDaemon(
   env: Record<string, string>,
   desktopSocket: string,
   logOptions?: SpawnDaemonOptions,
+  desktopTokenPath?: string,
 ): DaemonChild {
+  const platform = logOptions?.platform ?? process.platform;
   const spawnProcess = logOptions?.spawnProcess ?? spawn;
   const expectedUid = logOptions?.expectedUid ?? defaultEffectiveUid();
   const connectTimeoutMs =
@@ -2040,7 +2072,10 @@ function spawnDetachedSocketDaemon(
     logOptions?.maxReconnectAttempts ?? SPAWN_SOCKET_MAX_RECONNECT_ATTEMPTS;
   const reconnectBaseDelayMs =
     logOptions?.reconnectBaseDelayMs ?? SPAWN_SOCKET_RECONNECT_BASE_DELAY_MS;
-  const tokenPath = desktopBridgeTokenPath(desktopSocket);
+  const isNamedPipe = isWindowsNamedPipePath(desktopSocket);
+  const stateDir = path.join(path.dirname(configFile), "state");
+  const tokenPath =
+    desktopTokenPath ?? desktopBridgeTokenPath(desktopSocket, stateDir);
 
   mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
   rotateDetachedLogIfNeeded(
@@ -2048,6 +2083,15 @@ function spawnDetachedSocketDaemon(
     logOptions?.maxFileBytes,
     logOptions?.maxRotations,
   );
+  if (fsConstants.O_NOFOLLOW === undefined) {
+    try {
+      if (lstatSync(logFile).isSymbolicLink()) {
+        throw new Error(`Refusing symlinked detached daemon log: ${logFile}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    }
+  }
   const openFlags =
     fsConstants.O_WRONLY |
     fsConstants.O_CREAT |
@@ -2068,8 +2112,10 @@ function spawnDetachedSocketDaemon(
       {
         cwd: path.dirname(configFile),
         env,
-        // Regular file descriptors for stdout/stderr (no pipes to Electron) so
-        // detaching on update never triggers SIGPIPE in the Go daemon.
+        // Regular file descriptors for stdout/stderr (pointing to
+        // `<userData>/logs/computer-daemon.log`, outside `<installDir>` and
+        // with no pipes to Electron) so detaching on update survives cleanly
+        // across Unix and Windows while preserving daemon diagnostics.
         stdio: ["ignore", logFd, logFd],
         detached: true,
         windowsHide: true,
@@ -2173,11 +2219,16 @@ function spawnDetachedSocketDaemon(
       if (!stopping) notifyExit(null, "desktop bridge socket connect timeout");
       return;
     }
-    if (!validatePrivateSocketPath(desktopSocket, expectedUid).ok) {
+    if (
+      !isNamedPipe &&
+      !validatePrivateSocketPath(desktopSocket, expectedUid).ok
+    ) {
       handleReconnectOrFail("desktop bridge socket unavailable");
       return;
     }
-    const authToken = readDesktopBridgeToken(tokenPath, expectedUid);
+    const authToken = tokenPath
+      ? readDesktopBridgeToken(tokenPath, expectedUid, platform)
+      : undefined;
     if (!authToken) {
       handleReconnectOrFail("desktop bridge auth token unavailable");
       return;
@@ -2303,7 +2354,7 @@ function spawnDetachedSocketDaemon(
         preConnectStopTimer = undefined;
         if (detached || exited || socket) return;
         try {
-          if (isSafeKillableChildPid(child.pid))
+          if (platform !== "win32" && isSafeKillableChildPid(child.pid))
             process.kill(-child.pid, "SIGTERM");
           else child.kill("SIGTERM");
         } catch {
@@ -2322,7 +2373,7 @@ function spawnDetachedSocketDaemon(
       rl?.close();
       if (socket && !socket.destroyed) socket.destroy();
       try {
-        if (isSafeKillableChildPid(child.pid))
+        if (platform !== "win32" && isSafeKillableChildPid(child.pid))
           process.kill(-child.pid, "SIGKILL");
         else child.kill("SIGKILL");
       } catch {
@@ -2361,7 +2412,7 @@ export const spawnDaemon =
   ): SpawnDaemon =>
   (configFile, env, launchOptions) => {
     const platform = logOptions?.platform ?? process.platform;
-    if (platform !== "win32" && launchOptions?.desktopSocket) {
+    if (launchOptions?.desktopSocket) {
       return spawnDetachedSocketDaemon(
         executable,
         logFile,
@@ -2369,6 +2420,7 @@ export const spawnDaemon =
         env,
         launchOptions.desktopSocket,
         logOptions,
+        launchOptions.desktopTokenPath,
       );
     }
     const spawnProcess = logOptions?.spawnProcess ?? spawn;

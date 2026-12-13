@@ -72,6 +72,9 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
   #debounceEndsAt: string | undefined;
   #debounceTimer: NodeJS.Timeout | undefined;
   #switchPromise: Promise<boolean> | undefined;
+  #switchForced = false;
+  #pendingForceWaiters = 0;
+  #drainGeneration = 0;
   #drainFenceArmed = false;
   readonly #pending = new Set<DeferredUpgradeComponent>();
   readonly #unsubscribe: (() => void)[] = [];
@@ -212,6 +215,7 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
     }
     if (this.#phase !== "pending" || this.#pending.size === 0) return;
     this.#mode = "draining";
+    this.#drainGeneration += 1;
     this.#armDrainFence();
     this.#ctx?.log.info("deferred_upgrade.drain_requested", {
       ...(this.#targetVersion ? { target_version: this.#targetVersion } : {}),
@@ -226,6 +230,7 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
     if (this.#stopped || this.#phase !== "pending") return;
     if (this.#mode !== "draining" && !this.#drainFenceArmed) return;
     this.#mode = "natural_idle";
+    this.#drainGeneration += 1;
     this.#releaseDrainFence();
     this.#clearDebounceTimer();
     this.#ctx?.log.info("deferred_upgrade.drain_cancelled");
@@ -238,11 +243,28 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
    * structured `update_install` (preserving InterruptedTaskWatchdog recovery)
    * and atomically upgrades backend + daemon + seed right away.
    */
-  forceSwitchNow(): Promise<boolean> {
+  async forceSwitchNow(): Promise<boolean> {
     if (this.#stopped || this.#pending.size === 0) {
-      return Promise.resolve(false);
+      return false;
     }
-    if (this.#switchPromise) return this.#switchPromise;
+    if (this.#switchPromise) {
+      if (this.#switchForced) return this.#switchPromise;
+      this.#pendingForceWaiters += 1;
+      let inFlightOk: boolean;
+      try {
+        inFlightOk = await this.#switchPromise;
+      } finally {
+        this.#pendingForceWaiters -= 1;
+      }
+      if (inFlightOk) return true;
+      if (this.#stopped || this.#pending.size === 0) {
+        if (this.#pendingForceWaiters === 0 && this.#mode !== "draining") {
+          this.#releaseDrainFence();
+        }
+        return false;
+      }
+      return this.#runSwitch({ force: true });
+    }
     return this.#runSwitch({ force: true });
   }
 
@@ -410,8 +432,12 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
 
   #runSwitch(options: { readonly force: boolean }): Promise<boolean> {
     if (this.#switchPromise) return this.#switchPromise;
+    this.#switchForced = options.force;
     const run = this.#executeSwitch(options).finally(() => {
-      if (this.#switchPromise === run) this.#switchPromise = undefined;
+      if (this.#switchPromise === run) {
+        this.#switchPromise = undefined;
+        this.#switchForced = false;
+      }
     });
     this.#switchPromise = run;
     return run;
@@ -433,9 +459,27 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
     this.#clearDebounceTimer();
     const daemon = this.#daemon();
     if (!options.force) {
+      const modeAtStart = this.#mode;
+      const drainGenAtStart = this.#drainGeneration;
       const ack = await this.#armDrainFenceConfirmed();
       if (this.#stopped || this.#pending.size === 0) {
         if (this.#mode !== "draining") this.#releaseDrainFence();
+        return false;
+      }
+      if (
+        modeAtStart === "draining" &&
+        (this.#mode !== "draining" || this.#drainGeneration !== drainGenAtStart)
+      ) {
+        if (this.#mode !== "draining") {
+          this.#releaseDrainFence();
+        }
+        this.#evaluateSchedule();
+        this.#emitChanged();
+        return false;
+      }
+      if (this.#pendingForceWaiters > 0) {
+        // Yield immediately to the waiting `forceSwitchNow()` call; keep the
+        // drain fence armed so no additional tasks sneak in before forced cutover.
         return false;
       }
       if (
