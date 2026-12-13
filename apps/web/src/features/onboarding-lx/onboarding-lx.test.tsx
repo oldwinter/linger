@@ -19,6 +19,7 @@ import {
   ModeCommands,
   useModeMenu,
 } from "@/features/rooms/interface-mode/mode-controls";
+import { useInterfacePreferences } from "@/features/rooms/interface-mode/use-interface-preferences";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { SettingsLayout } from "@/features/settings/settings-page";
 import ComposerNetwork from "@/features/system-monitor/composer-network";
@@ -35,6 +36,7 @@ import {
   matchesAcceleratorEvent,
 } from "./shortcut-keys";
 import {
+  mergeOnboardingLxStates,
   readOnboardingLxState,
   shouldAutoOpenOnboardingLx,
   writeOnboardingLxState,
@@ -239,6 +241,9 @@ function installDesktopBridge(initial: DesktopOnboardingLxState) {
           : {}),
         ...(patch.checklistDismissed !== undefined
           ? { checklistDismissed: patch.checklistDismissed }
+          : {}),
+        ...(patch.interfaceMode !== undefined
+          ? { interfaceMode: patch.interfaceMode ?? undefined }
           : {}),
         milestones: nextMilestones,
       };
@@ -766,5 +771,110 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
       expect(simpleCard).toBeVisible();
       expect(simpleCard.querySelector("ul")).toBeNull();
     }
+  });
+
+  it("never re-opens first-run onboarding after localhost port drift wipes localStorage for existing Desktop users, while keeping manual re-entry", async () => {
+    localStorage.clear();
+    const runtime = createTestTeamHubRuntime();
+    // Simulate port drift: localStorage is completely empty, while Desktop has
+    // prior milestones (upgraded user) and the user has multiple rooms / chat history.
+    const { api, triggerTrayOpen } = installDesktopBridge(
+      makeDesktopState({
+        completedAt: undefined,
+        skippedAt: undefined,
+        milestones: { first_chat: "2026-12-10T08:00:00.000Z" },
+      }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/rooms/room-am/chat"]}
+          >
+            <InterfaceContext
+              value={makeInterfaceContextValue({ simple: true })}
+            >
+              <OnboardingLxProvider
+                accountId="acct-port-drift"
+                activeRoomId="room-am"
+                anotherMeRoomId="room-am"
+                hasChatHistory
+                inChat
+                inert={false}
+                roomCount={5}
+                roomsLoaded
+                tenantId="tenant-northstar"
+              >
+                <div data-testid="main-content">Ready</div>
+              </OnboardingLxProvider>
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("main-content")).toBeVisible();
+    await waitFor(() => expect(api.getState).toHaveBeenCalled());
+    // Must backfill durable completion state into Desktop main process.
+    await waitFor(() =>
+      expect(api.updateState).toHaveBeenCalledWith(
+        expect.objectContaining({ completedAt: expect.any(String) }),
+      ),
+    );
+    expect(screen.queryByTestId("onboarding-lx-modal")).toBeNull();
+
+    // Manual re-entry via Tray menu still works cleanly.
+    act(() => {
+      triggerTrayOpen({ mode: "revisit", step: 1 });
+    });
+    expect(await screen.findByTestId("onboarding-lx-modal")).toBeVisible();
+  });
+
+  it("restores persisted Expert Mode from Desktop main process when origin port drift clears localStorage", async () => {
+    localStorage.clear();
+    const { api } = installDesktopBridge(
+      makeDesktopState({
+        completedAt: "2026-12-10T08:00:00.000Z",
+        interfaceMode: "expert",
+      }),
+    );
+
+    function ModeProbe() {
+      const prefs = useInterfacePreferences("acct-port-drift-expert");
+      return (
+        <div>
+          <span data-testid="mode-probe">
+            {prefs.simple ? "simple" : "expert"}
+          </span>
+          <button onClick={() => prefs.choose("simple")} type="button">
+            Switch to simple
+          </button>
+        </div>
+      );
+    }
+
+    render(<ModeProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("mode-probe")).toHaveTextContent("expert"),
+    );
+    expect(api.updateState).not.toHaveBeenCalled();
+
+    // Explicit user switch persists back to Desktop main process.
+    fireEvent.click(screen.getByRole("button", { name: "Switch to simple" }));
+    expect(screen.getByTestId("mode-probe")).toHaveTextContent("simple");
+    expect(api.updateState).toHaveBeenCalledWith({ interfaceMode: "simple" });
+  });
+
+  it("safely merges partial Desktop onboarding state without throwing on missing milestones or grantedFolders", () => {
+    const merged = mergeOnboardingLxStates(
+      readOnboardingLxState("acct-partial"),
+      {} as unknown as DesktopOnboardingLxState,
+    );
+    expect(merged.milestones).toEqual({});
+    expect(merged.checklistDismissed).toBe(false);
   });
 });

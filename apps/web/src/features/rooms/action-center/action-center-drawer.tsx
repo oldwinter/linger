@@ -17,6 +17,7 @@ import type {
 } from "../use-room-activity";
 import type { RecentlyCompletedTask } from "../working-now";
 import type { ActionCenterTab } from "./action-center-summary";
+import { LiveCenterErrorBoundary } from "./live-center-boundary";
 import {
   type ActionCenterTabRequest,
   LiveCenterPanel,
@@ -244,27 +245,32 @@ export function ActionCenterDrawer({
         role="dialog"
         tabIndex={-1}
       >
-        <LiveCenterPanel
-          accountId={accountId}
-          activeRoomId={activeRoomId}
-          closeButtonRef={closeButtonRef}
-          currentActorId={currentActorId}
-          failedRoomIds={failedRoomIds}
-          failedRoomsByRoomId={failedRoomsByRoomId}
-          initialTab={initialTab}
+        <LiveCenterErrorBoundary
           mode="overlay"
-          onClose={onClose}
-          onNavigate={handleRoomJump}
-          onTaskCanceled={onTaskCanceled}
-          onTaskCancelFailed={onTaskCancelFailed}
-          recentlyCompletedTasks={recentlyCompletedTasks}
-          rooms={rooms}
-          runningRoomIds={runningRoomIds}
-          runningTasks={runningTasks}
-          tabRequest={tabRequest}
-          tenantId={tenantId}
-          titleId={titleId}
-        />
+          resetKey={`${tenantId}:${tabRequest?.seq ?? 0}`}
+        >
+          <LiveCenterPanel
+            accountId={accountId}
+            activeRoomId={activeRoomId}
+            closeButtonRef={closeButtonRef}
+            currentActorId={currentActorId}
+            failedRoomIds={failedRoomIds}
+            failedRoomsByRoomId={failedRoomsByRoomId}
+            initialTab={initialTab}
+            mode="overlay"
+            onClose={onClose}
+            onNavigate={handleRoomJump}
+            onTaskCanceled={onTaskCanceled}
+            onTaskCancelFailed={onTaskCancelFailed}
+            recentlyCompletedTasks={recentlyCompletedTasks}
+            rooms={rooms}
+            runningRoomIds={runningRoomIds}
+            runningTasks={runningTasks}
+            tabRequest={tabRequest}
+            tenantId={tenantId}
+            titleId={titleId}
+          />
+        </LiveCenterErrorBoundary>
       </section>
     </div>,
     document.body,

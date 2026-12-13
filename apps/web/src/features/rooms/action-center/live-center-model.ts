@@ -201,7 +201,8 @@ function primaryAgentForWorkItem(
   item: TeamHubWorkItem,
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
 ): TeamHubActorRef | undefined {
-  const assignedAgent = item.assignees.find(
+  const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+  const assignedAgent = assignees.find(
     (assignment) => assignment?.actor?.kind === "agent",
   )?.actor;
   if (assignedAgent) return assignedAgent;
@@ -311,16 +312,16 @@ export function buildLiveCenterModel({
     if (wi.snoozed_until) {
       inboxSnoozeByWorkItemId.set(wi.id, wi.snoozed_until);
     }
-    if (waitingEntry.pending_decision_ids.length > 0) {
-      inboxPendingDecisionIdsByWorkItemId.set(
-        wi.id,
-        waitingEntry.pending_decision_ids,
-      );
+    const pendingIds = Array.isArray(waitingEntry.pending_decision_ids)
+      ? waitingEntry.pending_decision_ids
+      : [];
+    if (pendingIds.length > 0) {
+      inboxPendingDecisionIdsByWorkItemId.set(wi.id, pendingIds);
     }
   }
 
   const pendingDecisions = normalizedInbox.decisions.filter(
-    (decision) => decision.card.status === "pending",
+    (decision) => decision.card?.status === "pending",
   );
   const decisionsById = new Map(
     pendingDecisions.map((decision) => [decision.decision_id, decision]),
@@ -434,12 +435,13 @@ export function buildLiveCenterModel({
     }
   }
   for (const reg of agents) {
+    if (!reg?.actor?.id) continue;
     const existing = agentDirectory.get(reg.actor.id);
     if (!existing) {
       agentDirectory.set(reg.actor.id, {
         actorId: reg.actor.id,
         count: 0,
-        displayName: reg.actor.display_name,
+        displayName: reg.actor.display_name ?? "",
         roomId: directRoomByAgentId.get(reg.actor.id),
       });
     }
@@ -467,7 +469,7 @@ export function buildLiveCenterModel({
     }
   }
   for (const decision of rawUnattachedDecisions) {
-    if (!decision.snoozed && decision.card.requester.kind === "agent") {
+    if (!decision.snoozed && decision.card?.requester?.kind === "agent") {
       bumpAgent(
         decision.card.requester.id,
         decision.card.requester.display_name,
@@ -535,7 +537,10 @@ export function buildLiveCenterModel({
         if (filter.snoozedOnly && !entry.snoozed) return false;
         if (!filter.showSnoozed && entry.snoozed) return false;
         if (agentId) {
-          const matchesAssignee = entry.item.assignees.some(
+          const entryAssignees = Array.isArray(entry.item.assignees)
+            ? entry.item.assignees
+            : [];
+          const matchesAssignee = entryAssignees.some(
             (assignment) => assignment?.actor?.id === agentId,
           );
           const matchesPrimary = entry.agentActor?.id === agentId;
@@ -590,15 +595,15 @@ export function buildLiveCenterModel({
   const matchesDecision = (decision: TeamHubNeedsYouDecisionItem) => {
     if (agentId) {
       const roomAgentId = agentIdForRoom(roomsById.get(decision.room_id));
-      if (decision.card.requester.id !== agentId && roomAgentId !== agentId) {
+      if (decision.card?.requester?.id !== agentId && roomAgentId !== agentId) {
         return false;
       }
     }
     return matchesQuery(
       [
-        decision.card.title,
+        decision.card?.title,
         decision.room_name,
-        decision.card.requester.display_name,
+        decision.card?.requester?.display_name,
       ],
       q,
     );

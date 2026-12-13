@@ -1222,7 +1222,7 @@ function EntryCard({
               canRefresh && onRefreshPage ? (
                 <div className="group relative flex min-w-0" key={entry.key}>
                   <WikiEntryLink
-                    className="wiki-card-row flex-1 pr-10"
+                    className="wiki-card-row min-w-0 flex-1 pr-10"
                     documentPath={documentPath}
                     entry={entry}
                     tenantId={tenantId}
@@ -1242,7 +1242,7 @@ function EntryCard({
                 </div>
               ) : (
                 <WikiEntryLink
-                  className="wiki-card-row"
+                  className="wiki-card-row min-w-0"
                   documentPath={documentPath}
                   entry={entry}
                   key={entry.key}

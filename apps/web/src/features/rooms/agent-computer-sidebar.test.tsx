@@ -367,11 +367,13 @@ describe("RoomSecondaryNavigation multi-computer grouping (Proposal A)", () => {
     // Zero bottom-right computer signets anywhere (including DirectRoomLink & AnotherMeCard).
     expect(container.querySelector("[data-computer-signet]")).toBeNull();
 
-    // AnotherMeCard shows quiet host tag on the title line and zero overlay on its hero avatar.
+    // AnotherMeCard shows quiet host tag on the title line with shrink-0 so
+    // short local labels ("This computer") are never crushed.
     const anotherMeLink = screen.getByRole("link", { name: "Another Me chat" });
     const anotherMeTag = anotherMeLink.querySelector("[data-agent-host-tag]");
     expect(anotherMeTag).toHaveAttribute("data-host-tag-variant", "quiet");
     expect(anotherMeTag).toHaveTextContent("This computer");
+    expect(anotherMeTag).toHaveClass("shrink-0");
     expect(anotherMeLink.querySelector("[data-computer-signet]")).toBeNull();
 
     // Every DirectRoomLink keeps <ActorAvatar> as direct first child of `.workspace-nav-row`

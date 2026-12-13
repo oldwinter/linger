@@ -5,6 +5,7 @@ export type OnboardingLxOpenMode = "first_run" | "revisit";
 export type OnboardingLxOpenSurface = "guide" | "pair_phone";
 export type OnboardingLxStep = 1 | 2;
 export type OnboardingLxRadarRoute = "local" | "existing" | "browse";
+export type OnboardingLxInterfaceMode = "simple" | "expert";
 
 export const ONBOARDING_LX_MILESTONE_IDS = [
   "first_chat",
@@ -221,6 +222,7 @@ export interface OnboardingLxStatePatch {
   readonly completedAt?: string | null;
   readonly skippedAt?: string | null;
   readonly checklistDismissed?: boolean;
+  readonly interfaceMode?: OnboardingLxInterfaceMode | null;
   readonly milestones?: Partial<Record<OnboardingLxMilestoneId, string | null>>;
 }
 
@@ -237,6 +239,7 @@ export interface OnboardingLxDesktopState {
   readonly completedAt?: string;
   readonly skippedAt?: string;
   readonly checklistDismissed: boolean;
+  readonly interfaceMode?: OnboardingLxInterfaceMode;
   readonly milestones: OnboardingLxMilestones;
   readonly quickPhonePairing?: OnboardingLxQuickPhonePairingState;
 }

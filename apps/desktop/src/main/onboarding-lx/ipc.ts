@@ -50,6 +50,7 @@ const statePatchInput = z
     completedAt: timestampOrNull.optional(),
     skippedAt: timestampOrNull.optional(),
     checklistDismissed: z.boolean().optional(),
+    interfaceMode: z.enum(["simple", "expert"]).nullable().optional(),
     milestones: z
       .object({
         first_chat: timestampOrNull.optional(),
@@ -160,6 +161,9 @@ export function registerOnboardingLxDesktopIpc(
         : {}),
       ...(parsed.checklistDismissed !== undefined
         ? { checklistDismissed: parsed.checklistDismissed }
+        : {}),
+      ...(parsed.interfaceMode !== undefined
+        ? { interfaceMode: parsed.interfaceMode }
         : {}),
       ...(parsed.milestones !== undefined
         ? { milestones: parsed.milestones }

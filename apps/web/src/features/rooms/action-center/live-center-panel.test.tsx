@@ -18,6 +18,7 @@ import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { LiveCenterErrorBoundary } from "./live-center-boundary";
 import { LiveCenterPanel } from "./live-center-panel";
 
 function LocationEcho() {
@@ -450,6 +451,135 @@ describe("LiveCenterPanel", () => {
       ).toBeVisible();
     } finally {
       await setLanguage("en");
+    }
+  });
+
+  it("clears the search query on Escape and survives Go null routine cadences without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        created_at: "2026-12-12T08:00:00Z",
+        created_by: ownerActor,
+        description: "",
+        direct_peer: {
+          display_name: "Codex",
+          id: "actor-codex",
+          kind: "agent",
+          tenant_id: tenantId,
+        },
+        direct_peer_active: true,
+        id: "room-codex",
+        kind: "direct",
+        latest_room_seq: 1,
+        name: "Codex",
+        read_through_room_seq: 1,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+    ];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [
+          {
+            cadence: null,
+            created_at: "2026-12-12T08:00:00Z",
+            created_by_actor_id: ownerActor.id,
+            enabled: true,
+            id: "routine-null-cadence",
+            instruction: "Watch Gmail inbox",
+            listener: { app: "gmail" },
+            name: "Gmail listener",
+            revision: 1,
+            room_id: "room-codex",
+            updated_at: "2026-12-12T08:00:00Z",
+          },
+          {
+            cadence: { kind: "" },
+            created_at: "2026-12-12T08:00:00Z",
+            created_by_actor_id: ownerActor.id,
+            enabled: false,
+            id: "routine-empty-cadence",
+            instruction: "Empty cadence kind",
+            name: "Empty cadence",
+            revision: 1,
+            room_id: "room-codex",
+            updated_at: "2026-12-12T08:00:00Z",
+          },
+        ],
+        page: { has_more: false },
+      }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={rooms}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const searchInput =
+      screen.getByTestId<HTMLInputElement>("live-center-search");
+    fireEvent.change(searchInput, { target: { value: "staging" } });
+    expect(searchInput.value).toBe("staging");
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(searchInput.value).toBe("");
+
+    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+    expect(
+      await screen.findByTestId("live-center-automations-section"),
+    ).toBeVisible();
+  });
+
+  it("renders a local recovery fallback inside the 2nd sidebar when a child throws", () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    function Boom(): never {
+      throw new Error("boom");
+    }
+    try {
+      render(
+        <LiveCenterErrorBoundary desktopHeader resetKey="tenant-1:1">
+          <Boom />
+        </LiveCenterErrorBoundary>,
+      );
+      expect(screen.getByTestId("live-center-error-fallback")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    } finally {
+      consoleError.mockRestore();
     }
   });
 });

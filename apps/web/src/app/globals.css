@@ -2405,9 +2405,9 @@ a[href][aria-disabled="true"],
   }
 
   /* Chat: list | conversation | preview panel. */
-  :root[data-desktop-shell] .app-navigation .room-secondary-navigation-list {
+  :root[data-desktop-shell] .app-navigation .room-secondary-navigation-list,
+  :root[data-desktop-shell] .app-navigation .live-center-sidebar-surface {
     margin: 0 0 var(--app-card-gap);
-    padding-inline: 10px 8px;
     border-radius: var(--app-panel-radius) 0 0 var(--app-panel-radius);
     background: var(--app-surface);
     box-shadow: var(--app-card-shadow);
@@ -2415,6 +2415,9 @@ a[href][aria-disabled="true"],
       var(--desktop-card-reach) 0 var(--desktop-card-reach)
         var(--desktop-card-reach)
     );
+  }
+  :root[data-desktop-shell] .app-navigation .room-secondary-navigation-list {
+    padding-inline: 10px 8px;
   }
   :root[data-desktop-shell] .app-room-surface {
     border-inline: 0;
@@ -6439,6 +6442,10 @@ button.question-choice:focus-visible {
 }
 
 @media (max-width: 767px) {
+  .app-navigation .app-secondary-navigation {
+    width: 100%;
+    margin-inline: 0;
+  }
   .app-navigation[data-expanded="true"][data-secondary-navigation="true"]
     .app-primary-navigation {
     width: 120px;

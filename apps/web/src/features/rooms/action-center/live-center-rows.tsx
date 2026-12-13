@@ -341,7 +341,7 @@ export function LiveCenterWorkItemRow({
           ) : null}
 
           {item.wait_reason ? (
-            <p className="line-clamp-2 text-xs leading-4 text-muted-foreground">
+            <p className="line-clamp-2 min-w-0 text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere]">
               {item.wait_reason}
             </p>
           ) : null}
@@ -462,7 +462,7 @@ export function LiveCenterDecisionCard({
   tenantId: string;
 }) {
   const { t } = useTranslation();
-  const requester = decision.card.requester;
+  const requester = decision.card?.requester;
   const href = decisionMessageHref(tenantId, decision, roomsById);
 
   return (
@@ -475,10 +475,10 @@ export function LiveCenterDecisionCard({
         <button
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           onClick={onInspect}
-          title={decision.card.title || decision.room_name}
+          title={decision.card?.title || decision.room_name}
           type="button"
         >
-          {requester.kind === "agent" ? (
+          {requester?.kind === "agent" ? (
             <ActorAvatar
               actorId={requester.id}
               kind="agent"
@@ -488,7 +488,7 @@ export function LiveCenterDecisionCard({
             />
           ) : null}
           <span className="truncate text-xs font-semibold text-foreground">
-            {decision.room_name || requester.display_name}
+            {decision.room_name || requester?.display_name || ""}
           </span>
           {decision.snoozed && decision.snoozed_until ? (
             <StatusPill tone="neutral">
@@ -614,7 +614,7 @@ export function LiveCenterRunningTaskRow({
               .join(" · ")}
           </p>
           {task.latest_summary ? (
-            <p className="mt-1 line-clamp-2 text-xs leading-4 text-app-body">
+            <p className="mt-1 line-clamp-2 min-w-0 text-xs leading-4 text-app-body [overflow-wrap:anywhere]">
               {task.latest_summary}
             </p>
           ) : null}
@@ -1165,7 +1165,7 @@ export function LiveCenterDueTrackingRow({
             </StatusPill>
           ) : null}
         </div>
-        <p className="mt-1 line-clamp-2 text-[13px] leading-5 font-medium text-foreground">
+        <p className="mt-1 line-clamp-2 min-w-0 text-[13px] leading-5 font-medium text-foreground [overflow-wrap:anywhere]">
           {item.content}
         </p>
         {dueLabel ? (

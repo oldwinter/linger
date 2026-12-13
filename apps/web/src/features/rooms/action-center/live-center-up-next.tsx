@@ -248,7 +248,8 @@ function LiveCenterUpNextSectionConnected({
     const list: AggregatedSuggestion[] = [];
     for (let index = 0; index < targetAgents.length; index += 1) {
       const agent = targetAgents[index]!;
-      const items = suggestionQueries[index]?.data?.items ?? [];
+      const rawItems = suggestionQueries[index]?.data?.items;
+      const items = Array.isArray(rawItems) ? rawItems : [];
       for (const item of items) {
         if (item.status !== "open") continue;
         if (q) {
@@ -341,11 +342,11 @@ function LiveCenterUpNextSectionConnected({
                   </span>
                 </div>
                 <div className="min-w-0">
-                  <p className="text-[13px] leading-5 font-medium text-foreground">
+                  <p className="min-w-0 text-[13px] leading-5 font-medium text-foreground [overflow-wrap:anywhere]">
                     {entry.title}
                   </p>
                   {entry.summary ? (
-                    <p className="mt-0.5 line-clamp-2 text-xs leading-4 text-muted-foreground">
+                    <p className="mt-0.5 line-clamp-2 min-w-0 text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere]">
                       {entry.summary}
                     </p>
                   ) : null}

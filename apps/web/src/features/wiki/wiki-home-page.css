@@ -166,6 +166,7 @@
   }
   .wiki-card-rows {
     display: flex;
+    min-width: 0;
     flex-direction: column;
     padding: 0 32px;
   }
@@ -173,6 +174,7 @@
      a 12px hover bleed so the tile lines up with the title above. */
   .wiki-card-row {
     display: flex;
+    min-width: 0;
     min-height: 72px;
     align-items: center;
     gap: 20px;
@@ -214,6 +216,7 @@
   }
   .wiki-card-text {
     display: flex;
+    flex: 1;
     min-width: 0;
     flex-direction: column;
   }

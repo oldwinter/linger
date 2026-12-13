@@ -422,6 +422,9 @@ export class OnboardingLxModule implements Module {
       ...(persisted.completedAt ? { completedAt: persisted.completedAt } : {}),
       ...(persisted.skippedAt ? { skippedAt: persisted.skippedAt } : {}),
       checklistDismissed: persisted.checklistDismissed === true,
+      ...(persisted.interfaceMode
+        ? { interfaceMode: persisted.interfaceMode }
+        : {}),
       milestones: persisted.milestones ?? {},
       quickPhonePairing: this.getQuickPhonePairingState(),
     };

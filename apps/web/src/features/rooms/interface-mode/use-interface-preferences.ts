@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { desktopOnboardingLx } from "@/app/desktop-shell";
 import {
   activeDay,
   completedOperations,
+  hasStoredInterfaceMode,
   localDay,
   modeKey,
   readDiscovery,
@@ -14,20 +17,62 @@ import {
 } from "./discovery";
 
 export function useInterfacePreferences(account: string) {
+  const desktopApi = desktopOnboardingLx();
   const [accept] = useState(completedOperations);
+  const [hasLocalOriginMode] = useState(() => hasStoredInterfaceMode(account));
+  const [desktopHydrated, setDesktopHydrated] = useState(
+    () => !desktopApi || hasLocalOriginMode,
+  );
+  const userChoseRef = useRef(false);
   const [state, setState] = useState<Discovery>(() => readDiscovery(account));
   const [preview, setPreview] = useState(false);
   const [invitation, setInvitation] = useState<AdvancedTool>();
   const [request, setRequest] = useState<{ tool: RoomTool }>();
 
   useEffect(() => {
+    if (!desktopApi) return;
+    let active = true;
+    void desktopApi
+      .getState()
+      .then((desktopState) => {
+        if (!active) return;
+        const persisted = desktopState?.interfaceMode;
+        if (
+          !hasLocalOriginMode &&
+          !userChoseRef.current &&
+          (persisted === "simple" || persisted === "expert")
+        ) {
+          setState(silence(persisted));
+        } else if (
+          hasLocalOriginMode &&
+          !userChoseRef.current &&
+          !persisted &&
+          typeof desktopApi.updateState === "function"
+        ) {
+          const initialMode = readDiscovery(account).mode;
+          void desktopApi
+            .updateState({ interfaceMode: initialMode })
+            .catch(() => undefined);
+        }
+        setDesktopHydrated(true);
+      })
+      .catch(() => {
+        if (active) setDesktopHydrated(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [account, desktopApi, hasLocalOriginMode]);
+
+  useEffect(() => {
+    if (!desktopHydrated) return;
     // Freeze the migration result before another visit changes the evidence.
     try {
       localStorage.setItem(modeKey(account), JSON.stringify(state));
     } catch {
       // Private sessions can still switch without losing their draft.
     }
-  }, [account, state]);
+  }, [account, desktopHydrated, state]);
 
   useEffect(() => {
     function activity() {
@@ -68,12 +113,22 @@ export function useInterfacePreferences(account: string) {
     setState(silence("simple"));
     setInvitation(reason);
   }, [state]);
-  const choose = useCallback((mode: InterfaceMode) => {
-    setInvitation(undefined);
-    setPreview(false);
-    setRequest(undefined);
-    setState(silence(mode));
-  }, []);
+  const choose = useCallback(
+    (mode: InterfaceMode) => {
+      userChoseRef.current = true;
+      setDesktopHydrated(true);
+      setInvitation(undefined);
+      setPreview(false);
+      setRequest(undefined);
+      setState(silence(mode));
+      if (typeof desktopApi?.updateState === "function") {
+        void desktopApi
+          .updateState({ interfaceMode: mode })
+          .catch(() => undefined);
+      }
+    },
+    [desktopApi],
+  );
   const returnToChat = useCallback(() => {
     setPreview(false);
     setRequest(undefined);

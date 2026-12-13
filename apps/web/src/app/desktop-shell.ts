@@ -616,6 +616,7 @@ export interface DesktopOnboardingLxState {
   readonly completedAt?: string;
   readonly skippedAt?: string;
   readonly checklistDismissed: boolean;
+  readonly interfaceMode?: "simple" | "expert";
   readonly milestones: DesktopOnboardingLxMilestones;
   readonly quickPhonePairing?: DesktopOnboardingLxQuickPhonePairingState;
 }
@@ -668,6 +669,7 @@ export interface DesktopOnboardingLxStatePatch {
   readonly completedAt?: string | null;
   readonly skippedAt?: string | null;
   readonly checklistDismissed?: boolean;
+  readonly interfaceMode?: "simple" | "expert" | null;
   readonly milestones?: Partial<
     Record<DesktopOnboardingLxMilestoneId, string | null>
   >;

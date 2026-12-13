@@ -191,7 +191,8 @@ function LiveCenterAutomationsSectionConnected({
     const collected: AggregatedRoutineEntry[] = [];
     for (let index = 0; index < targetRooms.length; index += 1) {
       const room = targetRooms[index]!;
-      const items = routineQueries[index]?.data?.items ?? [];
+      const rawItems = routineQueries[index]?.data?.items;
+      const items = Array.isArray(rawItems) ? rawItems : [];
       const roomName = roomDisplayName(room);
       for (const routine of items) {
         if (!isScheduled(routine)) continue;
@@ -281,8 +282,8 @@ function LiveCenterAutomationsSectionConnected({
             const { room, roomName, routine } = entry;
             const isWait = routine.cadence.kind === "once_wait";
             const title =
-              routine.name.trim() ||
-              routine.instruction.trim() ||
+              (routine.name ?? "").trim() ||
+              (routine.instruction ?? "").trim() ||
               routine.cadence.kind;
             const nextLabel = !routine.enabled
               ? t(tm.routinePaused)

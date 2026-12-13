@@ -53,10 +53,17 @@ export function normalizeNeedsYouInbox(raw: unknown): TeamHubNeedsYouInbox {
       )
     : [];
   const waitingWorkItems = Array.isArray(raw.waiting_work_items)
-    ? raw.waiting_work_items.filter(
-        (item): item is TeamHubNeedsYouWorkItemEntry =>
-          isRecord(item) && isRecord(item.work_item),
-      )
+    ? raw.waiting_work_items
+        .filter(
+          (item): item is TeamHubNeedsYouWorkItemEntry =>
+            isRecord(item) && isRecord(item.work_item),
+        )
+        .map((item) => ({
+          ...item,
+          pending_decision_ids: Array.isArray(item.pending_decision_ids)
+            ? item.pending_decision_ids
+            : [],
+        }))
     : [];
   const dueTrackingItems = Array.isArray(raw.due_tracking_items)
     ? raw.due_tracking_items.filter(

@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   ONBOARDING_LX_MILESTONE_IDS,
   type OnboardingLxBackgroundResumeState,
+  type OnboardingLxInterfaceMode,
   type OnboardingLxMilestoneId,
   type OnboardingLxMilestones,
   type OnboardingLxStatePatch,
@@ -50,6 +51,7 @@ const persistedStateSchema = z.object({
   completedAt: z.string().min(1).max(64).optional(),
   skippedAt: z.string().min(1).max(64).optional(),
   checklistDismissed: z.boolean().optional(),
+  interfaceMode: z.enum(["simple", "expert"]).optional(),
   milestones: milestonesSchema.optional(),
   pendingModelDownload: backgroundResumeSchema.optional(),
 });
@@ -59,6 +61,7 @@ export interface OnboardingLxPersistedState {
   readonly completedAt?: string;
   readonly skippedAt?: string;
   readonly checklistDismissed?: boolean;
+  readonly interfaceMode?: OnboardingLxInterfaceMode;
   readonly milestones?: OnboardingLxMilestones;
   readonly pendingModelDownload?: OnboardingLxBackgroundResumeState;
 }
@@ -120,6 +123,10 @@ export class OnboardingLxStateStore {
     }
     if (patch.checklistDismissed !== undefined) {
       next.checklistDismissed = patch.checklistDismissed;
+    }
+    if (patch.interfaceMode !== undefined) {
+      if (patch.interfaceMode === null) delete next.interfaceMode;
+      else next.interfaceMode = patch.interfaceMode;
     }
     if (patch.milestones) {
       const mergedMilestones: Record<string, string> = {

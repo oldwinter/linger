@@ -127,10 +127,12 @@ export function AgentHostTag({
   const tooltip = formatAgentComputerTooltip(identity, t);
 
   if (variant === "quiet") {
+    const compactLocal = computer.isThisComputer && !showLocalName;
     return (
       <span
         className={cn(
-          "inline-flex min-w-0 max-w-[132px] shrink items-center gap-0.5 text-[11px] leading-4 font-normal text-app-muted select-none",
+          "inline-flex min-w-0 items-center gap-0.5 text-[11px] leading-4 font-normal text-app-muted select-none",
+          compactLocal ? "shrink-0" : "max-w-[132px] shrink",
           onAccentSurface && "another-me-card-sub",
           className,
         )}
@@ -144,7 +146,11 @@ export function AgentHostTag({
         <span aria-hidden="true" className="shrink-0">
           ·
         </span>
-        <span className="min-w-0 truncate">{label}</span>
+        <span
+          className={compactLocal ? "whitespace-nowrap" : "min-w-0 truncate"}
+        >
+          {label}
+        </span>
       </span>
     );
   }

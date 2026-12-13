@@ -65,8 +65,12 @@ function LiveCenterNetworkStripConnected({
   const t = useT();
   const activity = useActivity(client, tenantId);
   const data = activity.query.data;
-  const pending = data?.server?.pending ?? [];
-  const offDeviceTotals = totals((data?.events ?? []).filter(offDevice));
+  const pending = Array.isArray(data?.server?.pending)
+    ? data.server.pending
+    : [];
+  const offDeviceTotals = totals(
+    (Array.isArray(data?.events) ? data.events : []).filter(offDevice),
+  );
   const hasTraffic = offDeviceTotals.up > 0 || offDeviceTotals.down > 0;
   const networkPath = `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`;
 
