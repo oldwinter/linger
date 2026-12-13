@@ -34,8 +34,9 @@ const (
 	// WatchPRMaxAttempts is the maximum allowed repair attempt cap.
 	WatchPRMaxAttempts = 3
 
-	watchPRStateStartMarker = "\n<!-- linger:watch-pr:v1\n"
-	watchPRStateEndMarker   = "\n-->"
+	watchPRStateStartMarker  = "\n<!-- linger:watch-pr:v1\n"
+	watchPRStateEndMarker    = "\n-->"
+	watchPRStateMarkerPrefix = "<!-- linger:watch-pr:v1"
 )
 
 // WatchPR paused and terminal reason values.
@@ -90,6 +91,7 @@ type WatchPRState struct {
 	TaskID           string `json:"task_id,omitempty"`
 	HasConflict      bool   `json:"has_conflict,omitempty"`
 	ChangesRequested bool   `json:"changes_requested,omitempty"`
+	CIPassedHeadSHA  string `json:"ci_passed_head_sha,omitempty"`
 }
 
 // WatchPREvent carries normalized, structured GitHub PR lifecycle metadata.
@@ -97,6 +99,8 @@ type WatchPREvent struct {
 	PRSubject       string
 	EventKind       string
 	HeadSHA         string
+	CheckConclusion string
+	SourceEventType string
 	ReviewState     string
 	HasConflict     bool
 	ActorHandle     string
@@ -122,9 +126,13 @@ type WatchPRTransition struct {
 }
 
 var (
-	watchPRHeadSHAPattern = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
-	watchPRRefIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-	watchPRDaysPattern    = regexp.MustCompile(`^([1-9][0-9]*)d(?:([0-9]+(?:h|m|s)(?:[0-9]+(?:m|s))*))?$`)
+	watchPRHeadSHAPattern         = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+	watchPRRefIDPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	watchPRDaysPattern            = regexp.MustCompile(`^([1-9][0-9]*)d(?:([0-9]+(?:h|m|s)(?:[0-9]+(?:m|s))*))?$`)
+	watchPRSlashCommandPattern    = regexp.MustCompile(`(?im)^\s*/(fix|repair|update|rebase|address|apply)\b`)
+	watchPRNegatedChangePattern   = regexp.MustCompile(`(?i)\b(don'?t|do\s+not|no\s+need\s+to|never)\s+(fix|change|update|add|remove|delete|rename|refactor|revert|rebase|resolve|replace|tighten|handle|guard|extract|move|drop|edit|modify)\b|\bno\s+changes?\s+needed\b`)
+	watchPRLeadingActionPattern   = regexp.MustCompile(`(?i)^(nit:|todo:|fix|change|update|add|remove|delete|rename|refactor|revert|rebase|resolve|replace|tighten|handle|guard|extract|move|drop|edit|modify)\b`)
+	watchPRDirectiveActionPattern = regexp.MustCompile(`(?i)\b(please|pls|can\s+you|could\s+you|need\s+to|needs\s+to|should|must|also)\s+(fix|change|update|add|remove|delete|rename|refactor|revert|rebase|resolve|replace|tighten|handle|guard|extract|move|drop|edit|modify)\b`)
 )
 
 // DefaultWatchPREventKinds returns the canonical GitHub PR lifecycle event
@@ -353,27 +361,47 @@ func NormalizeWatchPRMaxAttempts(value *int) (int, error) {
 	return *value, nil
 }
 
-// StripWatchPRState removes any embedded watch-pr JSON state envelope from an
-// instruction string, leaving the clean human/agent instruction text.
+// StripWatchPRState removes all embedded watch-pr JSON state envelopes from an
+// instruction string, looping until no state marker blocks remain so injected
+// or nested markers in custom content cannot survive.
 func StripWatchPRState(instruction string) string {
-	idx := strings.LastIndex(instruction, watchPRStateStartMarker)
-	if idx < 0 {
+	lower := strings.ToLower(instruction)
+	if !strings.Contains(lower, watchPRStateMarkerPrefix) {
 		return instruction
 	}
-	endOffset := strings.Index(instruction[idx+len(watchPRStateStartMarker):], watchPRStateEndMarker)
-	if endOffset < 0 {
-		return instruction
-	}
-	tailStart := idx + len(watchPRStateStartMarker) + endOffset + len(watchPRStateEndMarker)
-	cleaned := strings.TrimSpace(instruction[:idx])
-	tail := strings.TrimSpace(instruction[tailStart:])
-	if tail != "" {
-		if cleaned == "" {
-			return tail
+	current := instruction
+	for {
+		lower = strings.ToLower(current)
+		idx := strings.LastIndex(lower, watchPRStateMarkerPrefix)
+		if idx < 0 {
+			return current
 		}
-		return cleaned + "\n" + tail
+		start := idx
+		if start >= 2 && current[start-2] == '\r' && current[start-1] == '\n' {
+			start -= 2
+		} else if start >= 1 && current[start-1] == '\n' {
+			start--
+		}
+		afterPrefix := idx + len(watchPRStateMarkerPrefix)
+		endRel := strings.Index(current[afterPrefix:], "-->")
+		var tailStart int
+		if endRel >= 0 {
+			tailStart = afterPrefix + endRel + len("-->")
+		} else {
+			tailStart = len(current)
+		}
+		cleaned := strings.TrimSpace(current[:start])
+		tail := strings.TrimSpace(current[tailStart:])
+		if tail != "" {
+			if cleaned == "" {
+				current = tail
+			} else {
+				current = cleaned + "\n" + tail
+			}
+		} else {
+			current = cleaned
+		}
 	}
-	return cleaned
 }
 
 // ParseWatchPRState extracts the persisted composite watch-pr state from a
@@ -517,31 +545,10 @@ func EvaluateWatchPRTransition(state WatchPRState, ev WatchPREvent) WatchPRTrans
 		return evaluateWatchPRFailure(next, kind, headSHA)
 
 	case "ci_passed":
-		return evaluateWatchPRPassed(next, headSHA, ev.HasConflict)
+		return evaluateWatchPRPassed(next, headSHA, ev)
 
 	case "ci_finished":
-		if next.AwaitingPush {
-			return WatchPRTransition{
-				NextState:      next,
-				Action:         WatchPRActionIgnore,
-				WakeAgent:      false,
-				KeepWatching:   true,
-				Classification: staleClassification(next.LastHeadSHA, headSHA),
-				Reason:         "ignoring ci_finished while awaiting a new commit push",
-			}
-		}
-		if headSHA != "" {
-			next.LastHeadSHA = headSHA
-		}
-		return WatchPRTransition{
-			NextState:            next,
-			Action:               WatchPRActionNotifyOwnerComment,
-			WakeAgent:            true,
-			KeepWatching:         true,
-			CanTriggerCodeChange: false,
-			Classification:       "ci_finished_check",
-			Reason:               "CI completed with neutral/unspecified outcome; inspect PR status",
-		}
+		return evaluateWatchPRFinished(next, headSHA, ev)
 
 	case "review", "review_comment", "comment":
 		return evaluateWatchPRReviewOrComment(next, kind, headSHA, ev)
@@ -578,7 +585,7 @@ func evaluateWatchPRPush(state WatchPRState, headSHA string, hasConflict bool) W
 	next.LastHeadSHA = headSHA
 	next.AwaitingPush = false
 	next.HasConflict = hasConflict
-	next.ChangesRequested = false
+	next.CIPassedHeadSHA = ""
 	classification := "head_sha_updated"
 	reason := "recorded new head_sha " + shortSHA(headSHA)
 	if wasAwaiting {
@@ -610,6 +617,7 @@ func evaluateWatchPRFailure(state WatchPRState, kind, headSHA string) WatchPRTra
 	if kind == "pr_conflicted" {
 		next.HasConflict = true
 	}
+	next.CIPassedHeadSHA = ""
 	if headSHA != "" {
 		next.LastHeadSHA = headSHA
 	}
@@ -639,7 +647,51 @@ func evaluateWatchPRFailure(state WatchPRState, kind, headSHA string) WatchPRTra
 	}
 }
 
-func evaluateWatchPRPassed(state WatchPRState, headSHA string, hasConflict bool) WatchPRTransition {
+func isNonConclusiveWatchPRCheck(ev WatchPREvent) bool {
+	conclusion := strings.ToLower(strings.TrimSpace(ev.CheckConclusion))
+	if conclusion == "skipped" || conclusion == "neutral" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(ev.SourceEventType), "check_run")
+}
+
+func evaluateWatchPRFinished(state WatchPRState, headSHA string, ev WatchPREvent) WatchPRTransition {
+	next := state
+	if next.AwaitingPush {
+		return WatchPRTransition{
+			NextState:      next,
+			Action:         WatchPRActionIgnore,
+			WakeAgent:      false,
+			KeepWatching:   true,
+			Classification: staleClassification(next.LastHeadSHA, headSHA),
+			Reason:         "ignoring ci_finished while awaiting a new commit push",
+		}
+	}
+	if isNonConclusiveWatchPRCheck(ev) {
+		return WatchPRTransition{
+			NextState:      next,
+			Action:         WatchPRActionIgnore,
+			WakeAgent:      false,
+			KeepWatching:   true,
+			Classification: "ci_non_conclusive_ignored",
+			Reason:         "ignoring non-conclusive or single check completion while waiting for aggregate CI status",
+		}
+	}
+	if headSHA != "" {
+		next.LastHeadSHA = headSHA
+	}
+	return WatchPRTransition{
+		NextState:            next,
+		Action:               WatchPRActionNotifyOwnerComment,
+		WakeAgent:            true,
+		KeepWatching:         true,
+		CanTriggerCodeChange: false,
+		Classification:       "ci_finished_check",
+		Reason:               "CI completed with cancelled/unspecified outcome; inspect PR status",
+	}
+}
+
+func evaluateWatchPRPassed(state WatchPRState, headSHA string, ev WatchPREvent) WatchPRTransition {
 	next := state
 	if next.AwaitingPush {
 		return WatchPRTransition{
@@ -651,10 +703,23 @@ func evaluateWatchPRPassed(state WatchPRState, headSHA string, hasConflict bool)
 			Reason:         "ignoring ci_passed while awaiting a new commit push",
 		}
 	}
+	if isNonConclusiveWatchPRCheck(ev) {
+		return WatchPRTransition{
+			NextState:      next,
+			Action:         WatchPRActionIgnore,
+			WakeAgent:      false,
+			KeepWatching:   true,
+			Classification: "ci_non_conclusive_ignored",
+			Reason:         "non-conclusive or partial check completion cannot mark PR ready to merge",
+		}
+	}
 	if headSHA != "" {
 		next.LastHeadSHA = headSHA
 	}
-	if next.HasConflict || hasConflict || next.ChangesRequested {
+	if next.HasConflict || ev.HasConflict || next.ChangesRequested {
+		if !next.HasConflict && !ev.HasConflict && next.ChangesRequested && next.LastHeadSHA != "" {
+			next.CIPassedHeadSHA = next.LastHeadSHA
+		}
 		return WatchPRTransition{
 			NextState:      next,
 			Action:         WatchPRActionIgnore,
@@ -664,6 +729,7 @@ func evaluateWatchPRPassed(state WatchPRState, headSHA string, hasConflict bool)
 			Reason:         "CI passed, but merge conflict or unresolved requested changes remain",
 		}
 	}
+	next.CIPassedHeadSHA = next.LastHeadSHA
 	next.PausedReason = WatchPRPausedReadyToMerge
 	return WatchPRTransition{
 		NextState:            next,
@@ -674,6 +740,36 @@ func evaluateWatchPRPassed(state WatchPRState, headSHA string, hasConflict bool)
 		Classification:       "ready_to_merge",
 		Reason:               "CI passed green with no conflicts or unresolved requested changes; PR is ready to merge",
 	}
+}
+
+func isActionableWatchPRComment(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return false
+	}
+	if strings.Contains(strings.ToLower(trimmed), "```suggestion") {
+		return true
+	}
+	var lines []string
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || strings.HasPrefix(l, ">") {
+			continue
+		}
+		lines = append(lines, l)
+	}
+	authored := strings.Join(lines, "\n")
+	if authored == "" {
+		return false
+	}
+	if watchPRSlashCommandPattern.MatchString(authored) {
+		return true
+	}
+	if watchPRNegatedChangePattern.MatchString(authored) {
+		return false
+	}
+	return watchPRLeadingActionPattern.MatchString(authored) ||
+		watchPRDirectiveActionPattern.MatchString(authored)
 }
 
 func evaluateWatchPRReviewOrComment(state WatchPRState, kind, headSHA string, ev WatchPREvent) WatchPRTransition {
@@ -697,6 +793,18 @@ func evaluateWatchPRReviewOrComment(state WatchPRState, kind, headSHA string, ev
 		switch reviewState {
 		case "approved":
 			next.ChangesRequested = false
+			if next.CIPassedHeadSHA != "" && next.CIPassedHeadSHA == next.LastHeadSHA && !next.HasConflict && !next.AwaitingPush {
+				next.PausedReason = WatchPRPausedReadyToMerge
+				return WatchPRTransition{
+					NextState:            next,
+					Action:               WatchPRActionNotifyReady,
+					WakeAgent:            true,
+					KeepWatching:         false,
+					CanTriggerCodeChange: false,
+					Classification:       "ready_to_merge",
+					Reason:               "authorized reviewer approved the pull request and CI is already green; PR is ready to merge",
+				}
+			}
 			return WatchPRTransition{
 				NextState:            next,
 				Action:               WatchPRActionNotifyOwnerComment,
@@ -708,6 +816,18 @@ func evaluateWatchPRReviewOrComment(state WatchPRState, kind, headSHA string, ev
 			}
 		case "dismissed":
 			next.ChangesRequested = false
+			if next.CIPassedHeadSHA != "" && next.CIPassedHeadSHA == next.LastHeadSHA && !next.HasConflict && !next.AwaitingPush {
+				next.PausedReason = WatchPRPausedReadyToMerge
+				return WatchPRTransition{
+					NextState:            next,
+					Action:               WatchPRActionNotifyReady,
+					WakeAgent:            true,
+					KeepWatching:         false,
+					CanTriggerCodeChange: false,
+					Classification:       "ready_to_merge",
+					Reason:               "requested-changes review was dismissed and CI is already green; PR is ready to merge",
+				}
+			}
 			return WatchPRTransition{
 				NextState:      next,
 				Action:         WatchPRActionIgnore,
@@ -718,6 +838,52 @@ func evaluateWatchPRReviewOrComment(state WatchPRState, kind, headSHA string, ev
 			}
 		case "changes_requested":
 			next.ChangesRequested = true
+			next.CIPassedHeadSHA = ""
+		default:
+			// Non-blocking review (e.g. "commented") must not trigger code edits
+			// or arm awaiting_push and lock out subsequent ci_passed events.
+			if next.AwaitingPush {
+				return WatchPRTransition{
+					NextState:      next,
+					Action:         WatchPRActionIgnore,
+					WakeAgent:      false,
+					KeepWatching:   true,
+					Classification: staleClassification(next.LastHeadSHA, headSHA),
+					Reason:         "ignoring non-blocking review while awaiting a new commit push",
+				}
+			}
+			return WatchPRTransition{
+				NextState:            next,
+				Action:               WatchPRActionNotifyOwnerComment,
+				WakeAgent:            true,
+				KeepWatching:         true,
+				CanTriggerCodeChange: false,
+				Classification:       "authorized_non_blocking_review",
+				Reason:               "authorized non-blocking review received; notify without modifying code",
+			}
+		}
+	}
+
+	if next.AwaitingPush {
+		return WatchPRTransition{
+			NextState:      next,
+			Action:         WatchPRActionIgnore,
+			WakeAgent:      false,
+			KeepWatching:   true,
+			Classification: staleClassification(next.LastHeadSHA, headSHA),
+			Reason:         "ignoring " + kind + " while awaiting a new commit push",
+		}
+	}
+
+	if kind != "review" && !isActionableWatchPRComment(ev.CommentBody) {
+		return WatchPRTransition{
+			NextState:            next,
+			Action:               WatchPRActionNotifyOwnerComment,
+			WakeAgent:            true,
+			KeepWatching:         true,
+			CanTriggerCodeChange: false,
+			Classification:       "authorized_non_blocking_comment",
+			Reason:               "authorized comment carries no actionable code-change directive; notify without locking CI",
 		}
 	}
 

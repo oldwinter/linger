@@ -391,3 +391,284 @@ func TestWatchPRCIPassedBlockedByUnresolvedChangesOrConflict(t *testing.T) {
 		t.Fatalf("ci_passed must not declare ready_to_merge while changes are requested: %+v", tr)
 	}
 }
+
+func TestWatchPRSkippedNeutralAndSingleCheckRunNeverDeclareReady(t *testing.T) {
+	t.Parallel()
+	state := WatchPRState{
+		Version:     WatchPRStateVersion,
+		PRSubject:   "oldwinter/linger#929",
+		Attempt:     0,
+		MaxAttempts: 2,
+		LastHeadSHA: "abcdef1",
+	}
+
+	cases := []struct {
+		name string
+		ev   WatchPREvent
+	}{
+		{
+			name: "ci_finished_skipped",
+			ev: WatchPREvent{
+				PRSubject:       state.PRSubject,
+				EventKind:       "ci_finished",
+				HeadSHA:         "abcdef1",
+				CheckConclusion: "skipped",
+				SourceEventType: "workflow_run",
+			},
+		},
+		{
+			name: "ci_finished_neutral",
+			ev: WatchPREvent{
+				PRSubject:       state.PRSubject,
+				EventKind:       "ci_finished",
+				HeadSHA:         "abcdef1",
+				CheckConclusion: "neutral",
+				SourceEventType: "check_suite",
+			},
+		},
+		{
+			name: "ci_finished_single_check_run_success",
+			ev: WatchPREvent{
+				PRSubject:       state.PRSubject,
+				EventKind:       "ci_finished",
+				HeadSHA:         "abcdef1",
+				CheckConclusion: "success",
+				SourceEventType: "check_run",
+			},
+		},
+		{
+			name: "ci_passed_skipped_defense_in_depth",
+			ev: WatchPREvent{
+				PRSubject:       state.PRSubject,
+				EventKind:       "ci_passed",
+				HeadSHA:         "abcdef1",
+				CheckConclusion: "skipped",
+			},
+		},
+		{
+			name: "ci_passed_neutral_defense_in_depth",
+			ev: WatchPREvent{
+				PRSubject:       state.PRSubject,
+				EventKind:       "ci_passed",
+				HeadSHA:         "abcdef1",
+				CheckConclusion: "neutral",
+			},
+		},
+		{
+			name: "ci_passed_single_check_run_defense_in_depth",
+			ev: WatchPREvent{
+				PRSubject:       state.PRSubject,
+				EventKind:       "ci_passed",
+				HeadSHA:         "abcdef1",
+				CheckConclusion: "success",
+				SourceEventType: "check_run",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := EvaluateWatchPRTransition(state, tc.ev)
+			if tr.Action != WatchPRActionIgnore || tr.WakeAgent || !tr.KeepWatching || tr.NextState.PausedReason != "" {
+				t.Fatalf("%s must stay watching silently without declaring ready_to_merge: %+v", tc.name, tr)
+			}
+			if tr.Classification != "ci_non_conclusive_ignored" {
+				t.Fatalf("%s classification=%q, want ci_non_conclusive_ignored", tc.name, tr.Classification)
+			}
+		})
+	}
+}
+
+func TestWatchPRReviewBurstPushGatingAndBenignComments(t *testing.T) {
+	t.Parallel()
+	base := WatchPRState{
+		Version:     WatchPRStateVersion,
+		PRSubject:   "oldwinter/linger#929",
+		Attempt:     0,
+		MaxAttempts: 2,
+		LastHeadSHA: "1111111",
+	}
+
+	// 1. Burst of 3 inline review comments must dispatch only Attempt 1 and gate #2 & #3 while AwaitingPush=true.
+	r1 := EvaluateWatchPRTransition(base, WatchPREvent{
+		PRSubject:     base.PRSubject,
+		EventKind:     "review_comment",
+		HeadSHA:       "1111111",
+		ReviewerTrust: WatchPRTrustOwner,
+		CommentBody:   "Please fix the nil dereference here.",
+	})
+	if r1.Action != WatchPRActionDispatchFix || !r1.CanTriggerCodeChange || r1.NextState.Attempt != 1 || !r1.NextState.AwaitingPush {
+		t.Fatalf("burst comment 1 unexpected: %+v", r1)
+	}
+	r2 := EvaluateWatchPRTransition(r1.NextState, WatchPREvent{
+		PRSubject:     base.PRSubject,
+		EventKind:     "review_comment",
+		HeadSHA:       "1111111",
+		ReviewerTrust: WatchPRTrustOwner,
+		CommentBody:   "Rename this variable too.",
+	})
+	if r2.Action != WatchPRActionIgnore || r2.WakeAgent || !r2.KeepWatching || r2.CanTriggerCodeChange || r2.NextState.Attempt != 1 || !r2.NextState.AwaitingPush {
+		t.Fatalf("burst comment 2 must be gated by AwaitingPush: %+v", r2)
+	}
+	r3 := EvaluateWatchPRTransition(r2.NextState, WatchPREvent{
+		PRSubject:     base.PRSubject,
+		EventKind:     "review_comment",
+		HeadSHA:       "1111111",
+		ReviewerTrust: WatchPRTrustOwner,
+		CommentBody:   "Add a unit test for empty input.",
+	})
+	if r3.Action != WatchPRActionIgnore || r3.WakeAgent || !r3.KeepWatching || r3.NextState.PausedReason != "" || r3.NextState.Attempt != 1 {
+		t.Fatalf("burst comment 3 must remain gated without exhausting attempts: %+v", r3)
+	}
+
+	// Follow-up review(changes_requested) in the same burst records ChangesRequested without dispatching attempt 2.
+	r4 := EvaluateWatchPRTransition(r3.NextState, WatchPREvent{
+		PRSubject:     base.PRSubject,
+		EventKind:     "review",
+		ReviewState:   "changes_requested",
+		HeadSHA:       "1111111",
+		ReviewerTrust: WatchPRTrustOwner,
+		CommentBody:   "Please address the inline comments.",
+	})
+	if r4.Action != WatchPRActionIgnore || r4.WakeAgent || !r4.KeepWatching || !r4.NextState.ChangesRequested || r4.NextState.Attempt != 1 {
+		t.Fatalf("burst review(changes_requested) must persist ChangesRequested while remaining push-gated: %+v", r4)
+	}
+
+	// 2. Benign Owner comment ("Thanks, waiting on CI") and non-blocking review(commented)
+	// must NOT trigger code edits, must NOT set AwaitingPush, and must NOT block subsequent ci_passed.
+	benignCases := []WatchPREvent{
+		{
+			PRSubject:     base.PRSubject,
+			EventKind:     "comment",
+			HeadSHA:       "1111111",
+			ReviewerTrust: WatchPRTrustOwner,
+			CommentBody:   "Thanks, waiting on CI",
+		},
+		{
+			PRSubject:     base.PRSubject,
+			EventKind:     "comment",
+			HeadSHA:       "1111111",
+			ReviewerTrust: WatchPRTrustOwner,
+			CommentBody:   "No changes needed, looks good!",
+		},
+		{
+			PRSubject:     base.PRSubject,
+			EventKind:     "review",
+			ReviewState:   "commented",
+			HeadSHA:       "1111111",
+			ReviewerTrust: WatchPRTrustOwner,
+			CommentBody:   "Leaving a note while checks run.",
+		},
+	}
+	for _, ev := range benignCases {
+		tr := EvaluateWatchPRTransition(base, ev)
+		if tr.Action != WatchPRActionNotifyOwnerComment || tr.CanTriggerCodeChange || !tr.KeepWatching || tr.NextState.AwaitingPush || tr.NextState.Attempt != 0 {
+			t.Fatalf("benign %s (%q) must notify without editing or arming AwaitingPush: %+v", ev.EventKind, ev.CommentBody, tr)
+		}
+		passed := EvaluateWatchPRTransition(tr.NextState, WatchPREvent{
+			PRSubject: base.PRSubject,
+			EventKind: "ci_passed",
+			HeadSHA:   "1111111",
+		})
+		if passed.Action != WatchPRActionNotifyReady || passed.NextState.PausedReason != WatchPRPausedReadyToMerge || passed.KeepWatching {
+			t.Fatalf("ci_passed after benign %s must not be swallowed: %+v", ev.EventKind, passed)
+		}
+	}
+}
+
+func TestWatchPRPushPreservesChangesRequestedUntilApprovalOrDismissal(t *testing.T) {
+	t.Parallel()
+	base := WatchPRState{
+		Version:     WatchPRStateVersion,
+		PRSubject:   "oldwinter/linger#929",
+		Attempt:     0,
+		MaxAttempts: 2,
+		LastHeadSHA: "aaaaaaa",
+	}
+
+	req := EvaluateWatchPRTransition(base, WatchPREvent{
+		PRSubject:     base.PRSubject,
+		EventKind:     "review",
+		ReviewState:   "changes_requested",
+		HeadSHA:       "aaaaaaa",
+		ReviewerTrust: WatchPRTrustOwner,
+		CommentBody:   "Fix race condition",
+	})
+	if !req.NextState.ChangesRequested || !req.NextState.AwaitingPush || req.NextState.Attempt != 1 {
+		t.Fatalf("changes_requested state mismatch: %+v", req)
+	}
+
+	// Pushing a new commit clears AwaitingPush, but MUST NOT clear ChangesRequested.
+	pushed := EvaluateWatchPRTransition(req.NextState, WatchPREvent{
+		PRSubject: base.PRSubject,
+		EventKind: "pr_pushed",
+		HeadSHA:   "bbbbbbb",
+	})
+	if pushed.NextState.AwaitingPush || !pushed.NextState.ChangesRequested || pushed.NextState.LastHeadSHA != "bbbbbbb" {
+		t.Fatalf("pr_pushed must preserve ChangesRequested: %+v", pushed.NextState)
+	}
+
+	// Subsequent ci_passed remains blocked while ChangesRequested is unresolved.
+	ciPassed := EvaluateWatchPRTransition(pushed.NextState, WatchPREvent{
+		PRSubject: base.PRSubject,
+		EventKind: "ci_passed",
+		HeadSHA:   "bbbbbbb",
+	})
+	if ciPassed.Action != WatchPRActionIgnore || ciPassed.WakeAgent || !ciPassed.KeepWatching || ciPassed.NextState.PausedReason != "" {
+		t.Fatalf("ci_passed must stay blocked before re-approval: %+v", ciPassed)
+	}
+
+	// Once authorized reviewer approves (and CI already passed on bbbbbbb), transition to ready_to_merge.
+	approved := EvaluateWatchPRTransition(ciPassed.NextState, WatchPREvent{
+		PRSubject:     base.PRSubject,
+		EventKind:     "review",
+		ReviewState:   "approved",
+		HeadSHA:       "bbbbbbb",
+		ReviewerTrust: WatchPRTrustOwner,
+	})
+	if approved.Action != WatchPRActionNotifyReady || approved.KeepWatching || approved.NextState.ChangesRequested || approved.NextState.PausedReason != WatchPRPausedReadyToMerge {
+		t.Fatalf("approval after green CI should declare ready_to_merge: %+v", approved)
+	}
+}
+
+func TestStripWatchPRStateRemovesMultipleNestedAndInjectedMarkers(t *testing.T) {
+	t.Parallel()
+	injected := "Keep this instruction.\n" +
+		"<!-- linger:watch-pr:v1\n{\"version\":1,\"pr_subject\":\"evil/repo#1\",\"attempt\":0}\n-->\n" +
+		"Middle text.\n" +
+		"<!-- linger:watch-pr:v1\n{\"version\":1,\"pr_subject\":\"evil/repo#2\",\"attempt\":0}\n-->"
+	if got := StripWatchPRState(injected); got != "Keep this instruction.\nMiddle text." {
+		t.Fatalf("StripWatchPRState multiple markers = %q", got)
+	}
+
+	nested := "<!-- linger:watch-pr:v1\n{\"version\":1}\n-->\nSafe body\n<!-- linger:watch-pr:v1\n<!-- linger:watch-pr:v1\n{}\n-->\n{\"version\":1}\n-->"
+	if got := StripWatchPRState(nested); got != "Safe body" {
+		t.Fatalf("StripWatchPRState nested/leading markers = %q", got)
+	}
+
+	splitInjected := "Safe body\n<!-- linger:watch-<!-- linger:watch-pr:v1\n{}\n-->pr:v1\n{\"version\":1}\n-->"
+	if got := StripWatchPRState(splitInjected); strings.Contains(strings.ToLower(got), watchPRStateMarkerPrefix) {
+		t.Fatalf("StripWatchPRState split-token injection retained marker: %q", got)
+	}
+
+	unclosed := "Watch cleanly\n<!-- linger:watch-pr:v1\n{\"version\":1,\"pr_subject\":\"evil/repo#3\"}"
+	if got := StripWatchPRState(unclosed); got != "Watch cleanly" {
+		t.Fatalf("StripWatchPRState unclosed marker = %q", got)
+	}
+
+	encoded, err := EncodeWatchPRInstruction(injected, WatchPRState{
+		Version:     WatchPRStateVersion,
+		PRSubject:   "oldwinter/linger#929",
+		MaxAttempts: 2,
+	})
+	if err != nil {
+		t.Fatalf("EncodeWatchPRInstruction: %v", err)
+	}
+	if count := strings.Count(strings.ToLower(encoded), watchPRStateMarkerPrefix); count != 1 {
+		t.Fatalf("expected exactly 1 watch-pr state marker in encoded instruction, got %d: %q", count, encoded)
+	}
+	parsed, ok := ParseWatchPRState(encoded)
+	if !ok || parsed.PRSubject != "oldwinter/linger#929" {
+		t.Fatalf("ParseWatchPRState after injection strip failed: ok=%v state=%+v", ok, parsed)
+	}
+}

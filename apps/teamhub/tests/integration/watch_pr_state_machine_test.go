@@ -257,20 +257,63 @@ func TestWatchPRCompositeLifecycleDedupeStopAndSecurityBarrier(t *testing.T) {
 		t.Fatalf("revoked external asker must remain blocked: fast=%+v err=%v", revokedFast, err)
 	}
 
-	// 3c. Active allowlisted external asker -> allowed (attempt 1, can_trigger_code_change=true).
+	// 3b2. Benign Owner comment must NOT trigger code edits or arm AwaitingPush.
+	benignFast, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Review("issue_comment", "owner-gh", "Thanks, waiting on CI"))
+	if err != nil || len(benignFast.TriggeredOnceWaits) != 1 || benignFast.TriggeredOnceWaits[0].CanTriggerCodeChange {
+		t.Fatalf("benign owner comment must not trigger code edits: fast=%+v err=%v", benignFast, err)
+	}
+
+	// 3c. Active allowlisted external asker actionable request -> allowed (attempt 1, can_trigger_code_change=true, awaiting_push=true).
 	allowedFast, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Review("issue_comment", "allowlisted-gh", "Fix edge case"))
 	if err != nil || len(allowedFast.TriggeredOnceWaits) != 1 || !allowedFast.TriggeredOnceWaits[0].CanTriggerCodeChange {
 		t.Fatalf("active allowlisted asker must trigger bounded fix: fast=%+v err=%v", allowedFast, err)
 	}
 
-	// 3d. Owner -> allowed (attempt 2, can_trigger_code_change=true).
+	// 3c2. Burst follow-up comment BEFORE a push must be gated (0 wakes, attempt stays 1).
+	burstFast, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Review("pull_request_review_comment", "owner-gh", "Also rename helper"))
+	if err != nil || len(burstFast.TriggeredOnceWaits) != 0 || burstFast.WatchPRSwallowed != 1 {
+		t.Fatalf("burst review comment before push must be push-gated: fast=%+v err=%v", burstFast, err)
+	}
+
+	makePR43Push := func(sha string) proactive.Event {
+		ev, err := proactive.GitHubEvent(proactive.GitHubEventInput{
+			WebhookEndpointID: webhookID,
+			TenantID:          acmeTenant,
+			OwnerActorID:      "actor_acme_alice",
+			Owner:             "oldwinter",
+			Repo:              "linger",
+			Number:            43,
+			EventType:         "pull_request",
+			Action:            "synchronize",
+			HeadSHA:           sha,
+			State:             strconv.FormatInt(time.Now().UnixNano(), 10),
+			Summary:           "PR #43 pushed " + sha,
+			Actor:             &proactive.EventActor{Kind: proactive.EventActorHuman, Handle: "owner-gh", DisplayName: "owner-gh"},
+		})
+		if err != nil {
+			t.Fatalf("GitHubEvent #43 push: %v", err)
+		}
+		return ev
+	}
+
+	// Push commit 1 -> re-arms watch for attempt 2.
+	if push1, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Push("bbbbbbb")); err != nil || len(push1.TriggeredOnceWaits) != 0 || push1.WatchPRSwallowed != 1 {
+		t.Fatalf("push 1 re-arm failed: fast=%+v err=%v", push1, err)
+	}
+
+	// 3d. Owner actionable request -> allowed (attempt 2, can_trigger_code_change=true).
 	ownerFast, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Review("issue_comment", "owner-gh", "Also add a regression test"))
 	if err != nil || len(ownerFast.TriggeredOnceWaits) != 1 || !ownerFast.TriggeredOnceWaits[0].CanTriggerCodeChange {
 		t.Fatalf("owner commenter must trigger attempt 2: fast=%+v err=%v", ownerFast, err)
 	}
 
-	// 3e. Owner 3rd request -> attempt cap exhausted -> escalates needs_owner and disables watch!
-	exhaustFast, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Review("issue_comment", "owner-gh", "One more tweak"))
+	// Push commit 2 -> re-arms watch for attempt 3 check.
+	if push2, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Push("ccccccc")); err != nil || len(push2.TriggeredOnceWaits) != 0 || push2.WatchPRSwallowed != 1 {
+		t.Fatalf("push 2 re-arm failed: fast=%+v err=%v", push2, err)
+	}
+
+	// 3e. Owner 3rd actionable request -> attempt cap exhausted -> escalates needs_owner and disables watch!
+	exhaustFast, err := proactiveSvc.RouteEventFast(t.Context(), makePR43Review("issue_comment", "owner-gh", "Please update the retry handler"))
 	if err != nil || len(exhaustFast.TriggeredOnceWaits) != 1 || exhaustFast.TriggeredOnceWaits[0].CanTriggerCodeChange ||
 		exhaustFast.TriggeredOnceWaits[0].Classification != "attempt_cap_exhausted" {
 		t.Fatalf("attempt 3 must escalate to owner with can_trigger_code_change=false: fast=%+v err=%v", exhaustFast, err)
