@@ -29,6 +29,7 @@ and match their manifests and that package (../native_bundle.py).
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import glob
 import json
 import os
 import shutil
@@ -62,14 +63,119 @@ GIT_BASH_ARCHIVE = f"PortableGit-{GIT_BASH_VERSION}-64-bit.7z.exe"
 GIT_BASH_SHA256 = "b1f3e52216e2ed6882d1bebfd4d3fdf319bec40d2edbbf9fd26ec4fd3fce7ed1"
 GIT_BASH_ARCHIVE_ENTRY = "LingerX/resources/runtime/git-bash/bin/bash.exe"
 GIT_BASH_DEFAULT_MIRROR = "https://github.com/git-for-windows/git/releases/download/"
+GIT_BASH_SUBSYSTEM_PREFIXES = ("ucrt64", "mingw64")
+# Non-essential components removed from PortableGit while keeping bash, sh,
+# coreutils, git, curl, ssh, and their MSYS2/UCRT64 DLL dependencies intact.
+# Both ucrt64/ (PortableGit 2.56+) and mingw64/ (legacy) prefixes are pruned.
 GIT_BASH_PRUNE_PATHS = (
-    "mingw64/share/doc",
-    "mingw64/libexec/git-core/git-gui",
-    "mingw64/libexec/git-core/git-gui--askpass",
-    "mingw64/libexec/git-core/gitk",
-    "cmd/git-gui.exe",
-    "git-bash.exe",
     "ReleaseNotes.html",
+    "README.portable",
+    "git-bash.exe",
+    "git-cmd.exe",
+    "cmd/git-gui.exe",
+    "cmd/gitk.exe",
+    "cmd/scalar.exe",
+    "cmd/tig.exe",
+    "etc/vimrc",
+    "etc/minttyrc",
+    "etc/tigrc",
+    "usr/share/doc",
+    "usr/share/man",
+    "usr/share/info",
+    "usr/share/gtk-doc",
+    "usr/share/vim",
+    "usr/share/mintty",
+    "usr/share/perl5",
+    "usr/lib/perl5",
+    "usr/bin/vim.exe",
+    "usr/bin/ex.exe",
+    "usr/bin/view.exe",
+    "usr/bin/rvim.exe",
+    "usr/bin/rview.exe",
+    "usr/bin/vimdiff.exe",
+    "usr/bin/vimtutor",
+    "usr/bin/mintty.exe",
+    "usr/bin/tig.exe",
+    "usr/bin/perl.exe",
+    "usr/bin/core_perl",
+    "usr/bin/vendor_perl",
+    "usr/bin/rnano.exe",
+    *(
+        f"{prefix}/{relative}"
+        for prefix in GIT_BASH_SUBSYSTEM_PREFIXES
+        for relative in (
+            "doc",
+            "share/doc",
+            "share/man",
+            "share/info",
+            "share/gtk-doc",
+            "share/git-gui",
+            "share/gitk",
+            "share/perl5",
+            "bin/git-lfs.exe",
+            "bin/gitk",
+            "bin/scalar.exe",
+            "bin/tclsh.exe",
+            "bin/tclsh86.exe",
+            "bin/wish.exe",
+            "bin/wish86.exe",
+            "bin/git-credential-manager.exe",
+            "bin/git-credential-manager.exe.config",
+            "libexec/git-core/git-gui",
+            "libexec/git-core/git-gui--askpass",
+            "libexec/git-core/git-gui--askyesno",
+            "libexec/git-core/git-gui.tcl",
+            "libexec/git-core/git-citool",
+            "libexec/git-core/gitk",
+            "libexec/git-core/git-lfs.exe",
+            "libexec/git-core/scalar.exe",
+            "libexec/git-core/git-credential-manager.exe",
+            # Duplicate copies of <prefix>/bin/*.dll that no git-core binary imports.
+            "libexec/git-core/libstdc++-6.dll",
+            "libexec/git-core/libbrotlienc.dll",
+            "libexec/git-core/liblzma-5.dll",
+            "libexec/git-core/libbz2-1.dll",
+            "libexec/git-core/edit.dll",
+        )
+    ),
+)
+GIT_BASH_PRUNE_GLOBS = (
+    # Versioned Perl/Subversion binaries and duplicate gawk-<ver>.exe.
+    "usr/bin/perl5*.exe",
+    "usr/bin/msys-perl*.dll",
+    "usr/bin/msys-svn_*.dll",
+    "usr/bin/msys-serf-*.dll",
+    "usr/bin/gawk-*.exe",
+    *(
+        f"{prefix}/{subdir}/{pattern}"
+        for prefix in GIT_BASH_SUBSYSTEM_PREFIXES
+        for subdir in ("bin", "libexec/git-core")
+        for pattern in (
+            # Git Credential Manager GUI (.NET / Avalonia / SkiaSharp / MSAL).
+            "Avalonia*.dll",
+            "SkiaSharp.dll",
+            "libSkiaSharp.dll",
+            "av_libglesv2.dll",
+            "HarfBuzzSharp.dll",
+            "libHarfBuzzSharp.dll",
+            "msalruntime.dll",
+            "Microsoft.*.dll",
+            "System.*.dll",
+            "Atlassian.*.dll",
+            "GitHub.dll",
+            "GitLab.dll",
+            "MicroCom.Runtime.dll",
+            "gcmcore.dll",
+            # Tcl/Tk runtime libraries used only by git-gui and gitk.
+            "tcl*.dll",
+            "tk*.dll",
+        )
+    ),
+    *(
+        f"{prefix}/lib/{pattern}"
+        for prefix in GIT_BASH_SUBSYSTEM_PREFIXES
+        for pattern in ("tcl*", "tk*", "thread*", "reg*")
+    ),
 )
 
 
@@ -226,16 +332,23 @@ def _unpack_7z(archive_path, destination):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _remove_path(target):
+    """Removes a file, symlink, or directory tree if it exists."""
+    if os.path.isdir(target) and not os.path.islink(target):
+        shutil.rmtree(target)
+    elif os.path.exists(target) or os.path.islink(target):
+        os.remove(target)
+
+
 def extract_git_bash(archive_path, destination):
-    """Extracts the SHA-256-verified PortableGit archive, trims GUI/docs, and verifies bash.exe."""
+    """Extracts the SHA-256-verified PortableGit archive, trims GUI/docs/extras, and verifies bash.exe."""
     os.makedirs(destination, exist_ok=True)
     _unpack_7z(archive_path, destination)
     for relative in GIT_BASH_PRUNE_PATHS:
-        target = os.path.join(destination, *relative.split("/"))
-        if os.path.isdir(target):
-            shutil.rmtree(target)
-        elif os.path.exists(target):
-            os.remove(target)
+        _remove_path(os.path.join(destination, *relative.split("/")))
+    for pattern in GIT_BASH_PRUNE_GLOBS:
+        for match in glob.glob(os.path.join(destination, *pattern.split("/"))):
+            _remove_path(match)
     for required in (("bin", "bash.exe"), ("usr", "bin", "bash.exe")):
         exe = os.path.join(destination, *required)
         if not os.path.isfile(exe) or os.path.getsize(exe) <= 0:

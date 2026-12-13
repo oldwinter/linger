@@ -101,6 +101,9 @@ const MODEL_REGISTRIES = [
 // Imports inside try/catch for features Native does not use; development
 // does not install them either.
 export const OPTIONAL_IMPORTS = new Set([
+  // pdfjs-dist lazy-requires @napi-rs/canvas inside try/catch only for bitmap
+  // rendering; document-pdf-extract.ts only extracts text via getTextContent().
+  "@napi-rs/canvas",
   "@pdf-lib/fontkit",
   "bufferutil",
   // jsdom probes optional native `canvas` inside a try/catch; we never install it.
@@ -118,13 +121,30 @@ export const OPTIONAL_IMPORTS = new Set([
 // Dependencies the services never load, left out with everything only they
 // need. officeparser imports tesseract.js (an OCR engine with about 40 MB of
 // wasm) only when a parse asks for OCR, and document-office-extract.ts
-// always passes `ocr: false`.
-const UNLOADED_PACKAGES = new Set(["tesseract.js"]);
+// always passes `ocr: false`. pdfjs-dist declares @napi-rs/canvas as an
+// optionalDependency for Canvas rendering, but document-pdf-extract.ts only
+// extracts text via getTextContent().
+export const UNLOADED_PACKAGES = new Set(["tesseract.js", "@napi-rs/canvas"]);
 
-// Package subtrees that Node Services never loads at runtime (for example
-// browser viewer assets, non-legacy builds, and type declaration trees).
+export const isUnloadedPackage = (name) =>
+  UNLOADED_PACKAGES.has(name) || name.startsWith("@napi-rs/canvas-");
+
+// Package subtrees and files that Node Services never loads at runtime (for
+// example browser viewer assets, non-legacy builds, type declarations, and
+// unused pdfjs-dist minified/sandbox duplicates; pdf.mjs defaults
+// GlobalWorkerOptions.workerSrc to ./pdf.worker.mjs and officeparser imports
+// pdfjs-dist/legacy/build/pdf.worker.mjs directly, so pdf.worker.mjs stays).
 const PACKAGE_UNUSED_SUBPATHS = {
-  "pdfjs-dist": ["build", "web", "legacy/web", "types"],
+  "pdfjs-dist": [
+    "build",
+    "web",
+    "legacy/web",
+    "types",
+    "legacy/build/pdf.min.mjs",
+    "legacy/build/pdf.worker.min.mjs",
+    "legacy/build/pdf.sandbox.mjs",
+    "legacy/build/pdf.sandbox.min.mjs",
+  ],
 };
 
 export function unusedPackageEntry(name, relativePath) {
@@ -184,7 +204,7 @@ export async function copyExternals(
     }
   };
   const visit = async (name, from, required) => {
-    if (UNLOADED_PACKAGES.has(name)) return;
+    if (isUnloadedPackage(name)) return;
     const directory = find(name, from);
     if (!directory) {
       if (required)

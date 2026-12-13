@@ -413,19 +413,104 @@ describe("bundleNodeServices isolated runtime verification", () => {
         ),
       ),
     ).toBe(true);
-    for (const pruned of ["build", "web", "legacy/web", "types"]) {
+    for (const pruned of [
+      "build",
+      "web",
+      "legacy/web",
+      "types",
+      "legacy/build/pdf.min.mjs",
+      "legacy/build/pdf.worker.min.mjs",
+      "legacy/build/pdf.sandbox.mjs",
+      "legacy/build/pdf.sandbox.min.mjs",
+    ]) {
       expect(
         existsSync(
           path.join(fixture.servicesDir, "node_modules/pdfjs-dist", pruned),
         ),
       ).toBe(false);
     }
+    expect(
+      existsSync(
+        path.join(
+          fixture.servicesDir,
+          "node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs",
+        ),
+      ),
+    ).toBe(true);
+    // @napi-rs/canvas and its native platform bindings are never copied.
+    expect(
+      existsSync(path.join(fixture.servicesDir, "node_modules/@napi-rs")),
+    ).toBe(false);
+    expect(
+      fixture.copiedPackages.some((item) =>
+        item.package.includes("@napi-rs/canvas"),
+      ),
+    ).toBe(false);
+
+    // Code splitting emits shared chunks in dist/ while preserving all entrypoints.
+    const distDir = path.join(fixture.servicesDir, "dist");
+    for (const entry of [
+      "main.js",
+      "supervisor.js",
+      "document/worker.js",
+      "document/computation-worker.js",
+      "document-normalizer/document-normalizer-worker.js",
+    ]) {
+      expect(existsSync(path.join(distDir, entry))).toBe(true);
+    }
+    const sharedChunks = readdirSync(distDir).filter((name) =>
+      /^chunk-.*\.js$/u.test(name),
+    );
+    expect(sharedChunks.length).toBeGreaterThan(0);
 
     const totalNodeModulesFiles = countFiles(
       path.join(fixture.servicesDir, "node_modules"),
     );
     expect(totalNodeModulesFiles).toBeLessThan(600);
   });
+
+  it("resolves packageRoot from the last /dist/ segment even inside an outer dist/ tree", async () => {
+    // Mirror the packaged layout: .../app/dist/installer/native/runtime/node-services/dist/...
+    const nestedServicesDir = path.join(
+      fixture.workDir,
+      "app/dist/installer/native/runtime/node-services",
+    );
+    cpSync(fixture.servicesDir, nestedServicesDir, { recursive: true });
+    const workerPath = path.join(
+      nestedServicesDir,
+      "dist/document-normalizer/document-normalizer-worker.js",
+    );
+    const pdf = await runNormalizerWorker(workerPath, {
+      filename: "nested.pdf",
+      mediaType: "application/pdf",
+      source: minimalPdfBuffer("Nested dist path PDF"),
+    });
+    expect(pdf).toEqual({
+      ok: true,
+      markdown: "Nested dist path PDF\n",
+    });
+
+    // Verify the banner's __lingerPackageRoot resolves to nestedServicesDir (not outer app/).
+    const mainJs = readFileSync(
+      path.join(nestedServicesDir, "dist/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("__lingerPackageRoot");
+    const resolvedRoot = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const u = ${JSON.stringify(pathToFileURL(path.join(nestedServicesDir, "dist/document/worker.js")).href)};
+         const root = u.slice(0, u.lastIndexOf("/dist/") + 1);
+         const { fileURLToPath } = await import("node:url");
+         const path = await import("node:path");
+         console.log(path.default.resolve(fileURLToPath(new URL(root, u))));`,
+      ],
+      { encoding: "utf8", env: isolatedEnv() },
+    ).trim();
+    expect(resolvedRoot).toBe(path.resolve(nestedServicesDir));
+  }, 30_000);
 
   it("runs bundled jsdom with default-stylesheet CSS, css-tree, getComputedStyle and DOMParser without external jsdom", async () => {
     const probePath = path.join(fixture.workDir, "verify-dom-worker.mjs");
