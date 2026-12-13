@@ -716,3 +716,201 @@ func TestGatewayPhase3LocalEndpointsWorkWhileAirGapped(t *testing.T) {
 		}
 	})
 }
+
+func TestGatewayStreamHardeningUnicodeICYCSPAndHeaderOverflow(t *testing.T) {
+	t.Run("unicode expanding/shrinking ICY metadata streams without panic and flushes ledger", func(t *testing.T) {
+		ledger := &networkactivity.Ledger{}
+		const metaInt = 16
+		audio1 := bytes.Repeat([]byte("A"), metaInt)
+		audio2 := bytes.Repeat([]byte("B"), metaInt)
+		audio3 := bytes.Repeat([]byte("C"), metaInt)
+		metaExpanding := buildICYBlock([]byte("ȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺStreamTitle='Tokyo Midnight Jazz';"))
+		metaShrinking := buildICYBlock([]byte("İİİİİStreamTitle='Bill Evans - Peace Piece';"))
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.Header().Set("icy-metaint", "16")
+			w.Header().Set("icy-br", "128")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(audio1)
+			_, _ = w.Write(metaExpanding)
+			_, _ = w.Write(audio2)
+			_, _ = w.Write(metaShrinking)
+			_, _ = w.Write(audio3)
+		}))
+		defer upstream.Close()
+
+		gw := newTestGateway(t, GatewayOptions{Recorder: ledger})
+		client := &http.Client{Timeout: 5 * time.Second}
+
+		sseCtx, sseCancel := context.WithCancel(t.Context())
+		defer sseCancel()
+		sseURL := gw.BaseURL() + "/v0/world-radio/icy-events?session_id=sess-unicode&token=" + url.QueryEscape(gw.BearerToken())
+		sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, sseURL, nil)
+		sseResp, err := client.Do(sseReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sseResp.Body.Close() }()
+		if got := sseResp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("SSE X-Content-Type-Options = %q, want nosniff", got)
+		}
+		if got := sseResp.Header.Get("Content-Security-Policy"); got != streamContentSecurityPolicy {
+			t.Fatalf("SSE CSP = %q, want %q", got, streamContentSecurityPolicy)
+		}
+
+		titlesCh := make(chan string, 4)
+		go func() {
+			scanner := bufio.NewScanner(sseResp.Body)
+			curEvent := ""
+			for scanner.Scan() {
+				line := scanner.Text()
+				if strings.HasPrefix(line, "event: ") {
+					curEvent = strings.TrimPrefix(line, "event: ")
+				} else if strings.HasPrefix(line, "data: ") && curEvent == "icy_title" {
+					var payload ICYTitlePayload
+					if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload) == nil {
+						titlesCh <- payload.StreamTitle
+					}
+					curEvent = ""
+				}
+			}
+		}()
+
+		streamURL := gw.BaseURL() + "/v0/world-radio/stream?url=" + url.QueryEscape(upstream.URL+"/live.mp3") + "&session_id=sess-unicode&token=" + url.QueryEscape(gw.BearerToken())
+		streamReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, streamURL, nil)
+		streamResp, err := client.Do(streamReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, readErr := io.ReadAll(streamResp.Body)
+		_ = streamResp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("stream read failed: %v", readErr)
+		}
+		wantAudio := append(append(append([]byte(nil), audio1...), audio2...), audio3...)
+		if !bytes.Equal(body, wantAudio) {
+			t.Fatalf("audio = %q, want %q", string(body), string(wantAudio))
+		}
+
+		var gotTitles []string
+		for len(gotTitles) < 2 {
+			select {
+			case title := <-titlesCh:
+				gotTitles = append(gotTitles, title)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for icy_title events, got %v", gotTitles)
+			}
+		}
+		if gotTitles[0] != "Tokyo Midnight Jazz" || gotTitles[1] != "Bill Evans - Peace Piece" {
+			t.Fatalf("unexpected ICY titles: %v", gotTitles)
+		}
+
+		// Verify network activity was flushed cleanly without panic abort.
+		if events := ledger.Snapshot(""); len(events) == 0 {
+			t.Fatal("expected networkactivity ledger to record completed stream")
+		}
+	})
+
+	t.Run("non-audio active document Content-Types are downgraded with strict CSP", func(t *testing.T) {
+		cases := []struct {
+			upstreamCT string
+			wantCT     string
+		}{
+			{upstreamCT: "text/html; charset=utf-8", wantCT: "application/octet-stream"},
+			{upstreamCT: "image/svg+xml", wantCT: "application/octet-stream"},
+			{upstreamCT: "application/xhtml+xml", wantCT: "application/octet-stream"},
+			{upstreamCT: "text/javascript", wantCT: "application/octet-stream"},
+			{upstreamCT: "audio/mpeg; charset=binary", wantCT: "audio/mpeg"},
+			{upstreamCT: "audio/aacp", wantCT: "audio/aacp"},
+			{upstreamCT: "audio/ogg; codecs=opus", wantCT: "audio/ogg"},
+			{upstreamCT: "application/vnd.apple.mpegurl", wantCT: "application/vnd.apple.mpegurl"},
+			{upstreamCT: "", wantCT: "audio/mpeg"},
+		}
+
+		for _, tc := range cases {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.upstreamCT != "" {
+					w.Header().Set("Content-Type", tc.upstreamCT)
+				} else {
+					w.Header()["Content-Type"] = nil
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<!doctype html><script>alert(location.search)</script>"))
+			}))
+
+			gw := newTestGateway(t, GatewayOptions{})
+			client := &http.Client{Timeout: 5 * time.Second}
+			streamURL := gw.BaseURL() + "/v0/world-radio/stream?url=" + url.QueryEscape(upstream.URL+"/feed") + "&token=" + url.QueryEscape(gw.BearerToken())
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, streamURL, nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				upstream.Close()
+				t.Fatalf("upstreamCT=%q: %v", tc.upstreamCT, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			upstream.Close()
+
+			if got := resp.Header.Get("Content-Type"); got != tc.wantCT {
+				t.Fatalf("upstreamCT=%q: Content-Type = %q, want %q", tc.upstreamCT, got, tc.wantCT)
+			}
+			if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("upstreamCT=%q: X-Content-Type-Options = %q, want nosniff", tc.upstreamCT, got)
+			}
+			if got := resp.Header.Get("Content-Security-Policy"); got != streamContentSecurityPolicy {
+				t.Fatalf("upstreamCT=%q: CSP = %q, want %q", tc.upstreamCT, got, streamContentSecurityPolicy)
+			}
+		}
+	})
+
+	t.Run("overflowing icy-metaint and icy-br headers are rejected instead of wrapping int32", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.Header().Set("icy-metaint", "2147483648")
+			w.Header().Set("icy-br", "2147483648")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("Z"), 64))
+		}))
+		defer upstream.Close()
+
+		gw := newTestGateway(t, GatewayOptions{})
+		client := &http.Client{Timeout: 5 * time.Second}
+
+		// Probe endpoint rejects overflowing headers cleanly.
+		probeBody, _ := json.Marshal(map[string]any{"url": upstream.URL + "/overflow.mp3"})
+		pReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.BaseURL()+"/v0/world-radio/probe", bytes.NewReader(probeBody))
+		pReq.Header.Set("Authorization", "Bearer "+gw.BearerToken())
+		pResp, err := client.Do(pReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pr probeResponse
+		if err := json.NewDecoder(pResp.Body).Decode(&pr); err != nil {
+			t.Fatal(err)
+		}
+		_ = pResp.Body.Close()
+		if !pr.OK || pr.ICYMetaInt != 0 || pr.BitrateKbps != 0 {
+			t.Fatalf("probe overflow response = %+v, want OK=true ICYMetaInt=0 BitrateKbps=0", pr)
+		}
+
+		// Stream endpoint echoes 0 instead of 2147483648 and delivers pure audio.
+		streamURL := gw.BaseURL() + "/v0/world-radio/stream?url=" + url.QueryEscape(upstream.URL+"/overflow.mp3") + "&token=" + url.QueryEscape(gw.BearerToken())
+		sReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, streamURL, nil)
+		sResp, err := client.Do(sReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotBody, readErr := io.ReadAll(sResp.Body)
+		_ = sResp.Body.Close()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if got := sResp.Header.Get("X-World-Radio-Icy-MetaInt"); got != "0" {
+			t.Fatalf("X-World-Radio-Icy-MetaInt = %q, want 0", got)
+		}
+		if !bytes.Equal(gotBody, bytes.Repeat([]byte("Z"), 64)) {
+			t.Fatalf("stream audio mismatch: got %d bytes", len(gotBody))
+		}
+	})
+}

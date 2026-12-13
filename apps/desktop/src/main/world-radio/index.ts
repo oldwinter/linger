@@ -110,6 +110,14 @@ export class WorldRadioModule implements Module, WorldRadioHost {
         this.#reader?.invalidate();
         this.#forwardAirGapToDaemon(this.isAirGapped(), true);
       }),
+      ctx.bus.on("airgap.changed", () => {
+        const effective = this.isAirGapped();
+        this.#forwardAirGapToDaemon(effective, true);
+        if (this.#state.airGapped !== effective) {
+          this.#state = { ...this.#state, airGapped: effective };
+          this.#ctx?.bus.emit("world-radio.state-changed", this.#state);
+        }
+      }),
       ctx.bus.on("runtime.state", (runtimeState) => {
         if (runtimeState === "stopped" || runtimeState === "crashed") {
           this.#reader?.invalidate();

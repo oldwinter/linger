@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,7 +49,32 @@ const (
 	localLLMTuneTimeout          = 6 * time.Second
 	defaultFallbackBitrateKbps   = 128
 	defaultFallbackAudioMimeType = "audio/mpeg"
+	safeFallbackBinaryMimeType   = "application/octet-stream"
+	streamContentSecurityPolicy  = "default-src 'none'; sandbox"
 )
+
+var allowedStreamMimeTypes = map[string]struct{}{
+	"audio/mpeg":                    {},
+	"audio/mp3":                     {},
+	"audio/aac":                     {},
+	"audio/aacp":                    {},
+	"audio/mp4":                     {},
+	"audio/x-m4a":                   {},
+	"audio/ogg":                     {},
+	"audio/opus":                    {},
+	"audio/webm":                    {},
+	"audio/flac":                    {},
+	"audio/x-flac":                  {},
+	"audio/wav":                     {},
+	"audio/x-wav":                   {},
+	"audio/mpegurl":                 {},
+	"audio/x-mpegurl":               {},
+	"audio/x-scpls":                 {},
+	"application/ogg":               {},
+	"application/vnd.apple.mpegurl": {},
+	"application/x-mpegurl":         {},
+	"application/octet-stream":      {},
+}
 
 var (
 	// ErrLocalASRUnavailable indicates no on-device ASR engine/model is ready.
@@ -782,19 +809,23 @@ func (g *Gateway) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	metaInt, bitrateKbps, _ := ParseICYHeaders(resp.Header)
+	if metaInt < 0 || metaInt > math.MaxInt32 {
+		metaInt = 0
+	}
+	if bitrateKbps < 0 || bitrateKbps > math.MaxInt32 {
+		bitrateKbps = 0
+	}
 	sess.icyMetaInt.Store(int32(metaInt))
 	sess.bitrateKbps.Store(int32(bitrateKbps))
 	if bitrateKbps > 0 {
 		sess.ringBuf.ConfigureBitrate(bitrateKbps)
 	}
 
-	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
-	if contentType == "" {
-		contentType = defaultFallbackAudioMimeType
-	}
+	contentType := sanitizeStreamContentType(resp.Header.Get("Content-Type"))
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", streamContentSecurityPolicy)
 	w.Header().Set("X-World-Radio-Icy-MetaInt", strconv.Itoa(metaInt))
 	if stationID != "" {
 		w.Header().Set("X-World-Radio-Station-Id", stationID)
@@ -929,6 +960,8 @@ func (g *Gateway) handleICYEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", streamContentSecurityPolicy)
 	w.WriteHeader(http.StatusOK)
 
 	_, _ = io.WriteString(w, ": connected\n\n")
@@ -1266,9 +1299,25 @@ func randomHexToken(numBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+func sanitizeStreamContentType(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultFallbackAudioMimeType
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return safeFallbackBinaryMimeType
+	}
+	if _, ok := allowedStreamMimeTypes[mediaType]; ok {
+		return mediaType
+	}
+	return safeFallbackBinaryMimeType
+}
+
 func writeGatewayJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }

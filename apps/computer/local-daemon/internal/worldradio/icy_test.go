@@ -103,6 +103,123 @@ func TestParseICYHeaders(t *testing.T) {
 	}
 }
 
+func TestParseICYMetadataUnicodeCaseLengthChangingRunes(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantOK    bool
+		wantTitle string
+		wantArt   string
+		wantTrack string
+	}{
+		{
+			name:      "expanding U+023A prefix does not panic",
+			raw:       "ȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺStreamTitle='Tokyo Midnight Jazz';",
+			wantOK:    true,
+			wantTitle: "Tokyo Midnight Jazz",
+			wantArt:   "",
+			wantTrack: "Tokyo Midnight Jazz",
+		},
+		{
+			name:      "expanding U+023E prefix does not panic",
+			raw:       "ȾȾȾȾȾȾȾȾȾȾȾȾȾȾȾȾȾȾȾȾSTREAMTITLE='Bill Evans - Waltz for Debby';",
+			wantOK:    true,
+			wantTitle: "Bill Evans - Waltz for Debby",
+			wantArt:   "Bill Evans",
+			wantTrack: "Waltz for Debby",
+		},
+		{
+			name:      "shrinking U+0130 prefix preserves exact title",
+			raw:       "İİİİİStreamTitle='Tokyo Midnight Jazz';",
+			wantOK:    true,
+			wantTitle: "Tokyo Midnight Jazz",
+			wantArt:   "",
+			wantTrack: "Tokyo Midnight Jazz",
+		},
+		{
+			name:      "mixed runes before and inside title",
+			raw:       "prefixȺİȾ;sTrEaMtItLe='Ⱥrtist İ - Ⱦrack';StreamUrl='';",
+			wantOK:    true,
+			wantTitle: "Ⱥrtist İ - Ⱦrack",
+			wantArt:   "Ⱥrtist İ",
+			wantTrack: "Ⱦrack",
+		},
+		{
+			name:   "trailing prefix at end of payload",
+			raw:    "ȺȺȺStreamTitle='",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, ok := ParseICYMetadata([]byte(tc.raw))
+			if ok != tc.wantOK {
+				t.Fatalf("ParseICYMetadata(%q) ok = %v, want %v (meta=%+v)", tc.raw, ok, tc.wantOK, meta)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if meta.StreamTitle != tc.wantTitle || meta.Artist != tc.wantArt || meta.Title != tc.wantTrack {
+				t.Fatalf("ParseICYMetadata(%q) = %+v, want title=%q artist=%q track=%q", tc.raw, meta, tc.wantTitle, tc.wantArt, tc.wantTrack)
+			}
+		})
+	}
+}
+
+func TestParseICYHeadersOverflowAndBounds(t *testing.T) {
+	badCases := []struct {
+		name    string
+		headers http.Header
+	}{
+		{
+			name: "int32 overflow values rejected",
+			headers: http.Header{
+				"Icy-Metaint": {"2147483648"},
+				"Icy-Br":      {"2147483648"},
+			},
+		},
+		{
+			name: "max int32 exceeds safe cap",
+			headers: http.Header{
+				"Icy-Metaint": {"2147483647"},
+				"Icy-Br":      {"2147483647"},
+			},
+		},
+		{
+			name: "negative values rejected",
+			headers: http.Header{
+				"Icy-Metaint": {"-16"},
+				"Icy-Br":      {"-128"},
+			},
+		},
+		{
+			name: "int64 overflow values rejected",
+			headers: http.Header{
+				"Icy-Metaint":    {"99999999999999999999"},
+				"Icy-Audio-Info": {"bitrate=2147483648"},
+			},
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			metaInt, br, _ := ParseICYHeaders(tc.headers)
+			if metaInt != 0 || br != 0 {
+				t.Fatalf("ParseICYHeaders(%v) = (metaInt=%d, br=%d), want (0, 0)", tc.headers, metaInt, br)
+			}
+		})
+	}
+
+	valid := http.Header{}
+	valid.Set("icy-metaint", "16777216")
+	valid.Set("icy-br", "100000")
+	metaInt, br, _ := ParseICYHeaders(valid)
+	if metaInt != 16777216 || br != 100000 {
+		t.Fatalf("boundary ParseICYHeaders = (%d, %d), want (16777216, 100000)", metaInt, br)
+	}
+}
+
 func TestSessionEventHubCachesLatestICYForLateJoiner(t *testing.T) {
 	hub := NewSessionEventHub(time.Now)
 	hub.PublishICYTitle("sess-1", ICYMetadata{
