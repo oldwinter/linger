@@ -1163,7 +1163,7 @@ describe("Global search dialog", () => {
     expect(readGlobalSearchStore(TENANT).queries).toEqual([]);
     expect(screen.queryByText("Recent")).toBeNull();
     const options = results().getAllByRole("option");
-    expect(options).toHaveLength(21);
+    expect(options).toHaveLength(22);
     // The highlight advances onto the next option (first quick navigation item).
     expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
   });
@@ -1533,6 +1533,7 @@ describe("Global search dialog", () => {
     ["who is awake", /Active agents/, `/t/${TENANT}/awake`],
     ["awake", /Active agents/, `/t/${TENANT}/awake`],
     ["catch up", /Jump to Catch up/, `/t/${TENANT}/rooms/catch-up`],
+    ["surprise me", /Surprise me/, `/t/${TENANT}/surprise`],
   ])(
     "matches and opens %s from Cmd+K query results",
     async (query, rowPattern, expectedPath) => {
