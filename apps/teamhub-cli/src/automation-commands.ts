@@ -86,7 +86,9 @@ const triggerOptionsOutputSchema = {
     "limits",
     "app_listeners",
     "once_wait_sources",
+    "watch_pr_event_kinds",
     "webhooks",
+    "availability",
   ],
   properties: {
     room_id: { type: "string" },
@@ -181,6 +183,18 @@ const triggerOptionsOutputSchema = {
         },
       },
     },
+    watch_pr_event_kinds: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind", "description"],
+        properties: {
+          kind: { type: "string" },
+          description: { type: "string" },
+        },
+      },
+    },
     webhooks: {
       type: "object",
       additionalProperties: false,
@@ -201,6 +215,17 @@ const triggerOptionsOutputSchema = {
             },
           },
         },
+      },
+    },
+    availability: {
+      type: "object",
+      additionalProperties: false,
+      required: ["connected_apps", "room_routines", "webhooks"],
+      properties: {
+        connected_apps: { enum: ["available", "unavailable", "unconfigured"] },
+        room_routines: { enum: ["available", "unavailable", "unconfigured"] },
+        webhooks: { enum: ["available", "unavailable", "unconfigured"] },
+        warnings: { type: "array", items: { type: "string" } },
       },
     },
   },
@@ -292,11 +317,11 @@ export function createAutomationCommandDefinitions(
       if (weekdays.length)
         throw conflictingFlags(["--wait-source", "--weekday"]);
       const source = waitSource.trim().toLowerCase();
-      if (!["github", "linear", "webhook", "quota_reset"].includes(source))
+      if (!["github", "linear", "webhook"].includes(source))
         throw invalidFlag(
           "--wait-source",
           "invalid_value",
-          `expected github, linear, webhook, or quota_reset; got ${echo(waitSource)}.`,
+          `expected github, linear, or webhook; got ${echo(waitSource)}.`,
         );
       const key = waitKey?.trim();
       if (!key) throw missingFlag(["--wait-key"]);
@@ -428,13 +453,34 @@ export function createAutomationCommandDefinitions(
     const limits = (result.limits as Json | undefined) ?? {};
     const listeners = (result.app_listeners as Json[] | undefined) ?? [];
     const sources = (result.once_wait_sources as Json[] | undefined) ?? [];
+    const watchPrKinds =
+      (result.watch_pr_event_kinds as Json[] | undefined) ?? [];
     const webhooks = (result.webhooks as Json | undefined) ?? {};
     const adapters =
       (webhooks.supported_adapters as string[] | undefined) ?? [];
     const endpoints = (webhooks.endpoints as Json[] | undefined) ?? [];
+    const availability = (result.availability as Json | undefined) ?? {};
+    const warnings = (availability.warnings as string[] | undefined) ?? [];
+    const listenersStatusNotes = [
+      typeof availability.connected_apps === "string" &&
+      availability.connected_apps !== "available"
+        ? `connected_apps=${availability.connected_apps}`
+        : "",
+      typeof availability.room_routines === "string" &&
+      availability.room_routines !== "available"
+        ? `room_routines=${availability.room_routines}`
+        : "",
+    ].filter(Boolean);
+    const webhookStatus =
+      typeof availability.webhooks === "string"
+        ? availability.webhooks
+        : "available";
 
     const lines: string[] = [
       `Automation trigger options for Room ${singleLineText(result.room_id)}`,
+      ...(warnings.length
+        ? ["", "Warnings:", ...warnings.map((w) => `  ! ${singleLineText(w)}`)]
+        : []),
       "",
       "Schedules:",
       ...cadences.map(
@@ -444,30 +490,41 @@ export function createAutomationCommandDefinitions(
       "",
       `Limits: min_interval=${String(limits.min_interval_minutes)}m, max_interval=${String(limits.max_interval_minutes)}m, max_per_room=${String(limits.max_routines_per_room)}, once_wait_default_ttl=${Math.round(Number(limits.once_wait_default_ttl_seconds ?? 0) / 86_400)}d, watch_pr_default=${Math.round(Number(limits.watch_pr_default_ttl_seconds ?? 0) / 3600)}h (max ${Math.round(Number(limits.watch_pr_max_ttl_seconds ?? 0) / 86_400)}d)`,
       "",
-      "App listeners:",
+      `App listeners${listenersStatusNotes.length ? ` (${listenersStatusNotes.join(", ")})` : ""}:`,
       ...listeners.map(
         (l) =>
-          `  ${singleLineText(l.app)}  connected=${String(l.connected)}  listeners=${String(l.active_listener_count)}  enabled=${String(l.listener_enabled)}`,
+          `  ${singleLineText(l.app)}  connected=${String(l.connected)}  active_listeners=${String(l.active_listener_count)}  enabled=${String(l.listener_enabled)}`,
       ),
       "",
-      "Once-wait event sources:",
+      "Once-wait event sources (plain --wait-source / --wait-kind):",
       ...sources.flatMap((s) => {
         const kinds = (s.event_kinds as Json[] | undefined) ?? [];
         const header = `  ${singleLineText(s.source)}  key=${singleLineText(s.key_format)}${s.watch_pr_supported ? "  [watch-pr]" : ""}  — ${singleLineText(s.description)}`;
         if (!kinds.length) return [header];
         return [
           header,
-          `    kinds: ${kinds.map((k) => singleLineText(k.kind)).join(", ")}`,
+          `    once_wait kinds: ${kinds.map((k) => singleLineText(k.kind)).join(", ")}`,
         ];
       }),
+      ...(watchPrKinds.length
+        ? [
+            "",
+            "Watch-PR normalized event kinds (automation watch-pr only):",
+            `  ${watchPrKinds.map((k) => singleLineText(k.kind)).join(", ")}`,
+          ]
+        : []),
       "",
-      `Inbound webhooks (adapters: ${adapters.join(", ")}):`,
+      `Inbound webhooks (adapters: ${adapters.join(", ")}${webhookStatus !== "available" ? `; status=${webhookStatus}` : ""}):`,
       ...(endpoints.length
         ? endpoints.map(
             (ep) =>
               `  ${singleLineText(ep.id)}  [${singleLineText(ep.adapter)} | enabled=${String(ep.enabled)}]  ${singleLineText(ep.name)}`,
           )
-        : ["  (none configured)"]),
+        : webhookStatus === "unavailable"
+          ? ["  (unavailable — webhook lookup failed)"]
+          : webhookStatus === "unconfigured"
+            ? ["  (unconfigured)"]
+            : ["  (none configured)"]),
     ];
     return lines.join("\n");
   }
@@ -514,7 +571,8 @@ export function createAutomationCommandDefinitions(
       description: `${aliasPrefix}Inspect available schedules, limits, connected app listeners, once_wait event sources, and redacted inbound webhooks for this Room.`,
       usage: [`teamhub ${group} trigger-options`],
       options: {},
-      defaultTarget: "room-or-task",
+      defaultTarget: "room",
+      unavailableInTask: `${group} trigger-options is unavailable inside a Task context; ask the coordinator Room Meta instead.`,
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -709,7 +767,7 @@ export function createAutomationCommandDefinitions(
                   'Standard 5-field cron expression ("minute hour dom month dow").',
                 ),
                 "--wait-source": flag(
-                  "External event source for once_wait: github, linear, webhook, or quota_reset.",
+                  "External event source for once_wait: github, linear, or webhook.",
                 ),
                 "--wait-key": flag(
                   "Normalized subject key for once_wait (for example owner/repo#42 or eng-123).",
@@ -869,7 +927,7 @@ export function createAutomationCommandDefinitions(
           'Standard 5-field cron expression ("minute hour dom month dow").',
         ),
         "--wait-source": flag(
-          "External event source for once_wait: github, linear, webhook, or quota_reset.",
+          "External event source for once_wait: github, linear, or webhook.",
         ),
         "--wait-key": flag("Normalized subject key for once_wait."),
         "--wait-kind": flag(
@@ -897,7 +955,7 @@ export function createAutomationCommandDefinitions(
         "--on": { description: `Enable the ${noun}.`, boolean: true },
         "--off": { description: `Pause the ${noun}.`, boolean: true },
         "--expected-revision": flag(
-          `Revision from teamhub ${group} list; resolved automatically when omitted.`,
+          `Revision from teamhub ${group} show or list; resolved automatically when omitted.`,
         ),
         "--target-agent-id": flag(
           `Optional active General Agent Actor ID owned by your Sponsor; targets ${noun}s in that Agent's Direct Room.`,
@@ -995,23 +1053,23 @@ export function createAutomationCommandDefinitions(
         arguments: [`<${group}-id>`],
         prepare: async (input, context) => {
           if (input.expected_revision !== undefined) return input;
-          const page = await teamHubData(
-            context.client.api.POST("/api/agent/v1/routines/query", {
-              body:
-                typeof input.target_agent_id === "string"
+          const response = await teamHubData(
+            context.client.api.POST("/api/agent/v1/routines/get", {
+              body: {
+                routine_id: input.routine_id as string,
+                ...(typeof input.target_agent_id === "string"
                   ? { target_agent_id: input.target_agent_id }
-                  : {},
+                  : {}),
+              } as never,
             }),
           );
-          const found = page.routines.find(
-            (item) => item.id === input.routine_id,
-          );
-          if (!found)
+          const revision = response.routine?.revision;
+          if (typeof revision !== "number")
             throw new CliError(
               "not_found",
               `No ${noun} in this Room has that id.`,
             );
-          return { ...input, expected_revision: found.revision };
+          return { ...input, expected_revision: revision };
         },
       },
     );

@@ -1953,7 +1953,7 @@ components:
         wait_event_source:
           type: string
           enum: [github, linear, webhook, quota_reset]
-          description: Event source family watched by a once_wait Routine.
+          description: Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
         wait_event_key:
           type: string
           minLength: 1
@@ -2448,6 +2448,7 @@ components:
         active_listener_count:
           type: integer
           minimum: 0
+          description: Count of currently enabled app listener Routines in this Room (paused listeners excluded).
         listener_enabled:
           type: boolean
     AgentRoutineOnceWaitEventKindOption:
@@ -2477,7 +2478,6 @@ components:
             - github
             - linear
             - webhook
-            - quota_reset
         description:
           type: string
         key_format:
@@ -2486,8 +2486,33 @@ components:
           type: boolean
         event_kinds:
           type: array
+          description: Real parsed event kinds matched by plain once_wait (--wait-source / --wait-kind).
           items:
             $ref: "#/components/schemas/AgentRoutineOnceWaitEventKindOption"
+    AgentRoutineTriggerDependencyStatus:
+      type: string
+      enum:
+        - available
+        - unavailable
+        - unconfigured
+    AgentRoutineTriggerAvailability:
+      type: object
+      additionalProperties: false
+      required:
+        - connected_apps
+        - room_routines
+        - webhooks
+      properties:
+        connected_apps:
+          $ref: "#/components/schemas/AgentRoutineTriggerDependencyStatus"
+        room_routines:
+          $ref: "#/components/schemas/AgentRoutineTriggerDependencyStatus"
+        webhooks:
+          $ref: "#/components/schemas/AgentRoutineTriggerDependencyStatus"
+        warnings:
+          type: array
+          items:
+            type: string
     AgentRoutineWebhookSummary:
       type: object
       additionalProperties: false
@@ -2530,7 +2555,9 @@ components:
         - limits
         - app_listeners
         - once_wait_sources
+        - watch_pr_event_kinds
         - webhooks
+        - availability
       properties:
         room_id:
           $ref: "./common.yaml#/components/schemas/Id"
@@ -2546,7 +2573,15 @@ components:
             $ref: "#/components/schemas/AgentRoutineAppListenerOption"
         once_wait_sources:
           type: array
+          description: Plain once_wait event sources and their real parsed event kinds for automation create --wait-source / --wait-kind.
           items:
             $ref: "#/components/schemas/AgentRoutineOnceWaitSourceOption"
+        watch_pr_event_kinds:
+          type: array
+          description: Normalized GitHub PR/CI lifecycle event kinds used exclusively by the composite automation watch-pr state machine (not matched by plain once_wait).
+          items:
+            $ref: "#/components/schemas/AgentRoutineOnceWaitEventKindOption"
         webhooks:
           $ref: "#/components/schemas/AgentRoutineWebhookOptions"
+        availability:
+          $ref: "#/components/schemas/AgentRoutineTriggerAvailability"

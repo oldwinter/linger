@@ -1,17 +1,22 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -181,9 +186,15 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 		[]reminder.Reminder{
 			{ID: "r1", Enabled: true, Listener: &reminder.Listener{App: "gmail"}},
 			{ID: "r2", Enabled: false, Listener: &reminder.Listener{App: "slack"}},
+			{ID: "r3", Enabled: false, Listener: &reminder.Listener{App: "gmail"}},
 		},
 		[]teamhubagentapi.AgentRoutineWebhookSummary{
 			{Id: "wh_0123456789abcdef0123456789abcdef", Name: "GitHub Hook", Adapter: teamhubagentapi.WebhookAdapterGitHub, Enabled: true},
+		},
+		teamhubagentapi.AgentRoutineTriggerAvailability{
+			ConnectedApps: teamhubagentapi.Available,
+			RoomRoutines:  teamhubagentapi.Available,
+			Webhooks:      teamhubagentapi.Available,
 		},
 	)
 	if resp.RoomId != "room_1" {
@@ -198,14 +209,41 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 	if len(resp.AppListeners) != 6 {
 		t.Fatalf("expected 6 app listeners, got %d", len(resp.AppListeners))
 	}
-	if !resp.AppListeners[0].Connected || !resp.AppListeners[0].ListenerEnabled || resp.AppListeners[0].ActiveListenerCount != 1 {
-		t.Fatalf("unexpected gmail listener state: %+v", resp.AppListeners[0])
+	listenersByApp := map[teamhubagentapi.AgentRoutineAppListenerOptionApp]teamhubagentapi.AgentRoutineAppListenerOption{}
+	for _, l := range resp.AppListeners {
+		listenersByApp[l.App] = l
 	}
-	if len(resp.OnceWaitSources) != 4 {
-		t.Fatalf("expected 4 once_wait sources, got %d", len(resp.OnceWaitSources))
+	gmail := listenersByApp[teamhubagentapi.AgentRoutineAppListenerOptionAppGmail]
+	if !gmail.Connected || !gmail.ListenerEnabled || gmail.ActiveListenerCount != 1 {
+		t.Fatalf("gmail should count only enabled listeners (1 enabled, 1 paused): %+v", gmail)
 	}
-	if len(resp.OnceWaitSources[0].EventKinds) != 10 || !resp.OnceWaitSources[0].WatchPrSupported {
-		t.Fatalf("expected 10 watch-pr github event kinds, got %+v", resp.OnceWaitSources[0])
+	slack := listenersByApp[teamhubagentapi.AgentRoutineAppListenerOptionAppSlack]
+	if !slack.Connected || slack.ListenerEnabled || slack.ActiveListenerCount != 0 {
+		t.Fatalf("paused slack listener must NOT be counted in active_listener_count: %+v", slack)
+	}
+	if len(resp.OnceWaitSources) != 3 {
+		t.Fatalf("expected 3 creatable once_wait sources (no quota_reset), got %d: %+v", len(resp.OnceWaitSources), resp.OnceWaitSources)
+	}
+	for _, src := range resp.OnceWaitSources {
+		if string(src.Source) == reminder.QuotaWaitEventSource {
+			t.Fatalf("trigger-options must not expose internal quota_reset source")
+		}
+	}
+	if !resp.OnceWaitSources[0].WatchPrSupported || len(resp.OnceWaitSources[0].EventKinds) != 9 {
+		t.Fatalf("expected 9 plain once_wait github event kinds, got %+v", resp.OnceWaitSources[0])
+	}
+	for _, k := range resp.OnceWaitSources[0].EventKinds {
+		if k.Kind == "ci_failed" || k.Kind == "ci_passed" || k.Kind == "pr_merged" {
+			t.Fatalf("plain github once_wait must not list watch-pr normalized kind %q", k.Kind)
+		}
+	}
+	if len(resp.WatchPrEventKinds) != 10 {
+		t.Fatalf("expected 10 dedicated watch-pr normalized event kinds, got %d", len(resp.WatchPrEventKinds))
+	}
+	for _, k := range resp.OnceWaitSources[1].EventKinds {
+		if k.Kind == "issue_updated" || k.Kind == "comment_created" || k.Kind == "state_changed" || k.Kind == "assigned" {
+			t.Fatalf("plain linear once_wait must not list non-matching kind %q", k.Kind)
+		}
 	}
 	if len(resp.Webhooks.SupportedAdapters) != 6 {
 		t.Fatalf("expected 6 webhook adapters, got %d", len(resp.Webhooks.SupportedAdapters))
@@ -215,9 +253,298 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 		t.Fatal(err)
 	}
 	raw := string(encoded)
-	for _, forbidden := range []string{"ingest_path", "/hooks/v1/", "secret"} {
+	for _, forbidden := range []string{"ingest_path", "/hooks/v1/", "secret", "quota_reset"} {
 		if strings.Contains(raw, forbidden) {
 			t.Fatalf("trigger-options JSON leaked forbidden token %q: %s", forbidden, raw)
 		}
 	}
+}
+
+func TestTriggerOptionsOnceWaitDeclaredKindsMatchRealParsedWebhooksEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	resp := buildAgentRoutineTriggerOptions(
+		"room_1",
+		nil,
+		nil,
+		nil,
+		teamhubagentapi.AgentRoutineTriggerAvailability{
+			ConnectedApps: teamhubagentapi.Available,
+			RoomRoutines:  teamhubagentapi.Available,
+			Webhooks:      teamhubagentapi.Available,
+		},
+	)
+	sourceKinds := map[string]map[string]bool{}
+	for _, src := range resp.OnceWaitSources {
+		set := map[string]bool{}
+		for _, k := range src.EventKinds {
+			set[k.Kind] = true
+		}
+		sourceKinds[string(src.Source)] = set
+	}
+	watchPRKindSet := map[string]bool{}
+	for _, k := range resp.WatchPrEventKinds {
+		watchPRKindSet[k.Kind] = true
+	}
+
+	owner := proactive.Owner{TenantID: "tenant_1", ActorID: "actor_owner"}
+	deadline := time.Now().UTC().Add(24 * time.Hour)
+
+	ghEndpoint := webhook.Endpoint{
+		ID:           "wh_0123456789abcdef0123456789abcdef",
+		TenantID:     owner.TenantID,
+		OwnerActorID: owner.ActorID,
+		Name:         "GitHub",
+		Adapter:      webhook.AdapterGitHub,
+	}
+	ghDoc := map[string]any{
+		"action":     "completed",
+		"repository": map[string]any{"full_name": "OldWinter/Linger"},
+		"check_run": map[string]any{
+			"id":            float64(77),
+			"name":          "ci",
+			"conclusion":    "failure",
+			"head_sha":      "abcdef1",
+			"pull_requests": []any{map[string]any{"number": float64(42)}},
+		},
+		"sender": map[string]any{"login": "github-actions[bot]", "type": "Bot"},
+	}
+	ghRaw, _ := json.Marshal(ghDoc)
+	ghHdr := http.Header{}
+	ghHdr.Set("X-GitHub-Event", "check_run")
+	ghHdr.Set("X-GitHub-Delivery", "gh-e2e-1")
+
+	ghParsed, err := webhook.ParseEvent(ghEndpoint, ghHdr, ghRaw, ghDoc, webhook.ApplyPick(ghDoc, nil), "whd_gh_1")
+	if err != nil {
+		t.Fatalf("webhook.ParseEvent(github): %v", err)
+	}
+	ghOnceWait, ok := proactive.BuildOnceWaitEvent(owner, ghParsed)
+	if !ok {
+		t.Fatalf("BuildOnceWaitEvent(github) returned ok=false")
+	}
+	if !sourceKinds["github"]["check_run"] {
+		t.Fatalf("trigger-options github event_kinds missing real kind check_run: %+v", sourceKinds["github"])
+	}
+	if !watchPRKindSet["ci_failed"] {
+		t.Fatalf("trigger-options watch_pr_event_kinds missing ci_failed")
+	}
+	ghSched, err := reminder.ParseSchedule(reminder.Schedule{
+		Kind:            "once_wait",
+		WaitEventSource: "github",
+		WaitEventKey:    "oldwinter/linger#42",
+		WaitEventKinds:  []string{"check_run"},
+		RunAt:           &deadline,
+	})
+	if err != nil {
+		t.Fatalf("ParseSchedule(github once_wait): %v", err)
+	}
+	if ghOnceWait.Source != ghSched.WaitEventSource || ghOnceWait.Key != ghSched.WaitEventKey {
+		t.Fatalf("once_wait routing mismatch: event=(%q,%q) sched=(%q,%q)", ghOnceWait.Source, ghOnceWait.Key, ghSched.WaitEventSource, ghSched.WaitEventKey)
+	}
+	if !reminder.MatchesWaitEventKind(ghSched.WaitEventKinds, ghOnceWait.EventKind) {
+		t.Fatalf("plain once_wait declared kind %v failed to match real parsed GitHub EventKind %q", ghSched.WaitEventKinds, ghOnceWait.EventKind)
+	}
+	if reminder.MatchesWaitEventKind([]string{"ci_failed"}, ghOnceWait.EventKind) {
+		t.Fatalf("watch-pr normalized kind ci_failed unexpectedly matched raw GitHub EventKind %q", ghOnceWait.EventKind)
+	}
+	if ghOnceWait.WatchPR == nil || !reminder.MatchesWaitEventKind([]string{"ci_failed"}, ghOnceWait.WatchPR.EventKind) {
+		t.Fatalf("watch-pr normalized event did not match ci_failed: %+v", ghOnceWait.WatchPR)
+	}
+
+	// Real Linear webhook (Issue update + Comment create) must match trigger-options linear kinds.
+	linearEndpoint := webhook.Endpoint{
+		ID:           "wh_abcdef0123456789abcdef0123456789",
+		TenantID:     owner.TenantID,
+		OwnerActorID: owner.ActorID,
+		Name:         "Linear",
+		Adapter:      webhook.AdapterLinear,
+	}
+	linearCases := []struct {
+		headerEvent  string
+		action       string
+		expectedKind string
+	}{
+		{"Issue", "update", "issue.update"},
+		{"Comment", "create", "comment.create"},
+	}
+	for _, tc := range linearCases {
+		if !sourceKinds["linear"][tc.expectedKind] {
+			t.Fatalf("trigger-options linear event_kinds missing real kind %q", tc.expectedKind)
+		}
+		linDoc := map[string]any{
+			"type":   tc.headerEvent,
+			"action": tc.action,
+			"data": map[string]any{
+				"id":         "item_1",
+				"identifier": "ENG-123",
+				"issue":      map[string]any{"identifier": "ENG-123"},
+			},
+		}
+		linRaw, _ := json.Marshal(linDoc)
+		linHdr := http.Header{}
+		linHdr.Set("Linear-Event", tc.headerEvent)
+		linHdr.Set("Linear-Delivery", "lin-e2e-"+tc.expectedKind)
+		linParsed, parseErr := webhook.ParseEvent(linearEndpoint, linHdr, linRaw, linDoc, webhook.ApplyPick(linDoc, nil), "whd_lin_1")
+		if parseErr != nil {
+			t.Fatalf("webhook.ParseEvent(linear %s): %v", tc.expectedKind, parseErr)
+		}
+		linOnceWait, ok := proactive.BuildOnceWaitEvent(owner, linParsed)
+		if !ok {
+			t.Fatalf("BuildOnceWaitEvent(linear %s) returned ok=false", tc.expectedKind)
+		}
+		linSched, schedErr := reminder.ParseSchedule(reminder.Schedule{
+			Kind:            "once_wait",
+			WaitEventSource: "linear",
+			WaitEventKey:    "eng-123",
+			WaitEventKinds:  []string{tc.expectedKind},
+			RunAt:           &deadline,
+		})
+		if schedErr != nil {
+			t.Fatalf("ParseSchedule(linear %s): %v", tc.expectedKind, schedErr)
+		}
+		if linOnceWait.Source != linSched.WaitEventSource || linOnceWait.Key != linSched.WaitEventKey {
+			t.Fatalf("linear routing mismatch: event=(%q,%q) sched=(%q,%q)", linOnceWait.Source, linOnceWait.Key, linSched.WaitEventSource, linSched.WaitEventKey)
+		}
+		if !reminder.MatchesWaitEventKind(linSched.WaitEventKinds, linOnceWait.EventKind) {
+			t.Fatalf("plain linear once_wait declared kind %q failed to match real parsed EventKind %q", tc.expectedKind, linOnceWait.EventKind)
+		}
+	}
+}
+
+func TestAgentRoutineRejectsQuotaResetOnWriteWhileReadModelPreservesIt(t *testing.T) {
+	t.Parallel()
+
+	deadline := time.Now().UTC().Add(time.Hour)
+	quotaSource := teamhubagentapi.AgentRoutineScheduleWaitEventSourceQuotaReset
+	key := "claude:acct_1"
+	if _, err := reminder.ParseSchedule(reminderSchedule(teamhubagentapi.AgentRoutineSchedule{
+		Kind:            teamhubagentapi.AgentRoutineScheduleKindOnceWait,
+		WaitEventSource: &quotaSource,
+		WaitEventKey:    &key,
+		RunAt:           &deadline,
+	})); !errors.Is(err, reminder.ErrWaitEventInvalid) {
+		t.Fatalf("create/update ParseSchedule(quota_reset) err=%v want ErrWaitEventInvalid", err)
+	}
+
+	// Read-only projection for existing internal quota_reset routines stays intact.
+	model := agentRoutineModel(reminder.Reminder{
+		ID:          "routine_quota_internal",
+		RoomID:      "room_1",
+		Name:        "Resume after quota reset: Deploy",
+		Instruction: "Resume task",
+		Enabled:     true,
+		Revision:    1,
+		Cadence: reminder.Cadence{
+			Kind:            "once_wait",
+			Timezone:        "UTC",
+			RunAt:           &deadline,
+			WaitEventSource: reminder.QuotaWaitEventSource,
+			WaitEventKey:    "task_999",
+		},
+	})
+	if model.Schedule == nil || model.Schedule.WaitEventSource == nil || *model.Schedule.WaitEventSource != quotaSource {
+		t.Fatalf("expected read-only quota_reset schedule projection, got %+v", model.Schedule)
+	}
+}
+
+func TestGetAgentRoutineTriggerOptionsAuthAndDependencyAvailability(t *testing.T) {
+	t.Parallel()
+
+	// Task Context and external non-Owner are rejected with 403.
+	for name, authErr := range map[string]error{
+		"task_context":       agentauth.ErrTaskContextForbidden,
+		"external_non_owner": agentauth.ErrExternalNonOwnerForbidden,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := &App{agentAuth: stubWatchPRAuthorizer{err: authErr}}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			req := httptest.NewRequest(http.MethodGet, "/api/agent/v1/routines/trigger-options", nil)
+			req.Header.Set("Authorization", "Bearer th_agent_test")
+			c.Request = req
+			a.getAgentRoutineTriggerOptions(c)
+			if recorder.Code != http.StatusForbidden {
+				t.Fatalf("status=%d want 403 body=%s", recorder.Code, recorder.Body.String())
+			}
+		})
+	}
+
+	// Dependency query failures must be reported explicitly via availability/warnings,
+	// never silently masquerading as available empty lists.
+	a := &App{
+		cfg: config.Config{SigningKey: "test-signing-key-trigger-options"},
+	}
+	auth := agentauth.Authorization{
+		RoomID: "room_1",
+		Principal: &agentcredential.Principal{
+			TenantID:                 "tenant_1",
+			AgentActorID:             "actor_agent",
+			UserArtifactOwnerActorID: "actor_owner",
+		},
+	}
+	room := reminder.Authority{TenantID: "tenant_1", RoomID: "room_1", ActorID: "actor_agent"}
+
+	t.Run("all dependencies failed", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/routines/trigger-options", nil)
+		a.respondAgentRoutineTriggerOptions(c, "tok", auth, room, triggerOptionsDeps{
+			listConnectedApps: func(context.Context, string) ([]string, bool, error) {
+				return nil, true, errors.New("connected apps db down")
+			},
+			listRoomRoutines: func(context.Context, reminder.Authority) ([]reminder.Reminder, bool, error) {
+				return nil, true, errors.New("reminders db down")
+			},
+			listWebhooks: func(context.Context, webhook.Authority) ([]webhook.Endpoint, bool, error) {
+				return nil, true, errors.New("webhooks db down")
+			},
+		})
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		var resp teamhubagentapi.AgentRoutineTriggerOptionsResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Availability.ConnectedApps != teamhubagentapi.Unavailable ||
+			resp.Availability.RoomRoutines != teamhubagentapi.Unavailable ||
+			resp.Availability.Webhooks != teamhubagentapi.Unavailable {
+			t.Fatalf("expected all dependencies unavailable, got %+v", resp.Availability)
+		}
+		if resp.Availability.Warnings == nil || len(*resp.Availability.Warnings) != 3 {
+			t.Fatalf("expected 3 warnings, got %+v", resp.Availability.Warnings)
+		}
+	})
+
+	t.Run("all dependencies healthy and genuinely empty", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/routines/trigger-options", nil)
+		a.respondAgentRoutineTriggerOptions(c, "tok", auth, room, triggerOptionsDeps{
+			listConnectedApps: func(context.Context, string) ([]string, bool, error) {
+				return []string{}, true, nil
+			},
+			listRoomRoutines: func(context.Context, reminder.Authority) ([]reminder.Reminder, bool, error) {
+				return []reminder.Reminder{}, true, nil
+			},
+			listWebhooks: func(context.Context, webhook.Authority) ([]webhook.Endpoint, bool, error) {
+				return []webhook.Endpoint{}, true, nil
+			},
+		})
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		var resp teamhubagentapi.AgentRoutineTriggerOptionsResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Availability.ConnectedApps != teamhubagentapi.Available ||
+			resp.Availability.RoomRoutines != teamhubagentapi.Available ||
+			resp.Availability.Webhooks != teamhubagentapi.Available {
+			t.Fatalf("expected all dependencies available, got %+v", resp.Availability)
+		}
+		if resp.Availability.Warnings != nil && len(*resp.Availability.Warnings) > 0 {
+			t.Fatalf("expected no warnings when healthy, got %+v", *resp.Availability.Warnings)
+		}
+	})
 }

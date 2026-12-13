@@ -1630,10 +1630,9 @@ func (e AgentRoutineListenerApp) Valid() bool {
 
 // Defines values for AgentRoutineOnceWaitSourceOptionSource.
 const (
-	AgentRoutineOnceWaitSourceOptionSourceGithub     AgentRoutineOnceWaitSourceOptionSource = "github"
-	AgentRoutineOnceWaitSourceOptionSourceLinear     AgentRoutineOnceWaitSourceOptionSource = "linear"
-	AgentRoutineOnceWaitSourceOptionSourceQuotaReset AgentRoutineOnceWaitSourceOptionSource = "quota_reset"
-	AgentRoutineOnceWaitSourceOptionSourceWebhook    AgentRoutineOnceWaitSourceOptionSource = "webhook"
+	AgentRoutineOnceWaitSourceOptionSourceGithub  AgentRoutineOnceWaitSourceOptionSource = "github"
+	AgentRoutineOnceWaitSourceOptionSourceLinear  AgentRoutineOnceWaitSourceOptionSource = "linear"
+	AgentRoutineOnceWaitSourceOptionSourceWebhook AgentRoutineOnceWaitSourceOptionSource = "webhook"
 )
 
 // Valid indicates whether the value is a known member of the AgentRoutineOnceWaitSourceOptionSource enum.
@@ -1642,8 +1641,6 @@ func (e AgentRoutineOnceWaitSourceOptionSource) Valid() bool {
 	case AgentRoutineOnceWaitSourceOptionSourceGithub:
 		return true
 	case AgentRoutineOnceWaitSourceOptionSourceLinear:
-		return true
-	case AgentRoutineOnceWaitSourceOptionSourceQuotaReset:
 		return true
 	case AgentRoutineOnceWaitSourceOptionSourceWebhook:
 		return true
@@ -1703,6 +1700,27 @@ func (e AgentRoutineScheduleWaitEventSource) Valid() bool {
 	case AgentRoutineScheduleWaitEventSourceQuotaReset:
 		return true
 	case AgentRoutineScheduleWaitEventSourceWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRoutineTriggerDependencyStatus.
+const (
+	Available    AgentRoutineTriggerDependencyStatus = "available"
+	Unavailable  AgentRoutineTriggerDependencyStatus = "unavailable"
+	Unconfigured AgentRoutineTriggerDependencyStatus = "unconfigured"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoutineTriggerDependencyStatus enum.
+func (e AgentRoutineTriggerDependencyStatus) Valid() bool {
+	switch e {
+	case Available:
+		return true
+	case Unavailable:
+		return true
+	case Unconfigured:
 		return true
 	default:
 		return false
@@ -6359,6 +6377,7 @@ type AgentRoutineLastFireStatus string
 
 // AgentRoutineAppListenerOption defines model for AgentRoutineAppListenerOption.
 type AgentRoutineAppListenerOption struct {
+	// ActiveListenerCount Count of currently enabled app listener Routines in this Room (paused listeners excluded).
 	ActiveListenerCount int                              `json:"active_listener_count"`
 	App                 AgentRoutineAppListenerOptionApp `json:"app"`
 	Connected           bool                             `json:"connected"`
@@ -6417,7 +6436,9 @@ type AgentRoutineOnceWaitEventKindOption struct {
 
 // AgentRoutineOnceWaitSourceOption defines model for AgentRoutineOnceWaitSourceOption.
 type AgentRoutineOnceWaitSourceOption struct {
-	Description      string                                 `json:"description"`
+	Description string `json:"description"`
+
+	// EventKinds Real parsed event kinds matched by plain once_wait (--wait-source / --wait-kind).
 	EventKinds       []AgentRoutineOnceWaitEventKindOption  `json:"event_kinds"`
 	KeyFormat        string                                 `json:"key_format"`
 	Source           AgentRoutineOnceWaitSourceOptionSource `json:"source"`
@@ -6460,7 +6481,7 @@ type AgentRoutineSchedule struct {
 	// WaitEventKinds Optional list of event kinds that satisfy a once_wait Routine.
 	WaitEventKinds *[]string `json:"wait_event_kinds,omitempty"`
 
-	// WaitEventSource Event source family watched by a once_wait Routine.
+	// WaitEventSource Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
 	WaitEventSource *AgentRoutineScheduleWaitEventSource `json:"wait_event_source,omitempty"`
 
 	// Weekdays Selected local weekdays. Required for weekly. Responses use Monday through Sunday order.
@@ -6470,8 +6491,19 @@ type AgentRoutineSchedule struct {
 // AgentRoutineScheduleKind defines model for AgentRoutineSchedule.Kind.
 type AgentRoutineScheduleKind string
 
-// AgentRoutineScheduleWaitEventSource Event source family watched by a once_wait Routine.
+// AgentRoutineScheduleWaitEventSource Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
 type AgentRoutineScheduleWaitEventSource string
+
+// AgentRoutineTriggerAvailability defines model for AgentRoutineTriggerAvailability.
+type AgentRoutineTriggerAvailability struct {
+	ConnectedApps AgentRoutineTriggerDependencyStatus `json:"connected_apps"`
+	RoomRoutines  AgentRoutineTriggerDependencyStatus `json:"room_routines"`
+	Warnings      *[]string                           `json:"warnings,omitempty"`
+	Webhooks      AgentRoutineTriggerDependencyStatus `json:"webhooks"`
+}
+
+// AgentRoutineTriggerDependencyStatus defines model for AgentRoutineTriggerDependencyStatus.
+type AgentRoutineTriggerDependencyStatus string
 
 // AgentRoutineTriggerLimits defines model for AgentRoutineTriggerLimits.
 type AgentRoutineTriggerLimits struct {
@@ -6488,14 +6520,20 @@ type AgentRoutineTriggerLimits struct {
 
 // AgentRoutineTriggerOptionsResponse defines model for AgentRoutineTriggerOptionsResponse.
 type AgentRoutineTriggerOptionsResponse struct {
-	AppListeners    []AgentRoutineAppListenerOption    `json:"app_listeners"`
-	Cadences        []AgentRoutineCadenceOption        `json:"cadences"`
-	Limits          AgentRoutineTriggerLimits          `json:"limits"`
+	AppListeners []AgentRoutineAppListenerOption `json:"app_listeners"`
+	Availability AgentRoutineTriggerAvailability `json:"availability"`
+	Cadences     []AgentRoutineCadenceOption     `json:"cadences"`
+	Limits       AgentRoutineTriggerLimits       `json:"limits"`
+
+	// OnceWaitSources Plain once_wait event sources and their real parsed event kinds for automation create --wait-source / --wait-kind.
 	OnceWaitSources []AgentRoutineOnceWaitSourceOption `json:"once_wait_sources"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	RoomId   Id                         `json:"room_id"`
-	Webhooks AgentRoutineWebhookOptions `json:"webhooks"`
+	RoomId Id `json:"room_id"`
+
+	// WatchPrEventKinds Normalized GitHub PR/CI lifecycle event kinds used exclusively by the composite automation watch-pr state machine (not matched by plain once_wait).
+	WatchPrEventKinds []AgentRoutineOnceWaitEventKindOption `json:"watch_pr_event_kinds"`
+	Webhooks          AgentRoutineWebhookOptions            `json:"webhooks"`
 }
 
 // AgentRoutineWebhookOptions defines model for AgentRoutineWebhookOptions.
@@ -7095,12 +7133,15 @@ type AgentWatchPrStatePausedReason string
 // AgentWebhookCheckItem defines model for AgentWebhookCheckItem.
 type AgentWebhookCheckItem struct {
 	// DeliveryId Stable inbound webhook delivery log identifier.
-	DeliveryId     *WebhookDeliveryId             `json:"delivery_id,omitempty"`
-	FailedRules    []AgentWebhookCheckRuleFailure `json:"failed_rules"`
-	Matched        bool                           `json:"matched"`
-	Note           *string                        `json:"note,omitempty"`
-	OriginalStatus *WebhookDeliveryStatus         `json:"original_status,omitempty"`
-	PickedPreview  map[string]interface{}         `json:"picked_preview"`
+	DeliveryId  *WebhookDeliveryId             `json:"delivery_id,omitempty"`
+	FailedRules []AgentWebhookCheckRuleFailure `json:"failed_rules"`
+
+	// Indeterminate True when filter match could not be accurately computed (e.g. rejected before payload parsing or stored summary omitted where paths due to pick/truncation).
+	Indeterminate  bool                   `json:"indeterminate"`
+	Matched        bool                   `json:"matched"`
+	Note           *string                `json:"note,omitempty"`
+	OriginalStatus *WebhookDeliveryStatus `json:"original_status,omitempty"`
+	PickedPreview  map[string]interface{} `json:"picked_preview"`
 
 	// ReceivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ReceivedAt *Timestamp `json:"received_at,omitempty"`
@@ -7114,7 +7155,7 @@ type AgentWebhookCheckRequest struct {
 	// Limit Number of recent retained deliveries to dry-run (default 20). Ignored when payload is provided.
 	Limit *int `json:"limit,omitempty"`
 
-	// Payload Optional single sample JSON object to dry-run instead of replaying recent deliveries.
+	// Payload Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries.
 	Payload *map[string]interface{} `json:"payload,omitempty"`
 
 	// WebhookId Stable inbound webhook endpoint identifier.
@@ -7124,13 +7165,16 @@ type AgentWebhookCheckRequest struct {
 // AgentWebhookCheckResponse defines model for AgentWebhookCheckResponse.
 type AgentWebhookCheckResponse struct {
 	// Adapter Signature verification and payload adapter for an inbound webhook endpoint.
-	Adapter        WebhookAdapter                `json:"adapter"`
-	Enabled        bool                          `json:"enabled"`
-	Items          []AgentWebhookCheckItem       `json:"items"`
-	MatchedCount   int                           `json:"matched_count"`
-	Mode           AgentWebhookCheckResponseMode `json:"mode"`
-	TotalCount     int                           `json:"total_count"`
-	UnmatchedCount int                           `json:"unmatched_count"`
+	Adapter WebhookAdapter `json:"adapter"`
+	Enabled bool           `json:"enabled"`
+
+	// IndeterminateCount Number of replayed items whose match status could not be accurately determined; excluded from matched_count and unmatched_count.
+	IndeterminateCount int                           `json:"indeterminate_count"`
+	Items              []AgentWebhookCheckItem       `json:"items"`
+	MatchedCount       int                           `json:"matched_count"`
+	Mode               AgentWebhookCheckResponseMode `json:"mode"`
+	TotalCount         int                           `json:"total_count"`
+	UnmatchedCount     int                           `json:"unmatched_count"`
 
 	// WebhookId Stable inbound webhook endpoint identifier.
 	WebhookId   WebhookId `json:"webhook_id"`

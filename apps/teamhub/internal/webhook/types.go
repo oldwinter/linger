@@ -38,6 +38,7 @@ const (
 	MaxListLimit            = 100
 	DefaultCheckLimit       = 20
 	MaxCheckPayloadBytes    = 64 << 10
+	MaxCheckRequestBytes    = 256 << 10
 	MaxPayloadSummaryBytes  = 8192
 	DedupeWindow            = 24 * time.Hour
 )
@@ -206,6 +207,7 @@ type CheckItem struct {
 	OriginalStatus string             `json:"original_status,omitempty"`
 	ReceivedAt     *time.Time         `json:"received_at,omitempty"`
 	Matched        bool               `json:"matched"`
+	Indeterminate  bool               `json:"indeterminate"`
 	FailedRules    []WhereRuleFailure `json:"failed_rules"`
 	SubjectKey     string             `json:"subject_key,omitempty"`
 	PickedPreview  map[string]any     `json:"picked_preview"`
@@ -214,10 +216,11 @@ type CheckItem struct {
 
 // CheckResult summarizes a read-only dry-run filter check without secrets or callback URLs.
 type CheckResult struct {
-	Endpoint       Endpoint    `json:"endpoint"`
-	Mode           string      `json:"mode"`
-	TotalCount     int         `json:"total_count"`
-	MatchedCount   int         `json:"matched_count"`
-	UnmatchedCount int         `json:"unmatched_count"`
-	Items          []CheckItem `json:"items"`
+	Endpoint           Endpoint    `json:"endpoint"`
+	Mode               string      `json:"mode"`
+	TotalCount         int         `json:"total_count"`
+	MatchedCount       int         `json:"matched_count"`
+	UnmatchedCount     int         `json:"unmatched_count"`
+	IndeterminateCount int         `json:"indeterminate_count"`
+	Items              []CheckItem `json:"items"`
 }

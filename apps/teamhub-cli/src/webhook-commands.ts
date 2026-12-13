@@ -805,15 +805,189 @@ const webhookDelete: CommandDefinition = {
 };
 
 const MAX_CHECK_PAYLOAD_BYTES = 64 * 1024;
+const REDACTED_PREVIEW_VALUE = "[redacted]";
+
+const SENSITIVE_PREVIEW_SUBSTRINGS = [
+  "secret",
+  "password",
+  "passwd",
+  "passphrase",
+  "authorization",
+  "cookie",
+  "signature",
+  "apikey",
+  "api_key",
+  "api-key",
+  "ingest_path",
+  "ingest_url",
+  "callback_url",
+  "webhook_url",
+  "private_key",
+  "private-key",
+  "access_key",
+  "access-key",
+  "credential",
+  "x-hub-sig",
+] as const;
+
+const SENSITIVE_PREVIEW_WORDS = new Set([
+  "secret",
+  "secrets",
+  "password",
+  "passwd",
+  "passphrase",
+  "pwd",
+  "authorization",
+  "auth",
+  "cookie",
+  "cookies",
+  "token",
+  "tokens",
+  "signature",
+  "signatures",
+  "credential",
+  "credentials",
+  "bearer",
+  "jwt",
+]);
+
+function splitPreviewIdentifierWords(segment: string): string[] {
+  return segment
+    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, "$1 $2")
+    .split(/[^A-Za-z0-9]+/u)
+    .map((word) => word.toLowerCase())
+    .filter(Boolean);
+}
+
+function isSensitivePreviewKey(key: string): boolean {
+  for (const rawSegment of key.split(".")) {
+    const trimmed = rawSegment.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (SENSITIVE_PREVIEW_SUBSTRINGS.some((sub) => lower.includes(sub))) {
+      return true;
+    }
+    const words = splitPreviewIdentifierWords(trimmed);
+    for (let i = 0; i < words.length; i += 1) {
+      const word = words[i]!;
+      if (SENSITIVE_PREVIEW_WORDS.has(word)) return true;
+      const next = words[i + 1];
+      if (!next) continue;
+      if (
+        (word === "api" ||
+          word === "private" ||
+          word === "access" ||
+          word === "signing" ||
+          word === "encryption") &&
+        next === "key"
+      ) {
+        return true;
+      }
+      if (
+        (word === "ingest" && (next === "path" || next === "url")) ||
+        ((word === "callback" || word === "webhook") && next === "url")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function redactPreviewValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    const lower = value.trim().toLowerCase();
+    if (
+      lower.includes("whsec_") ||
+      lower.includes("/hooks/v1/") ||
+      lower.startsWith("bearer ")
+    ) {
+      return REDACTED_PREVIEW_VALUE;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((elem) => redactPreviewValue(elem));
+  }
+  if (value && typeof value === "object") {
+    const out: Json = {};
+    for (const [k, v] of Object.entries(value as Json)) {
+      out[k] = isSensitivePreviewKey(k)
+        ? REDACTED_PREVIEW_VALUE
+        : redactPreviewValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function projectWebhookCheckRuleFailure(raw: unknown): Json | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const entry = raw as Json;
+  return {
+    rule_index: entry.rule_index,
+    path: entry.path,
+    op: entry.op,
+    reason: entry.reason,
+  };
+}
+
+function projectWebhookCheckItem(raw: unknown): Json | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const item = raw as Json;
+  const rawFailures = Array.isArray(item.failed_rules) ? item.failed_rules : [];
+  const failedRules = rawFailures
+    .map(projectWebhookCheckRuleFailure)
+    .filter((entry): entry is Json => entry !== null);
+  const rawPreview =
+    item.picked_preview &&
+    typeof item.picked_preview === "object" &&
+    !Array.isArray(item.picked_preview)
+      ? (redactPreviewValue(item.picked_preview) as Json)
+      : {};
+  const projected: Json = {
+    ...(item.delivery_id !== undefined
+      ? { delivery_id: item.delivery_id }
+      : {}),
+    ...(item.original_status !== undefined
+      ? { original_status: item.original_status }
+      : {}),
+    ...(item.received_at !== undefined
+      ? { received_at: item.received_at }
+      : {}),
+    matched: Boolean(item.matched),
+    indeterminate: Boolean(item.indeterminate),
+    failed_rules: failedRules,
+    ...(item.subject_key !== undefined
+      ? { subject_key: item.subject_key }
+      : {}),
+    picked_preview: rawPreview,
+    ...(item.note !== undefined ? { note: item.note } : {}),
+  };
+  return projected;
+}
 
 function redactWebhookCheckResult(result: Json): Json {
-  const cleaned: Json = { ...result };
-  delete cleaned.secret;
-  delete cleaned.ingest_path;
-  for (const key of WEBHOOK_REDACTED_URL_KEYS) {
-    delete cleaned[key];
-  }
-  return cleaned;
+  const rawItems = Array.isArray(result.items) ? result.items : [];
+  const items = rawItems
+    .map(projectWebhookCheckItem)
+    .filter((entry): entry is Json => entry !== null);
+  return {
+    webhook_id: result.webhook_id,
+    webhook_name: result.webhook_name,
+    adapter: result.adapter,
+    enabled: Boolean(result.enabled),
+    mode: result.mode,
+    total_count: result.total_count,
+    matched_count: result.matched_count,
+    unmatched_count: result.unmatched_count,
+    indeterminate_count:
+      typeof result.indeterminate_count === "number"
+        ? result.indeterminate_count
+        : items.filter((item) => item.indeterminate === true).length,
+    items,
+  };
 }
 
 const webhookCheck: CommandDefinition = {
@@ -885,19 +1059,23 @@ const webhookCheck: CommandDefinition = {
       total_count: { type: "integer", minimum: 0 },
       matched_count: { type: "integer", minimum: 0 },
       unmatched_count: { type: "integer", minimum: 0 },
+      indeterminate_count: { type: "integer", minimum: 0 },
       items: {
         type: "array",
         items: {
           type: "object",
+          additionalProperties: false,
           properties: {
             delivery_id: { type: "string" },
             original_status: { type: "string" },
             received_at: { type: "string" },
             matched: { type: "boolean" },
+            indeterminate: { type: "boolean" },
             failed_rules: {
               type: "array",
               items: {
                 type: "object",
+                additionalProperties: false,
                 properties: {
                   rule_index: { type: "integer" },
                   path: { type: "string" },
@@ -911,10 +1089,16 @@ const webhookCheck: CommandDefinition = {
             picked_preview: { type: "object", additionalProperties: true },
             note: { type: "string" },
           },
-          required: ["matched", "failed_rules", "picked_preview"],
+          required: [
+            "matched",
+            "indeterminate",
+            "failed_rules",
+            "picked_preview",
+          ],
         },
       },
     },
+    additionalProperties: false,
     required: [
       "webhook_id",
       "webhook_name",
@@ -924,6 +1108,7 @@ const webhookCheck: CommandDefinition = {
       "total_count",
       "matched_count",
       "unmatched_count",
+      "indeterminate_count",
       "items",
     ],
   },
@@ -973,6 +1158,14 @@ const webhookCheck: CommandDefinition = {
       ) {
         throw invalidFlag(flagName, "invalid_type", "expected a JSON object.");
       }
+      const serializedBytes = Buffer.byteLength(JSON.stringify(parsed), "utf8");
+      if (serializedBytes > MAX_CHECK_PAYLOAD_BYTES) {
+        throw invalidFlag(
+          flagName,
+          "out_of_range",
+          `must be at most ${MAX_CHECK_PAYLOAD_BYTES} bytes (64 KiB) when serialized; got ${serializedBytes} bytes.`,
+        );
+      }
       payload = parsed as Json;
     }
     const filters = await parseFilters(args, reader);
@@ -994,9 +1187,14 @@ const webhookCheck: CommandDefinition = {
   project: (result) => redactWebhookCheckResult(result),
   render: (result) => {
     const items = (result.items as Json[] | undefined) ?? [];
+    const indeterminateCount = Number(result.indeterminate_count ?? 0);
+    const summaryParts = [`${String(result.unmatched_count)} unmatched`];
+    if (indeterminateCount > 0) {
+      summaryParts.push(`${String(indeterminateCount)} indeterminate`);
+    }
     const lines = [
       `Webhook check: ${line(result.webhook_name)} (${line(result.webhook_id)}) [${line(result.adapter)}, enabled=${String(result.enabled)}, mode=${line(result.mode)}]`,
-      `Matched ${String(result.matched_count)}/${String(result.total_count)} (${String(result.unmatched_count)} unmatched)`,
+      `Matched ${String(result.matched_count)}/${String(result.total_count)} (${summaryParts.join(", ")})`,
     ];
     if (!items.length) {
       lines.push("No retained deliveries to check.");
@@ -1004,7 +1202,12 @@ const webhookCheck: CommandDefinition = {
     }
     lines.push("");
     for (const item of items) {
-      const statusTag = item.matched === true ? "MATCH" : "NO MATCH";
+      const statusTag =
+        item.indeterminate === true
+          ? "INDETERMINATE"
+          : item.matched === true
+            ? "MATCH"
+            : "NO MATCH";
       const idPart = item.delivery_id ? line(item.delivery_id) : "sample";
       const metaParts = [
         item.original_status ? `was=${line(item.original_status)}` : "",

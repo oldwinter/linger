@@ -268,7 +268,7 @@ var actionPolicyTable = map[string]ActionPolicy{
 	"get_routine_trigger_options": {
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
+		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},

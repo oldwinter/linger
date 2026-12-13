@@ -294,12 +294,18 @@ describe("Phase 1A cloud prompt efficiency and prefix cache invariants", () => {
       expect(prefix, tier).toContain("--precheck");
       expect(prefix, tier).toContain("--model");
       expect(prefix, tier).toContain("--wait-source github|linear|webhook");
+      expect(prefix, tier).not.toContain("quota_reset");
     }
+
+    expect(bundle.prefixes.meta.full).toContain(
+      'teamhub automation create --name "<name>" --content "<text>" --in 30m',
+    );
 
     const minimal = bundle.prefixes.meta.minimal;
     expect(minimal).not.toContain("delete it and create a new one");
+    expect(minimal).not.toContain("quota_reset");
     expect(minimal).toContain("automation (routine), webhook");
-    expect(minimal).toContain("teamhub capabilities search");
+    expect(minimal).toContain('teamhub capabilities search "<query>"');
     expect(minimal).toContain("automation trigger-options/update");
     expect(minimal).toContain("webhook check");
   });

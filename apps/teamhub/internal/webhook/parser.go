@@ -31,6 +31,16 @@ type parsedWebhook struct {
 	Event      proactive.Event
 }
 
+// ParseEvent converts a verified, filtered inbound webhook payload into a
+// structured proactive.Event with untrusted payload fencing.
+func ParseEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID string) (proactive.Event, error) {
+	parsed, err := buildEvent(endpoint, headers, rawBody, doc, summaryMap, deliveryID)
+	if err != nil {
+		return proactive.Event{}, err
+	}
+	return parsed.Event, nil
+}
+
 // buildEvent converts a verified, filtered inbound webhook payload into a
 // structured proactive.Event with untrusted payload fencing.
 func buildEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID string) (parsedWebhook, error) {

@@ -367,7 +367,7 @@ components:
         payload:
           type: object
           additionalProperties: true
-          description: Optional single sample JSON object to dry-run instead of replaying recent deliveries.
+          description: Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries.
         filters:
           $ref: "#/components/schemas/WebhookFilters"
           description: Optional filter rules override to dry-run; defaults to the endpoint's saved filters.
@@ -389,7 +389,7 @@ components:
     AgentWebhookCheckItem:
       type: object
       additionalProperties: false
-      required: [matched, failed_rules, picked_preview]
+      required: [matched, indeterminate, failed_rules, picked_preview]
       properties:
         delivery_id:
           $ref: "#/components/schemas/WebhookDeliveryId"
@@ -399,6 +399,9 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         matched:
           type: boolean
+        indeterminate:
+          type: boolean
+          description: True when filter match could not be accurately computed (e.g. rejected before payload parsing or stored summary omitted where paths due to pick/truncation).
         failed_rules:
           type: array
           items:
@@ -424,6 +427,7 @@ components:
         - total_count
         - matched_count
         - unmatched_count
+        - indeterminate_count
         - items
       properties:
         webhook_id:
@@ -447,6 +451,10 @@ components:
         unmatched_count:
           type: integer
           minimum: 0
+        indeterminate_count:
+          type: integer
+          minimum: 0
+          description: Number of replayed items whose match status could not be accurately determined; excluded from matched_count and unmatched_count.
         items:
           type: array
           items:

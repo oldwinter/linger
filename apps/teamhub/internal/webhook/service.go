@@ -537,44 +537,120 @@ func (s *Service) Check(ctx context.Context, auth Authority, hookID string, inpu
 	if err != nil {
 		return CheckResult{}, err
 	}
+	return CheckDeliveries(ep, deliveries, filters), nil
+}
+
+// CheckDeliveries replays stored delivery summaries against filters without side
+// effects, classifying deliveries rejected before parsing or missing required
+// where paths due to pick projection/truncation as indeterminate (excluded from
+// matched_count and unmatched_count).
+func CheckDeliveries(ep Endpoint, deliveries []Delivery, filters FilterConfig) CheckResult {
 	items := make([]CheckItem, 0, len(deliveries))
 	matchedCount := 0
+	unmatchedCount := 0
+	indeterminateCount := 0
 	for _, delivery := range deliveries {
-		receivedAt := delivery.ReceivedAt.UTC()
-		doc := ExpandPickedSummary(delivery.PayloadSummary)
-		matched, failures, subject, preview := EvaluateFilterCheck(doc, filters)
-		note := ""
-		if len(delivery.PayloadSummary) == 0 {
-			switch delivery.Status {
-			case "signature_failed", "disabled", "rate_limited", "payload_invalid":
-				note = "delivery was rejected before payload parsing (" + delivery.Status + ")"
-			}
-		}
-		if subject == "" && delivery.SubjectKey != "" && filters.SubjectFrom == "" {
-			subject = delivery.SubjectKey
-		}
-		if matched {
+		item := EvaluateDeliveryCheck(ep, delivery, filters)
+		switch {
+		case item.Indeterminate:
+			indeterminateCount++
+		case item.Matched:
 			matchedCount++
+		default:
+			unmatchedCount++
 		}
-		items = append(items, CheckItem{
+		items = append(items, item)
+	}
+	return CheckResult{
+		Endpoint:           ep,
+		Mode:               "deliveries",
+		TotalCount:         len(items),
+		MatchedCount:       matchedCount,
+		UnmatchedCount:     unmatchedCount,
+		IndeterminateCount: indeterminateCount,
+		Items:              items,
+	}
+}
+
+// EvaluateDeliveryCheck dry-runs filters against one stored delivery record.
+func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig) CheckItem {
+	receivedAt := delivery.ReceivedAt.UTC()
+	if isPreParseRejectedDelivery(delivery) {
+		return CheckItem{
 			DeliveryID:     delivery.ID,
 			OriginalStatus: delivery.Status,
 			ReceivedAt:     &receivedAt,
-			Matched:        matched,
-			FailedRules:    failures,
+			Matched:        false,
+			Indeterminate:  true,
+			FailedRules:    []WhereRuleFailure{},
+			SubjectKey:     delivery.SubjectKey,
+			PickedPreview:  map[string]any{},
+			Note:           truncateCheckNote("indeterminate: delivery was rejected before payload parsing (" + delivery.Status + ")"),
+		}
+	}
+
+	doc := ExpandPickedSummary(delivery.PayloadSummary)
+	matched, failures, subject, preview := EvaluateFilterCheck(doc, filters)
+	if subject == "" && delivery.SubjectKey != "" && filters.SubjectFrom == "" {
+		subject = delivery.SubjectKey
+	}
+
+	missingProjected := indeterminateWherePaths(ep, delivery, doc, filters.Where)
+	if len(missingProjected) > 0 {
+		indeterminateSet := make(map[string]struct{}, len(missingProjected))
+		for _, p := range missingProjected {
+			indeterminateSet[p] = struct{}{}
+		}
+		determinateFailures := make([]WhereRuleFailure, 0, len(failures))
+		for _, f := range failures {
+			if _, unknown := indeterminateSet[f.Path]; !unknown {
+				determinateFailures = append(determinateFailures, f)
+			}
+		}
+		return CheckItem{
+			DeliveryID:     delivery.ID,
+			OriginalStatus: delivery.Status,
+			ReceivedAt:     &receivedAt,
+			Matched:        false,
+			Indeterminate:  true,
+			FailedRules:    determinateFailures,
 			SubjectKey:     subject,
 			PickedPreview:  preview,
-			Note:           note,
-		})
+			Note:           truncateCheckNote("indeterminate: stored payload_summary was projected or truncated and does not retain where path(s): " + strings.Join(missingProjected, ", ")),
+		}
 	}
-	return CheckResult{
-		Endpoint:       ep,
-		Mode:           "deliveries",
-		TotalCount:     len(items),
-		MatchedCount:   matchedCount,
-		UnmatchedCount: len(items) - matchedCount,
-		Items:          items,
-	}, nil
+
+	return CheckItem{
+		DeliveryID:     delivery.ID,
+		OriginalStatus: delivery.Status,
+		ReceivedAt:     &receivedAt,
+		Matched:        matched,
+		Indeterminate:  false,
+		FailedRules:    failures,
+		SubjectKey:     subject,
+		PickedPreview:  preview,
+	}
+}
+
+func isPreParseRejectedDelivery(delivery Delivery) bool {
+	if len(delivery.PayloadSummary) != 0 {
+		return false
+	}
+	switch delivery.Status {
+	case "signature_failed", "disabled", "rate_limited", "payload_invalid":
+		return true
+	default:
+		return false
+	}
+}
+
+func truncateCheckNote(note string) string {
+	const maxNoteRunes = 256
+	runes := []rune(note)
+	if len(runes) <= maxNoteRunes {
+		return note
+	}
+	return string(runes[:maxNoteRunes-3]) + "..."
 }
 
 // Receive processes one public inbound webhook HTTP request: checks size,

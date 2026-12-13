@@ -308,13 +308,237 @@ func ExpandPickedSummary(summary map[string]any) map[string]any {
 	return expanded
 }
 
+// RedactedPreviewValue replaces sensitive fields in dry-run webhook check previews.
+const RedactedPreviewValue = "[redacted]"
+
 // EvaluateFilterCheck dry-runs filters against doc using the real where, pick,
-// and subject_from evaluation engine without side effects.
+// and subject_from evaluation engine without side effects. The returned preview
+// is always recursively redacted regardless of whether pick is configured.
 func EvaluateFilterCheck(doc map[string]any, filters FilterConfig) (bool, []WhereRuleFailure, string, map[string]any) {
 	matched, failures := EvaluateWhere(doc, filters.Where)
 	subject := ExtractSubject(doc, filters.SubjectFrom)
-	preview := ApplyPick(doc, filters.Pick)
+	preview := RedactPreviewMap(ApplyPick(doc, filters.Pick))
 	return matched, failures, subject, preview
+}
+
+// RedactPreviewMap recursively redacts sensitive keys (at any nesting depth or
+// flattened dot-path segment) and secret-like string values before returning a
+// dry-run preview to an Agent caller.
+func RedactPreviewMap(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if isSensitivePreviewKey(k) {
+			out[k] = RedactedPreviewValue
+			continue
+		}
+		out[k] = redactPreviewValue(v)
+	}
+	return out
+}
+
+func redactPreviewValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return RedactPreviewMap(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = redactPreviewValue(elem)
+		}
+		return out
+	case string:
+		if containsSecretMaterial(x) {
+			return RedactedPreviewValue
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func containsSecretMaterial(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "whsec_") ||
+		strings.Contains(lower, "/hooks/v1/") ||
+		strings.HasPrefix(lower, "bearer ")
+}
+
+func isSensitivePreviewKey(key string) bool {
+	for _, rawSegment := range strings.Split(key, ".") {
+		if isSensitivePreviewSegment(rawSegment) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitivePreviewSegment(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, substr := range []string{
+		"secret",
+		"password",
+		"passwd",
+		"passphrase",
+		"authorization",
+		"cookie",
+		"signature",
+		"apikey",
+		"api_key",
+		"api-key",
+		"ingest_path",
+		"ingest_url",
+		"callback_url",
+		"webhook_url",
+		"private_key",
+		"private-key",
+		"access_key",
+		"access-key",
+		"credential",
+		"x-hub-sig",
+	} {
+		if strings.Contains(lower, substr) {
+			return true
+		}
+	}
+	words := splitIdentifierWords(trimmed)
+	for i, w := range words {
+		switch w {
+		case "secret", "secrets", "password", "passwd", "passphrase", "pwd",
+			"authorization", "auth", "cookie", "cookies",
+			"token", "tokens", "signature", "signatures",
+			"credential", "credentials", "bearer", "jwt":
+			return true
+		}
+		if i+1 < len(words) {
+			next := words[i+1]
+			if (w == "api" || w == "private" || w == "access" || w == "signing" || w == "encryption") && next == "key" {
+				return true
+			}
+			if (w == "ingest" && (next == "path" || next == "url")) ||
+				((w == "callback" || w == "webhook") && next == "url") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitIdentifierWords(s string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	runes := []rune(s)
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return words
+}
+
+func isPathCoveredByPick(path string, pick []string) bool {
+	for _, picked := range pick {
+		if picked == path || strings.HasPrefix(path, picked+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func summaryHasPickedDotKeys(summary map[string]any) bool {
+	for k := range summary {
+		if strings.Contains(k, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTruncatedMarker(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if v, ok := m["_truncated"]; ok && v == true {
+		return true
+	}
+	if _, ok := m["_omitted_keys"]; ok {
+		return true
+	}
+	return false
+}
+
+func hasTruncatedMarkerAlongPath(doc map[string]any, path string) bool {
+	if hasTruncatedMarker(doc) {
+		return true
+	}
+	segments := strings.Split(path, ".")
+	var current any = doc
+	for i := 0; i < len(segments)-1; i++ {
+		m, ok := current.(map[string]any)
+		if !ok {
+			return false
+		}
+		next, exists := m[segments[i]]
+		if !exists {
+			return false
+		}
+		if nextMap, ok := next.(map[string]any); ok {
+			if hasTruncatedMarker(nextMap) {
+				return true
+			}
+			current = nextMap
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func indeterminateWherePaths(ep Endpoint, delivery Delivery, expanded map[string]any, rules []WhereRule) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	hasPick := len(ep.Filters.Pick) > 0
+	looksPicked := !hasPick && summaryHasPickedDotKeys(delivery.PayloadSummary)
+	paths := make([]string, 0)
+	for _, rule := range rules {
+		if _, found := LookupPath(expanded, rule.Path); found {
+			continue
+		}
+		if (hasPick && !isPathCoveredByPick(rule.Path, ep.Filters.Pick)) ||
+			looksPicked ||
+			hasTruncatedMarkerAlongPath(expanded, rule.Path) {
+			if !slices.Contains(paths, rule.Path) {
+				paths = append(paths, rule.Path)
+			}
+		}
+	}
+	return paths
 }
 
 // ApplyPick projects doc to the requested dot-separated paths when paths is

@@ -39,7 +39,7 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 			t.Fatalf("unexpected %s policy: ok=%v policy=%+v", watchAction, ok, policy)
 		}
 	}
-	if policy, ok := LookupActionPolicy("get_routine_trigger_options"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
+	if policy, ok := LookupActionPolicy("get_routine_trigger_options"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
 		t.Fatalf("unexpected get_routine_trigger_options policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("check_webhook"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
@@ -637,17 +637,19 @@ func TestWatchPRGeneralAgentUnblockedWithStrictIsolationBoundaries(t *testing.T)
 		}
 	}
 
-	// trigger-options allows AnotherMe, General, Task, and read_only_sweep, but blocks external non-Owner.
+	// trigger-options allows AnotherMe, General, and read_only_sweep, but blocks Task Context and external non-Owner.
 	triggerPolicy, _ := LookupActionPolicy("get_routine_trigger_options")
 	for name, auth := range map[string]Authorization{
 		"anotherme": anotherMe,
 		"general":   general,
-		"task":      taskCtx,
 		"sweep":     sweep,
 	} {
 		if err := enforceActionPolicy(ctx, auth, "get_routine_trigger_options", triggerPolicy); err != nil {
 			t.Fatalf("get_routine_trigger_options (%s): unexpected err=%v", name, err)
 		}
+	}
+	if err := enforceActionPolicy(ctx, taskCtx, "get_routine_trigger_options", triggerPolicy); !errors.Is(err, ErrTaskContextForbidden) {
+		t.Fatalf("get_routine_trigger_options (task): err=%v, want ErrTaskContextForbidden", err)
 	}
 	if err := enforceActionPolicy(ctx, tainted, "get_routine_trigger_options", triggerPolicy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
 		t.Fatalf("get_routine_trigger_options (tainted): err=%v, want ErrExternalNonOwnerForbidden", err)

@@ -152,6 +152,12 @@ func watchPREventFromOnceWait(event OnceWaitEvent, key, eventKind string) WatchP
 	}
 }
 
+// MatchesWaitEventKind reports whether eventKind satisfies a once_wait
+// Routine's allowed WaitEventKinds filter (an empty filter matches any event).
+func MatchesWaitEventKind(allowed []string, eventKind string) bool {
+	return matchesWaitEventKind(allowed, eventKind)
+}
+
 func matchesWaitEventKind(allowed []string, eventKind string) bool {
 	if len(allowed) == 0 {
 		return true

@@ -4313,7 +4313,7 @@ export interface components {
       /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC). */
       cron_expression?: string;
       /**
-       * @description Event source family watched by a once_wait Routine.
+       * @description Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
        * @enum {string}
        */
       wait_event_source?: "github" | "linear" | "webhook" | "quota_reset";
@@ -4530,6 +4530,7 @@ export interface components {
         | "slack"
         | "feishu_mail";
       connected: boolean;
+      /** @description Count of currently enabled app listener Routines in this Room (paused listeners excluded). */
       active_listener_count: number;
       listener_enabled: boolean;
     };
@@ -4539,10 +4540,11 @@ export interface components {
     };
     AgentRoutineOnceWaitSourceOption: {
       /** @enum {string} */
-      source: "github" | "linear" | "webhook" | "quota_reset";
+      source: "github" | "linear" | "webhook";
       description: string;
       key_format: string;
       watch_pr_supported: boolean;
+      /** @description Real parsed event kinds matched by plain once_wait (--wait-source / --wait-kind). */
       event_kinds: components["schemas"]["AgentRoutineOnceWaitEventKindOption"][];
     };
     /**
@@ -4569,13 +4571,28 @@ export interface components {
       supported_adapters: components["schemas"]["WebhookAdapter"][];
       endpoints: components["schemas"]["AgentRoutineWebhookSummary"][];
     };
+    /** @enum {string} */
+    AgentRoutineTriggerDependencyStatus:
+      | "available"
+      | "unavailable"
+      | "unconfigured";
+    AgentRoutineTriggerAvailability: {
+      connected_apps: components["schemas"]["AgentRoutineTriggerDependencyStatus"];
+      room_routines: components["schemas"]["AgentRoutineTriggerDependencyStatus"];
+      webhooks: components["schemas"]["AgentRoutineTriggerDependencyStatus"];
+      warnings?: string[];
+    };
     AgentRoutineTriggerOptionsResponse: {
       room_id: components["schemas"]["Id"];
       cadences: components["schemas"]["AgentRoutineCadenceOption"][];
       limits: components["schemas"]["AgentRoutineTriggerLimits"];
       app_listeners: components["schemas"]["AgentRoutineAppListenerOption"][];
+      /** @description Plain once_wait event sources and their real parsed event kinds for automation create --wait-source / --wait-kind. */
       once_wait_sources: components["schemas"]["AgentRoutineOnceWaitSourceOption"][];
+      /** @description Normalized GitHub PR/CI lifecycle event kinds used exclusively by the composite automation watch-pr state machine (not matched by plain once_wait). */
+      watch_pr_event_kinds: components["schemas"]["AgentRoutineOnceWaitEventKindOption"][];
       webhooks: components["schemas"]["AgentRoutineWebhookOptions"];
+      availability: components["schemas"]["AgentRoutineTriggerAvailability"];
     };
     /**
      * @description Functional domain grouping for a built-in Agent template package.
@@ -5149,7 +5166,7 @@ export interface components {
       webhook_id: components["schemas"]["WebhookId"];
       /** @description Number of recent retained deliveries to dry-run (default 20). Ignored when payload is provided. */
       limit?: number;
-      /** @description Optional single sample JSON object to dry-run instead of replaying recent deliveries. */
+      /** @description Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries. */
       payload?: {
         [key: string]: unknown;
       };
@@ -5167,6 +5184,8 @@ export interface components {
       original_status?: components["schemas"]["WebhookDeliveryStatus"];
       received_at?: components["schemas"]["Timestamp"];
       matched: boolean;
+      /** @description True when filter match could not be accurately computed (e.g. rejected before payload parsing or stored summary omitted where paths due to pick/truncation). */
+      indeterminate: boolean;
       failed_rules: components["schemas"]["AgentWebhookCheckRuleFailure"][];
       subject_key?: string;
       picked_preview: {
@@ -5185,6 +5204,8 @@ export interface components {
       total_count: number;
       matched_count: number;
       unmatched_count: number;
+      /** @description Number of replayed items whose match status could not be accurately determined; excluded from matched_count and unmatched_count. */
+      indeterminate_count: number;
       items: components["schemas"]["AgentWebhookCheckItem"][];
     };
     /**

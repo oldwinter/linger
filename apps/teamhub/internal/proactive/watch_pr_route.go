@@ -154,16 +154,15 @@ func isCanonicalWatchPREventKind(kind string) bool {
 	}
 }
 
-func (s *Service) routeOnceWaitEvent(ctx context.Context, owner Owner, event Event) (reminder.OnceWaitDispatchResult, error) {
-	reminders := s.reminderService()
-	if reminders == nil {
-		return reminder.OnceWaitDispatchResult{}, nil
-	}
+// BuildOnceWaitEvent converts a proactive Event into the reminder.OnceWaitEvent
+// dispatched by routeOnceWaitEvent, preserving raw EventKind for plain
+// once_wait matching alongside the optional normalized WatchPR projection.
+func BuildOnceWaitEvent(owner Owner, event Event) (reminder.OnceWaitEvent, bool) {
 	key, ok := matchableSubscriptionKey(event)
 	if !ok {
-		return reminder.OnceWaitDispatchResult{}, nil
+		return reminder.OnceWaitEvent{}, false
 	}
-	onceWaitEv := reminder.OnceWaitEvent{
+	return reminder.OnceWaitEvent{
 		TenantID:          owner.TenantID,
 		OwnerActorID:      owner.ActorID,
 		Source:            string(key.SourceType),
@@ -172,6 +171,17 @@ func (s *Service) routeOnceWaitEvent(ctx context.Context, owner Owner, event Eve
 		Summary:           event.Summary,
 		WebhookEndpointID: event.WebhookEndpointID,
 		WatchPR:           NormalizeWatchPREvent(event, key),
+	}, true
+}
+
+func (s *Service) routeOnceWaitEvent(ctx context.Context, owner Owner, event Event) (reminder.OnceWaitDispatchResult, error) {
+	reminders := s.reminderService()
+	if reminders == nil {
+		return reminder.OnceWaitDispatchResult{}, nil
+	}
+	onceWaitEv, ok := BuildOnceWaitEvent(owner, event)
+	if !ok {
+		return reminder.OnceWaitDispatchResult{}, nil
 	}
 	return reminders.TriggerOnceWaitDetailed(ctx, onceWaitEv)
 }

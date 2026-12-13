@@ -431,12 +431,14 @@ async function respond(request: Request): Promise<Response> {
         total_count: 1,
         matched_count: 1,
         unmatched_count: 0,
+        indeterminate_count: 0,
         items: [
           {
             delivery_id: "whd_0123456789abcdef0123456789abcdef",
             original_status: "accepted",
             received_at: "2026-10-27T00:05:00Z",
             matched: true,
+            indeterminate: false,
             failed_rules: [],
             subject_key: "oldwinter/linger",
             picked_preview: { action: "opened" },
@@ -2083,7 +2085,7 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
           "actor_specialist_1",
         ],
         expectedPaths: [
-          "/api/agent/v1/routines/query",
+          "/api/agent/v1/routines/get",
           "/api/agent/v1/routines/updates",
         ],
       },

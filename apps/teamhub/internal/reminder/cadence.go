@@ -66,11 +66,16 @@ func normalizePrecheckCommand(value *string) (*string, error) {
 	return &trimmed, nil
 }
 
-func normalizeWaitEventSource(raw string) (string, error) {
+func normalizeWaitEventSource(raw string, allowInternal bool) (string, error) {
 	source := strings.ToLower(strings.TrimSpace(raw))
 	switch source {
-	case "github", "linear", "webhook", "quota_reset":
+	case "github", "linear", "webhook":
 		return source, nil
+	case QuotaWaitEventSource:
+		if allowInternal {
+			return source, nil
+		}
+		return "", ErrWaitEventInvalid
 	default:
 		return "", ErrWaitEventInvalid
 	}
@@ -124,6 +129,10 @@ func hasExtraCadenceFields(cadence Cadence) bool {
 }
 
 func validateCadence(cadence Cadence) (Cadence, error) {
+	return validateCadenceWithOptions(cadence, false)
+}
+
+func validateCadenceWithOptions(cadence Cadence, allowInternalSources bool) (Cadence, error) {
 	timezone := strings.TrimSpace(cadence.Timezone)
 	if timezone == "" {
 		return Cadence{}, ErrInvalid
@@ -194,7 +203,7 @@ func validateCadence(cadence Cadence) (Cadence, error) {
 			strings.TrimSpace(cadence.CronExpression) != "" {
 			return Cadence{}, ErrInvalid
 		}
-		source, err := normalizeWaitEventSource(cadence.WaitEventSource)
+		source, err := normalizeWaitEventSource(cadence.WaitEventSource, allowInternalSources)
 		if err != nil {
 			return Cadence{}, err
 		}
@@ -378,7 +387,7 @@ func normalizeWeekdays(days []string) ([]string, error) {
 }
 
 func nextRunAt(cadence Cadence, after time.Time) (time.Time, error) {
-	normalized, err := validateCadence(cadence)
+	normalized, err := validateCadenceWithOptions(cadence, true)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -430,7 +439,7 @@ func nextRunAt(cadence Cadence, after time.Time) (time.Time, error) {
 // scheduling latency never accumulates drift and downtime never replays missed
 // slots.
 func nextOccurrenceAt(cadence Cadence, dueAt, now time.Time) (time.Time, error) {
-	normalized, err := validateCadence(cadence)
+	normalized, err := validateCadenceWithOptions(cadence, true)
 	if err != nil {
 		return time.Time{}, err
 	}

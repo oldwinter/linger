@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/hkdf"
 	"crypto/hmac"
@@ -405,16 +406,22 @@ func (a *App) listAgentWebhookDeliveries(c *gin.Context) {
 	c.JSON(http.StatusOK, teamhubapi.WebhookDeliveryList{Items: out})
 }
 
+type agentWebhookCheckRunner func(ctx context.Context, auth webhook.Authority, hookID string, input webhook.CheckInput) (webhook.CheckResult, error)
+
 func (a *App) checkAgentWebhook(c *gin.Context) {
 	auth, ok := a.agentWebhookAuthority(c, webhook.ActionCheckWebhook)
 	if !ok {
 		return
 	}
-	rawBody, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhook.MaxCheckPayloadBytes))
+	a.checkAgentWebhookWithRunner(c, auth, a.webhooks.Check)
+}
+
+func (a *App) checkAgentWebhookWithRunner(c *gin.Context, auth webhook.Authority, runCheck agentWebhookCheckRunner) {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhook.MaxCheckRequestBytes))
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check request exceeds the 64 KiB limit")
+			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubapi.AgentApiErrorCodePayloadTooLarge, "Webhook check request exceeds the 256 KiB limit")
 			return
 		}
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check request is invalid")
@@ -437,9 +444,25 @@ func (a *App) checkAgentWebhook(c *gin.Context) {
 		checkInput.Filters = &filters
 	}
 	if rawPayload, hasPayload := extractRawJSONField(rawBody, "payload"); hasPayload {
+		if len(rawPayload) > webhook.MaxCheckPayloadBytes {
+			a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check sample payload exceeds the 64 KiB limit", []teamhubapi.AgentApiErrorIssue{{
+				Path:    "payload",
+				Code:    "out_of_range",
+				Message: "Sample payload must be at most 65536 bytes (64 KiB).",
+			}})
+			return
+		}
 		checkInput.RawPayload = rawPayload
 	}
-	result, err := a.webhooks.Check(c.Request.Context(), auth, hookID, checkInput)
+	result, err := runCheck(c.Request.Context(), auth, hookID, checkInput)
+	if errors.Is(err, webhook.ErrPayloadTooLarge) {
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check sample payload exceeds the 64 KiB limit", []teamhubapi.AgentApiErrorIssue{{
+			Path:    "payload",
+			Code:    "out_of_range",
+			Message: "Sample payload must be at most 65536 bytes (64 KiB).",
+		}})
+		return
+	}
 	if a.writeAgentWebhookError(c, "check agent webhook", err) {
 		return
 	}
@@ -457,10 +480,11 @@ func extractRawJSONField(body []byte, field string) ([]byte, bool) {
 		return nil, false
 	}
 	raw, ok := envelope[field]
-	if !ok || string(bytes.TrimSpace(raw)) == "null" {
+	trimmed := bytes.TrimSpace(raw)
+	if !ok || len(trimmed) == 0 || string(trimmed) == "null" {
 		return nil, false
 	}
-	return raw, true
+	return trimmed, true
 }
 
 func (a *App) publicWebhookAuthority(c *gin.Context) (webhook.Authority, bool) {
@@ -973,12 +997,10 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 				Reason:    failure.Reason,
 			})
 		}
-		preview := item.PickedPreview
-		if preview == nil {
-			preview = map[string]any{}
-		}
+		preview := webhook.RedactPreviewMap(item.PickedPreview)
 		entry := teamhubapi.AgentWebhookCheckItem{
 			Matched:       item.Matched,
+			Indeterminate: item.Indeterminate,
 			FailedRules:   failedRules,
 			PickedPreview: preview,
 		}
@@ -1005,15 +1027,16 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 		items = append(items, entry)
 	}
 	return teamhubapi.AgentWebhookCheckResponse{
-		WebhookId:      agentHookID,
-		WebhookName:    result.Endpoint.Name,
-		Adapter:        teamhubapi.WebhookAdapter(result.Endpoint.Adapter),
-		Enabled:        result.Endpoint.Enabled,
-		Mode:           teamhubapi.AgentWebhookCheckResponseMode(result.Mode),
-		TotalCount:     result.TotalCount,
-		MatchedCount:   result.MatchedCount,
-		UnmatchedCount: result.UnmatchedCount,
-		Items:          items,
+		WebhookId:          agentHookID,
+		WebhookName:        result.Endpoint.Name,
+		Adapter:            teamhubapi.WebhookAdapter(result.Endpoint.Adapter),
+		Enabled:            result.Endpoint.Enabled,
+		Mode:               teamhubapi.AgentWebhookCheckResponseMode(result.Mode),
+		TotalCount:         result.TotalCount,
+		MatchedCount:       result.MatchedCount,
+		UnmatchedCount:     result.UnmatchedCount,
+		IndeterminateCount: result.IndeterminateCount,
+		Items:              items,
 	}, nil
 }
 

@@ -1,15 +1,21 @@
 package app
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
+	teamhubapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
 func TestAgentWebhookHandleBijectionAndIsolation(t *testing.T) {
@@ -170,29 +176,48 @@ func TestAgentWebhookCheckModelUsesOpaqueHandleAndOmitsSecrets(t *testing.T) {
 			Adapter: webhook.AdapterGitHub,
 			Enabled: true,
 		},
-		Mode:           "deliveries",
-		TotalCount:     2,
-		MatchedCount:   1,
-		UnmatchedCount: 1,
+		Mode:               "deliveries",
+		TotalCount:         3,
+		MatchedCount:       1,
+		UnmatchedCount:     1,
+		IndeterminateCount: 1,
 		Items: []webhook.CheckItem{
 			{
 				DeliveryID:     "whd_1",
 				OriginalStatus: "accepted",
 				ReceivedAt:     &now,
 				Matched:        true,
+				Indeterminate:  false,
 				FailedRules:    []webhook.WhereRuleFailure{},
 				SubjectKey:     "oldwinter/linger#42",
-				PickedPreview:  map[string]any{"action": "opened"},
+				PickedPreview: map[string]any{
+					"action":      "opened",
+					"secret_hash": "must-be-redacted-hash",
+					"headers": map[string]any{
+						"Authorization": "Bearer must-be-redacted-token",
+					},
+				},
 			},
 			{
 				DeliveryID:     "whd_2",
 				OriginalStatus: "filtered_out",
 				ReceivedAt:     &now,
 				Matched:        false,
+				Indeterminate:  false,
 				FailedRules: []webhook.WhereRuleFailure{
 					{RuleIndex: 0, Path: "action", Op: "eq", Reason: "value did not equal expected rule value"},
 				},
 				PickedPreview: map[string]any{"action": "closed"},
+			},
+			{
+				DeliveryID:     "whd_3",
+				OriginalStatus: "signature_failed",
+				ReceivedAt:     &now,
+				Matched:        false,
+				Indeterminate:  true,
+				FailedRules:    []webhook.WhereRuleFailure{},
+				PickedPreview:  map[string]any{},
+				Note:           "indeterminate: delivery was rejected before payload parsing (signature_failed)",
 			},
 		},
 	})
@@ -202,14 +227,140 @@ func TestAgentWebhookCheckModelUsesOpaqueHandleAndOmitsSecrets(t *testing.T) {
 	if model.WebhookId == realID {
 		t.Fatalf("check model leaked raw webhook ID %q", realID)
 	}
+	if model.IndeterminateCount != 1 || !model.Items[2].Indeterminate {
+		t.Fatalf("expected indeterminate_count=1 and items[2].indeterminate=true, got %+v", model)
+	}
 	encoded, err := json.Marshal(model)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw := string(encoded)
-	for _, forbidden := range []string{realID, "ingest_path", "/hooks/v1/", "secret"} {
+	for _, forbidden := range []string{realID, "ingest_path", "/hooks/v1/", "must-be-redacted-hash", "must-be-redacted-token"} {
 		if strings.Contains(raw, forbidden) {
 			t.Fatalf("webhook check JSON leaked forbidden token %q: %s", forbidden, raw)
+		}
+	}
+}
+
+func TestCheckAgentWebhookHTTPSizeLimitsAndDeepRedaction(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.Config{
+			SigningKey: "test-signing-key-seed-for-webhook-check-http",
+		},
+	}
+	auth := webhook.Authority{TenantID: "tenant_1", OwnerActorID: "actor_human", CreatedByActorID: "actor_agent"}
+	realID := "wh_0123456789abcdef0123456789abcdef"
+	handle, err := a.encodeAgentWebhookID(auth, realID)
+	if err != nil {
+		t.Fatalf("encodeAgentWebhookID: %v", err)
+	}
+
+	runner := func(_ context.Context, _ webhook.Authority, hookID string, input webhook.CheckInput) (webhook.CheckResult, error) {
+		doc, decErr := webhook.DecodeCheckPayload(input.RawPayload)
+		if decErr != nil {
+			return webhook.CheckResult{}, decErr
+		}
+		filters := webhook.FilterConfig{}
+		if input.Filters != nil {
+			filters = *input.Filters
+		}
+		matched, failures, subject, preview := webhook.EvaluateFilterCheck(doc, filters)
+		matchedCount := 0
+		if matched {
+			matchedCount = 1
+		}
+		return webhook.CheckResult{
+			Endpoint:       webhook.Endpoint{ID: hookID, Name: "PR Alerts", Adapter: webhook.AdapterGitHub, Enabled: true},
+			Mode:           "sample",
+			TotalCount:     1,
+			MatchedCount:   matchedCount,
+			UnmatchedCount: 1 - matchedCount,
+			Items: []webhook.CheckItem{{
+				Matched:       matched,
+				FailedRules:   failures,
+				SubjectKey:    subject,
+				PickedPreview: preview,
+			}},
+		}, nil
+	}
+
+	// 1. Exact 65536-byte sample payload wrapped in outer JSON (>65536 total bytes) returns 200 OK.
+	const prefix = `{"action":"opened","blob":"`
+	const suffix = `"}`
+	exactPayload := prefix + strings.Repeat("a", webhook.MaxCheckPayloadBytes-len(prefix)-len(suffix)) + suffix
+	if len(exactPayload) != webhook.MaxCheckPayloadBytes {
+		t.Fatalf("exactPayload len=%d want %d", len(exactPayload), webhook.MaxCheckPayloadBytes)
+	}
+	exactEnvelope := `{"webhook_id":"` + handle + `","payload":` + exactPayload + `,"filters":{"where":[{"path":"action","op":"eq","value":"opened"}]}}`
+	if len(exactEnvelope) <= webhook.MaxCheckPayloadBytes {
+		t.Fatalf("expected outer envelope > %d bytes, got %d", webhook.MaxCheckPayloadBytes, len(exactEnvelope))
+	}
+	{
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/check", bytes.NewBufferString(exactEnvelope))
+		c.Request.Header.Set("Content-Type", "application/json")
+		a.checkAgentWebhookWithRunner(c, auth, runner)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("exact 65536-byte sample status=%d want 200 body=%s", rec.Code, rec.Body.String())
+		}
+		var resp teamhubapi.AgentWebhookCheckResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.MatchedCount != 1 || resp.TotalCount != 1 || resp.IndeterminateCount != 0 {
+			t.Fatalf("unexpected 64KiB check response: %+v", resp)
+		}
+	}
+
+	// 2. 65537-byte sample payload (within 256 KiB outer envelope) returns 400 Bad Request.
+	overPayload := prefix + strings.Repeat("a", webhook.MaxCheckPayloadBytes+1-len(prefix)-len(suffix)) + suffix
+	if len(overPayload) != webhook.MaxCheckPayloadBytes+1 {
+		t.Fatalf("overPayload len=%d want %d", len(overPayload), webhook.MaxCheckPayloadBytes+1)
+	}
+	overEnvelope := `{"webhook_id":"` + handle + `","payload":` + overPayload + `}`
+	{
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/check", bytes.NewBufferString(overEnvelope))
+		c.Request.Header.Set("Content-Type", "application/json")
+		a.checkAgentWebhookWithRunner(c, auth, runner)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("65537-byte sample status=%d want 400 body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Outer HTTP request exceeding 256 KiB returns 413 Request Entity Too Large.
+	hugeEnvelope := `{"webhook_id":"` + handle + `","payload":{"x":"` + strings.Repeat("b", webhook.MaxCheckRequestBytes) + `"}}`
+	{
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/check", bytes.NewBufferString(hugeEnvelope))
+		c.Request.Header.Set("Content-Type", "application/json")
+		a.checkAgentWebhookWithRunner(c, auth, runner)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized outer request status=%d want 413 body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Synthetic sample with top-level secret_hash, nested secret, and headers.Authorization leaks 0 secrets.
+	secretEnvelope := `{"webhook_id":"` + handle + `","payload":{"action":"opened","secret_hash":"top_secret_hash_val","auth":{"secret":"nested_secret_val"},"headers":{"Authorization":"Bearer nested_auth_val"}}}`
+	{
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/check", bytes.NewBufferString(secretEnvelope))
+		c.Request.Header.Set("Content-Type", "application/json")
+		a.checkAgentWebhookWithRunner(c, auth, runner)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("secret redaction test status=%d want 200 body=%s", rec.Code, rec.Body.String())
+		}
+		rawResp := rec.Body.String()
+		for _, leaked := range []string{"top_secret_hash_val", "nested_secret_val", "nested_auth_val", realID} {
+			if strings.Contains(rawResp, leaked) {
+				t.Fatalf("HTTP webhook check response leaked %q: %s", leaked, rawResp)
+			}
 		}
 	}
 }

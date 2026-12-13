@@ -39,14 +39,33 @@ export function maybeRespondRoutineEndpoint(endpoint: string): Response | null {
       once_wait_sources: [
         {
           source: "github",
-          description: "GitHub pull request and CI events.",
+          description:
+            "GitHub pull request, issue, and CI webhook events; plain once_wait matches raw X-GitHub-Event names.",
           key_format: "owner/repo#number",
           watch_pr_supported: true,
           event_kinds: [
-            { kind: "ci_passed", description: "All checks passed." },
-            { kind: "ci_failed", description: "Checks failed." },
+            {
+              kind: "pull_request",
+              description: "Pull request lifecycle event.",
+            },
+            { kind: "check_run", description: "GitHub check run event." },
           ],
         },
+        {
+          source: "linear",
+          description:
+            "Linear issue and comment webhook events; plain once_wait matches lowercase <type>.<action>.",
+          key_format: "issue identifier (for example eng-123)",
+          watch_pr_supported: false,
+          event_kinds: [
+            { kind: "issue.update", description: "Linear issue updated." },
+            { kind: "comment.create", description: "Linear comment created." },
+          ],
+        },
+      ],
+      watch_pr_event_kinds: [
+        { kind: "ci_passed", description: "All checks passed." },
+        { kind: "ci_failed", description: "Checks failed." },
       ],
       webhooks: {
         supported_adapters: [
@@ -65,6 +84,11 @@ export function maybeRespondRoutineEndpoint(endpoint: string): Response | null {
             enabled: true,
           },
         ],
+      },
+      availability: {
+        connected_apps: "available",
+        room_routines: "available",
+        webhooks: "available",
       },
     });
   }
