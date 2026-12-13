@@ -36,7 +36,6 @@ export function canResumeShell(terminal: HerdrCoreTerminal) {
     !labels["linger.agent"] &&
     !labels["linger.origin"] &&
     !labels["herdr.space"] &&
-    !terminal.status?.app &&
     !terminal.reported
   );
 }
@@ -55,11 +54,18 @@ export function writePreference(key: string | undefined, value: string) {
     /* Storage may be disabled. */
   }
 }
+export function removePreference(key: string | undefined) {
+  try {
+    if (key) localStorage.removeItem(key);
+  } catch {
+    /* Storage may be disabled. */
+  }
+}
 
-export function terminalProjectScope(
-  accountId: string,
-  tenantId: string,
-  roomId?: string,
-) {
-  return "linger.terminals.v1." + JSON.stringify([accountId, tenantId, roomId]);
+/**
+ * Scopes global terminal project layouts per Account and Tenant so switching
+ * Rooms preserves active projects, tabs, splits, and running PTY sessions.
+ */
+export function terminalProjectScope(accountId: string, tenantId: string) {
+  return "linger.terminals.v2." + JSON.stringify([accountId, tenantId]);
 }

@@ -1,3 +1,5 @@
+import { hasOpenModalDialog } from "./modal-presence";
+
 /**
  * Controls whose own keys win over a page shortcut. A shortcut pressed here
  * would otherwise steal the keystroke while the person types or chooses.
@@ -6,7 +8,8 @@ const fieldSelector = [
   "input",
   "textarea",
   "select",
-  "dialog[open]",
+  ".xterm",
+  "dialog[open]:not([role='group'])",
   "[contenteditable='true']",
   "[role='menu']",
   "[role='listbox']",
@@ -14,8 +17,8 @@ const fieldSelector = [
   "[role='dialog']",
 ].join(", ");
 
-const openOverlaySelector =
-  "dialog[open], [role='menu'], [role='listbox'], [role='alertdialog'], [role='dialog']:not(dialog)";
+const openPopupSelector =
+  "[role='menu'], [role='listbox'], [role='dialog']:not(dialog)";
 
 /**
  * Whether a bare key event belongs to the page rather than to a field, a menu,
@@ -34,5 +37,5 @@ export function isShortcutKeyEvent(event: KeyboardEvent): boolean {
     if (target.isContentEditable) return false;
     if (target.closest(fieldSelector)) return false;
   }
-  return !document.querySelector(openOverlaySelector);
+  return !hasOpenModalDialog() && !document.querySelector(openPopupSelector);
 }

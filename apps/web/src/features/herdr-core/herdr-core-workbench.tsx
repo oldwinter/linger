@@ -42,6 +42,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { hasNestedOpenModalDialog, isInsideXterm } from "@/lib/modal-presence";
 
 import {
   createHerdrCoreClient,
@@ -54,6 +55,11 @@ import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
 import { HerdrCoreStatusPill } from "./status-pill";
 import { TerminalLightView } from "./terminal-light-view";
+import {
+  coerceTerminalCwd,
+  normalizeLaunchCwdInput,
+  normalizePathKey,
+} from "./terminal-paths";
 import { TerminalSidebarList } from "./terminal-sidebar-list";
 import {
   buildHerdrAppAdoption,
@@ -100,6 +106,7 @@ export interface HerdrCoreWorkbenchProps {
   readonly projectKey?: string;
   readonly directOpen?: boolean;
   readonly onOpenWorkItem?: (id: string) => void;
+  readonly onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
   readonly className?: string;
 }
 
@@ -120,6 +127,7 @@ export function HerdrCoreWorkbench({
   projectKey,
   directOpen = false,
   onOpenWorkItem,
+  onRegisterCancelHandler,
 }: HerdrCoreWorkbenchProps) {
   const t = useT();
   const queryClient = useQueryClient();
@@ -212,14 +220,17 @@ export function HerdrCoreWorkbench({
       setInternalFullscreen((prev) => !prev);
     }
   };
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (dialog.open) dialog.close?.();
-    if (internalFullscreen && dialog.showModal) dialog.showModal();
-    else dialog.setAttribute("open", "");
+  useEffect(() => {
+    if (!internalFullscreen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (isInsideXterm(event.target) || hasNestedOpenModalDialog()) return;
+      event.preventDefault();
+      setInternalFullscreen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [internalFullscreen]);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -280,6 +291,15 @@ export function HerdrCoreWorkbench({
     setNarrowPane(initialAddress ? "detail" : "list");
   }, [computerId, initialAddress]);
 
+  useEffect(() => {
+    if (initialAddress || defaultWorkItemId) {
+      setFilters((prev) =>
+        prev.roomOnly || !prev.showFinished
+          ? { ...prev, roomOnly: false, showFinished: true }
+          : prev,
+      );
+    }
+  }, [defaultWorkItemId, initialAddress]);
   const desktopReportsNotInstalled =
     isDesktopLocalComputer && desktopBridge?.detection.installed === false;
 
@@ -498,7 +518,10 @@ export function HerdrCoreWorkbench({
       if (created.terminal?.address) {
         const term = created.terminal;
         const plain = isPlainLaunch(request) && canResumeShell(term);
-        const cwd = term.labels?.["linger.worktree"] || request.cwd || term.cwd;
+        const cwd =
+          coerceTerminalCwd(term.labels?.["linger.worktree"]) ||
+          coerceTerminalCwd(term.cwd) ||
+          (request.cwd ? normalizeLaunchCwdInput(request.cwd) : "");
         if (plain) {
           const id = terminalIdentity(coreId, term);
           setOwned(id);
@@ -630,10 +653,11 @@ export function HerdrCoreWorkbench({
     const seen = new Set<string>();
     const dirs: string[] = [];
     const add = (dir?: string | null) => {
-      const trimmed = dir?.trim();
-      if (!trimmed || seen.has(trimmed)) return;
-      seen.add(trimmed);
-      dirs.push(trimmed);
+      const cleaned = dir ? normalizeLaunchCwdInput(dir) : "";
+      const key = normalizePathKey(cleaned);
+      if (!cleaned || !key || seen.has(key)) return;
+      seen.add(key);
+      dirs.push(cleaned);
     };
     add(selectedCwd);
     for (const term of allTerminals) {
@@ -728,6 +752,22 @@ export function HerdrCoreWorkbench({
         onOpenWorkItem={onOpenWorkItem}
         coreId={coreId}
         client={client}
+        desktopApi={desktopApi}
+        initialTarget={
+          initialAddress || defaultWorkItemId
+            ? {
+                address: initialAddress,
+                workItemId: defaultWorkItemId || undefined,
+              }
+            : undefined
+        }
+        isDesktopLocalComputer={isDesktopLocalComputer}
+        onRegisterCancelHandler={onRegisterCancelHandler}
+        onSendToRoomChat={onSendToRoomChat}
+        onShowAllRooms={() =>
+          setFilters((prev) => ({ ...prev, roomOnly: false }))
+        }
+        roomFiltered={filters.roomOnly}
         roomId={roomId}
         terminals={allTerminals}
         visible={filteredTerminals}
@@ -1220,25 +1260,31 @@ export function HerdrCoreWorkbench({
   );
 
   if (onToggleFullscreen) return workbenchContent;
-  // Keep the same subtree in the browser top layer. Moving children into a
-  // portal here destroys the attach and demotes its next connection.
+  // Keep one stable container element across fullscreen toggles so live PTY
+  // WebSockets never unmount, without placing a non-modal `<dialog open>` in
+  // the DOM that would lock global keyboard shortcuts.
   return (
-    <dialog
-      ref={dialogRef}
-      aria-label={t(m.workbenchTitle)}
-      role={internalFullscreen ? "dialog" : "group"}
-      className={cn(
-        "border-0 p-0 text-foreground",
-        internalFullscreen
-          ? "fixed inset-0 m-auto h-[calc(100dvh-24px)] max-h-none w-[calc(100vw-24px)] max-w-none rounded-xl backdrop:bg-black/40"
-          : "static m-0 h-full max-h-none w-full max-w-none",
-      )}
-      onCancel={(event) => {
-        event.preventDefault();
-        setInternalFullscreen(false);
-      }}
-    >
-      {workbenchContent}
-    </dialog>
+    <>
+      {internalFullscreen ? (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-40 bg-black/40"
+          onClick={() => setInternalFullscreen(false)}
+        />
+      ) : null}
+      <div
+        aria-label={t(m.workbenchTitle)}
+        aria-modal={internalFullscreen ? "true" : undefined}
+        className={cn(
+          "text-foreground",
+          internalFullscreen
+            ? "fixed inset-3 z-50 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
+            : "h-full min-h-0 w-full",
+        )}
+        role={internalFullscreen ? "dialog" : "region"}
+      >
+        {workbenchContent}
+      </div>
+    </>
   );
 }

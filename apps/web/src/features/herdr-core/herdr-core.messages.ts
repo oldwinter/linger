@@ -160,10 +160,19 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   launchRunningTerminalsHeading: "Running terminals",
   launchAttachAction: "Attach",
   launchCwdPlaceholder: "/path/to/repo",
+  launchCwdPlaceholderWindows: "C:\\Users\\you\\code\\my-repo",
   bindProjectHint:
     "Enter the absolute path to a project or worktree. Reopen Terminal to return to this workspace.",
   launchCwdHint:
     "Absolute path to a local folder or Git repository, e.g. /Users/you/code/my-repo",
+  launchCwdHintWindows:
+    "Absolute path to a local folder or Git repository, e.g. C:\\Users\\you\\code\\my-repo",
+  launchCwdDriveRelativeError:
+    "Enter a full path with a backslash after the drive letter, e.g. C:\\Users\\you\\repo.",
+  launchCwdRootRelativeError:
+    "Enter a full path including the drive letter, e.g. C:\\Users\\you\\repo.",
+  launchWorktreeUncUnsupported:
+    "Isolated Git worktrees do not support network share (UNC) paths. Choose a local drive directory instead.",
   launchRecentDirectories: "Recent directories",
   launchCommandLabel: "Command or shell line",
   launchCommandPlaceholder: "Leave empty for default shell, or enter command",
@@ -290,4 +299,17 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   launchWorktreeSlugPlaceholder: "e.g. fix-diff-panel",
   expandWorkbench: "Expand fullscreen",
   collapseWorkbench: "Exit fullscreen",
+  workItemStateOpen: "Open",
+  workItemStateInProgress: "In progress",
+  workItemStateWaiting: "Waiting",
+  workItemStateResolved: "Resolved",
+  workItemStateClosed: "Closed",
+  prefixActiveHint:
+    'Ctrl+B active — press c (new), % / " (split), o (pane), n/p (tab), z (zoom), or Esc to cancel',
+  paneViewTerminal: "Terminal",
+  paneViewChanges: "Changes",
+  paneViewTranscript: "Transcript",
+  removeEmptyProject: "Remove empty project",
+  showAllRoomsAction: "Show all Rooms",
+  escapeTerminalHint: "Press Shift+Esc or F6 to leave terminal focus",
 });

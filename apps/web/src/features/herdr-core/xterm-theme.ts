@@ -1,5 +1,7 @@
 import type { ITheme } from "@xterm/xterm";
 
+import { readStoredThemePreference } from "@/app/theme";
+
 export type XtermResolvedTheme = "light" | "dark";
 
 const TOWN_LIGHT_XTERM_THEME: ITheme = {
@@ -31,12 +33,12 @@ const TOWN_LIGHT_XTERM_THEME: ITheme = {
 const TOWN_DARK_XTERM_THEME: ITheme = {
   background: "#0d0e11",
   foreground: "#f5f5f7",
-  cursor: "#ff6363",
+  cursor: "#f5f5f7",
   cursorAccent: "#07080a",
   selectionBackground: "#41444e",
   selectionForeground: "#f5f5f7",
   selectionInactiveBackground: "#252830",
-  black: "#30343f",
+  black: "#6c7280",
   red: "#ff8585",
   green: "#5ed9ac",
   yellow: "#f5bd66",
@@ -60,6 +62,9 @@ export function detectDocumentTheme(): XtermResolvedTheme {
     if (attr === "dark") return "dark";
     if (attr === "light") return "light";
   }
+  const stored = readStoredThemePreference();
+  if (stored === "light") return "light";
+  if (stored === "dark" || stored === "black") return "dark";
   if (
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&

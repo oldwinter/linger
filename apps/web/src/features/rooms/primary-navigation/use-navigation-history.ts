@@ -2,6 +2,7 @@ import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import { useLocation, useNavigate, useNavigationType } from "react-router";
 
 import { isMacLikePlatform } from "@/features/search/search-shortcut";
+import { hasOpenModalDialog } from "@/lib/modal-presence";
 
 interface HistoryStackState {
   readonly entries: readonly string[];
@@ -134,8 +135,6 @@ export function useNavigationHistory(): NavigationHistoryState {
   };
 }
 
-const OPEN_MODAL_SELECTOR = 'dialog[open], [role="dialog"][aria-modal="true"]';
-
 function isEditableElement(target: EventTarget | null): boolean {
   return (
     target instanceof Element &&
@@ -167,7 +166,7 @@ export function useHistoryNavigationShortcuts({
       const direction = matchHistoryNavigationShortcut(event);
       if (!direction) return;
       if (isEditableElement(event.target)) return;
-      if (document.querySelector(OPEN_MODAL_SELECTOR) !== null) return;
+      if (hasOpenModalDialog()) return;
       if (
         typeof window !== "undefined" &&
         window.location.pathname.endsWith("/settings/shortcuts")

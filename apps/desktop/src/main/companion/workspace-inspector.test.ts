@@ -886,4 +886,13 @@ describe("workspace-inspector", () => {
       expect(gitAttempt.code).toBe("SENSITIVE_FILE_BLOCKED");
     }
   });
+
+  it("normalizes Windows drive and directory casing in workspaceIdForRealPath while keeping POSIX case-sensitive (#952)", () => {
+    expect(workspaceIdForRealPath("C:\\Code\\Linger", "win32")).toBe(
+      workspaceIdForRealPath("c:\\code\\linger", "win32"),
+    );
+    expect(workspaceIdForRealPath("/Users/Alice/Linger", "darwin")).not.toBe(
+      workspaceIdForRealPath("/users/alice/linger", "darwin"),
+    );
+  });
 });

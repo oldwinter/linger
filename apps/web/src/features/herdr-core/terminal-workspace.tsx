@@ -3,6 +3,7 @@ import {
   Cancel01Icon,
   Delete02Icon,
   Folder01Icon,
+  GitBranchIcon,
   KeyboardIcon,
   Layout2ColumnIcon,
   Layout2RowIcon,
@@ -14,6 +15,7 @@ import {
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -25,6 +27,7 @@ import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isInsideXterm } from "@/lib/modal-presence";
 import type { HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { HerdrCoreStatusPill } from "./status-pill";
@@ -35,29 +38,35 @@ import {
   editTab,
   fullBox,
   geometry,
-  mapTree,
   paneFor,
   panes,
+  removeProject,
   restoreLayout,
   setRatio,
   type Axis,
   type Box,
   type Pane,
 } from "./terminal-layout";
+import { TerminalLightView } from "./terminal-light-view";
+import { normalizePathKey, pathsEqual } from "./terminal-paths";
 import {
   canResumeShell,
   readPreference,
+  removePreference,
   terminalIdentity,
   writePreference,
 } from "./terminal-project";
 import { terminalDisplayName } from "./tree";
-import type { HerdrCoreTerminal } from "./types";
+import type { DesktopHerdrCoreApi, HerdrCoreTerminal } from "./types";
+import { WorktreeDiffStepInView } from "./worktree-diff-view";
 
 const Xterm = lazy(() => import("./lazy-xterm-view"));
 export interface ListSelection {
   onSelect: (address: string) => void;
   selectedAddress: string | null;
 }
+
+type PaneViewMode = "terminal" | "changes" | "transcript";
 
 interface Props {
   client: HerdrCoreClient;
@@ -67,6 +76,16 @@ interface Props {
   terminals: readonly HerdrCoreTerminal[];
   visible: readonly HerdrCoreTerminal[];
   roomId?: string;
+  initialTarget?: {
+    readonly address?: string;
+    readonly workItemId?: string;
+  };
+  desktopApi?: DesktopHerdrCoreApi | null;
+  isDesktopLocalComputer?: boolean;
+  onSendToRoomChat?: (text: string) => boolean;
+  roomFiltered?: boolean;
+  onShowAllRooms?: () => void;
+  onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
   error: boolean;
   refresh: () => void;
   renderList: (selection: ListSelection) => ReactNode;
@@ -91,6 +110,13 @@ export function TerminalWorkspace({
   terminals,
   visible,
   roomId,
+  initialTarget,
+  desktopApi = null,
+  isDesktopLocalComputer = false,
+  onSendToRoomChat,
+  roomFiltered = false,
+  onShowAllRooms,
+  onRegisterCancelHandler,
   error,
   refresh,
   renderList,
@@ -118,8 +144,10 @@ export function TerminalWorkspace({
   const [failure, setFailure] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [prefix, setPrefix] = useState(false);
+  const [paneViews, setPaneViews] = useState<Record<string, PaneViewMode>>({});
   const action = useRef(false);
   const root = useRef<HTMLDivElement>(null);
+  const appliedTargetKeyRef = useRef<string | null>(null);
   const [narrow, setNarrow] = useState(false);
   const visibleById = new Map(
     visible.map((term) => [terminalIdentity(coreId, term), term]),
@@ -145,15 +173,92 @@ export function TerminalWorkspace({
     const id = window.setTimeout(() => setPrefix(false), 1600);
     return () => window.clearTimeout(id);
   }, [prefix]);
+
+  // Auto-attach deep-linked targets (HUD, rail ! badge, TaskTerminalButton)
+  // directly into the unified TerminalWorkspace.
+  const targetKey = initialTarget
+    ? JSON.stringify([
+        initialTarget.address ?? "",
+        initialTarget.workItemId ?? "",
+      ])
+    : null;
+  useEffect(() => {
+    if (!targetKey || (!initialTarget?.address && !initialTarget?.workItemId)) {
+      appliedTargetKeyRef.current = null;
+      return;
+    }
+    if (appliedTargetKeyRef.current === targetKey) return;
+    const match = initialTarget.address
+      ? terminals.find((term) => term.address === initialTarget.address)
+      : terminals.find(
+          (term) =>
+            term.labels?.["linger.work_item"] === initialTarget.workItemId,
+        );
+    if (!match) return;
+    appliedTargetKeyRef.current = targetKey;
+    setList(false);
+    setLayout((prev) => addPane(prev, paneFor(coreId, match, false)));
+  }, [
+    coreId,
+    initialTarget?.address,
+    initialTarget?.workItemId,
+    targetKey,
+    terminals,
+  ]);
+
+  // Layered Escape stack so pressing Esc inside Vim/Claude Code/Codex or while
+  // dismissing inner controls never destroys running PTY sessions.
+  const handleWorkspaceCancel = useCallback((): boolean => {
+    if (launchOpen) {
+      onLaunchOpen(false);
+      return true;
+    }
+    if (confirm) {
+      setConfirm(null);
+      return true;
+    }
+    if (prefix) {
+      setPrefix(false);
+      return true;
+    }
+    if (list) {
+      setList(false);
+      return true;
+    }
+    if (help) {
+      setHelp(false);
+      return true;
+    }
+    if (
+      typeof document !== "undefined" &&
+      isInsideXterm(document.activeElement)
+    ) {
+      return true;
+    }
+    return false;
+  }, [confirm, help, launchOpen, list, onLaunchOpen, prefix]);
+
+  useEffect(() => {
+    onRegisterCancelHandler?.(handleWorkspaceCancel);
+    return () => onRegisterCancelHandler?.(null);
+  }, [handleWorkspaceCancel, onRegisterCancelHandler]);
+
   useLayoutEffect(() => {
     setConfirm(null);
-    if (!list && !launchOpen)
+    const activeEl =
+      typeof document !== "undefined" ? document.activeElement : null;
+    if (
+      !list &&
+      !launchOpen &&
+      !(activeEl instanceof Element && activeEl.closest("[data-pane-toolbar]"))
+    ) {
       root.current
         ?.querySelector<HTMLTextAreaElement>(
           '[data-active="true"] .xterm-helper-textarea',
         )
         ?.focus();
-  }, [active?.id, tab?.zoom, list, launchOpen]);
+    }
+  }, [active?.id, list, launchOpen]);
 
   function selectPane(id: string) {
     setLayout((prev) => editTab(prev, (item) => ({ ...item, active: id })));
@@ -198,12 +303,25 @@ export function TerminalWorkspace({
       setBusy(false);
     }
   }
+  function detachPaneWithCleanup(id: string) {
+    if (storageKey) {
+      removePreference(storageKey + ".scroll." + id);
+    }
+    setPaneViews((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setLayout((prev) => detachPane(prev, id));
+  }
   async function newShell(axis?: Axis) {
     if (!project?.cwd || error || list || busy || launchOpen) return;
-    const cwd = project.cwd;
+    const originCwd = project.cwd;
+    const originActiveId = tab?.active;
     const created = await run(() =>
       client.launchTerminal({
-        cwd,
+        cwd: originCwd,
         labels: roomId ? { "linger.room": roomId } : {},
       }),
     );
@@ -211,10 +329,13 @@ export function TerminalWorkspace({
     const pane = paneFor(coreId, created.terminal, true);
     setLayout((prev) => {
       const target = prev.projects[prev.index];
+      const stillInOriginProject = pathsEqual(target?.cwd, originCwd);
       const sameTarget =
-        target?.cwd === cwd &&
-        target?.tabs[target.index]?.active === tab?.active;
-      return addPane(prev, pane, sameTarget ? axis : undefined);
+        stillInOriginProject &&
+        target?.tabs[target.index]?.active === originActiveId;
+      return addPane(prev, pane, sameTarget ? axis : undefined, {
+        focus: stillInOriginProject,
+      });
     });
   }
   function terminate(pane: Pane) {
@@ -269,8 +390,25 @@ export function TerminalWorkspace({
       onKeyDownCapture={(event) => {
         if (event.nativeEvent.isComposing || event.repeat || list || launchOpen)
           return;
+        if (event.key === "Escape") {
+          if (prefix) {
+            event.preventDefault();
+            event.stopPropagation();
+            setPrefix(false);
+            return;
+          }
+          if (confirm) {
+            event.preventDefault();
+            event.stopPropagation();
+            setConfirm(null);
+            return;
+          }
+        }
         if (!prefix) {
+          // Do not hijack Ctrl+B inside a live terminal (readline backward-char,
+          // Vim page-up, or nested tmux); honor prefix when focus is outside xterm.
           if (
+            !isInsideXterm(event.target) &&
             event.ctrlKey &&
             !event.shiftKey &&
             !event.altKey &&
@@ -322,7 +460,10 @@ export function TerminalWorkspace({
         }
       }}
     >
-      <div className="flex min-w-0 shrink-0 items-center gap-1 overflow-x-auto border-b border-border py-1">
+      <div
+        className="flex min-w-0 shrink-0 flex-wrap items-center gap-1 border-b border-border py-1"
+        data-testid="terminal-workspace-toolbar"
+      >
         {tool(PanelLeftIcon, t(list ? m.closePanel : m.backToList), () =>
           setList((v) => !v),
         )}
@@ -330,7 +471,7 @@ export function TerminalWorkspace({
           <Select
             aria-label={t(m.project)}
             variant="field"
-            className="h-7 min-h-0 min-w-20 max-w-64 truncate px-2 text-xs"
+            className="h-7 min-h-0 min-w-20 max-w-44 truncate px-2 text-xs sm:max-w-64"
             value={String(layout.index)}
             onValueChange={(value) => {
               setList(false);
@@ -338,11 +479,28 @@ export function TerminalWorkspace({
             }}
           >
             {layout.projects.map((p, i) => (
-              <SelectItem key={p.cwd} value={String(i)}>
+              <SelectItem
+                key={normalizePathKey(p.cwd) || `project-${i}`}
+                value={String(i)}
+              >
                 {p.cwd}
               </SelectItem>
             ))}
           </Select>
+        ) : null}
+        {project && project.tabs.length === 0 ? (
+          <Button
+            aria-label={t(m.removeEmptyProject)}
+            data-voice-risk="never"
+            onClick={() =>
+              setLayout((prev) => removeProject(prev, layout.index))
+            }
+            size="compact"
+            tone="ghost"
+            type="button"
+          >
+            {t(m.removeEmptyProject)}
+          </Button>
         ) : null}
         {tool(
           Folder01Icon,
@@ -350,13 +508,17 @@ export function TerminalWorkspace({
           () => onLaunchOpen(true),
           busy,
         )}
-        <div className="flex min-w-2 flex-1 items-center gap-1 overflow-x-auto">
+        <div
+          className="order-last flex w-full basis-full min-w-0 items-center gap-1 overflow-x-auto sm:order-none sm:w-auto sm:basis-auto sm:flex-1"
+          data-testid="terminal-workspace-tabs"
+        >
           {project?.tabs.map((item, i) => {
             const name = panes(item.tree).find((p) => p.id === item.active)!;
             const term = visibleById.get(name.id);
             return (
               <Button
-                key={i}
+                className="shrink-0"
+                key={name.id}
                 size="compact"
                 tone={item === tab ? "secondary" : "ghost"}
                 aria-pressed={item === tab}
@@ -372,31 +534,43 @@ export function TerminalWorkspace({
             );
           })}
         </div>
-        {tool(Add01Icon, t(m.newShell), () => void newShell(), disabled)}
-        {tool(
-          Layout2ColumnIcon,
-          t(m.sideBySide),
-          () => void newShell("horizontal"),
-          disabled || !current,
-        )}
-        {tool(
-          Layout2RowIcon,
-          t(m.stacked),
-          () => void newShell("vertical"),
-          disabled || !current,
-        )}
-        {tool(
-          tab?.zoom ? MinimizeScreenIcon : MaximizeScreenIcon,
-          t(tab?.zoom ? m.restorePane : m.zoomPane),
-          toggleZoom,
-          !tab || list,
-        )}
-        {tool(KeyboardIcon, t(m.workspaceShortcuts), () => setHelp((v) => !v))}
-        {tool(RefreshIcon, t(m.refresh), refresh)}
+        <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          {tool(Add01Icon, t(m.newShell), () => void newShell(), disabled)}
+          {tool(
+            Layout2ColumnIcon,
+            t(m.sideBySide),
+            () => void newShell("horizontal"),
+            disabled || !current,
+          )}
+          {tool(
+            Layout2RowIcon,
+            t(m.stacked),
+            () => void newShell("vertical"),
+            disabled || !current,
+          )}
+          {tool(
+            tab?.zoom ? MinimizeScreenIcon : MaximizeScreenIcon,
+            t(tab?.zoom ? m.restorePane : m.zoomPane),
+            toggleZoom,
+            !tab || list,
+          )}
+          {tool(KeyboardIcon, t(m.workspaceShortcuts), () =>
+            setHelp((v) => !v),
+          )}
+          {tool(RefreshIcon, t(m.refresh), refresh)}
+        </div>
       </div>
-      {help || prefix ? (
+      {prefix ? (
+        <p
+          className="bg-[var(--app-status-warning-surface)] px-2 py-1.5 text-xs font-medium text-[var(--app-status-warning-text)]"
+          data-testid="terminal-prefix-banner"
+          role="status"
+        >
+          {t(m.prefixActiveHint)}
+        </p>
+      ) : help ? (
         <p className="bg-muted px-2 py-1.5 text-xs text-muted-foreground">
-          {t(m.workspaceKeys)}
+          {t(m.workspaceKeys)} · {t(m.escapeTerminalHint)}
         </p>
       ) : null}
       {failure || error ? (
@@ -473,10 +647,26 @@ export function TerminalWorkspace({
             const workItem = term?.labels?.["linger.work_item"];
             const focused = active === pane;
             const hidden = zoom && !focused;
-            const toolbar = (writable: boolean) => (
+            const paneMode = paneViews[pane.id] ?? "terminal";
+            const setPaneMode = (nextMode: PaneViewMode) =>
+              setPaneViews((prev) => ({ ...prev, [pane.id]: nextMode }));
+            const focusPaneToolbar = () => {
+              const buttons = root.current?.querySelectorAll<HTMLButtonElement>(
+                "[data-pane-toolbar-focus]",
+              );
+              if (!buttons) return;
+              for (const btn of buttons) {
+                if (btn.dataset.paneToolbarFocus === pane.id) {
+                  btn.focus();
+                  return;
+                }
+              }
+            };
+            const toolbarLeading = () => (
               <div className="flex h-7 min-w-0 flex-1 items-center gap-1 text-xs">
                 <button
                   className="min-w-0 flex-1 truncate text-left font-mono"
+                  data-pane-toolbar-focus={pane.id}
                   type="button"
                   onClick={() => selectPane(pane.id)}
                   title={pane.cwd}
@@ -494,6 +684,62 @@ export function TerminalWorkspace({
                   </button>
                 ) : null}
                 {term ? <HerdrCoreStatusPill terminal={term} compact /> : null}
+                {term ? (
+                  <div
+                    aria-label={t(m.viewModeLabel)}
+                    className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/50 p-0.5"
+                    role="group"
+                  >
+                    <button
+                      aria-pressed={paneMode === "terminal"}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        paneMode === "terminal"
+                          ? "bg-card text-foreground shadow-outline"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => setPaneMode("terminal")}
+                      type="button"
+                    >
+                      {t(m.paneViewTerminal)}
+                    </button>
+                    <button
+                      aria-pressed={paneMode === "changes"}
+                      className={cn(
+                        "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        paneMode === "changes"
+                          ? "bg-card text-foreground shadow-outline"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      data-testid="herdr-mode-changes"
+                      onClick={() => setPaneMode("changes")}
+                      type="button"
+                    >
+                      <Icon icon={GitBranchIcon} size={10} />
+                      <span>{t(m.paneViewChanges)}</span>
+                    </button>
+                    <button
+                      aria-pressed={paneMode === "transcript"}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        paneMode === "transcript"
+                          ? "bg-card text-foreground shadow-outline"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => setPaneMode("transcript")}
+                      type="button"
+                    >
+                      {t(m.paneViewTranscript)}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            );
+            const toolbarTrailing = (writable: boolean) => (
+              <div
+                className="flex shrink-0 items-center gap-0.5"
+                data-testid="pane-trailing-actions"
+              >
                 {writable && term?.state === "live" && !error ? (
                   <Button
                     tone={confirm === pane.id ? "danger" : "ghost"}
@@ -513,7 +759,7 @@ export function TerminalWorkspace({
                   </Button>
                 ) : null}
                 {tool(Cancel01Icon, t(m.detach), () =>
-                  setLayout((prev) => detachPane(prev, pane.id)),
+                  detachPaneWithCleanup(pane.id),
                 )}
               </div>
             );
@@ -531,59 +777,110 @@ export function TerminalWorkspace({
                 style={position(zoom ? fullBox : box)}
                 className={cn(
                   "absolute min-h-0 min-w-0 flex-col overflow-hidden rounded-md border p-1",
-                  focused ? "border-ring" : "border-border",
+                  focused ? "border-foreground/70" : "border-border",
                   hidden ? "hidden" : "flex",
                 )}
               >
                 {term?.state === "live" && !error ? (
-                  <Suspense fallback={<span>{t(m.connectingPty)}</span>}>
-                    <Xterm
-                      key={String(pane.owned && canResumeShell(term))}
-                      address={term.address}
-                      client={client}
-                      initialCols={term.cols}
-                      initialRows={term.rows}
-                      history={5000}
-                      compact
-                      toolbar={toolbar}
-                      focused={focused && !list}
-                      interactive={pane.owned && canResumeShell(term)}
-                      scrollKey={
-                        storageKey && storageKey + ".scroll." + pane.id
-                      }
-                      onModeChange={(enabled) => {
-                        if (!enabled && pane.owned)
-                          setLayout((prev) =>
-                            editTab(prev, (item) => ({
-                              ...item,
-                              tree: mapTree(item.tree, (n) =>
-                                "id" in n && n.id === pane.id
-                                  ? { ...n, owned: false }
-                                  : n,
-                              )!,
-                            })),
-                          );
-                      }}
-                      onStatusMessage={(msg) => {
-                        if (msg.type === "status" || msg.type === "closed")
-                          refresh();
-                      }}
-                    />
-                  </Suspense>
+                  <>
+                    <div
+                      className={cn(
+                        "min-h-0 flex-1 flex-col",
+                        paneMode === "terminal" ? "flex" : "hidden",
+                      )}
+                    >
+                      <Suspense fallback={<span>{t(m.connectingPty)}</span>}>
+                        <Xterm
+                          key={pane.id}
+                          address={term.address}
+                          client={client}
+                          initialCols={term.cols}
+                          initialRows={term.rows}
+                          history={5000}
+                          compact
+                          onEscapeFocus={focusPaneToolbar}
+                          toolbar={toolbarLeading}
+                          toolbarTrailing={toolbarTrailing}
+                          focused={focused && !list && paneMode === "terminal"}
+                          interactive={pane.owned && canResumeShell(term)}
+                          scrollKey={
+                            storageKey && storageKey + ".scroll." + pane.id
+                          }
+                          onStatusMessage={(msg) => {
+                            if (msg.type === "status" || msg.type === "closed")
+                              refresh();
+                          }}
+                        />
+                      </Suspense>
+                    </div>
+                    {paneMode !== "terminal" ? (
+                      <div className="flex min-h-0 flex-1 flex-col gap-1">
+                        <div
+                          className="flex items-center justify-between gap-1 overflow-x-auto"
+                          data-pane-toolbar
+                        >
+                          {toolbarLeading()}
+                          {toolbarTrailing(false)}
+                        </div>
+                        {paneMode === "changes" ? (
+                          <WorktreeDiffStepInView
+                            client={client}
+                            desktopApi={desktopApi ?? undefined}
+                            isDesktopLocalComputer={isDesktopLocalComputer}
+                            key={term.address}
+                            onRefreshWorkbench={refresh}
+                            onSendToRoomChat={onSendToRoomChat}
+                            onTakeOver={() => setPaneMode("terminal")}
+                            terminal={term}
+                          />
+                        ) : (
+                          <TerminalLightView
+                            canWrite={pane.owned && canResumeShell(term)}
+                            client={client}
+                            key={pane.id}
+                            onRefreshList={refresh}
+                            onToggleWrite={() => setPaneMode("terminal")}
+                            terminal={term}
+                          />
+                        )}
+                      </div>
+                    ) : null}
+                  </>
                 ) : (
                   <>
-                    {toolbar(false)}
                     <div
-                      className="m-auto text-xs text-muted-foreground"
+                      className="flex items-center justify-between gap-1 overflow-x-auto"
+                      data-pane-toolbar
+                    >
+                      {toolbarLeading()}
+                      {toolbarTrailing(false)}
+                    </div>
+                    <div
+                      className="m-auto flex flex-col items-center gap-2 text-center text-xs text-muted-foreground"
                       role="status"
                     >
-                      {t(
-                        known && known.state !== "live"
-                          ? m.statusFinished
-                          : known
-                            ? m.filteredPane
-                            : m.unreachablePane,
-                      )}
+                      <span>
+                        {t(
+                          known && known.state !== "live"
+                            ? m.statusFinished
+                            : known
+                              ? m.filteredPane
+                              : m.unreachablePane,
+                        )}
+                      </span>
+                      {known &&
+                      known.state === "live" &&
+                      roomFiltered &&
+                      onShowAllRooms ? (
+                        <Button
+                          onClick={onShowAllRooms}
+                          size="compact"
+                          tone="secondary"
+                          type="button"
+                        >
+                          {t(m.showAllRoomsAction)}
+                        </Button>
+                      ) : null}
                     </div>
                   </>
                 )}
