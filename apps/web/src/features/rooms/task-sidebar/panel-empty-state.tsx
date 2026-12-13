@@ -1,12 +1,4 @@
-import {
-  ArrowUpRight01Icon,
-  CheckListIcon,
-  Clock01Icon,
-  ComputerTerminal01Icon,
-  File01Icon,
-  HierarchyIcon,
-  LayoutLeftIcon,
-} from "@hugeicons/core-free-icons";
+import { ArrowUpRight01Icon, LayoutLeftIcon } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -15,6 +7,7 @@ import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import type { PanelCreateChoice } from "./panel-create-items";
+import { resolvePanelCreateIcon } from "./panel-tab-icons";
 import { routinesMessages } from "./routines.messages";
 import { sidePanelMessages as m } from "./side-panel.messages";
 
@@ -91,7 +84,7 @@ export function PanelEmptyState({
               aria-hidden="true"
               className="grid size-8 shrink-0 place-items-center rounded-lg bg-amber-500 text-white"
             >
-              <Icon icon={CheckListIcon} size={16} />
+              <Icon icon={resolvePanelCreateIcon("agentTasks")} size={16} />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block text-sm font-semibold text-app-ink">
@@ -117,7 +110,7 @@ export function PanelEmptyState({
               aria-hidden="true"
               className="grid size-8 shrink-0 place-items-center rounded-lg bg-bluebell-500 text-white"
             >
-              <Icon icon={File01Icon} size={16} />
+              <Icon icon={resolvePanelCreateIcon("file")} size={16} />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block text-sm font-semibold text-app-ink">
@@ -145,7 +138,7 @@ export function PanelEmptyState({
               aria-hidden="true"
               className="grid size-8 shrink-0 place-items-center rounded-lg bg-acorn-500 text-white"
             >
-              <Icon icon={Clock01Icon} size={16} />
+              <Icon icon={resolvePanelCreateIcon("routines")} size={16} />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block text-sm font-semibold text-app-ink">
@@ -172,7 +165,10 @@ export function PanelEmptyState({
                 aria-hidden
                 className="grid size-8 shrink-0 place-items-center rounded-lg bg-lavender-500 text-white"
               >
-                <Icon icon={HierarchyIcon} size={16} />
+                <Icon
+                  icon={resolvePanelCreateIcon("collaboration")}
+                  size={16}
+                />
               </span>
               <span className="min-w-0 flex-1">
                 <span className="block text-sm font-semibold text-app-ink">
@@ -199,7 +195,7 @@ export function PanelEmptyState({
               aria-hidden
               className="grid size-8 shrink-0 place-items-center rounded-lg bg-foreground text-background"
             >
-              <Icon icon={ComputerTerminal01Icon} size={16} />
+              <Icon icon={resolvePanelCreateIcon("terminals")} size={16} />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block text-sm font-semibold text-app-ink">

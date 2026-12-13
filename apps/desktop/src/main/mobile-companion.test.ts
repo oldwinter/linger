@@ -1033,4 +1033,94 @@ describe("MobileCompanionModule", () => {
     expect(mdnsStart).not.toHaveBeenCalled();
     expect(emittedAfterStop).toEqual([]);
   });
+
+  it("supports temporary pairing activation without persisting enabled until promoted", async () => {
+    let running = false;
+    let listenPort: number | undefined;
+    const gatewayStart = vi.fn(async () => {
+      running = true;
+      listenPort = 48215;
+      return 48215;
+    });
+    const gatewayStop = vi.fn(async () => {
+      running = false;
+      listenPort = undefined;
+    });
+    const mdnsStart = vi.fn(async () => true);
+    const mdnsStop = vi.fn(async () => {});
+
+    const userData = tempDirectory();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new MobileCompanionModule({
+      preload: "/preload/mobile-companion.cjs",
+      userData,
+      version: "0.16.20",
+      defaultHostName: "Dev Mac",
+      sessionCookie: async () => "teamhub_session=web_cookie_123",
+      gatewayFactory: () =>
+        ({
+          start: gatewayStart,
+          stop: gatewayStop,
+          running: () => running,
+          port: () => listenPort,
+          activeConnectionsForDevice: () => ({ sse: 0, total: 0 }),
+          revokeDeviceConnections: () => {},
+        }) as unknown as CompanionGateway,
+      mdnsFactory: () =>
+        ({
+          active: vi.fn(() => false),
+          start: mdnsStart,
+          update: vi.fn(),
+          stop: mdnsStop,
+        }) as unknown as MdnsResponder,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        stubModule("Status"),
+        stubModule("ComputerDaemon"),
+        stubModule("PowerGuard"),
+        module,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:3000",
+        mobileCompanion: {
+          enabled: false,
+          port: 48215,
+          advertiseMdns: true,
+          tls: false,
+        },
+      },
+    );
+
+    await host.start();
+    expect(module.state().running).toBe(false);
+    expect(host.ctx.config.get().mobileCompanion?.enabled).toBe(false);
+
+    // Temporary enable starts gateway without persisting enabled: true to config.
+    const activeState = await module.setTemporaryPairingEnabled(true);
+    expect(activeState.running).toBe(true);
+    expect(gatewayStart).toHaveBeenCalledTimes(1);
+    expect(host.ctx.config.get().mobileCompanion?.enabled).toBe(false);
+
+    // Stopping temporary pairing shuts down the listener cleanly.
+    const stoppedState = await module.setTemporaryPairingEnabled(false);
+    expect(stoppedState.running).toBe(false);
+    expect(gatewayStop).toHaveBeenCalledTimes(1);
+    expect(host.ctx.config.get().mobileCompanion?.enabled).toBe(false);
+
+    // Re-activating temporarily and promoting persists enabled: true without restarting gateway.
+    await module.setTemporaryPairingEnabled(true);
+    expect(gatewayStart).toHaveBeenCalledTimes(2);
+    const promoted = module.persistEnabledWithoutRestart();
+    expect(promoted.running).toBe(true);
+    expect(promoted.config.enabled).toBe(true);
+    expect(host.ctx.config.get().mobileCompanion?.enabled).toBe(true);
+    expect(gatewayStart).toHaveBeenCalledTimes(2);
+    expect(gatewayStop).toHaveBeenCalledTimes(1);
+
+    await host.stop("quit");
+  });
 });

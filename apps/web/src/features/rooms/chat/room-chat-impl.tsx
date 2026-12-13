@@ -1,18 +1,14 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { useLocation } from "react-router";
 
-import { Button } from "@/components/ui/button";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { modeMessages } from "../interface-mode/mode.messages";
 import { isProfileSetupCard } from "./use-paced-setup-messages";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
-import { WorkItemCreateDialog } from "@/features/work-items/work-item-create-dialog";
 import { messageWorkItemDraft } from "@/features/work-items/work-item-create-draft";
 import { useT } from "@/i18n/use-translation";
 
 import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
-import { MessageForwardDialog } from "./message-forward-dialog";
 import { RoomReadStateSync } from "./room-read-state-sync";
 import { AnotherMeIntro } from "./another-me-intro";
 import { MessageVoiceSelectionControl } from "./voice-mode/message-voice-selection-control";
@@ -21,6 +17,16 @@ import { useRoomChatConversationState } from "./use-room-chat-conversation-state
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
 import { RoomChatComposerSection } from "./room-chat-composer-section";
+
+const MessageForwardDialog = lazy(async () => {
+  const module = await import("./message-forward-dialog");
+  return { default: module.MessageForwardDialog };
+});
+
+const WorkItemCreateDialog = lazy(async () => {
+  const module = await import("@/features/work-items/work-item-create-dialog");
+  return { default: module.WorkItemCreateDialog };
+});
 
 const TaskConversationDialog = lazy(async () => {
   const module =
@@ -49,10 +55,8 @@ export function RoomChatImpl() {
   const { registerComposerDraftInserter } = useRoomOutletContext();
   const location = useLocation();
   const mode = useInterfaceMode();
-  const [showIntro, setShowIntro] = useState(false);
   const initialChat = Boolean(
     mode?.simple &&
-    !showIntro &&
     !data.linkedMessageId &&
     !room.archived_at &&
     !room.channel &&
@@ -138,27 +142,31 @@ export function RoomChatImpl() {
           />
         </div>
         {forwardMessage ? (
-          <MessageForwardDialog
-            client={client}
-            message={forwardMessage}
-            onClose={() => setForwardMessage(null)}
-            tenantId={tenantId}
-          />
+          <Suspense fallback={null}>
+            <MessageForwardDialog
+              client={client}
+              message={forwardMessage}
+              onClose={() => setForwardMessage(null)}
+              tenantId={tenantId}
+            />
+          </Suspense>
         ) : null}
         {createIssueMessage ? (
-          <WorkItemCreateDialog
-            initial={messageWorkItemDraft({
-              authorName:
-                actions.actorDisplayNames[createIssueMessage.author.id] ??
-                createIssueMessage.author.display_name,
-              createdAt: createIssueMessage.created_at,
-              message: createIssueMessage.raw_message,
-              roomId: createIssueMessage.room_id,
-            })}
-            onClose={() => setCreateIssueMessage(null)}
-            rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
-            tenantId={tenantId}
-          />
+          <Suspense fallback={null}>
+            <WorkItemCreateDialog
+              initial={messageWorkItemDraft({
+                authorName:
+                  actions.actorDisplayNames[createIssueMessage.author.id] ??
+                  createIssueMessage.author.display_name,
+                createdAt: createIssueMessage.created_at,
+                message: createIssueMessage.raw_message,
+                roomId: createIssueMessage.room_id,
+              })}
+              onClose={() => setCreateIssueMessage(null)}
+              rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
+              tenantId={tenantId}
+            />
+          </Suspense>
         ) : null}
         <MessageVoiceSelectionControl root={timeline.timelineElement} />
         <RoomChatComposerSection
@@ -167,16 +175,6 @@ export function RoomChatImpl() {
           state={state}
           initialChat={initialChat}
         />
-        {initialChat && state.orderedMessages.length > 0 && (
-          <Button
-            className="mx-auto mb-2"
-            tone="ghost"
-            size="compact"
-            onClick={() => setShowIntro(true)}
-          >
-            {t(modeMessages.welcome)}
-          </Button>
-        )}
         <RoomReadStateSync
           roomId={roomId}
           tenantId={tenantId}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 )
 
@@ -30,12 +31,18 @@ func (a *App) commitAgentMemory(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid Agent memory limits")
 		return
 	}
+	if a.vaultMirror != nil {
+		a.vaultMirror.CapturePreMutationForAgentManagementID(c.Request.Context(), agentID, vaultmirror.TriggerPreMemoryEdit, "Before runtime memory consolidation")
+	}
 	data, err := json.Marshal(input)
 	if err == nil {
 		data, err = a.agentRuntimeState.CommitMemory(c.Request.Context(), agentID, int64(input.Revision), data)
 	}
 	if a.writeAgentRuntimeStateError(c, "Agent memory", err) {
 		return
+	}
+	if a.vaultMirror != nil {
+		a.vaultMirror.ScheduleSyncForAgentManagementID(c.Request.Context(), agentID)
 	}
 	c.Data(http.StatusOK, "application/json", data)
 }

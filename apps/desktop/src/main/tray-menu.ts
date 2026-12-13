@@ -53,8 +53,10 @@ export type TrayMenuIconName =
   | "pinned-cards"
   | "reconnect"
   | "mobile-companion"
+  | "pair-phone"
   | "about"
   | "evolution-atlas"
+  | "onboarding"
   | "update"
   | "settings"
   | "logs"
@@ -88,6 +90,7 @@ export type TrayAction =
   | "quick-dispatch"
   | "quick-note"
   | "mobile-companion"
+  | "pair-phone"
   | "toggle-hud-island"
   | "reset-hud-island-position"
   | "toggle-prevent-sleep"
@@ -96,6 +99,7 @@ export type TrayAction =
   | "stop-all-computer-use"
   | "open-about"
   | "open-evolution-atlas"
+  | "open-onboarding"
   | "open-settings"
   | "install-update"
   | "install-update-now"
@@ -871,6 +875,12 @@ export const trayMenu = (
     privacyNetworkItem(state, isMac, t),
     ...(checkupItem ? [checkupItem] : []),
     terminalsMenuItem(state, isMac, t),
+    {
+      kind: "action",
+      action: "pair-phone",
+      icon: "pair-phone",
+      label: t(m.pairPhone),
+    },
     devicesAndToolsSubmenu(state, anotherMeName, needsConnectionAttention, t),
   ];
 
@@ -896,6 +906,12 @@ export const trayMenu = (
       icon: "settings",
       label: t(m.settings),
       accelerator: "CommandOrControl+,",
+    },
+    {
+      kind: "action",
+      action: "open-onboarding",
+      icon: "onboarding",
+      label: t(m.gettingStarted),
     },
   ];
 

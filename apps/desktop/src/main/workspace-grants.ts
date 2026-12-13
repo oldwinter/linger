@@ -341,19 +341,29 @@ export class WorkspaceGrantsModule implements Module {
     return this.#defaultFailure;
   }
 
-  async pick(): Promise<WorkspaceGrant | null> {
+  async pick(options?: {
+    readonly access?: WorkspaceGrant["access"];
+  }): Promise<WorkspaceGrant | null> {
     const picked = await this.#options.pickDirectory();
     if (!picked) return null;
-    return this.add(picked);
+    return this.add(picked, options);
   }
 
-  add(directory: string): Promise<WorkspaceGrant> {
-    const run = this.#mutationChain.then(() => this.#addSerialized(directory));
+  add(
+    directory: string,
+    options?: { readonly access?: WorkspaceGrant["access"] },
+  ): Promise<WorkspaceGrant> {
+    const run = this.#mutationChain.then(() =>
+      this.#addSerialized(directory, options),
+    );
     this.#mutationChain = run.catch(() => undefined);
     return run;
   }
 
-  async #addSerialized(directory: string): Promise<WorkspaceGrant> {
+  async #addSerialized(
+    directory: string,
+    options?: { readonly access?: WorkspaceGrant["access"] },
+  ): Promise<WorkspaceGrant> {
     const ctx = this.#ctx!;
     if (
       typeof directory !== "string" ||
@@ -404,7 +414,7 @@ export class WorkspaceGrantsModule implements Module {
       grantId: `grant_${randomUUID()}`,
       path: resolved,
       label: path.basename(resolved) || resolved,
-      access: "read_write",
+      access: options?.access ?? "read_write",
       createdAt: new Date().toISOString(),
     };
     ctx.config.update({ workspaceGrants: [...this.list(), grant] });

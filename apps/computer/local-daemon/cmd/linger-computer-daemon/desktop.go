@@ -290,6 +290,49 @@ func (c *desktopChannel) LingerPermissions(ctx context.Context, op, permission s
 	}
 }
 
+// LingerPermissions sends one permission request to the currently attached
+// Desktop client over the control bridge and waits for its answer.
+func (b *desktopBridge) LingerPermissions(ctx context.Context, op, permission string) ([]localtools.LingerPermission, error) {
+	id := rand.Text()
+	reply := make(chan desktopLine, 1)
+	b.mu.Lock()
+	if b.closed || b.active == nil || !b.permissions {
+		b.mu.Unlock()
+		return nil, localtools.ErrLingerBridgeUnavailable
+	}
+	client := b.active
+	b.pending[id] = reply
+	b.mu.Unlock()
+
+	forget := func() {
+		b.mu.Lock()
+		delete(b.pending, id)
+		b.mu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, b.permissionTimeout)
+	defer cancel()
+	if err := client.writeJSON(desktopPermissionRequest{Type: "permission.request", ID: id, Op: op, Permission: permission}); err != nil {
+		forget()
+		_ = client.conn.Close()
+		b.dropClient(client)
+		return nil, fmt.Errorf("write Desktop permission request: %w", err)
+	}
+	select {
+	case line, ok := <-reply:
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("the Desktop app disconnected from the Daemon bridge: %w", localtools.ErrLingerBridgeUnavailable)
+		case !line.OK:
+			return nil, &localtools.LingerBridgeError{Code: line.Error}
+		}
+		return line.Permissions, nil
+	case <-ctx.Done():
+		forget()
+		return nil, ctx.Err()
+	}
+}
+
 // computeDesktopIdentity resolves the Daemon executable path and SHA-256 digest
 // once at startup so the reported identity remains stable even if the app
 // bundle is replaced on disk during an update.

@@ -1,0 +1,152 @@
+# 04 · 本地模型、隐私保护与网络流量透明
+
+“你的模型跑在自己的硬件上，你的数据留在自己的硬盘里，任何离开本机的请求都清晰可见、可审可控。”本章详细说明 LingerX 的本地模型管理、多模型源路由、实时上下文与硬件性能监控、Privacy Airlock 隐私气闸以及 Network Activity 网络流量透明体系。
+
+## 本地模型与模型库
+
+前往 **Settings › Models**（`/t/:tenantId/settings/models`），选择顶部目标 **Local Computer**（支持按名称搜索及 `All / Online / Offline` 状态筛选），即可统一管理该电脑上的本地模型、BYOK 端点与订阅制运行时。
+
+### 本地推理引擎与硬件适配
+
+- **PolyStrata / llama.cpp / oMLX 引擎**：
+  - 在消费级 NVIDIA 显卡与 Apple Silicon Mac 上，**PolyStrata** 支持 MoE 专家分层缓存（高频专家常驻显存，其余位于系统内存或 SSD）与 **BasinKV** 稀疏长上下文 KV 卸载，支持 **Qwen4-35B-A3B**（原生视觉 `mmproj-BF16`、内嵌 MTP 推测解码与零思考 `none` 模式）、**Inkling 2 Mini**、**Qwen3.8-Flash-Next** 等模型在消费级设备上稳定运行 64K–256K 上下文。
+  - 在 Apple Silicon Mac 上同时支持 **oMLX** 本地原生引擎（具备 Hot RAM Cache、Paged SSD Cache、ANE Prefill 与 Memory Guard 内存保护）。
+- **Model Autopilot 与模型市场**：
+  - **My Models / Model Market** 会自动识别当前电脑的统一内存或独立显存、系统内存与剩余磁盘空间，标注 **Recommended / Fits right now / Best for this Mac (computer)**，并将超出硬件承载能力的模型归入 **Not available on this computer**。
+  - 每个模型卡片清晰展示参数量、内存占用、磁盘占用、下载体积与上下文长度，并支持 **Download / Pause / Resume / Start / Stop / Remove**；磁盘紧张时可使用 **Clean up unused models** 一键清理空闲或加载失败的模型文件。
+  - 内存不足时，点击启动会弹窗提示 **Free up memory（停止已占用的其他模型再启动）** 或在低内存模式下自动降级并发槽位与上下文窗口（界面会显示 `Tight memory` 或低内存运行提示）。
+  - 所有支持本地推理的模型均可查看并一键复制本地 OpenAI 兼容 **API address**。
+
+### 下载源切换（Hugging Face / ModelScope）
+
+在 **Settings › Models** 中可随时切换模型下载镜像源：
+
+- **Hugging Face**
+- **ModelScope**（中国大陆网络环境推荐）
+- **Custom**（自定义镜像源，也可通过 `teamhub models mirror set` 配置）
+
+## 订阅制运行时、BYOK 与 Magpie 本地网关
+
+LingerX 支持在同一台电脑上同时使用多种模型来源，并可按每个助手独立指定模型与运行时：
+
+### 1. 订阅制编码 CLI（Subscription）
+
+在 **Settings › Models** 的 **Subscription** 标签页中，可查看并批量切换当前电脑上已登录且就绪的编码 CLI 运行时。LingerX 本地守护进程原生支持探测与调度以下 **8 种运行时**：
+
+`Pi`、`Claude Code (claude)`、`Codex (codex)`、`Antigravity (agy)`、`Gemini CLI (gemini)`、`Cursor CLI (cursor)`、`OpenCode (opencode)`、`Hermes (hermes)`。
+
+批量切换时可选择遇到正在运行助手的处理策略：**Busy: switch after turn（本轮结束后切换）**、**Busy: keep current（跳过忙碌助手）** 或 **Busy: stop and switch now（立即停止并切换）**。
+
+### 2. 手动 BYOK（Model API Key / 复用本地模型服务）
+
+支持为托管的 **Pi** 运行时配置自定义云端 API Key（内置 Zhipu GLM、Volcano Engine Ark 及任意 OpenAI/Anthropic 兼容端点预设），或直接接入本机/局域网已运行的 Ollama、LM Studio、vLLM、oMLX 服务。配置时支持拉取模型清单（**List models**）与发送真实连通性测试（**Test**），所有 Key 仅存储在本机。
+
+### 3. Magpie 本地多订阅网关
+
+如果你同时拥有多个 CLI 订阅或 API 账号，LingerX 在 **Settings › Models** 中集成了可选的 **Magpie local gateway** 接管层：
+
+- **一键接管与无损还原**：检测到本机 Magpie 运行后，点击 **Take over with Magpie** 即可将支持的运行时（如 Claude Code、Codex、Pi、OpenCode）路由经由本地代理统一分发与配额容灾，**不会修改全局 CLI 配置文件**；随时可点击 **Restore previous setup** 一键还原。
+- **不干扰本地直连**：本地 **oMLX** 模型、原生直连型运行时以及策略跳过的协议（例如 Privacy Airlock 尚未解析 Gemini 协议时，Gemini 保持原直连配置）均不受影响。
+- **离线故障保护（Offline policy）**：当 Magpie 不可达时默认立即暂停请求（`Pause requests immediately`），绝不静默降级到未走代理的云端直连；也可显式选择允许回退到本地 oMLX 或直连。
+- **按助手归因（Agent attribution IDs）**：仅传递脱敏后的调用者标识供 Magpie 分账统计，不暴露真实端口或密钥。
+
+## 后台任务模型路由与省流预设
+
+前往 **Settings › Background models**（`/t/:tenantId/settings/system-models`），可以单独控制 **10 类内置后台系统任务** 使用哪台电脑、哪个运行时和哪个模型，避免后台任务挤占主对话配额或队列：
+
+- `Wiki compiler`（个人 Wiki 夜间/手动编译）
+- `Wiki nightly lint`（Wiki 矛盾与无依据声明巡检）
+- `Personal Memory`（每日/每周记忆总结与事实抽取）
+- `Agent working memory`（无工具后台提炼 `MEMORY.md`）
+- `Profile & insights`（个人画像更新与每日洞察）
+- `Voice & meeting notes`（会议总结与语音问答）
+- `Permission review`（后台工具权限安全预审）
+- `Look Around sweeps`（定时只读工作区/频道巡检）
+- `Event triage`（唤醒 Another Me 前的外部事件预过滤）
+- `Routine default`（后台例程的默认低成本模型）
+
+**一键省流预设（Token-saving preset）**：点击 **Apply to 9 background workloads** 可将除 `Voice & meeting notes` 外的全部 9 项后台任务一键路由到更经济的云端模型或本地模型（oMLX / Ollama / LM Studio），同时保持 Another Me 主对话继续使用你的主力模型；页面底部实时联动 **SavingsLedger** 展示每月节省的云端费用估算与本地卸载比例。
+
+## 上下文占用与运行态监控
+
+### 聊天输入框上下文环形表（Context Occupancy Gauge）
+
+在聊天输入框模型切换按钮旁，LingerX 提供了一个安静的 **16px 环形上下文占用指示器**：
+
+- 占用率低于 60% 时保持低调静默，不干扰阅读。
+- 点击或悬停可展开结构化上下文分布明细（展示当前运行时、Token 占用占比及估算来源拆解）。
+- 当上下文接近上限时，界面会温和提示“上下文接近已满，早期消息可能会被自动总结”。
+
+### System Monitor（硬件与本地推理遥测）
+
+前往 **Settings › System**（`/t/:tenantId/settings/system`），即可实时查看所选 Local Computer 的全栈硬件与推理遥测（支持 `Compact / Verbose` 密度切换与暂停/继续）：
+
+- **实时推理指令带（Command Ribbon）**：Decode 生成速度（`tok/s` 与硬件理论上限占比）、Prefill 预填充速度、首字延迟 **TTFT（Live / p50 / p95 与 Prefix Cache 命中率）**、并发槽位 **In-Flight Batch（active / queued / deferred / stalled）**、内存带宽利用率与本次会话总 Token 里程表，并自动诊断当前瓶颈（`Healthy Headroom` / `Memory BW Bound` / `KV Cache Bound` / `VRAM Pressure` / `Thermal Throttled` / `Prefill Compute Bound`）。
+- **内存池精细拆解（Memory Pool）**：按 Apple 统一内存 / 独立显存 / 系统内存逐段可视化：`Pinned Retrieval`（常驻嵌入/重排模型）、`Model Weights`、`KV Cache`（含实时活跃率）、`Compute Buffers`、`Multimodal`、`Voice STT/TTS`、`OS Wired`、`Active Apps`、`Compressed`、`Free Headroom` 与 Swap 速率。
+- **并发槽位与请求瀑布流（Request Ledger）**：点击任意本地推理请求，可展开查看 `Gateway → Prefill（Prefix Cache Hit vs Fresh Prefill）→ Decode` 各阶段耗时与上下文占比。
+- **芯片与温控监控（Silicon & Thermal Monitor）**：GPU/CPU 负载与核心集群、功耗（Package / GPU Power）、温度与热节流状态、风扇转速、ANE 利用率、磁盘模型缓存以及 64 条本地 AI 生命周期与异常事件时间线（如 SoftYield、OOM Step-down、Thermal Throttle、oMLX Stall、Device Fallback 等）。
+- **4 轴本地基准测试与硬件榜（4-Axis Local Benchmark）**：对已加载的本地模型一键运行 **Speed（纯速度）、Power Efficiency（能效）、Thermal Endurance（热持久力）与 Agent Tool Probe（JSON/工具调用/长上下文保真度）** 四轴本地压测；支持查看同档硬件的匿名推荐配置，并在显式勾选同意（Opt-in）后提交匿名跑分。
+
+## PrivacyAirlock隐私气闸
+
+前往 **Settings › Privacy Airlock**（`/t/:tenantId/settings/privacy-router`），或在聊天界面点击 **Privacy Shield** 徽章，即可管理云端调用前的敏感信息可逆脱敏与阻断机制。
+
+### 工作原理与诚实覆盖范围
+
+- **纯易失性本地内存脱敏**：在请求发往云端前，Privacy Airlock 会在**本机易失性 RAM** 中把检测到的敏感实体替换为占位符，并在云端 SSE 流式返回时实时还原给本地界面；原始密钥与映射表**绝不写入磁盘或日志**，随时可在弹窗中点击 **Purge session vault** 立即销毁当前会话映射表。
+- **明确覆盖边界（绝不夸大）**：
+  - **本地模型**：推理全程留在设备内，不经过云端。
+  - **主动代理脱敏覆盖范围**：适用于 **Pi BYOK** 与经由 **Magpie External Gateway** 代理的 Tier-1 运行时（Claude Code、Codex、Pi、OpenCode）。
+  - **未走 Magpie 代理的原生直连订阅**：绕过本地代理层，仅提供发送前提示警告，无法做底层传输拦截。
+
+### 四档防护策略与热模型语义识别
+
+| 策略模式                 | 行为说明                                                                                                  |
+| ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| **Standard（推荐默认）** | 自动对个人隐私信息（PII）和常见密钥做可逆假名化；检测到私钥（Private Keys）等极高风险项时暂停请求等待确认 |
+| **Strict（严格）**       | 只要出现 API Key、证件号、银行卡或私钥，均暂停请求并要求人工决策                                          |
+| **Permissive（宽松）**   | 自动对全部检测到的敏感项做假名化处理，不暂停请求（从更高安全级别降级时需二次确认）                        |
+| **Off（关闭）**          | 暂停脱敏与拦截，内容原样直发（界面显示显眼警示横幅及一键恢复按钮）                                        |
+
+请求因高风险暂停时，你可以针对单次请求做出三种决定：**Pseudonymize & send（脱敏后发送）**、**Fallback to local（回退至本地模型）** 或 **Abort（中止发送）**（决策保存后可在 5 分钟内重试该请求）。
+
+其他核心能力：
+
+- **检测实体类别**：覆盖 API Keys、Private Keys、JWT Tokens、Bearer Tokens、内网 IP、邮箱、手机号、银行卡、身份证/SSN、通用 Secrets、人名、公司名、自定义术语、源代码与合同条款。
+- **热本地模型语义检测（Hot local model semantic check）**：开启后仅复用**当前已经常驻内存的本地模型**补充识别人名、公司与合同语境，**绝不会额外冷加载新模型**；无热模型时自动平滑回落至确定性 L1 规则 + 术语表。
+- **自定义保护术语表（Custom protected glossary）**：添加内部项目代号、客户名称或公司名（支持按分类添加与撤销删除），在发往云端前自动替换。
+- **内存级试运行测试器（Live redaction tester）**：提供 3 组示例文本或粘贴自定义提示词，在内存中实时预览“云端模型最终会收到什么文本”，测试内容绝不落盘、不写入会话库。
+- **Local Model Savings 看板**：按月展示本机总 Token 的本地卸载比例、按工作负载拆分的本地/云端调用数，以及按所选参考云端模型单价估算的节省金额。
+
+## 网络流量实时可视化与审计
+
+前往 **Settings › System** 并切换到 **Network activity** 标签页（`/t/:tenantId/settings/system?tab=network`），或从托盘 **Privacy & Network**、Live Center 底部摘要条一键进入，即可实时审视所有可观测网络数据流。
+
+### 观测维度与交互能力
+
+- **三层边界分类**：清晰区分 **On device（本机）**、**Local network（局域网）**、**Internet（互联网）**、**Blocked（已拦截，0 B 发出）** 与 **Unknown（未知）**；仅经本机回环网关（Loopback only）的流量会被标注“仅可验证第一跳”且不计入离机总量。
+- **四路采集器覆盖**：
+  1. **Browser**：登录、配对、实时协作、文件传输与事件流。
+  2. **Local TeamHub**：内置联网搜索、模型预览、检索与转写。
+  3. **Desktop**：更新检查、组件下载与外部通道同步。
+  4. **Local Computer**：托管 Pi、模型代理、媒体处理、下载与 Runner Gateway。
+- **时间轴回放与筛选**：支持按 `All activity / This turn / Background / Unattributed` 筛选，支持 60 秒时间轴暂停回放（回放模式绝不重放真实请求）、逐条查看源/目标主机、数据类别（模型推理、联网搜索、更新检查、模型下载等）、实测或估算字节数（`≈` 标注估算值）以及一键清除内存记录（清除记录不会中止正在进行的传输）。
+- **安装与按需组件透明审计**：同一页面下方完整展示首次在线安装审计记录（来自 `~/.lingerx/installer/install-audit.json`）以及按需可选能力包（`voice` / `computer-use` / `windows-shell`）的域名、URL、Ed25519 验签状态与 SHA-256 历史记录。
+
+### 内置联网搜索逐次审批与诚实盲区说明
+
+- **逐次审批开关**：可开启 **Ask before each built-in web search request**。开启后，每次内置联网搜索都会弹出明确提示（展示发送内容类别、目标域名与估算体积），由你选择 **Allow once（本次放行）** 或 **Stay on device（留在本地拒绝发送）**；单次授权仅对该请求生效，重定向或重试需重新确认。
+- **诚实透明的已知边界**：
+  - 记录仅保留在**本机内存**中（每个采集器保留最近 **15 分钟或 2,000 条样本**），不持久化上传。
+  - **只有内置联网搜索支持逐次拦截审批**，其余路径为只读观测；审批开关状态在 TeamHub 重启后重置。
+  - **观测盲区**：第三方独立子进程、直接调用的第三方 SDK 以及代理之后的下游中转连接不在应用层采集器的可视范围内（界面中会如实标出 **Not observed / Blind spots**）。
+
+## 本地数据落盘与隐私边界
+
+| 数据类型                   | 存储位置与保护机制                                                                                                                                                                                                  |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 桌面端配置、日志与运行缓存 | `<appData>/LingerX`（macOS `~/Library/Application Support/LingerX`、Windows `%APPDATA%\LingerX`、Linux `~/.config/LingerX`），日志以 `0600` 权限落盘且绝不记录凭证与消息体                                          |
+| 本地安装元数据与安装审计   | `~/.lingerx/`（如 `~/.lingerx/installer/install-audit.json`）                                                                                                                                                       |
+| Privacy Airlock 实体映射表 | **仅存易失性 RAM**，进程退出或点击清除即永久消失，绝不落盘                                                                                                                                                          |
+| 诊断导出包（Diagnostics）  | 自动剔除所有 `.env`、私钥（`.key`/`.pem`）、数据库（`.sqlite`/`.db`）、`credential.json`、`byok.json`、`auth.json`、`cookies` 等敏感文件，并对日志中的 Token、API Key、Cookie、URL 凭证及本机家目录路径执行多层脱敏 |
+| 本地知识、Wiki 与记忆      | 默认存储在本机实例数据库中，云端仅在你主动使用云端模型或外部连接器时接收经你授权（及经 Airlock 脱敏）的必要上下文                                                                                                   |

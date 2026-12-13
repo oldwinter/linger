@@ -600,8 +600,9 @@ func run(args []string) (resultErr error) {
 		}
 		defer func() { resultErr = errors.Join(resultErr, toolManager.Close()) }()
 	}
-	// The Desktop app connects over either a private local Unix socket
-	// (--desktop-socket, allowing detach/reconnect across updates) or stdio.
+	// The Desktop app connects over either a private local control bridge
+	// (--desktop-socket: Unix socket on macOS/Linux or Owner-ACL Named Pipe on
+	// Windows, allowing detach/reconnect across updates) or stdio.
 	var desktop *desktopChannel
 	var desktopBridgeServer *desktopBridge
 	permissionOptions := localtools.ComputerPermissionOptions{Platform: runtime.GOOS, Desktop: computer.Desktop != nil}
@@ -610,6 +611,7 @@ func run(args []string) (resultErr error) {
 			if desktopBridgeSupported() {
 				desktopBridgeServer = newDesktopBridge(desktopBridgeOptions{
 					SocketPath: parsed.desktopSocket,
+					TokenPath:  desktopBridgeDefaultTokenPath(parsed.desktopSocket, computer.StateDirectory),
 					Identity: computeDesktopIdentity(
 						executable,
 						resolveLingerAppVersion(environment),
@@ -870,12 +872,7 @@ func run(args []string) (resultErr error) {
 		hasGitBash := resolvedGitBashPath != ""
 		daemonWindowsGitBash = &hasGitBash
 	}
-	desktopBridgeSocket := strings.TrimSpace(parsed.desktopSocket)
-	if desktopBridgeSocket != "" {
-		if absSocket, absErr := filepath.Abs(desktopBridgeSocket); absErr == nil {
-			desktopBridgeSocket = absSocket
-		}
-	}
+	desktopBridgeSocket := normalizeDesktopBridgeSocketArg(parsed.desktopSocket)
 	localDaemon, err = daemon.New(daemon.Options{
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 		Runtimes:           runtimes,

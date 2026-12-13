@@ -91,6 +91,44 @@ export function desktopAgentPackages(): DesktopAgentPackagesApi | undefined {
     : undefined;
 }
 
+export type DesktopVaultMirrorActionResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "NOT_AVAILABLE"
+        | "NOT_FOUND"
+        | "OUTSIDE_ROOT"
+        | "INVALID_PATH"
+        | "OPEN_FAILED";
+      readonly message?: string;
+    };
+
+export interface DesktopVaultMirrorBridge {
+  openFolder(targetDir?: string): Promise<DesktopVaultMirrorActionResult>;
+  revealPath(targetPath: string): Promise<DesktopVaultMirrorActionResult>;
+  openInObsidian(targetDir: string): Promise<DesktopVaultMirrorActionResult>;
+}
+
+/**
+ * The desktop app's scoped Agent Vault Mirror bridge (`window.lingerDesktop.vaultMirror`);
+ * absent in Web-only browsers and desktop builds that predate it.
+ */
+export function desktopVaultMirror(): DesktopVaultMirrorBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { vaultMirror?: DesktopVaultMirrorBridge } }
+  ).lingerDesktop?.vaultMirror;
+  if (
+    typeof candidate?.openFolder === "function" &&
+    typeof candidate?.revealPath === "function" &&
+    typeof candidate?.openInObsidian === "function"
+  ) {
+    return candidate;
+  }
+  return undefined;
+}
+
 interface DesktopLocalServerProbe {
   owned?(): Promise<boolean>;
 }
@@ -402,6 +440,225 @@ export type DesktopInterfaceMode = "simple" | "expert";
 export interface DesktopInterfaceModeApi {
   report(mode: DesktopInterfaceMode | null): Promise<void>;
   onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
+}
+
+export type DesktopOnboardingLxMilestoneId =
+  | "first_chat"
+  | "quick_panel"
+  | "folder_grant"
+  | "routine_or_helper"
+  | "phone_paired"
+  | "expert_preview";
+
+export type DesktopOnboardingLxMilestones = Partial<
+  Record<DesktopOnboardingLxMilestoneId, string>
+>;
+
+export interface DesktopOnboardingLxGrantedFolder {
+  readonly grantId: string;
+  readonly label: string;
+  readonly path: string;
+  readonly access: "read_only" | "read_write";
+}
+
+export interface DesktopOnboardingLxHarnessProbe {
+  readonly id: string;
+  readonly label: string;
+  readonly installed: boolean;
+  readonly authenticated: boolean;
+  readonly version?: string;
+}
+
+export interface DesktopOnboardingLxLocalEngineProbe {
+  readonly id: string;
+  readonly label: string;
+  readonly status: "ready" | "installed" | "unavailable" | "timeout";
+  readonly baseUrl?: string;
+  readonly modelCount: number;
+  readonly models: readonly string[];
+  readonly recommendedModel?: string;
+  readonly localOnly: boolean;
+}
+
+export interface DesktopOnboardingLxInstallAudit {
+  readonly schema: "linger.web-installer-audit/v1";
+  readonly verified: boolean;
+  readonly ed25519Verified: boolean;
+  readonly sha256AllVerified: boolean;
+  readonly installerVersion?: string;
+  readonly completedAt?: string;
+  readonly installMode?: string;
+  readonly componentCount: number;
+  readonly verifiedComponentCount: number;
+  readonly totalBytesReceived: number;
+  readonly domains: readonly string[];
+  readonly publicKeyFingerprint?: string;
+}
+
+export interface DesktopOnboardingLxRadarSnapshot {
+  readonly scannedAt: string;
+  readonly durationMs: number;
+  readonly outboundBytes: 0;
+  readonly scanning: boolean;
+  readonly hardware: {
+    readonly platform: DesktopPlatform;
+    readonly arch: string;
+    readonly totalMemoryBytes: number;
+    readonly freeDiskBytes?: number;
+    readonly gpuName?: string;
+    readonly unifiedMemory: boolean;
+    readonly tier: "high" | "medium" | "light" | "cpu_only";
+    readonly recommendedModelName?: string;
+    readonly recommendedModelBytes?: number;
+    readonly diskSufficient: boolean;
+  };
+  readonly harnesses: readonly DesktopOnboardingLxHarnessProbe[];
+  readonly engines: readonly DesktopOnboardingLxLocalEngineProbe[];
+  readonly installAudit: DesktopOnboardingLxInstallAudit | null;
+  readonly summary: {
+    readonly hasReadyLocalEngine: boolean;
+    readonly hasReadyHarness: boolean;
+    readonly hasMagpie: boolean;
+    readonly readyCount: number;
+  };
+}
+
+export interface DesktopOnboardingLxBackgroundResume {
+  readonly modelId: string;
+  readonly modelName?: string;
+  readonly state:
+    | "pending"
+    | "downloading"
+    | "verifying"
+    | "done"
+    | "failed"
+    | "cancelled";
+  readonly completed: number;
+  readonly total?: number;
+  readonly bytesPerSecond?: number;
+  readonly updatedAt: string;
+  readonly message?: string;
+}
+
+export interface DesktopOnboardingLxState {
+  readonly platform: DesktopPlatform;
+  readonly version: string;
+  readonly enrolled: boolean;
+  readonly openAtLogin: boolean;
+  readonly hudIslandEnabled: boolean;
+  readonly shortcuts: {
+    readonly quickPanel: {
+      readonly enabled: boolean;
+      readonly accelerator: string;
+      readonly defaultAccelerator: string;
+      readonly alternateAccelerator: string;
+      readonly registered: boolean;
+      readonly conflict: boolean;
+    };
+    readonly quickNoteAccelerator: string;
+    readonly platform: DesktopPlatform;
+  };
+  readonly radar: DesktopOnboardingLxRadarSnapshot;
+  readonly backgroundResume: DesktopOnboardingLxBackgroundResume | null;
+  readonly grantedFolders: readonly DesktopOnboardingLxGrantedFolder[];
+  readonly completedAt?: string;
+  readonly skippedAt?: string;
+  readonly checklistDismissed: boolean;
+  readonly milestones: DesktopOnboardingLxMilestones;
+  readonly quickPhonePairing?: DesktopOnboardingLxQuickPhonePairingState;
+}
+
+export interface DesktopOnboardingLxOpenRequest {
+  readonly mode?: "first_run" | "revisit";
+  readonly step?: 1 | 2;
+  readonly surface?: "guide" | "pair_phone";
+}
+
+export type DesktopOnboardingLxQuickPhonePairingStatus =
+  | "idle"
+  | "starting"
+  | "ready"
+  | "paired"
+  | "unavailable"
+  | "error";
+
+export interface DesktopOnboardingLxQuickPhonePairingState {
+  readonly status: DesktopOnboardingLxQuickPhonePairingStatus;
+  readonly active: boolean;
+  readonly temporaryActivation: boolean;
+  readonly originallyEnabled: boolean;
+  readonly gatewayRunning: boolean;
+  readonly mdnsActive: boolean;
+  readonly hostName: string;
+  readonly reachableUrls: readonly string[];
+  readonly shortFingerprint: string;
+  readonly tls: boolean;
+  readonly lanAvailable: boolean;
+  readonly relaySupported: boolean;
+  readonly pairedDeviceCount: number;
+  readonly autoCloseAt?: number;
+  readonly pairing?: {
+    readonly pairId: string;
+    readonly pin: string;
+    readonly pairingUri: string;
+    readonly qrSvg: string;
+    readonly expiresAt: number;
+  };
+  readonly lastPairedDevice?: {
+    readonly deviceId?: string;
+    readonly deviceName?: string;
+    readonly at: number;
+  };
+  readonly error?: string;
+}
+
+export interface DesktopOnboardingLxStatePatch {
+  readonly completedAt?: string | null;
+  readonly skippedAt?: string | null;
+  readonly checklistDismissed?: boolean;
+  readonly milestones?: Partial<
+    Record<DesktopOnboardingLxMilestoneId, string | null>
+  >;
+}
+
+export interface DesktopOnboardingLxApi {
+  getState(): Promise<DesktopOnboardingLxState>;
+  onState(callback: (state: DesktopOnboardingLxState) => void): () => void;
+  onOpen(
+    callback: (request: DesktopOnboardingLxOpenRequest) => void,
+  ): () => void;
+  open?(options?: DesktopOnboardingLxOpenRequest): Promise<void>;
+  refreshRadar(): Promise<DesktopOnboardingLxState>;
+  setQuickPanelShortcut(
+    accelerator: string | null,
+  ): Promise<DesktopOnboardingLxState>;
+  tryQuickPanel(): Promise<DesktopOnboardingLxState>;
+  setOpenAtLogin(on: boolean): Promise<DesktopOnboardingLxState>;
+  setHudIsland(on: boolean): Promise<DesktopOnboardingLxState>;
+  pickReadOnlyFolder(): Promise<{
+    readonly granted: DesktopOnboardingLxGrantedFolder | null;
+    readonly state: DesktopOnboardingLxState;
+  }>;
+  updateState(
+    patch: DesktopOnboardingLxStatePatch,
+  ): Promise<DesktopOnboardingLxState>;
+  cancelBackgroundDownload(): Promise<DesktopOnboardingLxState>;
+  startQuickPhonePairing?(): Promise<DesktopOnboardingLxQuickPhonePairingState>;
+  stopQuickPhonePairing?(): Promise<DesktopOnboardingLxQuickPhonePairingState>;
+  getQuickPhonePairingState?(): Promise<DesktopOnboardingLxQuickPhonePairingState>;
+}
+
+/** Headless Desktop onboarding native capabilities bridge (absent in browsers). */
+export function desktopOnboardingLx(): DesktopOnboardingLxApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { onboardingLx?: DesktopOnboardingLxApi } }
+  ).lingerDesktop?.onboardingLx;
+  return typeof candidate?.getState === "function" &&
+    typeof candidate?.onState === "function" &&
+    typeof candidate?.onOpen === "function"
+    ? candidate
+    : undefined;
 }
 
 /** Active account interface mode sync bridge when running in LingerX Desktop. */

@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -103,6 +104,7 @@ func (a *App) updateTenantAgentMemory(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid Agent memory update request")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreMemoryEdit, c.Param("agentId"), "Before editing Agent memory")
 	response, err := a.agentRuntimeState.UpdateTenantAgentMemory(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
@@ -113,6 +115,7 @@ func (a *App) updateTenantAgentMemory(c *gin.Context) {
 	if a.writeTenantAgentMemoryError(c, "update Agent memory", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.JSON(http.StatusOK, response)
 }
 
@@ -153,6 +156,7 @@ func (a *App) undoTenantAgentMemory(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid Agent memory undo request")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreMemoryEdit, c.Param("agentId"), "Before undoing Agent memory")
 	response, err := a.agentRuntimeState.UndoTenantAgentMemory(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
@@ -163,6 +167,7 @@ func (a *App) undoTenantAgentMemory(c *gin.Context) {
 	if a.writeTenantAgentMemoryError(c, "undo Agent memory", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.JSON(http.StatusOK, response)
 }
 

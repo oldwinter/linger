@@ -205,14 +205,16 @@ func DesktopBridgeDeniedPaths(stateDir, socketPath string) (deniedPaths []string
 		}
 	}
 
-	if cleanSock, ok := sanitizeSensitiveBaseDir(socketPath); ok {
-		addUnique(&deniedUnixSockets, cleanSock)
-		addUnique(&deniedPaths, cleanSock)
-		sockDir := filepath.Dir(cleanSock)
-		addUnique(&deniedPaths, filepath.Join(sockDir, desktopBridgeTokenFileName))
-		base := filepath.Base(sockDir)
-		if strings.HasPrefix(base, "lx-db-") || strings.HasPrefix(base, ".lx-db-") {
-			addUnique(&deniedPaths, sockDir)
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(socketPath)), `\\.\pipe\`) {
+		if cleanSock, ok := sanitizeSensitiveBaseDir(socketPath); ok {
+			addUnique(&deniedUnixSockets, cleanSock)
+			addUnique(&deniedPaths, cleanSock)
+			sockDir := filepath.Dir(cleanSock)
+			addUnique(&deniedPaths, filepath.Join(sockDir, desktopBridgeTokenFileName))
+			base := filepath.Base(sockDir)
+			if strings.HasPrefix(base, "lx-db-") || strings.HasPrefix(base, ".lx-db-") {
+				addUnique(&deniedPaths, sockDir)
+			}
 		}
 	}
 

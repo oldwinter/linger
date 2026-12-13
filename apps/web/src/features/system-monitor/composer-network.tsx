@@ -1,9 +1,23 @@
-import { Activity01Icon } from "@hugeicons/core-free-icons";
-import { useId, useRef, useState } from "react";
+import {
+  Activity01Icon,
+  Shield01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
+
+import {
+  desktopOnboardingLx,
+  type DesktopOnboardingLxInstallAudit,
+} from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
+import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
+import { onboardingLxMessages as trustMessages } from "@/features/onboarding-lx/onboarding-lx.messages";
+import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
 import {
   byteLabel,
   inTurn,
@@ -14,7 +28,6 @@ import {
   type Selection,
 } from "./network-activity";
 import { Approval, label, Transfer } from "./network-activity-shared";
-import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { networkMessages as m } from "./network-activity.messages";
 
 export default function ComposerNetwork({
@@ -23,12 +36,21 @@ export default function ComposerNetwork({
   room,
   turn,
   model,
-}: Selection & { client: TeamHubClient; tenantId: string; model?: string }) {
+  localInference,
+}: Selection & {
+  client: TeamHubClient;
+  tenantId: string;
+  model?: string;
+  localInference?: boolean;
+}) {
   const t = useT();
   const activity = useActivity(client, tenantId);
   const { data } = activity.query;
+  const onboarding = useOptionalOnboardingLx();
   const toggle = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  const [standaloneAudit, setStandaloneAudit] =
+    useState<DesktopOnboardingLxInstallAudit | null>(null);
   const id = useId();
   const selection = { room, turn };
   const events = data?.events ?? [];
@@ -45,6 +67,33 @@ export default function ComposerNetwork({
     "/t/" + encodeURIComponent(tenantId) + "/settings/system?tab=network";
   const first = current.find(offDevice);
   const recent = first && data && first.at > data.at - 2500;
+  const isLocalZeroOutbound =
+    Boolean(localInference) &&
+    !pending &&
+    !recent &&
+    outside.up === 0 &&
+    !data?.interrupted;
+
+  // Fallback when ComposerNetwork mounts outside OnboardingLxProvider (e.g. unit tests).
+  useEffect(() => {
+    if (onboarding) return;
+    const api = desktopOnboardingLx();
+    if (!api) return;
+    let active = true;
+    void api
+      .getState()
+      .then((state) => {
+        if (active) setStandaloneAudit(state.radar.installAudit);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [onboarding]);
+
+  const installAudit =
+    onboarding?.desktopState?.radar.installAudit ?? standaloneAudit;
+
   const status = pending
     ? t(m.waiting)
     : recent
@@ -52,11 +101,14 @@ export default function ComposerNetwork({
           source: t(label(first.kind)),
           destination: t(label(first.boundary)),
         })
-      : !data?.server || data.interrupted
-        ? t(activity.local ? m.interrupted : m.remote)
-        : outside.up
-          ? t(m.turnSent, { amount: byteLabel(outside.up) })
-          : t(m.partial);
+      : isLocalZeroOutbound
+        ? t(trustMessages.trustLocalPill)
+        : !data?.server || data.interrupted
+          ? t(activity.local ? m.interrupted : m.remote)
+          : outside.up
+            ? t(m.turnSent, { amount: byteLabel(outside.up) })
+            : t(m.partial);
+
   return (
     <div className="relative flex min-w-0 items-center">
       {otherPending && (
@@ -70,6 +122,8 @@ export default function ComposerNetwork({
       )}
       <button
         data-approval-pending={pending ? "" : undefined}
+        data-local-trust={isLocalZeroOutbound ? "true" : "false"}
+        data-testid="composer-network-trigger"
         type="button"
         ref={toggle}
         aria-label={t(m.open)}
@@ -78,10 +132,33 @@ export default function ComposerNetwork({
         aria-controls={id}
         popoverTarget={id}
         title={status}
-        className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-lg px-1 text-xs text-muted-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+        className={cn(
+          "inline-flex h-7 min-w-7 items-center justify-center gap-1.5 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+          isLocalZeroOutbound
+            ? "rounded-full border border-border bg-app-status-success-surface px-2.5 font-medium text-app-success"
+            : "rounded-lg px-1 text-muted-foreground hover:bg-accent",
+        )}
+        style={
+          isLocalZeroOutbound
+            ? { borderColor: "var(--app-status-success-border)" }
+            : undefined
+        }
       >
-        <Icon icon={Activity01Icon} size={15} />
-        <span id={id + "-status"} className="hidden max-w-28 truncate md:block">
+        {isLocalZeroOutbound ? (
+          <span
+            aria-hidden="true"
+            className="size-1.5 shrink-0 rounded-full bg-app-success"
+          />
+        ) : (
+          <Icon icon={Activity01Icon} size={15} />
+        )}
+        <span
+          id={id + "-status"}
+          className={cn(
+            "truncate",
+            isLocalZeroOutbound ? "max-w-40" : "hidden max-w-28 md:block",
+          )}
+        >
           {status}
         </span>
       </button>
@@ -111,14 +188,22 @@ export default function ComposerNetwork({
       >
         <div className="flex justify-between gap-2">
           <strong>{t(m.title)}</strong>
-          <span className="text-muted-foreground">
-            {t(
-              !activity.local
-                ? m.remote
-                : data?.interrupted
-                  ? m.interrupted
-                  : m.partial,
+          <span
+            className={cn(
+              isLocalZeroOutbound
+                ? "font-medium text-app-success"
+                : "text-muted-foreground",
             )}
+          >
+            {isLocalZeroOutbound
+              ? t(trustMessages.trustLocalShort)
+              : t(
+                  !activity.local
+                    ? m.remote
+                    : data?.interrupted
+                      ? m.interrupted
+                      : m.partial,
+                )}
           </span>
         </div>
         <p className="text-muted-foreground">{t(modeMessages.network)}</p>
@@ -136,7 +221,9 @@ export default function ComposerNetwork({
           <div className="mt-1">
             {outside.up
               ? t(m.turnSent, { amount: byteLabel(outside.up) })
-              : t(m.nextHop)}
+              : isLocalZeroOutbound
+                ? t(trustMessages.trustLocalPill)
+                : t(m.nextHop)}
           </div>
           {requests(current)
             .slice(0, 3)
@@ -150,6 +237,51 @@ export default function ComposerNetwork({
             ))}
           <div className="mt-2 font-medium">{t(m.view)} →</div>
         </Link>
+        {installAudit ? (
+          <div
+            className="rounded-lg border border-border bg-app-status-success-surface p-2.5"
+            data-testid="composer-network-install-audit"
+            style={{ borderColor: "var(--app-status-success-border)" }}
+          >
+            <div className="flex items-center justify-between gap-2 font-medium text-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <Icon
+                  className="text-app-success"
+                  icon={Shield01Icon}
+                  size={13}
+                />
+                {t(trustMessages.installAuditTitle)}
+              </span>
+              {installAudit.installerVersion ? (
+                <span className="text-[11px] font-normal text-muted-foreground">
+                  {t(trustMessages.installAuditVersion, {
+                    version: installAudit.installerVersion,
+                  })}
+                </span>
+              ) : null}
+            </div>
+            {installAudit.verified ? (
+              <div className="mt-1 inline-flex items-center gap-1 font-medium text-app-success">
+                <Icon icon={Tick02Icon} size={12} />
+                <span>{t(trustMessages.installAuditVerified)}</span>
+              </div>
+            ) : null}
+            <p className="mt-1 text-muted-foreground">
+              {t(trustMessages.installAuditSummary, {
+                verified: installAudit.verifiedComponentCount,
+                total: installAudit.componentCount,
+                size: byteLabel(installAudit.totalBytesReceived),
+              })}
+            </p>
+            {installAudit.domains.length > 0 ? (
+              <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                {t(trustMessages.installAuditDomains, {
+                  domains: installAudit.domains.join(", "),
+                })}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         <Link className="block hover:underline" to={path} state={selection}>
           <div className="flex justify-between gap-2">
             {t(m.background)}

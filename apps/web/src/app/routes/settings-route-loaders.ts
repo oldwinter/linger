@@ -8,6 +8,7 @@ export type SettingsRouteKey =
   | "my-rules"
   | "skills"
   | "shortcuts"
+  | "recovery"
   | "rule-changes"
   | "computer-can-do"
   | "computers"
@@ -18,6 +19,7 @@ export type SettingsRouteKey =
   | "services"
   | "system"
   | "privacy-router"
+  | "enterprise"
   | "labs"
   | "about";
 
@@ -60,6 +62,12 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/settings/shortcuts-settings-page"))
           .ShortcutsSettingsPage,
+      };
+    case "recovery":
+      return {
+        Component: (
+          await import("@/features/vault-recovery/vault-recovery-page")
+        ).VaultRecoveryPage,
       };
     case "rule-changes":
       return {
@@ -114,6 +122,12 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/privacy-router/privacy-router-page")
         ).PrivacyRouterPage,
+      };
+    case "enterprise":
+      return {
+        Component: (
+          await import("@/features/enterprise/enterprise-settings-page")
+        ).EnterpriseSettingsPage,
       };
     case "labs":
       return {

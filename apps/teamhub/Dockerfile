@@ -21,7 +21,8 @@ COPY apps/teamhub .
 RUN CGO_ENABLED=0 go build -tags timetzdata -trimpath -o /out/teamhub ./cmd/teamhub && \
 	CGO_ENABLED=0 go build -trimpath -o /out/teamhub-migrate ./cmd/migrate && \
 	CGO_ENABLED=0 go build -trimpath -o /out/teamhub-account ./cmd/account && \
-	CGO_ENABLED=0 go build -trimpath -o /out/teamhub-skill-package-audit ./cmd/skill-package-audit
+	CGO_ENABLED=0 go build -trimpath -o /out/teamhub-skill-package-audit ./cmd/skill-package-audit && \
+	CGO_ENABLED=0 go build -trimpath -o /out/lingerx-license-tool ./cmd/license-tool
 
 FROM alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f AS runtime-dependencies
 RUN apk add --no-cache ffmpeg
@@ -44,5 +45,6 @@ COPY --from=build /out/teamhub /usr/local/bin/teamhub
 COPY --from=build /out/teamhub-migrate /usr/local/bin/teamhub-migrate
 COPY --from=build /out/teamhub-account /usr/local/bin/teamhub-account
 COPY --from=build /out/teamhub-skill-package-audit /usr/local/bin/teamhub-skill-package-audit
+COPY --from=build /out/lingerx-license-tool /usr/local/bin/lingerx-license-tool
 EXPOSE 8080
 ENTRYPOINT ["teamhub"]

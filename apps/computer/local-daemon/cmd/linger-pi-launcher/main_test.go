@@ -271,6 +271,28 @@ func TestResolveAndRunStagedComputerToolsViaToolsNodePathAndHomeFallback(t *test
 		}
 	})
 
+	t.Run("staged computer-tools skips .staging- temp directories in store/runtime/node", func(t *testing.T) {
+		t.Setenv("LINGER_TOOLS_NODE_PATH", "")
+		home := evalPath(t, t.TempDir())
+		pi := filepath.Join(home, "store", "runtime", "computer-tools", "fedcba9876543210", "bin", piBinaryName())
+		entry := filepath.Join(home, "store", "runtime", "computer-tools", "fedcba9876543210", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
+		stagingNode := filepath.Join(home, "store", "runtime", "node", "0000000000000000.staging-999-abcd1234", nodeBinaryName())
+		publishedNode := filepath.Join(home, "store", "runtime", "node", "abcdef0123456789", nodeBinaryName())
+
+		writeFixtureFile(t, pi, []byte("launcher"), 0o700)
+		writeFixtureFile(t, entry, []byte("// staged pi entry\n"), 0o600)
+		writeFixtureFile(t, stagingNode, []byte("partial"), 0o700)
+		writeFixtureFile(t, publishedNode, []byte("node"), 0o700)
+
+		target, err := resolvePiTarget(pi)
+		if err != nil {
+			t.Fatalf("resolvePiTarget failed: %v", err)
+		}
+		if target.node != publishedNode {
+			t.Fatalf("resolved node = %q, want published %q (must skip .staging-)", target.node, publishedNode)
+		}
+	})
+
 	t.Run("staged computer-tools falls back to store/runtime/node when env unset", func(t *testing.T) {
 		t.Setenv("LINGER_TOOLS_NODE_PATH", "")
 		home := evalPath(t, t.TempDir())

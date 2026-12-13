@@ -65,10 +65,18 @@ type Config struct {
 	RunnerGatewayURL string
 	// RunnerSigningKey signs the Runner Gateway credential that enrollment
 	// issues; Agent Service derives the same key to verify it.
-	RunnerSigningKey            string
-	TrustedProxies              []string
-	CORSAllowedOrigins          []string
-	ArtifactStorageRoot         string
+	RunnerSigningKey    string
+	TrustedProxies      []string
+	CORSAllowedOrigins  []string
+	ArtifactStorageRoot string
+	// VaultMirrorRoot optionally overrides the root directory where TeamHub
+	// maintains readable Agent Vault Mirror folders. When empty, TeamHub
+	// derives <parent(ArtifactStorageRoot)>/vault-mirror.
+	VaultMirrorRoot string
+	// LocalRecoveryRoot optionally overrides the root directory where TeamHub
+	// stores content-deduplicated Local Recovery snapshots. When empty, TeamHub
+	// derives <parent(ArtifactStorageRoot)>/local-recovery.
+	LocalRecoveryRoot           string
 	ArtifactMaxBytes            int64
 	DocumentPreviewPublicOrigin string
 	// SigningKey signs the short-lived capabilities TeamHub hands to browsers:
@@ -96,6 +104,8 @@ type Config struct {
 	RoomDocument     RoomDocumentConfig
 	LocalMedia       LocalMediaConfig
 	RoutinePrecheck  RoutinePrecheckConfig
+	Enterprise       EnterpriseConfig
+	Companion        CompanionConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
 	Jobs JobsConfig
@@ -281,6 +291,12 @@ func Load(edits ...func(*Config)) (Config, error) {
 	if err := applyRoutinePrecheck(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := applyEnterpriseEnvironment(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := applyCompanion(&cfg); err != nil {
+		return Config{}, err
+	}
 	// Caller edits land after every environment-reading helper, so a valid
 	// override cannot be clobbered, and before validate, so no edit can
 	// smuggle an invalid value past it.
@@ -413,6 +429,7 @@ func Default() Config {
 			Enabled: true,
 			Timeout: DefaultRoutinePrecheckTimeout,
 		},
+		Enterprise: defaultEnterpriseConfig(),
 		Jobs: JobsConfig{
 			// Every job that becomes due is notified, so the fetch poll
 			// only recovers a notification lost while River's LISTEN connection
@@ -571,6 +588,12 @@ func validate(cfg *Config) error {
 		return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
 	}
 	if err := validateExternalChannels(&cfg.ExternalChannels); err != nil {
+		return err
+	}
+	if err := validateEnterprise(&cfg.Enterprise); err != nil {
+		return err
+	}
+	if err := validateCompanion(&cfg.Companion); err != nil {
 		return err
 	}
 	return validateRoomDocument(&cfg.RoomDocument)

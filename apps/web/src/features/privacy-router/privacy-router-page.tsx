@@ -6,6 +6,7 @@ import {
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
+import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
@@ -14,8 +15,16 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
+import {
+  enterpriseSecurityPolicyQueryOptions,
+  extractEffectivePrivacyPolicyLock,
+  isPrivacyModeAllowedByOrgFloor,
+} from "@/features/enterprise/enterprise-discovery";
+import { enterpriseMessages } from "@/features/enterprise/enterprise.messages";
+import { EnterprisePolicyLockCard } from "@/features/enterprise/enterprise-policy-lock-card";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { AirlockDryRunTester } from "./airlock-dry-run-tester";
@@ -149,6 +158,24 @@ export function PrivacyRouterPage({
 
   const routeTenantId = useParams().tenantId;
   const resolvedTenantId = activeComputer.tenantId || routeTenantId;
+  const teamHubRuntime = useOptionalTeamHubRuntime();
+  const enterprisePolicyQuery = useQuery({
+    ...(teamHubRuntime && resolvedTenantId
+      ? enterpriseSecurityPolicyQueryOptions(
+          teamHubRuntime.client,
+          resolvedTenantId,
+        )
+      : {
+          queryKey: ["enterprise", "disabled", "security-policy"] as const,
+          queryFn: async () => null,
+        }),
+    enabled: Boolean(teamHubRuntime && resolvedTenantId),
+    retry: false,
+  });
+  const enterpriseLock = useMemo(
+    () => extractEffectivePrivacyPolicyLock(enterprisePolicyQuery.data),
+    [enterprisePolicyQuery.data],
+  );
   const computersHref = resolvedTenantId
     ? `/t/${encodeURIComponent(resolvedTenantId)}/settings/computers`
     : "/";
@@ -162,6 +189,18 @@ export function PrivacyRouterPage({
 
   function handlePolicyModeChange(mode: PrivacyPolicyMode) {
     setMutationError(null);
+    if (
+      enterpriseLock?.active &&
+      (enterpriseLock.privacyAirlockLocked ||
+        !isPrivacyModeAllowedByOrgFloor(mode, enterpriseLock.minMode))
+    ) {
+      setMutationError(
+        t(enterpriseMessages.privacyLockDowngradeBlocked, {
+          floor: enterpriseLock.minMode,
+        }),
+      );
+      return;
+    }
     updatePolicy.mutate({ mode }, { onError: reportMutationError });
   }
 
@@ -195,6 +234,21 @@ export function PrivacyRouterPage({
 
   function handleUpdateGlossary(entries: readonly GlossaryEntry[]) {
     setMutationError(null);
+    if (enterpriseLock?.active && enterpriseLock.orgGlossary.length > 0) {
+      const lockedTerms = new Set(
+        enterpriseLock.orgGlossary.map((entry) => entry.term.toLowerCase()),
+      );
+      const nextTerms = new Set(
+        entries.map((entry) => entry.term.toLowerCase()),
+      );
+      const droppedLockedTerm = [...lockedTerms].some(
+        (term) => !nextTerms.has(term),
+      );
+      if (droppedLockedTerm) {
+        setMutationError(t(enterpriseMessages.privacyLockGlossaryLockedHint));
+        return;
+      }
+    }
     updateGlossary.mutate(entries, { onError: reportMutationError });
   }
 
@@ -398,6 +452,10 @@ export function PrivacyRouterPage({
             </div>
           </section>
 
+          {enterpriseLock?.active ? (
+            <EnterprisePolicyLockCard lock={enterpriseLock} />
+          ) : null}
+
           <PrivacyAirlockSettingsPanel
             classifierStatus={overview.classifier_status}
             decisionNotice={decisionNotice}
@@ -405,7 +463,10 @@ export function PrivacyRouterPage({
             isPurging={purgeSession.isPending}
             isSubmittingDecision={submitDecision.isPending}
             isUpdatingGlossary={updateGlossary.isPending}
-            isUpdatingPolicy={updatePolicy.isPending}
+            isUpdatingPolicy={
+              updatePolicy.isPending ||
+              Boolean(enterpriseLock?.privacyAirlockLocked)
+            }
             onLocalClassifierChange={handleLocalClassifierChange}
             onPolicyModeChange={handlePolicyModeChange}
             onPurgeSession={handlePurgeSession}

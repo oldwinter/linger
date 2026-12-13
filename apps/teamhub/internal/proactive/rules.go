@@ -669,6 +669,149 @@ func (s *Service) insertGuidelineVersion(ctx context.Context, queries *store.Que
 	})
 }
 
+// RuleSnapshot returns the Human's latest guideline version, active/shadow
+// rules, and deleted-rule tombstones for lossless Local Recovery snapshots.
+func (s *Service) RuleSnapshot(ctx context.Context, owner Owner) (int, []Rule, []DeletedRule, error) {
+	guideline, err := latestGuideline(ctx, store.New(s.pool), owner)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	rules := guideline.Rules
+	if rules == nil {
+		rules = []Rule{}
+	}
+	deleted := guideline.DeletedRules
+	if deleted == nil {
+		deleted = []DeletedRule{}
+	}
+	return guideline.Version, rules, deleted, nil
+}
+
+// ApplyRuleSnapshot appends a new proactive guideline version carrying the
+// supplied rules and optional deleted rules while preserving the Human's
+// current learning clues. Used by Vault Mirror apply-back and Local Recovery
+// rollback without altering schema or losing dreaming clues.
+func (s *Service) ApplyRuleSnapshot(
+	ctx context.Context,
+	owner Owner,
+	nextRules []Rule,
+	deletedRules []DeletedRule,
+	changeNote string,
+) (RuleBook, error) {
+	if len(nextRules) > maxSpecificRules {
+		return RuleBook{}, ErrRuleLimitReached
+	}
+	seenText := make(map[string]struct{}, len(nextRules))
+	seenID := make(map[string]struct{}, len(nextRules))
+	cleaned := make([]Rule, 0, len(nextRules))
+	now := s.clockNow().UTC()
+	for _, rule := range nextRules {
+		text := strings.TrimSpace(rule.Text)
+		if text == "" || !utf8.ValidString(text) || strings.ContainsRune(text, 0) || utf8.RuneCountInString(text) > maxRuleRunes {
+			return RuleBook{}, ErrInvalidRule
+		}
+		if _, dup := seenText[text]; dup {
+			return RuleBook{}, ErrInvalidRule
+		}
+		seenText[text] = struct{}{}
+
+		id := strings.TrimSpace(rule.ID)
+		if id == "" {
+			id = ids.New("pr")
+		}
+		if _, dup := seenID[id]; dup {
+			id = ids.New("pr")
+		}
+		seenID[id] = struct{}{}
+
+		status := strings.TrimSpace(rule.Status)
+		if status != RuleActive && status != RuleShadow {
+			return RuleBook{}, ErrInvalidRule
+		}
+		mandate := strings.TrimSpace(rule.Mandate)
+		if mandate == "" {
+			mandate = MandateNone
+		}
+		if mandate != MandateNone && (status != RuleActive || mandateRank(mandate) == 0) {
+			return RuleBook{}, ErrInvalidRule
+		}
+		source := strings.TrimSpace(rule.Source)
+		if source != RuleByHuman && source != RuleLearned {
+			source = RuleByHuman
+		}
+		createdAt := rule.CreatedAt.UTC()
+		if createdAt.IsZero() {
+			createdAt = now
+		}
+		var promotedAt *time.Time
+		if rule.PromotedAt != nil && !rule.PromotedAt.IsZero() {
+			ts := rule.PromotedAt.UTC()
+			promotedAt = &ts
+		} else if status == RuleActive {
+			ts := now
+			promotedAt = &ts
+		}
+		var cond *HerdrCoreRuleCondition
+		if rule.HerdrCore != nil && !rule.HerdrCore.Empty() {
+			normCond, err := rule.HerdrCore.Normalize()
+			if err != nil {
+				return RuleBook{}, err
+			}
+			cond = normCond
+		}
+		cleaned = append(cleaned, Rule{
+			ID:               id,
+			Text:             text,
+			Status:           status,
+			Pinned:           rule.Pinned,
+			Source:           source,
+			CreatedAt:        createdAt,
+			PromotedAt:       promotedAt,
+			GuidelineVersion: rule.GuidelineVersion,
+			Mandate:          mandate,
+			HerdrCore:        cond,
+		})
+	}
+	note := strings.TrimSpace(changeNote)
+	if note == "" {
+		note = "Applied proactive rule snapshot."
+	}
+	if utf8.RuneCountInString(note) > 4000 {
+		note = string([]rune(note)[:4000])
+	}
+	for attempt := 0; ; attempt++ {
+		queries := store.New(s.pool)
+		guideline, err := latestGuideline(ctx, queries, owner)
+		if err != nil {
+			return RuleBook{}, err
+		}
+		nextVersion := guideline.Version + 1
+		versioned := make([]Rule, len(cleaned))
+		copy(versioned, cleaned)
+		for i := range versioned {
+			if versioned[i].GuidelineVersion <= 0 {
+				versioned[i].GuidelineVersion = nextVersion
+			}
+		}
+		guideline.Rules = versioned
+		if deletedRules != nil {
+			trimmedDeleted := slices.Clone(deletedRules)
+			if len(trimmedDeleted) > maxDeletedRules {
+				trimmedDeleted = trimmedDeleted[:maxDeletedRules]
+			}
+			guideline.DeletedRules = trimmedDeleted
+		}
+		err = s.insertGuidelineVersion(ctx, queries, owner, nextVersion, guideline, note)
+		if attempt < 2 && isGuidelineVersionTaken(err) {
+			continue
+		}
+		if err != nil {
+			return RuleBook{}, err
+		}
+		return s.Rules(ctx, owner)
+	}
+}
+
 func isGuidelineVersionTaken(err error) bool {
 	return pgutil.IsUniqueViolation(err, "proactive_guidelines_pkey")
 }

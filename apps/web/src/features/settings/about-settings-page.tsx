@@ -15,6 +15,8 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { UpstreamAttributionInline } from "@/components/upstream-attribution";
+import { UpstreamAttributionAboutCard } from "@/components/upstream-attribution/about-card";
 import type {
   DesktopAboutApi,
   DesktopAboutInfo,
@@ -637,6 +639,7 @@ export function AboutSettingsPage() {
                     }`
                   : t(m.desktopOnlyUpdatesHint)}
               </p>
+              <UpstreamAttributionInline className="mt-2" />
             </div>
           </div>
 
@@ -1402,6 +1405,9 @@ export function AboutSettingsPage() {
         pathError={pathError}
         pathRows={pathRows}
       />
+
+      {/* Open Source & Upstream Attribution (Modified Apache 2.0 §1(b)) */}
+      <UpstreamAttributionAboutCard onOpenLink={handleOpenLink} />
 
       {/* Project & Links */}
       <section

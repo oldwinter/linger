@@ -11,6 +11,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 )
 
 func (a *App) uploadAgentSkillPackage(c *gin.Context) {
@@ -27,6 +28,7 @@ func (a *App) uploadAgentSkillPackage(c *gin.Context) {
 		a.writeSkillPackageUploadError(c, err)
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreSkillChange, agentID, "Before uploading Skill package")
 	result, err := a.agents.UploadSkillPackage(c.Request.Context(), agentregistry.SponsorSkillUploadCaller(accountID), tenantID, agentID, key, pkg)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -47,6 +49,7 @@ func (a *App) uploadAgentSkillPackage(c *gin.Context) {
 		a.writeError(c, http.StatusConflict, "SKILL_MANIFEST_INACTIVE", "The source Skill is not active")
 	case a.notFoundOrError(c, "upload Agent Skill package", err):
 	default:
+		a.scheduleVaultMirrorSync(c)
 		writeResultResponse(c, result)
 	}
 }

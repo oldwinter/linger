@@ -1,0 +1,703 @@
+components:
+  schemas:
+    CompanionMode:
+      type: string
+      enum: [local_only, self_hosted, official]
+      x-enum-varnames:
+        - CompanionModeLocalOnly
+        - CompanionModeSelfHosted
+        - CompanionModeOfficial
+      description: Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+    CompanionEntitlementState:
+      type: string
+      enum: [active, grace_period, expired, free, self_hosted]
+      x-enum-varnames:
+        - CompanionEntitlementStateActive
+        - CompanionEntitlementStateGracePeriod
+        - CompanionEntitlementStateExpired
+        - CompanionEntitlementStateFree
+        - CompanionEntitlementStateSelfHosted
+      description: Offline Ed25519 entitlement lifecycle state.
+    CompanionEntitlementPlan:
+      type: string
+      enum: [free, companion_sync, companion_pro, self_hosted]
+      x-enum-varnames:
+        - CompanionEntitlementPlanFree
+        - CompanionEntitlementPlanCompanionSync
+        - CompanionEntitlementPlanCompanionPro
+        - CompanionEntitlementPlanSelfHosted
+    CompanionEntitlementQuotas:
+      type: object
+      additionalProperties: false
+      required:
+        - sync_storage_bytes
+        - max_devices
+        - max_gardens
+        - snapshot_retention_days
+      properties:
+        sync_storage_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        max_devices:
+          type: integer
+          minimum: 0
+        max_gardens:
+          type: integer
+          minimum: 0
+        snapshot_retention_days:
+          type: integer
+          minimum: 0
+    CompanionEntitlementResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - state
+        - plan
+        - features
+        - quotas
+        - local_features_free
+      properties:
+        state:
+          $ref: "#/components/schemas/CompanionEntitlementState"
+        plan:
+          $ref: "#/components/schemas/CompanionEntitlementPlan"
+        features:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        quotas:
+          $ref: "#/components/schemas/CompanionEntitlementQuotas"
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        grace_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        key_id:
+          type: string
+          maxLength: 64
+        local_features_free:
+          type: boolean
+          description: Always true. Local core features, LAN/Tailscale pairing, local export/import, and local static Garden export are permanently free.
+    CompanionRelayStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - enabled
+        - air_gapped
+        - relay_url
+        - static_public_key
+        - spki_pins
+        - connected
+        - lan_addresses
+        - tailscale_addresses
+      properties:
+        enabled:
+          type: boolean
+        air_gapped:
+          type: boolean
+        relay_url:
+          type: string
+          maxLength: 512
+        static_public_key:
+          type: string
+          maxLength: 128
+        spki_pins:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        connected:
+          type: boolean
+        lan_addresses:
+          type: array
+          items:
+            type: string
+        tailscale_addresses:
+          type: array
+          items:
+            type: string
+    CompanionGardenDeployment:
+      type: object
+      additionalProperties: false
+      required:
+        - slug
+        - title
+        - public_url
+        - custom_domain
+        - custom_domain_status
+        - verification_token
+        - page_count
+        - bundle_sha256
+        - status
+        - published_at
+        - updated_at
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          maxLength: 200
+        public_url:
+          type: string
+          maxLength: 512
+        custom_domain:
+          type: string
+          maxLength: 255
+        custom_domain_status:
+          type: string
+          enum: [none, pending, verified, failed]
+          x-enum-varnames:
+            - CompanionGardenDomainStatusNone
+            - CompanionGardenDomainStatusPending
+            - CompanionGardenDomainStatusVerified
+            - CompanionGardenDomainStatusFailed
+        verification_token:
+          type: string
+          maxLength: 256
+        page_count:
+          type: integer
+          minimum: 0
+        bundle_sha256:
+          type: string
+          maxLength: 64
+        status:
+          type: string
+          enum: [published, unpublished]
+          x-enum-varnames:
+            - CompanionGardenStatusPublished
+            - CompanionGardenStatusUnpublished
+        published_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    CompanionGardenListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompanionGardenDeployment"
+    CompanionStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - endpoint_url
+        - vault_id
+        - device_id
+        - device_name
+        - configured
+        - authenticated
+        - vault_unlocked
+        - sync_enabled
+        - relay_enabled
+        - air_gapped
+        - air_gapped_by_env
+        - custom_entitlement_public_key
+        - last_head_commit_id
+        - last_server_seq
+        - last_sync_error
+        - open_conflict_count
+        - entitlement
+        - relay
+        - gardens
+      properties:
+        mode:
+          $ref: "#/components/schemas/CompanionMode"
+        endpoint_url:
+          type: string
+          maxLength: 512
+        vault_id:
+          type: string
+          maxLength: 128
+        device_id:
+          type: string
+          maxLength: 128
+        device_name:
+          type: string
+          maxLength: 128
+        configured:
+          type: boolean
+        authenticated:
+          type: boolean
+        vault_unlocked:
+          type: boolean
+        sync_enabled:
+          type: boolean
+        relay_enabled:
+          type: boolean
+        air_gapped:
+          type: boolean
+        air_gapped_by_env:
+          type: boolean
+        custom_entitlement_public_key:
+          type: string
+          maxLength: 256
+        last_head_commit_id:
+          type: string
+          maxLength: 128
+        last_server_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        last_synced_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_sync_error:
+          type: string
+          maxLength: 1024
+        open_conflict_count:
+          type: integer
+          minimum: 0
+        entitlement:
+          $ref: "#/components/schemas/CompanionEntitlementResponse"
+        relay:
+          $ref: "#/components/schemas/CompanionRelayStatusResponse"
+        gardens:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompanionGardenDeployment"
+    UpdateCompanionConfigRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        endpoint_url:
+          type: string
+          maxLength: 512
+        mode:
+          $ref: "#/components/schemas/CompanionMode"
+        device_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        sync_enabled:
+          type: boolean
+        relay_enabled:
+          type: boolean
+        air_gapped:
+          type: boolean
+        custom_entitlement_public_key:
+          type: string
+          maxLength: 256
+    CompanionAuthRequest:
+      type: object
+      additionalProperties: false
+      required: [action, email, password]
+      properties:
+        action:
+          type: string
+          enum: [register, login]
+          x-enum-varnames:
+            - CompanionAuthActionRegister
+            - CompanionAuthActionLogin
+        email:
+          type: string
+          minLength: 3
+          maxLength: 255
+        password:
+          type: string
+          minLength: 8
+          maxLength: 256
+    CompanionRecoveryPhraseRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [generate, unlock]
+          x-enum-varnames:
+            - CompanionRecoveryActionGenerate
+            - CompanionRecoveryActionUnlock
+        mnemonic:
+          type: string
+          maxLength: 1024
+          description: 24-word BIP-39 English recovery phrase required when action is unlock.
+    CompanionRecoveryPhraseResponse:
+      type: object
+      additionalProperties: false
+      required: [vault_id, unlocked, verify_tag]
+      properties:
+        vault_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        unlocked:
+          type: boolean
+        mnemonic:
+          type: string
+          maxLength: 1024
+          description: Returned once only when action is generate so the Human can back up their 24-word phrase offline.
+        verify_tag:
+          type: string
+          minLength: 1
+          maxLength: 128
+    CompanionSyncResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - commit_id
+        - server_seq
+        - uploaded_blobs
+        - reused_blobs
+        - synced_files
+        - conflicts_created
+        - synced_at
+      properties:
+        commit_id:
+          type: string
+          maxLength: 128
+        server_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        uploaded_blobs:
+          type: integer
+          minimum: 0
+        reused_blobs:
+          type: integer
+          minimum: 0
+        synced_files:
+          type: integer
+          minimum: 0
+        conflicts_created:
+          type: integer
+          minimum: 0
+        synced_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    CompanionSecretFinding:
+      type: object
+      additionalProperties: false
+      required: [file, line, column, rule, severity, masked_location]
+      properties:
+        file:
+          type: string
+        line:
+          type: integer
+          minimum: 1
+        column:
+          type: integer
+          minimum: 1
+        rule:
+          type: string
+        severity:
+          type: string
+        masked_location:
+          type: string
+    CompanionSecretBlockedResponse:
+      type: object
+      additionalProperties: false
+      required: [code, message, findings]
+      properties:
+        code:
+          type: string
+          enum: [COMPANION_SECRET_SCAN_BLOCKED, GARDEN_SECRET_SCAN_BLOCKED]
+          x-enum-varnames:
+            - CompanionSecretBlockedCodeSync
+            - CompanionSecretBlockedCodeGarden
+        message:
+          type: string
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompanionSecretFinding"
+    CompanionSyncConflict:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - source_path
+        - conflict_path
+        - local_commit_id
+        - remote_commit_id
+        - remote_device_id
+        - local_content
+        - remote_content
+        - status
+        - created_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_path:
+          type: string
+          maxLength: 512
+        conflict_path:
+          type: string
+          maxLength: 640
+        local_commit_id:
+          type: string
+          maxLength: 128
+        remote_commit_id:
+          type: string
+          maxLength: 128
+        remote_device_id:
+          type: string
+          maxLength: 128
+        local_content:
+          type: string
+        remote_content:
+          type: string
+        status:
+          type: string
+          enum:
+            [open, resolved_local, resolved_remote, resolved_merged, dismissed]
+          x-enum-varnames:
+            - CompanionConflictStatusOpen
+            - CompanionConflictStatusResolvedLocal
+            - CompanionConflictStatusResolvedRemote
+            - CompanionConflictStatusResolvedMerged
+            - CompanionConflictStatusDismissed
+        resolved_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    CompanionSyncConflictListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompanionSyncConflict"
+    ResolveCompanionSyncConflictRequest:
+      type: object
+      additionalProperties: false
+      required: [resolution]
+      properties:
+        resolution:
+          type: string
+          enum: [keep_local, keep_remote, keep_merged, dismiss]
+          x-enum-varnames:
+            - CompanionConflictResolutionKeepLocal
+            - CompanionConflictResolutionKeepRemote
+            - CompanionConflictResolutionKeepMerged
+            - CompanionConflictResolutionDismiss
+        merged_content:
+          type: string
+          maxLength: 2097152
+    CompanionSnapshotSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - source
+        - kind
+        - commit_id
+        - server_seq
+        - device_id
+        - file_count
+        - total_bytes
+        - summary
+        - created_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source:
+          type: string
+          enum: [cloud, local]
+          x-enum-varnames:
+            - CompanionSnapshotSourceCloud
+            - CompanionSnapshotSourceLocal
+        kind:
+          type: string
+          enum: [sync, rollback, pre_rollback, manual, sync_checkpoint]
+          x-enum-varnames:
+            - CompanionSnapshotKindSync
+            - CompanionSnapshotKindRollback
+            - CompanionSnapshotKindPreRollback
+            - CompanionSnapshotKindManual
+            - CompanionSnapshotKindSyncCheckpoint
+        commit_id:
+          type: string
+          maxLength: 128
+        server_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        device_id:
+          type: string
+          maxLength: 128
+        file_count:
+          type: integer
+          minimum: 0
+        total_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        summary:
+          type: string
+          maxLength: 512
+        target_commit_id:
+          type: string
+          maxLength: 128
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    CompanionSnapshotListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompanionSnapshotSummary"
+    CompanionRollbackResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - pre_rollback_snapshot_id
+        - restored_snapshot_id
+        - new_commit_id
+        - restored_files
+        - rolled_back_at
+      properties:
+        pre_rollback_snapshot_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        restored_snapshot_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        new_commit_id:
+          type: string
+          maxLength: 128
+        restored_files:
+          type: integer
+          minimum: 0
+        rolled_back_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    PublishCompanionGardenRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 160
+          pattern: "^[a-z0-9][a-z0-9-]{0,159}$"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 1000
+        local_only:
+          type: boolean
+          default: false
+          description: When true, builds and returns the static zero-CDN bundle locally without making any outbound network call (permanently free).
+        page_keys:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 255
+    CompanionGardenPublishedFile:
+      type: object
+      additionalProperties: false
+      required: [path, content_type, sha256]
+      properties:
+        path:
+          type: string
+        content_type:
+          type: string
+        sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        content_base64:
+          type: string
+          description: Populated for local_only static exports so the client can save the bundle offline.
+    PublishCompanionGardenResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - slug
+        - title
+        - local_only
+        - public_url
+        - page_count
+        - bundle_sha256
+        - csp_policy
+        - published_at
+        - files
+      properties:
+        slug:
+          type: string
+        title:
+          type: string
+        local_only:
+          type: boolean
+        public_url:
+          type: string
+        page_count:
+          type: integer
+          minimum: 0
+        bundle_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        csp_policy:
+          type: string
+        published_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompanionGardenPublishedFile"
+    CompanionGardenCustomDomainRequest:
+      type: object
+      additionalProperties: false
+      required: [domain]
+      properties:
+        domain:
+          type: string
+          minLength: 3
+          maxLength: 255
+        verify:
+          type: boolean
+          default: false
+    CompanionGardenCustomDomainResponse:
+      type: object
+      additionalProperties: false
+      required: [slug, domain, status, verification_token, cname_target]
+      properties:
+        slug:
+          type: string
+        domain:
+          type: string
+        status:
+          type: string
+          enum: [none, pending, verified, failed]
+          x-enum-varnames:
+            - CompanionCustomDomainResponseStatusNone
+            - CompanionCustomDomainResponseStatusPending
+            - CompanionCustomDomainResponseStatusVerified
+            - CompanionCustomDomainResponseStatusFailed
+        verification_token:
+          type: string
+        cname_target:
+          type: string
+    RedeemCompanionEntitlementRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: License or voucher redemption code submitted to Companion Cloud POST /v1/billing/redeem.
+        token:
+          type: string
+          minLength: 16
+          maxLength: 8192
+          description: Optional offline LGRENT1 Ed25519 entitlement token installed directly without network access.

@@ -3315,7 +3315,11 @@ describe("MessageComposer history", () => {
 
     expect(toolbar).toHaveClass("flex-wrap");
     expect(attachButton).toHaveClass("shrink-0");
-    expect(leftTools).toHaveClass("flex-1", "min-w-[min(100%,14rem)]");
+    expect(leftTools).toHaveClass(
+      "min-w-0",
+      "flex-1",
+      "sm:min-w-[min(100%,14rem)]",
+    );
     expect(deliveryToggle).toHaveClass("shrink-0", "whitespace-nowrap");
     expect(screen.getByRole("button", { name: "Queue" })).toHaveClass(
       "whitespace-nowrap",

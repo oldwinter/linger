@@ -18,6 +18,8 @@ import { activityTimestamp } from "../sidebar-organization/sidebar-organization"
 import type { useRoomActivity } from "../use-room-activity";
 import { roomListMessages } from "../room-list.messages";
 import { roomChatPath } from "../room-routes";
+import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
+import { onboardingLxEntryMessages } from "@/features/onboarding-lx/onboarding-lx-entry.messages";
 import { useInterfaceMode } from "./workspace-context";
 import { modeMessages as m } from "./mode.messages";
 import type { RoomTool } from "./discovery";
@@ -65,7 +67,10 @@ export function RecentChats({
     tenantId,
   ]);
   return (
-    <div className="flex items-center gap-1" data-desktop-no-drag="">
+    <div
+      className="flex min-w-0 shrink-0 items-center gap-1"
+      data-desktop-no-drag=""
+    >
       <ActionMenu
         label={t(m.recent)}
         placement="bottom-start"
@@ -81,9 +86,10 @@ export function RecentChats({
         ]}
       />
       <Button
+        aria-label={t(m.search)}
+        className="max-sm:hidden"
         size="compactIcon"
         tone="ghost"
-        aria-label={t(m.search)}
         title={t(m.search)}
         onClick={onSearch}
       >
@@ -129,6 +135,7 @@ export function ComposerTools({ attach }: { attach: () => void }) {
 export function useModeMenu() {
   const t = useT();
   const mode = useInterfaceMode();
+  const onboarding = useOptionalOnboardingLx();
   const [exploring, setExploring] = useState(false);
   const items: ActionMenuItem[] = [];
   if (mode) {
@@ -151,6 +158,18 @@ export function useModeMenu() {
         { label: t(m.settings), onSelect: mode.openSettings },
         { label: t(m.preview), onSelect: () => mode.explore() },
       );
+    if (onboarding) {
+      items.push(
+        {
+          label: t(onboardingLxEntryMessages.pairPhoneLabel),
+          onSelect: () => onboarding.openPhonePairing(),
+        },
+        {
+          label: t(onboardingLxEntryMessages.guideLabel),
+          onSelect: () => onboarding.openGuide({ mode: "revisit" }),
+        },
+      );
+    }
   }
   return {
     items,
@@ -170,6 +189,7 @@ export function ModeCommands({
 }) {
   const t = useT();
   const mode = useInterfaceMode();
+  const onboarding = useOptionalOnboardingLx();
   const tools = useTools();
   if (!mode) return null;
   const items = [
@@ -177,6 +197,18 @@ export function ModeCommands({
       label: t(mode.simple ? m.expert : m.simple),
       onSelect: () => mode.choose(mode.simple ? "expert" : "simple"),
     },
+    ...(onboarding
+      ? [
+          {
+            label: t(onboardingLxEntryMessages.pairPhoneLabel),
+            onSelect: () => onboarding.openPhonePairing(),
+          },
+          {
+            label: t(onboardingLxEntryMessages.guideLabel),
+            onSelect: () => onboarding.openGuide({ mode: "revisit" }),
+          },
+        ]
+      : []),
     ...tools,
   ].filter((item) =>
     item.label.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),

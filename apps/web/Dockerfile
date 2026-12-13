@@ -50,6 +50,7 @@ FROM node:26.5.0-bookworm-slim@sha256:2d49d876e96237d76de412761cf05dbfe5aee325cc
 
 WORKDIR /app
 
+COPY LICENSE NOTICE ./
 COPY --from=build /app/apps/web/dist /app/apps/web/dist
 COPY --from=build /app/web-static-host.mjs /app/apps/web/static-host.mjs
 ENV NODE_ENV=production

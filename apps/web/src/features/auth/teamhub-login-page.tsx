@@ -1,8 +1,10 @@
 import {
   ArrowRight02Icon,
+  Key01Icon,
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 
@@ -14,6 +16,13 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { UpstreamAttributionFooter } from "@/components/upstream-attribution";
+import {
+  publicEnterpriseSSOProvidersQueryOptions,
+  startEnterpriseSSOLogin,
+  type PublicEnterpriseSSOProvider,
+} from "@/features/enterprise/enterprise-discovery";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { authMessages as m } from "./auth.messages";
@@ -43,7 +52,41 @@ export function TeamHubLoginPage({
     returnTo,
   });
   const workspaceState = useDesktopLocalWorkspaceState();
+  const { client } = useTeamHubRuntime();
   const t = useT();
+  const [ssoError, setSsoError] = useState<string | null>(null);
+  const [startingSsoSlug, setStartingSsoSlug] = useState<string | null>(null);
+  const ssoProvidersQuery = useQuery({
+    ...publicEnterpriseSSOProvidersQueryOptions(client),
+    enabled: workspaceState === "remote",
+  });
+  const ssoProviders: readonly PublicEnterpriseSSOProvider[] = ssoProvidersQuery
+    .data?.enterprise_mode
+    ? ssoProvidersQuery.data.providers
+    : [];
+  const hasSsoProviders = ssoProviders.length > 0;
+  const ssoOnlyEnforced =
+    hasSsoProviders &&
+    ssoProviders.every((provider) => provider.enforce_sso_only);
+
+  async function handleStartSso(provider: PublicEnterpriseSSOProvider) {
+    if (startingSsoSlug) return;
+    setSsoError(null);
+    clearExpiredNotice();
+    setStartingSsoSlug(provider.slug);
+    try {
+      const result = await startEnterpriseSSOLogin(client, provider.slug, {
+        ...(returnTo ? { post_login_path: returnTo } : {}),
+      });
+      if (result.authorization_url) {
+        window.location.assign(result.authorization_url);
+      }
+    } catch {
+      setSsoError(t(m.ssoStartFailed));
+    } finally {
+      setStartingSsoSlug(null);
+    }
+  }
   const hasAttemptFeedback = Boolean(
     authentication.state.error ||
     authentication.state.fieldErrors.email ||
@@ -77,10 +120,57 @@ export function TeamHubLoginPage({
           <FormFeedback tone="danger">{authenticationNotice}</FormFeedback>
         </div>
       ) : null}
-      <AuthenticationForm
-        authentication={authentication}
-        onAttemptStart={clearExpiredNotice}
-      />
+      {ssoError ? (
+        <div className="mb-4">
+          <FormFeedback tone="danger">{ssoError}</FormFeedback>
+        </div>
+      ) : null}
+      {hasSsoProviders ? (
+        <div
+          className="mb-4 flex flex-col gap-2.5"
+          data-enterprise-sso-section="true"
+        >
+          {ssoProviders.map((provider) => (
+            <Button
+              className="w-full"
+              data-enterprise-sso-button={provider.slug}
+              disabled={
+                authentication.state.isSubmitting || startingSsoSlug !== null
+              }
+              key={provider.id}
+              loading={startingSsoSlug === provider.slug}
+              onClick={() => void handleStartSso(provider)}
+              size="large"
+              tone={ssoOnlyEnforced ? "primary" : "secondary"}
+              type="button"
+            >
+              {startingSsoSlug === provider.slug ? null : (
+                <Icon icon={Key01Icon} size={16} />
+              )}
+              <span>
+                {t(m.ssoSignInWith, { provider: provider.display_name })}
+              </span>
+            </Button>
+          ))}
+          {ssoOnlyEnforced ? (
+            <p className="text-center text-xs text-muted-foreground">
+              {t(m.ssoOnlyNotice)}
+            </p>
+          ) : (
+            <div className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
+              <span className="h-px flex-1 bg-border" />
+              <span>{t(m.ssoDivider)}</span>
+              <span className="h-px flex-1 bg-border" />
+            </div>
+          )}
+        </div>
+      ) : null}
+      {ssoOnlyEnforced ? null : (
+        <AuthenticationForm
+          authentication={authentication}
+          onAttemptStart={clearExpiredNotice}
+        />
+      )}
     </AuthShell>
   );
 }
@@ -146,78 +236,83 @@ function LocalWorkspaceLaunchSurface({
   }
 
   return (
-    <main className="auth-local-stage flex min-h-dvh flex-col items-center justify-center bg-background px-6 py-12 text-foreground">
-      {phase === "loading" ? (
-        <section
-          aria-live="polite"
-          className="flex max-w-[380px] flex-col items-center text-center"
-          role="status"
-        >
-          <div className="auth-local-icon">
-            <img
-              alt=""
-              aria-hidden="true"
-              className="size-full object-cover"
-              draggable={false}
-              src="/favicon.svg"
-            />
-          </div>
-          <h1 className="mt-5 text-[17px] font-[580] tracking-[-0.015em] text-foreground">
-            {t(m.localOpeningTitle)}
-          </h1>
-          <p className="mt-1.5 text-[13px] leading-[1.55] text-muted-foreground">
-            {t(m.localOpeningSubtitle)}
-          </p>
-          <div aria-hidden="true" className="auth-local-pulse-dots">
-            <span />
-            <span />
-            <span />
-          </div>
-        </section>
-      ) : (
-        <section
-          aria-labelledby="local-recovery-title"
-          className="flex w-full max-w-[396px] flex-col items-center rounded-2xl border border-border/80 bg-card px-6 pt-7 pb-6 text-center shadow-xs"
-        >
-          <div className="auth-local-icon">
-            <img
-              alt=""
-              aria-hidden="true"
-              className="size-full object-cover"
-              draggable={false}
-              src="/favicon.svg"
-            />
-          </div>
-          <h1
-            className="mt-5 text-[17px] font-[580] tracking-[-0.015em] text-foreground"
-            id="local-recovery-title"
+    <main className="auth-local-stage flex min-h-dvh flex-col items-center bg-background px-6 py-8 text-foreground">
+      <div className="flex w-full flex-1 flex-col items-center justify-center py-4">
+        {phase === "loading" ? (
+          <section
+            aria-live="polite"
+            className="flex max-w-[380px] flex-col items-center text-center"
+            role="status"
           >
-            {t(m.localWaitingTitle)}
-          </h1>
-          <p className="mt-1.5 text-[13px] leading-[1.55] text-muted-foreground">
-            {t(m.localWaitingSubtitle)}
-          </p>
-          {diagnosticsFailed ? (
-            <p className="mt-3 text-xs text-app-danger" role="alert">
-              {t(m.saveDiagnosticsFailed)}
+            <div className="auth-local-icon">
+              <img
+                alt=""
+                aria-hidden="true"
+                className="size-full object-cover"
+                draggable={false}
+                src="/favicon.svg"
+              />
+            </div>
+            <h1 className="mt-5 text-[17px] font-[580] tracking-[-0.015em] text-foreground">
+              {t(m.localOpeningTitle)}
+            </h1>
+            <p className="mt-1.5 text-[13px] leading-[1.55] text-muted-foreground">
+              {t(m.localOpeningSubtitle)}
             </p>
-          ) : null}
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-            <Button onClick={handleRetry} tone="primary" type="button">
-              {t(m.retryConnection)}
-            </Button>
-            {diagnostics ? (
-              <Button
-                disabled={savingDiagnostics}
-                onClick={handleSaveDiagnostics}
-                type="button"
-              >
-                {t(m.saveDiagnostics)}
-              </Button>
+            <div aria-hidden="true" className="auth-local-pulse-dots">
+              <span />
+              <span />
+              <span />
+            </div>
+          </section>
+        ) : (
+          <section
+            aria-labelledby="local-recovery-title"
+            className="flex w-full max-w-[396px] flex-col items-center rounded-2xl border border-border/80 bg-card px-6 pt-7 pb-6 text-center shadow-xs"
+          >
+            <div className="auth-local-icon">
+              <img
+                alt=""
+                aria-hidden="true"
+                className="size-full object-cover"
+                draggable={false}
+                src="/favicon.svg"
+              />
+            </div>
+            <h1
+              className="mt-5 text-[17px] font-[580] tracking-[-0.015em] text-foreground"
+              id="local-recovery-title"
+            >
+              {t(m.localWaitingTitle)}
+            </h1>
+            <p className="mt-1.5 text-[13px] leading-[1.55] text-muted-foreground">
+              {t(m.localWaitingSubtitle)}
+            </p>
+            {diagnosticsFailed ? (
+              <p className="mt-3 text-xs text-app-danger" role="alert">
+                {t(m.saveDiagnosticsFailed)}
+              </p>
             ) : null}
-          </div>
-        </section>
-      )}
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <Button onClick={handleRetry} tone="primary" type="button">
+                {t(m.retryConnection)}
+              </Button>
+              {diagnostics ? (
+                <Button
+                  disabled={savingDiagnostics}
+                  onClick={handleSaveDiagnostics}
+                  type="button"
+                >
+                  {t(m.saveDiagnostics)}
+                </Button>
+              ) : null}
+            </div>
+          </section>
+        )}
+      </div>
+      <footer className="pt-4">
+        <UpstreamAttributionFooter />
+      </footer>
     </main>
   );
 }

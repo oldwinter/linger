@@ -138,6 +138,7 @@
         "LINGER_PI_SESSION_ROOT",
         "LINGER_TOOLS_NODE_PATH",
         "LINGER_WEB_URL",
+        "LINGER_WINDOWS_RUNTIME_DIR",
         "MSYS2_ARG_CONV_EXCL",
         "MSYS_NO_PATHCONV",
         "OPENCODE_CONFIG",
@@ -324,6 +325,25 @@
         "LOCALMODELS_STATE_DIR",
         "OMLX_BASE_URL",
         "OMLX_RUNTIME_DESCRIPTOR_FILE"
+      ]
+    },
+    "enterprise": {
+      "owner": "docs",
+      "description": "Advanced on-premises enterprise license verification, clock-rollback detection, deployment binding, and audit retention overrides read by TeamHub (internal/config/enterprise.go). Defaults apply in personal and standard enterprise deployments, so they are not listed in .env.example.",
+      "names": [
+        "TEAMHUB_ENTERPRISE_AUDIT_RETENTION_DAYS",
+        "TEAMHUB_ENTERPRISE_CLOCK_ROLLBACK_THRESHOLD",
+        "TEAMHUB_ENTERPRISE_DEPLOYMENT_FINGERPRINT",
+        "TEAMHUB_ENTERPRISE_LICENSE_GRACE_DAYS",
+        "TEAMHUB_ENTERPRISE_LICENSE_PUBLIC_KEY"
+      ]
+    },
+    "companion": {
+      "owner": "docs",
+      "description": "Optional LingerX Companion engine controls read by TeamHub: TEAMHUB_COMPANION_AIR_GAPPED enforces process-wide zero-egress blocking for Companion and Relay links (default false); TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY registers a self-hosted Ed25519 public key for offline LGRENT1 entitlement verification. TEAMHUB_COMPANION_ENDPOINT is documented in .env.example.",
+      "names": [
+        "TEAMHUB_COMPANION_AIR_GAPPED",
+        "TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY"
       ]
     }
   }

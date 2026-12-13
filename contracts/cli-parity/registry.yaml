@@ -4072,3 +4072,444 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human consent-gated conversion of conversation excerpts into a new or reused Helper.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/status
+    operation_id: getVaultMirrorStatus
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Vault Mirror status overview in Web and Desktop settings.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/vault-mirror/settings
+    operation_id: updateVaultMirrorSettings
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Vault Mirror sync and retention policy settings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/sync
+    operation_id: syncVaultMirror
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor on-demand Local Vault Mirror sync trigger.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/tree
+    operation_id: getVaultMirrorTree
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive Local Vault Mirror file browser tree.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/file
+    operation_id: getVaultMirrorFile
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive Local Vault Mirror file and external-edit diff viewer.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/apply
+    operation_id: applyVaultMirrorEdits
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor explicit diff review and confirmation to apply external mirror edits back to authority.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/discard
+    operation_id: discardVaultMirrorEdits
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor explicit confirmation to discard unapplied external mirror edits.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/archive
+    operation_id: downloadVaultMirrorArchive
+    domain: recovery
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Streaming redacted ZIP download of the Local Vault Mirror for browser-only sessions.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots
+    operation_id: listRecoverySnapshots
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot timeline list.
+  - method: POST
+    path: /v0/tenants/{tenantId}/recovery/snapshots
+    operation_id: createRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor manual Local Time Machine backup snapshot creation.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: getRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot metadata and asset manifest inspection.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: updateRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot pin and note management.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: deleteRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor confirmed deletion of an unpinned Local Time Machine snapshot.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/diff
+    operation_id: diffRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive line-level diff comparing a snapshot against current authority.
+  - method: POST
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore
+    operation_id: restoreRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor confirmed reversible rollback with automatic pre-rollback safety snapshot.
+  - method: GET
+    path: /v0/enterprise/sso/providers
+    operation_id: listPublicEnterpriseSSOProviders
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Unauthenticated login screen SSO provider discovery for human sign-in.
+  - method: POST
+    path: /v0/enterprise/sso/{providerSlug}/start
+    operation_id: startEnterpriseSSOLogin
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Interactive human enterprise OIDC PKCE login initiation.
+  - method: GET
+    path: /v0/enterprise/sso/{providerSlug}/callback
+    operation_id: completeEnterpriseSSOCallback
+    domain: enterprise
+    status: exempt
+    exemption_reason: inbound_webhook_or_callback
+    notes: OIDC identity provider redirect callback establishing a human session.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/status
+    operation_id: getEnterpriseStatus
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Enterprise organization status and license decision read for human governance UI.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/organization
+    operation_id: updateEnterpriseOrganization
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin governance over organization identity and fingerprint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/license
+    operation_id: getEnterpriseLicense
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin view of offline Ed25519 license state and watermark.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/enterprise/license
+    operation_id: installEnterpriseLicense
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin installation of a signed offline .lingerx-license envelope.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/members
+    operation_id: listEnterpriseMembers
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin directory of organization RBAC memberships and seat usage.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/members/{memberId}
+    operation_id: updateEnterpriseMember
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin RBAC role and membership lifecycle mutation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/members/{memberId}/offboard
+    operation_id: offboardEnterpriseMember
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin member offboarding with session and inference token revocation.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/members/invitations
+    operation_id: listEnterpriseMemberInvitations
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin inspection of organization member invitations.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/members/invitations
+    operation_id: createEnterpriseMemberInvitation
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin issuance of seat-capped member invitations.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/members/invitations/{invitationId}
+    operation_id: revokeEnterpriseMemberInvitation
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin revocation of pending member invitations.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers
+    operation_id: listEnterpriseSSOProviders
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin management of OIDC, SAML, and LDAP identity providers.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers
+    operation_id: createEnterpriseSSOProvider
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin configuration of OIDC, SAML, or LDAP provider credentials.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers/{providerId}
+    operation_id: updateEnterpriseSSOProvider
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin update of SSO provider endpoints and secrets.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers/{providerId}
+    operation_id: deleteEnterpriseSSOProvider
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin removal of an SSO identity provider.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/security-policy
+    operation_id: getEnterpriseSecurityPolicy
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Read centrally enforced enterprise security policy and locked fields.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/enterprise/security-policy
+    operation_id: updateEnterpriseSecurityPolicy
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human security admin mutation of centrally locked zero-egress and DLP policies.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/audit-events
+    operation_id: listEnterpriseAuditEvents
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human auditor and security admin inspection of append-only hash-chained audit events.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/audit-events/export
+    operation_id: exportEnterpriseAuditReport
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human auditor export of offline-verifiable tamper-evident compliance JSON reports.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes
+    operation_id: listEnterpriseInferenceNodes
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin view of shared on-premises inference pool nodes.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes
+    operation_id: createEnterpriseInferenceNode
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin registration of a shared inference pool node.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes/{nodeId}
+    operation_id: updateEnterpriseInferenceNode
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin update of a shared inference pool node.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes/{nodeId}
+    operation_id: deleteEnterpriseInferenceNode
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin removal of a shared inference pool node.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/quotas
+    operation_id: listEnterpriseInferenceQuotas
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin view of shared inference pool quota rules.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/quotas
+    operation_id: upsertEnterpriseInferenceQuota
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin governance over org, role, and account inference quotas.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/quotas/{quotaId}
+    operation_id: deleteEnterpriseInferenceQuota
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin removal of a shared inference pool quota rule.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/tokens
+    operation_id: listEnterpriseInferenceTokens
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human credential management listing scoped shared inference pool tokens.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/tokens
+    operation_id: createEnterpriseInferenceToken
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human credential issuance of a one-time scoped shared inference pool token.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/tokens/{tokenId}
+    operation_id: revokeEnterpriseInferenceToken
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human credential revocation of a scoped shared inference pool token.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/usage
+    operation_id: listEnterpriseInferenceUsage
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin reporting of daily shared inference pool usage aggregates.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/status
+    operation_id: getCompanionStatus
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Companion Settings status view across E2EE vault, sync cursor, Relay, entitlement, and hosted Public Gardens.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/companion/config
+    operation_id: updateCompanionConfig
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-controlled Companion Cloud endpoint, Air-Gapped security boundary, and custom entitlement public key settings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/auth
+    operation_id: authenticateCompanionCloud
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human Companion Cloud account login or registration exchanging user password for a locally sealed token.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/recovery-phrase
+    operation_id: initializeCompanionRecoveryPhrase
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human E2EE 24-word BIP-39 recovery phrase generation and vault unlock boundary.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/sync
+    operation_id: triggerCompanionSync
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-triggered incremental E2EE Companion sync pass from Companion Settings UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/conflicts
+    operation_id: listCompanionSyncConflicts
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human review list of lossless multi-device E2EE sync conflict copies.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/conflicts/{conflictId}/resolve
+    operation_id: resolveCompanionSyncConflict
+    domain: companion
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human resolution choice selecting local, remote, or merged content for an E2EE sync conflict.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/snapshots
+    operation_id: listCompanionSnapshots
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Cloud Time Machine snapshot browser listing cloud and local pre-rollback snapshots.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback
+    operation_id: rollbackCompanionSnapshot
+    domain: companion
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human-confirmed Cloud Time Machine rollback with automatic pre_rollback protection snapshot.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/gardens
+    operation_id: listCompanionGardens
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden hosting dashboard listing published static garden deployments.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/gardens/publish
+    operation_id: publishCompanionGarden
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden static build and Companion Cloud publish workflow.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/companion/gardens/{slug}
+    operation_id: unpublishCompanionGarden
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden unpublish action removing a hosted static site from Companion Cloud.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain
+    operation_id: bindCompanionGardenCustomDomain
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden custom domain binding and DNS verification workflow.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/relay
+    operation_id: getCompanionRelayStatus
+    domain: companion
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Companion zero-config Relay connectivity and LAN/Tailscale pairing status view.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/entitlement
+    operation_id: getCompanionEntitlement
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human offline Ed25519 LGRENT1 entitlement status and optional cloud refresh.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/entitlement/redeem
+    operation_id: redeemCompanionEntitlementCode
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human license voucher redemption or offline LGRENT1 token installation.

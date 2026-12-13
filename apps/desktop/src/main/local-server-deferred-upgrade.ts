@@ -148,6 +148,8 @@ export interface DeferredSourceUpgradeOptions {
     readonly runningVersion?: string;
     readonly targetVersion: string;
   }) => void;
+  /** Staged runtime env vars (`LINGER_COMPUTER_TOOLS_DIR`, `LINGER_TOOLS_NODE_PATH`, `LINGER_WINDOWS_RUNTIME_DIR`) forwarded to installer/inspect child processes. */
+  readonly stagedRuntimeEnv?: () => Readonly<Record<string, string>>;
 }
 
 export async function executeDeferredSourceUpgrade<TRecord>(options: {

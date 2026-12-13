@@ -3,6 +3,7 @@ import {
   ArrowDown01Icon,
   ArrowLeft01Icon,
   ArrowRight01Icon,
+  Clock01Icon,
   CpuIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
@@ -288,6 +289,31 @@ export function AgentInfoContent({
                 </span>
                 <span className="mt-0.5 block text-xs text-app-muted">
                   {t(agentInfoMessages.skillsAndCapabilitiesHint)}
+                </span>
+              </span>
+            </span>
+            <Icon
+              className="shrink-0 text-app-muted"
+              icon={ArrowRight01Icon}
+              size={16}
+            />
+          </Link>
+        </div>
+        <div className="px-1.5">
+          <Link
+            className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+            to={`/t/${encodeURIComponent(tenantId)}/settings/recovery?agent=${encodeURIComponent(actor.id)}`}
+          >
+            <span className="flex min-w-0 flex-1 items-start gap-3">
+              <span className="mt-0.5 shrink-0 text-app-muted">
+                <Icon icon={Clock01Icon} size={16} />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-medium text-app-ink">
+                  {t(agentInfoMessages.localMirrorAndRecovery)}
+                </span>
+                <span className="mt-0.5 block text-xs text-app-muted">
+                  {t(agentInfoMessages.localMirrorAndRecoveryHint)}
                 </span>
               </span>
             </span>

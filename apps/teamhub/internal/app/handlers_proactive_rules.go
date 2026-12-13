@@ -9,6 +9,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	teamhubapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -58,6 +59,7 @@ func (a *App) editProactiveRule(c *gin.Context) {
 		}
 	}
 	clearHerdrCore := request.ClearHerdrCore != nil && *request.ClearHerdrCore
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreRulesEdit, "", "Before editing proactive rule")
 	book, err := a.proactive.EditRuleWithCondition(c.Request.Context(), owner, c.Param("ruleId"), request.Text, cond, clearHerdrCore)
 	a.writeProactiveRuleBook(c, "edit proactive rule", book, err)
 }
@@ -67,6 +69,7 @@ func (a *App) deleteProactiveRule(c *gin.Context) {
 	if !ok {
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreRulesEdit, "", "Before deleting proactive rule")
 	book, err := a.proactive.DeleteRule(c.Request.Context(), owner, c.Param("ruleId"))
 	a.writeProactiveRuleBook(c, "delete proactive rule", book, err)
 }
@@ -81,6 +84,7 @@ func (a *App) updateProactiveRulePin(c *gin.Context) {
 	if !ok {
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreRulesEdit, "", "Before pinning proactive rule")
 	book, err := a.proactive.PinRule(c.Request.Context(), owner, c.Param("ruleId"), request.Pinned)
 	a.writeProactiveRuleBook(c, "pin proactive rule", book, err)
 }
@@ -90,6 +94,7 @@ func (a *App) promoteProactiveRule(c *gin.Context) {
 	if !ok {
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreRulesEdit, "", "Before promoting proactive rule")
 	book, err := a.proactive.PromoteRule(c.Request.Context(), owner, c.Param("ruleId"))
 	a.writeProactiveRuleBook(c, "promote proactive rule", book, err)
 }
@@ -104,6 +109,7 @@ func (a *App) updateProactiveRuleMandate(c *gin.Context) {
 	if !ok {
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreRulesEdit, "", "Before updating proactive rule mandate")
 	book, err := a.proactive.SetRuleMandate(c.Request.Context(), owner, c.Param("ruleId"), string(request.Mandate))
 	if errors.Is(err, proactive.ErrInvalidRule) {
 		a.writeError(c, http.StatusBadRequest, "PROACTIVE_MANDATE_INVALID", "Only an active rule can carry a mandate, and it is none, create or create_and_delegate")
@@ -115,6 +121,9 @@ func (a *App) updateProactiveRuleMandate(c *gin.Context) {
 func (a *App) writeProactiveRuleBook(c *gin.Context, operation string, book proactive.RuleBook, err error) {
 	switch {
 	case err == nil:
+		if operation != "list proactive rules" {
+			a.scheduleVaultMirrorSync(c)
+		}
 		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, book)
 	case errors.Is(err, proactive.ErrRuleNotFound):

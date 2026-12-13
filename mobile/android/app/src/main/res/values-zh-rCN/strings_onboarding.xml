@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Connect 3-second no-discovery icebreaker -->
+    <string name="onboarding_connect_icebreaker_title">暂未发现附近的电脑</string>
+    <string name="onboarding_connect_icebreaker_body">在电脑端按 ⌘K 搜索「配对手机」，或点击电脑顶部菜单栏托盘中的「连接手机」即可出示二维码。</string>
+    <string name="onboarding_connect_try_demo">先体验离线演示</string>
+    <string name="onboarding_connect_share_guide">分享桌面端安装指引</string>
+    <string name="onboarding_connect_share_subject">安装 LingerX 桌面端</string>
+    <string name="onboarding_connect_share_body">在电脑上安装 LingerX 桌面端，然后按 ⌘K 搜索「配对手机」（或点击顶部菜单栏托盘中的「连接手机」）扫码即可连接：%1$s</string>
+    <string name="onboarding_connect_share_chooser">分享桌面端安装指引</string>
+    <string name="onboarding_connect_share_copied">已复制桌面端安装指引</string>
+
+    <!-- Post-pairing POST_NOTIFICATIONS light card -->
+    <string name="onboarding_notif_title">开启待办与完成通知</string>
+    <string name="onboarding_notif_body">只推送需要你拍板的审批和任务结果，绝不发无关打扰。</string>
+    <string name="onboarding_notif_enable">一键开启通知</string>
+    <string name="onboarding_notif_later">稍后</string>
+    <string name="onboarding_notif_enabled_toast">已开启待办与完成通知</string>
+    <string name="onboarding_notif_denied_toast">你随时可以在「更多 → 设置 → 推送通知」中开启。</string>
+
+    <!-- Empty room mobile-native starters & no-model hint -->
+    <string name="onboarding_chat_no_model_hint">当前连接的电脑尚无可用模型，可在电脑端一键启用本地模型或已登录工具。</string>
+    <string name="onboarding_chat_starters_heading">选个轻松的方式开始首聊</string>
+    <string name="onboarding_starter_voice_title">语音速记一件事</string>
+    <string name="onboarding_starter_voice_desc">开口记下灵感或待办，不用打字</string>
+    <string name="onboarding_starter_voice_fallback">帮我速记一件事：</string>
+    <string name="onboarding_starter_status_title">看看电脑上正在跑什么</string>
+    <string name="onboarding_starter_status_desc">查看正在运行的任务和待我确认的事项</string>
+    <string name="onboarding_starter_status_prompt">帮我看看电脑上现在有哪些正在运行的任务和待我确认的事项</string>
+    <string name="onboarding_starter_ask_title">随便问个问题</string>
+    <string name="onboarding_starter_ask_desc">填入一条日常示例，一键发出首聊</string>
+    <string name="onboarding_starter_ask_prompt">帮我把今天要做的 3 件小事理清优先级，先挑最轻松的一件开始。</string>
+</resources>

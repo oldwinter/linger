@@ -1535,6 +1535,270 @@ func (e CliActionRiskFlag) Valid() bool {
 	}
 }
 
+// Defines values for CompanionAuthRequestAction.
+const (
+	CompanionAuthActionLogin    CompanionAuthRequestAction = "login"
+	CompanionAuthActionRegister CompanionAuthRequestAction = "register"
+)
+
+// Valid indicates whether the value is a known member of the CompanionAuthRequestAction enum.
+func (e CompanionAuthRequestAction) Valid() bool {
+	switch e {
+	case CompanionAuthActionLogin:
+		return true
+	case CompanionAuthActionRegister:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionEntitlementPlan.
+const (
+	CompanionEntitlementPlanCompanionPro  CompanionEntitlementPlan = "companion_pro"
+	CompanionEntitlementPlanCompanionSync CompanionEntitlementPlan = "companion_sync"
+	CompanionEntitlementPlanFree          CompanionEntitlementPlan = "free"
+	CompanionEntitlementPlanSelfHosted    CompanionEntitlementPlan = "self_hosted"
+)
+
+// Valid indicates whether the value is a known member of the CompanionEntitlementPlan enum.
+func (e CompanionEntitlementPlan) Valid() bool {
+	switch e {
+	case CompanionEntitlementPlanCompanionPro:
+		return true
+	case CompanionEntitlementPlanCompanionSync:
+		return true
+	case CompanionEntitlementPlanFree:
+		return true
+	case CompanionEntitlementPlanSelfHosted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionEntitlementState.
+const (
+	CompanionEntitlementStateActive      CompanionEntitlementState = "active"
+	CompanionEntitlementStateExpired     CompanionEntitlementState = "expired"
+	CompanionEntitlementStateFree        CompanionEntitlementState = "free"
+	CompanionEntitlementStateGracePeriod CompanionEntitlementState = "grace_period"
+	CompanionEntitlementStateSelfHosted  CompanionEntitlementState = "self_hosted"
+)
+
+// Valid indicates whether the value is a known member of the CompanionEntitlementState enum.
+func (e CompanionEntitlementState) Valid() bool {
+	switch e {
+	case CompanionEntitlementStateActive:
+		return true
+	case CompanionEntitlementStateExpired:
+		return true
+	case CompanionEntitlementStateFree:
+		return true
+	case CompanionEntitlementStateGracePeriod:
+		return true
+	case CompanionEntitlementStateSelfHosted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionGardenCustomDomainResponseStatus.
+const (
+	CompanionCustomDomainResponseStatusFailed   CompanionGardenCustomDomainResponseStatus = "failed"
+	CompanionCustomDomainResponseStatusNone     CompanionGardenCustomDomainResponseStatus = "none"
+	CompanionCustomDomainResponseStatusPending  CompanionGardenCustomDomainResponseStatus = "pending"
+	CompanionCustomDomainResponseStatusVerified CompanionGardenCustomDomainResponseStatus = "verified"
+)
+
+// Valid indicates whether the value is a known member of the CompanionGardenCustomDomainResponseStatus enum.
+func (e CompanionGardenCustomDomainResponseStatus) Valid() bool {
+	switch e {
+	case CompanionCustomDomainResponseStatusFailed:
+		return true
+	case CompanionCustomDomainResponseStatusNone:
+		return true
+	case CompanionCustomDomainResponseStatusPending:
+		return true
+	case CompanionCustomDomainResponseStatusVerified:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionGardenDeploymentCustomDomainStatus.
+const (
+	CompanionGardenDomainStatusFailed   CompanionGardenDeploymentCustomDomainStatus = "failed"
+	CompanionGardenDomainStatusNone     CompanionGardenDeploymentCustomDomainStatus = "none"
+	CompanionGardenDomainStatusPending  CompanionGardenDeploymentCustomDomainStatus = "pending"
+	CompanionGardenDomainStatusVerified CompanionGardenDeploymentCustomDomainStatus = "verified"
+)
+
+// Valid indicates whether the value is a known member of the CompanionGardenDeploymentCustomDomainStatus enum.
+func (e CompanionGardenDeploymentCustomDomainStatus) Valid() bool {
+	switch e {
+	case CompanionGardenDomainStatusFailed:
+		return true
+	case CompanionGardenDomainStatusNone:
+		return true
+	case CompanionGardenDomainStatusPending:
+		return true
+	case CompanionGardenDomainStatusVerified:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionGardenDeploymentStatus.
+const (
+	CompanionGardenStatusPublished   CompanionGardenDeploymentStatus = "published"
+	CompanionGardenStatusUnpublished CompanionGardenDeploymentStatus = "unpublished"
+)
+
+// Valid indicates whether the value is a known member of the CompanionGardenDeploymentStatus enum.
+func (e CompanionGardenDeploymentStatus) Valid() bool {
+	switch e {
+	case CompanionGardenStatusPublished:
+		return true
+	case CompanionGardenStatusUnpublished:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionMode.
+const (
+	CompanionModeLocalOnly  CompanionMode = "local_only"
+	CompanionModeOfficial   CompanionMode = "official"
+	CompanionModeSelfHosted CompanionMode = "self_hosted"
+)
+
+// Valid indicates whether the value is a known member of the CompanionMode enum.
+func (e CompanionMode) Valid() bool {
+	switch e {
+	case CompanionModeLocalOnly:
+		return true
+	case CompanionModeOfficial:
+		return true
+	case CompanionModeSelfHosted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionRecoveryPhraseRequestAction.
+const (
+	CompanionRecoveryActionGenerate CompanionRecoveryPhraseRequestAction = "generate"
+	CompanionRecoveryActionUnlock   CompanionRecoveryPhraseRequestAction = "unlock"
+)
+
+// Valid indicates whether the value is a known member of the CompanionRecoveryPhraseRequestAction enum.
+func (e CompanionRecoveryPhraseRequestAction) Valid() bool {
+	switch e {
+	case CompanionRecoveryActionGenerate:
+		return true
+	case CompanionRecoveryActionUnlock:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSecretBlockedResponseCode.
+const (
+	CompanionSecretBlockedCodeGarden CompanionSecretBlockedResponseCode = "GARDEN_SECRET_SCAN_BLOCKED"
+	CompanionSecretBlockedCodeSync   CompanionSecretBlockedResponseCode = "COMPANION_SECRET_SCAN_BLOCKED"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSecretBlockedResponseCode enum.
+func (e CompanionSecretBlockedResponseCode) Valid() bool {
+	switch e {
+	case CompanionSecretBlockedCodeGarden:
+		return true
+	case CompanionSecretBlockedCodeSync:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSnapshotSummaryKind.
+const (
+	CompanionSnapshotKindManual         CompanionSnapshotSummaryKind = "manual"
+	CompanionSnapshotKindPreRollback    CompanionSnapshotSummaryKind = "pre_rollback"
+	CompanionSnapshotKindRollback       CompanionSnapshotSummaryKind = "rollback"
+	CompanionSnapshotKindSync           CompanionSnapshotSummaryKind = "sync"
+	CompanionSnapshotKindSyncCheckpoint CompanionSnapshotSummaryKind = "sync_checkpoint"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSnapshotSummaryKind enum.
+func (e CompanionSnapshotSummaryKind) Valid() bool {
+	switch e {
+	case CompanionSnapshotKindManual:
+		return true
+	case CompanionSnapshotKindPreRollback:
+		return true
+	case CompanionSnapshotKindRollback:
+		return true
+	case CompanionSnapshotKindSync:
+		return true
+	case CompanionSnapshotKindSyncCheckpoint:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSnapshotSummarySource.
+const (
+	CompanionSnapshotSourceCloud CompanionSnapshotSummarySource = "cloud"
+	CompanionSnapshotSourceLocal CompanionSnapshotSummarySource = "local"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSnapshotSummarySource enum.
+func (e CompanionSnapshotSummarySource) Valid() bool {
+	switch e {
+	case CompanionSnapshotSourceCloud:
+		return true
+	case CompanionSnapshotSourceLocal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSyncConflictStatus.
+const (
+	CompanionConflictStatusDismissed      CompanionSyncConflictStatus = "dismissed"
+	CompanionConflictStatusOpen           CompanionSyncConflictStatus = "open"
+	CompanionConflictStatusResolvedLocal  CompanionSyncConflictStatus = "resolved_local"
+	CompanionConflictStatusResolvedMerged CompanionSyncConflictStatus = "resolved_merged"
+	CompanionConflictStatusResolvedRemote CompanionSyncConflictStatus = "resolved_remote"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSyncConflictStatus enum.
+func (e CompanionSyncConflictStatus) Valid() bool {
+	switch e {
+	case CompanionConflictStatusDismissed:
+		return true
+	case CompanionConflictStatusOpen:
+		return true
+	case CompanionConflictStatusResolvedLocal:
+		return true
+	case CompanionConflictStatusResolvedMerged:
+		return true
+	case CompanionConflictStatusResolvedRemote:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ComputerPermissionActionAction.
 const (
 	ComputerPermissionActionOpenSettings ComputerPermissionActionAction = "open_settings"
@@ -2645,6 +2909,381 @@ func (e DownloadSourceRegion) Valid() bool {
 	case DownloadSourceRegionCn:
 		return true
 	case DownloadSourceRegionGlobal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseAuditCategory.
+const (
+	EnterpriseAuditCategoryAudit     EnterpriseAuditCategory = "audit"
+	EnterpriseAuditCategoryAuth      EnterpriseAuditCategory = "auth"
+	EnterpriseAuditCategoryInference EnterpriseAuditCategory = "inference"
+	EnterpriseAuditCategoryLicense   EnterpriseAuditCategory = "license"
+	EnterpriseAuditCategoryPolicy    EnterpriseAuditCategory = "policy"
+	EnterpriseAuditCategoryRBAC      EnterpriseAuditCategory = "rbac"
+	EnterpriseAuditCategorySession   EnterpriseAuditCategory = "session"
+	EnterpriseAuditCategorySystem    EnterpriseAuditCategory = "system"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseAuditCategory enum.
+func (e EnterpriseAuditCategory) Valid() bool {
+	switch e {
+	case EnterpriseAuditCategoryAudit:
+		return true
+	case EnterpriseAuditCategoryAuth:
+		return true
+	case EnterpriseAuditCategoryInference:
+		return true
+	case EnterpriseAuditCategoryLicense:
+		return true
+	case EnterpriseAuditCategoryPolicy:
+		return true
+	case EnterpriseAuditCategoryRBAC:
+		return true
+	case EnterpriseAuditCategorySession:
+		return true
+	case EnterpriseAuditCategorySystem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseAuditExportReportSchema.
+const (
+	EnterpriseAuditExportSchemaV1 EnterpriseAuditExportReportSchema = "lingerx.audit.export/v1"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseAuditExportReportSchema enum.
+func (e EnterpriseAuditExportReportSchema) Valid() bool {
+	switch e {
+	case EnterpriseAuditExportSchemaV1:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseAuditOutcome.
+const (
+	EnterpriseAuditOutcomeDenied  EnterpriseAuditOutcome = "denied"
+	EnterpriseAuditOutcomeFailure EnterpriseAuditOutcome = "failure"
+	EnterpriseAuditOutcomeSuccess EnterpriseAuditOutcome = "success"
+	EnterpriseAuditOutcomeWarning EnterpriseAuditOutcome = "warning"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseAuditOutcome enum.
+func (e EnterpriseAuditOutcome) Valid() bool {
+	switch e {
+	case EnterpriseAuditOutcomeDenied:
+		return true
+	case EnterpriseAuditOutcomeFailure:
+		return true
+	case EnterpriseAuditOutcomeSuccess:
+		return true
+	case EnterpriseAuditOutcomeWarning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseAuditSeverity.
+const (
+	EnterpriseAuditSeverityCritical EnterpriseAuditSeverity = "critical"
+	EnterpriseAuditSeverityHigh     EnterpriseAuditSeverity = "high"
+	EnterpriseAuditSeverityInfo     EnterpriseAuditSeverity = "info"
+	EnterpriseAuditSeverityWarning  EnterpriseAuditSeverity = "warning"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseAuditSeverity enum.
+func (e EnterpriseAuditSeverity) Valid() bool {
+	switch e {
+	case EnterpriseAuditSeverityCritical:
+		return true
+	case EnterpriseAuditSeverityHigh:
+		return true
+	case EnterpriseAuditSeverityInfo:
+		return true
+	case EnterpriseAuditSeverityWarning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseEdition.
+const (
+	EnterpriseEditionAirgapEnterprise EnterpriseEdition = "airgap_enterprise"
+	EnterpriseEditionCommunity        EnterpriseEdition = "community"
+	EnterpriseEditionEnterprise       EnterpriseEdition = "enterprise"
+	EnterpriseEditionTeam             EnterpriseEdition = "team"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseEdition enum.
+func (e EnterpriseEdition) Valid() bool {
+	switch e {
+	case EnterpriseEditionAirgapEnterprise:
+		return true
+	case EnterpriseEditionCommunity:
+		return true
+	case EnterpriseEditionEnterprise:
+		return true
+	case EnterpriseEditionTeam:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseInferenceHealthStatus.
+const (
+	EnterpriseInferenceHealthDegraded  EnterpriseInferenceHealthStatus = "degraded"
+	EnterpriseInferenceHealthHealthy   EnterpriseInferenceHealthStatus = "healthy"
+	EnterpriseInferenceHealthUnhealthy EnterpriseInferenceHealthStatus = "unhealthy"
+	EnterpriseInferenceHealthUnknown   EnterpriseInferenceHealthStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseInferenceHealthStatus enum.
+func (e EnterpriseInferenceHealthStatus) Valid() bool {
+	switch e {
+	case EnterpriseInferenceHealthDegraded:
+		return true
+	case EnterpriseInferenceHealthHealthy:
+		return true
+	case EnterpriseInferenceHealthUnhealthy:
+		return true
+	case EnterpriseInferenceHealthUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseInferenceNodeStatus.
+const (
+	EnterpriseInferenceNodeStatusActive    EnterpriseInferenceNodeStatus = "active"
+	EnterpriseInferenceNodeStatusDisabled  EnterpriseInferenceNodeStatus = "disabled"
+	EnterpriseInferenceNodeStatusDraining  EnterpriseInferenceNodeStatus = "draining"
+	EnterpriseInferenceNodeStatusUnhealthy EnterpriseInferenceNodeStatus = "unhealthy"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseInferenceNodeStatus enum.
+func (e EnterpriseInferenceNodeStatus) Valid() bool {
+	switch e {
+	case EnterpriseInferenceNodeStatusActive:
+		return true
+	case EnterpriseInferenceNodeStatusDisabled:
+		return true
+	case EnterpriseInferenceNodeStatusDraining:
+		return true
+	case EnterpriseInferenceNodeStatusUnhealthy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseInferenceProviderKind.
+const (
+	EnterpriseInferenceProviderCustom           EnterpriseInferenceProviderKind = "custom"
+	EnterpriseInferenceProviderOMLX             EnterpriseInferenceProviderKind = "omlx"
+	EnterpriseInferenceProviderOllama           EnterpriseInferenceProviderKind = "ollama"
+	EnterpriseInferenceProviderOpenAICompatible EnterpriseInferenceProviderKind = "openai_compatible"
+	EnterpriseInferenceProviderSGLang           EnterpriseInferenceProviderKind = "sglang"
+	EnterpriseInferenceProviderVLLM             EnterpriseInferenceProviderKind = "vllm"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseInferenceProviderKind enum.
+func (e EnterpriseInferenceProviderKind) Valid() bool {
+	switch e {
+	case EnterpriseInferenceProviderCustom:
+		return true
+	case EnterpriseInferenceProviderOMLX:
+		return true
+	case EnterpriseInferenceProviderOllama:
+		return true
+	case EnterpriseInferenceProviderOpenAICompatible:
+		return true
+	case EnterpriseInferenceProviderSGLang:
+		return true
+	case EnterpriseInferenceProviderVLLM:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseInferenceQuotaScope.
+const (
+	EnterpriseInferenceQuotaScopeAccount EnterpriseInferenceQuotaScope = "account"
+	EnterpriseInferenceQuotaScopeOrg     EnterpriseInferenceQuotaScope = "org"
+	EnterpriseInferenceQuotaScopeRole    EnterpriseInferenceQuotaScope = "role"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseInferenceQuotaScope enum.
+func (e EnterpriseInferenceQuotaScope) Valid() bool {
+	switch e {
+	case EnterpriseInferenceQuotaScopeAccount:
+		return true
+	case EnterpriseInferenceQuotaScopeOrg:
+		return true
+	case EnterpriseInferenceQuotaScopeRole:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseInvitationStatus.
+const (
+	EnterpriseInvitationStatusAccepted EnterpriseInvitationStatus = "accepted"
+	EnterpriseInvitationStatusExpired  EnterpriseInvitationStatus = "expired"
+	EnterpriseInvitationStatusPending  EnterpriseInvitationStatus = "pending"
+	EnterpriseInvitationStatusRevoked  EnterpriseInvitationStatus = "revoked"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseInvitationStatus enum.
+func (e EnterpriseInvitationStatus) Valid() bool {
+	switch e {
+	case EnterpriseInvitationStatusAccepted:
+		return true
+	case EnterpriseInvitationStatusExpired:
+		return true
+	case EnterpriseInvitationStatusPending:
+		return true
+	case EnterpriseInvitationStatusRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseLicenseEnvelopeEnvelopeVersion.
+const (
+	EnterpriseLicenseEnvelopeVersionV1 EnterpriseLicenseEnvelopeEnvelopeVersion = "lingerx.license/v1"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseLicenseEnvelopeEnvelopeVersion enum.
+func (e EnterpriseLicenseEnvelopeEnvelopeVersion) Valid() bool {
+	switch e {
+	case EnterpriseLicenseEnvelopeVersionV1:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseLicenseState.
+const (
+	EnterpriseLicenseStateActive          EnterpriseLicenseState = "active"
+	EnterpriseLicenseStateExpiredReadOnly EnterpriseLicenseState = "expired_readonly"
+	EnterpriseLicenseStateGrace           EnterpriseLicenseState = "grace"
+	EnterpriseLicenseStateUnlicensed      EnterpriseLicenseState = "unlicensed"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseLicenseState enum.
+func (e EnterpriseLicenseState) Valid() bool {
+	switch e {
+	case EnterpriseLicenseStateActive:
+		return true
+	case EnterpriseLicenseStateExpiredReadOnly:
+		return true
+	case EnterpriseLicenseStateGrace:
+		return true
+	case EnterpriseLicenseStateUnlicensed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseMembershipStatus.
+const (
+	EnterpriseMembershipStatusActive     EnterpriseMembershipStatus = "active"
+	EnterpriseMembershipStatusInvited    EnterpriseMembershipStatus = "invited"
+	EnterpriseMembershipStatusOffboarded EnterpriseMembershipStatus = "offboarded"
+	EnterpriseMembershipStatusSuspended  EnterpriseMembershipStatus = "suspended"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseMembershipStatus enum.
+func (e EnterpriseMembershipStatus) Valid() bool {
+	switch e {
+	case EnterpriseMembershipStatusActive:
+		return true
+	case EnterpriseMembershipStatusInvited:
+		return true
+	case EnterpriseMembershipStatusOffboarded:
+		return true
+	case EnterpriseMembershipStatusSuspended:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseOrganizationStatus.
+const (
+	EnterpriseOrgStatusActive    EnterpriseOrganizationStatus = "active"
+	EnterpriseOrgStatusSuspended EnterpriseOrganizationStatus = "suspended"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseOrganizationStatus enum.
+func (e EnterpriseOrganizationStatus) Valid() bool {
+	switch e {
+	case EnterpriseOrgStatusActive:
+		return true
+	case EnterpriseOrgStatusSuspended:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseRole.
+const (
+	EnterpriseRoleAdmin         EnterpriseRole = "admin"
+	EnterpriseRoleAuditor       EnterpriseRole = "auditor"
+	EnterpriseRoleMember        EnterpriseRole = "member"
+	EnterpriseRoleOwner         EnterpriseRole = "owner"
+	EnterpriseRoleSecurityAdmin EnterpriseRole = "security_admin"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseRole enum.
+func (e EnterpriseRole) Valid() bool {
+	switch e {
+	case EnterpriseRoleAdmin:
+		return true
+	case EnterpriseRoleAuditor:
+		return true
+	case EnterpriseRoleMember:
+		return true
+	case EnterpriseRoleOwner:
+		return true
+	case EnterpriseRoleSecurityAdmin:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EnterpriseSSOProtocol.
+const (
+	EnterpriseSSOProtocolLDAP EnterpriseSSOProtocol = "ldap"
+	EnterpriseSSOProtocolOIDC EnterpriseSSOProtocol = "oidc"
+	EnterpriseSSOProtocolSAML EnterpriseSSOProtocol = "saml"
+)
+
+// Valid indicates whether the value is a known member of the EnterpriseSSOProtocol enum.
+func (e EnterpriseSSOProtocol) Valid() bool {
+	switch e {
+	case EnterpriseSSOProtocolLDAP:
+		return true
+	case EnterpriseSSOProtocolOIDC:
+		return true
+	case EnterpriseSSOProtocolSAML:
 		return true
 	default:
 		return false
@@ -8609,6 +9248,105 @@ func (e QuickAskStatus) Valid() bool {
 	}
 }
 
+// Defines values for RecoveryFileDiffStatus.
+const (
+	RecoveryFileDiffStatusAdded     RecoveryFileDiffStatus = "added"
+	RecoveryFileDiffStatusModified  RecoveryFileDiffStatus = "modified"
+	RecoveryFileDiffStatusRemoved   RecoveryFileDiffStatus = "removed"
+	RecoveryFileDiffStatusUnchanged RecoveryFileDiffStatus = "unchanged"
+)
+
+// Valid indicates whether the value is a known member of the RecoveryFileDiffStatus enum.
+func (e RecoveryFileDiffStatus) Valid() bool {
+	switch e {
+	case RecoveryFileDiffStatusAdded:
+		return true
+	case RecoveryFileDiffStatusModified:
+		return true
+	case RecoveryFileDiffStatusRemoved:
+		return true
+	case RecoveryFileDiffStatusUnchanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RecoverySnapshotScope.
+const (
+	RecoverySnapshotScopeAsset     RecoverySnapshotScope = "asset"
+	RecoverySnapshotScopeWorkspace RecoverySnapshotScope = "workspace"
+)
+
+// Valid indicates whether the value is a known member of the RecoverySnapshotScope enum.
+func (e RecoverySnapshotScope) Valid() bool {
+	switch e {
+	case RecoverySnapshotScopeAsset:
+		return true
+	case RecoverySnapshotScopeWorkspace:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RecoverySnapshotTrigger.
+const (
+	RecoverySnapshotTriggerManual            RecoverySnapshotTrigger = "manual"
+	RecoverySnapshotTriggerNightlyDreaming   RecoverySnapshotTrigger = "nightly_dreaming"
+	RecoverySnapshotTriggerPreAgentArchive   RecoverySnapshotTrigger = "pre_agent_archive"
+	RecoverySnapshotTriggerPreAgentDelete    RecoverySnapshotTrigger = "pre_agent_delete"
+	RecoverySnapshotTriggerPreAgentImport    RecoverySnapshotTrigger = "pre_agent_import"
+	RecoverySnapshotTriggerPreLookAroundEdit RecoverySnapshotTrigger = "pre_look_around_edit"
+	RecoverySnapshotTriggerPreMcpEdit        RecoverySnapshotTrigger = "pre_mcp_edit"
+	RecoverySnapshotTriggerPreMemoryEdit     RecoverySnapshotTrigger = "pre_memory_edit"
+	RecoverySnapshotTriggerPreMirrorApply    RecoverySnapshotTrigger = "pre_mirror_apply"
+	RecoverySnapshotTriggerPreProfileEdit    RecoverySnapshotTrigger = "pre_profile_edit"
+	RecoverySnapshotTriggerPreRollback       RecoverySnapshotTrigger = "pre_rollback"
+	RecoverySnapshotTriggerPreRoutinesEdit   RecoverySnapshotTrigger = "pre_routines_edit"
+	RecoverySnapshotTriggerPreRulesEdit      RecoverySnapshotTrigger = "pre_rules_edit"
+	RecoverySnapshotTriggerPreSkillChange    RecoverySnapshotTrigger = "pre_skill_change"
+	RecoverySnapshotTriggerPreSoulEdit       RecoverySnapshotTrigger = "pre_soul_edit"
+)
+
+// Valid indicates whether the value is a known member of the RecoverySnapshotTrigger enum.
+func (e RecoverySnapshotTrigger) Valid() bool {
+	switch e {
+	case RecoverySnapshotTriggerManual:
+		return true
+	case RecoverySnapshotTriggerNightlyDreaming:
+		return true
+	case RecoverySnapshotTriggerPreAgentArchive:
+		return true
+	case RecoverySnapshotTriggerPreAgentDelete:
+		return true
+	case RecoverySnapshotTriggerPreAgentImport:
+		return true
+	case RecoverySnapshotTriggerPreLookAroundEdit:
+		return true
+	case RecoverySnapshotTriggerPreMcpEdit:
+		return true
+	case RecoverySnapshotTriggerPreMemoryEdit:
+		return true
+	case RecoverySnapshotTriggerPreMirrorApply:
+		return true
+	case RecoverySnapshotTriggerPreProfileEdit:
+		return true
+	case RecoverySnapshotTriggerPreRollback:
+		return true
+	case RecoverySnapshotTriggerPreRoutinesEdit:
+		return true
+	case RecoverySnapshotTriggerPreRulesEdit:
+		return true
+	case RecoverySnapshotTriggerPreSkillChange:
+		return true
+	case RecoverySnapshotTriggerPreSoulEdit:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ReferenceSegmentTargetType.
 const (
 	ReferenceSegmentTargetTypeAgent ReferenceSegmentTargetType = "agent"
@@ -8621,6 +9359,30 @@ func (e ReferenceSegmentTargetType) Valid() bool {
 	case ReferenceSegmentTargetTypeAgent:
 		return true
 	case ReferenceSegmentTargetTypeUser:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ResolveCompanionSyncConflictRequestResolution.
+const (
+	CompanionConflictResolutionDismiss    ResolveCompanionSyncConflictRequestResolution = "dismiss"
+	CompanionConflictResolutionKeepLocal  ResolveCompanionSyncConflictRequestResolution = "keep_local"
+	CompanionConflictResolutionKeepMerged ResolveCompanionSyncConflictRequestResolution = "keep_merged"
+	CompanionConflictResolutionKeepRemote ResolveCompanionSyncConflictRequestResolution = "keep_remote"
+)
+
+// Valid indicates whether the value is a known member of the ResolveCompanionSyncConflictRequestResolution enum.
+func (e ResolveCompanionSyncConflictRequestResolution) Valid() bool {
+	switch e {
+	case CompanionConflictResolutionDismiss:
+		return true
+	case CompanionConflictResolutionKeepLocal:
+		return true
+	case CompanionConflictResolutionKeepMerged:
+		return true
+	case CompanionConflictResolutionKeepRemote:
 		return true
 	default:
 		return false
@@ -10607,6 +11369,114 @@ func (e UrlPreviewFramingFraming) Valid() bool {
 	}
 }
 
+// Defines values for VaultMirrorAssetKind.
+const (
+	VaultMirrorAssetKindAgentConnectors VaultMirrorAssetKind = "agent_connectors"
+	VaultMirrorAssetKindAgentJournal    VaultMirrorAssetKind = "agent_journal"
+	VaultMirrorAssetKindAgentLookAround VaultMirrorAssetKind = "agent_look_around"
+	VaultMirrorAssetKindAgentMcps       VaultMirrorAssetKind = "agent_mcps"
+	VaultMirrorAssetKindAgentMemory     VaultMirrorAssetKind = "agent_memory"
+	VaultMirrorAssetKindAgentRoutines   VaultMirrorAssetKind = "agent_routines"
+	VaultMirrorAssetKindAgentSession    VaultMirrorAssetKind = "agent_session"
+	VaultMirrorAssetKindAgentSkillFile  VaultMirrorAssetKind = "agent_skill_file"
+	VaultMirrorAssetKindAgentSoul       VaultMirrorAssetKind = "agent_soul"
+	VaultMirrorAssetKindAgentSummary    VaultMirrorAssetKind = "agent_summary"
+	VaultMirrorAssetKindManifest        VaultMirrorAssetKind = "manifest"
+	VaultMirrorAssetKindReadme          VaultMirrorAssetKind = "readme"
+	VaultMirrorAssetKindRules           VaultMirrorAssetKind = "rules"
+	VaultMirrorAssetKindUserProfile     VaultMirrorAssetKind = "user_profile"
+)
+
+// Valid indicates whether the value is a known member of the VaultMirrorAssetKind enum.
+func (e VaultMirrorAssetKind) Valid() bool {
+	switch e {
+	case VaultMirrorAssetKindAgentConnectors:
+		return true
+	case VaultMirrorAssetKindAgentJournal:
+		return true
+	case VaultMirrorAssetKindAgentLookAround:
+		return true
+	case VaultMirrorAssetKindAgentMcps:
+		return true
+	case VaultMirrorAssetKindAgentMemory:
+		return true
+	case VaultMirrorAssetKindAgentRoutines:
+		return true
+	case VaultMirrorAssetKindAgentSession:
+		return true
+	case VaultMirrorAssetKindAgentSkillFile:
+		return true
+	case VaultMirrorAssetKindAgentSoul:
+		return true
+	case VaultMirrorAssetKindAgentSummary:
+		return true
+	case VaultMirrorAssetKindManifest:
+		return true
+	case VaultMirrorAssetKindReadme:
+		return true
+	case VaultMirrorAssetKindRules:
+		return true
+	case VaultMirrorAssetKindUserProfile:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VaultMirrorDiffLineKind.
+const (
+	VaultMirrorDiffLineKindAdded   VaultMirrorDiffLineKind = "added"
+	VaultMirrorDiffLineKindContext VaultMirrorDiffLineKind = "context"
+	VaultMirrorDiffLineKindRemoved VaultMirrorDiffLineKind = "removed"
+)
+
+// Valid indicates whether the value is a known member of the VaultMirrorDiffLineKind enum.
+func (e VaultMirrorDiffLineKind) Valid() bool {
+	switch e {
+	case VaultMirrorDiffLineKindAdded:
+		return true
+	case VaultMirrorDiffLineKindContext:
+		return true
+	case VaultMirrorDiffLineKindRemoved:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VaultMirrorFileSyncStatus.
+const (
+	VaultMirrorFileSyncStatusConflict          VaultMirrorFileSyncStatus = "conflict"
+	VaultMirrorFileSyncStatusLocalModified     VaultMirrorFileSyncStatus = "local_modified"
+	VaultMirrorFileSyncStatusMissingOnDisk     VaultMirrorFileSyncStatus = "missing_on_disk"
+	VaultMirrorFileSyncStatusOrphanedLocalEdit VaultMirrorFileSyncStatus = "orphaned_local_edit"
+	VaultMirrorFileSyncStatusReadOnlyModified  VaultMirrorFileSyncStatus = "read_only_modified"
+	VaultMirrorFileSyncStatusRedactedReadonly  VaultMirrorFileSyncStatus = "redacted_readonly"
+	VaultMirrorFileSyncStatusSynced            VaultMirrorFileSyncStatus = "synced"
+)
+
+// Valid indicates whether the value is a known member of the VaultMirrorFileSyncStatus enum.
+func (e VaultMirrorFileSyncStatus) Valid() bool {
+	switch e {
+	case VaultMirrorFileSyncStatusConflict:
+		return true
+	case VaultMirrorFileSyncStatusLocalModified:
+		return true
+	case VaultMirrorFileSyncStatusMissingOnDisk:
+		return true
+	case VaultMirrorFileSyncStatusOrphanedLocalEdit:
+		return true
+	case VaultMirrorFileSyncStatusReadOnlyModified:
+		return true
+	case VaultMirrorFileSyncStatusRedactedReadonly:
+		return true
+	case VaultMirrorFileSyncStatusSynced:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for VoiceCaptureTranscriptRecoveryStatus.
 const (
 	VoiceCaptureTranscriptRecoveryStatusFailed    VoiceCaptureTranscriptRecoveryStatus = "failed"
@@ -11969,6 +12839,24 @@ func (e ListAgentLookAroundSuggestionsParamsStatus) Valid() bool {
 	case ListAgentLookAroundSuggestionsParamsStatusPromoted:
 		return true
 	case ListAgentLookAroundSuggestionsParamsStatusSnoozed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ListCompanionSyncConflictsParamsStatus.
+const (
+	CompanionConflictFilterAll  ListCompanionSyncConflictsParamsStatus = "all"
+	CompanionConflictFilterOpen ListCompanionSyncConflictsParamsStatus = "open"
+)
+
+// Valid indicates whether the value is a known member of the ListCompanionSyncConflictsParamsStatus enum.
+func (e ListCompanionSyncConflictsParamsStatus) Valid() bool {
+	switch e {
+	case CompanionConflictFilterAll:
+		return true
+	case CompanionConflictFilterOpen:
 		return true
 	default:
 		return false
@@ -14149,6 +15037,271 @@ type CommuteBriefing struct {
 	Seconds int `json:"seconds"`
 }
 
+// CompanionAuthRequest defines model for CompanionAuthRequest.
+type CompanionAuthRequest struct {
+	Action   CompanionAuthRequestAction `json:"action"`
+	Email    string                     `json:"email"`
+	Password string                     `json:"password"`
+}
+
+// CompanionAuthRequestAction defines model for CompanionAuthRequest.Action.
+type CompanionAuthRequestAction string
+
+// CompanionEntitlementPlan defines model for CompanionEntitlementPlan.
+type CompanionEntitlementPlan string
+
+// CompanionEntitlementQuotas defines model for CompanionEntitlementQuotas.
+type CompanionEntitlementQuotas struct {
+	MaxDevices            int   `json:"max_devices"`
+	MaxGardens            int   `json:"max_gardens"`
+	SnapshotRetentionDays int   `json:"snapshot_retention_days"`
+	SyncStorageBytes      int64 `json:"sync_storage_bytes"`
+}
+
+// CompanionEntitlementResponse defines model for CompanionEntitlementResponse.
+type CompanionEntitlementResponse struct {
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt *Timestamp `json:"expires_at,omitempty"`
+	Features  []string   `json:"features"`
+
+	// GraceUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	GraceUntil *Timestamp `json:"grace_until,omitempty"`
+	KeyId      *string    `json:"key_id,omitempty"`
+
+	// LocalFeaturesFree Always true. Local core features, LAN/Tailscale pairing, local export/import, and local static Garden export are permanently free.
+	LocalFeaturesFree bool                       `json:"local_features_free"`
+	Plan              CompanionEntitlementPlan   `json:"plan"`
+	Quotas            CompanionEntitlementQuotas `json:"quotas"`
+
+	// State Offline Ed25519 entitlement lifecycle state.
+	State CompanionEntitlementState `json:"state"`
+}
+
+// CompanionEntitlementState Offline Ed25519 entitlement lifecycle state.
+type CompanionEntitlementState string
+
+// CompanionGardenCustomDomainRequest defines model for CompanionGardenCustomDomainRequest.
+type CompanionGardenCustomDomainRequest struct {
+	Domain string `json:"domain"`
+	Verify *bool  `json:"verify,omitempty"`
+}
+
+// CompanionGardenCustomDomainResponse defines model for CompanionGardenCustomDomainResponse.
+type CompanionGardenCustomDomainResponse struct {
+	CnameTarget       string                                    `json:"cname_target"`
+	Domain            string                                    `json:"domain"`
+	Slug              string                                    `json:"slug"`
+	Status            CompanionGardenCustomDomainResponseStatus `json:"status"`
+	VerificationToken string                                    `json:"verification_token"`
+}
+
+// CompanionGardenCustomDomainResponseStatus defines model for CompanionGardenCustomDomainResponse.Status.
+type CompanionGardenCustomDomainResponseStatus string
+
+// CompanionGardenDeployment defines model for CompanionGardenDeployment.
+type CompanionGardenDeployment struct {
+	BundleSha256       string                                      `json:"bundle_sha256"`
+	CustomDomain       string                                      `json:"custom_domain"`
+	CustomDomainStatus CompanionGardenDeploymentCustomDomainStatus `json:"custom_domain_status"`
+	PageCount          int                                         `json:"page_count"`
+	PublicUrl          string                                      `json:"public_url"`
+
+	// PublishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PublishedAt Timestamp                       `json:"published_at"`
+	Slug        string                          `json:"slug"`
+	Status      CompanionGardenDeploymentStatus `json:"status"`
+	Title       string                          `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt         Timestamp `json:"updated_at"`
+	VerificationToken string    `json:"verification_token"`
+}
+
+// CompanionGardenDeploymentCustomDomainStatus defines model for CompanionGardenDeployment.CustomDomainStatus.
+type CompanionGardenDeploymentCustomDomainStatus string
+
+// CompanionGardenDeploymentStatus defines model for CompanionGardenDeployment.Status.
+type CompanionGardenDeploymentStatus string
+
+// CompanionGardenListResponse defines model for CompanionGardenListResponse.
+type CompanionGardenListResponse struct {
+	Items []CompanionGardenDeployment `json:"items"`
+}
+
+// CompanionGardenPublishedFile defines model for CompanionGardenPublishedFile.
+type CompanionGardenPublishedFile struct {
+	// ContentBase64 Populated for local_only static exports so the client can save the bundle offline.
+	ContentBase64 *string `json:"content_base64,omitempty"`
+	ContentType   string  `json:"content_type"`
+	Path          string  `json:"path"`
+	Sha256        string  `json:"sha256"`
+}
+
+// CompanionMode Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+type CompanionMode string
+
+// CompanionRecoveryPhraseRequest defines model for CompanionRecoveryPhraseRequest.
+type CompanionRecoveryPhraseRequest struct {
+	Action CompanionRecoveryPhraseRequestAction `json:"action"`
+
+	// Mnemonic 24-word BIP-39 English recovery phrase required when action is unlock.
+	Mnemonic *string `json:"mnemonic,omitempty"`
+}
+
+// CompanionRecoveryPhraseRequestAction defines model for CompanionRecoveryPhraseRequest.Action.
+type CompanionRecoveryPhraseRequestAction string
+
+// CompanionRecoveryPhraseResponse defines model for CompanionRecoveryPhraseResponse.
+type CompanionRecoveryPhraseResponse struct {
+	// Mnemonic Returned once only when action is generate so the Human can back up their 24-word phrase offline.
+	Mnemonic  *string `json:"mnemonic,omitempty"`
+	Unlocked  bool    `json:"unlocked"`
+	VaultId   string  `json:"vault_id"`
+	VerifyTag string  `json:"verify_tag"`
+}
+
+// CompanionRelayStatusResponse defines model for CompanionRelayStatusResponse.
+type CompanionRelayStatusResponse struct {
+	AirGapped          bool     `json:"air_gapped"`
+	Connected          bool     `json:"connected"`
+	Enabled            bool     `json:"enabled"`
+	LanAddresses       []string `json:"lan_addresses"`
+	RelayUrl           string   `json:"relay_url"`
+	SpkiPins           []string `json:"spki_pins"`
+	StaticPublicKey    string   `json:"static_public_key"`
+	TailscaleAddresses []string `json:"tailscale_addresses"`
+}
+
+// CompanionRollbackResponse defines model for CompanionRollbackResponse.
+type CompanionRollbackResponse struct {
+	NewCommitId           string `json:"new_commit_id"`
+	PreRollbackSnapshotId string `json:"pre_rollback_snapshot_id"`
+	RestoredFiles         int    `json:"restored_files"`
+	RestoredSnapshotId    string `json:"restored_snapshot_id"`
+
+	// RolledBackAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RolledBackAt Timestamp `json:"rolled_back_at"`
+}
+
+// CompanionSecretBlockedResponse defines model for CompanionSecretBlockedResponse.
+type CompanionSecretBlockedResponse struct {
+	Code     CompanionSecretBlockedResponseCode `json:"code"`
+	Findings []CompanionSecretFinding           `json:"findings"`
+	Message  string                             `json:"message"`
+}
+
+// CompanionSecretBlockedResponseCode defines model for CompanionSecretBlockedResponse.Code.
+type CompanionSecretBlockedResponseCode string
+
+// CompanionSecretFinding defines model for CompanionSecretFinding.
+type CompanionSecretFinding struct {
+	Column         int    `json:"column"`
+	File           string `json:"file"`
+	Line           int    `json:"line"`
+	MaskedLocation string `json:"masked_location"`
+	Rule           string `json:"rule"`
+	Severity       string `json:"severity"`
+}
+
+// CompanionSnapshotListResponse defines model for CompanionSnapshotListResponse.
+type CompanionSnapshotListResponse struct {
+	Items []CompanionSnapshotSummary `json:"items"`
+}
+
+// CompanionSnapshotSummary defines model for CompanionSnapshotSummary.
+type CompanionSnapshotSummary struct {
+	CommitId string `json:"commit_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt      Timestamp                      `json:"created_at"`
+	DeviceId       string                         `json:"device_id"`
+	FileCount      int                            `json:"file_count"`
+	Id             string                         `json:"id"`
+	Kind           CompanionSnapshotSummaryKind   `json:"kind"`
+	ServerSeq      int64                          `json:"server_seq"`
+	Source         CompanionSnapshotSummarySource `json:"source"`
+	Summary        string                         `json:"summary"`
+	TargetCommitId *string                        `json:"target_commit_id,omitempty"`
+	TotalBytes     int64                          `json:"total_bytes"`
+}
+
+// CompanionSnapshotSummaryKind defines model for CompanionSnapshotSummary.Kind.
+type CompanionSnapshotSummaryKind string
+
+// CompanionSnapshotSummarySource defines model for CompanionSnapshotSummary.Source.
+type CompanionSnapshotSummarySource string
+
+// CompanionStatusResponse defines model for CompanionStatusResponse.
+type CompanionStatusResponse struct {
+	AirGapped                  bool                         `json:"air_gapped"`
+	AirGappedByEnv             bool                         `json:"air_gapped_by_env"`
+	Authenticated              bool                         `json:"authenticated"`
+	Configured                 bool                         `json:"configured"`
+	CustomEntitlementPublicKey string                       `json:"custom_entitlement_public_key"`
+	DeviceId                   string                       `json:"device_id"`
+	DeviceName                 string                       `json:"device_name"`
+	EndpointUrl                string                       `json:"endpoint_url"`
+	Entitlement                CompanionEntitlementResponse `json:"entitlement"`
+	Gardens                    []CompanionGardenDeployment  `json:"gardens"`
+	LastHeadCommitId           string                       `json:"last_head_commit_id"`
+	LastServerSeq              int64                        `json:"last_server_seq"`
+	LastSyncError              string                       `json:"last_sync_error"`
+
+	// LastSyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSyncedAt *Timestamp `json:"last_synced_at,omitempty"`
+
+	// Mode Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+	Mode              CompanionMode                `json:"mode"`
+	OpenConflictCount int                          `json:"open_conflict_count"`
+	Relay             CompanionRelayStatusResponse `json:"relay"`
+	RelayEnabled      bool                         `json:"relay_enabled"`
+	SyncEnabled       bool                         `json:"sync_enabled"`
+	VaultId           string                       `json:"vault_id"`
+	VaultUnlocked     bool                         `json:"vault_unlocked"`
+}
+
+// CompanionSyncConflict defines model for CompanionSyncConflict.
+type CompanionSyncConflict struct {
+	ConflictPath string `json:"conflict_path"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id             Id     `json:"id"`
+	LocalCommitId  string `json:"local_commit_id"`
+	LocalContent   string `json:"local_content"`
+	RemoteCommitId string `json:"remote_commit_id"`
+	RemoteContent  string `json:"remote_content"`
+	RemoteDeviceId string `json:"remote_device_id"`
+
+	// ResolvedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ResolvedAt *Timestamp                  `json:"resolved_at,omitempty"`
+	SourcePath string                      `json:"source_path"`
+	Status     CompanionSyncConflictStatus `json:"status"`
+}
+
+// CompanionSyncConflictStatus defines model for CompanionSyncConflict.Status.
+type CompanionSyncConflictStatus string
+
+// CompanionSyncConflictListResponse defines model for CompanionSyncConflictListResponse.
+type CompanionSyncConflictListResponse struct {
+	Items []CompanionSyncConflict `json:"items"`
+}
+
+// CompanionSyncResponse defines model for CompanionSyncResponse.
+type CompanionSyncResponse struct {
+	CommitId         string `json:"commit_id"`
+	ConflictsCreated int    `json:"conflicts_created"`
+	ReusedBlobs      int    `json:"reused_blobs"`
+	ServerSeq        int64  `json:"server_seq"`
+
+	// SyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	SyncedAt      Timestamp `json:"synced_at"`
+	SyncedFiles   int       `json:"synced_files"`
+	UploadedBlobs int       `json:"uploaded_blobs"`
+}
+
 // CompleteExternalConnectionAuthorizationRequest defines model for CompleteExternalConnectionAuthorizationRequest.
 type CompleteExternalConnectionAuthorizationRequest struct {
 	// ConnectedAccountId The connected account the Composio callback named, when it named one.
@@ -14351,6 +15504,77 @@ type ContextDocumentUploadRequest struct {
 
 // CreatableAgentType Agent type selectable through Human-facing Agent creation APIs. AnotherMe Agents are provisioned by TeamHub for their Human, never created through these APIs.
 type CreatableAgentType string
+
+// CreateEnterpriseInferenceNodeRequest defines model for CreateEnterpriseInferenceNodeRequest.
+type CreateEnterpriseInferenceNodeRequest struct {
+	ApiKey         *string                         `json:"api_key,omitempty"`
+	EndpointUrl    string                          `json:"endpoint_url"`
+	HardwareInfo   *map[string]interface{}         `json:"hardware_info,omitempty"`
+	MaxConcurrency *int                            `json:"max_concurrency,omitempty"`
+	Models         *[]string                       `json:"models,omitempty"`
+	Name           string                          `json:"name"`
+	ProviderKind   EnterpriseInferenceProviderKind `json:"provider_kind"`
+	Status         *EnterpriseInferenceNodeStatus  `json:"status,omitempty"`
+	Weight         *int                            `json:"weight,omitempty"`
+}
+
+// CreateEnterpriseInferenceTokenRequest defines model for CreateEnterpriseInferenceTokenRequest.
+type CreateEnterpriseInferenceTokenRequest struct {
+	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AccountId     *Id       `json:"account_id,omitempty"`
+	AllowedModels *[]string `json:"allowed_models,omitempty"`
+	ExpiresInDays *int      `json:"expires_in_days,omitempty"`
+	Label         string    `json:"label"`
+}
+
+// CreateEnterpriseInferenceTokenResponse defines model for CreateEnterpriseInferenceTokenResponse.
+type CreateEnterpriseInferenceTokenResponse struct {
+	// RawToken Plaintext inference pool bearer token returned only once on creation.
+	RawToken string                   `json:"raw_token"`
+	Token    EnterpriseInferenceToken `json:"token"`
+}
+
+// CreateEnterpriseMemberInvitationRequest defines model for CreateEnterpriseMemberInvitationRequest.
+type CreateEnterpriseMemberInvitationRequest struct {
+	Email openapi_types.Email `json:"email"`
+
+	// Role Organization RBAC role assigned to a Human Account.
+	Role     EnterpriseRole `json:"role"`
+	TtlHours *int           `json:"ttl_hours,omitempty"`
+}
+
+// CreateEnterpriseMemberInvitationResponse defines model for CreateEnterpriseMemberInvitationResponse.
+type CreateEnterpriseMemberInvitationResponse struct {
+	Invitation EnterpriseMemberInvitation `json:"invitation"`
+
+	// InviteToken One-time invitation secret returned only on creation.
+	InviteToken string `json:"invite_token"`
+}
+
+// CreateEnterpriseSSOProviderRequest defines model for CreateEnterpriseSSOProviderRequest.
+type CreateEnterpriseSSOProviderRequest struct {
+	AllowedEmailDomains   *[]string `json:"allowed_email_domains,omitempty"`
+	AuthorizationEndpoint *string   `json:"authorization_endpoint,omitempty"`
+	ClientId              *string   `json:"client_id,omitempty"`
+	ClientSecret          *string   `json:"client_secret,omitempty"`
+
+	// DefaultRole Organization RBAC role assigned to a Human Account.
+	DefaultRole            *EnterpriseRole            `json:"default_role,omitempty"`
+	DisplayName            string                     `json:"display_name"`
+	Enabled                *bool                      `json:"enabled,omitempty"`
+	EnforceSsoOnly         *bool                      `json:"enforce_sso_only,omitempty"`
+	ExtraConfig            *map[string]interface{}    `json:"extra_config,omitempty"`
+	IssuerUrl              *string                    `json:"issuer_url,omitempty"`
+	JitProvisioningEnabled *bool                      `json:"jit_provisioning_enabled,omitempty"`
+	JwksUri                *string                    `json:"jwks_uri,omitempty"`
+	Protocol               EnterpriseSSOProtocol      `json:"protocol"`
+	RoleClaimName          *string                    `json:"role_claim_name,omitempty"`
+	RoleMapping            *map[string]EnterpriseRole `json:"role_mapping,omitempty"`
+	Scopes                 *[]string                  `json:"scopes,omitempty"`
+	Slug                   string                     `json:"slug"`
+	TokenEndpoint          *string                    `json:"token_endpoint,omitempty"`
+	UserinfoEndpoint       *string                    `json:"userinfo_endpoint,omitempty"`
+}
 
 // CreateExternalConnectionReauthorizationRequest defines model for CreateExternalConnectionReauthorizationRequest.
 type CreateExternalConnectionReauthorizationRequest struct {
@@ -15524,6 +16748,509 @@ type EmailChangeResponse struct {
 	Email string `json:"email"`
 }
 
+// EnterpriseAuditCategory defines model for EnterpriseAuditCategory.
+type EnterpriseAuditCategory string
+
+// EnterpriseAuditEvent defines model for EnterpriseAuditEvent.
+type EnterpriseAuditEvent struct {
+	Action         string                  `json:"action"`
+	ActorAccountId *string                 `json:"actor_account_id,omitempty"`
+	ActorActorId   *string                 `json:"actor_actor_id,omitempty"`
+	ActorEmail     *string                 `json:"actor_email,omitempty"`
+	ActorRole      *string                 `json:"actor_role,omitempty"`
+	Category       EnterpriseAuditCategory `json:"category"`
+	ChainSeq       int64                   `json:"chain_seq"`
+	ClientIp       *string                 `json:"client_ip,omitempty"`
+	EventHash      string                  `json:"event_hash"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id       Id                      `json:"id"`
+	Metadata *map[string]interface{} `json:"metadata,omitempty"`
+
+	// OccurredAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OccurredAt Timestamp `json:"occurred_at"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId      Id                      `json:"org_id"`
+	Outcome    EnterpriseAuditOutcome  `json:"outcome"`
+	PrevHash   string                  `json:"prev_hash"`
+	RequestId  *string                 `json:"request_id,omitempty"`
+	Severity   EnterpriseAuditSeverity `json:"severity"`
+	TargetId   *string                 `json:"target_id,omitempty"`
+	TargetType *string                 `json:"target_type,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId  Id      `json:"tenant_id"`
+	UserAgent *string `json:"user_agent,omitempty"`
+}
+
+// EnterpriseAuditEventListResponse defines model for EnterpriseAuditEventListResponse.
+type EnterpriseAuditEventListResponse struct {
+	Events        []EnterpriseAuditEvent `json:"events"`
+	HasMore       bool                   `json:"has_more"`
+	NextBeforeSeq *int64                 `json:"next_before_seq,omitempty"`
+}
+
+// EnterpriseAuditExportReport defines model for EnterpriseAuditExportReport.
+type EnterpriseAuditExportReport struct {
+	EventCount int                    `json:"event_count"`
+	Events     []EnterpriseAuditEvent `json:"events"`
+
+	// ExportedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExportedAt    Timestamp `json:"exported_at"`
+	FromSeq       int64     `json:"from_seq"`
+	HeadEventHash string    `json:"head_event_hash"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId         Id                                `json:"org_id"`
+	ReportSha256  string                            `json:"report_sha256"`
+	Schema        EnterpriseAuditExportReportSchema `json:"schema"`
+	StartPrevHash string                            `json:"start_prev_hash"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id    `json:"tenant_id"`
+	ToSeq    int64 `json:"to_seq"`
+}
+
+// EnterpriseAuditExportReportSchema defines model for EnterpriseAuditExportReport.Schema.
+type EnterpriseAuditExportReportSchema string
+
+// EnterpriseAuditOutcome defines model for EnterpriseAuditOutcome.
+type EnterpriseAuditOutcome string
+
+// EnterpriseAuditSeverity defines model for EnterpriseAuditSeverity.
+type EnterpriseAuditSeverity string
+
+// EnterpriseEdition Licensed product tier for an on-premises enterprise deployment.
+type EnterpriseEdition string
+
+// EnterpriseInferenceHealthStatus defines model for EnterpriseInferenceHealthStatus.
+type EnterpriseInferenceHealthStatus string
+
+// EnterpriseInferenceNode defines model for EnterpriseInferenceNode.
+type EnterpriseInferenceNode struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp                       `json:"created_at"`
+	EndpointUrl  string                          `json:"endpoint_url"`
+	HardwareInfo map[string]interface{}          `json:"hardware_info"`
+	HasApiKey    bool                            `json:"has_api_key"`
+	HealthStatus EnterpriseInferenceHealthStatus `json:"health_status"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id        Id     `json:"id"`
+	LastError string `json:"last_error"`
+
+	// LastHealthCheckAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastHealthCheckAt *Timestamp `json:"last_health_check_at,omitempty"`
+	LastLatencyMs     *int       `json:"last_latency_ms,omitempty"`
+	MaxConcurrency    int        `json:"max_concurrency"`
+	Models            []string   `json:"models"`
+	Name              string     `json:"name"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId        Id                              `json:"org_id"`
+	ProviderKind EnterpriseInferenceProviderKind `json:"provider_kind"`
+	Status       EnterpriseInferenceNodeStatus   `json:"status"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+	Weight    int       `json:"weight"`
+}
+
+// EnterpriseInferenceNodeListResponse defines model for EnterpriseInferenceNodeListResponse.
+type EnterpriseInferenceNodeListResponse struct {
+	MaxInferenceNodes int                       `json:"max_inference_nodes"`
+	Nodes             []EnterpriseInferenceNode `json:"nodes"`
+}
+
+// EnterpriseInferenceNodeStatus defines model for EnterpriseInferenceNodeStatus.
+type EnterpriseInferenceNodeStatus string
+
+// EnterpriseInferenceProviderKind defines model for EnterpriseInferenceProviderKind.
+type EnterpriseInferenceProviderKind string
+
+// EnterpriseInferenceQuota defines model for EnterpriseInferenceQuota.
+type EnterpriseInferenceQuota struct {
+	AllowedModels []string `json:"allowed_models"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt         Timestamp `json:"created_at"`
+	DailyRequestLimit int       `json:"daily_request_limit"`
+	DailyTokenLimit   int64     `json:"daily_token_limit"`
+	Enabled           bool      `json:"enabled"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                    Id    `json:"id"`
+	MaxConcurrentRequests int   `json:"max_concurrent_requests"`
+	MonthlyTokenLimit     int64 `json:"monthly_token_limit"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId     Id                            `json:"org_id"`
+	ScopeId   string                        `json:"scope_id"`
+	ScopeType EnterpriseInferenceQuotaScope `json:"scope_type"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// EnterpriseInferenceQuotaListResponse defines model for EnterpriseInferenceQuotaListResponse.
+type EnterpriseInferenceQuotaListResponse struct {
+	Quotas []EnterpriseInferenceQuota `json:"quotas"`
+}
+
+// EnterpriseInferenceQuotaScope defines model for EnterpriseInferenceQuotaScope.
+type EnterpriseInferenceQuotaScope string
+
+// EnterpriseInferenceToken defines model for EnterpriseInferenceToken.
+type EnterpriseInferenceToken struct {
+	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AccountId     Id       `json:"account_id"`
+	AllowedModels []string `json:"allowed_models"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt *Timestamp `json:"expires_at,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id    Id     `json:"id"`
+	Label string `json:"label"`
+
+	// LastUsedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastUsedAt *Timestamp `json:"last_used_at,omitempty"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId Id `json:"org_id"`
+
+	// RevokedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RevokedAt     *Timestamp `json:"revoked_at,omitempty"`
+	RevokedReason *string    `json:"revoked_reason,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId    Id     `json:"tenant_id"`
+	TokenPrefix string `json:"token_prefix"`
+}
+
+// EnterpriseInferenceTokenListResponse defines model for EnterpriseInferenceTokenListResponse.
+type EnterpriseInferenceTokenListResponse struct {
+	Tokens []EnterpriseInferenceToken `json:"tokens"`
+}
+
+// EnterpriseInferenceUsageDailyRecord defines model for EnterpriseInferenceUsageDailyRecord.
+type EnterpriseInferenceUsageDailyRecord struct {
+	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AccountId        Id     `json:"account_id"`
+	CompletionTokens int64  `json:"completion_tokens"`
+	ErrorCount       int64  `json:"error_count"`
+	Model            string `json:"model"`
+	NodeId           string `json:"node_id"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId        Id    `json:"org_id"`
+	PromptTokens int64 `json:"prompt_tokens"`
+	RequestCount int64 `json:"request_count"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId       Id    `json:"tenant_id"`
+	TotalLatencyMs int64 `json:"total_latency_ms"`
+	TotalTokens    int64 `json:"total_tokens"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+	UsageDate string    `json:"usage_date"`
+}
+
+// EnterpriseInferenceUsageResponse defines model for EnterpriseInferenceUsageResponse.
+type EnterpriseInferenceUsageResponse struct {
+	Records []EnterpriseInferenceUsageDailyRecord `json:"records"`
+}
+
+// EnterpriseInvitationStatus defines model for EnterpriseInvitationStatus.
+type EnterpriseInvitationStatus string
+
+// EnterpriseLicenseDecision defines model for EnterpriseLicenseDecision.
+type EnterpriseLicenseDecision struct {
+	AllowAdminWrite       bool    `json:"allow_admin_write"`
+	AllowAuditExport      bool    `json:"allow_audit_export"`
+	AllowHistoricalRead   bool    `json:"allow_historical_read"`
+	AllowLicenseInstall   bool    `json:"allow_license_install"`
+	AllowSharedInference  bool    `json:"allow_shared_inference"`
+	ClockRollbackDetected bool    `json:"clock_rollback_detected"`
+	ClockRollbackSeconds  int64   `json:"clock_rollback_seconds"`
+	CustomerName          *string `json:"customer_name,omitempty"`
+	CustomerOrgId         *string `json:"customer_org_id,omitempty"`
+
+	// Edition Licensed product tier for an on-premises enterprise deployment.
+	Edition                    EnterpriseEdition        `json:"edition"`
+	EffectiveMaxInferenceNodes int                      `json:"effective_max_inference_nodes"`
+	EffectiveModules           EnterpriseLicenseModules `json:"effective_modules"`
+	EffectiveSeatCap           int                      `json:"effective_seat_cap"`
+	EnforceSecurityPolicyLock  bool                     `json:"enforce_security_policy_lock"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt          *Timestamp `json:"expires_at,omitempty"`
+	GraceDaysRemaining int        `json:"grace_days_remaining"`
+
+	// GraceEndsAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GraceEndsAt *Timestamp `json:"grace_ends_at,omitempty"`
+	KeyId       *string    `json:"key_id,omitempty"`
+	LicenseId   *string    `json:"license_id,omitempty"`
+
+	// NextHighWaterMark UTC timestamp in RFC 3339 format with an explicit offset.
+	NextHighWaterMark Timestamp `json:"next_high_water_mark"`
+
+	// NotBefore UTC timestamp in RFC 3339 format with an explicit offset.
+	NotBefore *Timestamp `json:"not_before,omitempty"`
+
+	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ObservedAt Timestamp `json:"observed_at"`
+
+	// State Four-state graceful-degradation license status. unlicensed uses community tier defaults; active and grace allow normal operation; expired_readonly preserves historical reads, security policy locks, and compliance audit exports while blocking new admin mutations and shared inference calls.
+	State    EnterpriseLicenseState `json:"state"`
+	Warnings []string               `json:"warnings"`
+}
+
+// EnterpriseLicenseEnvelope defines model for EnterpriseLicenseEnvelope.
+type EnterpriseLicenseEnvelope struct {
+	EnvelopeVersion EnterpriseLicenseEnvelopeEnvelopeVersion `json:"envelope_version"`
+	KeyId           string                                   `json:"key_id"`
+	PayloadB64      string                                   `json:"payload_b64"`
+	SignatureB64    string                                   `json:"signature_b64"`
+}
+
+// EnterpriseLicenseEnvelopeEnvelopeVersion defines model for EnterpriseLicenseEnvelope.EnvelopeVersion.
+type EnterpriseLicenseEnvelopeEnvelopeVersion string
+
+// EnterpriseLicenseModules defines model for EnterpriseLicenseModules.
+type EnterpriseLicenseModules struct {
+	AuditExport         bool `json:"audit_export"`
+	Ldap                bool `json:"ldap"`
+	PolicyLock          bool `json:"policy_lock"`
+	Rbac                bool `json:"rbac"`
+	SharedInferencePool bool `json:"shared_inference_pool"`
+	Sso                 bool `json:"sso"`
+}
+
+// EnterpriseLicenseResponse defines model for EnterpriseLicenseResponse.
+type EnterpriseLicenseResponse struct {
+	Decision      EnterpriseLicenseDecision `json:"decision"`
+	OccupiedSeats int                       `json:"occupied_seats"`
+}
+
+// EnterpriseLicenseState Four-state graceful-degradation license status. unlicensed uses community tier defaults; active and grace allow normal operation; expired_readonly preserves historical reads, security policy locks, and compliance audit exports while blocking new admin mutations and shared inference calls.
+type EnterpriseLicenseState string
+
+// EnterpriseMember defines model for EnterpriseMember.
+type EnterpriseMember struct {
+	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AccountId Id `json:"account_id"`
+
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId *Id `json:"actor_id,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt  Timestamp           `json:"created_at"`
+	Department string              `json:"department"`
+	Email      openapi_types.Email `json:"email"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// JoinedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	JoinedAt       *Timestamp `json:"joined_at,omitempty"`
+	OffboardReason *string    `json:"offboard_reason,omitempty"`
+
+	// OffboardedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OffboardedAt *Timestamp `json:"offboarded_at,omitempty"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId Id `json:"org_id"`
+
+	// Role Organization RBAC role assigned to a Human Account.
+	Role         EnterpriseRole `json:"role"`
+	SeatOccupied bool           `json:"seat_occupied"`
+
+	// SsoProviderId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SsoProviderId *Id                        `json:"sso_provider_id,omitempty"`
+	Status        EnterpriseMembershipStatus `json:"status"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// EnterpriseMemberInvitation defines model for EnterpriseMemberInvitation.
+type EnterpriseMemberInvitation struct {
+	// AcceptedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AcceptedAt *Timestamp `json:"accepted_at,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp           `json:"created_at"`
+	Email     openapi_types.Email `json:"email"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt Timestamp `json:"expires_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// InvitedByAccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	InvitedByAccountId Id `json:"invited_by_account_id"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId Id `json:"org_id"`
+
+	// RevokedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RevokedAt *Timestamp `json:"revoked_at,omitempty"`
+
+	// Role Organization RBAC role assigned to a Human Account.
+	Role   EnterpriseRole             `json:"role"`
+	Status EnterpriseInvitationStatus `json:"status"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+}
+
+// EnterpriseMemberInvitationListResponse defines model for EnterpriseMemberInvitationListResponse.
+type EnterpriseMemberInvitationListResponse struct {
+	Invitations []EnterpriseMemberInvitation `json:"invitations"`
+}
+
+// EnterpriseMemberListResponse defines model for EnterpriseMemberListResponse.
+type EnterpriseMemberListResponse struct {
+	Members       []EnterpriseMember `json:"members"`
+	OccupiedSeats int                `json:"occupied_seats"`
+	SeatCap       int                `json:"seat_cap"`
+}
+
+// EnterpriseMembershipStatus defines model for EnterpriseMembershipStatus.
+type EnterpriseMembershipStatus string
+
+// EnterpriseOrganization defines model for EnterpriseOrganization.
+type EnterpriseOrganization struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt             Timestamp `json:"created_at"`
+	DeploymentFingerprint string    `json:"deployment_fingerprint"`
+	DisplayName           string    `json:"display_name"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id     Id                           `json:"id"`
+	Slug   string                       `json:"slug"`
+	Status EnterpriseOrganizationStatus `json:"status"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// EnterpriseOrganizationStatus defines model for EnterpriseOrganization.Status.
+type EnterpriseOrganizationStatus string
+
+// EnterpriseRole Organization RBAC role assigned to a Human Account.
+type EnterpriseRole string
+
+// EnterpriseSSOProtocol defines model for EnterpriseSSOProtocol.
+type EnterpriseSSOProtocol string
+
+// EnterpriseSSOProvider defines model for EnterpriseSSOProvider.
+type EnterpriseSSOProvider struct {
+	AllowedEmailDomains   []string `json:"allowed_email_domains"`
+	AuthorizationEndpoint string   `json:"authorization_endpoint"`
+	ClientId              string   `json:"client_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DefaultRole Organization RBAC role assigned to a Human Account.
+	DefaultRole     EnterpriseRole         `json:"default_role"`
+	DisplayName     string                 `json:"display_name"`
+	Enabled         bool                   `json:"enabled"`
+	EnforceSsoOnly  bool                   `json:"enforce_sso_only"`
+	ExtraConfig     map[string]interface{} `json:"extra_config"`
+	HasClientSecret bool                   `json:"has_client_secret"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                     Id     `json:"id"`
+	IssuerUrl              string `json:"issuer_url"`
+	JitProvisioningEnabled bool   `json:"jit_provisioning_enabled"`
+	JwksUri                string `json:"jwks_uri"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId         Id                        `json:"org_id"`
+	Protocol      EnterpriseSSOProtocol     `json:"protocol"`
+	RoleClaimName string                    `json:"role_claim_name"`
+	RoleMapping   map[string]EnterpriseRole `json:"role_mapping"`
+	Scopes        []string                  `json:"scopes"`
+	Slug          string                    `json:"slug"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId      Id     `json:"tenant_id"`
+	TokenEndpoint string `json:"token_endpoint"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt        Timestamp `json:"updated_at"`
+	UserinfoEndpoint string    `json:"userinfo_endpoint"`
+}
+
+// EnterpriseSSOProviderListResponse defines model for EnterpriseSSOProviderListResponse.
+type EnterpriseSSOProviderListResponse struct {
+	Providers []EnterpriseSSOProvider `json:"providers"`
+}
+
+// EnterpriseSecurityPolicy defines model for EnterpriseSecurityPolicy.
+type EnterpriseSecurityPolicy struct {
+	AirgapZeroEgress          bool                   `json:"airgap_zero_egress"`
+	AllowExternalMcp          bool                   `json:"allow_external_mcp"`
+	AllowMobileRelay          bool                   `json:"allow_mobile_relay"`
+	AllowSkillExternalInstall bool                   `json:"allow_skill_external_install"`
+	AllowWebSearch            bool                   `json:"allow_web_search"`
+	AllowedEgressCidrs        []string               `json:"allowed_egress_cidrs"`
+	AllowedMcpServers         []string               `json:"allowed_mcp_servers"`
+	AllowedModelProviders     []string               `json:"allowed_model_providers"`
+	AuditRetentionDays        int                    `json:"audit_retention_days"`
+	BlockPublicCloudModels    bool                   `json:"block_public_cloud_models"`
+	CustomRules               map[string]interface{} `json:"custom_rules"`
+	DlpRedactSecrets          bool                   `json:"dlp_redact_secrets"`
+	LockedFields              []string               `json:"locked_fields"`
+	MaxSessionTtlHours        int                    `json:"max_session_ttl_hours"`
+
+	// OrgId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OrgId           Id    `json:"org_id"`
+	PolicyVersion   int64 `json:"policy_version"`
+	RequireSsoLogin bool  `json:"require_sso_login"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+
+	// UpdatedByAccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	UpdatedByAccountId *Id `json:"updated_by_account_id,omitempty"`
+}
+
+// EnterpriseStatusResponse defines model for EnterpriseStatusResponse.
+type EnterpriseStatusResponse struct {
+	// CallerRole Organization RBAC role assigned to a Human Account.
+	CallerRole     *EnterpriseRole           `json:"caller_role,omitempty"`
+	EnterpriseMode bool                      `json:"enterprise_mode"`
+	License        EnterpriseLicenseDecision `json:"license"`
+	OccupiedSeats  int                       `json:"occupied_seats"`
+	Organization   *EnterpriseOrganization   `json:"organization,omitempty"`
+	StrictAirgap   bool                      `json:"strict_airgap"`
+}
+
 // Error defines model for Error.
 type Error struct {
 	Code    string         `json:"code"`
@@ -15549,6 +17276,13 @@ type ErrorDetail struct {
 // ErrorResponse defines model for ErrorResponse.
 type ErrorResponse struct {
 	Error Error `json:"error"`
+}
+
+// ExportEnterpriseAuditReportRequest defines model for ExportEnterpriseAuditReportRequest.
+type ExportEnterpriseAuditReportRequest struct {
+	FromSeq   *int64 `json:"from_seq,omitempty"`
+	MaxEvents *int   `json:"max_events,omitempty"`
+	ToSeq     *int64 `json:"to_seq,omitempty"`
 }
 
 // ExternalAccessRequestDecisionView An unauthorized external asker who tried to trigger an Agent from Slack, GitHub, or Linear. Only the Agent's Sponsor may grant or decline access.
@@ -17235,6 +18969,11 @@ type IngestWikiDevSourceResponse struct {
 
 	// WikiId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WikiId *Id `json:"wiki_id,omitempty"`
+}
+
+// InstallEnterpriseLicenseRequest defines model for InstallEnterpriseLicenseRequest.
+type InstallEnterpriseLicenseRequest struct {
+	Envelope EnterpriseLicenseEnvelope `json:"envelope"`
 }
 
 // JsonObjectPayload defines model for JsonObjectPayload.
@@ -20993,6 +22732,18 @@ type NotionResourcePage struct {
 	Resources  []NotionResource `json:"resources"`
 }
 
+// OffboardEnterpriseMemberRequest defines model for OffboardEnterpriseMemberRequest.
+type OffboardEnterpriseMemberRequest struct {
+	Reason *string `json:"reason,omitempty"`
+}
+
+// OffboardEnterpriseMemberResponse defines model for OffboardEnterpriseMemberResponse.
+type OffboardEnterpriseMemberResponse struct {
+	Member                      EnterpriseMember `json:"member"`
+	RevokedInferenceTokensCount int64            `json:"revoked_inference_tokens_count"`
+	RevokedSessionsCount        int64            `json:"revoked_sessions_count"`
+}
+
 // PageMeta defines model for PageMeta.
 type PageMeta struct {
 	HasMore bool `json:"has_more"`
@@ -22299,6 +24050,49 @@ type ProviderKeyDecisionView struct {
 	AppKey *string `json:"app_key,omitempty"`
 }
 
+// PublicEnterpriseSSOProvider defines model for PublicEnterpriseSSOProvider.
+type PublicEnterpriseSSOProvider struct {
+	DisplayName    string `json:"display_name"`
+	EnforceSsoOnly bool   `json:"enforce_sso_only"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id       Id                    `json:"id"`
+	Protocol EnterpriseSSOProtocol `json:"protocol"`
+	Slug     string                `json:"slug"`
+}
+
+// PublicEnterpriseSSOProviderListResponse defines model for PublicEnterpriseSSOProviderListResponse.
+type PublicEnterpriseSSOProviderListResponse struct {
+	EnterpriseMode bool                          `json:"enterprise_mode"`
+	Providers      []PublicEnterpriseSSOProvider `json:"providers"`
+}
+
+// PublishCompanionGardenRequest defines model for PublishCompanionGardenRequest.
+type PublishCompanionGardenRequest struct {
+	Description *string `json:"description,omitempty"`
+
+	// LocalOnly When true, builds and returns the static zero-CDN bundle locally without making any outbound network call (permanently free).
+	LocalOnly *bool     `json:"local_only,omitempty"`
+	PageKeys  *[]string `json:"page_keys,omitempty"`
+	Slug      *string   `json:"slug,omitempty"`
+	Title     *string   `json:"title,omitempty"`
+}
+
+// PublishCompanionGardenResponse defines model for PublishCompanionGardenResponse.
+type PublishCompanionGardenResponse struct {
+	BundleSha256 string                         `json:"bundle_sha256"`
+	CspPolicy    string                         `json:"csp_policy"`
+	Files        []CompanionGardenPublishedFile `json:"files"`
+	LocalOnly    bool                           `json:"local_only"`
+	PageCount    int                            `json:"page_count"`
+	PublicUrl    string                         `json:"public_url"`
+
+	// PublishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PublishedAt Timestamp `json:"published_at"`
+	Slug        string    `json:"slug"`
+	Title       string    `json:"title"`
+}
+
 // PutWikiGardenPublishApprovalsRequest defines model for PutWikiGardenPublishApprovalsRequest.
 type PutWikiGardenPublishApprovalsRequest struct {
 	Updates []WikiGardenPublishApprovalUpdate `json:"updates"`
@@ -22341,6 +24135,148 @@ type ReadSharedWikiGardenResponse struct {
 	Snapshot   SharedWikiGardenSnapshotMeta  `json:"snapshot"`
 }
 
+// RecoveryFileDiff defines model for RecoveryFileDiff.
+type RecoveryFileDiff struct {
+	AddedLines int `json:"added_lines"`
+
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id     `json:"agent_actor_id,omitempty"`
+	AgentName    *string `json:"agent_name,omitempty"`
+
+	// AssetKind Classification of a mirrored or snapshotted asset file.
+	AssetKind    VaultMirrorAssetKind   `json:"asset_kind"`
+	Hunks        []VaultMirrorDiffHunk  `json:"hunks"`
+	RelativePath string                 `json:"relative_path"`
+	RemovedLines int                    `json:"removed_lines"`
+	Status       RecoveryFileDiffStatus `json:"status"`
+	Truncated    bool                   `json:"truncated"`
+}
+
+// RecoveryFileDiffStatus defines model for RecoveryFileDiffStatus.
+type RecoveryFileDiffStatus string
+
+// RecoveryRestoreSkippedItem defines model for RecoveryRestoreSkippedItem.
+type RecoveryRestoreSkippedItem struct {
+	Reason       string `json:"reason"`
+	RelativePath string `json:"relative_path"`
+}
+
+// RecoverySnapshotCreateRequest defines model for RecoverySnapshotCreateRequest.
+type RecoverySnapshotCreateRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id     `json:"agent_id,omitempty"`
+	Note    *string `json:"note,omitempty"`
+}
+
+// RecoverySnapshotDetail defines model for RecoverySnapshotDetail.
+type RecoverySnapshotDetail struct {
+	Entries []RecoverySnapshotEntry `json:"entries"`
+	Summary RecoverySnapshotSummary `json:"summary"`
+}
+
+// RecoverySnapshotDiffResponse defines model for RecoverySnapshotDiffResponse.
+type RecoverySnapshotDiffResponse struct {
+	AddedTotal   int                `json:"added_total"`
+	CompareTo    string             `json:"compare_to"`
+	Files        []RecoveryFileDiff `json:"files"`
+	RemovedTotal int                `json:"removed_total"`
+	SnapshotId   string             `json:"snapshot_id"`
+}
+
+// RecoverySnapshotEntry defines model for RecoverySnapshotEntry.
+type RecoverySnapshotEntry struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id     `json:"agent_actor_id,omitempty"`
+	AgentName    *string `json:"agent_name,omitempty"`
+
+	// AssetKind Classification of a mirrored or snapshotted asset file.
+	AssetKind        VaultMirrorAssetKind `json:"asset_kind"`
+	BaseRevision     *string              `json:"base_revision,omitempty"`
+	ContentSha256    string               `json:"content_sha256"`
+	ReadonlyReason   *string              `json:"readonly_reason,omitempty"`
+	RelativePath     string               `json:"relative_path"`
+	Restorable       bool                 `json:"restorable"`
+	SizeBytes        int64                `json:"size_bytes"`
+	StructuredSha256 *string              `json:"structured_sha256,omitempty"`
+}
+
+// RecoverySnapshotListResponse defines model for RecoverySnapshotListResponse.
+type RecoverySnapshotListResponse struct {
+	HasMore bool                      `json:"has_more"`
+	Items   []RecoverySnapshotSummary `json:"items"`
+
+	// NextCursor Opaque pagination cursor. Clients must not parse or modify it.
+	NextCursor *Cursor `json:"next_cursor,omitempty"`
+	TotalBytes int64   `json:"total_bytes"`
+	TotalCount int     `json:"total_count"`
+}
+
+// RecoverySnapshotRestoreRequest defines model for RecoverySnapshotRestoreRequest.
+type RecoverySnapshotRestoreRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id       `json:"agent_id,omitempty"`
+	Paths   *[]string `json:"paths,omitempty"`
+}
+
+// RecoverySnapshotRestoreResponse defines model for RecoverySnapshotRestoreResponse.
+type RecoverySnapshotRestoreResponse struct {
+	AppliedPaths []string `json:"applied_paths"`
+
+	// MirrorSyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	MirrorSyncedAt         Timestamp                    `json:"mirror_synced_at"`
+	RestoredFromSnapshotId string                       `json:"restored_from_snapshot_id"`
+	SafetySnapshotId       string                       `json:"safety_snapshot_id"`
+	SkippedItems           []RecoveryRestoreSkippedItem `json:"skipped_items"`
+	Status                 VaultMirrorStatus            `json:"status"`
+}
+
+// RecoverySnapshotScope Whether a snapshot covers the owner's full workspace or a single Agent/asset scope.
+type RecoverySnapshotScope string
+
+// RecoverySnapshotSummary defines model for RecoverySnapshotSummary.
+type RecoverySnapshotSummary struct {
+	AssetCount      int      `json:"asset_count"`
+	AssetsSummary   []string `json:"assets_summary"`
+	CompositeSha256 string   `json:"composite_sha256"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt              Timestamp `json:"created_at"`
+	Id                     string    `json:"id"`
+	Note                   string    `json:"note"`
+	Pinned                 bool      `json:"pinned"`
+	RedactionCount         int       `json:"redaction_count"`
+	RestoredFromSnapshotId *string   `json:"restored_from_snapshot_id,omitempty"`
+
+	// Scope Whether a snapshot covers the owner's full workspace or a single Agent/asset scope.
+	Scope RecoverySnapshotScope `json:"scope"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id     `json:"target_agent_actor_id,omitempty"`
+	TargetAgentName    *string `json:"target_agent_name,omitempty"`
+	TotalBytes         int64   `json:"total_bytes"`
+
+	// Trigger Event or user action that created a Local Recovery snapshot.
+	Trigger RecoverySnapshotTrigger `json:"trigger"`
+}
+
+// RecoverySnapshotTrigger Event or user action that created a Local Recovery snapshot.
+type RecoverySnapshotTrigger string
+
+// RecoverySnapshotUpdateRequest defines model for RecoverySnapshotUpdateRequest.
+type RecoverySnapshotUpdateRequest struct {
+	Note   *string `json:"note,omitempty"`
+	Pinned *bool   `json:"pinned,omitempty"`
+}
+
+// RedeemCompanionEntitlementRequest defines model for RedeemCompanionEntitlementRequest.
+type RedeemCompanionEntitlementRequest struct {
+	// Code License or voucher redemption code submitted to Companion Cloud POST /v1/billing/redeem.
+	Code *string `json:"code,omitempty"`
+
+	// Token Optional offline LGRENT1 Ed25519 entitlement token installed directly without network access.
+	Token *string `json:"token,omitempty"`
+}
+
 // ReferenceSegment defines model for ReferenceSegment.
 type ReferenceSegment struct {
 	Content string `json:"content"`
@@ -22355,6 +24291,15 @@ type ReferenceSegment struct {
 
 // ReferenceSegmentTargetType user references a Human Actor; agent references an Agent Actor.
 type ReferenceSegmentTargetType string
+
+// ResolveCompanionSyncConflictRequest defines model for ResolveCompanionSyncConflictRequest.
+type ResolveCompanionSyncConflictRequest struct {
+	MergedContent *string                                       `json:"merged_content,omitempty"`
+	Resolution    ResolveCompanionSyncConflictRequestResolution `json:"resolution"`
+}
+
+// ResolveCompanionSyncConflictRequestResolution defines model for ResolveCompanionSyncConflictRequest.Resolution.
+type ResolveCompanionSyncConflictRequestResolution string
 
 // RollbackLocalHealthTuningRequest defines model for RollbackLocalHealthTuningRequest.
 type RollbackLocalHealthTuningRequest struct {
@@ -23992,6 +25937,21 @@ type SpawnPersonalGoalWorkItemResponse struct {
 	WorkItem WorkItem     `json:"work_item"`
 }
 
+// StartEnterpriseSSOLoginRequest defines model for StartEnterpriseSSOLoginRequest.
+type StartEnterpriseSSOLoginRequest struct {
+	PostLoginPath *string `json:"post_login_path,omitempty"`
+	RedirectUri   *string `json:"redirect_uri,omitempty"`
+}
+
+// StartEnterpriseSSOLoginResponse defines model for StartEnterpriseSSOLoginResponse.
+type StartEnterpriseSSOLoginResponse struct {
+	AuthorizationUrl string `json:"authorization_url"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt Timestamp `json:"expires_at"`
+	State     string    `json:"state"`
+}
+
 // StateVector defines model for StateVector.
 type StateVector = string
 
@@ -25191,6 +27151,91 @@ type UnifiedDocumentVersionRef struct {
 	VersionNumber int    `json:"version_number"`
 }
 
+// UpdateCompanionConfigRequest defines model for UpdateCompanionConfigRequest.
+type UpdateCompanionConfigRequest struct {
+	AirGapped                  *bool   `json:"air_gapped,omitempty"`
+	CustomEntitlementPublicKey *string `json:"custom_entitlement_public_key,omitempty"`
+	DeviceName                 *string `json:"device_name,omitempty"`
+	EndpointUrl                *string `json:"endpoint_url,omitempty"`
+
+	// Mode Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+	Mode         *CompanionMode `json:"mode,omitempty"`
+	RelayEnabled *bool          `json:"relay_enabled,omitempty"`
+	SyncEnabled  *bool          `json:"sync_enabled,omitempty"`
+}
+
+// UpdateEnterpriseInferenceNodeRequest defines model for UpdateEnterpriseInferenceNodeRequest.
+type UpdateEnterpriseInferenceNodeRequest struct {
+	ApiKey         *string                          `json:"api_key,omitempty"`
+	EndpointUrl    *string                          `json:"endpoint_url,omitempty"`
+	HardwareInfo   *map[string]interface{}          `json:"hardware_info,omitempty"`
+	MaxConcurrency *int                             `json:"max_concurrency,omitempty"`
+	Models         *[]string                        `json:"models,omitempty"`
+	Name           *string                          `json:"name,omitempty"`
+	ProviderKind   *EnterpriseInferenceProviderKind `json:"provider_kind,omitempty"`
+	Status         *EnterpriseInferenceNodeStatus   `json:"status,omitempty"`
+	Weight         *int                             `json:"weight,omitempty"`
+}
+
+// UpdateEnterpriseMemberRequest defines model for UpdateEnterpriseMemberRequest.
+type UpdateEnterpriseMemberRequest struct {
+	Department *string `json:"department,omitempty"`
+
+	// Role Organization RBAC role assigned to a Human Account.
+	Role         *EnterpriseRole             `json:"role,omitempty"`
+	SeatOccupied *bool                       `json:"seat_occupied,omitempty"`
+	Status       *EnterpriseMembershipStatus `json:"status,omitempty"`
+}
+
+// UpdateEnterpriseOrganizationRequest defines model for UpdateEnterpriseOrganizationRequest.
+type UpdateEnterpriseOrganizationRequest struct {
+	DeploymentFingerprint *string `json:"deployment_fingerprint,omitempty"`
+	DisplayName           *string `json:"display_name,omitempty"`
+	Slug                  *string `json:"slug,omitempty"`
+}
+
+// UpdateEnterpriseSSOProviderRequest defines model for UpdateEnterpriseSSOProviderRequest.
+type UpdateEnterpriseSSOProviderRequest struct {
+	AllowedEmailDomains   *[]string `json:"allowed_email_domains,omitempty"`
+	AuthorizationEndpoint *string   `json:"authorization_endpoint,omitempty"`
+	ClientId              *string   `json:"client_id,omitempty"`
+	ClientSecret          *string   `json:"client_secret,omitempty"`
+
+	// DefaultRole Organization RBAC role assigned to a Human Account.
+	DefaultRole            *EnterpriseRole            `json:"default_role,omitempty"`
+	DisplayName            *string                    `json:"display_name,omitempty"`
+	Enabled                *bool                      `json:"enabled,omitempty"`
+	EnforceSsoOnly         *bool                      `json:"enforce_sso_only,omitempty"`
+	ExtraConfig            *map[string]interface{}    `json:"extra_config,omitempty"`
+	IssuerUrl              *string                    `json:"issuer_url,omitempty"`
+	JitProvisioningEnabled *bool                      `json:"jit_provisioning_enabled,omitempty"`
+	JwksUri                *string                    `json:"jwks_uri,omitempty"`
+	RoleClaimName          *string                    `json:"role_claim_name,omitempty"`
+	RoleMapping            *map[string]EnterpriseRole `json:"role_mapping,omitempty"`
+	Scopes                 *[]string                  `json:"scopes,omitempty"`
+	TokenEndpoint          *string                    `json:"token_endpoint,omitempty"`
+	UserinfoEndpoint       *string                    `json:"userinfo_endpoint,omitempty"`
+}
+
+// UpdateEnterpriseSecurityPolicyRequest defines model for UpdateEnterpriseSecurityPolicyRequest.
+type UpdateEnterpriseSecurityPolicyRequest struct {
+	AirgapZeroEgress          bool                    `json:"airgap_zero_egress"`
+	AllowExternalMcp          bool                    `json:"allow_external_mcp"`
+	AllowMobileRelay          bool                    `json:"allow_mobile_relay"`
+	AllowSkillExternalInstall bool                    `json:"allow_skill_external_install"`
+	AllowWebSearch            bool                    `json:"allow_web_search"`
+	AllowedEgressCidrs        []string                `json:"allowed_egress_cidrs"`
+	AllowedMcpServers         []string                `json:"allowed_mcp_servers"`
+	AllowedModelProviders     []string                `json:"allowed_model_providers"`
+	AuditRetentionDays        int                     `json:"audit_retention_days"`
+	BlockPublicCloudModels    bool                    `json:"block_public_cloud_models"`
+	CustomRules               *map[string]interface{} `json:"custom_rules,omitempty"`
+	DlpRedactSecrets          bool                    `json:"dlp_redact_secrets"`
+	LockedFields              []string                `json:"locked_fields"`
+	MaxSessionTtlHours        int                     `json:"max_session_ttl_hours"`
+	RequireSsoLogin           bool                    `json:"require_sso_login"`
+}
+
 // UpdateLifeTicketRequest defines model for UpdateLifeTicketRequest.
 type UpdateLifeTicketRequest struct {
 	// FlippedNote Short personal reflection stored on the back of the ticket stub.
@@ -25329,6 +27374,18 @@ type UpdateWikiPageAnnotationRequest struct {
 	TargetSection *string                 `json:"target_section,omitempty"`
 }
 
+// UpsertEnterpriseInferenceQuotaRequest defines model for UpsertEnterpriseInferenceQuotaRequest.
+type UpsertEnterpriseInferenceQuotaRequest struct {
+	AllowedModels         *[]string                     `json:"allowed_models,omitempty"`
+	DailyRequestLimit     *int                          `json:"daily_request_limit,omitempty"`
+	DailyTokenLimit       *int64                        `json:"daily_token_limit,omitempty"`
+	Enabled               *bool                         `json:"enabled,omitempty"`
+	MaxConcurrentRequests *int                          `json:"max_concurrent_requests,omitempty"`
+	MonthlyTokenLimit     *int64                        `json:"monthly_token_limit,omitempty"`
+	ScopeId               string                        `json:"scope_id"`
+	ScopeType             EnterpriseInferenceQuotaScope `json:"scope_type"`
+}
+
 // UrlPreviewFraming defines model for UrlPreviewFraming.
 type UrlPreviewFraming struct {
 	// Framing refused: the final response forbids framing by another site (X-Frame-Options DENY or SAMEORIGIN, or a CSP frame-ancestors that allows no page of the Linger page's scheme), so the panel offers a new tab instead of a frame. allowed: it does not. unknown: TeamHub did not read the page, because it was unreachable, slow or redirected too often, TeamHub was busy with other probes, or it is on a non-public address or a port other than 80 and 443, which TeamHub never requests; the panel frames it and lets the browser decide.
@@ -25337,6 +27394,170 @@ type UrlPreviewFraming struct {
 
 // UrlPreviewFramingFraming refused: the final response forbids framing by another site (X-Frame-Options DENY or SAMEORIGIN, or a CSP frame-ancestors that allows no page of the Linger page's scheme), so the panel offers a new tab instead of a frame. allowed: it does not. unknown: TeamHub did not read the page, because it was unreachable, slow or redirected too often, TeamHub was busy with other probes, or it is on a non-public address or a port other than 80 and 443, which TeamHub never requests; the panel frames it and lets the browser decide.
 type UrlPreviewFramingFraming string
+
+// VaultMirrorApplyConflict defines model for VaultMirrorApplyConflict.
+type VaultMirrorApplyConflict struct {
+	Reason       string `json:"reason"`
+	RelativePath string `json:"relative_path"`
+}
+
+// VaultMirrorApplyRequest defines model for VaultMirrorApplyRequest.
+type VaultMirrorApplyRequest struct {
+	Force *bool     `json:"force,omitempty"`
+	Paths *[]string `json:"paths,omitempty"`
+}
+
+// VaultMirrorApplyResponse defines model for VaultMirrorApplyResponse.
+type VaultMirrorApplyResponse struct {
+	AppliedPaths     []string                      `json:"applied_paths"`
+	BlockedSecrets   []VaultMirrorRedactionFinding `json:"blocked_secrets"`
+	Conflicts        []VaultMirrorApplyConflict    `json:"conflicts"`
+	SafetySnapshotId *string                       `json:"safety_snapshot_id,omitempty"`
+	Status           VaultMirrorStatus             `json:"status"`
+}
+
+// VaultMirrorAssetKind Classification of a mirrored or snapshotted asset file.
+type VaultMirrorAssetKind string
+
+// VaultMirrorDiffHunk defines model for VaultMirrorDiffHunk.
+type VaultMirrorDiffHunk struct {
+	Lines    []VaultMirrorDiffLine `json:"lines"`
+	NewCount int                   `json:"new_count"`
+	NewStart int                   `json:"new_start"`
+	OldCount int                   `json:"old_count"`
+	OldStart int                   `json:"old_start"`
+}
+
+// VaultMirrorDiffLine defines model for VaultMirrorDiffLine.
+type VaultMirrorDiffLine struct {
+	Kind    VaultMirrorDiffLineKind `json:"kind"`
+	NewLine *int                    `json:"new_line,omitempty"`
+	OldLine *int                    `json:"old_line,omitempty"`
+	Text    string                  `json:"text"`
+}
+
+// VaultMirrorDiffLineKind defines model for VaultMirrorDiffLineKind.
+type VaultMirrorDiffLineKind string
+
+// VaultMirrorDiscardRequest defines model for VaultMirrorDiscardRequest.
+type VaultMirrorDiscardRequest struct {
+	Paths *[]string `json:"paths,omitempty"`
+}
+
+// VaultMirrorDiscardResponse defines model for VaultMirrorDiscardResponse.
+type VaultMirrorDiscardResponse struct {
+	RestoredPaths []string          `json:"restored_paths"`
+	Status        VaultMirrorStatus `json:"status"`
+}
+
+// VaultMirrorFileDetail defines model for VaultMirrorFileDetail.
+type VaultMirrorFileDetail struct {
+	AddedLines       int                           `json:"added_lines"`
+	AuthorityContent string                        `json:"authority_content"`
+	DiffHunks        []VaultMirrorDiffHunk         `json:"diff_hunks"`
+	DiskContent      *string                       `json:"disk_content,omitempty"`
+	Entry            VaultMirrorTreeEntry          `json:"entry"`
+	Redactions       []VaultMirrorRedactionFinding `json:"redactions"`
+	RemovedLines     int                           `json:"removed_lines"`
+}
+
+// VaultMirrorFileSyncStatus Synchronization status comparing authoritative state, last-synced manifest baseline, and local disk bytes.
+type VaultMirrorFileSyncStatus string
+
+// VaultMirrorPolicy defines model for VaultMirrorPolicy.
+type VaultMirrorPolicy struct {
+	AutoSync      bool  `json:"auto_sync"`
+	DebounceMs    int   `json:"debounce_ms"`
+	MaxSnapshots  int   `json:"max_snapshots"`
+	MaxTotalBytes int64 `json:"max_total_bytes"`
+	RetentionDays int   `json:"retention_days"`
+}
+
+// VaultMirrorRedactionFinding Sanitized credential redaction finding without any secret bytes.
+type VaultMirrorRedactionFinding struct {
+	Column         int    `json:"column"`
+	File           string `json:"file"`
+	Line           int    `json:"line"`
+	MaskedLocation string `json:"masked_location"`
+	Rule           string `json:"rule"`
+	Severity       string `json:"severity"`
+}
+
+// VaultMirrorSettingsPatchRequest defines model for VaultMirrorSettingsPatchRequest.
+type VaultMirrorSettingsPatchRequest struct {
+	AutoSync      *bool  `json:"auto_sync,omitempty"`
+	DebounceMs    *int   `json:"debounce_ms,omitempty"`
+	MaxSnapshots  *int   `json:"max_snapshots,omitempty"`
+	MaxTotalBytes *int64 `json:"max_total_bytes,omitempty"`
+	RetentionDays *int   `json:"retention_days,omitempty"`
+}
+
+// VaultMirrorStatus defines model for VaultMirrorStatus.
+type VaultMirrorStatus struct {
+	AutoSync            bool `json:"auto_sync"`
+	ConflictCount       int  `json:"conflict_count"`
+	FileCount           int  `json:"file_count"`
+	IsLocalInstallation bool `json:"is_local_installation"`
+
+	// LastSyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSyncedAt      *Timestamp `json:"last_synced_at,omitempty"`
+	LocalMirrorPath   *string    `json:"local_mirror_path,omitempty"`
+	LocalRecoveryPath *string    `json:"local_recovery_path,omitempty"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId         Id                `json:"owner_actor_id"`
+	PendingExternalEdits int               `json:"pending_external_edits"`
+	Policy               VaultMirrorPolicy `json:"policy"`
+	RecoveryTotalBytes   int64             `json:"recovery_total_bytes"`
+	RedactionCount       int               `json:"redaction_count"`
+	SnapshotCount        int               `json:"snapshot_count"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId         Id    `json:"tenant_id"`
+	TotalMirrorBytes int64 `json:"total_mirror_bytes"`
+}
+
+// VaultMirrorSyncResponse defines model for VaultMirrorSyncResponse.
+type VaultMirrorSyncResponse struct {
+	PreservedExternalEdits []string                      `json:"preserved_external_edits"`
+	Redactions             []VaultMirrorRedactionFinding `json:"redactions"`
+	RemovedFiles           []string                      `json:"removed_files"`
+	Status                 VaultMirrorStatus             `json:"status"`
+	UnchangedFiles         int                           `json:"unchanged_files"`
+	WrittenFiles           []string                      `json:"written_files"`
+}
+
+// VaultMirrorTreeEntry defines model for VaultMirrorTreeEntry.
+type VaultMirrorTreeEntry struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId     *Id     `json:"agent_actor_id,omitempty"`
+	AgentName        *string `json:"agent_name,omitempty"`
+	ApplyBackBlocked bool    `json:"apply_back_blocked"`
+
+	// AssetKind Classification of a mirrored or snapshotted asset file.
+	AssetKind       VaultMirrorAssetKind `json:"asset_kind"`
+	AuthoritySha256 *string              `json:"authority_sha256,omitempty"`
+	BaseRevision    *string              `json:"base_revision,omitempty"`
+	DiskSha256      *string              `json:"disk_sha256,omitempty"`
+	Editable        bool                 `json:"editable"`
+	ReadonlyReason  *string              `json:"readonly_reason,omitempty"`
+	RedactionCount  int                  `json:"redaction_count"`
+	RelativePath    string               `json:"relative_path"`
+	SizeBytes       int64                `json:"size_bytes"`
+
+	// SyncStatus Synchronization status comparing authoritative state, last-synced manifest baseline, and local disk bytes.
+	SyncStatus   VaultMirrorFileSyncStatus `json:"sync_status"`
+	SyncedSha256 *string                   `json:"synced_sha256,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// VaultMirrorTreeResponse defines model for VaultMirrorTreeResponse.
+type VaultMirrorTreeResponse struct {
+	Entries []VaultMirrorTreeEntry `json:"entries"`
+	Status  VaultMirrorStatus      `json:"status"`
+}
 
 // VoiceCapture defines model for VoiceCapture.
 type VoiceCapture struct {
@@ -27163,6 +29384,14 @@ type UploadDocumentVersionParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// CompleteEnterpriseSSOCallbackParams defines parameters for CompleteEnterpriseSSOCallback.
+type CompleteEnterpriseSSOCallbackParams struct {
+	Code             *string `form:"code,omitempty" json:"code,omitempty"`
+	State            string  `form:"state" json:"state"`
+	Error            *string `form:"error,omitempty" json:"error,omitempty"`
+	ErrorDescription *string `form:"error_description,omitempty" json:"error_description,omitempty"`
+}
+
 // StreamEventsParams defines parameters for StreamEvents.
 type StreamEventsParams struct {
 	// Room Room cursor roomId:room_seq, the highest room_seq the client applied.
@@ -27481,10 +29710,67 @@ type UploadAgentSkillPackageParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// ListCompanionSyncConflictsParams defines parameters for ListCompanionSyncConflicts.
+type ListCompanionSyncConflictsParams struct {
+	Status *ListCompanionSyncConflictsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+}
+
+// ListCompanionSyncConflictsParamsStatus defines parameters for ListCompanionSyncConflicts.
+type ListCompanionSyncConflictsParamsStatus string
+
+// GetCompanionEntitlementParams defines parameters for GetCompanionEntitlement.
+type GetCompanionEntitlementParams struct {
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
+}
+
+// GetCompanionRelayStatusParams defines parameters for GetCompanionRelayStatus.
+type GetCompanionRelayStatusParams struct {
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
+}
+
 // UploadTenantDocumentParams defines parameters for UploadTenantDocument.
 type UploadTenantDocumentParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// ListEnterpriseAuditEventsParams defines parameters for ListEnterpriseAuditEvents.
+type ListEnterpriseAuditEventsParams struct {
+	Category       *EnterpriseAuditCategory `form:"category,omitempty" json:"category,omitempty"`
+	Action         *string                  `form:"action,omitempty" json:"action,omitempty"`
+	Outcome        *EnterpriseAuditOutcome  `form:"outcome,omitempty" json:"outcome,omitempty"`
+	ActorAccountId *Id                      `form:"actor_account_id,omitempty" json:"actor_account_id,omitempty"`
+	BeforeSeq      *int64                   `form:"before_seq,omitempty" json:"before_seq,omitempty"`
+	Limit          *int                     `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListEnterpriseInferenceTokensParams defines parameters for ListEnterpriseInferenceTokens.
+type ListEnterpriseInferenceTokensParams struct {
+	AccountId *Id `form:"account_id,omitempty" json:"account_id,omitempty"`
+}
+
+// ListEnterpriseInferenceUsageParams defines parameters for ListEnterpriseInferenceUsage.
+type ListEnterpriseInferenceUsageParams struct {
+	FromDate  string  `form:"from_date" json:"from_date"`
+	ToDate    string  `form:"to_date" json:"to_date"`
+	AccountId *Id     `form:"account_id,omitempty" json:"account_id,omitempty"`
+	NodeId    *Id     `form:"node_id,omitempty" json:"node_id,omitempty"`
+	Model     *string `form:"model,omitempty" json:"model,omitempty"`
+	Limit     *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListEnterpriseMembersParams defines parameters for ListEnterpriseMembers.
+type ListEnterpriseMembersParams struct {
+	Status *EnterpriseMembershipStatus `form:"status,omitempty" json:"status,omitempty"`
+	Role   *EnterpriseRole             `form:"role,omitempty" json:"role,omitempty"`
+	Limit  *int                        `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int                        `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
+// ListEnterpriseMemberInvitationsParams defines parameters for ListEnterpriseMemberInvitations.
+type ListEnterpriseMemberInvitationsParams struct {
+	Status *EnterpriseInvitationStatus `form:"status,omitempty" json:"status,omitempty"`
+	Limit  *int                        `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // CreateOrReuseHelperFromConversationParams defines parameters for CreateOrReuseHelperFromConversation.
@@ -27658,6 +29944,20 @@ type DeletePinnedWidgetParams struct {
 	ExpectedUpdatedAt *time.Time `form:"expected_updated_at,omitempty" json:"expected_updated_at,omitempty"`
 }
 
+// ListRecoverySnapshotsParams defines parameters for ListRecoverySnapshots.
+type ListRecoverySnapshotsParams struct {
+	AgentId *Id                      `form:"agent_id,omitempty" json:"agent_id,omitempty"`
+	Trigger *RecoverySnapshotTrigger `form:"trigger,omitempty" json:"trigger,omitempty"`
+	Cursor  *Cursor                  `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit   *int                     `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// DiffRecoverySnapshotParams defines parameters for DiffRecoverySnapshot.
+type DiffRecoverySnapshotParams struct {
+	CompareTo *string `form:"compare_to,omitempty" json:"compare_to,omitempty"`
+	Path      *string `form:"path,omitempty" json:"path,omitempty"`
+}
+
 // ListRoomsParams defines parameters for ListRooms.
 type ListRoomsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -27710,6 +30010,16 @@ type GetTenantUsageSummaryParams struct {
 
 	// RoomId Optional Room ID filter.
 	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
+}
+
+// GetVaultMirrorFileParams defines parameters for GetVaultMirrorFile.
+type GetVaultMirrorFileParams struct {
+	Path string `form:"path" json:"path"`
+}
+
+// GetVaultMirrorTreeParams defines parameters for GetVaultMirrorTree.
+type GetVaultMirrorTreeParams struct {
+	AgentId *Id `form:"agent_id,omitempty" json:"agent_id,omitempty"`
 }
 
 // ListTenantWebhooksParams defines parameters for ListTenantWebhooks.
@@ -27992,6 +30302,9 @@ type RemoveDocumentFromRoomJSONRequestBody = DocumentRoomBindingRemoveRequest
 // UploadDocumentVersionMultipartRequestBody defines body for UploadDocumentVersion for multipart/form-data ContentType.
 type UploadDocumentVersionMultipartRequestBody = DocumentVersionUploadRequest
 
+// StartEnterpriseSSOLoginJSONRequestBody defines body for StartEnterpriseSSOLogin for application/json ContentType.
+type StartEnterpriseSSOLoginJSONRequestBody = StartEnterpriseSSOLoginRequest
+
 // SaveExternalProviderKeyJSONRequestBody defines body for SaveExternalProviderKey for application/json ContentType.
 type SaveExternalProviderKeyJSONRequestBody = SaveExternalProviderKeyRequest
 
@@ -28223,6 +30536,27 @@ type PutAgentSkillBindingJSONRequestBody = AgentSkillBindingPutRequest
 // UploadAgentSkillPackageMultipartRequestBody defines body for UploadAgentSkillPackage for multipart/form-data ContentType.
 type UploadAgentSkillPackageMultipartRequestBody = AgentSkillPackageUploadRequest
 
+// AuthenticateCompanionCloudJSONRequestBody defines body for AuthenticateCompanionCloud for application/json ContentType.
+type AuthenticateCompanionCloudJSONRequestBody = CompanionAuthRequest
+
+// UpdateCompanionConfigJSONRequestBody defines body for UpdateCompanionConfig for application/json ContentType.
+type UpdateCompanionConfigJSONRequestBody = UpdateCompanionConfigRequest
+
+// ResolveCompanionSyncConflictJSONRequestBody defines body for ResolveCompanionSyncConflict for application/json ContentType.
+type ResolveCompanionSyncConflictJSONRequestBody = ResolveCompanionSyncConflictRequest
+
+// RedeemCompanionEntitlementCodeJSONRequestBody defines body for RedeemCompanionEntitlementCode for application/json ContentType.
+type RedeemCompanionEntitlementCodeJSONRequestBody = RedeemCompanionEntitlementRequest
+
+// PublishCompanionGardenJSONRequestBody defines body for PublishCompanionGarden for application/json ContentType.
+type PublishCompanionGardenJSONRequestBody = PublishCompanionGardenRequest
+
+// BindCompanionGardenCustomDomainJSONRequestBody defines body for BindCompanionGardenCustomDomain for application/json ContentType.
+type BindCompanionGardenCustomDomainJSONRequestBody = CompanionGardenCustomDomainRequest
+
+// InitializeCompanionRecoveryPhraseJSONRequestBody defines body for InitializeCompanionRecoveryPhrase for application/json ContentType.
+type InitializeCompanionRecoveryPhraseJSONRequestBody = CompanionRecoveryPhraseRequest
+
 // SaveGoogleDirectOAuthConfigJSONRequestBody defines body for SaveGoogleDirectOAuthConfig for application/json ContentType.
 type SaveGoogleDirectOAuthConfigJSONRequestBody = GoogleDirectOAuthConfigPutRequest
 
@@ -28234,6 +30568,45 @@ type CreateTenantDocumentJSONRequestBody = DocumentCreateRequest
 
 // UploadTenantDocumentMultipartRequestBody defines body for UploadTenantDocument for multipart/form-data ContentType.
 type UploadTenantDocumentMultipartRequestBody = DocumentUploadRequest
+
+// ExportEnterpriseAuditReportJSONRequestBody defines body for ExportEnterpriseAuditReport for application/json ContentType.
+type ExportEnterpriseAuditReportJSONRequestBody = ExportEnterpriseAuditReportRequest
+
+// CreateEnterpriseInferenceNodeJSONRequestBody defines body for CreateEnterpriseInferenceNode for application/json ContentType.
+type CreateEnterpriseInferenceNodeJSONRequestBody = CreateEnterpriseInferenceNodeRequest
+
+// UpdateEnterpriseInferenceNodeJSONRequestBody defines body for UpdateEnterpriseInferenceNode for application/json ContentType.
+type UpdateEnterpriseInferenceNodeJSONRequestBody = UpdateEnterpriseInferenceNodeRequest
+
+// UpsertEnterpriseInferenceQuotaJSONRequestBody defines body for UpsertEnterpriseInferenceQuota for application/json ContentType.
+type UpsertEnterpriseInferenceQuotaJSONRequestBody = UpsertEnterpriseInferenceQuotaRequest
+
+// CreateEnterpriseInferenceTokenJSONRequestBody defines body for CreateEnterpriseInferenceToken for application/json ContentType.
+type CreateEnterpriseInferenceTokenJSONRequestBody = CreateEnterpriseInferenceTokenRequest
+
+// InstallEnterpriseLicenseJSONRequestBody defines body for InstallEnterpriseLicense for application/json ContentType.
+type InstallEnterpriseLicenseJSONRequestBody = InstallEnterpriseLicenseRequest
+
+// CreateEnterpriseMemberInvitationJSONRequestBody defines body for CreateEnterpriseMemberInvitation for application/json ContentType.
+type CreateEnterpriseMemberInvitationJSONRequestBody = CreateEnterpriseMemberInvitationRequest
+
+// UpdateEnterpriseMemberJSONRequestBody defines body for UpdateEnterpriseMember for application/json ContentType.
+type UpdateEnterpriseMemberJSONRequestBody = UpdateEnterpriseMemberRequest
+
+// OffboardEnterpriseMemberJSONRequestBody defines body for OffboardEnterpriseMember for application/json ContentType.
+type OffboardEnterpriseMemberJSONRequestBody = OffboardEnterpriseMemberRequest
+
+// UpdateEnterpriseOrganizationJSONRequestBody defines body for UpdateEnterpriseOrganization for application/json ContentType.
+type UpdateEnterpriseOrganizationJSONRequestBody = UpdateEnterpriseOrganizationRequest
+
+// UpdateEnterpriseSecurityPolicyJSONRequestBody defines body for UpdateEnterpriseSecurityPolicy for application/json ContentType.
+type UpdateEnterpriseSecurityPolicyJSONRequestBody = UpdateEnterpriseSecurityPolicyRequest
+
+// CreateEnterpriseSSOProviderJSONRequestBody defines body for CreateEnterpriseSSOProvider for application/json ContentType.
+type CreateEnterpriseSSOProviderJSONRequestBody = CreateEnterpriseSSOProviderRequest
+
+// UpdateEnterpriseSSOProviderJSONRequestBody defines body for UpdateEnterpriseSSOProvider for application/json ContentType.
+type UpdateEnterpriseSSOProviderJSONRequestBody = UpdateEnterpriseSSOProviderRequest
 
 // CreateOrReuseHelperFromConversationJSONRequestBody defines body for CreateOrReuseHelperFromConversation for application/json ContentType.
 type CreateOrReuseHelperFromConversationJSONRequestBody = HelperFromConversationRequest
@@ -28451,6 +30824,15 @@ type RenderPinnedBriefingJSONRequestBody = PinnedBriefingRequest
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest
 
+// CreateRecoverySnapshotJSONRequestBody defines body for CreateRecoverySnapshot for application/json ContentType.
+type CreateRecoverySnapshotJSONRequestBody = RecoverySnapshotCreateRequest
+
+// UpdateRecoverySnapshotJSONRequestBody defines body for UpdateRecoverySnapshot for application/json ContentType.
+type UpdateRecoverySnapshotJSONRequestBody = RecoverySnapshotUpdateRequest
+
+// RestoreRecoverySnapshotJSONRequestBody defines body for RestoreRecoverySnapshot for application/json ContentType.
+type RestoreRecoverySnapshotJSONRequestBody = RecoverySnapshotRestoreRequest
+
 // CreateRoomJSONRequestBody defines body for CreateRoom for application/json ContentType.
 type CreateRoomJSONRequestBody = HumanRoomCreateRequest
 
@@ -28462,6 +30844,15 @@ type ApplySystemModelRoutePresetJSONRequestBody = ApplySystemModelRoutePresetReq
 
 // PutSystemModelRouteJSONRequestBody defines body for PutSystemModelRoute for application/json ContentType.
 type PutSystemModelRouteJSONRequestBody = UpdateSystemModelRouteRequest
+
+// ApplyVaultMirrorEditsJSONRequestBody defines body for ApplyVaultMirrorEdits for application/json ContentType.
+type ApplyVaultMirrorEditsJSONRequestBody = VaultMirrorApplyRequest
+
+// DiscardVaultMirrorEditsJSONRequestBody defines body for DiscardVaultMirrorEdits for application/json ContentType.
+type DiscardVaultMirrorEditsJSONRequestBody = VaultMirrorDiscardRequest
+
+// UpdateVaultMirrorSettingsJSONRequestBody defines body for UpdateVaultMirrorSettings for application/json ContentType.
+type UpdateVaultMirrorSettingsJSONRequestBody = VaultMirrorSettingsPatchRequest
 
 // SubmitVoiceCompanionBargeInJSONRequestBody defines body for SubmitVoiceCompanionBargeIn for application/json ContentType.
 type SubmitVoiceCompanionBargeInJSONRequestBody = VoiceCompanionBargeInRequest

@@ -1038,6 +1038,7 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
       { lazy: lazySettingsRoute("skills"), path: "skills" },
       { lazy: lazySettingsRoute("shortcuts"), path: "shortcuts" },
+      { lazy: lazySettingsRoute("recovery"), path: "recovery" },
       { lazy: lazySettingsRoute("rule-changes"), path: "rule-changes/:ruleId" },
       {
         lazy: lazySettingsRoute("computer-can-do"),
@@ -1065,6 +1066,7 @@ function createSettingsRoute(): RouteObject {
       { loader: openConnectors, path: "services" },
       { lazy: lazySettingsRoute("system"), path: "system" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
+      { lazy: lazySettingsRoute("enterprise"), path: "enterprise" },
       // Retired Local AI Lab routes redirect to active Settings destinations.
       { loader: openModels, path: "local-arena" },
       { loader: openModels, path: "model-arena" },

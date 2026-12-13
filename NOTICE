@@ -5,6 +5,15 @@ repository and the terms that apply to them. It does not change the license of
 the repository's source code. Full license texts referenced below are in
 third_party/licenses/.
 
+0. Upstream Linger (simplexai-labs/linger)
+   LingerX (https://github.com/oldwinter/linger) is a derivative distribution
+   based on upstream Linger (https://github.com/simplexai-labs/linger).
+   Copyright © 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD.
+   Licensed under the Modified Apache License 2.0 (see LICENSE in the
+   repository root). Per Section 1(b), the original Linger logo and copyright
+   notices are retained unmodified across LingerX frontend and application
+   surfaces.
+
 1. Third-party integration logos
    Path: apps/web/public/onboarding/provider-icons/ (GitHub, Gmail, LinkedIn,
    Notion, Slack, X)

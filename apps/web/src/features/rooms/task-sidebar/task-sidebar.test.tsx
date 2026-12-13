@@ -297,9 +297,8 @@ describe("TaskSidebar", () => {
         onCloseTab,
         onAgentInfoActivityChange,
       });
-      fireEvent.click(
-        await screen.findByRole("button", { name: "Close Alpha task" }),
-      );
+      const ev = new MouseEvent("auxclick", { bubbles: true, button: 1 });
+      fireEvent(await screen.findByRole("tab", { name: "Alpha task" }), ev);
       if (linked)
         expect(onAgentInfoActivityChange).toHaveBeenCalledWith("actor-codex");
       else expect(onAgentInfoActivityChange).not.toHaveBeenCalled();

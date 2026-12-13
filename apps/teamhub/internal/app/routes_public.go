@@ -10,7 +10,7 @@ import (
 func (a *App) publicRoutes() []contractRoute {
 	session := a.requireSession()
 	idempotencyKeyRequired := a.requireValidIdempotencyKey
-	return []contractRoute{
+	routes := []contractRoute{
 		route(http.MethodGet, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
@@ -519,5 +519,38 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPatch, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.updatePersonalGoal),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.deletePersonalGoal),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId/spawn-work-item", nil, session, a.spawnPersonalGoalWorkItem),
+		route(http.MethodGet, "/v0/tenants/:tenantId/vault-mirror/status", nil, session, a.getVaultMirrorStatus),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/vault-mirror/settings", nil, session, a.updateVaultMirrorSettings),
+		route(http.MethodPost, "/v0/tenants/:tenantId/vault-mirror/sync", nil, session, a.syncVaultMirror),
+		route(http.MethodGet, "/v0/tenants/:tenantId/vault-mirror/tree", httpapi.GetVaultMirrorTreeParams{}, session, a.getVaultMirrorTree),
+		route(http.MethodGet, "/v0/tenants/:tenantId/vault-mirror/file", httpapi.GetVaultMirrorFileParams{}, session, a.getVaultMirrorFile),
+		route(http.MethodPost, "/v0/tenants/:tenantId/vault-mirror/apply", nil, session, a.applyVaultMirrorEdits),
+		route(http.MethodPost, "/v0/tenants/:tenantId/vault-mirror/discard", nil, session, a.discardVaultMirrorEdits),
+		route(http.MethodGet, "/v0/tenants/:tenantId/vault-mirror/archive", nil, session, a.downloadVaultMirrorArchive),
+		route(http.MethodGet, "/v0/tenants/:tenantId/recovery/snapshots", httpapi.ListRecoverySnapshotsParams{}, session, a.listRecoverySnapshots),
+		route(http.MethodPost, "/v0/tenants/:tenantId/recovery/snapshots", nil, session, a.createRecoverySnapshot),
+		route(http.MethodGet, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId", nil, session, a.getRecoverySnapshot),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId", nil, session, a.updateRecoverySnapshot),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId", nil, session, a.deleteRecoverySnapshot),
+		route(http.MethodGet, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId/diff", httpapi.DiffRecoverySnapshotParams{}, session, a.diffRecoverySnapshot),
+		route(http.MethodPost, "/v0/tenants/:tenantId/recovery/snapshots/:snapshotId/restore", nil, session, a.restoreRecoverySnapshot),
+		// LingerX Companion: E2EE sync, Cloud Time Machine, Relay, Public Garden, and offline entitlements.
+		route(http.MethodGet, "/v0/tenants/:tenantId/companion/status", nil, session, a.getCompanionStatus),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/companion/config", nil, session, a.updateCompanionConfig),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/auth", nil, session, a.authenticateCompanionCloud),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/recovery-phrase", nil, session, a.initializeCompanionRecoveryPhrase),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/sync", nil, session, a.triggerCompanionSync),
+		route(http.MethodGet, "/v0/tenants/:tenantId/companion/conflicts", httpapi.ListCompanionSyncConflictsParams{}, session, a.listCompanionSyncConflicts),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/conflicts/:conflictId/resolve", nil, session, a.resolveCompanionSyncConflict),
+		route(http.MethodGet, "/v0/tenants/:tenantId/companion/snapshots", nil, session, a.listCompanionSnapshots),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/snapshots/:snapshotId/rollback", nil, session, a.rollbackCompanionSnapshot),
+		route(http.MethodGet, "/v0/tenants/:tenantId/companion/gardens", nil, session, a.listCompanionGardens),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/gardens/publish", nil, session, a.publishCompanionGarden),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/companion/gardens/:slug", nil, session, a.unpublishCompanionGarden),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/gardens/:slug/custom-domain", nil, session, a.bindCompanionGardenCustomDomain),
+		route(http.MethodGet, "/v0/tenants/:tenantId/companion/relay", httpapi.GetCompanionRelayStatusParams{}, session, a.getCompanionRelayStatus),
+		route(http.MethodGet, "/v0/tenants/:tenantId/companion/entitlement", httpapi.GetCompanionEntitlementParams{}, session, a.getCompanionEntitlement),
+		route(http.MethodPost, "/v0/tenants/:tenantId/companion/entitlement/redeem", nil, session, a.redeemCompanionEntitlementCode),
 	}
+	return append(routes, a.enterpriseRoutes()...)
 }

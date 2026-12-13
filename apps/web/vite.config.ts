@@ -228,17 +228,36 @@ export default defineConfig(({ command, mode }) => {
                 priority: 75,
                 test: /[\\/]node_modules[\\/](react-markdown|remark-|rehype-|micromark|mdast-|hast-|unist-|vfile|property-information|comma-separated-tokens|space-separated-tokens|html-url-attributes|devlop|decode-named-character-reference|character-entities|ccount|escape-string-regexp|markdown-table|longest-streak|trim-lines|estree-|zwitch|stringify-entities|bail|is-plain-obj|trough)/,
               },
-              // Consolidate lazy HugeIcons into cacheable chunks while keeping
-              // non-chat route icons out of Room Chat's static closure.
+              // Consolidate lazy HugeIcons while keeping direct-subpath icons
+              // used only by deferred routes (such as the lazy side panel) out
+              // of the room-chat static closure.
               {
                 includeDependenciesRecursively: false,
                 minSize: 0,
-                name: (moduleId, ctx) =>
-                  roomChatReachability.isInRoomChatClosure(moduleId, ctx)
-                    ? "room-chat-icons"
-                    : "icons",
+                name: (moduleId, ctx) => {
+                  const normalized = normalizeModuleId(moduleId);
+                  if (!normalized.includes("/node_modules/@hugeicons/")) {
+                    return null;
+                  }
+                  const info = ctx.getModuleInfo(moduleId);
+                  const directImporters = (info?.importers ?? []).filter(
+                    (importer) =>
+                      !normalizeModuleId(importer).endsWith(
+                        "/node_modules/@hugeicons/core-free-icons/dist/esm/index.js",
+                      ),
+                  );
+                  const inRoomChat =
+                    directImporters.length > 0
+                      ? directImporters.some((importer) =>
+                          roomChatReachability.isInRoomChatClosure(
+                            importer,
+                            ctx,
+                          ),
+                        )
+                      : roomChatReachability.isInRoomChatClosure(moduleId, ctx);
+                  return inRoomChat ? "room-chat-icons" : "icons";
+                },
                 priority: 74,
-                test: /[\\/]node_modules[\\/]@hugeicons[\\/]/,
               },
               // Exact static-closure groups for room-chat: consolidates all 160+
               // shared micro-chunks imported by room-chat into a handful of
