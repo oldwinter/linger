@@ -341,6 +341,13 @@ components:
         required_days:
           type: integer
           minimum: 14
+        muted_experiment_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: >-
+            Identifier of the muted undercurrent experiment when status is
+            "muted", enabling cross-device restoration without browser storage.
         experiment:
           $ref: "#/components/schemas/LifeUndercurrentExperiment"
 
@@ -447,11 +454,12 @@ components:
 
     LifeUndercurrentActionKind:
       type: string
-      enum: [try, dismiss, mute]
+      enum: [try, dismiss, mute, unmute]
       x-enum-varnames:
         - LifeUndercurrentActionTry
         - LifeUndercurrentActionDismiss
         - LifeUndercurrentActionMute
+        - LifeUndercurrentActionUnmute
 
     LifeUndercurrentActionRequest:
       type: object

@@ -23,13 +23,20 @@ import {
   parseAgentToDaemonEnvelope,
 } from "@linger/wire-contracts/runner-gateway/validator";
 import {
+  CompanionLocalTtsReferenceError,
   CompanionLocalTtsUnavailableError,
   type CompanionLocalTtsRequest,
   type CompanionLocalTtsResult,
   type CompanionLocalTtsSpeakerRole,
 } from "../../companion-local-tts.js";
+import {
+  assertSafeReferenceAudioPathSyntax,
+  isClonedVoiceProfileId,
+  isSafeLocalTtsVoiceId,
+} from "../../voice/companion-tts-reference.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
+  FIRST_LOCAL_TTS_REFERENCE_AUDIO_COMPUTER_VERSION,
   FIRST_LOCAL_TTS_STREAM_COMPUTER_VERSION,
   FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
   FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION,
@@ -87,6 +94,7 @@ export interface LocalTtsSynthesizeCommand {
   readonly input: string;
   readonly modelId?: string;
   readonly voice?: string;
+  readonly referenceAudioPath?: string;
   readonly speed?: number;
   readonly responseFormat?: LocalTtsResponseFormat;
   readonly useGpu?: boolean;
@@ -117,6 +125,7 @@ export interface LocalTtsStreamCommand {
   readonly input: string;
   readonly modelId?: string;
   readonly voice?: string;
+  readonly referenceAudioPath?: string;
   readonly speed?: number;
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
@@ -230,12 +239,7 @@ function isReadyModelState(state: LocalSpeechModelState): boolean {
 
 function isSyntheticVoiceIdentifier(voice: string): boolean {
   const normalized = voice.trim().toLowerCase();
-  return (
-    !normalized ||
-    SYNTHETIC_VOICE_PLACEHOLDERS.has(normalized) ||
-    normalized.startsWith("vp_") ||
-    normalized.startsWith("vp-")
-  );
+  return !normalized || SYNTHETIC_VOICE_PLACEHOLDERS.has(normalized);
 }
 
 function normalizeLanguagePrefix(language: string | undefined): string {
@@ -256,6 +260,7 @@ function voiceMatchesLanguage(
 function resolveCompanionModel(
   snapshot: LocalTtsSnapshot | undefined,
   requestedModelId: string | undefined,
+  wantsVoiceClone = false,
 ): { readonly modelId?: string; readonly model?: LocalTtsModel } {
   if (!snapshot) {
     return requestedModelId ? { modelId: requestedModelId } : {};
@@ -270,16 +275,25 @@ function resolveCompanionModel(
       requestedModelId;
     return fallbackId ? { modelId: fallbackId } : {};
   }
-  const findReady = (id: string | undefined): LocalTtsModel | undefined =>
-    id ? readyModels.find((model) => model.id === id) : undefined;
+  const findReady = (
+    pool: readonly LocalTtsModel[],
+    id: string | undefined,
+  ): LocalTtsModel | undefined =>
+    id ? pool.find((model) => model.id === id) : undefined;
+
+  const cloneReadyModels = wantsVoiceClone
+    ? readyModels.filter((model) => model.supports_clone === true)
+    : [];
+  const preferredPool =
+    cloneReadyModels.length > 0 ? cloneReadyModels : readyModels;
 
   const chosen =
-    findReady(requestedModelId) ??
-    findReady(snapshot.runtime?.active_model) ??
-    findReady(snapshot.config?.model_id) ??
-    readyModels.find((model) => model.active) ??
-    readyModels.find((model) => model.state === "loaded") ??
-    readyModels[0];
+    findReady(preferredPool, requestedModelId) ??
+    findReady(preferredPool, snapshot.runtime?.active_model) ??
+    findReady(preferredPool, snapshot.config?.model_id) ??
+    preferredPool.find((model) => model.active) ??
+    preferredPool.find((model) => model.state === "loaded") ??
+    preferredPool[0];
 
   return chosen ? { modelId: chosen.id, model: chosen } : {};
 }
@@ -290,9 +304,31 @@ function resolveCompanionVoice(
   requestedVoice: string | undefined,
   speakerRole: CompanionLocalTtsSpeakerRole | undefined,
   language: string | undefined,
+  referenceAudioPath: string | undefined,
 ): string | undefined {
   const voices = selectedModel?.voices ?? [];
   const trimmedRequested = requestedVoice?.trim();
+
+  if (
+    referenceAudioPath &&
+    trimmedRequested &&
+    !isSyntheticVoiceIdentifier(trimmedRequested) &&
+    isSafeLocalTtsVoiceId(trimmedRequested)
+  ) {
+    return trimmedRequested;
+  }
+
+  if (
+    !referenceAudioPath &&
+    isClonedVoiceProfileId(trimmedRequested) &&
+    !voices.some((entry) => entry.id === trimmedRequested)
+  ) {
+    throw new CompanionLocalTtsReferenceError(
+      "reference_audio_missing",
+      422,
+      `Cloned voice profile "${trimmedRequested}" cannot be synthesized because its reference audio path is missing or unavailable`,
+    );
+  }
 
   if (voices.length === 0) {
     if (trimmedRequested && !isSyntheticVoiceIdentifier(trimmedRequested)) {
@@ -505,6 +541,23 @@ export class RunnerLocalTts {
       command.tenantId,
       command.ownerActorId,
     );
+    const validatedReferenceAudioPath =
+      command.referenceAudioPath !== undefined
+        ? assertSafeReferenceAudioPathSyntax(command.referenceAudioPath)
+        : undefined;
+    if (
+      validatedReferenceAudioPath !== undefined &&
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_LOCAL_TTS_REFERENCE_AUDIO_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalTtsSynthesizeFailedError(
+        "VOICE_CLONE_UNSUPPORTED",
+        "Connected local Computer must be upgraded to 0.82.0 or newer to synthesize cloned voices with reference audio",
+        false,
+      );
+    }
     const commandId = this.context.createId();
     const expiresAt = new Date(
       Date.now() + LOCAL_TTS_SYNTHESIZE_TIMEOUT_MS,
@@ -522,6 +575,9 @@ export class RunnerLocalTts {
       input: command.input,
       ...(command.modelId === undefined ? {} : { model_id: command.modelId }),
       ...(command.voice === undefined ? {} : { voice: command.voice }),
+      ...(validatedReferenceAudioPath === undefined
+        ? {}
+        : { reference_audio_path: validatedReferenceAudioPath }),
       ...(command.speed === undefined ? {} : { speed: command.speed }),
       ...(command.responseFormat === undefined
         ? {}
@@ -666,14 +722,23 @@ export class RunnerLocalTts {
       );
     }
     const [tenantId, ownerActorId] = ownerEntry;
+    const validatedReferenceAudioPath =
+      request.referenceAudioPath !== undefined
+        ? assertSafeReferenceAudioPathSyntax(request.referenceAudioPath)
+        : undefined;
     const snapshot = bestConnection.localTtsSnapshot;
-    const { modelId, model } = resolveCompanionModel(snapshot, request.modelId);
+    const { modelId, model } = resolveCompanionModel(
+      snapshot,
+      request.modelId,
+      Boolean(validatedReferenceAudioPath),
+    );
     const voice = resolveCompanionVoice(
       snapshot,
       model,
       request.voice,
       request.speakerRole,
       request.language,
+      validatedReferenceAudioPath,
     );
 
     try {
@@ -684,6 +749,9 @@ export class RunnerLocalTts {
         input: request.input,
         ...(modelId ? { modelId } : {}),
         ...(voice ? { voice } : {}),
+        ...(validatedReferenceAudioPath
+          ? { referenceAudioPath: validatedReferenceAudioPath }
+          : {}),
         ...(request.speed !== undefined ? { speed: request.speed } : {}),
         responseFormat: "wav",
         signal: request.signal,
@@ -699,6 +767,17 @@ export class RunnerLocalTts {
     } catch (error) {
       if (request.signal?.aborted) {
         throw error;
+      }
+      if (
+        error instanceof LocalTtsSynthesizeFailedError &&
+        error.code === "VOICE_CLONE_UNSUPPORTED"
+      ) {
+        throw new CompanionLocalTtsReferenceError(
+          "voice_clone_unsupported",
+          501,
+          error.message,
+          { cause: error },
+        );
       }
       if (
         error instanceof LocalComputerOfflineError ||

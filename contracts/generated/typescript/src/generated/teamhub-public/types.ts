@@ -8311,7 +8311,7 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Apply a quiet, zero-penalty action (try, dismiss, or mute) to one 14-day undercurrent experiment. */
+    /** Apply a quiet, zero-penalty action (try, dismiss, mute, or unmute) to one 14-day undercurrent experiment. */
     post: operations["applyLifeAlchemyUndercurrentAction"];
     delete?: never;
     options?: never;
@@ -21993,6 +21993,8 @@ export interface components {
       status: components["schemas"]["LifeUndercurrentStatus"];
       evidence_days: number;
       required_days: number;
+      /** @description Identifier of the muted undercurrent experiment when status is "muted", enabling cross-device restoration without browser storage. */
+      muted_experiment_id?: string;
       experiment?: components["schemas"]["LifeUndercurrentExperiment"];
     };
     LifeAlchemyOverviewResponse: {
@@ -22037,7 +22039,7 @@ export interface components {
       saved_to_pocket: boolean;
     };
     /** @enum {string} */
-    LifeUndercurrentActionKind: "try" | "dismiss" | "mute";
+    LifeUndercurrentActionKind: "try" | "dismiss" | "mute" | "unmute";
     LifeUndercurrentActionRequest: {
       action: components["schemas"]["LifeUndercurrentActionKind"];
       /** @description Optional quiet reflection note saved alongside the zero-penalty action. */

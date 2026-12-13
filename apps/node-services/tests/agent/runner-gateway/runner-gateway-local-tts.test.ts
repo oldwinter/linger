@@ -12,7 +12,10 @@ import {
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
-import { CompanionLocalTtsUnavailableError } from "../../../src/companion-local-tts.js";
+import {
+  CompanionLocalTtsReferenceError,
+  CompanionLocalTtsUnavailableError,
+} from "../../../src/companion-local-tts.js";
 import type { RunnerGatewayConnection } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import {
   LOCAL_TTS_STREAM_MAX_DURATION_MS,
@@ -685,17 +688,18 @@ describe("Runner Gateway local TTS", () => {
       local_tts: duoSnapshot,
     });
 
-    // Host chapter ignores synthetic voice profile ID and picks configured primary voice.
+    // Host chapter with role placeholder picks configured primary voice.
     const hostPromise = gateway.synthesizeCompanionLocalTts({
       input: "Good morning, here are your overnight highlights.",
       modelId: "kokoro-v1.1-zh",
-      voice: "vp_custom_clone",
+      voice: "podcast_host",
       speakerRole: "podcast_host",
       language: "zh",
     });
     const hostCmd = await nextSynthesizeCommand();
     expect(hostCmd.model_id).toBe("kokoro-v1.1-zh");
     expect(hostCmd.voice).toBe("zf_001");
+    expect(hostCmd.reference_audio_path).toBeUndefined();
     await connection.receive({
       type: "executed",
       kind: "local_tts_synthesize",
@@ -740,6 +744,110 @@ describe("Runner Gateway local TTS", () => {
     });
     const coHostResult = await coHostPromise;
     expect(coHostResult.voice).toBe("zm_009");
+  });
+
+  it("forwards registered vp_* voice IDs with reference_audio_path, prefers clone-capable models, and refuses headless vp_* or legacy daemons", async () => {
+    const modern = await connect(undefined, "0.84.0");
+    const baseSnapshot = ttsSnapshot("v-clone");
+    const cloneSnapshot: LocalTtsSnapshot = {
+      ...baseSnapshot,
+      models: [
+        baseSnapshot.models[0]!,
+        {
+          ...baseSnapshot.models[1]!,
+          id: "cosyvoice-clone-v2",
+          name: "CosyVoice Clone v2",
+          supports_clone: true,
+          state: "loaded",
+          active: false,
+        },
+      ],
+    };
+    await modern.connection.receive({
+      type: "runner.local_tts",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 1,
+      local_tts: cloneSnapshot,
+    });
+
+    const refPath = "/tmp/voice-companion/clips/vp_custom_clone.wav";
+    const clonePromise = modern.gateway.synthesizeCompanionLocalTts({
+      input: "Good morning in your own voice.",
+      modelId: "kokoro-v1.1-zh",
+      voice: "vp_custom_clone",
+      referenceAudioPath: refPath,
+      speakerRole: "podcast_host",
+      language: "zh",
+    });
+    const cloneCmd = await modern.nextSynthesizeCommand();
+    expect(cloneCmd.model_id).toBe("cosyvoice-clone-v2");
+    expect(cloneCmd.voice).toBe("vp_custom_clone");
+    expect(cloneCmd.reference_audio_path).toBe(refPath);
+    await modern.connection.receive({
+      type: "executed",
+      kind: "local_tts_synthesize",
+      ...identityOf(cloneCmd),
+      outcome: "succeeded",
+      audio_wav_base64: Buffer.from("RIFFcloneWAVE").toString("base64"),
+      content_type: "audio/wav",
+      sample_rate: 24_000,
+      duration_seconds: 1.5,
+      model: "cosyvoice-clone-v2",
+      voice: "vp_custom_clone",
+      requested_device: "cpu",
+      effective_device: "cpu",
+    });
+    expect((await clonePromise).voice).toBe("vp_custom_clone");
+
+    // Headless vp_* without referenceAudioPath fails diagnostically instead of silently falling back to zf_001.
+    await expect(
+      modern.gateway.synthesizeCompanionLocalTts({
+        input: "No reference path attached",
+        modelId: "kokoro-v1.1-zh",
+        voice: "vp_custom_clone",
+        speakerRole: "podcast_host",
+      }),
+    ).rejects.toMatchObject({
+      name: CompanionLocalTtsReferenceError.name,
+      code: "reference_audio_missing",
+      statusCode: 422,
+    });
+
+    // Traversal referenceAudioPath is rejected before touching the Runner Gateway.
+    await expect(
+      modern.gateway.synthesizeCompanionLocalTts({
+        input: "Traversal attempt",
+        voice: "vp_custom_clone",
+        referenceAudioPath: "/tmp/voice-companion/clips/../../etc/passwd.wav",
+      }),
+    ).rejects.toMatchObject({
+      code: "invalid_reference_audio_path",
+      statusCode: 400,
+    });
+    modern.connection.disconnect();
+
+    // Legacy < 0.84.0 daemon refuses reference_audio_path with clear diagnostic error instead of dropping it.
+    const legacy = await connect(undefined, "0.83.0");
+    await legacy.connection.receive({
+      type: "runner.local_tts",
+      protocol_version: "2",
+      runner_id: target.computerId,
+      sent_at: new Date().toISOString(),
+      revision: 1,
+      local_tts: cloneSnapshot,
+    });
+    await expect(
+      legacy.gateway.synthesizeCompanionLocalTts({
+        input: "Cloned request to legacy daemon",
+        voice: "vp_custom_clone",
+        referenceAudioPath: refPath,
+      }),
+    ).rejects.toMatchObject({
+      code: "voice_clone_unsupported",
+      statusCode: 501,
+    });
   });
 
   it("falls back to an installed local TTS model when requested model is absent and fails cleanly when none are installed", async () => {

@@ -4,11 +4,17 @@ import { isRecord } from "@linger/service-kit";
 import { hasBearerToken, type JsonLogger } from "@linger/service-kit/node";
 
 import {
+  CompanionLocalTtsReferenceError,
   CompanionLocalTtsUnavailableError,
   type CompanionLocalTtsSpeakerRole,
   type CompanionLocalTtsSynthesizer,
 } from "../companion-local-tts.js";
 import { readBodyWithLimit } from "../http-host.js";
+import {
+  isClonedVoiceProfileId,
+  MAX_REFERENCE_AUDIO_PATH_LENGTH,
+  verifyReadableReferenceAudioFile,
+} from "./companion-tts-reference.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 
 /**
@@ -36,6 +42,7 @@ export interface CompanionLocalTtsRelayOptions {
   readonly request: Request;
   readonly token: string;
   readonly synthesize?: () => CompanionLocalTtsSynthesizer | undefined;
+  readonly referenceAudioRootDir?: string;
   readonly logger: JsonLogger;
 }
 
@@ -180,6 +187,53 @@ export async function handleCompanionLocalTtsRequest(
   if (language === null) {
     return errorJson(400, "INVALID_INPUT", "language must be a short string");
   }
+  const rawReferenceAudioPath = optionalTrimmedString(
+    parsed.reference_audio_path,
+    MAX_REFERENCE_AUDIO_PATH_LENGTH,
+  );
+  if (rawReferenceAudioPath === null) {
+    return errorJson(
+      400,
+      "INVALID_REFERENCE_AUDIO_PATH",
+      "reference_audio_path must be a valid local path string",
+      { "x-tts-error-code": "invalid_reference_audio_path" },
+    );
+  }
+
+  let referenceAudioPath: string | undefined;
+  if (rawReferenceAudioPath) {
+    try {
+      referenceAudioPath = await verifyReadableReferenceAudioFile(
+        rawReferenceAudioPath,
+        options.referenceAudioRootDir,
+      );
+    } catch (error) {
+      if (error instanceof CompanionLocalTtsReferenceError) {
+        options.logger.log(
+          "warn",
+          "voice_companion.local_tts_reference_rejected",
+          {
+            code: error.code,
+            status: error.statusCode,
+          },
+        );
+        return errorJson(
+          error.statusCode,
+          error.code.toUpperCase(),
+          error.message,
+          { "x-tts-error-code": error.code },
+        );
+      }
+      throw error;
+    }
+  } else if (isClonedVoiceProfileId(voice)) {
+    return errorJson(
+      422,
+      "REFERENCE_AUDIO_MISSING",
+      `Cloned voice profile "${voice}" requires a valid reference_audio_path`,
+      { "x-tts-error-code": "reference_audio_missing" },
+    );
+  }
 
   let speakerRole: CompanionLocalTtsSpeakerRole | undefined;
   if (parsed.speaker_role !== undefined && parsed.speaker_role !== null) {
@@ -228,6 +282,7 @@ export async function handleCompanionLocalTtsRequest(
       input,
       ...(modelId ? { modelId } : {}),
       ...(voice ? { voice } : {}),
+      ...(referenceAudioPath ? { referenceAudioPath } : {}),
       ...(speakerRole ? { speakerRole } : {}),
       ...(speed !== undefined ? { speed } : {}),
       ...(language ? { language } : {}),
@@ -252,6 +307,19 @@ export async function handleCompanionLocalTtsRequest(
       },
     });
   } catch (error) {
+    if (error instanceof CompanionLocalTtsReferenceError) {
+      options.logger.log("warn", "voice_companion.local_tts_reference_error", {
+        code: error.code,
+        status: error.statusCode,
+        error: sanitizeErrorForLog(error, [options.token]),
+      });
+      return errorJson(
+        error.statusCode,
+        error.code.toUpperCase(),
+        error.message,
+        { "x-tts-error-code": error.code },
+      );
+    }
     if (error instanceof CompanionLocalTtsUnavailableError) {
       options.logger.log("warn", "voice_companion.local_tts_unavailable", {
         code: error.code,

@@ -995,30 +995,6 @@ function resolveChapterVoiceId(
   return profiles.anotherMe?.id ?? profiles.host?.id ?? null;
 }
 
-function resolveChapterReferencePath(
-  role: VoiceProfileRole,
-  profiles: {
-    readonly host: VoiceProfile | null;
-    readonly coHost: VoiceProfile | null;
-    readonly anotherMe: VoiceProfile | null;
-  },
-): string | undefined {
-  if (role === "podcast_host") {
-    return (
-      profiles.host?.referenceAudioPath ??
-      profiles.anotherMe?.referenceAudioPath
-    );
-  }
-  if (role === "co_host") {
-    return (
-      profiles.coHost?.referenceAudioPath ?? profiles.host?.referenceAudioPath
-    );
-  }
-  return (
-    profiles.anotherMe?.referenceAudioPath ?? profiles.host?.referenceAudioPath
-  );
-}
-
 /**
  * Clean deterministic offline briefing script builder used when no local LLM is
  * configured or when LLM output fails schema validation. Enforces bilingual
@@ -1434,10 +1410,12 @@ export class BriefingPodcastProducer {
           : chapter.speakerRole;
       const speaker = formatSpeakerName(effectiveRole, profiles);
       const voiceProfileId = resolveChapterVoiceId(effectiveRole, profiles);
-      const referenceAudioPath = resolveChapterReferencePath(
-        effectiveRole,
-        profiles,
-      );
+      const referenceAudioPath =
+        ttsAvailable && voiceProfileId && this.#voiceRegistry
+          ? await this.#voiceRegistry.assertReferenceAudioReadable(
+              voiceProfileId,
+            )
+          : undefined;
 
       let durationMs = estimateSpeechDurationMs(chapter.text);
       let audioBase64: string | undefined;

@@ -8,7 +8,51 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   localPrivacyDetail: "Processed on this device",
   tabBriefing: "Commute Briefing",
   tabBotFm: "Bot FM",
+  tabVoiceStudio: "Voice Studio",
   tabMeetingCoach: "Meeting Coach",
+  studioHeading: "Local Voice Cloning Studio",
+  studioDescription:
+    "Record or upload a clean 10-second WAV sample on this device to personalize Another Me and your commute podcast hosts.",
+  studioComplianceNotice:
+    "Reference clips stay strictly on this computer. Obtain explicit consent from the speaker before cloning a voice.",
+  recordCardTitle: "New 10-Second Reference Clip",
+  idealDurationBadge: "{seconds}s ideal",
+  recordSamplePrompt:
+    'Read aloud naturally: "Good morning, here is what moved overnight and the three decisions to keep on my radar today."',
+  profileNameLabel: "Voice profile name",
+  profileNamePlaceholder: "e.g. Morning Commute Host",
+  profileRoleLabel: "Default role",
+  roleAnotherMe: "Another Me",
+  rolePodcastHost: "Podcast Host",
+  roleCoHost: "Co-Host",
+  roleUnassigned: "System default",
+  startRecording: "Record 10s clip",
+  stopRecording: "Stop recording ({seconds}s)",
+  uploadWavButton: "Upload WAV clip",
+  clearPendingClip: "Clear clip",
+  saveVoiceProfile: "Save voice profile",
+  savingVoiceProfile: "Saving…",
+  recordingActiveHint:
+    "Recording locally in browser memory — aim for 10 seconds (5–30s accepted).",
+  recordingUnsupported:
+    "Live microphone recording is unavailable in this browser; upload a local WAV file instead.",
+  qualityScoreLabel: "Clip quality score",
+  qualityScoreValue: "{score}/100",
+  qualityMetaSummary: "{duration}s · {sampleRate} kHz · SNR {snr} dB",
+  qualityReady: "Ready for local cloning",
+  qualityFair: "Usable — quieter room recommended",
+  qualityNeedsRetry: "Low quality — re-record closer to the mic",
+  profilesListHeading: "Saved Voice Profiles",
+  profilesEmpty:
+    "No cloned voices saved yet. Record or upload a 10-second WAV sample to get started.",
+  assignmentsHeading: "Active Voice Assignments",
+  assignmentsDescription:
+    "Choose which local voice profile speaks for each companion role.",
+  deleteProfileButton: "Delete",
+  deleteDialogTitle: "Delete voice profile?",
+  deleteDialogDescription:
+    'This removes "{name}" and its local reference audio clip from this computer. Any role using it will fall back to the default voice.',
+  deleteConfirmButton: "Delete voice",
   cancelButton: "Cancel",
   briefingHeading: "Daily Commute Briefing Podcast",
   briefingSubtitle:

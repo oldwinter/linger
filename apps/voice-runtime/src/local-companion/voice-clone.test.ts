@@ -5,6 +5,7 @@ import {
   rm,
   stat,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -654,5 +655,121 @@ describe("VoiceCloneRegistry storage, path confinement, and loopback adapter", (
     );
     const remainingFiles = await readdir(path.join(linkDir, "clips"));
     expect(remainingFiles.filter((f) => f.endsWith(".tmp"))).toHaveLength(0);
+  });
+
+  it("forwards cloned vp_* voice IDs with reference_audio_path and raises diagnostic errors when reference audio is missing or unsafe", async () => {
+    const synthWav = createSpeechLikeWav({
+      durationSec: 2,
+      sampleRateHz: 24_000,
+    });
+    const dir = await makeTempDir();
+    const registry = new VoiceCloneRegistry({ storageDir: dir });
+    const profile = await registry.registerProfile({
+      id: "vp_morning_host",
+      name: "Morning Host",
+      role: "podcast_host",
+      wavAudio: createSpeechLikeWav({ durationSec: 10, sampleRateHz: 16_000 }),
+    });
+
+    const verifiedPath = await registry.assertReferenceAudioReadable(
+      profile.id,
+    );
+    expect(verifiedPath).toBe(profile.referenceAudioPath);
+
+    let capturedPayload: Record<string, unknown> | undefined;
+    const okAdapter = new HttpLoopbackTtsAdapter({
+      endpointUrl:
+        "http://127.0.0.1:4319/internal/v1/voice-companion/local-tts/v1/audio/speech",
+      fetchImpl: vi.fn<typeof fetch>(async (_url, init) => {
+        capturedPayload = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as Record<string, unknown>;
+        return new Response(new Uint8Array(synthWav), {
+          status: 200,
+          headers: { "content-type": "audio/wav" },
+        });
+      }),
+    });
+    await okAdapter.synthesize({
+      text: "Here is your cloned commute summary.",
+      voiceProfileId: profile.id,
+      speakerRole: "podcast_host",
+      referenceAudioPath: profile.referenceAudioPath,
+      language: "en",
+    });
+    expect(capturedPayload).toMatchObject({
+      voice: "vp_morning_host",
+      reference_audio_path: profile.referenceAudioPath,
+      speaker_role: "podcast_host",
+      language: "en",
+    });
+
+    // Rejects cloned vp_* synthesis without referenceAudioPath instead of silent fallback.
+    await expect(
+      okAdapter.synthesize({
+        text: "Missing reference clip",
+        voiceProfileId: "vp_morning_host",
+      }),
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: "reference_audio_unavailable" }),
+    );
+
+    // Rejects relative, traversal, and non-WAV reference paths before network I/O.
+    for (const badPath of [
+      "relative/vp_1.wav",
+      "/tmp/clips/../etc/passwd.wav",
+      "/tmp/clips/not-audio.txt",
+    ]) {
+      await expect(
+        okAdapter.synthesize({
+          text: "Traversal check",
+          voiceProfileId: "vp_morning_host",
+          referenceAudioPath: badPath,
+        }),
+      ).rejects.toThrowError(
+        expect.objectContaining({ code: "path_traversal_rejected" }),
+      );
+    }
+
+    // Maps upstream relay reference_audio_unavailable error cleanly with status 422.
+    const missingUpstreamAdapter = new HttpLoopbackTtsAdapter({
+      endpointUrl:
+        "http://127.0.0.1:4319/internal/v1/voice-companion/local-tts/v1/audio/speech",
+      fetchImpl: vi.fn<typeof fetch>(async () =>
+        Response.json(
+          {
+            error: {
+              code: "REFERENCE_AUDIO_UNAVAILABLE",
+              message:
+                "Cloned voice reference audio clip was not found on disk",
+            },
+          },
+          {
+            status: 422,
+            headers: { "x-tts-error-code": "reference_audio_unavailable" },
+          },
+        ),
+      ),
+    });
+    await expect(
+      missingUpstreamAdapter.synthesize({
+        text: "Upstream missing clip",
+        voiceProfileId: "vp_morning_host",
+        referenceAudioPath: profile.referenceAudioPath,
+      }),
+    ).rejects.toThrowError(
+      expect.objectContaining({
+        code: "reference_audio_unavailable",
+        statusCode: 422,
+      }),
+    );
+
+    // Deleting the stored clip causes assertReferenceAudioReadable to raise reference_audio_unavailable.
+    await unlink(profile.referenceAudioPath);
+    await expect(
+      registry.assertReferenceAudioReadable(profile.id),
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: "reference_audio_unavailable" }),
+    );
   });
 });

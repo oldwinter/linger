@@ -317,13 +317,22 @@ RETURNING
 
 -- name: ApplyLifeUndercurrentAction :one
 UPDATE public.life_undercurrent_experiments
-SET status = sqlc.arg(status)::text,
+SET status = CASE
+        WHEN sqlc.arg(status)::text = 'unmute' THEN
+            CASE
+                WHEN evidence_days >= required_days THEN 'surfaced'
+                ELSE 'collecting'
+            END
+        ELSE sqlc.arg(status)::text
+    END,
     started_at = CASE
         WHEN sqlc.arg(status)::text = 'trying' THEN coalesce(started_at, sqlc.arg(now_at)::timestamptz)
+        WHEN sqlc.arg(status)::text = 'unmute' THEN NULL
         ELSE started_at
     END,
     ends_at = CASE
         WHEN sqlc.arg(status)::text = 'trying' THEN coalesce(ends_at, sqlc.arg(trial_ends_at)::timestamptz)
+        WHEN sqlc.arg(status)::text = 'unmute' THEN NULL
         ELSE ends_at
     END,
     feedback_note = CASE
@@ -335,7 +344,7 @@ WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND (
-      sqlc.arg(status)::text IN ('muted', 'dismissed')
+      sqlc.arg(status)::text IN ('muted', 'dismissed', 'unmute')
       OR evidence_days >= required_days
   )
 RETURNING

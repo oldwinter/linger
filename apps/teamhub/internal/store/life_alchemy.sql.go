@@ -13,13 +13,22 @@ import (
 
 const applyLifeUndercurrentAction = `-- name: ApplyLifeUndercurrentAction :one
 UPDATE public.life_undercurrent_experiments
-SET status = $1::text,
+SET status = CASE
+        WHEN $1::text = 'unmute' THEN
+            CASE
+                WHEN evidence_days >= required_days THEN 'surfaced'
+                ELSE 'collecting'
+            END
+        ELSE $1::text
+    END,
     started_at = CASE
         WHEN $1::text = 'trying' THEN coalesce(started_at, $2::timestamptz)
+        WHEN $1::text = 'unmute' THEN NULL
         ELSE started_at
     END,
     ends_at = CASE
         WHEN $1::text = 'trying' THEN coalesce(ends_at, $3::timestamptz)
+        WHEN $1::text = 'unmute' THEN NULL
         ELSE ends_at
     END,
     feedback_note = CASE
@@ -31,7 +40,7 @@ WHERE id = $6::text
   AND tenant_id = $7::text
   AND owner_actor_id = $8::text
   AND (
-      $1::text IN ('muted', 'dismissed')
+      $1::text IN ('muted', 'dismissed', 'unmute')
       OR evidence_days >= required_days
   )
 RETURNING

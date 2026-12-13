@@ -1,7 +1,7 @@
 import { ArrowUpRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useParams, useSearchParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -440,6 +440,27 @@ export function VoiceSettingsPage() {
                 settings={settings}
                 tenantId={tenantId}
               />
+
+              <SettingsSection title={t(m.voiceCloningHeading)}>
+                <SettingsCard>
+                  <SettingRow
+                    description={t(m.voiceCloningDescription)}
+                    label={t(m.voiceCloningTitle)}
+                  >
+                    <Link
+                      className={buttonClassName({
+                        size: "compact",
+                        tone: "secondary",
+                      })}
+                      data-testid="voice-settings-open-voice-studio"
+                      to={`/t/${encodeURIComponent(tenantId)}/briefing?tab=studio`}
+                    >
+                      {t(m.voiceCloningOpenAction)}
+                      <Icon icon={ArrowUpRight01Icon} size={14} />
+                    </Link>
+                  </SettingRow>
+                </SettingsCard>
+              </SettingsSection>
             </div>
           )}
         </>

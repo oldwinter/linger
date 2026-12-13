@@ -9,6 +9,7 @@ export interface CompanionLocalTtsRequest {
   readonly input: string;
   readonly modelId?: string;
   readonly voice?: string;
+  readonly referenceAudioPath?: string;
   readonly speakerRole?: CompanionLocalTtsSpeakerRole;
   readonly speed?: number;
   readonly language?: string;
@@ -29,6 +30,28 @@ export interface CompanionLocalTtsResult {
 export type CompanionLocalTtsSynthesizer = (
   request: CompanionLocalTtsRequest,
 ) => Promise<CompanionLocalTtsResult>;
+
+/** Structured diagnostic codes for cloned-voice reference audio failures. */
+export type CompanionLocalTtsReferenceErrorCode =
+  | "invalid_reference_audio_path"
+  | "reference_audio_forbidden"
+  | "reference_audio_missing"
+  | "reference_audio_unavailable"
+  | "reference_audio_invalid"
+  | "voice_clone_unsupported";
+
+/** Raised when cloned-voice reference audio validation or runtime support fails. */
+export class CompanionLocalTtsReferenceError extends Error {
+  constructor(
+    readonly code: CompanionLocalTtsReferenceErrorCode,
+    readonly statusCode: 400 | 403 | 422 | 501,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "CompanionLocalTtsReferenceError";
+  }
+}
 
 /** Raised when no online Computer has a ready local TTS model or synthesis cannot run. */
 export class CompanionLocalTtsUnavailableError extends Error {

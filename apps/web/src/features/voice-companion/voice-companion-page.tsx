@@ -1,6 +1,10 @@
 import { errorMessage } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { AudioWave01Icon, HeadphonesIcon } from "@hugeicons/core-free-icons";
+import {
+  AudioWave01Icon,
+  HeadphonesIcon,
+  Mic01Icon,
+} from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInRouterContext, useParams, useSearchParams } from "react-router";
@@ -35,13 +39,17 @@ import { createVoiceCompanionClient, type VoiceCompanionClient } from "./api";
 import { CommutePodcastPlayer } from "./commute-podcast-player";
 import { MeetingCoachSidebar } from "./meeting-coach-sidebar";
 import {
+  useAssignVoiceRoleMutation,
+  useDeleteVoiceMutation,
   useGenerateBriefingMutation,
   useLatestBriefing,
   useMeetingCoachState,
   usePinCoachCardMutation,
   usePlaybackControlMutation,
+  useRegisterVoiceMutation,
   useResetMeetingCoachMutation,
   useToggleCoachQuietModeMutation,
+  useVoiceRegistry,
 } from "./queries";
 import type {
   BargeInHandoffPayload,
@@ -52,13 +60,17 @@ import type {
   BriefingRoutineState,
   MeetingCoachStateSnapshot,
   PlaybackCommandRequest,
+  RegisterVoiceProfileRequest,
+  VoiceProfileRole,
+  VoiceRegistrySnapshot,
 } from "./types";
+import { VoiceCloneStudio } from "./voice-clone-studio";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
 
-type PrimaryWorkspaceTab = "briefing" | "bot-fm";
+type PrimaryWorkspaceTab = "briefing" | "bot-fm" | "studio";
 
 function parseWorkspaceTab(raw: string | null): PrimaryWorkspaceTab {
-  if (raw === "bot-fm" || raw === "briefing") {
+  if (raw === "bot-fm" || raw === "briefing" || raw === "studio") {
     return raw;
   }
   return "briefing";
@@ -88,6 +100,15 @@ const EMPTY_BRIEFING_INPUT: BriefingInput = {
   meetingFollowUps: [],
   pocketNotes: [],
   highlights: [],
+};
+
+const EMPTY_VOICE_REGISTRY: VoiceRegistrySnapshot = {
+  profiles: [],
+  assignments: {
+    another_me: null,
+    podcast_host: null,
+    co_host: null,
+  },
 };
 
 const FALLBACK_COACH_STATE: MeetingCoachStateSnapshot = {
@@ -534,8 +555,12 @@ function VoiceCompanionPageContent({
 
   const showMeetingCoach = useMeetingCoachEnabled();
   const briefingQuery = useLatestBriefing(client, scope);
+  const voiceRegistryQuery = useVoiceRegistry(client, scope);
   const coachQuery = useMeetingCoachState(client, scope, showMeetingCoach);
 
+  const registerVoice = useRegisterVoiceMutation(client, scope);
+  const assignVoiceRole = useAssignVoiceRoleMutation(client, scope);
+  const deleteVoice = useDeleteVoiceMutation(client, scope);
   const generateBriefing = useGenerateBriefingMutation(client, scope);
   const controlPlayback = usePlaybackControlMutation(client, scope);
   const toggleQuietMode = useToggleCoachQuietModeMutation(client, scope);
@@ -602,6 +627,15 @@ function VoiceCompanionPageContent({
         </>
       ),
     },
+    {
+      id: "studio",
+      label: (
+        <>
+          <Icon icon={Mic01Icon} size={14} />
+          <span>{t(m.tabVoiceStudio)}</span>
+        </>
+      ),
+    },
   ];
 
   const isLoadingInitial = showMeetingCoach
@@ -622,6 +656,29 @@ function VoiceCompanionPageContent({
         errorMessage: formatError(scheduleMorningRoutineMutation.error),
       }
     : undefined;
+
+  async function handleRegisterVoice(request: RegisterVoiceProfileRequest) {
+    await registerVoice.mutateAsync(request);
+  }
+
+  async function handleAssignVoiceRole(
+    role: VoiceProfileRole,
+    profileId: string | null,
+  ) {
+    try {
+      await assignVoiceRole.mutateAsync({ role, profileId });
+    } catch {
+      // Surfaced via assignVoiceRole.error.
+    }
+  }
+
+  async function handleDeleteVoice(profileId: string) {
+    try {
+      await deleteVoice.mutateAsync(profileId);
+    } catch {
+      // Surfaced via deleteVoice.error.
+    }
+  }
 
   async function handleGenerateBriefing(style: BriefingPodcastStyle) {
     setHandoffError(null);
@@ -823,6 +880,33 @@ function VoiceCompanionPageContent({
                 session={briefingQuery.data?.briefing ?? null}
                 tenantId={tenantId}
               />
+            ) : activeTab === "studio" ? (
+              voiceRegistryQuery.isLoading ? (
+                <Skeleton className="h-72 w-full rounded-xl" />
+              ) : (
+                <VoiceCloneStudio
+                  assignments={
+                    voiceRegistryQuery.data?.assignments ??
+                    EMPTY_VOICE_REGISTRY.assignments
+                  }
+                  errorMessage={
+                    formatError(registerVoice.error) ??
+                    formatError(assignVoiceRole.error) ??
+                    formatError(deleteVoice.error) ??
+                    formatError(voiceRegistryQuery.error)
+                  }
+                  isAssigning={assignVoiceRole.isPending}
+                  isDeleting={deleteVoice.isPending}
+                  isRegistering={registerVoice.isPending}
+                  onAssignRole={handleAssignVoiceRole}
+                  onDeleteVoice={handleDeleteVoice}
+                  onRegisterVoice={handleRegisterVoice}
+                  profiles={
+                    voiceRegistryQuery.data?.profiles ??
+                    EMPTY_VOICE_REGISTRY.profiles
+                  }
+                />
+              )
             ) : (
               <BotFmControls />
             )}

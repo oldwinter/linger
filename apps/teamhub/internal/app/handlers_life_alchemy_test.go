@@ -207,3 +207,85 @@ func TestLifeAlchemyErrorMappingsAndPayloadLimits(t *testing.T) {
 		t.Fatalf("missing no-store header on flashback action")
 	}
 }
+
+func TestLifeAlchemyMutedUndercurrentOverviewAndUnmuteAction(t *testing.T) {
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+	var seenAction string
+	var seenExperimentID string
+
+	app := &App{
+		lifeAlchemy: &stubLifeAlchemyService{
+			overviewFn: func(_ context.Context, tenantID, ownerActorID string, input lifealchemy.OverviewInput) (lifealchemy.OverviewResult, error) {
+				return lifealchemy.OverviewResult{
+					ReferenceDay:  "2026-12-07",
+					Redacted:      input.Redact,
+					SamplePreview: false,
+					MaxTickets:    lifealchemy.MaxTicketsPerOwner,
+					Tickets:       []lifealchemy.Ticket{lifealchemy.BuildSampleTicket(tenantID, ownerActorID, now)},
+					Undercurrent: lifealchemy.UndercurrentSummary{
+						Status:            lifealchemy.StatusMuted,
+						EvidenceDays:      9,
+						RequiredDays:      14,
+						MutedExperimentID: "lue_muted_1",
+					},
+				}, nil
+			},
+			undercurrentActionFn: func(_ context.Context, _, _, experimentID string, input lifealchemy.UndercurrentActionInput) (lifealchemy.UndercurrentExperiment, error) {
+				seenExperimentID = experimentID
+				seenAction = input.Action
+				return lifealchemy.UndercurrentExperiment{
+					ID:           experimentID,
+					PatternKey:   "weekly_rhythm_peak",
+					Title:        "Tuesdays carry the densest trace",
+					Hypothesis:   "Calm observation.",
+					EvidenceDays: 9,
+					RequiredDays: 14,
+					Status:       lifealchemy.StatusCollecting,
+					UpdatedAt:    now,
+				}, nil
+			},
+		},
+	}
+
+	cOverview, recOverview := newLifeAlchemyTestContext(http.MethodGet, "/v0/tenants/ten_1/life-alchemy/overview", "", "ten_1", "", "", "ten_1", "act_human")
+	cOverview.Set(contractParamsKey, httpapi.GetLifeAlchemyOverviewParams{})
+	app.getLifeAlchemyOverview(cOverview)
+	if recOverview.Code != http.StatusOK {
+		t.Fatalf("overview status=%d want 200 body=%s", recOverview.Code, recOverview.Body.String())
+	}
+	var overviewPayload httpapi.LifeAlchemyOverviewResponse
+	if err := json.Unmarshal(recOverview.Body.Bytes(), &overviewPayload); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if overviewPayload.Undercurrent.Status != httpapi.LifeUndercurrentStatusMuted ||
+		overviewPayload.Undercurrent.Experiment != nil ||
+		overviewPayload.Undercurrent.MutedExperimentId == nil ||
+		*overviewPayload.Undercurrent.MutedExperimentId != "lue_muted_1" {
+		t.Fatalf("unexpected muted undercurrent payload: %+v", overviewPayload.Undercurrent)
+	}
+
+	cUnmute, recUnmute := newLifeAlchemyTestContext(
+		http.MethodPost,
+		"/v0/tenants/ten_1/life-alchemy/undercurrents/lue_muted_1/action",
+		`{"action":"unmute"}`,
+		"ten_1",
+		"experimentId",
+		"lue_muted_1",
+		"ten_1",
+		"act_human",
+	)
+	app.applyLifeAlchemyUndercurrentAction(cUnmute)
+	if recUnmute.Code != http.StatusOK {
+		t.Fatalf("unmute status=%d want 200 body=%s", recUnmute.Code, recUnmute.Body.String())
+	}
+	if seenExperimentID != "lue_muted_1" || seenAction != lifealchemy.UndercurrentActionUnmute {
+		t.Fatalf("unexpected action call: id=%q action=%q", seenExperimentID, seenAction)
+	}
+	var expPayload httpapi.LifeUndercurrentExperiment
+	if err := json.Unmarshal(recUnmute.Body.Bytes(), &expPayload); err != nil {
+		t.Fatalf("decode unmute response: %v", err)
+	}
+	if expPayload.Status != httpapi.LifeUndercurrentStatusCollecting || expPayload.StartedAt != nil || expPayload.EndsAt != nil {
+		t.Fatalf("unexpected restored experiment: %+v", expPayload)
+	}
+}

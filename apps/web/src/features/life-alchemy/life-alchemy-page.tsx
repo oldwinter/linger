@@ -487,6 +487,7 @@ export function LifeAlchemyPage() {
                     void handleUndercurrentAction(experimentId, action)
                   }
                   restoreExperimentId={
+                    data.undercurrent.muted_experiment_id ??
                     data.undercurrent.experiment?.id ??
                     mutedExperimentId ??
                     undefined

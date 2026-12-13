@@ -3751,24 +3751,25 @@ func (CapabilityLocalTtsActionRefused) RequiredFields() []string {
 
 // CapabilityLocalTtsSynthesizeExecute mirrors the CapabilityLocalTtsSynthesizeExecute schema shape.
 type CapabilityLocalTtsSynthesizeExecute struct {
-	ProtocolVersion   string   `json:"protocol_version"`
-	CommandID         string   `json:"command_id"`
-	RunnerID          string   `json:"runner_id"`
-	TenantID          string   `json:"tenant_id"`
-	OwnerActorID      string   `json:"owner_actor_id"`
-	ConnectionEpoch   uint64   `json:"connection_epoch"`
-	ExpiresAt         string   `json:"expires_at"`
-	Type              string   `json:"type"`
-	Kind              string   `json:"kind"`
-	Input             string   `json:"input"`
-	ModelID           string   `json:"model_id,omitempty"`
-	Voice             string   `json:"voice,omitempty"`
-	Speed             *float64 `json:"speed,omitempty"`
-	ResponseFormat    string   `json:"response_format,omitempty"`
-	UseGpu            *bool    `json:"use_gpu,omitempty"`
-	KeepLoadedSeconds *int64   `json:"keep_loaded_seconds,omitempty"`
-	Instructions      string   `json:"instructions,omitempty"`
-	ContextID         string   `json:"context_id,omitempty"`
+	ProtocolVersion    string   `json:"protocol_version"`
+	CommandID          string   `json:"command_id"`
+	RunnerID           string   `json:"runner_id"`
+	TenantID           string   `json:"tenant_id"`
+	OwnerActorID       string   `json:"owner_actor_id"`
+	ConnectionEpoch    uint64   `json:"connection_epoch"`
+	ExpiresAt          string   `json:"expires_at"`
+	Type               string   `json:"type"`
+	Kind               string   `json:"kind"`
+	Input              string   `json:"input"`
+	ModelID            string   `json:"model_id,omitempty"`
+	Voice              string   `json:"voice,omitempty"`
+	ReferenceAudioPath string   `json:"reference_audio_path,omitempty"`
+	Speed              *float64 `json:"speed,omitempty"`
+	ResponseFormat     string   `json:"response_format,omitempty"`
+	UseGpu             *bool    `json:"use_gpu,omitempty"`
+	KeepLoadedSeconds  *int64   `json:"keep_loaded_seconds,omitempty"`
+	Instructions       string   `json:"instructions,omitempty"`
+	ContextID          string   `json:"context_id,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a CapabilityLocalTtsSynthesizeExecute.

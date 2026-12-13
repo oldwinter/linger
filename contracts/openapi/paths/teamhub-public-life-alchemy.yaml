@@ -189,7 +189,7 @@ tenantLifeAlchemyUndercurrentAction:
   post:
     tags: [Life Alchemy]
     operationId: applyLifeAlchemyUndercurrentAction
-    summary: Apply a quiet, zero-penalty action (try, dismiss, or mute) to one 14-day undercurrent experiment.
+    summary: Apply a quiet, zero-penalty action (try, dismiss, mute, or unmute) to one 14-day undercurrent experiment.
     requestBody:
       required: true
       content:
