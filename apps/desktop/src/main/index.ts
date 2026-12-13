@@ -299,15 +299,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     });
   const webSessionCookie = createWebSessionCookieReader(session.defaultSession);
   const loginShell = resolveLoginShell(log);
-  const { outboundFetch, bundleUpdateFetch } = createAirgapGuardedFetches(
-    loginShell,
-    log,
-    {
+  const { outboundFetch, updateFetch, bundleUpdateFetch } =
+    createAirgapGuardedFetches(loginShell, log, {
       netFetch: (input, init) => net.fetch(input, init),
       fromPartition: (part, opts) => session.fromPartition(part, opts),
       resolveProxy: (url) => session.defaultSession.resolveProxy(url),
-    },
-  );
+    });
   const shellDaemonPath = daemonExecutable();
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
   const bundleStoreRef: { current?: BundleStoreModule } = {};
@@ -522,7 +519,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     install: updateInstall,
     downloadDirectory: path.join(userData, "updates"),
     logDirectory: path.join(userData, "logs"),
-    fetch: observeDesktop(outboundFetch),
+    fetch: observeDesktop(updateFetch),
     prepareUpdate: (stagedPath, signal) =>
       localServer.prepareUpdateTool(stagedPath, signal),
     canSurviveShellRestart: createCanSurviveShellRestart({

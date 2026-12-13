@@ -824,6 +824,7 @@ export class BundleUpdaterModule implements Module {
         return await updateFetch(initialUrl, {
           signal,
           ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+          allowLocal: allowLoopbackUpdateFeed(),
         });
       } catch (error) {
         if (
@@ -841,11 +842,6 @@ export class BundleUpdaterModule implements Module {
     let requireHttps = initialUrl.protocol === "https:";
     const initialRestricted = isRestrictedNetworkHost(initialUrl.hostname);
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      if (!isAllowedFeedUrl(current)) {
-        throw new ManifestError(
-          `Refusing non-HTTPS update URL: ${current.toString()}`,
-        );
-      }
       if (requireHttps && current.protocol !== "https:") {
         throw new ManifestError(
           `Refusing HTTPS downgrade redirect to ${current.protocol}`,
@@ -858,6 +854,11 @@ export class BundleUpdaterModule implements Module {
       ) {
         throw new ManifestError(
           `Refusing update redirect to restricted host: ${current.hostname}`,
+        );
+      }
+      if (!isAllowedFeedUrl(current)) {
+        throw new ManifestError(
+          `Refusing non-HTTPS update URL: ${current.toString()}`,
         );
       }
       if (signal.aborted) {

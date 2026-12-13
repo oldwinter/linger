@@ -82,6 +82,10 @@ import {
   type ShellDownloadProgress,
 } from "./update-download.js";
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
+import {
+  isTrustedDownloadPageUrl,
+  parseTrustedDownloadPageUrl,
+} from "./update-feed-policy.js";
 import { evaluateRollbackEligibility } from "./update-guard-report.js";
 import {
   extractMacUpdateArchive,
@@ -2115,10 +2119,13 @@ export class UpdaterModule implements Module {
     const pageUrl = new URL(targetUrl);
     if (
       !isAllowedUpdateFeedUrl(pageUrl, {
-        allowLoopback: allowLoopbackUpdateFeed(),
+        allowLocal: allowLoopbackUpdateFeed(),
       })
     ) {
       throw new UpdateError("The update feed must use https");
+    }
+    if (!isTrustedDownloadPageUrl(pageUrl)) {
+      throw new UpdateError("Refusing to open untrusted download page URL");
     }
     await this.#options.openExternal(pageUrl.toString());
   }
@@ -2151,7 +2158,11 @@ export class UpdaterModule implements Module {
         await this.download();
         return;
       }
-      await this.#options.openExternal(state.url);
+      const trustedUrl = parseTrustedDownloadPageUrl(state.url);
+      if (!trustedUrl) {
+        throw new UpdateError("Refusing to open untrusted download page URL");
+      }
+      await this.#options.openExternal(trustedUrl.toString());
       return;
     }
     if (state.kind !== "ready" && state.kind !== "waiting") return;
@@ -3011,6 +3022,7 @@ export class UpdaterModule implements Module {
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.headers ? { headers: options.headers } : {}),
         idleTimeoutMs,
+        allowLocal: allowLoopbackUpdateFeed(),
       });
     }
     if (options.signal?.aborted) {

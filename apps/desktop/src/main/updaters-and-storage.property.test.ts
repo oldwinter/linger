@@ -448,21 +448,21 @@ describe("updateFetch redirect cap, protocol downgrade, credentials, and abort [
       res.end();
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const local = { allowLocal: true };
     try {
-      await expect(
-        updateFetch(new URL(`http://127.0.0.1:${port}/cred`)),
-      ).rejects.toThrow(/credentials/iu);
-
+      await expect(updateFetch(new URL(`${base}/cred`), local)).rejects.toThrow(
+        /credentials/iu,
+      );
       await fc.assert(
         fc.asyncProperty(fc.integer({ min: 0, max: 24 }), async (hops) => {
-          const target = new URL(`http://127.0.0.1:${port}/hop/${hops}`);
+          const target = new URL(`${base}/hop/${hops}`);
           if (hops <= 20) {
-            const resp = await updateFetch(target);
+            const resp = await updateFetch(target, local);
             expect(resp.status).toBe(200);
             expect(await resp.text()).toBe("ok");
           } else {
-            await expect(updateFetch(target)).rejects.toThrow(
+            await expect(updateFetch(target, local)).rejects.toThrow(
               /redirected too many times/iu,
             );
           }

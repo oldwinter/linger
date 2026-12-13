@@ -2,14 +2,29 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 
 import { z } from "zod";
 
+import {
+  DEFAULT_FEED_URL,
+  RELEASE_TAG_PREFIX,
+  isAllowedUpdateFeedUrl,
+  isRestrictedNetworkHost,
+  isValidVersion,
+  type AllowedUpdateFeedOptions,
+} from "./update-feed-policy.js";
+
 // The update feed has the layout of GitHub Releases: the newest stable
 // release's manifest.json plus manifest.json.sig (an Ed25519 signature over
 // the exact manifest bytes) at <feed>/latest/download/, and each package in
 // the release of the version the signed manifest names, at
 // <feed>/download/desktop-v<version>/. A prerelease never becomes the latest
 // release, so it is never offered.
-export const DEFAULT_FEED_URL = "https://github.com/oldwinter/linger/releases";
-export const RELEASE_TAG_PREFIX = "v";
+export {
+  DEFAULT_FEED_URL,
+  RELEASE_TAG_PREFIX,
+  isAllowedUpdateFeedUrl,
+  isRestrictedNetworkHost,
+  isValidVersion,
+  type AllowedUpdateFeedOptions,
+};
 export const MANIFEST_FILE = "manifest.json";
 export const SIGNATURE_FILE = "manifest.json.sig";
 export const APP_MANIFEST_FILE = "app-manifest.json";
@@ -22,10 +37,6 @@ MCowBQYDK2VwAyEAWLMTyNYGKXGTauGyWI58wfECwYhrEOjtce9CHEbKh/0=
 -----END PUBLIC KEY-----`;
 
 const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
-
-export function isValidVersion(version: string): boolean {
-  return VERSION.test(version);
-}
 const SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_HASH_ID = /^(?:sha256:)?[A-Za-z0-9._-]{1,128}$/;
@@ -357,111 +368,6 @@ export function applyUpdateMirrorUrl(
   if (targetUrl.hostname.toLowerCase() !== "github.com") return targetUrl;
   const prefix = trimmed.endsWith("/") ? trimmed : `${trimmed}/`;
   return new URL(`${prefix}${targetUrl.toString()}`);
-}
-
-const LOOPBACK_FEED_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-
-function parseIpv4Octets(hostname: string): number[] | undefined {
-  const parts = hostname.split(".");
-  if (parts.length !== 4) return undefined;
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return undefined;
-    const n = Number(part);
-    if (n < 0 || n > 255) return undefined;
-    octets.push(n);
-  }
-  return octets;
-}
-
-function isRestrictedIpv4Octets(octets: readonly number[]): boolean {
-  const [a = -1, b = -1] = octets;
-  // 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local/IMDS),
-  // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (RFC1918), 100.64.0.0/10 (CGNAT).
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127)
-  );
-}
-
-/**
- * Returns true for loopback, unspecified, link-local, cloud-metadata, or
- * private-network host literals (including IPv4-mapped IPv6 forms produced by
- * WHATWG URL normalization). Used to reject SSRF redirects from public hosts.
- */
-export function isRestrictedNetworkHost(hostname: string): boolean {
-  const normalized = hostname
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
-  if (!normalized) return true;
-  if (
-    normalized === "localhost" ||
-    normalized.endsWith(".localhost") ||
-    normalized === "::1" ||
-    normalized === "::" ||
-    normalized === "0:0:0:0:0:0:0:1" ||
-    normalized === "0:0:0:0:0:0:0:0" ||
-    normalized === "fd00:ec2::254"
-  ) {
-    return true;
-  }
-  const v4 = parseIpv4Octets(normalized);
-  if (v4) return isRestrictedIpv4Octets(v4);
-  if (normalized.includes(":")) {
-    // Link-local (fe80::/10) and unique local (fc00::/7).
-    const firstHextet = normalized.split(":")[0] ?? "";
-    if (/^[0-9a-f]{1,4}$/.test(firstHextet)) {
-      const value = Number.parseInt(firstHextet, 16);
-      if ((value & 0xffc0) === 0xfe80 || (value & 0xfe00) === 0xfc00) {
-        return true;
-      }
-    }
-    // IPv4-mapped IPv6 in dotted form (::ffff:127.0.0.1) or normalized hex form (::ffff:7f00:1).
-    const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
-    if (mappedDotted?.[1]) {
-      const mapped = parseIpv4Octets(mappedDotted[1]);
-      if (mapped) return isRestrictedIpv4Octets(mapped);
-    }
-    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
-      normalized,
-    );
-    if (mappedHex?.[1] && mappedHex?.[2]) {
-      const hi = Number.parseInt(mappedHex[1], 16);
-      const lo = Number.parseInt(mappedHex[2], 16);
-      return isRestrictedIpv4Octets([
-        (hi >> 8) & 0xff,
-        hi & 0xff,
-        (lo >> 8) & 0xff,
-        lo & 0xff,
-      ]);
-    }
-  }
-  return false;
-}
-
-/**
- * Enforces HTTPS for update manifests, bundle artifacts, and changelog feeds,
- * permitting plain HTTP only on loopback hosts when explicitly opted in for
- * local verification feeds.
- */
-export function isAllowedUpdateFeedUrl(
-  url: URL,
-  options: { readonly allowLoopback?: boolean } = {},
-): boolean {
-  if (url.username || url.password) return false;
-  if (url.protocol === "https:") return true;
-  return (
-    url.protocol === "http:" &&
-    options.allowLoopback === true &&
-    LOOPBACK_FEED_HOSTS.has(url.hostname)
-  );
 }
 
 function resolveChannelFeedBase(

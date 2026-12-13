@@ -99,7 +99,9 @@ describe("updateFetch", () => {
         response.end(body);
       });
       for (let i = 0; i < 3; i++) {
-        const response = await updateFetch(new URL(`${url}/package`));
+        const response = await updateFetch(new URL(`${url}/package`), {
+          allowLocal: true,
+        });
         expect(response.status).toBe(200);
         expect((await slowRead(response)).equals(body)).toBe(true);
       }
@@ -119,7 +121,9 @@ describe("updateFetch", () => {
       response.writeHead(302, { location: `${assets}/asset` });
       response.end("redirecting");
     });
-    const response = await updateFetch(new URL(`${releases}/download/x`));
+    const response = await updateFetch(new URL(`${releases}/download/x`), {
+      allowLocal: true,
+    });
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("served /signed/asset");
   });
@@ -132,7 +136,9 @@ describe("updateFetch", () => {
       });
       response.write(randomBytes(100_000), () => response.socket?.destroy());
     });
-    const response = await updateFetch(new URL(`${url}/package`));
+    const response = await updateFetch(new URL(`${url}/package`), {
+      allowLocal: true,
+    });
     await expect(slowRead(response)).rejects.toThrow();
   });
 
@@ -141,7 +147,9 @@ describe("updateFetch", () => {
       response.writeHead(404);
       response.end("missing");
     });
-    const response = await updateFetch(new URL(`${url}/manifest.json`));
+    const response = await updateFetch(new URL(`${url}/manifest.json`), {
+      allowLocal: true,
+    });
     expect(response.status).toBe(404);
     expect(response.ok).toBe(false);
     expect(response.body).toBeNull();
@@ -152,9 +160,9 @@ describe("updateFetch", () => {
       response.writeHead(302, { location: "/again" });
       response.end();
     });
-    await expect(updateFetch(new URL(`${url}/package`))).rejects.toThrow(
-      "/package redirected too many times",
-    );
+    await expect(
+      updateFetch(new URL(`${url}/package`), { allowLocal: true }),
+    ).rejects.toThrow("/package redirected too many times");
   });
 
   it("refuses protocols other than http and https", async () => {
@@ -175,9 +183,9 @@ describe("updateFetch", () => {
       });
       res.end();
     });
-    await expect(updateFetch(new URL(`${credRedirect}/pkg`))).rejects.toThrow(
-      "Refusing update URL with embedded credentials",
-    );
+    await expect(
+      updateFetch(new URL(`${credRedirect}/pkg`), { allowLocal: true }),
+    ).rejects.toThrow("Refusing update URL with embedded credentials");
 
     // HTTPS -> HTTP downgrade redirect is refused.
     const httpsSpy = vi.spyOn(https, "get").mockImplementation(((
@@ -212,6 +220,7 @@ describe("updateFetch", () => {
     const controller = new AbortController();
     const pending = updateFetch(new URL(`${stalled}/stalled`), {
       signal: controller.signal,
+      allowLocal: true,
     });
     controller.abort(new Error("stop update"));
     await expect(pending).rejects.toThrow(/stop update|Aborted/);
@@ -225,7 +234,9 @@ describe("updateFetch", () => {
       });
       res.end("hello");
     });
-    const okRes = await updateFetch(new URL(`${url}/manifest.json`));
+    const okRes = await updateFetch(new URL(`${url}/manifest.json`), {
+      allowLocal: true,
+    });
     expect(okRes.headers.get("content-length")).toBe("5");
     expect(okRes.headers.get("content-type")).toBe("application/json");
     expect(await okRes.text()).toBe("hello");
@@ -294,6 +305,7 @@ describe("updateFetch", () => {
         Range: "bytes=6-",
         Authorization: "Bearer must-not-forward",
       },
+      allowLocal: true,
     });
     expect(partial.status).toBe(206);
     expect(partial.headers.get("accept-ranges")).toBe("bytes");
@@ -305,6 +317,7 @@ describe("updateFetch", () => {
     await expect(
       updateFetch(new URL(`${target}/asset`), {
         headers: { range: "bytes=0-\r\nX-Injected: 1" },
+        allowLocal: true,
       }),
     ).rejects.toThrow("Invalid update request header range");
 
@@ -312,7 +325,10 @@ describe("updateFetch", () => {
       // Intentionally hang without writing headers.
     });
     await expect(
-      updateFetch(new URL(`${stalled}/hang`), { idleTimeoutMs: 60 }),
+      updateFetch(new URL(`${stalled}/hang`), {
+        idleTimeoutMs: 60,
+        allowLocal: true,
+      }),
     ).rejects.toThrow("/hang timed out");
   });
 
@@ -357,6 +373,7 @@ describe("updateFetch", () => {
     // 1. Explicit HTTP_PROXY with Basic auth.
     const proxied = await updateFetch(new URL(`${httpTarget}/release`), {
       env: { HTTP_PROXY: `http://alice:s3cr3t@127.0.0.1:${proxyPort}` },
+      allowLocal: true,
     });
     expect(await proxied.text()).toBe(`via-proxy:${httpTarget}/release`);
     expect(proxiedPaths).toEqual([`${httpTarget}/release`]);
@@ -370,6 +387,7 @@ describe("updateFetch", () => {
         HTTP_PROXY: `http://127.0.0.1:${proxyPort}`,
         NO_PROXY: "example.com, 127.0.0.1",
       },
+      allowLocal: true,
     });
     expect(await bypassed.text()).toBe("direct:/bypass");
 
@@ -416,6 +434,7 @@ describe("updateFetch", () => {
     await new Promise<void>((resolve) => deadServer.close(() => resolve()));
     const fallback = await updateFetch(new URL(`${httpTarget}/fallback`), {
       resolveProxy: async () => `PROXY 127.0.0.1:${deadPort}; DIRECT`,
+      allowLocal: true,
     });
     expect(await fallback.text()).toBe("direct:/fallback");
   });
@@ -435,6 +454,7 @@ describe("updateFetch", () => {
         resolvedUrls.push(rawUrl);
         return "DIRECT";
       },
+      allowLocal: true,
     });
     expect(await hopRes.text()).toBe("final:/bin");
     expect(resolvedUrls).toEqual([`${hopServer}/start`, `${finalServer}/bin`]);
@@ -537,6 +557,7 @@ describe("updateFetch", () => {
 
     const response = await updateFetch(targetUrl, {
       resolveProxy: async () => `SOCKS5 127.0.0.1:${socksPort}`,
+      allowLocal: true,
     });
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("socks-ok:/payload");
@@ -584,6 +605,7 @@ describe("updateFetch", () => {
       loginShellEnv: Promise.resolve({ HTTP_PROXY: proxyUrl }),
       resolveProxy: async () => "DIRECT",
       onResponse: (info) => observed.push(info),
+      allowLocal: true,
     });
 
     const redirectResponse = await transportFetch(`${targetUrl}/manifest`, {
@@ -1026,6 +1048,7 @@ describe("updateFetch", () => {
 
     const response = await updateFetch(new URL(`${releases}/download/pkg`), {
       headers: { range: "bytes=6-", "if-range": '"etag-v1"' },
+      allowLocal: true,
     });
     expect(seenRange).toBe("bytes=6-");
     expect(seenIfRange).toBe('"etag-v1"');
@@ -1060,6 +1083,7 @@ describe("updateFetch", () => {
     const headerAbort = new AbortController();
     const pendingHeaders = updateFetch(new URL(`${headerUrl}/hang`), {
       signal: headerAbort.signal,
+      allowLocal: true,
     });
     await requestReceived;
     headerAbort.abort();
@@ -1077,6 +1101,7 @@ describe("updateFetch", () => {
     const bodyAbort = new AbortController();
     const response = await updateFetch(new URL(`${bodyUrl}/stream`), {
       signal: bodyAbort.signal,
+      allowLocal: true,
     });
     await bodyStarted;
     const reading = slowRead(response);
