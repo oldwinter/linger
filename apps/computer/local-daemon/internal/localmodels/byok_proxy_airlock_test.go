@@ -617,3 +617,144 @@ func TestByokPathProxyRejectsNonPostInferenceAndStripsModelsQuery(t *testing.T) 
 		}
 	}
 }
+
+func TestByokPathProxyStripsInferenceQueryAndWhitelistsAnthropicBeta(t *testing.T) {
+	dummySecret := "AKIA" + "0000TESTFAKE9999"
+
+	var lastQuery atomic.Value
+	lastQuery.Store("unset")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQuery.Store(r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}],"content":[{"type":"text","text":"ok"}],"output_text":"ok"}`)
+	}))
+	defer upstream.Close()
+
+	newProxy := func(t *testing.T, protocol, endpoint string) *byokPathProxy {
+		t.Helper()
+		proxy, err := startByokPathProxyWithAirlock(
+			ByokCredentials{
+				Protocol: protocol,
+				BaseURL:  upstream.URL,
+				Path:     "/v1",
+				Endpoint: endpoint,
+			},
+			upstream.Client().Transport,
+			&privacy.AirlockConfig{
+				Detector: privacy.NewHybridDetector(privacy.DetectorConfig{EnableHighEntropy: true}),
+				Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+				Vault:    privacy.NewVault(privacy.VaultConfig{}),
+				Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			},
+		)
+		if err != nil {
+			t.Fatalf("startByokPathProxyWithAirlock(%s): %v", protocol, err)
+		}
+		t.Cleanup(proxy.Close)
+		return proxy
+	}
+
+	cases := []struct {
+		name      string
+		protocol  string
+		endpoint  string
+		route     string
+		rawQuery  string
+		body      string
+		wantQuery string
+	}{
+		{
+			name:      "openai chat strips leaked secret query",
+			protocol:  "openai-chat",
+			endpoint:  "/chat/completions",
+			route:     "/v1/chat/completions",
+			rawQuery:  "leaked=" + dummySecret,
+			body:      `{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`,
+			wantQuery: "",
+		},
+		{
+			name:      "openai chat drops beta flag and secret query",
+			protocol:  "openai-chat",
+			endpoint:  "/chat/completions",
+			route:     "/chat/completions",
+			rawQuery:  "beta=true&leaked=" + dummySecret,
+			body:      `{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`,
+			wantQuery: "",
+		},
+		{
+			name:      "openai responses strips leaked secret query",
+			protocol:  "openai-responses",
+			endpoint:  "/responses",
+			route:     "/v1/responses",
+			rawQuery:  "leaked=" + dummySecret,
+			body:      `{"model":"gpt-5","input":"hello"}`,
+			wantQuery: "",
+		},
+		{
+			name:      "anthropic messages keeps exact beta=true and drops leaked secret",
+			protocol:  "anthropic",
+			endpoint:  "/messages",
+			route:     "/v1/messages",
+			rawQuery:  "beta=true&leaked=" + dummySecret,
+			body:      `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`,
+			wantQuery: "beta=true",
+		},
+		{
+			name:      "anthropic count_tokens keeps exact beta=true and drops leaked secret",
+			protocol:  "anthropic",
+			endpoint:  "/messages",
+			route:     "/v1/messages/count_tokens",
+			rawQuery:  "leaked=" + dummySecret + "&beta=true",
+			body:      `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`,
+			wantQuery: "beta=true",
+		},
+		{
+			name:      "anthropic messages drops non-true beta and duplicate beta",
+			protocol:  "anthropic",
+			endpoint:  "/messages",
+			route:     "/messages",
+			rawQuery:  "beta=true&beta=" + dummySecret,
+			body:      `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`,
+			wantQuery: "",
+		},
+		{
+			name:      "anthropic messages fails closed on malformed query",
+			protocol:  "anthropic",
+			endpoint:  "/messages",
+			route:     "/v1/messages",
+			rawQuery:  "beta=true&bad=%ZZ&leaked=" + dummySecret,
+			body:      `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`,
+			wantQuery: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := newProxy(t, tc.protocol, tc.endpoint)
+			lastQuery.Store("sentinel")
+			reqURL := proxy.GatewayURL() + "/p/" + proxy.capabilityToken + tc.route + "?" + tc.rawQuery
+			req, err := http.NewRequest(http.MethodPost, reqURL, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, string(respBody))
+			}
+			got := lastQuery.Load().(string)
+			if got != tc.wantQuery {
+				t.Fatalf("upstream RawQuery = %q, want %q", got, tc.wantQuery)
+			}
+			if strings.Contains(got, dummySecret) {
+				t.Fatalf("dummy secret leaked into upstream query: %q", got)
+			}
+		})
+	}
+}

@@ -57,6 +57,16 @@ const (
 	piReplyEmpty            = "empty_draft"
 	piReplyInvalidStructure = "invalid_structure"
 	piReplyInvalidContent   = "invalid_content"
+	piReplyReviewDenied     = "review_denied"
+)
+
+type piRoomReplyOutcome int
+
+const (
+	piRoomReplyFailed piRoomReplyOutcome = iota
+	piRoomReplyDelivered
+	piRoomReplyExplicitSilence
+	piRoomReplyReviewDenied
 )
 
 var piReplyID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -115,42 +125,46 @@ func piPublicReply(output string) (body, reason string) {
 
 // Spend the guard's single continuation on a fresh, tool-free structured
 // action. It runs serially under this turn's model lease and cancellation,
-// returning true only when a valid reply was both drafted and delivered.
-func (t *piTurn) replyToRoom(source piRoomQuestion) bool {
+// distinguishing delivered replies, explicit NO_REPLY silence, permission
+// denials, and retriable draft/delivery failures.
+func (t *piTurn) replyToRoom(source piRoomQuestion) piRoomReplyOutcome {
 	if !piReplyID.MatchString(source.MessageID) || !piHasVisibleText(source.Body) || t.runCtx.Err() != nil || !t.canDraftRoomReply() {
-		return false
+		return piRoomReplyFailed
 	}
 	ctx, cancel := context.WithTimeout(t.runCtx, 60*time.Second)
 	defer cancel()
 	model := t.proc.modelID()
 	provider, _ := piSplitProviderModel("", model, "")
 	endpoint := t.proc.providerEndpoints[provider]
-	body := t.draftRoomReply(ctx, source.Body, func(scratch, extension string) (Outcome, error) {
+	body, explicitSilence := t.draftRoomReply(ctx, source.Body, func(scratch, extension string) (Outcome, error) {
 		// Without the extension, the unmodified request asks for silence.
 		outcome, _, err := invokePiModelStreaming(ctx, *t.profile, scratch, scratch, "Return only NO_REPLY.", extension, model, "NO_REPLY", "off", nil, &endpoint)
 		return outcome, err
 	})
+	if explicitSilence {
+		return piRoomReplyExplicitSilence
+	}
 	if body == "" {
-		return false
+		return piRoomReplyFailed
 	}
 	return t.sendRoomReply(ctx, source.MessageID, body)
 }
 
 // Only an empty generation can be retried, once within the same deadline.
 // Neither attempt receives earlier output. Only the final action can write.
-func (t *piTurn) draftRoomReply(ctx context.Context, question string, invoke func(scratch, extension string) (Outcome, error)) string {
+func (t *piTurn) draftRoomReply(ctx context.Context, question string, invoke func(scratch, extension string) (Outcome, error)) (string, bool) {
 	instructions := roomReplyInstructions
 	for attempt := 1; attempt <= 2; attempt++ {
 		t.mu.Lock()
 		interrupted := t.aborted || t.steering != nil
 		t.mu.Unlock()
 		if interrupted || ctx.Err() != nil || !t.proc.alive() {
-			return ""
+			return "", false
 		}
 		// The extension publishes its files exclusively, once per attempt.
 		scratch, err := os.MkdirTemp(t.profile.TempBase, "pi-room-reply-")
 		if err != nil {
-			return ""
+			return "", false
 		}
 		defer os.RemoveAll(scratch)
 		extension, err := writePiStructuredOutputExtension(scratch, json.RawMessage(roomReplySchema), []map[string]string{
@@ -158,13 +172,13 @@ func (t *piTurn) draftRoomReply(ctx context.Context, question string, invoke fun
 			{"role": "user", "content": question},
 		})
 		if err != nil || ctx.Err() != nil {
-			return ""
+			return "", false
 		}
 		t.timing("pi.room_reply_draft", "attempt", attempt)
 		outcome, err := invoke(scratch, extension)
 		if err != nil || outcome.Status != statusCompleted || !outcome.ExitConfirmed || ctx.Err() != nil {
 			t.timing("pi.room_reply_draft_failed", "status", outcome.Status, "attempt", attempt)
-			return ""
+			return "", false
 		}
 		body, reason := piPublicReply(outcome.Output)
 		if reason == piReplyEmpty && attempt == 1 {
@@ -175,26 +189,33 @@ func (t *piTurn) draftRoomReply(ctx context.Context, question string, invoke fun
 		if reason != "" {
 			t.timing("pi.room_reply_skipped", "reason", reason, "attempt", attempt)
 		}
-		return body
+		return body, reason == piReplySilent
 	}
-	return ""
+	return "", false
 }
 
-func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) bool {
+func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) piRoomReplyOutcome {
 	// The trusted CLI profile fixes the Room. TeamHub also validates the
 	// source in that Room and deduplicates the operation across retries.
 	invocationID := "room-reply-" + messageID
 	args := []string{"message", "send", "--if-unanswered", "--reply-to", messageID, "--operation-id", invocationID, "--message-file", "-"}
 	input := map[string]any{"command": "teamhub " + strings.Join(args, " ")}
 	review, _ := json.Marshal(map[string]any{"toolCallId": invocationID, "toolName": "bash", "input": input})
-	if ctx.Err() != nil || !t.review(string(review)).Allow {
-		return false
+	if ctx.Err() != nil {
+		return piRoomReplyFailed
+	}
+	if !t.review(string(review)).Allow {
+		if ctx.Err() != nil {
+			return piRoomReplyFailed
+		}
+		t.timing("pi.room_reply_skipped", "reason", piReplyReviewDenied)
+		return piRoomReplyReviewDenied
 	}
 	t.mu.Lock()
 	interrupted := t.aborted || t.steering != nil
 	t.mu.Unlock()
 	if interrupted || ctx.Err() != nil || !t.proc.alive() {
-		return false
+		return piRoomReplyFailed
 	}
 	name := "teamhub"
 	if runtime.GOOS == "windows" {
@@ -214,5 +235,8 @@ func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) bool
 	}
 	t.timing("pi.room_reply_commit", "status", status)
 	t.emit(Event{Kind: EventToolOutput, ObservedAt: time.Now(), ToolName: "send_message", InvocationID: invocationID, Status: status, IsError: err != nil})
-	return err == nil
+	if err != nil {
+		return piRoomReplyFailed
+	}
+	return piRoomReplyDelivered
 }

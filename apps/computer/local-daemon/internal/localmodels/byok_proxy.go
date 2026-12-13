@@ -170,12 +170,12 @@ func startByokPathProxyWithAirlock(
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetBase)
 			pr.Out.Host = targetBase.Host
+			pr.Out.URL.RawQuery = sanitizeByokQuery(pr.In.URL.Path, pr.In.URL.RawQuery)
+			pr.Out.URL.ForceQuery = false
 			switch pr.In.URL.Path {
 			case "/v1/models", "/models":
 				pr.Out.URL.Path = modelsURL.Path
 				pr.Out.URL.RawPath = modelsURL.RawPath
-				pr.Out.URL.RawQuery = ""
-				pr.Out.URL.ForceQuery = false
 			case "/v1/messages/count_tokens", "/messages/count_tokens":
 				pr.Out.URL.Path = reqURL.Path + "/count_tokens"
 				pr.Out.URL.RawPath = ""
@@ -262,15 +262,14 @@ func startByokPathProxyWithAirlock(
 
 		// Strip the /p/<token> prefix before routing, upstream forwarding, and
 		// Airlock audit recording so the capability token is never leaked.
-		// Also strip client query strings on /models routes so unexpected query
+		// Sanitize client query strings across all routes (only exact ?beta=true
+		// is retained on Anthropic messages routes) so unexpected query
 		// parameters cannot smuggle secrets past Airlock to cloud upstreams.
 		cleanReq := r.Clone(reqCtx)
 		cleanReq.URL.Path = strippedPath
 		cleanReq.URL.RawPath = ""
-		if !isInferencePath {
-			cleanReq.URL.RawQuery = ""
-			cleanReq.URL.ForceQuery = false
-		}
+		cleanReq.URL.RawQuery = sanitizeByokQuery(strippedPath, r.URL.RawQuery)
+		cleanReq.URL.ForceQuery = false
 		cleanReq.RequestURI = ""
 		proxy.ServeHTTP(w, cleanReq)
 	})
@@ -290,6 +289,26 @@ func startByokPathProxyWithAirlock(
 		server:          server,
 		transport:       ownedTransport,
 	}, nil
+}
+
+// sanitizeByokQuery drops client query parameters on all BYOK proxy routes
+// except the exact Anthropic beta flag (?beta=true) on messages endpoints,
+// preventing query strings from smuggling secrets past Privacy Airlock.
+func sanitizeByokQuery(strippedPath, rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	switch strippedPath {
+	case "/v1/messages", "/messages", "/v1/messages/count_tokens", "/messages/count_tokens":
+		q, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return ""
+		}
+		if vals, ok := q["beta"]; ok && len(vals) == 1 && vals[0] == "true" {
+			return "beta=true"
+		}
+	}
+	return ""
 }
 
 // stripCapabilityPrefix validates /p/<token>/<rest> with constant-time compare

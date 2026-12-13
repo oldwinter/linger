@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 func TestPiPublicReplyRequiresExplicitAction(t *testing.T) {
@@ -83,7 +86,7 @@ func TestPiDraftRoomReplyOnlyRetriesEmptyOnce(t *testing.T) {
 			if tc.second != "" {
 				attempts = append(attempts, tc.second)
 			}
-			got := turn.draftRoomReply(t.Context(), "public question", func(scratch, extension string) (Outcome, error) {
+			got, silent := turn.draftRoomReply(t.Context(), "public question", func(scratch, extension string) (Outcome, error) {
 				var config struct{ Messages []map[string]string }
 				data, err := os.ReadFile(filepath.Join(scratch, "schema.json"))
 				if err != nil || json.Unmarshal(data, &config) != nil || len(config.Messages) != 2 ||
@@ -99,8 +102,9 @@ func TestPiDraftRoomReplyOnlyRetriesEmptyOnce(t *testing.T) {
 				return Outcome{Output: output, Status: statusCompleted, ExitConfirmed: true}, nil
 			})
 			FlushTimings()
-			if got != tc.want || len(attempts) != 0 || strings.Contains(log.String(), turn.output) {
-				t.Fatalf("got %q with %d attempts left or leaked diagnostics", got, len(attempts))
+			wantSilent := tc.reason == piReplySilent
+			if got != tc.want || silent != wantSilent || len(attempts) != 0 || strings.Contains(log.String(), turn.output) {
+				t.Fatalf("got %q silent=%v (want %v) with %d attempts left or leaked diagnostics", got, silent, wantSilent, len(attempts))
 			}
 			if strings.Contains(log.String(), "pi.room_reply_skipped") != (tc.reason != "") ||
 				(tc.reason != "" && !strings.Contains(log.String(), "reason="+tc.reason)) ||
@@ -118,7 +122,7 @@ func TestPiDraftRoomReplyStopsOnInterruption(t *testing.T) {
 			defer cancel()
 			turn := &piTurn{proc: &piProcess{}, profile: &Profile{TempBase: t.TempDir()}}
 			attempts := 0
-			body := turn.draftRoomReply(ctx, "question", func(string, string) (Outcome, error) {
+			body, silent := turn.draftRoomReply(ctx, "question", func(string, string) (Outcome, error) {
 				attempts++
 				outcome := Outcome{Status: statusCompleted, ExitConfirmed: true}
 				switch stop {
@@ -133,8 +137,8 @@ func TestPiDraftRoomReplyStopsOnInterruption(t *testing.T) {
 				}
 				return outcome, nil
 			})
-			if body != "" || attempts != 1 {
-				t.Fatalf("got %q in %d attempts", body, attempts)
+			if body != "" || silent || attempts != 1 {
+				t.Fatalf("got %q silent=%v in %d attempts", body, silent, attempts)
 			}
 		})
 	}
@@ -189,8 +193,8 @@ func TestPiRoomReplyFailedCLIIsNotDelivery(t *testing.T) {
 	turn.dir = dir
 	turn.profile = &Profile{TeamHubCLIBin: dir}
 	turn.output = "private scratch"
-	if ok := turn.sendRoomReply(ctx, "msg-1", "Public reply with $HOME and quotes."); ok {
-		t.Fatal("failed send reported success")
+	if got := turn.sendRoomReply(ctx, "msg-1", "Public reply with $HOME and quotes."); got != piRoomReplyFailed {
+		t.Fatalf("failed send outcome = %v, want piRoomReplyFailed", got)
 	}
 	if len(turn.events) != 2 {
 		t.Fatalf("got %d events", len(turn.events))
@@ -207,9 +211,23 @@ func TestPiRoomReplyFailedCLIIsNotDelivery(t *testing.T) {
 	if err != nil || !json.Valid(payload) || strings.Contains(string(payload), turn.output) || !strings.Contains(string(payload), "Public reply with $HOME and quotes.") {
 		t.Fatal("unexpected CLI input")
 	}
+	// Permission denial returns piRoomReplyReviewDenied without invoking the CLI.
+	turn.reviewer = &permission.Reviewer{
+		Requester:   &recordingRequester{verdict: permission.Verdict{Decision: permission.Deny, Message: "owner denied"}},
+		Timeout:     time.Minute,
+		Mode:        permission.PolicyModeDefault,
+		Environment: permission.Environment{Workspace: dir, PolicyMode: permission.PolicyModeDefault},
+	}
+	if got := turn.sendRoomReply(ctx, "msg-2", "Denied reply"); got != piRoomReplyReviewDenied {
+		t.Fatalf("denied send outcome = %v, want piRoomReplyReviewDenied", got)
+	}
+	if len(turn.events) != 0 {
+		t.Fatal("emitted tool events after permission denial")
+	}
+	turn.reviewer = nil
 	cancel()
-	if ok := turn.sendRoomReply(ctx, "msg-1", "Too late"); ok {
-		t.Fatal("canceled send reported success")
+	if got := turn.sendRoomReply(ctx, "msg-1", "Too late"); got != piRoomReplyFailed {
+		t.Fatalf("canceled send outcome = %v, want piRoomReplyFailed", got)
 	}
 	if len(turn.events) != 0 {
 		t.Fatal("attempted send after cancellation")
@@ -232,8 +250,8 @@ func TestPiReplyToRoomRejectsZeroWidthSourceBody(t *testing.T) {
 		ExecutionRunRef: "run-1",
 	}
 	for _, body := range []string{"", "   ", "\u200b", "\ufeff\u2060", " \u200c\u200d\n"} {
-		if turn.replyToRoom(piRoomQuestion{MessageID: "msg-1", Body: body}) {
-			t.Fatalf("replyToRoom accepted invisible source body %q", body)
+		if got := turn.replyToRoom(piRoomQuestion{MessageID: "msg-1", Body: body}); got != piRoomReplyFailed {
+			t.Fatalf("replyToRoom accepted invisible source body %q: outcome=%v", body, got)
 		}
 	}
 }
@@ -311,9 +329,11 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 		initialOutput  string
 		draftOutput    string
 		cliExitCode    string
+		denyReview     bool
 		wantCommands   []string
 		wantLastPrompt string
 		wantStopCalls  int
+		wantCLICalled  bool
 	}{
 		{
 			name:           "draft failure falls back to stop-hook continuation",
@@ -330,6 +350,7 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 			wantCommands:   []string{"get_state", "prompt", "prompt"},
 			wantLastPrompt: reminder,
 			wantStopCalls:  2,
+			wantCLICalled:  true,
 		},
 		{
 			name:           "successful draft and send breaks without fallback",
@@ -338,12 +359,30 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 			wantCommands:   []string{"get_state", "prompt"},
 			wantLastPrompt: "initial prompt",
 			wantStopCalls:  1,
+			wantCLICalled:  true,
 		},
 		{
 			name:           "intentional silence breaks without fallback",
 			initialOutput:  "NO_REPLY",
 			draftOutput:    "FAIL",
 			cliExitCode:    "1",
+			wantCommands:   []string{"get_state", "prompt"},
+			wantLastPrompt: "initial prompt",
+			wantStopCalls:  1,
+		},
+		{
+			name:           "draft explicit NO_REPLY breaks without fallback",
+			draftOutput:    `{"action":"NO_REPLY","content":""}`,
+			cliExitCode:    "0",
+			wantCommands:   []string{"get_state", "prompt"},
+			wantLastPrompt: "initial prompt",
+			wantStopCalls:  1,
+		},
+		{
+			name:           "permission reviewer denial breaks without fallback or CLI send",
+			draftOutput:    `{"action":"send_message","content":"Drafted answer"}`,
+			cliExitCode:    "0",
+			denyReview:     true,
 			wantCommands:   []string{"get_state", "prompt"},
 			wantLastPrompt: "initial prompt",
 			wantStopCalls:  1,
@@ -364,7 +403,8 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 			if writeErr := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(modelsJSON), 0o600); writeErr != nil {
 				t.Fatal(writeErr)
 			}
-			cliScript := "#!/bin/sh\n/bin/cat >/dev/null\nexit " + tc.cliExitCode + "\n"
+			cliMarker := filepath.Join(base, "cli-called")
+			cliScript := "#!/bin/sh\n/bin/cat >/dev/null\n: > \"" + cliMarker + "\"\nexit " + tc.cliExitCode + "\n"
 			if writeErr := os.WriteFile(filepath.Join(cliDir, "teamhub"), []byte(cliScript), 0o700); writeErr != nil {
 				t.Fatal(writeErr)
 			}
@@ -382,13 +422,28 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 			if tc.initialOutput != "" {
 				env["PI_FAKE_INITIAL_OUTPUT"] = tc.initialOutput
 			}
-			rt, openErr := Open("pi", Profile{
+			profile := Profile{
 				Program:         program,
 				Env:             env,
 				TeamHubCLIBin:   cliDir,
 				ExecutionRunRef: "run-1",
 				TempBase:        t.TempDir(),
-			})
+			}
+			var reviewer *permission.Reviewer
+			if tc.denyReview {
+				extPath := filepath.Join(base, "review-ext.mjs")
+				if writeErr := os.WriteFile(extPath, []byte("export default {}\n"), 0o600); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				profile.ManagedMCPExtension = extPath
+				reviewer = &permission.Reviewer{
+					Requester:   &recordingRequester{verdict: permission.Verdict{Decision: permission.Deny, Message: "owner denied"}},
+					Timeout:     time.Minute,
+					Mode:        permission.PolicyModeDefault,
+					Environment: permission.Environment{Workspace: workDir, PolicyMode: permission.PolicyModeDefault},
+				}
+			}
+			rt, openErr := Open("pi", profile)
 			if openErr != nil {
 				t.Fatalf("Open: %v", openErr)
 			}
@@ -413,10 +468,11 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 				return StopHookDecision{Action: "allow"}
 			}
 			run, startErr := rt.Start(t.Context(), "initial prompt", RunSpec{
-				Dir:             workDir,
-				Model:           "localmodels-byok/model",
-				AssignSessionID: id,
-				StopHook:        stopHook,
+				Dir:                workDir,
+				Model:              "localmodels-byok/model",
+				AssignSessionID:    id,
+				StopHook:           stopHook,
+				PermissionReviewer: reviewer,
 			})
 			if startErr != nil {
 				t.Fatalf("Start: %v", startErr)
@@ -424,6 +480,11 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 			_, outcome := piCollect(t, run)
 			if outcome.Status != statusCompleted {
 				t.Fatalf("outcome = %+v", outcome)
+			}
+			_, statErr := os.Stat(cliMarker)
+			cliCalled := statErr == nil
+			if cliCalled != tc.wantCLICalled {
+				t.Fatalf("cliCalled = %v, want %v", cliCalled, tc.wantCLICalled)
 			}
 			rawCommands, readErr := os.ReadFile(commandsLog)
 			if readErr != nil {

@@ -91,11 +91,11 @@ func (t *piTurn) drive(prompt string) {
 					t.timing("pi.room_reply_skipped", "reason", piReplySilent, "attempt", 0)
 					break
 				}
-				if t.replyToRoom(*decision.RoomReply) {
+				if t.replyToRoom(*decision.RoomReply) != piRoomReplyFailed {
 					break
 				}
-				// Fall through to Stop-Hook continuation (t.sendPrompt(reason)) if
-				// drafting or committing failed and the turn is still alive/not interrupted.
+				// Fall through to Stop-Hook continuation (t.sendPrompt(reason)) only
+				// when drafting or committing failed and the turn is still alive/not interrupted.
 				if t.runCtx.Err() != nil || !t.proc.alive() {
 					break
 				}

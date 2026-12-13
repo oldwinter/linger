@@ -646,6 +646,9 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		outReq.Header.Del(HeaderDecisionChoice)
 		return t.next.RoundTrip(outReq)
 	}
+	if inspected, rej := t.core.guardMethodAndQuery(req); rej != nil {
+		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
+	}
 	proto := t.core.resolveWireProtocol(req)
 	if proto == ProtocolUnknown {
 		if isSafeReadOnlyMethod(req.Method) {
@@ -655,9 +658,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 			return t.next.RoundTrip(outReq)
 		}
 		inspected, rej := t.core.rejectUnsupportedProtocol(req)
-		t.core.emitAudit(inspected, 0, 0)
-		status, body, headers := t.core.buildRejectionResponse(inspected, rej)
-		return buildSyntheticResponse(req, status, body, headers), nil
+		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
 	}
 
 	inspected, rej, err := t.core.inspectAndRewriteRequest(req.Context(), req, proto)
@@ -665,9 +666,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return nil, err
 	}
 	if rej != nil {
-		t.core.emitAudit(inspected, 0, 0)
-		status, body, headers := t.core.buildRejectionResponse(inspected, rej)
-		return buildSyntheticResponse(req, status, body, headers), nil
+		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
 	}
 
 	if inspected.action == ActionBlock {
@@ -788,6 +787,10 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.next.ServeHTTP(w, outReq)
 		return
 	}
+	if inspected, rej := h.core.guardMethodAndQuery(r); rej != nil {
+		h.core.writeRejection(w, inspected, rej)
+		return
+	}
 	proto := h.core.resolveWireProtocol(r)
 	if proto == ProtocolUnknown {
 		if isSafeReadOnlyMethod(r.Method) {
@@ -798,13 +801,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		inspected, rej := h.core.rejectUnsupportedProtocol(r)
-		h.core.emitAudit(inspected, 0, 0)
-		status, body, headers := h.core.buildRejectionResponse(inspected, rej)
-		for k, v := range headers {
-			w.Header().Set(k, v)
-		}
-		w.WriteHeader(status)
-		_, _ = w.Write(body)
+		h.core.writeRejection(w, inspected, rej)
 		return
 	}
 
@@ -814,13 +811,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rej != nil {
-		h.core.emitAudit(inspected, 0, 0)
-		status, body, headers := h.core.buildRejectionResponse(inspected, rej)
-		for k, v := range headers {
-			w.Header().Set(k, v)
-		}
-		w.WriteHeader(status)
-		_, _ = w.Write(body)
+		h.core.writeRejection(w, inspected, rej)
 		return
 	}
 
