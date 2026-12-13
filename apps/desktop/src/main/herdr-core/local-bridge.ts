@@ -10,6 +10,7 @@ import type { Duplex } from "node:stream";
 import type { Logger } from "../log.js";
 import { sameOrigin } from "../navigation.js";
 import { summarizeHerdrTerminals } from "./activity-summary.js";
+import { enrichMachinesWithTerminalCounts } from "./machine-counts.js";
 import {
   detectHerdrCore,
   probeHerdrCoreFast,
@@ -1229,13 +1230,17 @@ export class HerdrCoreLocalBridge {
           "terminal.list",
           { all },
         );
-        const terminals = filterTerminalsList(list.terminals ?? [], query);
+        const allTerminals = list.terminals ?? [];
+        const terminals = filterTerminalsList(allTerminals, query);
         writeJson(
           res,
           200,
           {
             terminals,
-            machines: list.machines ?? [],
+            machines: enrichMachinesWithTerminalCounts(
+              list.machines ?? [],
+              allTerminals,
+            ),
             hidden_finished: list.hidden_finished ?? 0,
           },
           extraHeaders,
@@ -1811,12 +1816,26 @@ export class HerdrCoreLocalBridge {
       }
 
       if (subPath === "/machines" && method === "GET") {
-        const result = await callHerdrCoreRpc<MachineListRpcResult>(
-          target,
-          "machine.list",
-          {},
+        const [result, listOutcome] = await Promise.all([
+          callHerdrCoreRpc<MachineListRpcResult>(target, "machine.list", {}),
+          callHerdrCoreRpc<TerminalListRpcResult>(target, "terminal.list", {
+            all: false,
+          }).catch(() => null),
+        ]);
+        const liveTerminals = listOutcome
+          ? (listOutcome.terminals ?? [])
+          : null;
+        writeJson(
+          res,
+          200,
+          {
+            machines: enrichMachinesWithTerminalCounts(
+              result.machines ?? [],
+              liveTerminals,
+            ),
+          },
+          extraHeaders,
         );
-        writeJson(res, 200, { machines: result.machines ?? [] }, extraHeaders);
         return;
       }
 
@@ -2448,7 +2467,10 @@ export class HerdrCoreLocalBridge {
           finishedCount,
         blocked_count: blockedCount,
         working_count: workingCount,
-        machines: listResult.machines ?? [],
+        machines: enrichMachinesWithTerminalCounts(
+          listResult.machines ?? [],
+          terminals,
+        ),
         shared_core: detection.sharedCore,
         socket_path: detection.socketPath,
         binary_path: detection.binaryPath,

@@ -42,7 +42,7 @@ class TerminalsModelsTest {
                 "working_count": 1
               },
               "machines": [
-                {"name": "prod-gpu-1", "state": "connected", "online": true}
+                {"name": "prod-gpu-1", "id": "mach-gpu-1", "host": "10.0.0.10", "state": "connected", "online": true, "version": "0.1.21", "live_count": 2, "blocked_count": 1}
               ],
               "templates": [
                 {"name": "claude-review", "description": "Code review", "agent": "claude", "cwd": "/repo"}
@@ -73,6 +73,10 @@ class TerminalsModelsTest {
         assertEquals("Studio Mac", decoded.computers[0].label)
         assertEquals("0.2.4", decoded.coreStatus?.version)
         assertEquals(1, decoded.machines.size)
+        assertEquals("mach-gpu-1", decoded.machines[0].id)
+        assertEquals("10.0.0.10", decoded.machines[0].host)
+        assertEquals(2, decoded.machines[0].liveCount)
+        assertEquals(1, decoded.machines[0].blockedCount)
         assertEquals(1, decoded.templates.size)
         assertEquals(1, decoded.terminals.size)
 

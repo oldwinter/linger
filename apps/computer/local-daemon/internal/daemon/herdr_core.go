@@ -345,21 +345,10 @@ func (d *Daemon) herdrCoreStatus(ctx context.Context) map[string]any {
 	workingCount := 0
 	machines := []map[string]any{}
 	if listed, listErr := d.herdrCore.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
-		liveByMachine := map[string]int{}
-		for _, t := range listed.Terminals {
-			if t.State == herdrcore.TerminalStateLive {
-				liveByMachine[machineFromAddress(t.Address)]++
-			}
-			if t.Status != nil {
-				switch t.Status.State {
-				case herdrcore.StatusBlocked:
-					blockedCount++
-				case herdrcore.StatusWorking:
-					workingCount++
-				}
-			}
-		}
-		machines = serializeHerdrCoreMachines(listed.Machines, liveByMachine)
+		counts := countHerdrCoreMachineTerminals(listed.Terminals)
+		blockedCount = counts.totalBlocked
+		workingCount = counts.totalWorking
+		machines = serializeHerdrCoreMachines(listed.Machines, counts)
 	}
 	return map[string]any{
 		"available":      true,
@@ -413,13 +402,10 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 	}
 	machineFilter := strings.TrimSpace(req.Machine)
 	statusFilter := strings.TrimSpace(req.Status)
-	liveByMachine := map[string]int{}
+	counts := countHerdrCoreMachineTerminals(listed.Terminals)
 	terminals := make([]map[string]any, 0, len(listed.Terminals))
 	for _, t := range listed.Terminals {
 		machine := machineFromAddress(t.Address)
-		if t.State == herdrcore.TerminalStateLive {
-			liveByMachine[machine]++
-		}
 		if machineFilter != "" {
 			if strings.EqualFold(machineFilter, "local") {
 				if machine != "" && !strings.EqualFold(machine, "local") {
@@ -442,7 +428,7 @@ func (d *Daemon) herdrCoreList(ctx context.Context, arguments json.RawMessage) m
 	}
 	return map[string]any{
 		"terminals": terminals,
-		"machines":  serializeHerdrCoreMachines(listed.Machines, liveByMachine),
+		"machines":  serializeHerdrCoreMachines(listed.Machines, counts),
 	}
 }
 
@@ -960,7 +946,11 @@ func (d *Daemon) herdrCoreMachines(ctx context.Context) map[string]any {
 	if err != nil {
 		return herdrCoreErrorResult(err, false)
 	}
-	return map[string]any{"machines": serializeHerdrCoreMachines(res.Machines, nil)}
+	var counts herdrCoreMachineCounts
+	if listed, listErr := d.herdrCore.TerminalList(ctx, herdrcore.TerminalListParams{All: false}); listErr == nil {
+		counts = countHerdrCoreMachineTerminals(listed.Terminals)
+	}
+	return map[string]any{"machines": serializeHerdrCoreMachines(res.Machines, counts)}
 }
 
 func (d *Daemon) herdrCoreExec(ctx context.Context, arguments json.RawMessage) map[string]any {
@@ -1365,41 +1355,6 @@ func serializeHerdrCoreStatus(status *herdrcore.Status) any {
 	}
 	if status.Title != "" {
 		out["title"] = status.Title
-	}
-	return out
-}
-
-func serializeHerdrCoreMachines(machines []herdrcore.MachineView, liveByMachine map[string]int) []map[string]any {
-	out := make([]map[string]any, 0, len(machines))
-	for _, m := range machines {
-		online := strings.EqualFold(m.State, "connected") ||
-			strings.EqualFold(m.State, "ready") ||
-			strings.EqualFold(m.State, "online")
-		item := map[string]any{
-			"name":       m.Name,
-			"host":       m.Host,
-			"status":     m.State,
-			"state":      m.State,
-			"online":     online,
-			"version":    m.Version,
-			"live_count": liveByMachine[m.Name],
-		}
-		if m.ID != "" {
-			item["id"] = m.ID
-		}
-		if m.Target != "" {
-			item["target"] = m.Target
-		}
-		if m.Via {
-			item["via"] = true
-		}
-		if m.Temporary {
-			item["temporary"] = true
-		}
-		if m.Why != nil && *m.Why != "" {
-			item["error"] = *m.Why
-		}
-		out = append(out, item)
 	}
 	return out
 }

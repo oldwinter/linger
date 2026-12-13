@@ -82,11 +82,14 @@ export interface HerdrCoreMachine {
   readonly target?: string | null;
   readonly via?: boolean;
   readonly state?: string | null;
+  readonly version?: string | null;
   readonly connected?: boolean;
   readonly needs_login?: boolean;
   readonly keeps_running_after_logout?: boolean | null;
   readonly logout_linger_user?: string | null;
   readonly error?: string | null;
+  readonly live_count?: number;
+  readonly blocked_count?: number;
 }
 
 export interface HerdrCoreTemplate {

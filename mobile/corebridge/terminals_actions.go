@@ -386,7 +386,13 @@ func (r *Runtime) handleTerminalsList(ctx context.Context, payload json.RawMessa
 		cp := statusRes
 		corePtr = &cp
 	}
-	mergedMachines := mergeHerdrMachines(machRes, listRes.Machines, statusRes.Machines)
+	mergedMachines := applyTerminalMachineCounts(
+		mergeHerdrMachines(machRes, listRes.Machines, statusRes.Machines),
+		listRes.Terminals,
+	)
+	if corePtr != nil {
+		corePtr.Machines = slices.Clone(mergedMachines)
+	}
 	machineDTOs := make([]TerminalMachineDTO, 0, len(mergedMachines))
 	for _, m := range mergedMachines {
 		machineDTOs = append(machineDTOs, TerminalMachineDTO{
@@ -1462,35 +1468,6 @@ func toTerminalItemDTO(term herdr.Terminal, fallbackPreview string) TerminalItem
 		CreatedMs:      term.CreatedMs,
 		StatusMs:       term.StatusMs,
 	}
-}
-
-func mergeHerdrMachines(groups ...[]herdr.MachineView) []herdr.MachineView {
-	seen := map[string]int{}
-	var out []herdr.MachineView
-	for _, g := range groups {
-		for _, m := range g {
-			name := strings.TrimSpace(m.Name)
-			if name == "" {
-				continue
-			}
-			if idx, ok := seen[name]; ok {
-				if out[idx].Version == "" {
-					out[idx].Version = m.Version
-				}
-				if out[idx].EffectiveState() == "" {
-					out[idx].State = m.EffectiveState()
-				}
-				if out[idx].Online == nil && m.Online != nil {
-					v := *m.Online
-					out[idx].Online = &v
-				}
-				continue
-			}
-			seen[name] = len(out)
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 func herdrErrorCode(err error) string {
