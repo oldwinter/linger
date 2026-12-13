@@ -73,6 +73,8 @@ function statusPillProps(
       return { label: t(m.statusOrphaned), tone: "warning" };
     case "missing_on_disk":
       return { label: t(m.statusMissing), tone: "neutral" };
+    default:
+      return { label: String(status), tone: "neutral" };
   }
 }
 
@@ -187,11 +189,18 @@ export function VaultMirrorBrowser({
     policy.max_total_bytes,
   ]);
 
+  const safeEntries = useMemo<readonly VaultMirrorTreeEntry[]>(
+    () => (Array.isArray(entries) ? entries : []),
+    [entries],
+  );
+  const safeBlockedSecrets: readonly VaultMirrorRedactionFinding[] =
+    Array.isArray(blockedSecrets) ? blockedSecrets : [];
+
   const { hiddenAdvancedCount, visibleEntries } = useMemo(() => {
     const q = search.trim().toLowerCase();
     let hidden = 0;
     const out: VaultMirrorTreeEntry[] = [];
-    for (const entry of entries) {
+    for (const entry of safeEntries) {
       const matchesSearch =
         !q ||
         entry.relative_path.toLowerCase().includes(q) ||
@@ -208,7 +217,7 @@ export function VaultMirrorBrowser({
       out.push(entry);
     }
     return { hiddenAdvancedCount: hidden, visibleEntries: out };
-  }, [entries, isExpert, search, showAdvancedInSimple]);
+  }, [safeEntries, isExpert, search, showAdvancedInSimple]);
 
   const profileEntries = useMemo(
     () =>
@@ -257,13 +266,19 @@ export function VaultMirrorBrowser({
   }, [visibleEntries]);
 
   const effectivePath =
-    selectedPath && entries.some((e) => e.relative_path === selectedPath)
+    selectedPath && safeEntries.some((e) => e.relative_path === selectedPath)
       ? selectedPath
       : (visibleEntries.find((e) => hasPendingDiskChange(e.sync_status))
           ?.relative_path ?? visibleEntries[0]?.relative_path);
 
   const fileQuery = useVaultMirrorFile(client, tenantId, effectivePath);
   const detail = fileQuery.data;
+  const detailRedactions = Array.isArray(detail?.redactions)
+    ? detail.redactions
+    : [];
+  const detailDiffHunks = Array.isArray(detail?.diff_hunks)
+    ? detail.diff_hunks
+    : [];
 
   async function handlePolicySubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -443,7 +458,7 @@ export function VaultMirrorBrowser({
               <div className="min-w-0 space-y-3 p-4">
                 {/* Redacted Notice */}
                 {detail.entry.apply_back_blocked ||
-                detail.redactions.length > 0 ? (
+                detailRedactions.length > 0 ? (
                   <div className="flex items-start gap-2.5 rounded-lg border border-app-border bg-app-surface-soft px-3.5 py-2.5 text-xs text-app-ink">
                     <Icon
                       className="mt-0.5 shrink-0 text-app-info"
@@ -452,9 +467,9 @@ export function VaultMirrorBrowser({
                     />
                     <div className="min-w-0 space-y-1">
                       <p>{t(m.redactedNotice)}</p>
-                      {isExpert && detail.redactions.length > 0 ? (
+                      {isExpert && detailRedactions.length > 0 ? (
                         <ul className="space-y-0.5 font-mono text-[11px] text-app-muted">
-                          {detail.redactions.map((finding, idx) => (
+                          {detailRedactions.map((finding, idx) => (
                             <li key={`${finding.masked_location}-${idx}`}>
                               {finding.masked_location} ({finding.rule})
                             </li>
@@ -466,7 +481,7 @@ export function VaultMirrorBrowser({
                 ) : null}
 
                 {/* Secret-Blocked Apply Notice */}
-                {blockedSecrets.length > 0 ? (
+                {safeBlockedSecrets.length > 0 ? (
                   <div className="flex items-start gap-2.5 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-3.5 py-2.5 text-xs text-app-danger">
                     <Icon
                       className="mt-0.5 shrink-0"
@@ -477,7 +492,7 @@ export function VaultMirrorBrowser({
                       <p className="font-medium">{t(m.secretBlockedTitle)}</p>
                       <p>{t(m.secretBlockedBody)}</p>
                       <ul className="font-mono text-[11px]">
-                        {blockedSecrets.map((finding, idx) => (
+                        {safeBlockedSecrets.map((finding, idx) => (
                           <li key={`${finding.masked_location}-${idx}`}>
                             {finding.masked_location} ({finding.rule})
                           </li>
@@ -552,12 +567,12 @@ export function VaultMirrorBrowser({
                       </div>
                     </div>
 
-                    {detail.diff_hunks.length > 0 ? (
+                    {detailDiffHunks.length > 0 ? (
                       <DiffViewer
                         addedLines={detail.added_lines}
                         afterLabel={t(m.diffLabelLocalDisk)}
                         beforeLabel={t(m.diffLabelAuthority)}
-                        hunks={detail.diff_hunks}
+                        hunks={detailDiffHunks}
                         removedLines={detail.removed_lines}
                         title={detail.entry.relative_path}
                       />

@@ -129,9 +129,18 @@ export function HelperRoomWorkspace({
 
   const resolvedAgent = overviewQuery.data?.agent ?? directAgent;
 
+  const safeRooms = useMemo<readonly TeamHubRoomListItem[]>(
+    () => (Array.isArray(rooms) ? rooms : []),
+    [rooms],
+  );
+  const safeTenantAgents = useMemo<readonly TeamHubTenantAgent[]>(
+    () => (Array.isArray(tenantAgents) ? tenantAgents : []),
+    [tenantAgents],
+  );
+
   const directRoomListItem = useMemo(
-    () => rooms.find((item) => item.id === room.id),
-    [room.id, rooms],
+    () => safeRooms.find((item) => item.id === room.id),
+    [room.id, safeRooms],
   );
   const helper = useMemo(() => {
     if (resolvedAgent) {
@@ -165,11 +174,11 @@ export function HelperRoomWorkspace({
   const allHelpers = useMemo(
     () =>
       buildHelperDirectory({
-        agents: tenantAgents,
+        agents: safeTenantAgents,
         currentActorId,
-        rooms,
+        rooms: safeRooms,
       }),
-    [currentActorId, rooms, tenantAgents],
+    [currentActorId, safeRooms, safeTenantAgents],
   );
 
   const needsWorkItems = Boolean(
@@ -212,11 +221,22 @@ export function HelperRoomWorkspace({
     retry: false,
   });
 
-  const routines =
-    overviewQuery.data?.routines ?? routinesQuery.data?.items ?? EMPTY_ROUTINES;
-  const documents = documentsQuery.data?.items ?? EMPTY_DOCUMENTS;
-  const knowledgeSources =
-    overviewQuery.data?.knowledge_sources ?? EMPTY_KNOWLEDGE_SOURCES;
+  const routines: readonly TeamHubRoutine[] = Array.isArray(
+    overviewQuery.data?.routines,
+  )
+    ? overviewQuery.data.routines
+    : Array.isArray(routinesQuery.data?.items)
+      ? routinesQuery.data.items
+      : EMPTY_ROUTINES;
+  const documents: readonly TeamHubDocument[] = Array.isArray(
+    documentsQuery.data?.items,
+  )
+    ? documentsQuery.data.items
+    : EMPTY_DOCUMENTS;
+  const knowledgeSources: readonly TeamHubHelperKnowledgeSource[] =
+    Array.isArray(overviewQuery.data?.knowledge_sources)
+      ? overviewQuery.data.knowledge_sources
+      : EMPTY_KNOWLEDGE_SOURCES;
   const memoryMarkdown = memoryQuery.data?.memory ?? "";
 
   const materialEntries = useMemo(
@@ -269,8 +289,11 @@ export function HelperRoomWorkspace({
     return [...new Set(entries)];
   }, [materialEntries, workItems.recentlyCompleted]);
 
-  const pendingDecisionsCount =
-    overviewQuery.data?.pending_decisions.length ?? 0;
+  const pendingDecisionsCount = Array.isArray(
+    overviewQuery.data?.pending_decisions,
+  )
+    ? overviewQuery.data.pending_decisions.length
+    : 0;
 
   const activeRunsCount = Math.max(
     overviewQuery.data?.active_run_count ?? 0,

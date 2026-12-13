@@ -22,7 +22,10 @@ export function SameWifiSection() {
     return null;
   }
 
-  const lanReady = nodes.data.lan_addresses.length > 0;
+  const lanAddresses = Array.isArray(nodes.data.lan_addresses)
+    ? nodes.data.lan_addresses
+    : [];
+  const lanReady = lanAddresses.length > 0;
 
   return (
     <SettingsSection title={t(m.sameWifiTitle)}>

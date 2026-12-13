@@ -78,7 +78,7 @@ export async function listMountedLocalVaults(params: {
     source: "remote",
     online: view.online,
     supported: view.supported ?? true,
-    items: view.items ?? [],
+    items: Array.isArray(view.items) ? view.items : [],
   };
 }
 
@@ -93,12 +93,16 @@ export async function searchMountedLocalVaults(params: {
 }): Promise<LocalVaultSearchResult> {
   const desktop = desktopLocalVaults();
   if (desktop) {
-    return await desktop.search({
+    const res = await desktop.search({
       query: params.query,
       ...(params.vaultId ? { vaultId: params.vaultId } : {}),
       ...(params.tags && params.tags.length > 0 ? { tags: params.tags } : {}),
       ...(params.limit ? { limit: params.limit } : {}),
     });
+    return {
+      ...res,
+      hits: Array.isArray(res?.hits) ? res.hits : [],
+    };
   }
   if (!params.computerId) {
     return { query: params.query, total_hits: 0, duration_ms: 0, hits: [] };
@@ -124,7 +128,10 @@ export async function searchMountedLocalVaults(params: {
       },
     ),
   );
-  return res;
+  return {
+    ...res,
+    hits: Array.isArray(res?.hits) ? res.hits : [],
+  };
 }
 
 export async function reindexMountedLocalVault(params: {
@@ -159,7 +166,7 @@ export async function reindexMountedLocalVault(params: {
       },
     ),
   );
-  return res.results ?? [];
+  return Array.isArray(res.results) ? res.results : [];
 }
 
 export async function updateMountedLocalVaultAccess(params: {

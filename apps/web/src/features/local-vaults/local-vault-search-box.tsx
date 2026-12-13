@@ -50,6 +50,10 @@ export function LocalVaultSearchBox({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const desktop = desktopLocalVaults();
+  const safeVaults: readonly LocalVaultStatus[] = Array.isArray(vaults)
+    ? vaults
+    : [];
+  const resultHits = Array.isArray(result?.hits) ? result.hits : [];
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -90,8 +94,8 @@ export function LocalVaultSearchBox({
             data-local-vault-search-latency="true"
           >
             {t(m.searchLatency, {
-              count: result.hits.length,
-              ms: result.duration_ms,
+              count: resultHits.length,
+              ms: result.duration_ms ?? 0,
             })}
           </span>
         ) : null}
@@ -110,7 +114,7 @@ export function LocalVaultSearchBox({
           type="search"
           value={query}
         />
-        {vaults.length > 1 && !defaultVaultId ? (
+        {safeVaults.length > 1 && !defaultVaultId ? (
           <Select
             aria-label={t(m.allVaultsFilter)}
             className="h-9 max-w-full text-xs sm:w-48"
@@ -121,7 +125,7 @@ export function LocalVaultSearchBox({
             variant="field"
           >
             <SelectItem value="__all__">{t(m.allVaultsFilter)}</SelectItem>
-            {vaults.map((v) => (
+            {safeVaults.map((v) => (
               <SelectItem key={v.vault_id} value={v.vault_id}>
                 {v.label || v.vault_name}
               </SelectItem>
@@ -148,13 +152,16 @@ export function LocalVaultSearchBox({
 
       {result ? (
         <div className="mt-3 space-y-2" data-local-vault-search-results="true">
-          {result.hits.length === 0 ? (
+          {resultHits.length === 0 ? (
             <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
               {t(m.searchEmpty)}
             </p>
           ) : (
-            result.hits.map((hit, idx) => {
+            resultHits.map((hit, idx) => {
               const key = `${hit.vault_id}:${hit.rel_path}:${String(hit.start_line)}:${String(idx)}`;
+              const hitTags: readonly string[] = Array.isArray(hit.tags)
+                ? hit.tags
+                : [];
               return (
                 <article
                   className="min-w-0 rounded-lg border border-border bg-background p-2.5"
@@ -253,9 +260,9 @@ export function LocalVaultSearchBox({
                       {hit.snippet}
                     </p>
                   ) : null}
-                  {hit.tags && hit.tags.length > 0 ? (
+                  {hitTags.length > 0 ? (
                     <div className="mt-1.5 flex flex-wrap gap-1">
-                      {hit.tags.slice(0, 5).map((tag) => (
+                      {hitTags.slice(0, 5).map((tag) => (
                         <span
                           className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
                           key={tag}

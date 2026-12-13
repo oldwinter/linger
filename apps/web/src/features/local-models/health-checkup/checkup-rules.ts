@@ -222,7 +222,7 @@ export function getComputerAmbientSummary(
   computerId: string | undefined,
   nowMs: number = Date.now(),
 ): LocalHealthComputerSummary | null {
-  if (!summary || !computerId) return null;
+  if (!summary || !computerId || !Array.isArray(summary.computers)) return null;
   const match = summary.computers.find(
     (item) => item.computer_id === computerId,
   );
@@ -249,8 +249,9 @@ export function resolveLocalAgentComputerId(
 export function rankFindings(
   findings: readonly LocalHealthFinding[] | null | undefined,
 ): readonly LocalHealthFinding[] {
-  if (!findings || findings.length === 0) return [];
-  return [...findings]
+  if (!Array.isArray(findings) || findings.length === 0) return [];
+  const safeFindings: readonly LocalHealthFinding[] = findings;
+  return [...safeFindings]
     .filter((item) => !item.dismissed)
     .sort((a, b) => {
       if (a.applied !== b.applied) return a.applied ? 1 : -1;
@@ -259,7 +260,7 @@ export function rankFindings(
         return a.confidence === "high" ? -1 : 1;
       }
       if (a.writable !== b.writable) return a.writable ? -1 : 1;
-      return a.rule_id.localeCompare(b.rule_id);
+      return String(a.rule_id ?? "").localeCompare(String(b.rule_id ?? ""));
     });
 }
 
@@ -362,6 +363,17 @@ const SIMPLE_RULE_COPY: Record<
   },
 };
 
+function getSimpleRuleCopy(
+  ruleId: string | null | undefined,
+): (typeof SIMPLE_RULE_COPY)[LocalHealthRuleId] | undefined {
+  if (typeof ruleId !== "string") return undefined;
+  return (
+    SIMPLE_RULE_COPY as Partial<
+      Record<string, (typeof SIMPLE_RULE_COPY)[LocalHealthRuleId]>
+    >
+  )[ruleId];
+}
+
 export function resolveSimpleHeadline(
   overview: LocalHealthOverviewResponse,
   t: Translate,
@@ -380,7 +392,10 @@ export function resolveSimpleHeadline(
   }
   const topFinding = activeReportFindings(overview.latest_report)[0];
   if (topFinding) {
-    return t(SIMPLE_RULE_COPY[topFinding.rule_id].summary);
+    const ruleCopy = getSimpleRuleCopy(topFinding.rule_id);
+    if (ruleCopy) {
+      return t(ruleCopy.summary);
+    }
   }
   return overview.status === "critical"
     ? t(m.simpleSummaryCriticalGeneric)
@@ -411,16 +426,18 @@ export function resolveSimpleStatus(
 }
 
 export function findRollbackableSnapshot(
-  snapshots: readonly LocalHealthTuningSnapshot[],
+  snapshots: readonly LocalHealthTuningSnapshot[] | null | undefined,
   preferredSnapshotId?: string,
 ): LocalHealthTuningSnapshot | null {
+  if (!Array.isArray(snapshots) || snapshots.length === 0) return null;
+  const safeSnapshots: readonly LocalHealthTuningSnapshot[] = snapshots;
   if (preferredSnapshotId) {
-    const exact = snapshots.find(
+    const exact = safeSnapshots.find(
       (item) => item.snapshot_id === preferredSnapshotId && item.can_rollback,
     );
     if (exact) return exact;
   }
-  return snapshots.find((item) => item.can_rollback) ?? null;
+  return safeSnapshots.find((item) => item.can_rollback) ?? null;
 }
 
 export function projectSimpleCheckup(
@@ -443,12 +460,26 @@ export function projectSimpleCheckup(
   const cards: SimpleCheckupActionCard[] = ranked
     .slice(0, MAX_SIMPLE_CARDS)
     .map((finding) => {
-      const ruleCopy = SIMPLE_RULE_COPY[finding.rule_id];
+      const ruleCopy = getSimpleRuleCopy(finding.rule_id);
       const seconds = Math.max(1, finding.estimated_reload_sec || 6);
+      const title = ruleCopy
+        ? t(ruleCopy.title)
+        : finding.severity === "critical"
+          ? t(m.simpleStatusCritical)
+          : t(m.simpleStatusAdvisory);
+      const benefit = ruleCopy
+        ? t(ruleCopy.benefit)
+        : finding.severity === "critical"
+          ? t(m.simpleSummaryCriticalGeneric)
+          : t(m.simpleSummaryAdvisoryGeneric);
       const cost =
         finding.rule_id === "R10_OMLX_STALL_OR_ERROR_SPIKE"
           ? t(m.simpleRuleR10Cost, { seconds })
-          : t(ruleCopy.cost);
+          : ruleCopy
+            ? t(ruleCopy.cost)
+            : finding.requires_reload
+              ? t(m.simpleRuleR10Cost, { seconds })
+              : t(m.simpleBackupPromise);
       const manualCommands = !finding.writable
         ? buildExternalEngineCommands(finding)
         : [];
@@ -457,8 +488,8 @@ export function projectSimpleCheckup(
         findingId: finding.finding_id,
         ruleId: finding.rule_id,
         dedupFingerprint: finding.dedup_fingerprint,
-        title: t(ruleCopy.title),
-        benefit: t(ruleCopy.benefit),
+        title,
+        benefit,
         cost,
         severity: finding.severity,
         writable: finding.writable && finding.action_kind === "apply_tuning",
@@ -731,18 +762,31 @@ const METRIC_LABEL_MAP: Readonly<Record<string, Message>> = {
   reasoning_token_ratio_pct: m.metricReasoningRatio,
 };
 
+function getExpertRuleCopy(
+  ruleId: string | null | undefined,
+): (typeof EXPERT_RULE_COPY)[LocalHealthRuleId] | undefined {
+  if (typeof ruleId !== "string") return undefined;
+  return (
+    EXPERT_RULE_COPY as Partial<
+      Record<string, (typeof EXPERT_RULE_COPY)[LocalHealthRuleId]>
+    >
+  )[ruleId];
+}
+
 export function resolveExpertRuleTitle(
   ruleId: LocalHealthRuleId,
   t: Translate,
 ): string {
-  return t(EXPERT_RULE_COPY[ruleId].title);
+  const ruleCopy = getExpertRuleCopy(ruleId);
+  return ruleCopy ? t(ruleCopy.title) : String(ruleId);
 }
 
 export function resolveExpertRuleSummary(
   ruleId: LocalHealthRuleId,
   t: Translate,
 ): string {
-  return t(EXPERT_RULE_COPY[ruleId].summary);
+  const ruleCopy = getExpertRuleCopy(ruleId);
+  return ruleCopy ? t(ruleCopy.summary) : t(m.simpleSummaryAdvisoryGeneric);
 }
 
 export function resolveExpertBenefit(
@@ -750,7 +794,8 @@ export function resolveExpertBenefit(
   t: Translate,
 ): string {
   const mapped = BENEFIT_CODE_MAP[finding.benefit_code];
-  return t(mapped ?? EXPERT_RULE_COPY[finding.rule_id].fallbackBenefit);
+  const fallback = getExpertRuleCopy(finding.rule_id)?.fallbackBenefit;
+  return t(mapped ?? fallback ?? m.simpleSummaryAdvisoryGeneric);
 }
 
 export function resolveExpertCost(
@@ -758,15 +803,20 @@ export function resolveExpertCost(
   t: Translate,
 ): string {
   const mapped = COST_CODE_MAP[finding.cost_code];
-  const fallback = EXPERT_RULE_COPY[finding.rule_id].fallbackCost;
+  const fallback = getExpertRuleCopy(finding.rule_id)?.fallbackCost;
   const chosen = mapped ?? fallback;
+  const paramSeconds = finding.cost_params?.seconds;
+  const seconds =
+    typeof paramSeconds === "number" && Number.isFinite(paramSeconds)
+      ? Math.max(1, Math.round(paramSeconds))
+      : Math.max(1, finding.estimated_reload_sec || 6);
   if (chosen === m.costEngineReloadRequired) {
-    const paramSeconds = finding.cost_params?.seconds;
-    const seconds =
-      typeof paramSeconds === "number" && Number.isFinite(paramSeconds)
-        ? Math.max(1, Math.round(paramSeconds))
-        : Math.max(1, finding.estimated_reload_sec || 6);
     return t(m.costEngineReloadRequired, { seconds });
+  }
+  if (!chosen) {
+    return finding.requires_reload
+      ? t(m.costEngineReloadRequired, { seconds })
+      : t(m.simpleBackupPromise);
   }
   return t(chosen);
 }
@@ -921,8 +971,12 @@ export function buildExternalEngineCommands(
     "engine" | "manual_commands" | "model_id" | "param_diffs"
   >,
 ): readonly ExternalCommandItem[] {
-  const manualCommands = finding.manual_commands ?? [];
-  const paramDiffs = finding.param_diffs ?? [];
+  const manualCommands = Array.isArray(finding.manual_commands)
+    ? finding.manual_commands
+    : [];
+  const paramDiffs = Array.isArray(finding.param_diffs)
+    ? finding.param_diffs
+    : [];
   if (manualCommands.length > 0) {
     return manualCommands
       .map((item) => {
@@ -1061,7 +1115,9 @@ export function extractConflictInfo(
       message: t(m.genericActionError),
     };
   }
-  const driftedFromField = error.driftedKeys ?? [];
+  const driftedFromField = Array.isArray(error.driftedKeys)
+    ? error.driftedKeys
+    : [];
   const driftedFromDetails = Array.isArray(error.details)
     ? error.details
         .map((item) =>

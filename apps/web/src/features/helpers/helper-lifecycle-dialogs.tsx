@@ -466,16 +466,25 @@ export function HelperArchiveDialog({
     ],
   );
   const hasRunningWork = serverPreview
-    ? serverPreview.active_runs.length > 0
+    ? (Array.isArray(serverPreview.active_runs)
+        ? serverPreview.active_runs.length
+        : 0) > 0
     : localImpact.hasRunningWork;
   const unfinishedCount = serverPreview
-    ? serverPreview.open_work_items.length
+    ? Array.isArray(serverPreview.open_work_items)
+      ? serverPreview.open_work_items.length
+      : 0
     : localImpact.unfinishedGoals.length;
   const pendingDecisionTotal = serverPreview
-    ? serverPreview.pending_decisions.length
+    ? Array.isArray(serverPreview.pending_decisions)
+      ? serverPreview.pending_decisions.length
+      : 0
     : localImpact.pendingDecisionsCount;
   const enabledRoutinesCount = serverPreview
-    ? serverPreview.routines_to_pause.filter((item) => item.enabled).length
+    ? (Array.isArray(serverPreview.routines_to_pause)
+        ? serverPreview.routines_to_pause
+        : []
+      ).filter((item) => item.enabled).length
     : localImpact.enabledRoutines.length;
 
   return (
