@@ -1,0 +1,912 @@
+package relay
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/entitlement"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/httpx"
+)
+
+const (
+	// MaxFrameBytes is the maximum binary WebSocket payload forwarded per frame.
+	MaxFrameBytes = 70000
+	// MaxControlBytes bounds JSON control frames on /v1/host.
+	MaxControlBytes = 4096
+
+	DefaultHandshakeTimeout = 10 * time.Second
+	DefaultSilenceTimeout   = 60 * time.Second
+	DefaultPingInterval     = 20 * time.Second
+	DefaultDataDialTimeout  = 15 * time.Second
+	DefaultWriteTimeout     = 10 * time.Second
+
+	// WebSocket close codes compatible with linger-mobile/1 clients.
+	CloseNormal      = 1000
+	CloseProtocol    = 4400
+	CloseRefused     = 4403
+	CloseHostOffline = 4404
+	CloseHostSilent  = 4408
+	CloseTooLarge    = 4413
+	CloseRateLimited = 4429
+
+	// EntitlementHeader carries an optional offline-verifiable LGRENT1 token.
+	EntitlementHeader = "X-Companion-Entitlement"
+)
+
+// Options configures the clean-room blind WebSocket Relay.
+type Options struct {
+	Identity           *Identity
+	PublicURL          string
+	PublicHost         string
+	SPKIPins           []string
+	TrustProxyHeaders  bool
+	RequireEntitlement bool
+	Entitlements       *entitlement.Service
+	HandshakeTimeout   time.Duration
+	SilenceTimeout     time.Duration
+	PingInterval       time.Duration
+	DataDialTimeout    time.Duration
+	WriteTimeout       time.Duration
+	MaxSplicesPerHost  int
+}
+
+type controlMessage struct {
+	Type             string `json:"type"`
+	RelayKey         string `json:"relay_key,omitempty"`
+	Nonce            string `json:"nonce,omitempty"`
+	RelayIdentityKey string `json:"relay_identity_key,omitempty"`
+	ChallengeSig     string `json:"challenge_sig,omitempty"`
+	HostKey          string `json:"host_key,omitempty"`
+	Proof            string `json:"proof,omitempty"`
+	Conn             string `json:"conn,omitempty"`
+	Ticket           string `json:"ticket,omitempty"`
+	Code             string `json:"code,omitempty"`
+	Spares           bool   `json:"spares,omitempty"`
+}
+
+type pendingKind int
+
+const (
+	pendingOpen pendingKind = iota
+	pendingSpare
+)
+
+type pendingDataSocket struct {
+	hostID   string
+	host     *hostSession
+	ticket   string
+	kind     pendingKind
+	deliver  chan *websocket.Conn
+	deadline time.Time
+}
+
+type parkedSpare struct {
+	conn     *websocket.Conn
+	stopPing chan struct{}
+	pingDone chan struct{}
+}
+
+type activeSplice struct {
+	phoneConn *websocket.Conn
+	hostConn  *websocket.Conn
+	closeOnce sync.Once
+}
+
+func (s *activeSplice) terminate(code int, reason string) {
+	s.closeOnce.Do(func() {
+		sendCloseFrame(s.phoneConn, code, reason)
+		sendCloseFrame(s.hostConn, code, reason)
+		_ = s.phoneConn.Close()
+		_ = s.hostConn.Close()
+	})
+}
+
+type hostSession struct {
+	hostID      string
+	ownerUserID string
+	conn        *websocket.Conn
+	spares      bool
+	writeMu     sync.Mutex
+
+	mu        sync.Mutex
+	closed    bool
+	revoked   bool
+	spare     *parkedSpare
+	splices   map[*activeSplice]struct{}
+	closedCh  chan struct{}
+	revokedCh chan struct{}
+}
+
+func newHostSession(hostID, ownerUserID string, conn *websocket.Conn, spares bool) *hostSession {
+	return &hostSession{
+		hostID:      hostID,
+		ownerUserID: ownerUserID,
+		conn:        conn,
+		spares:      spares,
+		splices:     map[*activeSplice]struct{}{},
+		closedCh:    make(chan struct{}),
+		revokedCh:   make(chan struct{}),
+	}
+}
+
+func (h *hostSession) sendJSON(msg controlMessage, timeout time.Duration) error {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	_ = h.conn.SetWriteDeadline(time.Now().Add(timeout))
+	return h.conn.WriteJSON(msg)
+}
+
+func (h *hostSession) sendPing(timeout time.Duration) error {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	return h.conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(timeout))
+}
+
+func (h *hostSession) parkSpare(conn *websocket.Conn, pingInterval, writeTimeout time.Duration) bool {
+	h.mu.Lock()
+	if h.closed || h.revoked {
+		h.mu.Unlock()
+		sendCloseFrame(conn, CloseRefused, "host_closed")
+		_ = conn.Close()
+		return false
+	}
+	prev := h.spare
+	ps := &parkedSpare{
+		conn:     conn,
+		stopPing: make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	h.spare = ps
+	h.mu.Unlock()
+
+	if prev != nil {
+		close(prev.stopPing)
+		<-prev.pingDone
+		sendCloseFrame(prev.conn, CloseNormal, "spare_replaced")
+		_ = prev.conn.Close()
+	}
+
+	go func() {
+		defer close(ps.pingDone)
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ps.stopPing:
+				return
+			case <-h.closedCh:
+				return
+			case <-ticker.C:
+				if err := ps.conn.WriteControl(websocket.PingMessage, []byte("spare"), time.Now().Add(writeTimeout)); err != nil {
+					h.evictSpare(ps)
+					_ = ps.conn.Close()
+					return
+				}
+			}
+		}
+	}()
+	return true
+}
+
+func (h *hostSession) evictSpare(target *parkedSpare) {
+	h.mu.Lock()
+	if h.spare == target {
+		h.spare = nil
+	}
+	h.mu.Unlock()
+}
+
+func (h *hostSession) claimSpare() *websocket.Conn {
+	h.mu.Lock()
+	ps := h.spare
+	h.spare = nil
+	h.mu.Unlock()
+	if ps == nil {
+		return nil
+	}
+	close(ps.stopPing)
+	<-ps.pingDone
+	return ps.conn
+}
+
+func (h *hostSession) registerSplice(sp *activeSplice, maxSplices int) (bool, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.revoked || h.closed {
+		return false, false
+	}
+	if maxSplices > 0 && len(h.splices) >= maxSplices {
+		return false, true
+	}
+	h.splices[sp] = struct{}{}
+	return true, false
+}
+
+func (h *hostSession) unregisterSplice(sp *activeSplice) {
+	h.mu.Lock()
+	delete(h.splices, sp)
+	h.mu.Unlock()
+}
+
+func (h *hostSession) closeControlOnly() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	ps := h.spare
+	h.spare = nil
+	close(h.closedCh)
+	h.mu.Unlock()
+
+	if ps != nil {
+		close(ps.stopPing)
+		<-ps.pingDone
+		sendCloseFrame(ps.conn, CloseHostOffline, "host_disconnected")
+		_ = ps.conn.Close()
+	}
+	_ = h.conn.Close()
+}
+
+func (h *hostSession) revokeAll(writeTimeout time.Duration) int {
+	// Best-effort revoke notification to the host before closing sockets.
+	_ = h.sendJSON(controlMessage{Type: "revoke"}, min(writeTimeout, time.Second))
+
+	h.mu.Lock()
+	alreadyRevoked := h.revoked
+	h.revoked = true
+	if !alreadyRevoked {
+		close(h.revokedCh)
+	}
+	if !h.closed {
+		h.closed = true
+		close(h.closedCh)
+	}
+	ps := h.spare
+	h.spare = nil
+	splices := make([]*activeSplice, 0, len(h.splices))
+	for sp := range h.splices {
+		splices = append(splices, sp)
+		delete(h.splices, sp)
+	}
+	h.mu.Unlock()
+
+	if ps != nil {
+		close(ps.stopPing)
+		<-ps.pingDone
+		sendCloseFrame(ps.conn, CloseRefused, "host_revoked")
+		_ = ps.conn.Close()
+	}
+	for _, sp := range splices {
+		sp.terminate(CloseRefused, "host_revoked")
+	}
+	sendCloseFrame(h.conn, CloseRefused, "host_revoked")
+	_ = h.conn.Close()
+	return len(splices)
+}
+
+// Relay is a clean-room blind WebSocket relay compatible with linger-mobile/1
+// hosts and mobile clients. It never decrypts, inspects, or stores binary frames.
+type Relay struct {
+	opts     Options
+	upgrader websocket.Upgrader
+
+	mu      sync.RWMutex
+	hosts   map[string]*hostSession
+	pending map[string]*pendingDataSocket
+	closed  bool
+}
+
+// New creates a new Relay instance.
+func New(opts Options) (*Relay, error) {
+	if opts.Identity == nil {
+		id, err := GenerateIdentity()
+		if err != nil {
+			return nil, err
+		}
+		opts.Identity = id
+	}
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = DefaultHandshakeTimeout
+	}
+	if opts.SilenceTimeout <= 0 {
+		opts.SilenceTimeout = DefaultSilenceTimeout
+	}
+	if opts.PingInterval <= 0 {
+		opts.PingInterval = DefaultPingInterval
+	}
+	if opts.DataDialTimeout <= 0 {
+		opts.DataDialTimeout = DefaultDataDialTimeout
+	}
+	if opts.WriteTimeout <= 0 {
+		opts.WriteTimeout = DefaultWriteTimeout
+	}
+	if opts.MaxSplicesPerHost <= 0 {
+		opts.MaxSplicesPerHost = 64
+	}
+	return &Relay{
+		opts: opts,
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  16 * 1024,
+			WriteBufferSize: 16 * 1024,
+			// Binary frames are end-to-end Noise_XK encrypted to the host static key.
+			CheckOrigin: func(*http.Request) bool { return true },
+		},
+		hosts:   map[string]*hostSession{},
+		pending: map[string]*pendingDataSocket{},
+	}, nil
+}
+
+// Identity returns the Relay's static Ed25519 identity.
+func (r *Relay) Identity() *Identity {
+	return r.opts.Identity
+}
+
+// RegisterRoutes attaches relay HTTP and WebSocket endpoints to mux.
+func (r *Relay) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
+	mux.HandleFunc("GET /v1/relay/info", r.handleInfo)
+	mux.HandleFunc("GET /v1/host", r.handleHostControl)
+	mux.HandleFunc("GET /v1/host/data/{conn}", r.handleHostData)
+	mux.HandleFunc("GET /v1/connect/{host_id}", r.handleConnect)
+	if authSvc != nil {
+		mux.HandleFunc("POST /v1/relay/hosts/{host_id}/revoke", authSvc.RequireAuth(r.handleRevokeHost))
+	} else {
+		mux.HandleFunc("POST /v1/relay/hosts/{host_id}/revoke", r.handleRevokeHost)
+	}
+}
+
+// Close shuts down all registered hosts and active splices cleanly.
+func (r *Relay) Close() {
+	r.mu.Lock()
+	r.closed = true
+	sessions := make([]*hostSession, 0, len(r.hosts))
+	for k, h := range r.hosts {
+		sessions = append(sessions, h)
+		delete(r.hosts, k)
+	}
+	for k, p := range r.pending {
+		delete(r.pending, k)
+		if p.deliver != nil {
+			close(p.deliver)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, h := range sessions {
+		h.revokeAll(r.opts.WriteTimeout)
+	}
+}
+
+// RevokeHost disconnects a registered host, drops any parked spare socket and
+// pending dials, and immediately terminates all active spliced connections.
+func (r *Relay) RevokeHost(hostID string) int {
+	r.mu.Lock()
+	h := r.hosts[hostID]
+	delete(r.hosts, hostID)
+	for connID, p := range r.pending {
+		if p.hostID == hostID {
+			delete(r.pending, connID)
+			if p.deliver != nil {
+				close(p.deliver)
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	if h == nil {
+		return 0
+	}
+	return h.revokeAll(r.opts.WriteTimeout)
+}
+
+// IsHostOnline reports whether hostID currently has an active control link.
+func (r *Relay) IsHostOnline(hostID string) bool {
+	r.mu.RLock()
+	_, ok := r.hosts[hostID]
+	r.mu.RUnlock()
+	return ok
+}
+
+func (r *Relay) handleInfo(w http.ResponseWriter, req *http.Request) {
+	relayURL := strings.TrimRight(strings.TrimSpace(r.opts.PublicURL), "/")
+	if relayURL == "" {
+		scheme := "ws"
+		if req.TLS != nil || (r.opts.TrustProxyHeaders && strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https")) {
+			scheme = "wss"
+		}
+		host := strings.TrimSpace(r.opts.PublicHost)
+		if host == "" {
+			host = req.Host
+		}
+		relayURL = scheme + "://" + host
+	}
+	pins := r.opts.SPKIPins
+	if pins == nil {
+		pins = []string{}
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"relay_url":         relayURL,
+		"static_public_key": r.opts.Identity.PublicKeyBase64(),
+		"spki_pins":         pins,
+	})
+}
+
+func (r *Relay) handleRevokeHost(w http.ResponseWriter, req *http.Request) {
+	hostID := strings.TrimSpace(req.PathValue("host_id"))
+	if !isValidHostID(hostID) {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_HOST_ID", "host_id must be 32 lowercase hex characters")
+		return
+	}
+	if p, ok := auth.PrincipalFromContext(req.Context()); ok {
+		r.mu.RLock()
+		h := r.hosts[hostID]
+		ownerID := ""
+		if h != nil {
+			ownerID = h.ownerUserID
+		}
+		r.mu.RUnlock()
+		if ownerID != "" && ownerID != p.UserID {
+			httpx.WriteError(w, http.StatusForbidden, "HOST_FORBIDDEN", "host belongs to another account")
+			return
+		}
+	}
+	disconnected := r.RevokeHost(hostID)
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"revoked":              true,
+		"host_id":              hostID,
+		"disconnected_splices": disconnected,
+	})
+}
+
+func (r *Relay) authorizeEntitlement(req *http.Request) (string, int, string, string) {
+	raw := strings.TrimSpace(req.Header.Get(EntitlementHeader))
+	if raw == "" {
+		if !r.opts.RequireEntitlement {
+			return "", 0, "", ""
+		}
+		return "", http.StatusUnauthorized, "ENTITLEMENT_REQUIRED", "missing X-Companion-Entitlement header"
+	}
+	if r.opts.Entitlements == nil {
+		return "", http.StatusForbidden, "ENTITLEMENT_UNAVAILABLE", "entitlement verification unavailable"
+	}
+	res, err := r.opts.Entitlements.Verify(raw)
+	if err != nil {
+		return "", http.StatusForbidden, "ENTITLEMENT_INVALID", err.Error()
+	}
+	if !res.Claims.HasFeature(entitlement.FeatureZeroConfigRelay) {
+		return "", http.StatusForbidden, "RELAY_FEATURE_DENIED", "entitlement does not grant zero_config_relay"
+	}
+	return res.Claims.Sub, 0, "", ""
+}
+
+func (r *Relay) handleHostControl(w http.ResponseWriter, req *http.Request) {
+	ownerUserID, status, code, msg := r.authorizeEntitlement(req)
+	if status != 0 {
+		httpx.WriteError(w, status, code, msg)
+		return
+	}
+	conn, err := r.upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.SetReadLimit(MaxControlBytes)
+
+	relayPriv, relayPub, err := GenerateEphemeralX25519()
+	if err != nil {
+		sendCloseFrame(conn, CloseProtocol, "keygen_failed")
+		return
+	}
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		sendCloseFrame(conn, CloseProtocol, "nonce_failed")
+		return
+	}
+
+	endpoint := CanonicalHostEndpoint(req, r.opts.PublicHost, r.opts.TrustProxyHeaders)
+	sig := r.opts.Identity.SignChallenge(relayPub, nonce, endpoint)
+
+	_ = conn.SetWriteDeadline(time.Now().Add(r.opts.WriteTimeout))
+	if err := conn.WriteJSON(controlMessage{
+		Type:             "challenge",
+		RelayKey:         base64.RawURLEncoding.EncodeToString(relayPub),
+		Nonce:            base64.RawURLEncoding.EncodeToString(nonce),
+		RelayIdentityKey: r.opts.Identity.PublicKeyBase64(),
+		ChallengeSig:     base64.RawURLEncoding.EncodeToString(sig),
+	}); err != nil {
+		return
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(r.opts.HandshakeTimeout))
+	var hello controlMessage
+	if err := conn.ReadJSON(&hello); err != nil || hello.Type != "hello" {
+		_ = conn.WriteJSON(controlMessage{Type: "error", Code: "invalid_hello"})
+		sendCloseFrame(conn, CloseProtocol, "invalid_hello")
+		return
+	}
+	hostPub, err1 := base64.RawURLEncoding.DecodeString(hello.HostKey)
+	proof, err2 := base64.RawURLEncoding.DecodeString(hello.Proof)
+	if err1 != nil || err2 != nil || len(hostPub) != 32 || !VerifyHostProof(relayPriv, hostPub, nonce, proof) {
+		_ = conn.WriteJSON(controlMessage{Type: "error", Code: "invalid_proof"})
+		sendCloseFrame(conn, CloseRefused, "invalid_proof")
+		return
+	}
+
+	hostID := HostIDFromPublicKey(hostPub)
+	session := newHostSession(hostID, ownerUserID, conn, hello.Spares)
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		sendCloseFrame(conn, CloseRefused, "relay_shutting_down")
+		return
+	}
+	prev := r.hosts[hostID]
+	r.hosts[hostID] = session
+	r.mu.Unlock()
+	if prev != nil {
+		prev.closeControlOnly()
+	}
+
+	defer func() {
+		r.mu.Lock()
+		if r.hosts[hostID] == session {
+			delete(r.hosts, hostID)
+		}
+		for connID, p := range r.pending {
+			if p.host == session {
+				delete(r.pending, connID)
+				if p.deliver != nil {
+					close(p.deliver)
+				}
+			}
+		}
+		r.mu.Unlock()
+		session.closeControlOnly()
+	}()
+
+	if err := session.sendJSON(controlMessage{Type: "ready"}, r.opts.WriteTimeout); err != nil {
+		return
+	}
+	if session.spares {
+		r.requestSpare(session)
+	}
+
+	refreshDeadline := func() {
+		_ = conn.SetReadDeadline(time.Now().Add(r.opts.SilenceTimeout))
+	}
+	refreshDeadline()
+	conn.SetPongHandler(func(string) error {
+		refreshDeadline()
+		return nil
+	})
+	conn.SetPingHandler(func(data string) error {
+		refreshDeadline()
+		session.writeMu.Lock()
+		defer session.writeMu.Unlock()
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(r.opts.WriteTimeout))
+	})
+
+	stopPing := make(chan struct{})
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(r.opts.PingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-session.closedCh:
+				return
+			case <-ticker.C:
+				if err := session.sendPing(r.opts.WriteTimeout); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stopPing)
+		<-pingDone
+	}()
+
+	for {
+		var msg controlMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return
+		}
+		refreshDeadline()
+		if msg.Type == "revoke" {
+			r.RevokeHost(hostID)
+			return
+		}
+	}
+}
+
+func (r *Relay) handleHostData(w http.ResponseWriter, req *http.Request) {
+	connID := strings.TrimSpace(req.PathValue("conn"))
+	ticket := strings.TrimSpace(req.URL.Query().Get("ticket"))
+	if connID == "" || ticket == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_TICKET", "conn and ticket are required")
+		return
+	}
+
+	r.mu.Lock()
+	pending, ok := r.pending[connID]
+	if !ok || subtle.ConstantTimeCompare([]byte(pending.ticket), []byte(ticket)) != 1 {
+		r.mu.Unlock()
+		httpx.WriteError(w, http.StatusForbidden, "INVALID_TICKET", "invalid or expired data socket ticket")
+		return
+	}
+	if !pending.deadline.IsZero() && time.Now().After(pending.deadline) {
+		delete(r.pending, connID)
+		r.mu.Unlock()
+		httpx.WriteError(w, http.StatusGone, "TICKET_EXPIRED", "data socket ticket expired")
+		return
+	}
+	delete(r.pending, connID)
+	r.mu.Unlock()
+
+	conn, err := r.upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		if pending.deliver != nil {
+			close(pending.deliver)
+		}
+		return
+	}
+	conn.SetReadLimit(MaxFrameBytes)
+
+	switch pending.kind {
+	case pendingSpare:
+		pending.host.parkSpare(conn, r.opts.PingInterval, r.opts.WriteTimeout)
+	case pendingOpen:
+		select {
+		case pending.deliver <- conn:
+		default:
+			sendCloseFrame(conn, CloseNormal, "caller_gone")
+			_ = conn.Close()
+		}
+	}
+}
+
+func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
+	hostID := strings.TrimSpace(req.PathValue("host_id"))
+	if !isValidHostID(hostID) {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_HOST_ID", "host_id must be 32 lowercase hex characters")
+		return
+	}
+	if _, status, code, msg := r.authorizeEntitlement(req); status != 0 {
+		httpx.WriteError(w, status, code, msg)
+		return
+	}
+
+	phoneConn, err := r.upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	phoneConn.SetReadLimit(MaxFrameBytes)
+
+	r.mu.RLock()
+	host := r.hosts[hostID]
+	r.mu.RUnlock()
+	if host == nil {
+		sendCloseFrame(phoneConn, CloseHostOffline, "host_offline")
+		_ = phoneConn.Close()
+		return
+	}
+
+	var hostConn *websocket.Conn
+	if spare := host.claimSpare(); spare != nil {
+		hostConn = spare
+		if host.spares {
+			go r.requestSpare(host)
+		}
+	} else {
+		var closeCode int
+		var closeReason string
+		hostConn, closeCode, closeReason = r.openDataSocket(req.Context(), host)
+		if hostConn == nil {
+			sendCloseFrame(phoneConn, closeCode, closeReason)
+			_ = phoneConn.Close()
+			return
+		}
+	}
+
+	r.splice(host, phoneConn, hostConn)
+}
+
+func (r *Relay) requestSpare(host *hostSession) {
+	connID, ticket, err := randomConnTicket()
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed || r.hosts[host.hostID] != host {
+		r.mu.Unlock()
+		return
+	}
+	r.pending[connID] = &pendingDataSocket{
+		hostID:   host.hostID,
+		host:     host,
+		ticket:   ticket,
+		kind:     pendingSpare,
+		deadline: time.Now().Add(r.opts.DataDialTimeout),
+	}
+	r.mu.Unlock()
+
+	if err := host.sendJSON(controlMessage{
+		Type:   "spare",
+		Conn:   connID,
+		Ticket: ticket,
+	}, r.opts.WriteTimeout); err != nil {
+		r.mu.Lock()
+		delete(r.pending, connID)
+		r.mu.Unlock()
+	}
+}
+
+func (r *Relay) openDataSocket(ctx context.Context, host *hostSession) (*websocket.Conn, int, string) {
+	connID, ticket, err := randomConnTicket()
+	if err != nil {
+		return nil, CloseProtocol, "ticket_error"
+	}
+	deliver := make(chan *websocket.Conn, 1)
+	r.mu.Lock()
+	if r.closed || r.hosts[host.hostID] != host {
+		r.mu.Unlock()
+		return nil, CloseHostOffline, "host_offline"
+	}
+	r.pending[connID] = &pendingDataSocket{
+		hostID:   host.hostID,
+		host:     host,
+		ticket:   ticket,
+		kind:     pendingOpen,
+		deliver:  deliver,
+		deadline: time.Now().Add(r.opts.DataDialTimeout),
+	}
+	r.mu.Unlock()
+
+	cleanup := func() {
+		r.mu.Lock()
+		delete(r.pending, connID)
+		r.mu.Unlock()
+	}
+
+	if err := host.sendJSON(controlMessage{
+		Type:   "open",
+		Conn:   connID,
+		Ticket: ticket,
+	}, r.opts.WriteTimeout); err != nil {
+		cleanup()
+		return nil, CloseHostOffline, "host_offline"
+	}
+
+	timer := time.NewTimer(r.opts.DataDialTimeout)
+	defer timer.Stop()
+
+	select {
+	case conn, ok := <-deliver:
+		if !ok || conn == nil {
+			select {
+			case <-host.revokedCh:
+				return nil, CloseRefused, "host_revoked"
+			default:
+				return nil, CloseHostOffline, "host_offline"
+			}
+		}
+		return conn, 0, ""
+	case <-host.revokedCh:
+		cleanup()
+		return nil, CloseRefused, "host_revoked"
+	case <-host.closedCh:
+		cleanup()
+		return nil, CloseHostOffline, "host_offline"
+	case <-timer.C:
+		cleanup()
+		return nil, CloseHostSilent, "host_silent"
+	case <-ctx.Done():
+		cleanup()
+		return nil, CloseNormal, "client_canceled"
+	}
+}
+
+func (r *Relay) splice(host *hostSession, phoneConn, hostConn *websocket.Conn) {
+	sp := &activeSplice{
+		phoneConn: phoneConn,
+		hostConn:  hostConn,
+	}
+	ok, rateLimited := host.registerSplice(sp, r.opts.MaxSplicesPerHost)
+	if !ok {
+		if rateLimited {
+			sp.terminate(CloseRateLimited, "too_many_connections")
+		} else {
+			sp.terminate(CloseRefused, "host_revoked")
+		}
+		return
+	}
+	defer host.unregisterSplice(sp)
+
+	phoneConn.SetReadLimit(MaxFrameBytes)
+	hostConn.SetReadLimit(MaxFrameBytes)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	forward := func(src, dst *websocket.Conn) {
+		defer wg.Done()
+		for {
+			msgType, payload, err := src.ReadMessage()
+			if err != nil {
+				code, reason := classifyReadError(err)
+				sp.terminate(code, reason)
+				return
+			}
+			if msgType != websocket.BinaryMessage {
+				sp.terminate(CloseProtocol, "binary_frames_only")
+				return
+			}
+			if len(payload) > MaxFrameBytes {
+				sp.terminate(CloseTooLarge, "frame_too_large")
+				return
+			}
+			_ = dst.SetWriteDeadline(time.Now().Add(r.opts.WriteTimeout))
+			if err := dst.WriteMessage(websocket.BinaryMessage, payload); err != nil {
+				sp.terminate(CloseNormal, "")
+				return
+			}
+		}
+	}
+	go forward(phoneConn, hostConn)
+	go forward(hostConn, phoneConn)
+	wg.Wait()
+	sp.terminate(CloseNormal, "")
+}
+
+func classifyReadError(err error) (int, string) {
+	if errors.Is(err, websocket.ErrReadLimit) {
+		return CloseTooLarge, "frame_too_large"
+	}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		if closeErr.Code >= 1000 && closeErr.Code != websocket.CloseNoStatusReceived && closeErr.Code != websocket.CloseAbnormalClosure {
+			return closeErr.Code, closeErr.Text
+		}
+	}
+	return CloseNormal, ""
+}
+
+func sendCloseFrame(conn *websocket.Conn, code int, reason string) {
+	if conn == nil {
+		return
+	}
+	_ = conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, reason),
+		time.Now().Add(500*time.Millisecond),
+	)
+}
+
+func randomConnTicket() (connID, ticket string, err error) {
+	cBuf := make([]byte, 12)
+	tBuf := make([]byte, 24)
+	if _, err = rand.Read(cBuf); err != nil {
+		return "", "", err
+	}
+	if _, err = rand.Read(tBuf); err != nil {
+		return "", "", err
+	}
+	return hex.EncodeToString(cBuf), base64.RawURLEncoding.EncodeToString(tBuf), nil
+}

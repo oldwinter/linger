@@ -329,6 +329,18 @@ const api: LingerDesktopApi = {
     installMagpie: (request) =>
       ipcRenderer.invoke(IPC.localGatewayInstallMagpie, request),
   },
+  companion: {
+    hasCachedVaultKey: () => ipcRenderer.invoke(IPC.companionHasCachedVaultKey),
+    storeVaultKey: (request) =>
+      ipcRenderer.invoke(IPC.companionStoreVaultKey, request),
+    loadVaultKey: () => ipcRenderer.invoke(IPC.companionLoadVaultKey),
+    clearVaultKey: () => ipcRenderer.invoke(IPC.companionClearVaultKey),
+    saveRecoveryKit: (request) =>
+      ipcRenderer.invoke(IPC.companionSaveRecoveryKit, request),
+    getSettings: () => ipcRenderer.invoke(IPC.companionGetSettings),
+    updateSettings: (patch) =>
+      ipcRenderer.invoke(IPC.companionUpdateSettings, patch),
+  },
   pinnedCards: {
     list: () => ipcRenderer.invoke(IPC.pinnedCardsList),
     open: (request) => ipcRenderer.invoke(IPC.pinnedCardsOpen, request),

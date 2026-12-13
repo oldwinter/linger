@@ -52,10 +52,11 @@ type Official struct {
 	StaticPublicKey string
 }
 
-// Officials are the nodes every computer links to unless the Human turns
-// them off: one abroad and one in mainland China, where the overseas path is
-// slow. Every official node uses wss:// TLS; operators populate SPKIPins
-// (primary + backup) and StaticPublicKey when rolling out or rotating a pinned
+// Officials are the built-in upstream Relay nodes. Newly seeded official rows
+// default to disabled (enabled=false) unless the Human explicitly turns them
+// on or enables a self-hosted / official LingerX Companion Relay endpoint.
+// Every official node uses wss:// TLS; operators populate SPKIPins (primary +
+// backup) and StaticPublicKey when rolling out or rotating a pinned
 // certificate and static Ed25519 identity key.
 var Officials = []Official{
 	{ID: "relay_official_global", URL: "wss://relay.heylinger.com", Label: "Linger Global"},
