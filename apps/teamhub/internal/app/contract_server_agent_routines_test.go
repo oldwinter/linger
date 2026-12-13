@@ -246,25 +246,30 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 	for _, k := range resp.WatchPrEventKinds {
 		watchPRDescByKind[k.Kind] = k.Description
 	}
-	if !strings.Contains(strings.ToLower(watchPRDescByKind["ci_passed"]), "neutral") {
-		t.Fatalf("ci_passed description must document neutral conclusion mapping, got %q", watchPRDescByKind["ci_passed"])
+	if !strings.Contains(strings.ToLower(watchPRDescByKind["ci_finished"]), "neutral") ||
+		!strings.Contains(strings.ToLower(watchPRDescByKind["ci_finished"]), "skipped") {
+		t.Fatalf("ci_finished description must document neutral/skipped conclusion mapping, got %q", watchPRDescByKind["ci_finished"])
 	}
-	if strings.Contains(strings.ToLower(watchPRDescByKind["ci_finished"]), "neutral") {
-		t.Fatalf("ci_finished description must not claim neutral maps to ci_finished, got %q", watchPRDescByKind["ci_finished"])
+	if strings.Contains(strings.ToLower(watchPRDescByKind["ci_passed"]), "neutral") ||
+		strings.Contains(strings.ToLower(watchPRDescByKind["ci_passed"]), "skipped") {
+		t.Fatalf("ci_passed description must not claim neutral/skipped maps to ci_passed, got %q", watchPRDescByKind["ci_passed"])
 	}
 	for _, tc := range []struct {
+		eventKind  string
 		conclusion string
 		wantKind   string
 	}{
-		{"success", "ci_passed"},
-		{"neutral", "ci_passed"},
-		{"skipped", "ci_passed"},
-		{"cancelled", "ci_finished"},
+		{"check_suite", "success", "ci_passed"},
+		{"workflow_run", "success", "ci_passed"},
+		{"check_run", "success", "ci_finished"},
+		{"check_suite", "neutral", "ci_finished"},
+		{"workflow_run", "skipped", "ci_finished"},
+		{"check_run", "cancelled", "ci_finished"},
 	} {
 		ev := proactive.NormalizeWatchPREvent(proactive.Event{
-			Kind: "check_run",
+			Kind: tc.eventKind,
 			GitHub: &proactive.GitHubRef{
-				EventType:  "check_run",
+				EventType:  tc.eventKind,
 				Action:     "completed",
 				Conclusion: tc.conclusion,
 			},
@@ -273,7 +278,7 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 			NormalizedKey: "oldwinter/linger#42",
 		})
 		if ev == nil || ev.EventKind != tc.wantKind {
-			t.Fatalf("NormalizeWatchPREvent(conclusion=%q) = %+v, want kind %q", tc.conclusion, ev, tc.wantKind)
+			t.Fatalf("NormalizeWatchPREvent(kind=%q, conclusion=%q) = %+v, want kind %q", tc.eventKind, tc.conclusion, ev, tc.wantKind)
 		}
 	}
 	for _, k := range resp.OnceWaitSources[1].EventKinds {
