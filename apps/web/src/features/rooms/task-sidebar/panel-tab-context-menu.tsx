@@ -10,7 +10,6 @@ import {
 import { createPortal } from "react-dom";
 
 import { Icon } from "@/components/ui/icon";
-import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -30,6 +29,13 @@ export interface PanelTabContextMenuProps {
   x: number;
   y: number;
 }
+
+const menuSurfaceClass =
+  "app-popover-card town-dropdown-enter fixed z-[100] w-52 max-w-[calc(100vw-16px)] border border-border/70 p-1 outline-none";
+const menuIconClass =
+  "flex size-4 shrink-0 items-center justify-center text-muted-foreground";
+const menuItemClass =
+  "flex min-h-8 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-foreground outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50";
 
 function measureMenuSize(menu: HTMLElement | null) {
   if (!menu) return { height: 0, width: PANEL_TAB_CONTEXT_MENU_WIDTH };
@@ -127,28 +133,6 @@ export function PanelTabContextMenu({
   }, [x, y, ariaLabel]);
 
   useEffect(() => {
-    const onPointerDown = (event: PointerEvent) => {
-      if (
-        event.target instanceof Node &&
-        menuRef.current?.contains(event.target)
-      ) {
-        return;
-      }
-      if ((event.button ?? 0) === 0) {
-        suppressFollowUpClick(event);
-      }
-      dismiss(false);
-    };
-    const onContextMenu = (event: MouseEvent) => {
-      if (
-        event.target instanceof Node &&
-        menuRef.current?.contains(event.target)
-      ) {
-        event.preventDefault();
-        return;
-      }
-      dismiss(false);
-    };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         // Intercept in capture phase so TaskSidebar's global Escape listener
@@ -169,15 +153,11 @@ export function PanelTabContextMenu({
     };
     const onViewportDismiss = () => dismiss(false);
 
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("contextmenu", onContextMenu, true);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onViewportDismiss);
     window.addEventListener("blur", onViewportDismiss);
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("contextmenu", onContextMenu, true);
       document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onViewportDismiss);
@@ -200,61 +180,70 @@ export function PanelTabContextMenu({
   }
 
   const portalContainer = anchor?.closest("dialog[open]") ?? document.body;
-  const itemClassName =
-    "flex min-h-8 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-foreground outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50";
 
   return createPortal(
-    <div
-      aria-label={ariaLabel}
-      className="app-popover-card town-dropdown-enter fixed z-[100] min-w-[204px] max-w-[min(280px,calc(100vw-16px))] border border-border/70 p-1 outline-none"
-      data-side={position.side}
-      data-testid="panel-tab-context-menu"
-      onKeyDown={handleKeyDown}
-      ref={menuRef}
-      role="menu"
-      style={{ left: position.left, top: position.top }}
-      tabIndex={-1}
-    >
-      <button
-        className={itemClassName}
-        data-testid="panel-tab-menu-close"
-        data-voice-close
-        onClick={(event) => {
+    <>
+      <div
+        aria-hidden="true"
+        className="app-menu-scrim"
+        onContextMenu={(event) => {
           event.preventDefault();
-          event.stopPropagation();
-          onCloseMenu();
-          onCloseTab();
+          closeMenu(false);
         }}
-        role="menuitem"
+        onPointerDown={() => closeMenu(false)}
+      />
+      <div
+        aria-label={ariaLabel}
+        className={menuSurfaceClass}
+        data-side={position.side}
+        data-testid="panel-tab-context-menu"
+        onKeyDown={handleKeyDown}
+        ref={menuRef}
+        role="menu"
+        style={{ left: position.left, top: position.top }}
         tabIndex={-1}
-        type="button"
       >
-        <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
-          <Icon icon={Cancel01Icon} size={14} />
-        </span>
-        <span className="min-w-0 flex-1 truncate">{t(m.closeThisTab)}</span>
-      </button>
-      <button
-        className={itemClassName}
-        data-testid="panel-tab-menu-close-others"
-        data-voice-close
-        disabled={!canCloseOthers}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          onCloseMenu();
-          onCloseOthers();
-        }}
-        role="menuitem"
-        tabIndex={-1}
-        type="button"
-      >
-        <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
-          <Icon icon={CancelCircleIcon} size={14} />
-        </span>
-        <span className="min-w-0 flex-1 truncate">{t(m.closeOtherTabs)}</span>
-      </button>
-    </div>,
+        <button
+          className={menuItemClass}
+          data-testid="panel-tab-menu-close"
+          data-voice-close
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onCloseMenu();
+            onCloseTab();
+          }}
+          role="menuitem"
+          tabIndex={-1}
+          type="button"
+        >
+          <span className={menuIconClass}>
+            <Icon icon={Cancel01Icon} size={14} />
+          </span>
+          <span className="min-w-0 flex-1 truncate">{t(m.closeThisTab)}</span>
+        </button>
+        <button
+          className={menuItemClass}
+          data-testid="panel-tab-menu-close-others"
+          data-voice-close
+          disabled={!canCloseOthers}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onCloseMenu();
+            onCloseOthers();
+          }}
+          role="menuitem"
+          tabIndex={-1}
+          type="button"
+        >
+          <span className={menuIconClass}>
+            <Icon icon={CancelCircleIcon} size={14} />
+          </span>
+          <span className="min-w-0 flex-1 truncate">{t(m.closeOtherTabs)}</span>
+        </button>
+      </div>
+    </>,
     portalContainer,
   );
 }

@@ -1223,16 +1223,10 @@ describe("RoomSurface command availability", () => {
       ).toHaveAttribute("aria-selected", "true"),
     );
     // Closing every view exposes the same two destinations in the launcher.
-    fireEvent.click(
-      within(sidebar).getByRole("button", {
-        name: /^Close (Documents|Files)$/,
-      }),
-    );
-    fireEvent.click(
-      await within(sidebar).findByRole("button", {
-        name: "Close Agent · Codex",
-      }),
-    );
+    const closeBtn = (name: RegExp | string) =>
+      within(sidebar).findByRole("button", { name });
+    fireEvent.click(await closeBtn(/^Close (Documents|Files)$/));
+    fireEvent.click(await closeBtn("Close Agent · Codex"));
     fireEvent.click(
       await within(sidebar).findByRole("button", { name: "Agent info" }),
     );
