@@ -1,0 +1,153 @@
+# 06 · CLI 工具、日志诊断与常见问题排查
+
+本章汇总当前 `main` 分支中已合入的全部本机命令行工具（CLI）、日志存放与轮转机制、一键脱敏诊断包导出流程，以及面向真实错误场景的常见故障排查手册。
+
+## 本机CLI工具参考
+
+### 1. Local Computer 管理命令：`linger-computer`
+
+`linger-computer` 负责把当前电脑连接到 LingerX（或自托管 TeamHub），管理本地后台守护进程、常驻系统服务、编码运行时登录与健康自检。所有命令均支持 `--config <path>` 指定自定义配置文件（独立安装默认路径：macOS/Linux 为 `~/.local/share/linger/computer/config.json`，Windows 为 `%LOCALAPPDATA%\Linger\Computer\config.json`）。
+
+| 命令                                                                            | 说明与常用选项                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `linger-computer login [options]`                                               | 在浏览器完成授权、保存设备凭证并启动守护进程。支持 `--web-url <origin>`、`--name <name>`、`--enabled-runtime <type>`（可重复）、`--token-stdin`、`--gateway-url <wss-url>` 及各运行时可执行路径覆盖（`--codex-path` / `--claude-path` / `--pi-path` / `--antigravity-path` / `--gemini-path` / `--cursor-path` / `--opencode-path` / `--hermes-path`） |
+| `linger-computer auth status [--json]`                                          | 显示已保存的站点、Computer ID、工作区与 Gateway 授权状态                                                                                                                                                                                                                                                                                               |
+| `linger-computer daemon start\|stop\|restart\|status`                           | 管理后台守护进程。`stop` 支持 `--if-idle`（仅空闲时停止）与 `--stop-models`（同时停止已加载的本地模型和语音 sidecar）；`status` 支持 `--json`                                                                                                                                                                                                          |
+| `linger-computer daemon drain (--enter \| --exit) [--reason <reason>] [--json]` | 开启或解除可逆更新排空栅栏（让进行中的任务自然完成，新任务暂停入队而不失败）                                                                                                                                                                                                                                                                           |
+| `linger-computer daemon logs [-f] [-n <lines>]`                                 | 查看或实时跟踪守护进程日志（默认最近 200 行）                                                                                                                                                                                                                                                                                                          |
+| `linger-computer daemon runners [inspect\|stop <agent-id>]`                     | 列出、检查或停止正在运行的 Agent runner                                                                                                                                                                                                                                                                                                                |
+| `linger-computer daemon service list\|start\|stop`                              | 管理守护进程托管的子服务                                                                                                                                                                                                                                                                                                                               |
+| `linger-computer service install\|uninstall\|status\|restart`                   | 安装或管理开机常驻操作系统服务（macOS `LaunchAgent` / Linux `systemd --user`；Windows 下 `--dry-run` 生成 Task Scheduler XML）。支持 `--dry-run`、`--keep-awake`（macOS `caffeinate -i -s`）、`--label <id>`、`--state-dir <path>`、`--force`、`--json`。详见 [docs/headless-service.md](../headless-service.md)                                       |
+| `linger-computer runtime check [name] [--live] [--json]`                        | 检查 8 种运行时（`codex\|claude\|pi\|antigravity\|gemini\|cursor\|opencode\|hermes`）的安装、登录与协议兼容性，无需先登录或启动守护进程。返回状态：`READY`、`NOT_INSTALLED`（退出码 13）、`AUTH_REQUIRED`（11）、`INCOMPATIBLE`（14）、`ERROR`（1）；加 `--live` 可发起真实模型应答测试                                                                |
+| `linger-computer runtime login <name>`                                          | 在当前终端以与守护进程一致的环境启动指定订阅制运行时完成登录，退出后自动复检                                                                                                                                                                                                                                                                           |
+| `linger-computer bot-import preview\|apply`                                     | 安全扫描并导入外部 OpenClaw / Hermes / Orca 机器人非敏感文件（`SOUL.md`、`MEMORY.md`、`skills/*.md`），自动阻断并脱敏密钥；`apply` 需显式指定 `--candidate <id> --confirm`                                                                                                                                                                             |
+| `linger-computer google status\|scopes\|connect\|disconnect`                    | 管理本机直连 Google OAuth（Gmail / Calendar / Drive，使用 RFC 7636 PKCE + `127.0.0.1` 临时回调，无需第三方中转）；客户端密钥仅通过 `--client-secret-stdin` 传入并加密落盘                                                                                                                                                                              |
+| `linger-computer doctor [--json] [--prune]`                                     | 全面检查安装完整性、配置、网络连通性、Herdr / Herdr Core 与运行时状态；加 `--prune` 可清理本机设备注册信息                                                                                                                                                                                                                                             |
+| `linger-computer version`                                                       | 查看 CLI 版本号                                                                                                                                                                                                                                                                                                                                        |
+
+### 2. 在线安装器：`lingerx-installer`
+
+用于桌面端签名在线安装、无头自动化部署、镜像测试与卸载（保留用户数据）：
+
+```bash
+# 查看版本与内置 Ed25519 公钥指纹
+lingerx-installer --version
+
+# 仅验证签名清单并打印完整网络下载计划
+lingerx-installer --dry-run
+
+# 指定渠道、镜像与可选组件执行静默安装并启动
+lingerx-installer --channel stable --mode expert --components voice,computer-use --mirror auto --yes --launch
+
+# 卸载应用本体文件（保留 ~/.lingerx 及用户数据）
+lingerx-installer --uninstall
+```
+
+常用参数：`--mode simple|expert`、`--components <csv>`、`--mirror auto|global|cn`、`--mirror-url <url>`、`--channel stable|daily|latest|beta|canary`、`--feed-url <url>`、`--manifest-url <url>`、`--signature-url <url>`、`--public-key-file <path>`、`--install-dir <path>`、`--audit-file <path>`、`--ui auto|cli|native`、`--no-shortcuts`、`--json`、`--yes`。
+
+### 3. Docker Compose 本地模型引导脚本：`install.sh` / `install.ps1`
+
+仓库内置的跨平台引导脚本（`scripts/install/install.sh` 与 `scripts/install/install.ps1`）适用于自托管 Docker Compose 部署后的本机接入与日常运维：
+
+```bash
+./scripts/install/install.sh --help
+./scripts/install/install.sh --status      # 查看本地模型与 linger-computer 状态
+./scripts/install/install.sh --up          # 启动已安装的本地模型并刷新 linger-computer
+./scripts/install/install.sh --connect     # 仅安装并连接 linger-computer
+./scripts/install/install.sh --remove      # 卸载本地模型服务（保留已下载权重文件）
+./scripts/install/install.sh --remove --purge  # 卸载并清理已下载权重与缓存
+```
+
+### 4. 工作区与智能体能力 CLI：`teamhub`
+
+`teamhub`（`apps/teamhub-cli`）是面向智能体与高级用户的工作区命令行接口，所有子命令均支持 `--help`（离线帮助）、`--schema`（离线 JSON Schema 输入输出定义）、`--json`（机器可读输出）以及写操作幂等恢复参数 `--operation-id <value>`。主要命令族包括：
+
+- **助手与工作区**：`agent`（`list / get / create / update / dispatch / templates / avatar / look-around / package export|import`）、`room`（`create / invite / members / collaborate / handoff / protocol`）、`message`（`send / read / search / direct / ask-user / card / emoji`）、`task`（`create / check / send / stop / update`）、`work-item`（`list / get / create / update / close`）、`routine`（`list / create / update / enable / pause / run / delete / watch-pr`）。
+- **本地模型与隐私**：`models`（`list / status / download / load / unload / switch / remove / byok / mirror / magpie / kit`）、`privacy`（`status / policy set / glossary / vault clear / savings`）、`system status`。
+- **终端与电脑控制**：`computer hc ...`（`status / machines / ls / run / exec / send / read / ask / keys / interrupt / kill / rm / file-read / file-write / file-edit / templates`）、`computer permissions status|request`、`browser connect`。
+- **知识、文档与记忆**：`docs`（文档读写、文件与图片存取、评论）、`wiki`（`sync / propose / export-garden`）、`knowledge`（`search / read`）、`memory forget`、`personal-profile`、`account-profile`、`tracking-items`。
+- **连接器与外设**：`apps`、`channel`、`webhook`、`web`、`mcp list`、`github`、`gmail`、`outlook`、`feishu-mail`、`gcal`、`outlook-calendar`、`gdrive`、`slack`、`notion`、`figma`、`image-gen`、`video-gen`、`jury`（Labs）。
+
+### 5. 服务端与企业运维 CLI
+
+- **`teamhub-account`**（`apps/teamhub/cmd/account`）：单机/自托管部署初始化管理员账号与重置密码（如 `teamhub-account create-owner --email ... --password-stdin`）。
+- **`lingerx-license-tool`**（`apps/teamhub/cmd/license-tool`）：企业离线 Ed25519 许可证与合规审计验证工具，包含四个子命令：
+  - `keygen`：生成 Ed25519 签发密钥对；
+  - `issue`：签发离线 `.lingerx-license` 信封；
+  - `verify`：离线校验许可证签名与有效期状态；
+  - `verify-audit`：离线校验导出的合规审计 JSON 报告 SHA-256 哈希链完整性。
+
+## 日志路径与脱敏诊断包导出
+
+### 日志存放位置与自动轮转规则
+
+- **LingerX Desktop 桌面端日志**：存放在 `<userData>/logs/` 下：
+  - macOS：`~/Library/Application Support/LingerX/logs/`
+  - Windows：`%APPDATA%\LingerX\logs\`
+  - Linux：`~/.config/LingerX/logs/`
+  - 桌面主进程日志按 UTC 日期写入 `desktop-YYYYMMDD.log`（JSON Lines 格式），单文件上限 **10 MB**、最多保留 **3 份轮转**、自动清理超过 **14 天** 的历史日志；子进程守护日志写入 `computer-daemon.log`（单文件上限 **5 MB**、最多 3 份轮转），文件权限均为 `0600`。
+- **快速打开或复制日志**：
+  - 托盘菜单点击 **Show Logs** 直接在系统文件管理器打开日志目录；
+  - 托盘菜单点击 **Copy Recent Logs** 自动脱敏后复制最近日志到剪贴板；
+  - 前往 **Settings › About**（`/t/:tenantId/settings/about`）可点击 **Copy troubleshooting info** 一键复制结构化版本、渠道与运行态摘要。
+
+### 导出或发送脱敏诊断包（Diagnostics）
+
+当你遇到安装失败、服务启动异常或需要提交 GitHub Issue 协助排查时，可通过 **托盘菜单 › Save Diagnostics… / Send Diagnostics…**、**Settings › About** 或引导界面中的 **Report issue** 生成诊断压缩包：
+
+- **体积上限保护**：单文件截断保留最新 **8 MB**，总包不超过 **48 MB** 且最多 **200 个文件**（本地模型运行日志最多 5 个文件、单个上限 256 KB）。
+- **硬性排除清单（绝不打包）**：自动跳过所有 `.env` / `*.env`、`*.input.json`、`*.key` / `*.pem` / `*.p12` / `*.sqlite` / `*.db` / `*.dump`、文件名含 `credential` 或 `secret` 的文件，以及 `api-key`、`byok.json`、`gateway.json`、`daemon-identity.json`、`credential.json`、`local-account.json`、`postgres-password`、`auth.json`、`cookies`、`devices.json`、`tls-key.pem`、`id_ed25519` / `id_rsa`、`.netrc` / `.npmrc` / `.git-credentials` 等凭证文件。
+- **文本深度脱敏**：在打包前对保留的日志与状态文本执行正则脱敏，清除 PEM 私钥块、JSON 敏感字段、Cookie / Authorization / `x-api-key` 请求头、URL 中的 userinfo 与敏感查询参数、常见云厂商与平台密钥前缀（如 `sk-`、`ghp_`、`AKIA`、`hf_`、JWT 等），并将本机家目录路径替换为 `~`。
+
+## 常见问题排查手册
+
+### 1. 本地模型无法下载、无法启动或提示硬件不支持
+
+- **提示 NVIDIA CUDA 驱动过旧**：本地模型需要满足引擎最低 CUDA 版本的显卡驱动（无需安装完整 CUDA Toolkit）。请通过引导页提示的驱动更新入口或 NVIDIA App 升级显卡驱动，重启后点击 **Check again**。
+- **提示 AMD / Intel 显卡或未检测到受支持 GPU**：当前托管本地模型仅支持 Apple Silicon Mac 与 NVIDIA GPU。请改用 **Model API key（BYOK）**（可连接本机已有的 Ollama / LM Studio 服务）或 **Subscription** 订阅制运行时。
+- **提示显存/内存不足（`Not enough free memory` / `Other programs are using GPU memory`）**：关闭占用显存或内存的大型应用，或在 **Settings › Models** 中先停止其他已加载模型（或点击 **Start** 时的自动释放内存选项），再重新加载。
+- **下载缓慢或失败**：前往 **Settings › Models** 将下载源切换为 **ModelScope**（或配置自定义镜像），然后点击 **Resume** 断点续传。
+
+### 2. 端口冲突或服务健康检查失败
+
+- **桌面端提示本地模型端口被占用**：关闭正在占用对应本地网关端口的程序后点击 **Check again**。
+- **Docker Compose 或开发模式服务异常**：使用健康检查端点快速定位哪个服务未就绪：
+
+```bash
+curl --fail http://localhost:3000/healthz   # Web 前端
+curl --fail http://localhost:8080/healthz   # TeamHub 核心服务
+curl --fail http://localhost:4319/readyz    # Node Services (Agent / Document)
+curl --fail http://localhost:4321/readyz    # 辅助运行时服务
+```
+
+- 若 Docker Compose 端口被占用，重新运行 `./scripts/install/install.sh`（需 Docker Compose 2.24.4+），脚本可自动挑选空闲端口并保存至 `.local/compose.ports.yml`。
+
+### 3. 电脑离线、登录过期或设备身份冲突
+
+- 托盘状态显示 `Sign-in Expired · Reconnect This Computer` 或 `Computer Identity Conflict`：
+  - 桌面端直接点击托盘菜单 **Reconnect This Computer**（若冲突提示指向重复设备注册，请先在 **Settings › Computers** 中移除重复条目）。
+  - 命令行部署请执行 `linger-computer doctor` 检查配置、令牌与 Gateway 连通性（该命令默认**不会**重置设备身份），必要时再执行 `linger-computer login` 重新授权。
+
+### 4. 全局快捷键无法触发或与其他软件冲突
+
+- 前往 **Settings › Shortcuts › Desktop global shortcuts** 检查是否显示冲突提示（说明该热键已被其他应用占用），点击 **Change shortcut** 重新录制组合键（需包含 `Cmd`/`Ctrl` 或 `Alt`），或先通过托盘菜单直接打开 **Quick Ask / New Note**。
+- 在浏览器中使用 Web 版时，全局热键（`⌘⌥Space`、`⌘⌥⇧N`）与恢复关闭侧栏标签（`⌘⇧T`）受浏览器限制不可用，需使用 LingerX Desktop。
+
+### 5. 更新卡住、等待空闲或需要回退
+
+- 当有正在运行的任务或语音会话时，自动更新会进入 `Waiting for Idle` 状态以防打断工作（LingerX 桌面端与本地守护进程已支持在 macOS、Linux 与 Windows 桌面壳更新期间保持后台运行时存活，待空闲后平滑切换）。你也可在托盘或 **Settings › About** 中选择等待自然空闲、点击 **Stop Tasks & Update Now**（会通过更新恢复机制暂停活跃任务后立即切换），或点击 **Cancel Waiting** 暂缓更新。
+- 若更新后启动异常，LingerX 桌面端具备自动回滚机制，并在 **Settings › About** 中展示回滚提示与原因。
+- 若身处代理计费或限流网络，可在 **Settings › About** 关闭 **Download updates automatically**，并按需配置 **GitHub download mirror**（如 `https://gh-proxy.org`，Ed25519 签名与 SHA-256 校验仍强制生效）。
+
+### 6. Herdr Core 集成终端提示未安装或未运行
+
+- 若提示 `herdr-core is not installed`：请先在该电脑安装 `herdr-core`（`hc`），安装后点击 **Check again**，并运行 `linger-computer doctor` 核验。
+- 若提示 `herdr-core is not running`：点击面板中的 **Start herdr-core** 或复制页面给出的本地启动命令在终端中启动。
+- 若提示 Worktree 功能仅限本地终端：隔离 Git Worktree 需要本机可访问的本地仓库路径，请将启动对话框中的 **Machine** 切换为 **Local** 并填入绝对路径。
+
+### 7. 微信 / iMessage 通道或移动端配对失败
+
+- **Android 配对提示 `PAIRING_LOCKED`**：5 分钟窗口内连续输错 5 次 PIN 码会触发保护锁定，请在桌面端 **Mobile Companion…** 重新发起一次新的配对会话；确保手机与电脑在同一局域网（或已配置 Relay / Tailscale）。
+- **macOS iMessage 收不到消息或提示发给自己**：请确认 Mac 的「信息」App 登录的是**专门给 Another Me 使用的独立 Apple ID**（而非你自己 iPhone 上的主 Apple ID），并已授予 LingerX **Full Disk Access** 与 **Automation（控制信息）** 权限，且发件号码已加入白名单。
+- **WeChat 提示冷却限流（Rate limited）**：微信服务端暂停会话约 1 小时后会自动恢复；若提示 `Conflict` 表示另有客户端占用了该微信会话，请停止冲突端后点击 **Reconnect**。
+- **浏览器中麦克风被拦截**：现代浏览器仅在 `localhost` 或 `HTTPS` 环境下允许麦克风权限；局域网自托管使用语音功能时，请为端口 `3000` 前置 HTTPS 反向代理。
