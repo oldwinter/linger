@@ -545,29 +545,31 @@ SET updated_at = greatest(
 )
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-RETURNING updated_at AS allocated_at,
+RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
+          preferred_templates, declined_matter_keys, last_evaluated_evidence_fingerprint,
+          last_proactive_checked_at, updated_at AS allocated_at,
           (extract(epoch FROM updated_at) * 1000000)::bigint AS token;
 
--- name: ListUntokenizedManualSuggestionIDs :many
+-- name: ListLegacyManualSuggestionIDs :many
 SELECT id
 FROM public.crew_suggestions
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND origin <> 'proactive'
   AND base_crew_version = sqlc.arg(base_crew_version)::bigint
-  AND NOT (payload_json ? 'diagnosis_request_token');
+  AND NOT (payload_json ? 'diagnosis_owner_seq');
 
--- name: GetMaxCommittedManualDiagnosisToken :one
+-- name: GetMaxCommittedManualDiagnosisSeq :one
 SELECT coalesce(
     max(
         CASE
-            WHEN (payload_json ->> 'diagnosis_request_token') ~ '^[0-9]+$'
-            THEN (payload_json ->> 'diagnosis_request_token')::bigint
+            WHEN (payload_json ->> 'diagnosis_owner_seq') ~ '^[0-9]+$'
+            THEN (payload_json ->> 'diagnosis_owner_seq')::bigint
             ELSE 0
         END
     ),
     0
-)::bigint AS max_token
+)::bigint AS max_seq
 FROM public.crew_suggestions
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text

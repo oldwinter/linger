@@ -170,15 +170,24 @@ func ExtractEvidence(
 	baseline := httpapi.CrewWindowMetrics{WindowDays: windowDays}
 
 	// 1. Work item outcomes and multi-helper sequential handoff patterns.
-	items, baseline = appendWorkItemEvidence(items, baseline, workItems, activities, helperNames, windowDays)
+	var workItemDigest, reassignedDigest, handoffPairDigest string
+	items, baseline, workItemDigest, reassignedDigest, handoffPairDigest = appendWorkItemEvidenceWithIdentity(items, baseline, workItems, activities, helperNames, windowDays)
 	// 2. Room handoff evidence.
 	items, baseline = appendRoomHandoffEvidence(items, baseline, handoffs, helperNames, windowDays)
+	roomHandoffIDs := make([]string, 0, len(handoffs))
+	for _, row := range handoffs {
+		roomHandoffIDs = append(roomHandoffIDs, row.ID)
+	}
 	// 3. Routine overlap metadata (counts only; never reads routine instructions).
 	items, baseline = appendRoutineEvidence(items, baseline, routines, helperNames, windowDays)
 	// 4. Structured usage summary per Helper.
 	items = appendUsageEvidence(items, usageRows, helperNames, windowDays)
 	// 5. Post-apply task observations.
 	items, baseline = appendObservationEvidence(items, baseline, observations, windowDays)
+	observationIDs := make([]string, 0, len(observations))
+	for _, obs := range observations {
+		observationIDs = append(observationIDs, obs.ID)
+	}
 	// 6. Explicit user feedback.
 	feedback := make([]FeedbackMemory, 0, len(feedbackRows))
 	for _, row := range feedbackRows {
@@ -228,18 +237,25 @@ func ExtractEvidence(
 	}
 
 	return EvidenceBundle{
-		TenantID:            tenantID,
-		OwnerActorID:        ownerActorID,
-		WindowDays:          windowDays,
-		ExtractedAt:         now,
-		ActiveHelpers:       activeHelpers,
-		ArchivedHelpers:     archivedHelpers,
-		Items:               items,
-		ByID:                byID,
-		Feedback:            feedback,
-		Suppressions:        suppressions,
-		BaselineMetrics:     baseline,
-		EvidenceFingerprint: computeEvidenceFingerprint(items),
+		TenantID:        tenantID,
+		OwnerActorID:    ownerActorID,
+		WindowDays:      windowDays,
+		ExtractedAt:     now,
+		ActiveHelpers:   activeHelpers,
+		ArchivedHelpers: archivedHelpers,
+		Items:           items,
+		ByID:            byID,
+		Feedback:        feedback,
+		Suppressions:    suppressions,
+		BaselineMetrics: baseline,
+		EvidenceFingerprint: computeEvidenceFingerprint(
+			items,
+			workItemDigest,
+			reassignedDigest,
+			handoffPairDigest,
+			digestIDSet(roomHandoffIDs),
+			digestIDSet(observationIDs),
+		),
 	}, nil
 }
 
@@ -251,6 +267,18 @@ func appendWorkItemEvidence(
 	helperNames map[string]string,
 	windowDays int,
 ) ([]httpapi.CrewEvidenceItem, httpapi.CrewWindowMetrics) {
+	outItems, outBase, _, _, _ := appendWorkItemEvidenceWithIdentity(items, baseline, workItems, activities, helperNames, windowDays)
+	return outItems, outBase
+}
+
+func appendWorkItemEvidenceWithIdentity(
+	items []httpapi.CrewEvidenceItem,
+	baseline httpapi.CrewWindowMetrics,
+	workItems []store.ListCrewEvidenceWorkItemsRow,
+	activities []store.ListCrewEvidenceWorkItemActivitiesRow,
+	helperNames map[string]string,
+	windowDays int,
+) ([]httpapi.CrewEvidenceItem, httpapi.CrewWindowMetrics, string, string, string) {
 	type outcomeAgg struct {
 		total     int
 		completed int
@@ -267,6 +295,9 @@ func appendWorkItemEvidence(
 		sampleTitles []string
 	}
 	reassignedBySet := make(map[string]*reassignAgg)
+	participatingWorkItemIDs := make([]string, 0, len(workItems))
+	reassignedIdentityKeys := make([]string, 0, len(workItems))
+	handoffIdentityKeys := make([]string, 0, len(workItems))
 
 	// Sort work-item assignment activities chronologically per work item so we detect ONLY
 	// genuine ordered transfers on the same work item (never unrelated adjacent tasks or
@@ -316,6 +347,7 @@ func appendWorkItemEvidence(
 			continue
 		}
 		baseline.ComparableTaskCount++
+		participatingWorkItemIDs = append(participatingWorkItemIDs, wi.ID)
 		for _, actorID := range wi.AssigneeActorIds {
 			agg := perHelper[actorID]
 			if agg == nil {
@@ -393,6 +425,7 @@ func appendWorkItemEvidence(
 				if takeoverID != "" {
 					pairKey := act.actorID + "->" + takeoverID
 					pairHandoffs[pairKey]++
+					handoffIdentityKeys = append(handoffIdentityKeys, pairKey+":"+wi.ID)
 					baseline.ManualHandoffCount++
 					transfersRecorded++
 					reassignedHelpers = append(reassignedHelpers, act.actorID, takeoverID)
@@ -423,6 +456,7 @@ func appendWorkItemEvidence(
 					pendingDeparted = append(pendingDeparted[:matchedIdx], pendingDeparted[matchedIdx+1:]...)
 					pairKey := fromID + "->" + act.actorID
 					pairHandoffs[pairKey]++
+					handoffIdentityKeys = append(handoffIdentityKeys, pairKey+":"+wi.ID)
 					baseline.ManualHandoffCount++
 					transfersRecorded++
 					reassignedHelpers = append(reassignedHelpers, fromID, act.actorID)
@@ -435,6 +469,7 @@ func appendWorkItemEvidence(
 			canonical := append([]string{}, assigned...)
 			sort.Strings(canonical)
 			setKey := strings.Join(canonical, ",")
+			reassignedIdentityKeys = append(reassignedIdentityKeys, setKey+":"+wi.ID)
 			agg := reassignedBySet[setKey]
 			if agg == nil {
 				agg = &reassignAgg{helpers: canonical}
@@ -525,7 +560,7 @@ func appendWorkItemEvidence(
 			Summary:        clipRunes(fmt.Sprintf("%s handled %d tasks (%d completed, %d open, %d failed) over %d days", helperLabel(actorID, helperNames), agg.total, agg.completed, agg.open, agg.failed, windowDays), 280),
 		})
 	}
-	return items, baseline
+	return items, baseline, digestIDSet(participatingWorkItemIDs), digestIDSet(reassignedIdentityKeys), digestIDSet(handoffIdentityKeys)
 }
 
 func appendRoomHandoffEvidence(
@@ -692,7 +727,7 @@ func appendObservationEvidence(
 	return items, baseline
 }
 
-func computeEvidenceFingerprint(items []httpapi.CrewEvidenceItem) string {
+func computeEvidenceFingerprint(items []httpapi.CrewEvidenceItem, identityDigests ...string) string {
 	type canon struct {
 		ID          string   `json:"id"`
 		Kind        string   `json:"kind"`
@@ -713,9 +748,33 @@ func computeEvidenceFingerprint(items []httpapi.CrewEvidenceItem) string {
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
-	encoded, _ := json.Marshal(rows)
+	hasDigest := false
+	for _, d := range identityDigests {
+		if d != "" {
+			hasDigest = true
+			break
+		}
+	}
+	var encoded []byte
+	if hasDigest {
+		encoded, _ = json.Marshal(struct {
+			Rows    []canon  `json:"rows"`
+			Digests []string `json:"digests"`
+		}{Rows: rows, Digests: identityDigests})
+	} else {
+		encoded, _ = json.Marshal(rows)
+	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:16])
+}
+
+func digestIDSet(ids []string) string {
+	uniq := uniqueStrings(ids)
+	if len(uniq) == 0 {
+		return ""
+	}
+	sort.Strings(uniq)
+	return shortDigest(strings.Join(uniq, "\x00"))
 }
 
 func helperLabel(actorID string, names map[string]string) string {

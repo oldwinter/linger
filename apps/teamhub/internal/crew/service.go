@@ -242,39 +242,44 @@ func (s *Service) DiagnoseForOwner(
 	}); err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-	ownerState, err := getOwnerState(ctx, queries, tenantID, ownerActorID)
+	// Atomically allocate a restore-safe monotonic per-owner sequence token AND snapshot
+	// base state_version, pre-existing legacy (non-diagnosis_owner_seq) manual suggestions,
+	// current crew state, and evidence inside one short transaction committed BEFORE
+	// invoking the model. Holding the crew_owner_states row lock across token allocation
+	// and baseline capture closes any race gap while keeping inference outside DB locks.
+	startTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-	// Allocate a restore-safe, per-owner monotonic token on crew_owner_states before
-	// invoking the model (outside any TX) so cross-instance concurrent diagnoses retain
-	// the latest initiated valid goal across logical restores without host-clock reliance.
-	tokenRow, err := queries.AllocateCrewDiagnosisToken(ctx, store.AllocateCrewDiagnosisTokenParams{
+	defer func() { _ = startTx.Rollback(ctx) }()
+	startQueries := store.New(startTx)
+	tokenRow, err := startQueries.AllocateCrewDiagnosisToken(ctx, store.AllocateCrewDiagnosisTokenParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID,
 	})
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-	// Snapshot pre-existing untokenized manual suggestions so mixed-version writers
-	// committing new untokenized rows in flight are detected without blocking legacy rows.
-	baselineUntokenizedRows, err := queries.ListUntokenizedManualSuggestionIDs(ctx, store.ListUntokenizedManualSuggestionIDsParams{
+	ownerState := ownerStateFromAllocatedToken(tokenRow)
+	baselineLegacyRows, err := startQueries.ListLegacyManualSuggestionIDs(ctx, store.ListLegacyManualSuggestionIDsParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID, BaseCrewVersion: ownerState.StateVersion,
 	})
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-	baselineUntokenized := make(map[string]struct{}, len(baselineUntokenizedRows))
-	for _, id := range baselineUntokenizedRows {
-		baselineUntokenized[id] = struct{}{}
+	baselineLegacy := make(map[string]struct{}, len(baselineLegacyRows))
+	for _, id := range baselineLegacyRows {
+		baselineLegacy[id] = struct{}{}
 	}
-	groups, scenarios, err := loadCrewState(ctx, queries, tenantID, ownerActorID)
+	groups, scenarios, err := loadCrewState(ctx, startQueries, tenantID, ownerActorID)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-
 	now := s.clockNow()
-	evidence, err := ExtractEvidence(ctx, queries, tenantID, ownerActorID, windowDays, now)
+	evidence, err := ExtractEvidence(ctx, startQueries, tenantID, ownerActorID, windowDays, now)
 	if err != nil {
+		return httpapi.CrewDiagnoseResponse{}, err
+	}
+	if err := startTx.Commit(ctx); err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
@@ -324,7 +329,7 @@ func (s *Service) DiagnoseForOwner(
 		ModelUsed:           draft.ModelUsed,
 		PayloadJson:         payloadJSON,
 		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	}, ownerState.StateVersion, tokenRow.Token, baselineUntokenized, focusAreas, draft)
+	}, ownerState.StateVersion, tokenRow.Token, baselineLegacy, focusAreas, draft)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
@@ -421,8 +426,8 @@ func (s *Service) persistValidatedSuggestionTx(
 	ctx context.Context,
 	params store.InsertCrewSuggestionParams,
 	baseStateVersion int64,
-	reqToken int64,
-	baselineUntokenized map[string]struct{},
+	reqSeq int64,
+	baselineLegacy map[string]struct{},
 	focusAreas []httpapi.CrewLifeWheelArea,
 	draft DiagnosisDraft,
 ) (store.CrewSuggestion, map[string]HelperRecord, error) {
@@ -442,7 +447,7 @@ func (s *Service) persistValidatedSuggestionTx(
 			fmt.Sprintf("crew state changed from version %d to %d during diagnosis; rerun diagnosis", baseStateVersion, liveOwner.StateVersion),
 		)
 	}
-	maxCommittedToken, err := txQueries.GetMaxCommittedManualDiagnosisToken(ctx, store.GetMaxCommittedManualDiagnosisTokenParams{
+	maxCommittedSeq, err := txQueries.GetMaxCommittedManualDiagnosisSeq(ctx, store.GetMaxCommittedManualDiagnosisSeqParams{
 		TenantID:        params.TenantID,
 		OwnerActorID:    params.OwnerActorID,
 		BaseCrewVersion: baseStateVersion,
@@ -450,13 +455,13 @@ func (s *Service) persistValidatedSuggestionTx(
 	if err != nil {
 		return store.CrewSuggestion{}, nil, err
 	}
-	if reqToken <= maxCommittedToken {
+	if reqSeq <= maxCommittedSeq {
 		return store.CrewSuggestion{}, nil, wrapConflict(
 			ErrSuggestionStale,
 			"a newer diagnosis completed while this diagnosis was running; rerun diagnosis",
 		)
 	}
-	liveUntokenized, err := txQueries.ListUntokenizedManualSuggestionIDs(ctx, store.ListUntokenizedManualSuggestionIDsParams{
+	liveLegacy, err := txQueries.ListLegacyManualSuggestionIDs(ctx, store.ListLegacyManualSuggestionIDsParams{
 		TenantID:        params.TenantID,
 		OwnerActorID:    params.OwnerActorID,
 		BaseCrewVersion: baseStateVersion,
@@ -464,8 +469,8 @@ func (s *Service) persistValidatedSuggestionTx(
 	if err != nil {
 		return store.CrewSuggestion{}, nil, err
 	}
-	for _, id := range liveUntokenized {
-		if _, existedAtStart := baselineUntokenized[id]; !existedAtStart {
+	for _, id := range liveLegacy {
+		if _, existedAtStart := baselineLegacy[id]; !existedAtStart {
 			return store.CrewSuggestion{}, nil, wrapConflict(
 				ErrSuggestionStale,
 				"a newer diagnosis completed while this diagnosis was running; rerun diagnosis",

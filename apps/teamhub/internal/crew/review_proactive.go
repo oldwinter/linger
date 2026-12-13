@@ -177,11 +177,28 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	}); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
-	ownerState, err := getOwnerState(ctx, queries, tenantID, ownerActorID)
+	now := s.clockNow()
+
+	// Atomically allocate a monotonic per-owner snapshot token and capture owner state,
+	// evidence, open proposals, and crew state inside one short transaction committed
+	// BEFORE model invocation. Holding the crew_owner_states row lock across snapshot
+	// extraction guarantees token order strictly covers the evidence snapshot boundary
+	// across single and multi-instance pools, while short-circuits roll back with zero
+	// writes and inference always runs completely outside DB transactions.
+	snapTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
-	now := s.clockNow()
+	defer func() { _ = snapTx.Rollback(ctx) }()
+	snapQueries := store.New(snapTx)
+
+	proToken, err := snapQueries.AllocateCrewDiagnosisToken(ctx, store.AllocateCrewDiagnosisTokenParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	})
+	if err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
+	ownerState := ownerStateFromAllocatedToken(proToken)
 	if !ownerState.ProactiveEnabled {
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckDisabled}, nil
 	}
@@ -189,7 +206,7 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckSnoozed}, nil
 	}
 
-	owned := scopeOwner(queries, tenantID, ownerActorID)
+	owned := scopeOwner(snapQueries, tenantID, ownerActorID)
 	evidence, err := owned.evidence(ctx, now)
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
@@ -201,7 +218,7 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnchanged}, nil
 	}
 	// Do not nag if an unexpired proposed suggestion already exists.
-	existingSugs, err := queries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
+	existingSugs, err := snapQueries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID,
 	})
 	if err != nil {
@@ -216,15 +233,11 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		reason := "CREW_MODEL_UNCONFIGURED"
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnavailable, ReasonCode: &reason}, nil
 	}
-
-	groups, scenarios, err := loadCrewState(ctx, queries, tenantID, ownerActorID)
+	groups, scenarios, err := loadCrewState(ctx, snapQueries, tenantID, ownerActorID)
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
-	proToken, err := queries.AllocateCrewDiagnosisToken(ctx, store.AllocateCrewDiagnosisTokenParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID,
-	})
-	if err != nil {
+	if err := snapTx.Commit(ctx); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
 	diagInput := DiagnosisInput{

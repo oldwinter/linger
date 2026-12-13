@@ -66,6 +66,21 @@ func lockOwnerState(ctx context.Context, queries *store.Queries, tenantID, owner
 	})
 }
 
+func ownerStateFromAllocatedToken(row store.AllocateCrewDiagnosisTokenRow) store.CrewOwnerState {
+	return store.CrewOwnerState{
+		TenantID:                         row.TenantID,
+		OwnerActorID:                     row.OwnerActorID,
+		StateVersion:                     row.StateVersion,
+		ProactiveEnabled:                 row.ProactiveEnabled,
+		SnoozedUntil:                     row.SnoozedUntil,
+		PreferredTemplates:               row.PreferredTemplates,
+		DeclinedMatterKeys:               row.DeclinedMatterKeys,
+		LastEvaluatedEvidenceFingerprint: row.LastEvaluatedEvidenceFingerprint,
+		LastProactiveCheckedAt:           row.LastProactiveCheckedAt,
+		UpdatedAt:                        row.AllocatedAt,
+	}
+}
+
 func listOwnerSuggestions(ctx context.Context, queries *store.Queries, tenantID, ownerActorID string) ([]store.CrewSuggestion, error) {
 	return queries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID,

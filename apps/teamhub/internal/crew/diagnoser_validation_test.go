@@ -1168,6 +1168,21 @@ func TestCrewEvidence_AggregatesDuplicateReassignmentsAndPreservesDistinctSets(t
 		t.Fatalf("expected 2 reassign sets, 2 handoff pairs, 3 outcomes, 37 total reassignments; got r=%d h=%d o=%d metrics=%+v",
 			reassignCount, handoffCount, outcomeCount, metricsMany)
 	}
+
+	// 4. Rolling window replacement: same helpers, direction, counts, and titles with distinct task IDs
+	//    must produce a distinct identity-set digest while order-permuted identical IDs stay identical.
+	wOld, aOld := makeTransfer(101, "Family schedule", "actor_plan", "actor_calendar")
+	wNew, aNew := makeTransfer(202, "Family schedule", "actor_plan", "actor_calendar")
+	iA, _, wiA, reA, hoA := appendWorkItemEvidenceWithIdentity(nil, httpapi.CrewWindowMetrics{WindowDays: 28}, []store.ListCrewEvidenceWorkItemsRow{wOld}, aOld, helperNames, 28)
+	iB, _, wiB, reB, hoB := appendWorkItemEvidenceWithIdentity(nil, httpapi.CrewWindowMetrics{WindowDays: 28}, []store.ListCrewEvidenceWorkItemsRow{wNew}, aNew, helperNames, 28)
+	fpA := computeEvidenceFingerprint(iA, wiA, reA, hoA)
+	fpB := computeEvidenceFingerprint(iB, wiB, reB, hoB)
+	if fpA == fpB {
+		t.Fatalf("distinct task IDs with identical helper/count/title must produce distinct fingerprints: %q", fpA)
+	}
+	if digestIDSet([]string{"wi_b", "wi_a", "wi_b"}) != digestIDSet([]string{"wi_a", "wi_b"}) {
+		t.Fatal("digestIDSet must be order-independent and deduplicated")
+	}
 }
 
 func TestCrewDiagnosisInputAndSchema_CompactBoundsPreserveSemanticsAndMultiOp(t *testing.T) {

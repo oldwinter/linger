@@ -20,7 +20,9 @@ SET updated_at = greatest(
 )
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
-RETURNING updated_at AS allocated_at,
+RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
+          preferred_templates, declined_matter_keys, last_evaluated_evidence_fingerprint,
+          last_proactive_checked_at, updated_at AS allocated_at,
           (extract(epoch FROM updated_at) * 1000000)::bigint AS token
 `
 
@@ -30,14 +32,35 @@ type AllocateCrewDiagnosisTokenParams struct {
 }
 
 type AllocateCrewDiagnosisTokenRow struct {
-	AllocatedAt pgtype.Timestamptz `json:"allocated_at"`
-	Token       int64              `json:"token"`
+	TenantID                         string             `json:"tenant_id"`
+	OwnerActorID                     string             `json:"owner_actor_id"`
+	StateVersion                     int64              `json:"state_version"`
+	ProactiveEnabled                 bool               `json:"proactive_enabled"`
+	SnoozedUntil                     pgtype.Timestamptz `json:"snoozed_until"`
+	PreferredTemplates               []string           `json:"preferred_templates"`
+	DeclinedMatterKeys               []string           `json:"declined_matter_keys"`
+	LastEvaluatedEvidenceFingerprint string             `json:"last_evaluated_evidence_fingerprint"`
+	LastProactiveCheckedAt           pgtype.Timestamptz `json:"last_proactive_checked_at"`
+	AllocatedAt                      pgtype.Timestamptz `json:"allocated_at"`
+	Token                            int64              `json:"token"`
 }
 
 func (q *Queries) AllocateCrewDiagnosisToken(ctx context.Context, arg AllocateCrewDiagnosisTokenParams) (AllocateCrewDiagnosisTokenRow, error) {
 	row := q.db.QueryRow(ctx, allocateCrewDiagnosisToken, arg.TenantID, arg.OwnerActorID)
 	var i AllocateCrewDiagnosisTokenRow
-	err := row.Scan(&i.AllocatedAt, &i.Token)
+	err := row.Scan(
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.StateVersion,
+		&i.ProactiveEnabled,
+		&i.SnoozedUntil,
+		&i.PreferredTemplates,
+		&i.DeclinedMatterKeys,
+		&i.LastEvaluatedEvidenceFingerprint,
+		&i.LastProactiveCheckedAt,
+		&i.AllocatedAt,
+		&i.Token,
+	)
 	return i, err
 }
 
@@ -540,17 +563,17 @@ func (q *Queries) GetCrewTaskObservationByID(ctx context.Context, arg GetCrewTas
 	return i, err
 }
 
-const getMaxCommittedManualDiagnosisToken = `-- name: GetMaxCommittedManualDiagnosisToken :one
+const getMaxCommittedManualDiagnosisSeq = `-- name: GetMaxCommittedManualDiagnosisSeq :one
 SELECT coalesce(
     max(
         CASE
-            WHEN (payload_json ->> 'diagnosis_request_token') ~ '^[0-9]+$'
-            THEN (payload_json ->> 'diagnosis_request_token')::bigint
+            WHEN (payload_json ->> 'diagnosis_owner_seq') ~ '^[0-9]+$'
+            THEN (payload_json ->> 'diagnosis_owner_seq')::bigint
             ELSE 0
         END
     ),
     0
-)::bigint AS max_token
+)::bigint AS max_seq
 FROM public.crew_suggestions
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -558,17 +581,17 @@ WHERE tenant_id = $1::text
   AND base_crew_version = $3::bigint
 `
 
-type GetMaxCommittedManualDiagnosisTokenParams struct {
+type GetMaxCommittedManualDiagnosisSeqParams struct {
 	TenantID        string `json:"tenant_id"`
 	OwnerActorID    string `json:"owner_actor_id"`
 	BaseCrewVersion int64  `json:"base_crew_version"`
 }
 
-func (q *Queries) GetMaxCommittedManualDiagnosisToken(ctx context.Context, arg GetMaxCommittedManualDiagnosisTokenParams) (int64, error) {
-	row := q.db.QueryRow(ctx, getMaxCommittedManualDiagnosisToken, arg.TenantID, arg.OwnerActorID, arg.BaseCrewVersion)
-	var max_token int64
-	err := row.Scan(&max_token)
-	return max_token, err
+func (q *Queries) GetMaxCommittedManualDiagnosisSeq(ctx context.Context, arg GetMaxCommittedManualDiagnosisSeqParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getMaxCommittedManualDiagnosisSeq, arg.TenantID, arg.OwnerActorID, arg.BaseCrewVersion)
+	var max_seq int64
+	err := row.Scan(&max_seq)
+	return max_seq, err
 }
 
 const getNextCrewRevisionAppliedAtForScenarios = `-- name: GetNextCrewRevisionAppliedAtForScenarios :one
@@ -2173,6 +2196,42 @@ func (q *Queries) ListCrewTaskObservationsByRevision(ctx context.Context, arg Li
 	return items, nil
 }
 
+const listLegacyManualSuggestionIDs = `-- name: ListLegacyManualSuggestionIDs :many
+SELECT id
+FROM public.crew_suggestions
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND origin <> 'proactive'
+  AND base_crew_version = $3::bigint
+  AND NOT (payload_json ? 'diagnosis_owner_seq')
+`
+
+type ListLegacyManualSuggestionIDsParams struct {
+	TenantID        string `json:"tenant_id"`
+	OwnerActorID    string `json:"owner_actor_id"`
+	BaseCrewVersion int64  `json:"base_crew_version"`
+}
+
+func (q *Queries) ListLegacyManualSuggestionIDs(ctx context.Context, arg ListLegacyManualSuggestionIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listLegacyManualSuggestionIDs, arg.TenantID, arg.OwnerActorID, arg.BaseCrewVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOwnerCrewHelpers = `-- name: ListOwnerCrewHelpers :many
 SELECT ar.actor_id,
        a.display_name,
@@ -2294,42 +2353,6 @@ func (q *Queries) ListRecentCrewFeedbackByOwner(ctx context.Context, arg ListRec
 			return nil, err
 		}
 		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listUntokenizedManualSuggestionIDs = `-- name: ListUntokenizedManualSuggestionIDs :many
-SELECT id
-FROM public.crew_suggestions
-WHERE tenant_id = $1::text
-  AND owner_actor_id = $2::text
-  AND origin <> 'proactive'
-  AND base_crew_version = $3::bigint
-  AND NOT (payload_json ? 'diagnosis_request_token')
-`
-
-type ListUntokenizedManualSuggestionIDsParams struct {
-	TenantID        string `json:"tenant_id"`
-	OwnerActorID    string `json:"owner_actor_id"`
-	BaseCrewVersion int64  `json:"base_crew_version"`
-}
-
-func (q *Queries) ListUntokenizedManualSuggestionIDs(ctx context.Context, arg ListUntokenizedManualSuggestionIDsParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, listUntokenizedManualSuggestionIDs, arg.TenantID, arg.OwnerActorID, arg.BaseCrewVersion)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
