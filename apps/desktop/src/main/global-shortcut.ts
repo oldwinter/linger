@@ -15,7 +15,6 @@ import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
 export { isValidReasoningEffortPreference };
 import { headlessDisplay } from "./headless.js";
 import type { Module, ModuleContext } from "./modules.js";
-import type { PointChatController } from "./point-chat/controller.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { WorldRadioModule } from "./world-radio/index.js";
 
@@ -95,6 +94,11 @@ interface ShortcutSlot {
   readonly defaultAccelerator: string;
   registeredAccelerator: string | undefined;
   conflict: boolean;
+}
+
+interface PointChatShortcutTarget extends Module {
+  toggle(): void;
+  setShortcutRegistrationStatus(registered: boolean, error?: string): void;
 }
 
 // Registers the Desktop's configurable global shortcuts: Quick Panel (unified
@@ -381,10 +385,10 @@ export class GlobalShortcutModule implements Module {
     slot.registeredAccelerator = undefined;
   }
 
-  #optionalPointChat(): PointChatController | undefined {
+  #optionalPointChat(): PointChatShortcutTarget | undefined {
     if (!this.#ctx) return undefined;
     try {
-      return this.#ctx.get<PointChatController>("PointChat");
+      return this.#ctx.get<PointChatShortcutTarget>("PointChat");
     } catch {
       return undefined;
     }
