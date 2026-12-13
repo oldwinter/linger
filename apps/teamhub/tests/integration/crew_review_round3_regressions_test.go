@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
@@ -867,4 +868,336 @@ func TestCrewReviewR3_5_DepartReturnThenCollaborateNotFalseHandoff(t *testing.T)
 	if bundle2.BaselineMetrics.ReassignmentCount != 2 || bundle2.BaselineMetrics.ManualHandoffCount != 3 {
 		t.Fatalf("expected ReassignmentCount=2 ManualHandoffCount=3 (ignoring return+collaborate), got %+v", bundle2.BaselineMetrics)
 	}
+}
+
+// TestCrewReviewR3_6_UnicodeAndLowercaseRoleReceiptsPartialApplyReplayReviewAndUndo
+// verifies that role-only and partial applies preserve arbitrary UTF-8 and lowercase
+// helper/group names without byte-splitting, persist valid UTF-8 revision receipts in PG17,
+// pluralize "(1 helper)" accurately, and survive idempotent replay, overview/review, and undo.
+func TestCrewReviewR3_6_UnicodeAndLowercaseRoleReceiptsPartialApplyReplayReviewAndUndo(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	roleCases := []struct {
+		label string
+		name  string
+	}{
+		{label: "AlphaTwo", name: "AlphaTwo"},
+		{label: "alphaBot_lowercase", name: "alphaBot"},
+		{label: "cjk_helper", name: "\u65e5\u7a0b\u52a9\u624b"},
+		{label: "emoji_helper", name: "\U0001f337\u52a9\u624b"},
+		{label: "accented_upper", name: "\u00c9lodie"},
+		{label: "accented_lower", name: "\u00e9lodie"},
+	}
+
+	for _, tc := range roleCases {
+		t.Run("role_only_"+tc.label, func(t *testing.T) {
+			var alphaID, targetID string
+			phase := "setup"
+			tpl := httpapi.CrewEffectiveTemplateExpertPanel
+			roleRev := httpapi.CrewRoleReviewer
+			modeAsk := httpapi.CrewHandoffAskUserFirst
+
+			diag := &scriptedCrewDiagnoser{
+				handler: func(call int, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+					evIDs := firstEvidenceIDs(in)
+					if phase == "setup" {
+						return crew.DiagnosisDraft{
+							Verdict:             httpapi.CrewVerdictPropose,
+							RecommendedTemplate: tpl,
+							MatterKey:           fmt.Sprintf("r36_setup_%d", call),
+							Headline:            "Setup scenario",
+							Summary:             "Create base scenario.",
+							Operations: []httpapi.CrewProposedOperation{{
+								OperationId: "op_sc", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl,
+								TargetKind: httpapi.CrewOpTargetScenario, TargetLabel: "Weekly Review",
+								BeforeSummary: "None", AfterSummary: "Alpha leads Weekly Review.",
+								ImpactScope: "New tasks only.", EvidenceIds: evIDs, Selectable: true,
+								Payload: httpapi.CrewOperationPayload{
+									ScenarioKey: ptrStr("r36_sc"), ScenarioName: ptrStr("Weekly Review"),
+									TemplateKind: &tpl, EntryAgentActorId: ptrStr(alphaID),
+								},
+							}},
+							ModelUsed: "controlled-review-model",
+						}, nil
+					}
+					return crew.DiagnosisDraft{
+						Verdict:             httpapi.CrewVerdictPropose,
+						RecommendedTemplate: tpl,
+						MatterKey:           fmt.Sprintf("r36_role_%d", call),
+						Headline:            "Add reviewer role",
+						Summary:             "Attach reviewer role to Weekly Review.",
+						Operations: []httpapi.CrewProposedOperation{{
+							OperationId: "op_role", Kind: httpapi.CrewOpSetScenarioRole, TemplateLens: tpl,
+							TargetKind: httpapi.CrewOpTargetHelper, TargetActorId: ptrStr(targetID), TargetLabel: tc.name,
+							BeforeSummary: "No reviewer", AfterSummary: "Reviewer checks output.",
+							ImpactScope: "New tasks only.", EvidenceIds: evIDs, Selectable: true,
+							Payload: httpapi.CrewOperationPayload{
+								ScenarioKey: ptrStr("r36_sc"), RoleKind: &roleRev,
+								Responsibility: ptrStr("Check weekly summary"), HandoffMode: &modeAsk,
+							},
+						}},
+						ModelUsed: "controlled-review-model",
+					}, nil
+				},
+			}
+
+			env, pool := newConnectedAnotherMeEnv(t, nil, withDeps(func(d *app.Deps) { d.CrewDiagnoser = diag }))
+			alice := env.login("alice", alicePassword)
+			alphaID = createTestHelper(t, env, alice, "Alpha", "Entry lead", "Only test.", "r36-a-"+tc.label).Actor.ID
+			targetID = createTestHelper(t, env, alice, tc.name, "Reviewer", "Only test.", "r36-t-"+tc.label).Actor.ID
+			base := "/v0/tenants/" + acmeTenant + "/crew/"
+
+			// 1. Setup scenario.
+			st0, _, b0 := env.request(alice, http.MethodPost, base+"diagnose", map[string]any{"focus_prompt": "Setup"}, "")
+			if st0 != http.StatusOK {
+				t.Fatalf("setup diagnose status=%d body=%s", st0, b0)
+			}
+			var d0 httpapi.CrewDiagnoseResponse
+			decode(t, b0, &d0)
+			stA0, _, a0 := env.request(alice, http.MethodPost, base+"suggestions/"+d0.Suggestion.Id+"/apply", map[string]any{
+				"expected_crew_version": d0.CrewStateVersion, "selected_operation_ids": []string{"op_sc"},
+			}, "r36-setup-"+tc.label)
+			if stA0 != http.StatusOK {
+				t.Fatalf("setup apply status=%d body=%s", stA0, a0)
+			}
+
+			// 2. Diagnose role-only update -> valid UTF-8 and exact helper name verbatim.
+			phase = "role"
+			st1, _, b1 := env.request(alice, http.MethodPost, base+"diagnose", map[string]any{"focus_prompt": "Add reviewer"}, "")
+			if st1 != http.StatusOK {
+				t.Fatalf("role diagnose status=%d body=%s", st1, b1)
+			}
+			var d1 httpapi.CrewDiagnoseResponse
+			decode(t, b1, &d1)
+			if !utf8.ValidString(d1.Suggestion.Headline) || !strings.HasPrefix(d1.Suggestion.Headline, tc.name+" ") {
+				t.Fatalf("suggestion headline must preserve %q verbatim, got %q", tc.name, d1.Suggestion.Headline)
+			}
+			if !utf8.ValidString(d1.Suggestion.Summary) || !strings.Contains(d1.Suggestion.Summary, tc.name) {
+				t.Fatalf("suggestion summary must preserve %q verbatim, got %q", tc.name, d1.Suggestion.Summary)
+			}
+
+			// 3. Dry-run role-only -> 200, keeps Alpha as entry.
+			stDry, _, dryBody := env.request(alice, http.MethodPost, base+"dry-run", map[string]any{
+				"suggestion_id": d1.Suggestion.Id, "selected_operation_ids": []string{"op_role"}, "sample_request": "Run weekly review",
+			}, "")
+			if stDry != http.StatusOK {
+				t.Fatalf("role dry-run status=%d body=%s", stDry, dryBody)
+			}
+
+			// 4. Apply role-only -> 200 (must persist valid UTF-8 receipt to PG17, never 500!).
+			idemKey := "r36-apply-role-" + tc.label
+			stApply, _, applyBody := env.request(alice, http.MethodPost, base+"suggestions/"+d1.Suggestion.Id+"/apply", map[string]any{
+				"expected_crew_version": d1.CrewStateVersion, "selected_operation_ids": []string{"op_role"},
+			}, idemKey)
+			if stApply != http.StatusOK {
+				t.Fatalf("role apply for %q failed: status=%d body=%s", tc.name, stApply, applyBody)
+			}
+			var applied httpapi.CrewApplyResponse
+			decode(t, applyBody, &applied)
+			if !utf8.ValidString(applied.Revision.Summary) || !strings.HasPrefix(applied.Revision.Summary, tc.name+" ") {
+				t.Fatalf("revision summary must preserve %q verbatim, got %q", tc.name, applied.Revision.Summary)
+			}
+			var revCount int
+			if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM crew_revisions`).Scan(&revCount); err != nil {
+				t.Fatalf("count revisions: %v", err)
+			}
+			if revCount != 2 {
+				t.Fatalf("expected 2 revisions persisted, got %d", revCount)
+			}
+
+			// 5. Idempotent replay returns identical receipt with 0 extra rows.
+			stReplay, _, replayBody := env.request(alice, http.MethodPost, base+"suggestions/"+d1.Suggestion.Id+"/apply", map[string]any{
+				"expected_crew_version": d1.CrewStateVersion, "selected_operation_ids": []string{"op_role"},
+			}, idemKey)
+			if stReplay != http.StatusOK {
+				t.Fatalf("idempotent replay status=%d body=%s", stReplay, replayBody)
+			}
+			var replayed httpapi.CrewApplyResponse
+			decode(t, replayBody, &replayed)
+			if replayed.Revision.Id != applied.Revision.Id || replayed.Revision.Summary != applied.Revision.Summary {
+				t.Fatalf("replay mismatch: got %+v want %+v", replayed.Revision, applied.Revision)
+			}
+
+			// 6. Overview and revision review expose the exact persisted receipt.
+			stOv, _, ovBody := env.request(alice, http.MethodGet, base+"overview", nil, "")
+			if stOv != http.StatusOK {
+				t.Fatalf("overview status=%d body=%s", stOv, ovBody)
+			}
+			var ov httpapi.CrewOverview
+			decode(t, ovBody, &ov)
+			if len(ov.RecentRevisions) == 0 || ov.RecentRevisions[0].Summary != applied.Revision.Summary {
+				t.Fatalf("overview recent revision missing expected receipt: %+v", ov.RecentRevisions)
+			}
+			stRev, _, revBody := env.request(alice, http.MethodGet, base+"revisions/"+applied.Revision.Id+"/review", nil, "")
+			if stRev != http.StatusOK {
+				t.Fatalf("revision review status=%d body=%s", stRev, revBody)
+			}
+			var revReview httpapi.CrewRevisionReview
+			decode(t, revBody, &revReview)
+			if revReview.RevisionId != applied.Revision.Id || revReview.Readiness != httpapi.CrewReviewInsufficientData {
+				t.Fatalf("unexpected revision review: %+v", revReview)
+			}
+
+			// 7. Undo cleanly removes the added role and keeps scenario valid.
+			stUndo, _, undoBody := env.request(alice, http.MethodPost, base+"revisions/"+applied.Revision.Id+"/undo", map[string]any{
+				"expected_crew_version": applied.CrewStateVersion,
+			}, "r36-undo-"+tc.label)
+			if stUndo != http.StatusOK {
+				t.Fatalf("undo status=%d body=%s", stUndo, undoBody)
+			}
+			var undone httpapi.CrewUndoResponse
+			decode(t, undoBody, &undone)
+			if len(undone.Scenarios) != 1 || len(undone.Scenarios[0].Roles) != 0 || undone.Scenarios[0].EntryAgentActorId != alphaID {
+				t.Fatalf("undo must restore entry-only scenario, got %+v", undone.Scenarios)
+			}
+		})
+	}
+
+	t.Run("partial_group_one_helper_pluralization_replay_review_and_undo", func(t *testing.T) {
+		var alphaID, betaID string
+		tpl := httpapi.CrewEffectiveTemplateLifeWheel
+		slot := httpapi.CrewGroupSlotOngoingHelp
+		roleSpec := httpapi.CrewRoleSpecialist
+		modeAsk := httpapi.CrewHandoffAskUserFirst
+		grpName := "\u5468\u672b\u534f\u4f5c\u7ec4"
+		betaName := "\u65e5\u7a0b\u52a9\u624b"
+
+		diag := &scriptedCrewDiagnoser{
+			handler: func(call int, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+				evIDs := firstEvidenceIDs(in)
+				return crew.DiagnosisDraft{
+					Verdict:             httpapi.CrewVerdictPropose,
+					RecommendedTemplate: tpl,
+					MatterKey:           fmt.Sprintf("r36_partial_%d", call),
+					Headline:            "Organize weekend group",
+					Summary:             "Group and scenario setup.",
+					Operations: []httpapi.CrewProposedOperation{
+						{
+							OperationId: "op_grp", Kind: httpapi.CrewOpUpsertGroup, TemplateLens: tpl,
+							TargetKind: httpapi.CrewOpTargetGroup, TargetLabel: grpName,
+							BeforeSummary: "No group", AfterSummary: "One-helper group.",
+							ImpactScope: "New tasks only.", EvidenceIds: evIDs, Selectable: true,
+							Payload: httpapi.CrewOperationPayload{
+								GroupKey: ptrStr("r36_grp"), GroupName: ptrStr(grpName),
+								TemplateKind: &tpl, PurposeSlot: &slot,
+								MemberActorIds: &[]string{alphaID},
+							},
+						},
+						{
+							OperationId: "op_sc", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl,
+							TargetKind: httpapi.CrewOpTargetScenario, TargetLabel: "Family flow",
+							BeforeSummary: "No scenario", AfterSummary: "Alpha enters Family flow.",
+							ImpactScope: "New tasks only.", EvidenceIds: evIDs, Selectable: true,
+							Payload: httpapi.CrewOperationPayload{
+								ScenarioKey: ptrStr("r36_fam_sc"), ScenarioName: ptrStr("Family flow"),
+								GroupKey: ptrStr("r36_grp"), TemplateKind: &tpl, EntryAgentActorId: ptrStr(alphaID),
+							},
+						},
+						{
+							OperationId: "op_role", Kind: httpapi.CrewOpSetScenarioRole, TemplateLens: tpl,
+							TargetKind: httpapi.CrewOpTargetHelper, TargetActorId: ptrStr(betaID), TargetLabel: betaName,
+							BeforeSummary: "No role", AfterSummary: "Specialist assists.",
+							ImpactScope: "New tasks only.", EvidenceIds: evIDs, Selectable: true,
+							Payload: httpapi.CrewOperationPayload{
+								ScenarioKey: ptrStr("r36_fam_sc"), RoleKind: &roleSpec,
+								Responsibility: ptrStr("Track calendar"), HandoffMode: &modeAsk,
+							},
+						},
+					},
+					ModelUsed: "controlled-review-model",
+				}, nil
+			},
+		}
+
+		env, _ := newConnectedAnotherMeEnv(t, nil, withDeps(func(d *app.Deps) { d.CrewDiagnoser = diag }))
+		alice := env.login("alice", alicePassword)
+		alphaID = createTestHelper(t, env, alice, "alphaLead", "Entry", "Only test.", "r36-p-a").Actor.ID
+		betaID = createTestHelper(t, env, alice, betaName, "Specialist", "Only test.", "r36-p-b").Actor.ID
+		base := "/v0/tenants/" + acmeTenant + "/crew/"
+
+		stD, _, bodyD := env.request(alice, http.MethodPost, base+"diagnose", map[string]any{"focus_prompt": "Organize weekend group"}, "")
+		if stD != http.StatusOK {
+			t.Fatalf("diagnose status=%d body=%s", stD, bodyD)
+		}
+		var diagResp httpapi.CrewDiagnoseResponse
+		decode(t, bodyD, &diagResp)
+		if !strings.Contains(diagResp.Suggestion.Headline, "(1 helper)") || strings.Contains(diagResp.Suggestion.Headline, "(1 helpers)") {
+			t.Fatalf("suggestion headline must use singular (1 helper), got %q", diagResp.Suggestion.Headline)
+		}
+		if !strings.Contains(diagResp.Suggestion.Headline, "alphaLead") || !strings.Contains(diagResp.Suggestion.Headline, betaName) {
+			t.Fatalf("suggestion headline must preserve lowercase and Unicode helper names, got %q", diagResp.Suggestion.Headline)
+		}
+
+		// Dry-run selecting ONLY group -> group-only route summary uses "(1 helper)".
+		stDryGrp, _, dryGrpBody := env.request(alice, http.MethodPost, base+"dry-run", map[string]any{
+			"suggestion_id": diagResp.Suggestion.Id, "selected_operation_ids": []string{"op_grp"}, "sample_request": "Weekend plan",
+		}, "")
+		if stDryGrp != http.StatusOK {
+			t.Fatalf("group-only dry-run status=%d body=%s", stDryGrp, dryGrpBody)
+		}
+		var dryGrp httpapi.CrewDryRunResponse
+		decode(t, dryGrpBody, &dryGrp)
+		if !strings.Contains(dryGrp.AfterRoute.Summary, "(1 helper)") || strings.Contains(dryGrp.AfterRoute.Summary, "(1 helpers)") {
+			t.Fatalf("group-only dry-run summary must use (1 helper), got %q", dryGrp.AfterRoute.Summary)
+		}
+
+		// Partial apply selecting group + scenario (omitting role) -> receipt uses "(1 helper)" and preserves lowercase + Unicode names.
+		idemKey := "r36-partial-apply"
+		stAp, _, apBody := env.request(alice, http.MethodPost, base+"suggestions/"+diagResp.Suggestion.Id+"/apply", map[string]any{
+			"expected_crew_version": diagResp.CrewStateVersion, "selected_operation_ids": []string{"op_grp", "op_sc"},
+		}, idemKey)
+		if stAp != http.StatusOK {
+			t.Fatalf("partial apply status=%d body=%s", stAp, apBody)
+		}
+		var ap httpapi.CrewApplyResponse
+		decode(t, apBody, &ap)
+		if !strings.Contains(ap.Revision.Summary, "(1 helper)") || strings.Contains(ap.Revision.Summary, "(1 helpers)") {
+			t.Fatalf("partial apply receipt must use (1 helper), got %q", ap.Revision.Summary)
+		}
+		if !strings.Contains(ap.Revision.Summary, grpName) || !strings.Contains(ap.Revision.Summary, "alphaLead") || strings.Contains(ap.Revision.Summary, betaName) {
+			t.Fatalf("partial apply receipt must preserve group & entry names and omit unselected role, got %q", ap.Revision.Summary)
+		}
+
+		// Replay + review + undo.
+		stRep, _, repBody := env.request(alice, http.MethodPost, base+"suggestions/"+diagResp.Suggestion.Id+"/apply", map[string]any{
+			"expected_crew_version": diagResp.CrewStateVersion, "selected_operation_ids": []string{"op_grp", "op_sc"},
+		}, idemKey)
+		if stRep != http.StatusOK {
+			t.Fatalf("partial replay status=%d body=%s", stRep, repBody)
+		}
+		var rep httpapi.CrewApplyResponse
+		decode(t, repBody, &rep)
+		if rep.Revision.Id != ap.Revision.Id || rep.Revision.Summary != ap.Revision.Summary {
+			t.Fatalf("partial replay mismatch: %+v vs %+v", rep.Revision, ap.Revision)
+		}
+		stRev, _, revBody := env.request(alice, http.MethodGet, base+"revisions/"+ap.Revision.Id+"/review", nil, "")
+		if stRev != http.StatusOK {
+			t.Fatalf("partial review status=%d body=%s", stRev, revBody)
+		}
+		var rev httpapi.CrewRevisionReview
+		decode(t, revBody, &rev)
+		if rev.RevisionId != ap.Revision.Id || rev.Readiness != httpapi.CrewReviewInsufficientData {
+			t.Fatalf("unexpected partial revision review: %+v", rev)
+		}
+		stOvP, _, ovPBody := env.request(alice, http.MethodGet, base+"overview", nil, "")
+		if stOvP != http.StatusOK {
+			t.Fatalf("partial overview status=%d body=%s", stOvP, ovPBody)
+		}
+		var ovP httpapi.CrewOverview
+		decode(t, ovPBody, &ovP)
+		if len(ovP.RecentRevisions) == 0 || ovP.RecentRevisions[0].Summary != ap.Revision.Summary {
+			t.Fatalf("partial overview missing exact revision receipt: %+v", ovP.RecentRevisions)
+		}
+		stUndo, _, undoBody := env.request(alice, http.MethodPost, base+"revisions/"+ap.Revision.Id+"/undo", map[string]any{
+			"expected_crew_version": ap.CrewStateVersion,
+		}, "r36-partial-undo")
+		if stUndo != http.StatusOK {
+			t.Fatalf("partial undo status=%d body=%s", stUndo, undoBody)
+		}
+		var undone httpapi.CrewUndoResponse
+		decode(t, undoBody, &undone)
+		if len(undone.Groups) != 0 || len(undone.Scenarios) != 0 {
+			t.Fatalf("partial undo must restore empty crew, got groups=%d scenarios=%d", len(undone.Groups), len(undone.Scenarios))
+		}
+	})
 }

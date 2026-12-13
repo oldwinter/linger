@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -204,6 +206,9 @@ func applyOperationOverride(
 		}
 	}
 	if ov.EntryAgentActorId != nil {
+		if op.Kind != httpapi.CrewOpUpsertScenario && op.Kind != httpapi.CrewOpSetScenarioRole {
+			return fmt.Errorf("%w: operation %q (%s) does not support entry_agent_actor_id override", ErrInvalid, op.OperationId, op.Kind)
+		}
 		actorID := strings.TrimSpace(*ov.EntryAgentActorId)
 		if err := requireActiveHelper(actorID, helpers); err != nil {
 			return err
@@ -211,6 +216,9 @@ func applyOperationOverride(
 		op.Payload.EntryAgentActorId = &actorID
 	}
 	if ov.HandoffToActorId != nil {
+		if op.Kind != httpapi.CrewOpSetScenarioRole {
+			return fmt.Errorf("%w: operation %q (%s) does not support handoff_to_actor_id override", ErrInvalid, op.OperationId, op.Kind)
+		}
 		actorID := strings.TrimSpace(*ov.HandoffToActorId)
 		if err := requireActiveHelper(actorID, helpers); err != nil {
 			return err
@@ -218,6 +226,9 @@ func applyOperationOverride(
 		op.Payload.HandoffToActorId = &actorID
 	}
 	if ov.GroupName != nil {
+		if op.Kind != httpapi.CrewOpUpsertGroup {
+			return fmt.Errorf("%w: operation %q (%s) does not support group_name override", ErrInvalid, op.OperationId, op.Kind)
+		}
 		name := strings.TrimSpace(*ov.GroupName)
 		if name == "" || len([]rune(name)) > 80 {
 			return fmt.Errorf("%w: override group_name must be 1..80 characters", ErrInvalid)
@@ -228,6 +239,9 @@ func applyOperationOverride(
 		}
 	}
 	if ov.HandoffMode != nil {
+		if op.Kind != httpapi.CrewOpSetScenarioRole {
+			return fmt.Errorf("%w: operation %q (%s) does not support handoff_mode override", ErrInvalid, op.OperationId, op.Kind)
+		}
 		if !validHandoffMode(*ov.HandoffMode) {
 			return fmt.Errorf("%w: invalid override handoff_mode", ErrInvalid)
 		}
@@ -593,6 +607,7 @@ func buildEffectiveChangesSummary(
 	}
 
 	clauses := make([]string, 0, len(resolved))
+	firstStartsWithUserName := false
 	for _, item := range resolved {
 		op := item.Operation
 		p := op.Payload
@@ -608,7 +623,7 @@ func buildEffectiveChangesSummary(
 			if name == "" {
 				name = gk
 			}
-			clauses = append(clauses, fmt.Sprintf("organize group %q (%d helpers)", name, members))
+			clauses = append(clauses, fmt.Sprintf("organize group %q (%s)", name, formatHelperCount(members)))
 		case httpapi.CrewOpAssignGroupMember:
 			gk := derefStr(p.GroupKey)
 			gName := gk
@@ -678,6 +693,9 @@ func buildEffectiveChangesSummary(
 			if entryID := derefStr(p.EntryAgentActorId); entryID != "" {
 				clause += fmt.Sprintf(" (entry: %s)", helperDisplayNameOrID(entryID, helpers))
 			}
+			if len(clauses) == 0 {
+				firstStartsWithUserName = true
+			}
 			clauses = append(clauses, clause)
 		case httpapi.CrewOpRemoveScenarioRole:
 			sk := derefStr(p.ScenarioKey)
@@ -690,8 +708,11 @@ func buildEffectiveChangesSummary(
 	}
 	joined := strings.Join(clauses, "; ")
 	headline := joined
-	if len(headline) > 0 {
-		headline = strings.ToUpper(headline[:1]) + headline[1:]
+	if !firstStartsWithUserName && len(headline) > 0 {
+		r, size := utf8.DecodeRuneInString(headline)
+		if r != utf8.RuneError && size > 0 {
+			headline = string(unicode.ToUpper(r)) + headline[size:]
+		}
 	}
 	headline = clipRunes(headline, 160)
 	var summary string
@@ -701,6 +722,13 @@ func buildEffectiveChangesSummary(
 		summary = clipRunes(fmt.Sprintf("Applies only the effective changes: %s. Existing tasks and all other helpers stay unchanged.", joined), 600)
 	}
 	return headline, summary
+}
+
+func formatHelperCount(count int) string {
+	if count == 1 {
+		return "1 helper"
+	}
+	return fmt.Sprintf("%d helpers", count)
 }
 
 func helperDisplayNameOrID(actorID string, helpers map[string]HelperRecord) string {
@@ -1064,7 +1092,7 @@ func BuildRoutePreview(
 			for _, g := range groups {
 				if g.Id == *matched.GroupId {
 					steps = append(steps, httpapi.CrewRouteStep{
-						Label: clipRunes(fmt.Sprintf("Enter through group %q (%d helpers)", g.Name, len(g.MemberActorIds)), 200),
+						Label: clipRunes(fmt.Sprintf("Enter through group %q (%s)", g.Name, formatHelperCount(len(g.MemberActorIds))), 200),
 					})
 					break
 				}
@@ -1161,7 +1189,7 @@ func BuildRoutePreview(
 		return httpapi.CrewRoutePreview{
 			Mode:      httpapi.CrewRouteModeSingleHelper,
 			FocusArea: g.FocusArea,
-			Summary:   clipRunes(fmt.Sprintf("Organized in group %q (%d helpers); direct chats stay single-helper with manual handoff.", g.Name, len(g.MemberActorIds)), 280),
+			Summary:   clipRunes(fmt.Sprintf("Organized in group %q (%s); direct chats stay single-helper with manual handoff.", g.Name, formatHelperCount(len(g.MemberActorIds))), 280),
 			Steps: []httpapi.CrewRouteStep{
 				{Label: clipRunes(fmt.Sprintf("Open group %q and pick a single helper directly", g.Name), 200)},
 			},

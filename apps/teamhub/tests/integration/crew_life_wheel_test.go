@@ -868,7 +868,7 @@ func TestCrewLifeWheel_PartialGroupMemberOverlapParityAndHistoricalSuggestion(t 
 	}
 	var dry1 httpapi.CrewDryRunResponse
 	decode(t, body, &dry1)
-	if dry1.AfterRoute.Mode != httpapi.CrewRouteModeSingleHelper || !strings.Contains(dry1.AfterRoute.Summary, "(1 helpers)") {
+	if dry1.AfterRoute.Mode != httpapi.CrewRouteModeSingleHelper || !strings.Contains(dry1.AfterRoute.Summary, "(1 helper)") || strings.Contains(dry1.AfterRoute.Summary, "(1 helpers)") {
 		t.Fatalf("dry-run for create_family_group alone must show 1 helper, got %+v", dry1.AfterRoute)
 	}
 
@@ -997,7 +997,7 @@ func TestCrewLifeWheel_PartialGroupMemberOverlapParityAndHistoricalSuggestion(t 
 	}
 	var dryHist httpapi.CrewDryRunResponse
 	decode(t, body, &dryHist)
-	if dryHist.BeforeRoute.Mode != httpapi.CrewRouteModeManualHandoff || dryHist.AfterRoute.Mode != httpapi.CrewRouteModeSingleHelper || !strings.Contains(dryHist.AfterRoute.Summary, "(1 helpers)") {
+	if dryHist.BeforeRoute.Mode != httpapi.CrewRouteModeManualHandoff || dryHist.AfterRoute.Mode != httpapi.CrewRouteModeSingleHelper || !strings.Contains(dryHist.AfterRoute.Summary, "(1 helper)") || strings.Contains(dryHist.AfterRoute.Summary, "(1 helpers)") {
 		t.Fatalf("historical dry-run must show 1 helper (excluding unchecked planID), got before=%+v after=%+v", dryHist.BeforeRoute, dryHist.AfterRoute)
 	}
 

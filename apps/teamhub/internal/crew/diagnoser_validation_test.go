@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -861,5 +862,140 @@ func TestBuildEffectiveChangesSummary_ReflectsActualOperationsOnly(t *testing.T)
 	}
 	if strings.Contains(strings.ToLower(headline), "direct") || strings.Contains(strings.ToLower(summary), "direct") {
 		t.Fatalf("entry-only summary must not mention direct reports: %q / %q", headline, summary)
+	}
+}
+
+func TestBuildEffectiveChangesSummary_PreservesUnicodeAndCaseAndPluralizesHelperCount(t *testing.T) {
+	t.Parallel()
+
+	scKey := "family_flow"
+	scName := "\u966a\u4f34" // Companion (CJK)
+	roleActor := "actor_role"
+	names := []struct {
+		label string
+		name  string
+	}{
+		{label: "ascii_upper", name: "AlphaTwo"},
+		{label: "ascii_lower", name: "alphaBot"},
+		{label: "cjk_3byte", name: "\u65e5\u7a0b\u52a9\u624b"},
+		{label: "emoji_4byte", name: "\U0001f337\u52a9\u624b"},
+		{label: "latin_accented_upper", name: "\u00c9lodie"},
+		{label: "latin_accented_lower", name: "\u00e9lodie"},
+	}
+	for _, tc := range names {
+		t.Run(tc.label, func(t *testing.T) {
+			op := httpapi.CrewProposedOperation{
+				Kind:          httpapi.CrewOpSetScenarioRole,
+				TargetActorId: &roleActor,
+				Payload:       httpapi.CrewOperationPayload{ScenarioKey: &scKey},
+			}
+			helpers := map[string]HelperRecord{
+				roleActor: {ActorID: roleActor, DisplayName: tc.name, Status: "active"},
+			}
+			scenarios := []httpapi.CrewScenario{{ScenarioKey: scKey, Name: scName, EntryAgentActorId: "actor_entry"}}
+			headline, summary := buildEffectiveChangesSummary([]ResolvedOperation{{Operation: op}}, nil, scenarios, helpers)
+			if !utf8.ValidString(headline) || !utf8.ValidString(summary) {
+				t.Fatalf("invalid UTF-8 for %q: headline=%x summary=%x", tc.name, headline, summary)
+			}
+			if !strings.HasPrefix(headline, tc.name+" ") {
+				t.Fatalf("headline must preserve user helper name %q verbatim at start, got %q", tc.name, headline)
+			}
+			if !strings.Contains(summary, tc.name) {
+				t.Fatalf("summary must preserve user helper name %q verbatim, got %q", tc.name, summary)
+			}
+		})
+	}
+
+	// Singular/plural helper count across buildEffectiveChangesSummary and BuildRoutePreview.
+	gk := "weekend_group"
+	gn := "\u5468\u672b\u534f\u4f5c\u7ec4"
+	opGrp := httpapi.CrewProposedOperation{
+		Kind:    httpapi.CrewOpUpsertGroup,
+		Payload: httpapi.CrewOperationPayload{GroupKey: &gk, GroupName: &gn},
+	}
+	for _, tc := range []struct {
+		members []string
+		want    string
+		forbid  string
+	}{
+		{members: nil, want: "(0 helpers)", forbid: "(0 helper)"},
+		{members: []string{"actor_1"}, want: "(1 helper)", forbid: "(1 helpers)"},
+		{members: []string{"actor_1", "actor_2"}, want: "(2 helpers)", forbid: "(2 helper)"},
+	} {
+		grpID := "cgrp_1"
+		grp := httpapi.CrewGroup{Id: grpID, GroupKey: gk, Name: gn, MemberActorIds: tc.members}
+		head, sum := buildEffectiveChangesSummary([]ResolvedOperation{{Operation: opGrp}}, []httpapi.CrewGroup{grp}, nil, nil)
+		if !utf8.ValidString(head) || !strings.Contains(head, tc.want) || strings.Contains(head, tc.forbid) {
+			t.Fatalf("buildEffectiveChangesSummary headline want %q forbid %q, got %q", tc.want, tc.forbid, head)
+		}
+		if !strings.Contains(sum, tc.want) || strings.Contains(sum, tc.forbid) {
+			t.Fatalf("buildEffectiveChangesSummary summary want %q forbid %q, got %q", tc.want, tc.forbid, sum)
+		}
+		groupOnlyPreview := BuildRoutePreview([]httpapi.CrewGroup{grp}, nil, "", nil)
+		if !strings.Contains(groupOnlyPreview.Summary, tc.want) || strings.Contains(groupOnlyPreview.Summary, tc.forbid) {
+			t.Fatalf("group-only BuildRoutePreview summary want %q forbid %q, got %q", tc.want, tc.forbid, groupOnlyPreview.Summary)
+		}
+		scPreview := BuildRoutePreview(
+			[]httpapi.CrewGroup{grp},
+			[]httpapi.CrewScenario{{ScenarioKey: scKey, Name: scName, GroupId: &grpID, EntryAgentActorId: "actor_1"}},
+			scKey,
+			map[string]HelperRecord{"actor_1": {ActorID: "actor_1", DisplayName: "Alpha", Status: "active"}},
+		)
+		if len(scPreview.Steps) == 0 || !strings.Contains(scPreview.Steps[0].Label, tc.want) || strings.Contains(scPreview.Steps[0].Label, tc.forbid) {
+			t.Fatalf("scenario BuildRoutePreview group step want %q forbid %q, got %+v", tc.want, tc.forbid, scPreview.Steps)
+		}
+	}
+}
+
+func TestResolveSelectedOperations_RejectsUnsupportedOverrideFields(t *testing.T) {
+	t.Parallel()
+
+	helpers := map[string]HelperRecord{
+		"actor_a": {ActorID: "actor_a", DisplayName: "Alpha", Status: "active"},
+		"actor_b": {ActorID: "actor_b", DisplayName: "Beta", Status: "active"},
+		"actor_c": {ActorID: "actor_c", DisplayName: "Gamma", Status: "active"},
+	}
+	scKey, scName := "plan_sc", "Plan"
+	grpKey, grpName := "plan_grp", "Plan Group"
+	tpl := httpapi.CrewEffectiveTemplateExpertPanel
+	slot := httpapi.CrewGroupSlotOngoingHelp
+	actorA, actorB, actorC := "actor_a", "actor_b", "actor_c"
+	modeAsk := httpapi.CrewHandoffAskUserFirst
+	newGrpName := "Renamed"
+	sug := httpapi.CrewSuggestion{
+		Operations: []httpapi.CrewProposedOperation{
+			{
+				OperationId: "op_rm_role", Kind: httpapi.CrewOpRemoveScenarioRole, TemplateLens: tpl, TargetActorId: &actorB,
+				Payload: httpapi.CrewOperationPayload{ScenarioKey: &scKey},
+			},
+			{
+				OperationId: "op_grp", Kind: httpapi.CrewOpUpsertGroup, TemplateLens: tpl,
+				Payload: httpapi.CrewOperationPayload{GroupKey: &grpKey, GroupName: &grpName, TemplateKind: &tpl, PurposeSlot: &slot},
+			},
+			{
+				OperationId: "op_sc", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl,
+				Payload: httpapi.CrewOperationPayload{ScenarioKey: &scKey, ScenarioName: &scName, TemplateKind: &tpl, EntryAgentActorId: &actorA},
+			},
+		},
+	}
+
+	cases := []struct {
+		name string
+		opID string
+		ov   httpapi.CrewOperationOverride
+	}{
+		{name: "entry_on_remove_role", opID: "op_rm_role", ov: httpapi.CrewOperationOverride{OperationId: "op_rm_role", EntryAgentActorId: &actorC}},
+		{name: "entry_on_upsert_group", opID: "op_grp", ov: httpapi.CrewOperationOverride{OperationId: "op_grp", EntryAgentActorId: &actorC}},
+		{name: "handoff_mode_on_remove_role", opID: "op_rm_role", ov: httpapi.CrewOperationOverride{OperationId: "op_rm_role", HandoffMode: &modeAsk}},
+		{name: "handoff_to_on_upsert_scenario", opID: "op_sc", ov: httpapi.CrewOperationOverride{OperationId: "op_sc", HandoffToActorId: &actorB}},
+		{name: "group_name_on_upsert_scenario", opID: "op_sc", ov: httpapi.CrewOperationOverride{OperationId: "op_sc", GroupName: &newGrpName}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ResolveSelectedOperations(sug, []string{tc.opID}, []httpapi.CrewOperationOverride{tc.ov}, helpers)
+			if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), tc.opID) {
+				t.Fatalf("expected ErrInvalid naming %q, got %v", tc.opID, err)
+			}
+		})
 	}
 }

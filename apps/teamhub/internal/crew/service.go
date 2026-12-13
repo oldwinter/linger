@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,14 +19,22 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+type ownerDiagOrderState struct {
+	nextSeq         uint64
+	maxCommittedSeq uint64
+	recentByID      map[string]uint64
+}
+
 // Service orchestrates private Another Me crew diagnosis, dry-run simulation,
 // human-confirmed apply/undo, proactive checks, runtime routing, and review comparisons.
 type Service struct {
-	pool      *pgxpool.Pool
-	workItems *workitem.Service
-	diagnoser Diagnoser
-	logger    *slog.Logger
-	now       func() time.Time
+	pool           *pgxpool.Pool
+	workItems      *workitem.Service
+	diagnoser      Diagnoser
+	logger         *slog.Logger
+	now            func() time.Time
+	diagOrderMu    sync.Mutex
+	diagOrderState map[string]*ownerDiagOrderState
 }
 
 // New builds a Crew Service backed by PostgreSQL, Work Items, and a Diagnoser.
@@ -34,11 +43,110 @@ func New(pool *pgxpool.Pool, workItems *workitem.Service, diagnoser Diagnoser, l
 		logger = slog.Default()
 	}
 	return &Service{
-		pool:      pool,
-		workItems: workItems,
-		diagnoser: diagnoser,
-		logger:    logger,
-		now:       time.Now,
+		pool:           pool,
+		workItems:      workItems,
+		diagnoser:      diagnoser,
+		logger:         logger,
+		now:            time.Now,
+		diagOrderState: make(map[string]*ownerDiagOrderState),
+	}
+}
+
+func diagOrderKey(tenantID, ownerActorID string) string {
+	return tenantID + "\x00" + ownerActorID
+}
+
+func (s *Service) beginManualDiagnosis(tenantID, ownerActorID string) uint64 {
+	s.diagOrderMu.Lock()
+	defer s.diagOrderMu.Unlock()
+	if s.diagOrderState == nil {
+		s.diagOrderState = make(map[string]*ownerDiagOrderState)
+	}
+	key := diagOrderKey(tenantID, ownerActorID)
+	st := s.diagOrderState[key]
+	if st == nil {
+		st = &ownerDiagOrderState{recentByID: make(map[string]uint64)}
+		s.diagOrderState[key] = st
+	}
+	st.nextSeq++
+	return st.nextSeq
+}
+
+func (s *Service) checkManualDiagnosisOrdering(tenantID, ownerActorID string, reqSeq uint64, baselineIDs map[string]struct{}, liveSugs []store.CrewSuggestion) error {
+	s.diagOrderMu.Lock()
+	defer s.diagOrderMu.Unlock()
+	st := s.diagOrderState[diagOrderKey(tenantID, ownerActorID)]
+	if st != nil && st.maxCommittedSeq > reqSeq {
+		return wrapConflict(ErrSuggestionStale, "a newer diagnosis completed while this diagnosis was running; rerun diagnosis")
+	}
+	for _, row := range liveSugs {
+		if row.Origin == string(httpapi.CrewSuggestionOriginProactive) {
+			continue
+		}
+		if _, seenAtStart := baselineIDs[row.ID]; seenAtStart {
+			continue
+		}
+		// Allow superseding an older in-process request that started earlier and committed while we ran,
+		// but reject if a newer or external diagnosis committed while this request was in flight.
+		if st != nil {
+			if committedSeq, ok := st.recentByID[row.ID]; ok && committedSeq < reqSeq {
+				continue
+			}
+		}
+		return wrapConflict(ErrSuggestionStale, "a newer diagnosis completed while this diagnosis was running; rerun diagnosis")
+	}
+	return nil
+}
+
+func (s *Service) trackInFlightManualSuggestion(tenantID, ownerActorID string, reqSeq uint64, suggestionID string) {
+	s.diagOrderMu.Lock()
+	defer s.diagOrderMu.Unlock()
+	if s.diagOrderState == nil {
+		s.diagOrderState = make(map[string]*ownerDiagOrderState)
+	}
+	key := diagOrderKey(tenantID, ownerActorID)
+	st := s.diagOrderState[key]
+	if st == nil {
+		st = &ownerDiagOrderState{recentByID: make(map[string]uint64)}
+		s.diagOrderState[key] = st
+	}
+	st.recentByID[suggestionID] = reqSeq
+}
+
+func (s *Service) clearInFlightManualSuggestion(tenantID, ownerActorID, suggestionID string) {
+	s.diagOrderMu.Lock()
+	defer s.diagOrderMu.Unlock()
+	if st := s.diagOrderState[diagOrderKey(tenantID, ownerActorID)]; st != nil {
+		delete(st.recentByID, suggestionID)
+	}
+}
+
+func (s *Service) recordCommittedManualDiagnosis(tenantID, ownerActorID string, reqSeq uint64, suggestionID string) {
+	s.diagOrderMu.Lock()
+	defer s.diagOrderMu.Unlock()
+	if s.diagOrderState == nil {
+		s.diagOrderState = make(map[string]*ownerDiagOrderState)
+	}
+	key := diagOrderKey(tenantID, ownerActorID)
+	st := s.diagOrderState[key]
+	if st == nil {
+		st = &ownerDiagOrderState{recentByID: make(map[string]uint64)}
+		s.diagOrderState[key] = st
+	}
+	if reqSeq > st.maxCommittedSeq {
+		st.maxCommittedSeq = reqSeq
+	}
+	st.recentByID[suggestionID] = reqSeq
+	if len(st.recentByID) > 32 {
+		var oldestID string
+		var oldestSeq uint64
+		for id, seq := range st.recentByID {
+			if oldestID == "" || seq < oldestSeq {
+				oldestID = id
+				oldestSeq = seq
+			}
+		}
+		delete(st.recentByID, oldestID)
 	}
 }
 
@@ -246,6 +354,17 @@ func (s *Service) DiagnoseForOwner(
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
+	reqSeq := s.beginManualDiagnosis(tenantID, ownerActorID)
+	baselineRows, err := listOwnerSuggestions(ctx, queries, tenantID, ownerActorID)
+	if err != nil {
+		return httpapi.CrewDiagnoseResponse{}, err
+	}
+	baselineSugIDs := make(map[string]struct{}, len(baselineRows))
+	for _, row := range baselineRows {
+		if row.Origin != string(httpapi.CrewSuggestionOriginProactive) {
+			baselineSugIDs[row.ID] = struct{}{}
+		}
+	}
 	groups, scenarios, err := loadCrewState(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
@@ -303,7 +422,7 @@ func (s *Service) DiagnoseForOwner(
 		ModelUsed:           draft.ModelUsed,
 		PayloadJson:         payloadJSON,
 		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	}, ownerState.StateVersion, focusAreas, draft)
+	}, ownerState.StateVersion, reqSeq, baselineSugIDs, focusAreas, draft)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
@@ -371,6 +490,11 @@ func revalidateDraftOperationsInTx(
 	if err := validateTouchedScenariosActive(resolved, simScenarios, liveAllHelpers); err != nil {
 		return nil, err
 	}
+	// Acquire stable-order FOR SHARE row locks on all referenced helper registrations until TX commit
+	// so concurrent archival cannot invalidate the proposal between validation and INSERT.
+	if err := lockAndVerifyHelpersInTx(ctx, txQueries, tenantID, ownerActorID, resolved, simScenarios); err != nil {
+		return nil, err
+	}
 	return liveAllHelpers, nil
 }
 
@@ -395,6 +519,8 @@ func (s *Service) persistValidatedSuggestionTx(
 	ctx context.Context,
 	params store.InsertCrewSuggestionParams,
 	baseStateVersion int64,
+	reqSeq uint64,
+	baselineSugIDs map[string]struct{},
 	focusAreas []httpapi.CrewLifeWheelArea,
 	draft DiagnosisDraft,
 ) (store.CrewSuggestion, map[string]HelperRecord, error) {
@@ -414,6 +540,13 @@ func (s *Service) persistValidatedSuggestionTx(
 			fmt.Sprintf("crew state changed from version %d to %d during diagnosis; rerun diagnosis", baseStateVersion, liveOwner.StateVersion),
 		)
 	}
+	liveSugs, err := listOwnerSuggestions(ctx, txQueries, params.TenantID, params.OwnerActorID)
+	if err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
+	if err := s.checkManualDiagnosisOrdering(params.TenantID, params.OwnerActorID, reqSeq, baselineSugIDs, liveSugs); err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
 	liveAllHelpers, err := revalidateDraftOperationsInTx(ctx, txQueries, params.TenantID, params.OwnerActorID, focusAreas, draft)
 	if err != nil {
 		return store.CrewSuggestion{}, nil, err
@@ -422,9 +555,14 @@ func (s *Service) persistValidatedSuggestionTx(
 	if err != nil {
 		return store.CrewSuggestion{}, nil, err
 	}
+	// Register (suggestionID -> reqSeq) before releasing the PostgreSQL owner lock on commit
+	// so any waiter unblocked by tx.Commit immediately observes this request's sequence number.
+	s.trackInFlightManualSuggestion(params.TenantID, params.OwnerActorID, reqSeq, sugRow.ID)
 	if err := tx.Commit(ctx); err != nil {
+		s.clearInFlightManualSuggestion(params.TenantID, params.OwnerActorID, sugRow.ID)
 		return store.CrewSuggestion{}, nil, err
 	}
+	s.recordCommittedManualDiagnosis(params.TenantID, params.OwnerActorID, reqSeq, sugRow.ID)
 	return sugRow, liveAllHelpers, nil
 }
 

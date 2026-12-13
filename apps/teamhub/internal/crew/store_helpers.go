@@ -66,6 +66,12 @@ func lockOwnerState(ctx context.Context, queries *store.Queries, tenantID, owner
 	})
 }
 
+func listOwnerSuggestions(ctx context.Context, queries *store.Queries, tenantID, ownerActorID string) ([]store.CrewSuggestion, error) {
+	return queries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	})
+}
+
 func loadOwnerHelpers(ctx context.Context, queries *store.Queries, tenantID, ownerActorID string) ([]store.ListOwnerCrewHelpersRow, map[string]HelperRecord, error) {
 	rows, err := queries.ListOwnerCrewHelpers(ctx, store.ListOwnerCrewHelpersParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID,
