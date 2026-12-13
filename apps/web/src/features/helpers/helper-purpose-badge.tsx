@@ -29,19 +29,19 @@ export const HELPER_PURPOSE_META: Record<
     icon: Flag01Icon,
     label: m.purposeGoal,
     tileClassName: "bg-sun-500/15 text-sun-700",
-    pillClassName: "bg-sun-500/12 text-sun-700",
+    pillClassName: "bg-sun-500/15 text-sun-700",
   },
   ongoing: {
     icon: Clock01Icon,
     label: m.purposeOngoing,
     tileClassName: "bg-lake-500/15 text-lake-700",
-    pillClassName: "bg-lake-500/12 text-lake-700",
+    pillClassName: "bg-lake-500/15 text-lake-700",
   },
   reference: {
     icon: BookOpen01Icon,
     label: m.purposeReference,
     tileClassName: "bg-lavender-500/15 text-lavender-700",
-    pillClassName: "bg-lavender-500/12 text-lavender-700",
+    pillClassName: "bg-lavender-500/15 text-lavender-700",
   },
 };
 

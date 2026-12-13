@@ -588,7 +588,7 @@ export function HelperSaveSnippetDialog({
                   </span>
                 </div>
                 <div
-                  className="grid grid-cols-3 gap-2 max-sm:grid-cols-1"
+                  className="grid grid-cols-1 gap-2 sm:grid-cols-3"
                   role="group"
                   aria-label={t(m.howToHelpHeading)}
                 >
@@ -599,7 +599,7 @@ export function HelperSaveSnippetDialog({
                       <button
                         aria-pressed={selected}
                         className={cn(
-                          "relative flex flex-col items-start gap-2 rounded-xl border px-3 py-2 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-sm:flex-row max-sm:items-center",
+                          "relative flex flex-row items-center gap-2 rounded-xl border px-3 py-2 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:flex-col sm:items-start",
                           selected
                             ? "border-foreground/30 bg-accent shadow-xs"
                             : "border-border bg-card hover:border-border-hover hover:bg-app-hover",
@@ -619,7 +619,7 @@ export function HelperSaveSnippetDialog({
                         {selected ? (
                           <span
                             aria-hidden="true"
-                            className="text-foreground sm:absolute sm:top-2 sm:right-2"
+                            className="top-2 right-2 text-foreground sm:absolute"
                           >
                             <Icon icon={Tick02Icon} size={13} />
                           </span>
