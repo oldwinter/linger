@@ -43,6 +43,7 @@ import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
 import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
@@ -1241,7 +1242,19 @@ function RoomShellContent({
       }}
     >
       <ExperimentalFeaturesProvider accountId={safeIdentity.account.id}>
-        {shell}
+        <OnboardingLxProvider
+          accountId={safeIdentity.account.id}
+          activeRoomId={activeRoom}
+          anotherMeRoomId={anotherMeRoomId}
+          inChat={inChat}
+          inert={inert}
+          roomCount={
+            rooms.filter((r) => !r.archived_at && r.kind !== "thread").length
+          }
+          tenantId={tenantId}
+        >
+          {shell}
+        </OnboardingLxProvider>
       </ExperimentalFeaturesProvider>
     </InterfaceContext>
   );

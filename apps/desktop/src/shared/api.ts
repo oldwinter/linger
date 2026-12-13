@@ -28,6 +28,7 @@ export type {
   OptionalPackStatus,
   PackageProfile,
 } from "./optional-packs-api.js";
+import type { DesktopOnboardingLxApi } from "./onboarding-lx.js";
 import type {
   DesktopTailscaleMeshApi,
   TailscaleMeshCommand,
@@ -1022,6 +1023,8 @@ export interface LingerDesktopApi {
     set(patch: IMessagePatch): Promise<IMessageSetResult>;
     act(action: IMessageAction): Promise<IMessageStatus>;
   };
+  // LingerX onboarding-lx
+  readonly onboardingLx?: DesktopOnboardingLxApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1267,4 +1270,18 @@ export const IPC = {
   pinnedCardsStateEvent: "pinned-cards.state.event",
   localGatewayGetInstallSpec: "local-gateway.get-install-spec",
   localGatewayInstallMagpie: "local-gateway.install-magpie",
+  // LingerX onboarding-lx
+  onboardingLxOpen: "onboarding-lx.open",
+  onboardingLxOpenEvent: "onboarding-lx.open.event",
+  onboardingLxState: "onboarding-lx.state",
+  onboardingLxStateEvent: "onboarding-lx.state.event",
+  onboardingLxRefreshRadar: "onboarding-lx.refresh-radar",
+  onboardingLxSetQuickPanelShortcut: "onboarding-lx.set-quick-panel-shortcut",
+  onboardingLxTryQuickPanel: "onboarding-lx.try-quick-panel",
+  onboardingLxSetOpenAtLogin: "onboarding-lx.set-open-at-login",
+  onboardingLxSetHudIsland: "onboarding-lx.set-hud-island",
+  onboardingLxPickReadOnlyFolder: "onboarding-lx.pick-read-only-folder",
+  onboardingLxUpdateState: "onboarding-lx.update-state",
+  onboardingLxCancelBackgroundDownload:
+    "onboarding-lx.cancel-background-download",
 } as const;

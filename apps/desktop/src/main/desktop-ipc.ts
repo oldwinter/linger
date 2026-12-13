@@ -68,6 +68,7 @@ import {
   sanitizeErrorForRenderer,
 } from "./desktop-ipc-sanitizers.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
+import { registerOnboardingLxDesktopIpc } from "./onboarding-lx/ipc.js";
 import {
   registerOptionalPacksIpc,
   type OptionalPackManager,
@@ -1547,6 +1548,8 @@ export class DesktopIpcModule implements Module {
           ]
         : []),
     );
+    // LingerX onboarding-lx
+    registerOnboardingLxDesktopIpc(handle, ctx);
   }
 
   async stop(): Promise<void> {

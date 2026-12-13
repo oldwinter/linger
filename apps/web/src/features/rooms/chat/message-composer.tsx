@@ -1810,9 +1810,9 @@ function ComposerToolbar({
   const hasLeftTools = showAttach || showTools;
   const leftToolbarFlexClass =
     showTools && modelSwitch && toolbarAddon
-      ? "min-w-[min(100%,14rem)] flex-1"
+      ? "min-w-0 flex-1 sm:min-w-[min(100%,14rem)]"
       : showTools && modelSwitch
-        ? "min-w-[min(100%,9.5rem)] flex-1"
+        ? "min-w-0 flex-1 sm:min-w-[min(100%,9.5rem)]"
         : "min-w-0 max-w-full";
   return (
     <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
