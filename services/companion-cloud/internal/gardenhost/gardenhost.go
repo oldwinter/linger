@@ -63,6 +63,33 @@ func (netTXTResolver) LookupTXT(ctx context.Context, name string) ([]string, err
 	return net.DefaultResolver.LookupTXT(ctx, name)
 }
 
+type udpTXTResolver struct {
+	resolver *net.Resolver
+}
+
+// NewUDPResolver constructs a TXTResolver that sends real DNS TXT queries to
+// the UDP DNS server at addr (for example, an internal DNS resolver or local
+// test DNS responder).
+func NewUDPResolver(addr string) TXTResolver {
+	target := strings.TrimSpace(addr)
+	if target == "" {
+		return netTXTResolver{}
+	}
+	return udpTXTResolver{
+		resolver: &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, "udp", target)
+			},
+		},
+	}
+}
+
+func (r udpTXTResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	return r.resolver.LookupTXT(ctx, name)
+}
+
 // GardenSummary describes a hosted Public Garden site.
 type GardenSummary struct {
 	ID                string `json:"id"`

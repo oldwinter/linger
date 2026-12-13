@@ -142,14 +142,18 @@ type CreateSnapshotRequest struct {
 
 // SnapshotRecord represents one time-machine manifest entry.
 type SnapshotRecord struct {
-	SnapshotID         string `json:"snapshot_id"`
-	VaultID            string `json:"vault_id"`
-	ServerSeq          int64  `json:"server_seq"`
-	CommitID           string `json:"commit_id"`
-	ManifestCiphertext string `json:"manifest_ciphertext"`
-	SizeBytes          int64  `json:"size_bytes"`
-	CreatedAt          string `json:"created_at"`
-	ExpiresAt          string `json:"expires_at,omitempty"`
+	SnapshotID         string          `json:"snapshot_id"`
+	VaultID            string          `json:"vault_id"`
+	ServerSeq          int64           `json:"server_seq"`
+	CommitID           string          `json:"commit_id"`
+	ParentCommitID     string          `json:"parent_commit_id,omitempty"`
+	DeviceID           string          `json:"device_id,omitempty"`
+	CiphertextCommit   string          `json:"ciphertext_commit,omitempty"`
+	SnapshotMeta       json.RawMessage `json:"snapshot_meta,omitempty"`
+	ManifestCiphertext string          `json:"manifest_ciphertext"`
+	SizeBytes          int64           `json:"size_bytes"`
+	CreatedAt          string          `json:"created_at"`
+	ExpiresAt          string          `json:"expires_at,omitempty"`
 }
 
 // Service implements zero-knowledge E2EE vault storage, deduplicated blob
@@ -183,8 +187,8 @@ func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req Vau
 	if !isSafeID(vaultID) {
 		return nil, fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
 	}
-	if strings.TrimSpace(req.WrappedVMKPassphrase) == "" || strings.TrimSpace(req.KeyCheck) == "" {
-		return nil, errors.New("wrapped_vmk_passphrase and key_check are required")
+	if (strings.TrimSpace(req.WrappedVMKPassphrase) == "" && strings.TrimSpace(req.WrappedVMKRecovery) == "") || strings.TrimSpace(req.KeyCheck) == "" {
+		return nil, errors.New("wrapped_vmk_passphrase or wrapped_vmk_recovery and key_check are required")
 	}
 	headerVersion := req.HeaderVersion
 	if headerVersion <= 0 {
@@ -771,10 +775,13 @@ func (s *Service) ListSnapshots(ctx context.Context, userID, vaultID string) ([]
 	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	rows, err := s.db.Query(ctx,
-		`SELECT snapshot_id, vault_id, server_seq, commit_id, manifest_ciphertext_b64, size_bytes, created_at, expires_at
-		 FROM sync_snapshots
-		 WHERE vault_id = ? AND (expires_at IS NULL OR expires_at > ?)
-		 ORDER BY server_seq DESC, created_at DESC`,
+		`SELECT s.snapshot_id, s.vault_id, s.server_seq, s.commit_id,
+		        s.manifest_ciphertext_b64, s.size_bytes, s.created_at, s.expires_at,
+		        c.parent_commit_id, c.device_id, c.ciphertext_b64, c.snapshot_meta_json
+		 FROM sync_snapshots s
+		 LEFT JOIN sync_commits c ON c.vault_id = s.vault_id AND c.commit_id = s.commit_id
+		 WHERE s.vault_id = ? AND (s.expires_at IS NULL OR s.expires_at > ?)
+		 ORDER BY s.server_seq DESC, s.created_at DESC`,
 		vaultID, nowStr,
 	)
 	if err != nil {
@@ -785,17 +792,34 @@ func (s *Service) ListSnapshots(ctx context.Context, userID, vaultID string) ([]
 	out := []SnapshotRecord{}
 	for rows.Next() {
 		var (
-			rec     SnapshotRecord
-			expires sql.NullString
+			rec          SnapshotRecord
+			expires      sql.NullString
+			parentID     sql.NullString
+			deviceID     sql.NullString
+			ciphertext   sql.NullString
+			snapshotMeta sql.NullString
 		)
 		if err := rows.Scan(
 			&rec.SnapshotID, &rec.VaultID, &rec.ServerSeq, &rec.CommitID,
 			&rec.ManifestCiphertext, &rec.SizeBytes, &rec.CreatedAt, &expires,
+			&parentID, &deviceID, &ciphertext, &snapshotMeta,
 		); err != nil {
 			return nil, err
 		}
 		if expires.Valid {
 			rec.ExpiresAt = expires.String
+		}
+		if parentID.Valid {
+			rec.ParentCommitID = parentID.String
+		}
+		if deviceID.Valid {
+			rec.DeviceID = deviceID.String
+		}
+		if ciphertext.Valid {
+			rec.CiphertextCommit = ciphertext.String
+		}
+		if snapshotMeta.Valid && strings.TrimSpace(snapshotMeta.String) != "" && json.Valid([]byte(snapshotMeta.String)) {
+			rec.SnapshotMeta = json.RawMessage(snapshotMeta.String)
 		}
 		out = append(out, rec)
 	}
@@ -808,17 +832,25 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 		return nil, err
 	}
 	var (
-		rec     SnapshotRecord
-		expires sql.NullString
+		rec          SnapshotRecord
+		expires      sql.NullString
+		parentID     sql.NullString
+		deviceID     sql.NullString
+		ciphertext   sql.NullString
+		snapshotMeta sql.NullString
 	)
 	err := s.db.QueryRow(ctx,
-		`SELECT snapshot_id, vault_id, server_seq, commit_id, manifest_ciphertext_b64, size_bytes, created_at, expires_at
-		 FROM sync_snapshots
-		 WHERE vault_id = ? AND snapshot_id = ?`,
+		`SELECT s.snapshot_id, s.vault_id, s.server_seq, s.commit_id,
+		        s.manifest_ciphertext_b64, s.size_bytes, s.created_at, s.expires_at,
+		        c.parent_commit_id, c.device_id, c.ciphertext_b64, c.snapshot_meta_json
+		 FROM sync_snapshots s
+		 LEFT JOIN sync_commits c ON c.vault_id = s.vault_id AND c.commit_id = s.commit_id
+		 WHERE s.vault_id = ? AND s.snapshot_id = ?`,
 		vaultID, snapshotID,
 	).Scan(
 		&rec.SnapshotID, &rec.VaultID, &rec.ServerSeq, &rec.CommitID,
 		&rec.ManifestCiphertext, &rec.SizeBytes, &rec.CreatedAt, &expires,
+		&parentID, &deviceID, &ciphertext, &snapshotMeta,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -828,6 +860,18 @@ func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID s
 	}
 	if expires.Valid {
 		rec.ExpiresAt = expires.String
+	}
+	if parentID.Valid {
+		rec.ParentCommitID = parentID.String
+	}
+	if deviceID.Valid {
+		rec.DeviceID = deviceID.String
+	}
+	if ciphertext.Valid {
+		rec.CiphertextCommit = ciphertext.String
+	}
+	if snapshotMeta.Valid && strings.TrimSpace(snapshotMeta.String) != "" && json.Valid([]byte(snapshotMeta.String)) {
+		rec.SnapshotMeta = json.RawMessage(snapshotMeta.String)
 	}
 	return &rec, nil
 }

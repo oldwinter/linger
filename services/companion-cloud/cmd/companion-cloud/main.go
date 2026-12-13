@@ -77,6 +77,7 @@ func runServe(args []string, logOut io.Writer) error {
 	fs.StringVar(&cfg.RelayPublicHost, "relay-public-host", cfg.RelayPublicHost, "Override host[:port] bound into relay challenge signatures")
 	fs.BoolVar(&cfg.RelayRequireToken, "relay-require-entitlement", cfg.RelayRequireToken, "Require X-Companion-Entitlement header on relay sockets")
 	fs.BoolVar(&cfg.TrustProxyHeaders, "trust-proxy-headers", cfg.TrustProxyHeaders, "Trust X-Forwarded-Proto headers from reverse proxies")
+	fs.StringVar(&cfg.DNSResolverAddr, "dns-resolver", cfg.DNSResolverAddr, "Optional host:port UDP DNS server for custom-domain TXT verification")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

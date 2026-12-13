@@ -386,6 +386,9 @@ func (s *Service) SetupRecoveryPhrase(ctx context.Context, tenantID, accountID s
 		if err := companioncrypto.ValidateMnemonic24(input.Mnemonic); err != nil {
 			return RecoveryPhraseResult{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
+		if explicitVaultID := strings.TrimSpace(input.VaultID); explicitVaultID != "" {
+			state.VaultID = explicitVaultID
+		}
 		var (
 			masterKey []byte
 			salt      []byte
@@ -641,6 +644,7 @@ func (s *Service) BindGardenCustomDomain(ctx context.Context, tenantID, accountI
 		Slug:              slug,
 		Domain:            domain,
 		Status:            status,
+		TXTRecordHost:     resp.TXTRecordHost,
 		VerificationToken: resp.VerificationToken,
 		CNAMETarget:       resp.CNAMETarget,
 	}, nil
@@ -684,6 +688,31 @@ func (s *Service) RelayStatus(ctx context.Context, tenantID, accountID string, r
 		StaticPublicKey: state.RelayStaticPublicKey,
 		SPKIPins:        nonNilStrings(state.RelaySPKIPins),
 	}, nil
+}
+
+// RevokeRelayHost revokes a registered Host ID on Companion Cloud so active
+// relayed connections disconnect immediately and re-registration is refused.
+func (s *Service) RevokeRelayHost(ctx context.Context, tenantID, accountID, hostID string) error {
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" {
+		return fmt.Errorf("%w: host_id is required", ErrInvalidConfig)
+	}
+	if s.IsAirGapped(ctx, tenantID, accountID) {
+		s.recordBlocked(ctx, tenantID, accountID, "relay", "revoke", "")
+		return ErrAirGapped
+	}
+	state, err := s.loadOrInitState(ctx, tenantID, accountID)
+	if err != nil {
+		return err
+	}
+	if state.EndpointURL == "" || state.Mode == ModeLocalOnly {
+		return ErrNotConfigured
+	}
+	bearerToken, err := s.openBearerToken(state)
+	if err != nil {
+		return err
+	}
+	return s.cloud.RevokeRelayHost(ctx, state.EndpointURL, bearerToken, hostID)
 }
 
 // ActiveRelayNodes returns enabled Companion Relay nodes (with StaticPublicKey
@@ -769,6 +798,15 @@ func (s *Service) RedeemEntitlement(ctx context.Context, tenantID, accountID, co
 			return companioncrypto.EntitlementEvaluation{}, err
 		}
 		token = strings.TrimSpace(resp.Token)
+		if token == "" {
+			// Companion Cloud servers that return plan metadata without an inline
+			// token still mint the updated LGRENT1 credential at /v1/entitlements/current.
+			current, curErr := s.cloud.CurrentEntitlement(ctx, state.EndpointURL, bearerToken)
+			if curErr != nil {
+				return companioncrypto.EntitlementEvaluation{}, curErr
+			}
+			token = strings.TrimSpace(current.Token)
+		}
 		if token == "" {
 			return companioncrypto.EntitlementEvaluation{}, fmt.Errorf("%w: redeem returned empty entitlement token", ErrCloudUpstream)
 		}
