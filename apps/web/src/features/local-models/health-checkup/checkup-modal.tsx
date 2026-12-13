@@ -77,6 +77,7 @@ export function LocalModelCheckupModal({
   const [rollbackConflict, setRollbackConflict] =
     useState<CheckupConflictInfo | null>(null);
   const [dismissPendingId, setDismissPendingId] = useState<string | null>(null);
+  const lastComputerIdRef = useRef(computerId);
   const lastReportIdRef = useRef<string | null>(null);
   const viewedReportIdRef = useRef<string | null>(null);
   const stageTimersRef = useRef<number[]>([]);
@@ -104,15 +105,46 @@ export function LocalModelCheckupModal({
 
   useEffect(() => () => clearStageTimers(), []);
 
-  // Pre-select writable actionable findings whenever a new report loads.
+  // Reset local modal state when switching target computerId.
   useEffect(() => {
-    if (!open || !overview?.latest_report) return;
-    if (lastReportIdRef.current === overview.latest_report.report_id) return;
-    lastReportIdRef.current = overview.latest_report.report_id;
-    const writable = actionableWritableFindings(overview.latest_report);
-    setSelectedIds(new Set(writable.map((item) => item.finding_id)));
+    if (lastComputerIdRef.current === computerId) return;
+    lastComputerIdRef.current = computerId;
+    lastReportIdRef.current = null;
+    viewedReportIdRef.current = null;
+    setExpandExpert(false);
+    setDeferredAgentCount(0);
+    setSelectedIds(new Set());
     setApplyConflict(null);
     setApplyError(null);
+    setRollbackConflict(null);
+    setRollbackError(null);
+  }, [computerId]);
+
+  // Pre-select writable actionable findings when a new report loads, and prune
+  // already-applied or dismissed finding IDs whenever the current report refreshes.
+  useEffect(() => {
+    if (!open || !overview?.latest_report) return;
+    const writable = actionableWritableFindings(overview.latest_report);
+    const writableIdSet = new Set(writable.map((item) => item.finding_id));
+    if (lastReportIdRef.current !== overview.latest_report.report_id) {
+      lastReportIdRef.current = overview.latest_report.report_id;
+      setSelectedIds(writableIdSet);
+      setApplyConflict(null);
+      setApplyError(null);
+      return;
+    }
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (writableIdSet.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [open, overview?.latest_report]);
 
   // Mark report as viewed once per report_id (resource identity only).
@@ -186,11 +218,24 @@ export function LocalModelCheckupModal({
         ];
       }
     },
-    onSuccess: (response) => {
+    onSuccess: (response, appliedIds) => {
       clearStageTimers();
       setApplyStage("idle");
       setApplyPendingSingleId(null);
       setDeferredAgentCount(response.pending_agent_switches.length);
+      setSelectedIds((prev) => {
+        const appliedSet = new Set(appliedIds);
+        let changed = false;
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (appliedSet.has(id)) {
+            changed = true;
+          } else {
+            next.add(id);
+          }
+        }
+        return changed ? next : prev;
+      });
       showToast({
         message: response.reload_required
           ? t(m.applySuccessReloadToast, {
@@ -331,19 +376,32 @@ export function LocalModelCheckupModal({
     });
   }
 
+  const mutationPending = applyMutation.isPending || rollbackMutation.isPending;
+
+  function handleDialogClose() {
+    if (mutationPending) return;
+    onClose();
+  }
+
   function handleApplySelected() {
-    const ids = [...selectedIds];
+    const actionableIds = new Set(
+      actionableWritableFindings(overview?.latest_report).map(
+        (item) => item.finding_id,
+      ),
+    );
+    const ids = [...selectedIds].filter((id) => actionableIds.has(id));
     if (ids.length === 0) return;
     applyMutation.mutate(ids);
   }
 
   return (
     <ModalDialog
-      closeOnBackdrop={!applyMutation.isPending && !rollbackMutation.isPending}
+      closeOnBackdrop={!mutationPending}
       description={
         showSimple ? t(m.modalDescriptionSimple) : t(m.modalDescription)
       }
-      onClose={onClose}
+      onCancel={handleDialogClose}
+      onClose={handleDialogClose}
       size="xl"
       title={t(m.modalTitle)}
     >

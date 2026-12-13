@@ -301,7 +301,7 @@ func (r *Runtime) handleOpsLocalHealthApply(ctx context.Context, payload json.Ra
 		ExpectedDaemonConfigGen: p.ExpectedDaemonConfigGen,
 	})
 	if err != nil {
-		if api.IsLocalHealthUnsupportedError(err) {
+		if api.IsLocalHealthWriteUnsupportedError(err) {
 			degraded := api.UnsupportedLocalHealthOverview(computerID)
 			return OpsLocalHealthApplyDTO{
 				Accepted:   false,
@@ -386,7 +386,7 @@ func (r *Runtime) handleOpsLocalHealthRollback(ctx context.Context, payload json
 		Reason:          p.Reason,
 	})
 	if err != nil {
-		if api.IsLocalHealthUnsupportedError(err) {
+		if api.IsLocalHealthWriteUnsupportedError(err) {
 			degraded := api.UnsupportedLocalHealthOverview(computerID)
 			return OpsLocalHealthRollbackDTO{
 				Accepted:   false,

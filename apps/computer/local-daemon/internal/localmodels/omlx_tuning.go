@@ -101,12 +101,44 @@ func (b *OMLXBackend) ConfigureModelA8Prefill(ctx context.Context, modelID strin
 	if err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"a8_prefill_enabled": enabled}); err != nil {
 		return err
 	}
+	trimmed := strings.TrimSpace(modelID)
+	served := b.resolveServedModelID(trimmed)
 	b.mu.Lock()
-	if b.tunedA8Models != nil {
-		b.tunedA8Models[strings.TrimSpace(modelID)] = enabled
+	if b.tunedA8Models == nil {
+		b.tunedA8Models = make(map[string]bool)
+	}
+	if trimmed != "" {
+		b.tunedA8Models[trimmed] = enabled
+	}
+	if served != "" {
+		b.tunedA8Models[served] = enabled
 	}
 	b.mu.Unlock()
 	return nil
+}
+
+// ModelA8PrefillEnabled reports whether Apple Silicon A8 prefill is currently
+// enabled for modelID according to the backend's tracked runtime settings.
+func (b *OMLXBackend) ModelA8PrefillEnabled(modelID string) (bool, bool) {
+	if b == nil {
+		return false, false
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return false, false
+	}
+	served := b.resolveServedModelID(trimmed)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if v, ok := b.tunedA8Models[trimmed]; ok {
+		return v, true
+	}
+	if served != "" {
+		if v, ok := b.tunedA8Models[served]; ok {
+			return v, true
+		}
+	}
+	return false, true
 }
 
 // ApplyRuntimeRestartTuning drains in-flight oMLX requests, gracefully stops the

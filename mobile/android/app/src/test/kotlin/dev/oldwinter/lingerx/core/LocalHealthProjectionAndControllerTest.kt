@@ -479,4 +479,142 @@ class LocalHealthProjectionAndControllerTest {
         assertNull(controller.state.value.localHealthApplyConflict)
         assertNull(controller.state.value.localHealthRollbackDriftDialog)
     }
+
+    @Test
+    fun `apply with reloadRequired transitions RELOADING to DONE after refresh instead of spinning forever (P1-11)`() {
+        val dispatched = mutableListOf<String>()
+        val replies = mutableListOf<Runnable>()
+        val overviewA = sampleOverview(computerId = "comp_a")
+        val updatedOverview = overviewA.copy(status = LocalHealthStatusCode.HEALTHY, daemonConfigGen = 6L)
+
+        val immediate = object : CoroutineDispatcher() {
+            override fun isDispatchNeeded(context: CoroutineContext) = false
+            override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
+        }
+        val mainQueue = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                replies += block
+            }
+        }
+        fun drain() {
+            while (replies.isNotEmpty()) replies.removeAt(0).run()
+        }
+
+        val controller = OpsController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            gateway = object : OpsCoreGateway {
+                override val isActive: Boolean = true
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                    dispatched += type
+                    return when (type) {
+                        "ops.localHealth.apply" -> okResp(
+                            OpsLocalHealthApplyDto(
+                                accepted = true,
+                                computerId = "comp_a",
+                                supported = true,
+                                result = OpsLocalHealthApplyResultDto(
+                                    snapshot = LocalHealthTuningSnapshotDto(snapshotId = "snap_reload", status = "applied"),
+                                    reloadRequired = true,
+                                    estimatedReloadSec = 5,
+                                ),
+                                overview = overviewA,
+                            ),
+                        )
+                        "ops.localHealth.overview" -> okResp(
+                            OpsLocalHealthOverviewDto(
+                                computerId = "comp_a",
+                                supported = true,
+                                overview = updatedOverview,
+                            ),
+                        )
+                        else -> okResp(
+                            OpsComputeSnapshotDto(
+                                computers = listOf(LocalComputerDto(computerId = "comp_a", displayName = "Mac A", status = "online")),
+                                selectedComputerId = "comp_a",
+                                localModels = LocalModelsViewDto(computer = LocalModelsComputerDto(computerId = "comp_a")),
+                                modelSource = ModelSourceViewDto(computerId = "comp_a", status = ModelSourceStatusDto(mode = "local")),
+                                localHealth = overviewA,
+                            ),
+                        )
+                    }
+                }
+            },
+            ioDispatcher = immediate,
+            mainDispatcher = mainQueue,
+        ).apply {
+            localHealthReloadSettleDelayMs = 0L
+        }
+
+        controller.refreshCompute("comp_a")
+        drain()
+        controller.applyLocalHealthTuning(
+            computerId = "comp_a",
+            reportId = "rep_1",
+            findingIds = listOf("f1"),
+            expectedDaemonConfigGen = 5L,
+            appliedToast = "Applied",
+        )
+        drain()
+
+        assertTrue("Expected overview refresh to settle RELOADING stage", dispatched.contains("ops.localHealth.overview"))
+        assertEquals(LocalHealthApplyStage.DONE, controller.state.value.localHealthApplyStage)
+        assertEquals(6L, controller.state.value.localHealthOverview?.daemonConfigGen)
+    }
+
+    @Test
+    fun `param diff singular plural formatting, metric value formatting, and manual command ui_instruction detection (P2-1 P2-4 P1-11)`() {
+        assertEquals("1 slot", LocalHealthProjection.formatDiffValueWithUnit("1", "slots"))
+        assertEquals("2 slots", LocalHealthProjection.formatDiffValueWithUnit("2", "slots"))
+        assertEquals("1 req", LocalHealthProjection.formatDiffValueWithUnit("1", "reqs"))
+        assertEquals("1 turn", LocalHealthProjection.formatDiffValueWithUnit("1", "turns"))
+        assertEquals("1 token", LocalHealthProjection.formatDiffValueWithUnit("1", "tokens"))
+        assertEquals("1 hour", LocalHealthProjection.formatDiffValueWithUnit("1", "hours"))
+        assertEquals("1 day", LocalHealthProjection.formatDiffValueWithUnit("1", "days"))
+        assertEquals("85%", LocalHealthProjection.formatDiffValueWithUnit("85", "%"))
+
+        assertEquals("2", LocalHealthProjection.formatMetricValue(2.0, "count"))
+        assertEquals("93.2%", LocalHealthProjection.formatMetricValue(93.2, "%"))
+        assertEquals("42.6 tok/s", LocalHealthProjection.formatMetricValue(42.6, "tok/s"))
+
+        assertTrue(
+            LocalHealthManualCommandDto(
+                engine = "lmstudio",
+                labelCode = "local_health.manual.lmstudio_reduce_context",
+                command = "8192",
+                kind = "ui_instruction",
+            ).isUiInstruction,
+        )
+        assertFalse(
+            LocalHealthManualCommandDto(
+                engine = "ollama",
+                labelCode = "local_health.manual.set_parallel_1",
+                command = "OLLAMA_NUM_PARALLEL=1 ollama serve",
+                kind = "shell_command",
+            ).isUiInstruction,
+        )
+    }
+
+    @Test
+    fun `all android local_health string keys exist in both en and zh-rCN and zh-rCN uses quality not picture quality (P1-11 P2-8)`() {
+        val resRoot = listOf(
+            File("src/main/res"),
+            File("app/src/main/res"),
+            File("mobile/android/app/src/main/res"),
+        ).firstOrNull { it.isDirectory }
+            ?: error("Unable to locate Android res directory")
+
+        val tagRegex = Regex("""<string\s+name="([^"]+)">([\s\S]*?)</string>""")
+        val enHealth = tagRegex.findAll(File(resRoot, "values/strings.xml").readText())
+            .associate { it.groupValues[1] to it.groupValues[2] }
+            .filterKeys { it.startsWith("local_health_") }
+        val zhHealth = tagRegex.findAll(File(resRoot, "values-zh-rCN/strings.xml").readText())
+            .associate { it.groupValues[1] to it.groupValues[2] }
+            .filterKeys { it.startsWith("local_health_") }
+
+        assertEquals("en and zh-rCN local_health_* string key sets must match 100%", enHealth.keys, zhHealth.keys)
+        assertFalse(
+            "R12 expert string must say quality not picture quality",
+            zhHealth["local_health_rule_r12_expert"].orEmpty().contains("\u753b\u8d28"),
+        )
+    }
 }

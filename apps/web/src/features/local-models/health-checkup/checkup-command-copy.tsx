@@ -91,13 +91,31 @@ export function CopyCommandButton({
 export function ExternalCommandBlock({
   command,
   heading,
+  kind = "shell_command",
   className,
 }: {
   readonly command: string;
   readonly heading?: string;
+  readonly kind?: "shell_command" | "ui_instruction";
   readonly className?: string;
 }) {
   const t = useT();
+  if (kind === "ui_instruction") {
+    return (
+      <div
+        className={cn(
+          "space-y-1 rounded-lg border border-border bg-muted/40 px-3 py-2.5",
+          className,
+        )}
+        data-external-instruction-block=""
+      >
+        <div className="text-[11px] font-medium text-muted-foreground">
+          {heading ?? t(m.manualGuideHeading)}
+        </div>
+        <p className="text-xs leading-relaxed text-foreground">{command}</p>
+      </div>
+    );
+  }
   return (
     <div
       className={cn(

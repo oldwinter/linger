@@ -23,6 +23,7 @@ import type { LocalHealthOverviewResponse } from "./checkup-queries";
 import {
   type CheckupConflictInfo,
   projectSimpleCheckup,
+  resolveManualInstructionText,
   type SimpleCheckupActionCard,
 } from "./checkup-rules";
 import {
@@ -168,9 +169,19 @@ export function CheckupSimpleView({
                   </div>
                 </div>
 
-                {isExternal && card.manualCommand ? (
+                {isExternal && card.manualInstruction ? (
                   <div className="mt-3">
-                    <ExternalCommandBlock command={card.manualCommand} />
+                    <ExternalCommandBlock
+                      command={
+                        card.manualInstruction.kind === "ui_instruction"
+                          ? resolveManualInstructionText(
+                              card.manualInstruction,
+                              t,
+                            )
+                          : card.manualInstruction.command
+                      }
+                      kind={card.manualInstruction.kind}
+                    />
                   </div>
                 ) : null}
 

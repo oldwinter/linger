@@ -329,4 +329,173 @@ describe("LocalModelCheckupModal", () => {
       );
     });
   });
+
+  it("prunes applied finding IDs from selectedIds so applying a second finding on the same report never re-sends applied IDs (P1-9)", async () => {
+    const f1 = makeFinding({
+      applied: false,
+      finding_id: "f-first",
+      rule_id: "R03_QUEUE_CONTENTION",
+    });
+    const f2 = makeFinding({
+      applied: false,
+      finding_id: "f-second",
+      rule_id: "R04_KV_CACHE_THRASH",
+    });
+    let currentOverview = makeOverview({
+      latest_report: makeReport({
+        findings: [f1, f2],
+        report_id: "rep-two",
+        status: "ready",
+      }),
+    });
+    const appliedPayloads: string[][] = [];
+    const client = createMockCheckupClient({
+      onApply: (rawReq) => {
+        const req = rawReq as { finding_ids: string[] };
+        appliedPayloads.push([...req.finding_ids]);
+        // Simulate partial apply on same report_id: f-first becomes applied=true
+        currentOverview = makeOverview({
+          latest_report: makeReport({
+            findings: [{ ...f1, applied: true }, f2],
+            report_id: "rep-two",
+            status: "partially_applied",
+          }),
+        });
+        return {
+          estimated_reload_sec: 0,
+          pending_agent_switches: [],
+          reload_required: false,
+          snapshot: makeSnapshot(),
+          verification: null,
+        };
+      },
+      onGetOverview: () => currentOverview,
+    });
+
+    renderModal(
+      <LocalModelCheckupModal
+        client={client}
+        computerId="cmp-mac-1"
+        initialOverview={currentOverview}
+        onClose={vi.fn()}
+        open
+        tenantId="tenant-1"
+      />,
+    );
+
+    const checkboxes = await screen.findAllByRole("checkbox");
+    expect(checkboxes).toHaveLength(2);
+    // Uncheck f-second so only f-first is applied first.
+    fireEvent.click(checkboxes[1]!);
+    fireEvent.click(screen.getByTestId("expert-apply-selected-button"));
+
+    await waitFor(() => {
+      expect(appliedPayloads).toEqual([["f-first"]]);
+    });
+
+    // Wait for refreshed overview where f-first is applied and only f-second has a checkbox.
+    await waitFor(() => {
+      expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    });
+    fireEvent.click(screen.getAllByRole("checkbox")[0]!);
+    fireEvent.click(screen.getByTestId("expert-apply-selected-button"));
+
+    await waitFor(() => {
+      expect(appliedPayloads).toEqual([["f-first"], ["f-second"]]);
+    });
+  });
+
+  it("blocks Escape close while apply is pending and resets local state when computerId changes (P2-8)", async () => {
+    let resolveApply: (() => void) | null = null;
+    let applyCalls = 0;
+    const onClose = vi.fn();
+    const overviewMac1 = makeOverview({
+      computer_id: "cmp-mac-1",
+      status: "advisory",
+    });
+    const overviewMac2 = makeOverview({
+      computer_id: "cmp-mac-2",
+      latest_report: makeReport({
+        computer_id: "cmp-mac-2",
+        findings: [],
+        report_id: "rep-2",
+        severity: "healthy",
+      }),
+      status: "healthy",
+    });
+    let currentComputerId = "cmp-mac-1";
+    const client = createMockCheckupClient({
+      onApply: () => {
+        applyCalls += 1;
+        return new Promise((resolve) => {
+          resolveApply = () =>
+            resolve({
+              estimated_reload_sec: 0,
+              pending_agent_switches: [],
+              reload_required: false,
+              snapshot: makeSnapshot(),
+              verification: null,
+            });
+        });
+      },
+      onGetOverview: () =>
+        currentComputerId === "cmp-mac-2" ? overviewMac2 : overviewMac1,
+    });
+
+    const { rerender } = renderModal(
+      <LocalModelCheckupModal
+        client={client}
+        computerId="cmp-mac-1"
+        initialOverview={overviewMac1}
+        onClose={onClose}
+        open
+        tenantId="tenant-1"
+      />,
+    );
+
+    const applyBtn = await screen.findByTestId("expert-apply-selected-button");
+    fireEvent.click(applyBtn);
+
+    await waitFor(() => {
+      expect(applyCalls).toBe(1);
+      expect(resolveApply).not.toBeNull();
+    });
+
+    // While apply is in-flight, Escape key and close button must not dismiss the modal.
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Resolve pending apply; once settled, non-mutating buttons re-enable and
+    // our P1-9 pruning clears selectedIds so closing is allowed again.
+    resolveApply!();
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("expert-run-checkup-button"),
+      ).not.toBeDisabled();
+    });
+
+    // Switching computerId resets local state cleanly without throwing.
+    currentComputerId = "cmp-mac-2";
+    rerender(
+      <QueryClientProvider client={activeQueryClient!}>
+        <LocalModelCheckupModal
+          client={client}
+          computerId="cmp-mac-2"
+          initialOverview={overviewMac2}
+          onClose={onClose}
+          open
+          tenantId="tenant-1"
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("expert-apply-selected-button")).toBeNull();
+    });
+
+    // Now that no mutation is pending, Close works normally.
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

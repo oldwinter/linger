@@ -232,6 +232,22 @@ func TestLocalHealthFullCrossLayerWireCircuit(t *testing.T) {
 				})
 				return
 			}
+			if phase == "inspect" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"action": body.Action,
+					"result": map[string]any{
+						"already_rolled_back": snapStatus == "rolled_back",
+						"snapshot": map[string]any{
+							"snapshot_id": "snap_e2e_1", "computer_id": "comp_1", "status": snapStatus,
+							"param_diffs": []any{
+								map[string]any{"knob_key": "daemon.foreground_quiet_ms", "layer": "daemon", "before_value": "0", "after_value": "60000"},
+								map[string]any{"knob_key": "teamhub.system_route:memory", "layer": "teamhub", "target_id": "memory", "before_value": "follow_another_me", "after_value": "custom:localmodels-lib/qwen3-8b@none"},
+							},
+						},
+					},
+				})
+				return
+			}
 			if phase == "prepare_and_apply_daemon" && daemonDrifted && !skipDrifted && !force {
 				// Exact Node Services HTTP 409 error envelope carrying Daemon ConflictError.Error() JSON inside error.message!
 				embedded, _ := json.Marshal(map[string]any{

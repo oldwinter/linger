@@ -16,7 +16,7 @@ import (
 
 const (
 	retentionDays              = 45
-	maxTurnSamplesPerHour      = 64
+	maxTurnSamplesPerHour      = 512
 	defaultPeriodicIntervalHrs = 168
 	defaultVerificationHrs     = 48
 	defaultMinSampleTurns      = 20
@@ -137,6 +137,7 @@ type StoredReportEnvelope struct {
 	SecondaryFindings []Finding                 `json:"secondary_findings"`
 	FindingPlans      map[string][]MutationStep `json:"finding_plans"`
 	FindingReloadMeta map[string]ReloadMeta     `json:"finding_reload_meta"`
+	PrimaryMetrics    map[string]float64        `json:"primary_metrics,omitempty"`
 }
 
 // ReloadMeta records reload requirements for one planned finding.
@@ -147,9 +148,10 @@ type ReloadMeta struct {
 
 // StoredReport pairs the public Report with its internal execution plans.
 type StoredReport struct {
-	Report       Report
-	FindingPlans map[string][]MutationStep
-	ReloadMeta   map[string]ReloadMeta
+	Report         Report
+	FindingPlans   map[string][]MutationStep
+	ReloadMeta     map[string]ReloadMeta
+	PrimaryMetrics map[string]float64
 }
 
 // Store persists local health telemetry, incidents, reports, dedup state,
@@ -295,6 +297,8 @@ CREATE TABLE IF NOT EXISTS tuning_snapshots (
     auto_rollback_guard_json TEXT    NOT NULL,
     error_detail             TEXT    NOT NULL DEFAULT '',
     created_at_ms            INTEGER NOT NULL,
+    updated_at_ms            INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at_ms      INTEGER NOT NULL DEFAULT 0,
     applied_at_ms            INTEGER,
     rolled_back_at_ms        INTEGER,
     rollback_reason          TEXT    NOT NULL DEFAULT ''
@@ -344,6 +348,15 @@ CREATE TABLE IF NOT EXISTS health_policy (
 `
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("init localhealth schema: %w", err)
+	}
+	// Idempotent forward-compatible column migrations for existing local-health.sqlite databases.
+	for _, stmt := range []string{
+		`ALTER TABLE tuning_snapshots ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE tuning_snapshots ADD COLUMN lease_expires_at_ms INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("migrate localhealth schema: %w", err)
+		}
 	}
 	_, err := db.Exec(`
 INSERT OR IGNORE INTO health_policy (
@@ -879,12 +892,16 @@ func (s *Store) SaveReport(sr StoredReport) error {
 		SecondaryFindings: r.SecondaryFindings,
 		FindingPlans:      sr.FindingPlans,
 		FindingReloadMeta: sr.ReloadMeta,
+		PrimaryMetrics:    sr.PrimaryMetrics,
 	}
 	if env.FindingPlans == nil {
 		env.FindingPlans = map[string][]MutationStep{}
 	}
 	if env.FindingReloadMeta == nil {
 		env.FindingReloadMeta = map[string]ReloadMeta{}
+	}
+	if env.PrimaryMetrics == nil {
+		env.PrimaryMetrics = map[string]float64{}
 	}
 	envJSON, _ := json.Marshal(env)
 
@@ -1026,10 +1043,14 @@ func scanStoredReport(row rowScanner) (StoredReport, error) {
 	if env.FindingReloadMeta == nil {
 		env.FindingReloadMeta = map[string]ReloadMeta{}
 	}
+	if env.PrimaryMetrics == nil {
+		env.PrimaryMetrics = map[string]float64{}
+	}
 	return StoredReport{
-		Report:       r,
-		FindingPlans: env.FindingPlans,
-		ReloadMeta:   env.FindingReloadMeta,
+		Report:         r,
+		FindingPlans:   env.FindingPlans,
+		ReloadMeta:     env.FindingReloadMeta,
+		PrimaryMetrics: env.PrimaryMetrics,
 	}, nil
 }
 

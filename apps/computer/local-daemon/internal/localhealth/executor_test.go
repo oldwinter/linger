@@ -269,8 +269,8 @@ func TestMatrixB_CrossLayerSagaPartialFailureCompensation(t *testing.T) {
 		t.Fatalf("expected pi compaction restored to default, got %s", v)
 	}
 	_, genAfter, _ := store.GetPolicyAndGen()
-	if genAfter != genBefore {
-		t.Fatalf("expected daemon_config_gen restored to %d on compensation, got %d", genBefore, genAfter)
+	if genAfter <= genBefore {
+		t.Fatalf("expected daemon_config_gen to advance monotonically on apply+compensation (before=%d, after=%d)", genBefore, genAfter)
 	}
 	ovs, _ := store.ListOverrides()
 	if _, stillHasPi := ovs[piKey]; stillHasPi {

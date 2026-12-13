@@ -19,9 +19,39 @@ import (
 )
 
 const (
-	healthWorkloadInteractive = lh.WorkloadInteractive
-	healthWorkloadBackground  = lh.WorkloadBackground
+	healthWorkloadInteractive        = lh.WorkloadInteractive
+	healthWorkloadBackground         = lh.WorkloadBackground
+	maxForegroundQuietMs      uint64 = 600_000
 )
+
+func clampForegroundQuietMs(ms uint64) uint64 {
+	if ms > maxForegroundQuietMs {
+		return maxForegroundQuietMs
+	}
+	return ms
+}
+
+func isLocalHealthEligibleEngine(engine, modelID string) bool {
+	trimmedModel := strings.TrimSpace(modelID)
+	if healthlm.IsByokRuntimeModel(trimmedModel) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "omlx", "mlx", lh.EngineKindOMLXManaged, lh.EngineKindOMLXAttached,
+		lh.EngineKindLlamaCpp, "llama.cpp", "llama_cpp",
+		lh.EngineKindOllama, lh.EngineKindLMStudio, "lm_studio",
+		"local", "localmodels":
+		return true
+	case "":
+		return strings.HasPrefix(trimmedModel, "localmodels-lib/") || strings.HasPrefix(trimmedModel, "localmodels-lib-")
+	default:
+		return false
+	}
+}
+
+type cachedTelemetrySnapshotProvider interface {
+	LatestCachedSnapshot() *wire.SystemTelemetrySnapshot
+}
 
 type localHealthRunner = *lh.Service
 
@@ -104,6 +134,23 @@ func (d *Daemon) InitLocalHealth(collector *healthtel.Collector) error {
 				Detail:    ev.Detail,
 			})
 		})
+		collector.SetSnapshotObserver(func(snap wire.SystemTelemetrySnapshot) {
+			rec := svc.Recorder()
+			if rec == nil {
+				return
+			}
+			pressure := strings.ToLower(strings.TrimSpace(snap.Hardware.Memory.MemoryPressure))
+			var swapMB float64
+			if snap.Hardware.Memory.SwapUsedBytes != nil {
+				swapMB = float64(*snap.Hardware.Memory.SwapUsedBytes) / float64(1<<20)
+			}
+			if pressure == "warn" || pressure == "warning" || pressure == "critical" || swapMB > 4096 {
+				rt := adapter.SnapshotContext()
+				if rt.ActiveModel.ModelID != "" && isLocalHealthEligibleEngine(rt.ActiveModel.Engine, rt.ActiveModel.ModelID) {
+					rec.RecordMemoryPressureHour(rt.ActiveModel.ModelID, rt.ActiveModel.Engine, time.Time{})
+				}
+			}
+		})
 	}
 	return nil
 }
@@ -139,6 +186,9 @@ func (d *Daemon) CloseLocalHealth() {
 }
 
 func (d *Daemon) recordHealthResponse(sample lh.ResponseSample) {
+	if !isLocalHealthEligibleEngine(sample.Engine, sample.ModelID) {
+		return
+	}
 	if svc := d.LocalHealth(); svc != nil {
 		if rec := svc.Recorder(); rec != nil {
 			rec.RecordResponse(sample)
@@ -153,6 +203,9 @@ func (d *Daemon) recordHealthTerminal(modelID, engine, workloadGroup string, fai
 		} else if errRec, ok := d.systemTelemetry.(modelErrorRecorder); ok {
 			errRec.RecordModelError(modelID, engine)
 		}
+	}
+	if !isLocalHealthEligibleEngine(engine, modelID) {
+		return
 	}
 	if svc := d.LocalHealth(); svc != nil {
 		if rec := svc.Recorder(); rec != nil {
@@ -169,6 +222,9 @@ func (d *Daemon) recordHealthTerminal(modelID, engine, workloadGroup string, fai
 }
 
 func (d *Daemon) recordHealthColdLoad(modelID, engine string, duration time.Duration, failed bool) {
+	if !isLocalHealthEligibleEngine(engine, modelID) {
+		return
+	}
 	if svc := d.LocalHealth(); svc != nil {
 		if rec := svc.Recorder(); rec != nil {
 			rec.RecordColdLoad(modelID, engine, duration, failed, time.Time{})
@@ -177,6 +233,9 @@ func (d *Daemon) recordHealthColdLoad(modelID, engine string, duration time.Dura
 }
 
 func (d *Daemon) recordHealthStandbyReject(modelID, engine, workloadGroup string) {
+	if !isLocalHealthEligibleEngine(engine, modelID) {
+		return
+	}
 	if svc := d.LocalHealth(); svc != nil {
 		if rec := svc.Recorder(); rec != nil {
 			rec.RecordStandbyReject(modelID, engine, workloadGroup, time.Time{})
@@ -451,6 +510,43 @@ func (a *daemonHealthAdapter) SnapshotContext() lh.ServiceRuntimeContext {
 			rt.Host.PiCompactionReserve = ov.ReserveTokens
 			rt.Host.PiCompactionKeepRecent = ov.KeepRecentTokens
 		}
+		if tunable != nil && tunable.OMLXBackend() != nil {
+			if enabled, ok := tunable.OMLXBackend().ModelA8PrefillEnabled(rt.ActiveModel.ModelID); ok {
+				rt.Host.OMLXA8PrefillEnabled = enabled
+			}
+		}
+		if rt.ActiveModel.State == "loaded" && rt.Host.IdleUnloadTTLSec > 0 {
+			rt.ActiveModel.AvgIdleResidentMinutes = float64(rt.Host.IdleUnloadTTLSec) / 60.0
+		}
+	}
+	// Populate real memory pressure & swap from cached host telemetry (zero subprocesses).
+	var telSnap *wire.SystemTelemetrySnapshot
+	if d.healthCollector != nil {
+		telSnap = d.healthCollector.LatestCachedSnapshot()
+	} else if cachedProv, ok := d.systemTelemetry.(cachedTelemetrySnapshotProvider); ok {
+		telSnap = cachedProv.LatestCachedSnapshot()
+	}
+	if telSnap != nil {
+		if p := strings.ToLower(strings.TrimSpace(telSnap.Hardware.Memory.MemoryPressure)); p != "" {
+			rt.Host.MemoryPressure = p
+		}
+		if telSnap.Hardware.Memory.SwapUsedBytes != nil {
+			rt.Host.SwapMB = float64(*telSnap.Hardware.Memory.SwapUsedBytes) / float64(1<<20)
+		}
+	}
+	if rt.Host.MemoryPressure == "" && snap != nil {
+		for _, m := range snap.Models {
+			if m.MemoryPressureWarning != nil {
+				switch strings.ToLower(strings.TrimSpace(m.MemoryPressureWarning.Level)) {
+				case "high", "critical":
+					rt.Host.MemoryPressure = "critical"
+				case "soft", "warn", "warning":
+					if rt.Host.MemoryPressure != "critical" {
+						rt.Host.MemoryPressure = "warning"
+					}
+				}
+			}
+		}
 	}
 	return rt
 }
@@ -472,21 +568,30 @@ func wireModelToHealthContext(m wire.LocalModel) lh.ModelContext {
 	}
 	fitsNow := m.FitsNow != nil && *m.FitsNow
 	bestForHost := m.BestForHost != nil && *m.BestForHost
+	var supportedEfforts []string
+	for _, capName := range m.Capabilities {
+		lower := strings.ToLower(strings.TrimSpace(capName))
+		if lower == "reasoning" || lower == "thinking" {
+			supportedEfforts = []string{"none", "low", "medium", "high"}
+			break
+		}
+	}
 	return lh.ModelContext{
-		ModelID:       m.ID,
-		PiModel:       m.PiModel,
-		Name:          m.Name,
-		GroupID:       m.GroupID,
-		Engine:        m.Engine,
-		State:         m.State,
-		Quant:         m.Quant,
-		BitsPerWeight: bpw,
-		QualityScore:  qual,
-		EstimatedTokS: estTokS,
-		ContextTokens: m.ContextTokens,
-		Concurrency:   conc,
-		FitsNow:       fitsNow,
-		BestForHost:   bestForHost,
+		ModelID:          m.ID,
+		PiModel:          m.PiModel,
+		Name:             m.Name,
+		GroupID:          m.GroupID,
+		Engine:           m.Engine,
+		State:            m.State,
+		Quant:            m.Quant,
+		BitsPerWeight:    bpw,
+		QualityScore:     qual,
+		EstimatedTokS:    estTokS,
+		ContextTokens:    m.ContextTokens,
+		Concurrency:      conc,
+		FitsNow:          fitsNow,
+		BestForHost:      bestForHost,
+		SupportedEfforts: supportedEfforts,
 	}
 }
 
@@ -541,7 +646,7 @@ func (a *daemonHealthAdapter) ReadKnob(knobKey string) (string, bool) {
 			return "", false
 		}
 		if q := tunable.ForegroundQuietMs(); q != nil {
-			return strconv.FormatUint(*q, 10), true
+			return strconv.FormatUint(clampForegroundQuietMs(*q), 10), true
 		}
 		return "0", true
 	case knobKey == lh.KnobStandbyPolicy:
@@ -564,6 +669,14 @@ func (a *daemonHealthAdapter) ReadKnob(knobKey string) (string, bool) {
 			return strconv.FormatUint(tunable.OMLXBackend().MaxContextTokens(), 10), true
 		}
 		return "", false
+	case strings.HasPrefix(knobKey, lh.KnobOMLXA8PrefillPrefix):
+		if tunable != nil && tunable.OMLXBackend() != nil {
+			modelID := strings.TrimPrefix(knobKey, lh.KnobOMLXA8PrefillPrefix)
+			if enabled, ok := tunable.OMLXBackend().ModelA8PrefillEnabled(modelID); ok {
+				return strconv.FormatBool(enabled), true
+			}
+		}
+		return "", false
 	case knobKey == lh.KnobOMLXMaxConcurrentReqs:
 		if tunable != nil && tunable.OMLXBackend() != nil {
 			return strconv.Itoa(tunable.OMLXBackend().CurrentRestartTuning().MaxConcurrentRequests), true
@@ -572,6 +685,17 @@ func (a *daemonHealthAdapter) ReadKnob(knobKey string) (string, bool) {
 	case knobKey == lh.KnobOMLXMemoryGuardGB:
 		if tunable != nil && tunable.OMLXBackend() != nil {
 			return strconv.Itoa(tunable.OMLXBackend().CurrentRestartTuning().MemoryGuardGB), true
+		}
+		return "", false
+	case knobKey == lh.KnobLocalModelActive:
+		if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
+			if snap := sp.Snapshot(); snap != nil {
+				for _, m := range snap.Models {
+					if m.State == "loaded" && strings.TrimSpace(m.ID) != "" {
+						return m.ID, true
+					}
+				}
+			}
 		}
 		return "", false
 	default:
@@ -646,7 +770,8 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 		if err != nil {
 			return fmt.Errorf("invalid foreground_quiet_ms %q", value)
 		}
-		tunable.SetForegroundQuietMs(&ms)
+		clamped := clampForegroundQuietMs(ms)
+		tunable.SetForegroundQuietMs(&clamped)
 		return nil
 
 	case knobKey == lh.KnobStandbyPolicy:

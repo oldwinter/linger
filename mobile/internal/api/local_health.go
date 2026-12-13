@@ -189,11 +189,17 @@ type LocalHealthParamDiff struct {
 	Unit        *string `json:"unit,omitempty"`
 }
 
-// LocalHealthManualCommand provides a copyable shell/env instruction for external engines.
+// LocalHealthManualCommand provides a copyable shell/env instruction or UI guidance for external engines.
+const (
+	LocalHealthManualCommandKindShell         = "shell_command"
+	LocalHealthManualCommandKindUIInstruction = "ui_instruction"
+)
+
 type LocalHealthManualCommand struct {
 	Engine    string `json:"engine"`
 	LabelCode string `json:"label_code"`
 	Command   string `json:"command"`
+	Kind      string `json:"kind,omitempty"`
 }
 
 // LocalHealthFinding describes one deterministic diagnostic finding.
@@ -664,7 +670,22 @@ func AsLocalHealthConflict(err error) (*LocalHealthConflictError, bool) {
 	return nil, false
 }
 
-// IsLocalHealthUnsupportedError reports whether the server does not implement local health routes.
+func isLocalHealthDomainNotFoundCode(code string) bool {
+	switch code {
+	case "LOCAL_HEALTH_NOT_FOUND",
+		"LOCAL_COMPUTER_NOT_FOUND",
+		"REPORT_NOT_FOUND",
+		"SNAPSHOT_NOT_FOUND",
+		"FINDING_NOT_FOUND",
+		"TENANT_NOT_FOUND":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLocalHealthUnsupportedError reports whether the server or target Daemon
+// does not implement local health routes (used for read/probe degradation).
 func IsLocalHealthUnsupportedError(err error) bool {
 	if err == nil {
 		return false
@@ -674,9 +695,48 @@ func IsLocalHealthUnsupportedError(err error) bool {
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		switch apiErr.StatusCode {
-		case http.StatusNotFound, http.StatusNotImplemented, http.StatusMethodNotAllowed:
+		code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+		if code == "LOCAL_HEALTH_UNSUPPORTED" {
 			return true
+		}
+		if isLocalHealthDomainNotFoundCode(code) {
+			return false
+		}
+		switch apiErr.StatusCode {
+		case http.StatusNotImplemented, http.StatusMethodNotAllowed:
+			return true
+		case http.StatusNotFound:
+			return code == "" || code == "NOT FOUND" || code == "NOT_FOUND" || code == "ROUTE_NOT_FOUND" || code == "NOT_AVAILABLE_ON_MOBILE"
+		}
+	}
+	return false
+}
+
+// IsLocalHealthWriteUnsupportedError reports whether a mutating local health
+// call failed because the server or Daemon does not support local health.
+// Business 404 responses (missing report, finding, or snapshot) are never
+// misclassified as host-wide unsupport.
+func IsLocalHealthWriteUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+		if code == "LOCAL_HEALTH_UNSUPPORTED" {
+			return true
+		}
+		if isLocalHealthDomainNotFoundCode(code) || code == "NOT_FOUND" {
+			return false
+		}
+		switch apiErr.StatusCode {
+		case http.StatusNotImplemented, http.StatusMethodNotAllowed:
+			return true
+		case http.StatusNotFound:
+			return code == "" || code == "NOT FOUND" || code == "ROUTE_NOT_FOUND" || code == "NOT_AVAILABLE_ON_MOBILE"
 		}
 	}
 	return false
@@ -688,6 +748,9 @@ func wrapLocalHealthConflict(err error) error {
 		return err
 	}
 	code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+	if code == "LOCAL_HEALTH_UNSUPPORTED" {
+		return err
+	}
 	isKnownCode := code == LocalHealthConflictApplyInProgress ||
 		code == LocalHealthConflictConfigDrifted ||
 		code == LocalHealthConflictManualDriftDetected ||
@@ -842,7 +905,7 @@ func (c *Client) DismissLocalHealthFinding(
 	var out DismissLocalHealthFindingResponse
 	err := c.DoJSON(ctx, http.MethodPost, localHealthPath(tenantID, computerID, "dismiss"), req, &out)
 	if err != nil {
-		if IsLocalHealthUnsupportedError(err) {
+		if IsLocalHealthWriteUnsupportedError(err) {
 			return DismissLocalHealthFindingResponse{OK: false, ReportStatus: ""}, nil
 		}
 		return DismissLocalHealthFindingResponse{}, err

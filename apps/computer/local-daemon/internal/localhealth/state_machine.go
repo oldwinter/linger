@@ -151,8 +151,11 @@ func isFindingSuppressed(nowMs int64, f Finding, metricVal float64, st DedupStat
 	if st.RollbackCooldownUntilMs > nowMs {
 		return true, false
 	}
-	// 2. Active snooze window.
+	// 2. Active snooze window (advisory -> critical escalation penetrates snooze).
 	if st.SnoozedUntilMs > nowMs {
+		if st.LastSeverity == FindingSeverityAdvisory && f.Severity == FindingSeverityCritical {
+			return false, true
+		}
 		return true, false
 	}
 	// 3. Dismissed state: silent for >=30d (or while config hash unchanged),

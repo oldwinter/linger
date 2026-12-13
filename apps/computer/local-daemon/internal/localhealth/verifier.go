@@ -137,18 +137,32 @@ func EvaluateVerification(
 	ver.Verification.Deltas = deltas
 	ver.Verification.UpdatedAtMs = nowMs
 
-	// 2. Fast Regression Guard: settle early on severe regression once >= minTurns
-	// (default 5) or >= 2h elapsed with severe regression evidence.
+	// 2. Fast Regression Guard:
+	// - Hard-failure guard (OOM stepdowns or sustained error/cancel spikes) trips
+	//   even when ValidTurns == 0 (e.g. 100% inference failure after bad tuning).
+	// - Speed/TTFT regression guard requires >= minGuardTurns valid turns, or
+	//   >= 2h elapsed with at least 3 valid turns so a single cold-start turn cannot misfire.
 	guard := snapRec.AutoRollbackGuard
 	minGuardTurns := max(guard.MinTurns, 1)
 	if minGuardTurns > 5 {
 		minGuardTurns = 5
 	}
 	elapsed := time.Duration(max(nowMs-ver.Verification.EvalStartMs, 0)) * time.Millisecond
-	fastEligible := postAgg.Metrics.ValidTurns >= int64(minGuardTurns) ||
-		(elapsed >= fastGuardMinElapsed && (postAgg.Metrics.ValidTurns > 0 || postAgg.Metrics.OOMStepdownCount >= int64(max(guard.MaxNewOOMStepdowns, 1))))
+	totalAttempts := max(postAgg.RequestCount, postAgg.Metrics.ValidTurns+postAgg.ErrorCount)
+	minFastValidTurns := int64(3)
+	if int64(minGuardTurns) < minFastValidTurns {
+		minFastValidTurns = int64(minGuardTurns)
+	}
 
-	if fastEligible && isGuardBreached(ver.Verification.BaselineMetrics, postAgg.Metrics, guard) {
+	oomBreached := guard.MaxNewOOMStepdowns > 0 && postAgg.Metrics.OOMStepdownCount >= int64(guard.MaxNewOOMStepdowns)
+	errorBreached := totalAttempts >= int64(minGuardTurns) && postAgg.ErrorCount >= int64(minGuardTurns) &&
+		guard.MaxErrorRateDeltaPct > 0 && (postAgg.Metrics.ErrorRatePct-ver.Verification.BaselineMetrics.ErrorRatePct) >= guard.MaxErrorRateDeltaPct
+	cancelBreached := totalAttempts >= int64(minGuardTurns) && postAgg.UserCancelCount >= int64(minGuardTurns) &&
+		guard.MaxUserCancelRateDeltaPct > 0 && (postAgg.Metrics.UserCancelRatePct-ver.Verification.BaselineMetrics.UserCancelRatePct) >= guard.MaxUserCancelRateDeltaPct
+	fastValidEligible := postAgg.Metrics.ValidTurns >= int64(minGuardTurns) ||
+		(elapsed >= fastGuardMinElapsed && postAgg.Metrics.ValidTurns >= minFastValidTurns)
+
+	if oomBreached || errorBreached || cancelBreached || (fastValidEligible && isGuardBreached(ver.Verification.BaselineMetrics, postAgg.Metrics, guard)) {
 		return settleRegressed(ctx, store, exec, snapRec, ver, policy, nowMs, "fast_regression_guard_triggered")
 	}
 
@@ -161,9 +175,15 @@ func EvaluateVerification(
 	}
 
 	// 4. Target window reached: require min_post_turns (15), extending up to 7d.
+	// Before closing as inconclusive_low_sample, check whether hard failures or
+	// sufficient guard samples already prove regression.
 	minPost := max(ver.Verification.MinPostTurns, 1)
 	maxEndMs := ver.Verification.BaselineEndMs + int64(maxVerificationExtensionDay)*24*3600*1000
 	if postAgg.Metrics.ValidTurns < int64(minPost) {
+		if oomBreached || errorBreached || cancelBreached ||
+			(postAgg.Metrics.ValidTurns >= minFastValidTurns && isGuardBreached(ver.Verification.BaselineMetrics, postAgg.Metrics, guard)) {
+			return settleRegressed(ctx, store, exec, snapRec, ver, policy, nowMs, "post_tuning_guard_breached")
+		}
 		if nowMs < maxEndMs {
 			if err := store.UpsertVerification(ver); err != nil {
 				return ver, err
@@ -226,16 +246,18 @@ func settleRegressed(
 			Force:          true,
 			Reason:         "auto_rollback_guard",
 		}); rbErr == nil {
-			_, _ = exec.RollbackDaemon(ctx, RollbackDaemonRequest{
+			if _, finErr := exec.RollbackDaemon(ctx, RollbackDaemonRequest{
 				ComputerID:     snapRec.Snapshot.ComputerID,
 				SnapshotID:     snapRec.Snapshot.SnapshotID,
 				IdempotencyKey: "auto_rb_" + snapRec.Snapshot.SnapshotID,
 				Phase:          "finalize",
 				Force:          true,
 				Reason:         "auto_rollback_guard",
-			})
-			ver.Verification.AutoRollbackTriggered = true
-			ver.Verification.RollbackRecommended = false
+			}); finErr == nil {
+				ver.Verification.Verdict = VerdictRolledBack
+				ver.Verification.AutoRollbackTriggered = true
+				ver.Verification.RollbackRecommended = false
+			}
 		}
 	}
 

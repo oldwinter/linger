@@ -464,4 +464,13 @@ export const checkupMessages = defineMessages("localModelCheckup", {
     "Local model checkup: recent tuning regressed — click to roll back",
   cockpitJumpChip: "Checkup & tune",
   cockpitJumpChipAria: "Open Local Model Checkup for this Local Computer",
+  manualGuideHeading: "Recommended steps",
+  manualInstructionDownloadLighter:
+    "Download and activate {target} in Local Models for faster local responses.",
+  manualInstructionChooseLighterQuant:
+    "Switch to a lighter quantization (such as {target}) or smaller parameter variant in Local Models.",
+  manualInstructionUpgradeVariant:
+    "Download and activate {target} in Local Models to unlock higher reply quality.",
+  manualInstructionLmStudioReduceContext:
+    "In LM Studio Model Settings, lower Context Length to 16384 and set Concurrent Predictions to 1.",
 });

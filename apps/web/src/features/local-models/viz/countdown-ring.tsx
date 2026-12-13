@@ -11,7 +11,7 @@ export interface CountdownRingProps {
   readonly remainingSeconds?: number | null;
   readonly size?: number;
   readonly title?: string;
-  readonly tone?: "default" | "ok" | "warn";
+  readonly tone?: "default" | "ok" | "progress" | "warn";
   readonly totalSeconds?: number;
 }
 

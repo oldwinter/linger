@@ -175,10 +175,10 @@ func TestMatrixD_NeutralFastRegressionAutoSafeLowSampleAndDrift(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evaluate: %v", err)
 			}
-			if res.Verification.Verdict != VerdictRegressed {
-				t.Fatalf("autoSafe=%v: expected early regressed verdict at 3h, got %s", autoSafe, res.Verification.Verdict)
-			}
 			if !autoSafe {
+				if res.Verification.Verdict != VerdictRegressed {
+					t.Fatalf("autoSafe=false: expected early regressed verdict at 3h, got %s", res.Verification.Verdict)
+				}
 				if !res.Verification.RollbackRecommended || res.Verification.AutoRollbackTriggered {
 					t.Fatalf("recommend_only must recommend rollback without auto-triggering: %+v", res.Verification)
 				}
@@ -186,8 +186,15 @@ func TestMatrixD_NeutralFastRegressionAutoSafeLowSampleAndDrift(t *testing.T) {
 					t.Fatalf("recommend_only must not mutate live knob, got %s", v)
 				}
 			} else {
-				if !res.Verification.AutoRollbackTriggered {
-					t.Fatalf("auto_safe must auto-trigger rollback: %+v", res.Verification)
+				if res.Verification.Verdict != VerdictRolledBack {
+					t.Fatalf("autoSafe=true: expected verdict rolled_back after successful auto-rollback, got %s", res.Verification.Verdict)
+				}
+				persistedVer, okVer, _ := store.GetVerificationBySnapshot(applied.Snapshot.SnapshotID)
+				if !okVer || persistedVer.Verification.Verdict != VerdictRolledBack {
+					t.Fatalf("autoSafe=true: expected persisted SQLite verdict rolled_back, got %+v", persistedVer.Verification)
+				}
+				if !res.Verification.AutoRollbackTriggered || res.Verification.RollbackRecommended {
+					t.Fatalf("auto_safe must mark auto_rollback_triggered=true and rollback_recommended=false: %+v", res.Verification)
 				}
 				if v, _ := applier.ReadKnob(KnobIdleUnloadTTLSec); v != "600" {
 					t.Fatalf("auto_safe must restore TTL to 600, got %s", v)

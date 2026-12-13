@@ -51,6 +51,7 @@ func evalR07TTLTooShort(in EvalInput) (plannedFinding, bool) {
 			Engine:    in.EngineKind,
 			LabelCode: "local_health.manual.extend_keep_alive",
 			Command:   fmt.Sprintf("export OLLAMA_KEEP_ALIVE=%dm", targetTTL/60),
+			Kind:      ManualCommandKindShell,
 		}}
 	} else {
 		diffs = append(diffs, ParamDiff{
@@ -103,7 +104,9 @@ func evalR08TTLTooLong(in EvalInput) (plannedFinding, bool) {
 		return plannedFinding{}, false
 	}
 	memStrained := in.Window7d.MemPressureHours >= 6 || in.Host.SwapMB > 4096 ||
-		strings.EqualFold(in.Host.MemoryPressure, "warn") || strings.EqualFold(in.Host.MemoryPressure, "critical")
+		strings.EqualFold(in.Host.MemoryPressure, "warn") ||
+		strings.EqualFold(in.Host.MemoryPressure, "warning") ||
+		strings.EqualFold(in.Host.MemoryPressure, "critical")
 	if !memStrained {
 		return plannedFinding{}, false
 	}
@@ -132,6 +135,7 @@ func evalR08TTLTooLong(in EvalInput) (plannedFinding, bool) {
 			Engine:    in.EngineKind,
 			LabelCode: "local_health.manual.tighten_keep_alive",
 			Command:   fmt.Sprintf("export OLLAMA_KEEP_ALIVE=%dm", targetTTL/60),
+			Kind:      ManualCommandKindShell,
 		}}
 	} else {
 		diffs = append(diffs, ParamDiff{
@@ -353,18 +357,39 @@ func evalR10OMLXStallOrErrorSpike(in EvalInput) (plannedFinding, bool) {
 				estReload = 15
 				risk = RiskHigh
 				applyPolicy = ApplyPolicyConfirmRequired
-			} else {
-				k := KnobMaxConcurrencyPrefix + in.ActiveModel.ModelID
-				beforeC := strconv.Itoa(max(in.ActiveModel.Concurrency, 2))
+			} else if isManagedOMLX(in.EngineKind) && in.Host.OMLXMaxContextTokens > 16384 {
+				nextCtx := max(uint64(8192), in.Host.OMLXMaxContextTokens/2)
 				diffs = append(diffs, ParamDiff{
-					KnobKey: k, Layer: LayerDaemon, TargetID: ptrString(in.ActiveModel.ModelID),
-					BeforeValue: beforeC, AfterValue: "1", Unit: ptrString("slots"),
+					KnobKey: KnobOMLXMaxContextTokens, Layer: LayerDaemon,
+					BeforeValue: strconv.FormatUint(in.Host.OMLXMaxContextTokens, 10),
+					AfterValue:  strconv.FormatUint(nextCtx, 10), Unit: ptrString("tokens"),
 				})
 				steps = append(steps, MutationStep{
-					KnobKey: k, Layer: LayerDaemon, TargetID: in.ActiveModel.ModelID,
-					BeforeValue: beforeC, AfterValue: "1", Unit: "slots",
-					Payload: map[string]any{"model_id": in.ActiveModel.ModelID, "max_concurrency": 1},
+					KnobKey: KnobOMLXMaxContextTokens, Layer: LayerDaemon,
+					BeforeValue: strconv.FormatUint(in.Host.OMLXMaxContextTokens, 10),
+					AfterValue:  strconv.FormatUint(nextCtx, 10), Unit: "tokens",
+					Payload: map[string]any{"max_context_tokens": nextCtx},
 				})
+			} else {
+				targetReserve, targetKeep := tightenedCompactionThresholds(in.ActiveModel.ContextTokens)
+				curComp := formatCompactionValue(in.Host.PiCompactionReserve, in.Host.PiCompactionKeepRecent)
+				nextComp := formatCompactionValue(targetReserve, targetKeep)
+				if in.ActiveModel.ModelID != "" && !equivalentKnobValue(curComp, nextComp) {
+					compDiff, compStep := buildPiCompactionChange(in.ActiveModel.ModelID, curComp, nextComp, targetReserve, targetKeep)
+					diffs = append(diffs, compDiff)
+					steps = append(steps, compStep)
+				} else {
+					actionKind = ActionKindManualGuide
+					writable = false
+					risk = RiskMedium
+					applyPolicy = ApplyPolicyConfirmRequired
+					manuals = []ManualCommand{{
+						Engine:    in.EngineKind,
+						LabelCode: "local_health.manual.choose_lighter_quant",
+						Command:   nonEmpty(in.ActiveModel.ModelID, "Q4_K_M"),
+						Kind:      ManualCommandKindUIInstruction,
+					}}
+				}
 			}
 		}
 	}
@@ -525,7 +550,8 @@ func evalR12HeadroomUpgrade(in EvalInput) (plannedFinding, bool) {
 		manuals = []ManualCommand{{
 			Engine:    in.EngineKind,
 			LabelCode: "local_health.manual.upgrade_higher_quality_variant",
-			Command:   fmt.Sprintf("Download and activate %s (%s) in Local Models", upgrade.ModelID, upgrade.Quant),
+			Command:   upgrade.ModelID,
+			Kind:      ManualCommandKindUIInstruction,
 		}}
 	}
 
@@ -631,13 +657,15 @@ func buildExternalOOMCommands(engineKind string) []ManualCommand {
 		return []ManualCommand{{
 			Engine:    engineKind,
 			LabelCode: "local_health.manual.lmstudio_reduce_context",
-			Command:   "In LM Studio Model Settings, lower Context Length to 16384 and set Concurrent Predictions to 1",
+			Command:   "context_length=16384, concurrent_predictions=1",
+			Kind:      ManualCommandKindUIInstruction,
 		}}
 	}
 	return []ManualCommand{{
 		Engine:    engineKind,
 		LabelCode: "local_health.manual.ollama_reduce_parallel_and_ctx",
 		Command:   "export OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_KV_CACHE_TYPE=q8_0",
+		Kind:      ManualCommandKindShell,
 	}}
 }
 

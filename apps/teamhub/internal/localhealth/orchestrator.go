@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -498,12 +499,16 @@ func (o *Orchestrator) Apply(
 		"snapshot_id": prep.Snapshot.SnapshotId,
 	})
 	if err != nil {
-		o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error())
+		if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error()); compErr != nil {
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("apply daemon step failed (needs_reconcile; daemon compensation failed: %v): %w", compErr, err)
+		}
 		return httpapi.ApplyLocalHealthTuningResponse{}, err
 	}
 	daemonApplied, err := convertJSON[applyDaemonResponse](rawApplyDaemon)
 	if err != nil {
-		o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error())
+		if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error()); compErr != nil {
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("decode apply daemon response failed (needs_reconcile; daemon compensation failed: %v): %w", compErr, err)
+		}
 		return httpapi.ApplyLocalHealthTuningResponse{}, err
 	}
 	reloadRequired := prep.ReloadRequired || daemonApplied.ReloadRequired
@@ -527,9 +532,20 @@ func (o *Orchestrator) Apply(
 			ctx, viewer, computer, step, currentRoutes, currentAgents, &afterState,
 		)
 		if stepErr != nil {
-			o.compensateTeamHubSteps(ctx, viewer, computer, appliedSteps)
-			o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, stepErr.Error())
+			unrestored := o.compensateTeamHubSteps(ctx, viewer, computer, appliedSteps)
+			if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, stepErr.Error()); compErr != nil {
+				unrestored = append(unrestored, "daemon:"+prep.Snapshot.SnapshotId)
+			}
 			o.broadcastRefresh(ctx, viewer.TenantID, computer.ComputerID)
+			if len(unrestored) > 0 {
+				slog.Error("localhealth.apply_compensation_incomplete",
+					"computer_id", computer.ComputerID,
+					"snapshot_id", prep.Snapshot.SnapshotId,
+					"unrestored_keys", unrestored,
+					"error", stepErr,
+				)
+				return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("apply teamhub step %s failed (needs_reconcile; unrestored_keys=%v): %w", step.KnobKey, unrestored, stepErr)
+			}
 			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("apply teamhub step %s failed (rolled back): %w", step.KnobKey, stepErr)
 		}
 		appliedSteps = append(appliedSteps, comp)
@@ -548,15 +564,57 @@ func (o *Orchestrator) Apply(
 		"error_detail":           "",
 	})
 	if err != nil {
-		o.compensateTeamHubSteps(ctx, viewer, computer, appliedSteps)
-		o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error())
+		// Before compensating, inspect the snapshot's actual state on Daemon: if Finalize(succeeded)
+		// already committed before a transport timeout, return success instead of blindly issuing failed_compensate.
+		inspected, inspErr := o.inspectFinalizeSnapshot(ctx, computer, prep.Snapshot.SnapshotId)
+		if inspErr == nil && inspected.Snapshot.Status == httpapi.LocalHealthSnapshotStatusApplied {
+			snapshotOut := inspected.Snapshot
+			normalizeSnapshot(&snapshotOut, computer.ComputerID)
+			normalizeVerification(inspected.Verification, computer.ComputerID)
+			o.broadcastRefresh(ctx, viewer.TenantID, computer.ComputerID)
+			return httpapi.ApplyLocalHealthTuningResponse{
+				Snapshot:             snapshotOut,
+				Verification:         inspected.Verification,
+				PendingAgentSwitches: nonNilStrings(pendingAgentSwitches),
+				ReloadRequired:       reloadRequired,
+				EstimatedReloadSec:   estimatedReloadSec,
+			}, nil
+		}
+		if inspErr != nil {
+			slog.Error("localhealth.finalize_inspect_failed",
+				"computer_id", computer.ComputerID,
+				"snapshot_id", prep.Snapshot.SnapshotId,
+				"finalize_error", err,
+				"inspect_error", inspErr,
+			)
+			o.broadcastRefresh(ctx, viewer.TenantID, computer.ComputerID)
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("finalize snapshot uncertain (needs_reconcile; inspect failed: %v): %w", inspErr, err)
+		}
+		unrestored := o.compensateTeamHubSteps(ctx, viewer, computer, appliedSteps)
+		if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error()); compErr != nil {
+			unrestored = append(unrestored, "daemon:"+prep.Snapshot.SnapshotId)
+		}
 		o.broadcastRefresh(ctx, viewer.TenantID, computer.ComputerID)
+		if len(unrestored) > 0 {
+			slog.Error("localhealth.finalize_compensation_incomplete",
+				"computer_id", computer.ComputerID,
+				"snapshot_id", prep.Snapshot.SnapshotId,
+				"unrestored_keys", unrestored,
+				"error", err,
+			)
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("finalize snapshot failed (needs_reconcile; unrestored_keys=%v): %w", unrestored, err)
+		}
 		return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("finalize snapshot failed (rolled back): %w", err)
 	}
 	finalized, err := convertJSON[finalizeSnapshotResponse](rawFinalize)
 	if err != nil {
-		o.compensateTeamHubSteps(ctx, viewer, computer, appliedSteps)
-		o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error())
+		unrestored := o.compensateTeamHubSteps(ctx, viewer, computer, appliedSteps)
+		if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error()); compErr != nil {
+			unrestored = append(unrestored, "daemon:"+prep.Snapshot.SnapshotId)
+		}
+		if len(unrestored) > 0 {
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("decode finalize response failed (needs_reconcile; unrestored_keys=%v): %w", unrestored, err)
+		}
 		return httpapi.ApplyLocalHealthTuningResponse{}, err
 	}
 	snapshotOut := finalized.Snapshot
@@ -621,25 +679,27 @@ func (o *Orchestrator) Rollback(
 		reason = strings.TrimSpace(*req.Reason)
 	}
 
-	// Step 1: Capture current TeamHub state and compute teamhub_drifted_keys against snapshot diffs.
+	// Step 1: Capture current TeamHub state and reliably fetch target snapshot by ID
+	// (never silently bypassing TeamHub drift detection on transient lookup error or >16 snapshots).
 	currentRoutes, currentAgents, err := o.captureTeamHubState(ctx, viewer, computer)
 	if err != nil {
 		return httpapi.RollbackLocalHealthTuningResponse{}, err
 	}
-	teamhubDrifted := []string{}
-	var knownSnapshot *httpapi.LocalHealthTuningSnapshot
-	if overview, ovErr := o.GetOverview(ctx, viewer, computer); ovErr == nil && overview.Supported {
-		for i := range overview.Snapshots {
-			if overview.Snapshots[i].SnapshotId == snapshotID {
-				snapCopy := overview.Snapshots[i]
-				knownSnapshot = &snapCopy
-				teamhubDrifted = detectTeamHubDrift(snapCopy.ParamDiffs, currentRoutes, currentAgents)
-				break
-			}
-		}
+	knownSnapshot, alreadyRolledBack, err := o.inspectSnapshotForRollback(ctx, viewer, computer, snapshotID)
+	if err != nil {
+		return httpapi.RollbackLocalHealthTuningResponse{}, err
 	}
+	normalizeSnapshot(&knownSnapshot, computer.ComputerID)
+	if alreadyRolledBack || knownSnapshot.Status == httpapi.LocalHealthSnapshotStatusRolledBack {
+		return httpapi.RollbackLocalHealthTuningResponse{
+			Snapshot:     knownSnapshot,
+			RestoredKeys: []string{},
+			SkippedKeys:  []string{},
+		}, nil
+	}
+	teamhubDrifted := detectTeamHubDrift(knownSnapshot.ParamDiffs, currentRoutes, currentAgents)
 
-	// Step 2: Daemon prepare_and_apply_daemon phase (checks daemon + teamhub drift).
+	// Step 2: Daemon prepare_and_apply_daemon phase (checks daemon + teamhub drift before mutating Daemon).
 	prepPayload := map[string]any{
 		"computer_id":          computer.ComputerID,
 		"snapshot_id":          snapshotID,
@@ -667,8 +727,8 @@ func (o *Orchestrator) Rollback(
 	if err != nil {
 		return httpapi.RollbackLocalHealthTuningResponse{}, err
 	}
-	if prep.Snapshot.SnapshotId == "" && knownSnapshot != nil {
-		prep.Snapshot = *knownSnapshot
+	if prep.Snapshot.SnapshotId == "" {
+		prep.Snapshot = knownSnapshot
 	}
 	normalizeSnapshot(&prep.Snapshot, computer.ComputerID)
 	if prep.AlreadyRolledBack || prep.Snapshot.Status == httpapi.LocalHealthSnapshotStatusRolledBack {
@@ -683,10 +743,6 @@ func (o *Orchestrator) Rollback(
 		}, nil
 	}
 
-	// Re-check TeamHub drift if overview did not have the snapshot earlier.
-	if knownSnapshot == nil && len(prep.Snapshot.ParamDiffs) > 0 {
-		teamhubDrifted = detectTeamHubDrift(prep.Snapshot.ParamDiffs, currentRoutes, currentAgents)
-	}
 	driftedSet := make(map[string]bool, len(teamhubDrifted))
 	for _, k := range teamhubDrifted {
 		driftedSet[k] = true
@@ -701,6 +757,14 @@ func (o *Orchestrator) Rollback(
 			continue
 		}
 		if driftedSet[diff.KnobKey] && !force {
+			if !skipDrifted {
+				return httpapi.RollbackLocalHealthTuningResponse{}, &RollbackConflictError{
+					Code:        httpapi.LocalHealthRollbackConflictManualDriftDetected,
+					Message:     "Manual configuration edits were detected after this tuning snapshot was applied.",
+					DriftedKeys: nonNilStrings(teamhubDrifted),
+					Retryable:   false,
+				}
+			}
 			skippedTeamHub = appendUniqueStrings(skippedTeamHub, diff.KnobKey)
 			continue
 		}
@@ -1056,17 +1120,82 @@ func (o *Orchestrator) executeTeamHubStep(
 	}
 }
 
+func (o *Orchestrator) inspectFinalizeSnapshot(
+	ctx context.Context,
+	computer ComputerInfo,
+	snapshotID string,
+) (finalizeSnapshotResponse, error) {
+	if o.daemon == nil || snapshotID == "" {
+		return finalizeSnapshotResponse{}, ErrComputerOffline
+	}
+	inspCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCompensateTimeout)
+	defer cancel()
+	raw, err := o.daemon.Dispatch(inspCtx, computer, "local_health_finalize_snapshot", map[string]any{
+		"computer_id": computer.ComputerID,
+		"snapshot_id": snapshotID,
+		"outcome":     "inspect",
+	})
+	if err != nil {
+		return finalizeSnapshotResponse{}, err
+	}
+	return convertJSON[finalizeSnapshotResponse](raw)
+}
+
+func (o *Orchestrator) inspectSnapshotForRollback(
+	ctx context.Context,
+	viewer ViewerContext,
+	computer ComputerInfo,
+	snapshotID string,
+) (httpapi.LocalHealthTuningSnapshot, bool, error) {
+	raw, err := o.daemon.Dispatch(ctx, computer, "local_health_rollback_daemon", map[string]any{
+		"computer_id": computer.ComputerID,
+		"snapshot_id": snapshotID,
+		"phase":       "inspect",
+	})
+	if err == nil {
+		inspected, decErr := convertJSON[rollbackPrepareResponse](raw)
+		if decErr != nil {
+			return httpapi.LocalHealthTuningSnapshot{}, false, decErr
+		}
+		if inspected.Snapshot.SnapshotId != "" {
+			return inspected.Snapshot, inspected.AlreadyRolledBack, nil
+		}
+	}
+	var dcErr *DaemonControlError
+	if err != nil && (!errors.As(err, &dcErr) || dcErr.Code != "LOCAL_HEALTH_INVALID") {
+		// Propagate real transport/not-found/offline errors instead of silently bypassing drift checks.
+		return httpapi.LocalHealthTuningSnapshot{}, false, err
+	}
+	// Compatibility fallback for older Daemons without rollback inspect phase:
+	// require Overview to succeed and locate snapshotID explicitly.
+	overview, ovErr := o.GetOverview(ctx, viewer, computer)
+	if ovErr != nil {
+		return httpapi.LocalHealthTuningSnapshot{}, false, ovErr
+	}
+	if !overview.Supported {
+		return httpapi.LocalHealthTuningSnapshot{}, false, ErrUnsupported
+	}
+	for i := range overview.Snapshots {
+		if overview.Snapshots[i].SnapshotId == snapshotID {
+			s := overview.Snapshots[i]
+			return s, s.Status == httpapi.LocalHealthSnapshotStatusRolledBack, nil
+		}
+	}
+	return httpapi.LocalHealthTuningSnapshot{}, false, fmt.Errorf("%w: tuning snapshot %s not found", ErrNotFound, snapshotID)
+}
+
 func (o *Orchestrator) compensateTeamHubSteps(
 	ctx context.Context,
 	viewer ViewerContext,
 	computer ComputerInfo,
 	applied []appliedTeamHubCompensation,
-) {
+) []string {
 	if len(applied) == 0 {
-		return
+		return nil
 	}
 	compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCompensateTimeout)
 	defer cancel()
+	var failedKeys []string
 	for i := len(applied) - 1; i >= 0; i-- {
 		step := applied[i]
 		switch step.kind {
@@ -1082,39 +1211,63 @@ func (o *Orchestrator) compensateTeamHubSteps(
 					Mode:         string(httpapi.SystemModelRouteModeFollowAnotherMe),
 				}
 			}
-			_, _ = o.routes.UpdateSystemRoute(compCtx, viewer.AccountID, viewer.TenantID, restore)
+			if _, compErr := o.routes.UpdateSystemRoute(compCtx, viewer.AccountID, viewer.TenantID, restore); compErr != nil {
+				slog.Error("localhealth.compensate_route_failed",
+					"computer_id", computer.ComputerID,
+					"knob_key", step.knobKey,
+					"error", compErr,
+				)
+				failedKeys = appendUniqueStrings(failedKeys, step.knobKey)
+			}
 		case "agent":
 			if o.agents == nil {
 				continue
 			}
-			_, _ = o.agents.UpdateComputerAgentRuntime(compCtx, viewer.TenantID, viewer.ActorID, computer.ComputerID, AgentRuntimeUpdate{
+			if _, compErr := o.agents.UpdateComputerAgentRuntime(compCtx, viewer.TenantID, viewer.ActorID, computer.ComputerID, AgentRuntimeUpdate{
 				AgentID:                step.beforeAgent.AgentID,
 				RuntimeType:            step.beforeAgent.RuntimeType,
 				RuntimeModel:           step.beforeAgent.RuntimeModel,
 				RuntimeReasoningEffort: step.beforeAgent.RuntimeReasoningEffort,
-			})
+			}); compErr != nil {
+				slog.Error("localhealth.compensate_agent_failed",
+					"computer_id", computer.ComputerID,
+					"knob_key", step.knobKey,
+					"agent_id", step.beforeAgent.AgentID,
+					"error", compErr,
+				)
+				failedKeys = appendUniqueStrings(failedKeys, step.knobKey)
+			}
 		}
 	}
+	return failedKeys
 }
 
 func (o *Orchestrator) compensateDaemonSnapshot(
 	ctx context.Context,
 	computer ComputerInfo,
 	snapshotID, errDetail string,
-) {
+) error {
 	if o.daemon == nil || snapshotID == "" {
-		return
+		return nil
 	}
 	compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCompensateTimeout)
 	defer cancel()
-	_, _ = o.daemon.Dispatch(compCtx, computer, "local_health_finalize_snapshot", map[string]any{
+	if _, err := o.daemon.Dispatch(compCtx, computer, "local_health_finalize_snapshot", map[string]any{
 		"computer_id":            computer.ComputerID,
 		"snapshot_id":            snapshotID,
 		"outcome":                "failed_compensate",
 		"pending_agent_switches": []string{},
 		"teamhub_after_state":    map[string]any{},
 		"error_detail":           errDetail,
-	})
+	}); err != nil {
+		slog.Error("localhealth.compensate_daemon_snapshot_failed",
+			"computer_id", computer.ComputerID,
+			"snapshot_id", snapshotID,
+			"error", err,
+		)
+		return err
+	}
+	return nil
 }
 
 func (o *Orchestrator) restoreTeamHubDiff(
@@ -1161,33 +1314,58 @@ func (o *Orchestrator) restoreTeamHubDiff(
 			prefix = "teamhub.agent_model:"
 		}
 		agentID := parseKnobKeyTarget(diff.KnobKey, prefix, target)
-		var restore AgentRuntimeUpdate
-		if beforeState != nil {
-			if saved, ok := beforeState.Agents[agentID]; ok {
-				restore = AgentRuntimeUpdate{
-					AgentID:                agentID,
-					RuntimeType:            saved.RuntimeType,
-					RuntimeModel:           saved.RuntimeModel,
-					RuntimeReasoningEffort: saved.RuntimeReasoningEffort,
-				}
-			}
+		// Always start from live currentAgents[agentID] and mutate ONLY the field owned by diff.KnobKey
+		// so untouched fields and skipped_drifted keys are never overwritten.
+		cur, hasCur := currentAgents[agentID]
+		restore := AgentRuntimeUpdate{
+			AgentID:                agentID,
+			RuntimeType:            cur.RuntimeType,
+			RuntimeModel:           cur.RuntimeModel,
+			RuntimeReasoningEffort: cur.RuntimeReasoningEffort,
 		}
-		if restore.AgentID == "" {
-			cur := currentAgents[agentID]
-			restore = AgentRuntimeUpdate{
-				AgentID:                agentID,
-				RuntimeType:            cur.RuntimeType,
-				RuntimeModel:           cur.RuntimeModel,
-				RuntimeReasoningEffort: cur.RuntimeReasoningEffort,
-			}
-			if isModel {
+		var saved ComputerAgentRecord
+		var hasSaved bool
+		if beforeState != nil {
+			saved, hasSaved = beforeState.Agents[agentID]
+		}
+		if !hasCur && hasSaved {
+			restore.RuntimeType = saved.RuntimeType
+			restore.RuntimeModel = saved.RuntimeModel
+			restore.RuntimeReasoningEffort = saved.RuntimeReasoningEffort
+		}
+		if isModel {
+			if hasSaved && strings.TrimSpace(saved.RuntimeModel) != "" {
+				restore.RuntimeModel = saved.RuntimeModel
+				if strings.TrimSpace(saved.RuntimeType) != "" {
+					restore.RuntimeType = saved.RuntimeType
+				}
+			} else {
 				restore.RuntimeModel = strings.TrimSpace(diff.BeforeValue)
+			}
+		} else {
+			if hasSaved {
+				restore.RuntimeReasoningEffort = saved.RuntimeReasoningEffort
 			} else {
 				restore.RuntimeReasoningEffort = strings.TrimSpace(diff.BeforeValue)
 			}
 		}
-		_, err := o.agents.UpdateComputerAgentRuntime(ctx, viewer.TenantID, viewer.ActorID, computer.ComputerID, restore)
-		return err
+		deferred, err := o.agents.UpdateComputerAgentRuntime(ctx, viewer.TenantID, viewer.ActorID, computer.ComputerID, restore)
+		if err != nil {
+			return err
+		}
+		updated := cur
+		updated.AgentID = agentID
+		if deferred {
+			updated.PendingRuntimeType = restore.RuntimeType
+			updated.PendingRuntimeModel = restore.RuntimeModel
+			updated.PendingReasoningEffort = restore.RuntimeReasoningEffort
+		} else {
+			updated.RuntimeType = restore.RuntimeType
+			updated.RuntimeModel = restore.RuntimeModel
+			updated.RuntimeReasoningEffort = restore.RuntimeReasoningEffort
+		}
+		currentAgents[agentID] = updated
+		return nil
 	default:
 		return nil
 	}

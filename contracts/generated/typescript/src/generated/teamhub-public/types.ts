@@ -13647,11 +13647,17 @@ export interface components {
       after_value: string;
       unit?: string | null;
     };
-    /** @description Copyable shell or environment tuning instruction for read-only external BYOK engines. */
+    /**
+     * @description Distinguishes copyable CLI commands from localized UI guidance steps.
+     * @enum {string}
+     */
+    LocalHealthManualCommandKind: "shell_command" | "ui_instruction";
+    /** @description Copyable shell or UI guidance instruction for read-only external engines or manual actions. */
     LocalHealthManualCommand: {
       engine: components["schemas"]["LocalHealthEngineKind"];
       label_code: string;
       command: string;
+      kind?: components["schemas"]["LocalHealthManualCommandKind"];
     };
     /** @description Scalar parameter value used to interpolate localized benefit and cost copy. */
     LocalHealthParamValue: string | number;

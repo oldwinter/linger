@@ -1958,8 +1958,6 @@ function backgroundFailureReason(
 ): BackgroundFailureReason | undefined {
   if (!(error instanceof ModelCallError)) return undefined;
   switch (error.kind) {
-    case "local_model_standby":
-      return "runtime_unavailable";
     case "runtime_unavailable":
       return error.runtimeOutcome === "auth_required"
         ? "runtime_auth_required"
@@ -1974,6 +1972,7 @@ function backgroundFailureReason(
     case "invalid_output":
     case "invalid_request":
       return "unknown";
+    case "local_model_standby":
     case "computer_offline":
     case "owner_unresolved":
     case "pending":

@@ -653,6 +653,20 @@ func TestCrossLayerRoundtrip_DaemonHealthSagaVerificationDriftSkipAndCompensate(
 	if err != nil || finData["verification"] == nil {
 		t.Fatalf("finalize_snapshot: data=%v err=%v", finData, err)
 	}
+	// Reflect the applied TeamHub state in subsequent overview polls so P2-7 drift detection
+	// accurately sees no external manual config edit during the 48h verification window.
+	teamhubCtx["system_routes"] = []map[string]any{
+		{"workload_kind": "memory", "mode": "custom", "runtime_model": "localmodels-lib/qwen3-8b", "runtime_reasoning_effort": "none"},
+	}
+	teamhubCtx["agents"] = []map[string]any{
+		{
+			"agent_id":                 "ag_1",
+			"name":                     "Local Worker",
+			"runtime_type":             "pi",
+			"runtime_model":            "localmodels-lib/qwen3-8b",
+			"runtime_reasoning_effort": "medium",
+		},
+	}
 
 	// 4. Advance clock past 48h and record severe regression turns -> overview settles regressed.
 	advanceClock(1 * time.Hour)
@@ -784,4 +798,106 @@ func TestCrossLayerRoundtrip_DaemonHealthSagaVerificationDriftSkipAndCompensate(
 	if lib.ForegroundQuietMs() != nil {
 		t.Fatalf("expected foreground_quiet_ms compensated back to nil, got %v", *lib.ForegroundQuietMs())
 	}
+}
+
+func TestWave3C_DaemonCloudIsolationKnobReadsAndQuietClamp(t *testing.T) {
+	t.Run("P1-6 cloud and BYOK samples rejected, pure cloud computer stays hidden_cloud_only", func(t *testing.T) {
+		stateDir := t.TempDir()
+		d := &Daemon{
+			computerID:     "comp_cloud_only",
+			displayName:    "Cloud Box",
+			stateDirectory: stateDir,
+			localAiControl: NewLocalAiController("comp_cloud_only"),
+			now:            time.Now,
+		}
+		if err := d.InitLocalHealth(nil); err != nil {
+			t.Fatalf("InitLocalHealth: %v", err)
+		}
+		defer d.CloseLocalHealth()
+
+		// Cloud CLI and BYOK traffic MUST be ignored by local-health.sqlite!
+		d.recordHealthResponse(daemonHealthResponseSample{
+			ModelID: "claude-sonnet-4", Engine: "", PromptTokens: 400, CompletionTokens: 120,
+		})
+		d.recordHealthResponse(daemonHealthResponseSample{
+			ModelID: "claude-sonnet-4", Engine: "claude", PromptTokens: 400, CompletionTokens: 120,
+		})
+		d.recordHealthResponse(daemonHealthResponseSample{
+			ModelID: "localmodels-byok/openai/gpt-4o", Engine: "omlx", PromptTokens: 400, CompletionTokens: 120,
+		})
+		d.recordHealthTerminal("codex-mini", "codex", healthWorkloadInteractive, true, false, false)
+		d.LocalHealth().Recorder().Flush()
+
+		ov, err := d.LocalHealth().Overview(context.Background(), "comp_cloud_only", true, nil)
+		if err != nil {
+			t.Fatalf("Overview: %v", err)
+		}
+		if ov.Status != localhealth.StatusHiddenCloudOnly {
+			t.Fatalf("expected pure cloud computer to stay hidden_cloud_only, got %s", ov.Status)
+		}
+		if ov.CurrentMetrics.ValidTurns != 0 {
+			t.Fatalf("expected 0 valid turns from cloud/BYOK traffic, got %d", ov.CurrentMetrics.ValidTurns)
+		}
+	})
+
+	t.Run("P1-10 ReadKnob local_model.active, SnapshotContext telemetry, and P2-5 foreground_quiet_ms clamp", func(t *testing.T) {
+		stateDir := t.TempDir()
+		lib := &fakeTunableLibrary{
+			ttl: 3600 * time.Second,
+			snap: wire.LocalModelsSnapshot{
+				Available: true,
+				Host:      &wire.LocalModelHost{Platform: "darwin", Arch: "arm64", RamTotalBytes: 24 << 30},
+				Models: []wire.LocalModel{
+					{
+						ID:           "qwen3-14b-q4",
+						PiModel:      "localmodels-lib/qwen3-14b-q4",
+						Engine:       "llama.cpp",
+						State:        "loaded",
+						Capabilities: []string{"reasoning", "tools"},
+						MemoryPressureWarning: &wire.LocalModelPressureWarning{
+							Level: "soft",
+						},
+					},
+				},
+			},
+		}
+		d := &Daemon{
+			computerID:     "comp_knobs",
+			displayName:    "Local Box",
+			stateDirectory: stateDir,
+			localModels:    lib,
+			localAiControl: NewLocalAiController("comp_knobs"),
+			now:            time.Now,
+		}
+		adapter := &daemonHealthAdapter{daemon: d}
+
+		// P1-10: ReadKnob reads live daemon.local_model.active.
+		activeModel, ok := adapter.ReadKnob(localhealth.KnobLocalModelActive)
+		if !ok || activeModel != "qwen3-14b-q4" {
+			t.Fatalf("expected ReadKnob(daemon.local_model.active) = qwen3-14b-q4, got (%q, %v)", activeModel, ok)
+		}
+
+		// P1-10: SnapshotContext fills SupportedEfforts, MemoryPressure, and AvgIdleResidentMinutes.
+		rt := adapter.SnapshotContext()
+		if len(rt.ActiveModel.SupportedEfforts) == 0 {
+			t.Fatalf("expected SupportedEfforts populated for reasoning model")
+		}
+		if rt.ActiveModel.AvgIdleResidentMinutes < 59.9 {
+			t.Fatalf("expected AvgIdleResidentMinutes=60, got %v", rt.ActiveModel.AvgIdleResidentMinutes)
+		}
+		if rt.Host.MemoryPressure != "warning" {
+			t.Fatalf("expected MemoryPressure=warning from pressure warning, got %q", rt.Host.MemoryPressure)
+		}
+
+		// P2-5: foreground_quiet_ms > 600_000 is clamped to 600_000.
+		if err := adapter.ApplyKnob(context.Background(), localhealth.MutationStep{
+			KnobKey:    localhealth.KnobForegroundQuietMs,
+			AfterValue: "9999999999",
+		}); err != nil {
+			t.Fatalf("ApplyKnob foreground_quiet_ms: %v", err)
+		}
+		if lib.ForegroundQuietMs() == nil || *lib.ForegroundQuietMs() != 600_000 {
+			t.Fatalf("expected foreground_quiet_ms clamped to 600000, got %v", lib.ForegroundQuietMs())
+		}
+	})
 }

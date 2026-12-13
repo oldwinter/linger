@@ -212,9 +212,67 @@ func (s *Service) advanceVerificationsLocked(ctx context.Context) {
 		return
 	}
 	now := s.now()
+	_, currentGen, _ := s.store.GetPolicyAndGen()
+	s.mu.Lock()
+	thCtx := s.lastTeamHub
+	s.mu.Unlock()
 	for _, vRec := range collecting {
-		_, _ = EvaluateVerification(ctx, s.store, s.executor, s.applier, vRec, now, false)
+		externalDrifted := false
+		if snapRec, found, sErr := s.store.GetSnapshot(vRec.Verification.SnapshotID); sErr == nil && found {
+			if snapRec.DaemonConfigGenAfter != nil && currentGen > *snapRec.DaemonConfigGenAfter {
+				externalDrifted = true
+			} else if thCtx != nil && hasTeamHubConfigDrifted(snapRec, thCtx) {
+				externalDrifted = true
+			}
+		}
+		_, _ = EvaluateVerification(ctx, s.store, s.executor, s.applier, vRec, now, externalDrifted)
 	}
+}
+
+func hasTeamHubConfigDrifted(snap SnapshotRecord, th *TeamHubContext) bool {
+	if th == nil {
+		return false
+	}
+	routesByKind := make(map[string]TeamHubSystemRoute, len(th.SystemRoutes))
+	for _, r := range th.SystemRoutes {
+		routesByKind[r.WorkloadKind] = r
+	}
+	agentsByID := make(map[string]TeamHubAgentConfig, len(th.Agents))
+	for _, a := range th.Agents {
+		agentsByID[a.AgentID] = a
+	}
+	for _, st := range snap.DiffSteps {
+		if st.Layer != LayerTeamHub {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(st.KnobKey, KnobTeamHubSystemRoutePrefix):
+			kind := st.TargetID
+			if kind == "" {
+				kind = strings.TrimPrefix(st.KnobKey, KnobTeamHubSystemRoutePrefix)
+			}
+			if cur, ok := routesByKind[kind]; ok && st.AfterValue != "" && !equivalentKnobValue(formatRouteSummary(cur), st.AfterValue) {
+				return true
+			}
+		case strings.HasPrefix(st.KnobKey, KnobTeamHubAgentEffortPrefix):
+			aid := st.TargetID
+			if aid == "" {
+				aid = strings.TrimPrefix(st.KnobKey, KnobTeamHubAgentEffortPrefix)
+			}
+			if cur, ok := agentsByID[aid]; ok && st.AfterValue != "" && !equivalentKnobValue(cur.RuntimeReasoningEffort, st.AfterValue) {
+				return true
+			}
+		case strings.HasPrefix(st.KnobKey, KnobTeamHubAgentModelPrefix):
+			aid := st.TargetID
+			if aid == "" {
+				aid = strings.TrimPrefix(st.KnobKey, KnobTeamHubAgentModelPrefix)
+			}
+			if cur, ok := agentsByID[aid]; ok && st.AfterValue != "" && !equivalentKnobValue(cur.RuntimeModel, st.AfterValue) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Summary handles local_health_summary control action.
@@ -236,8 +294,9 @@ func (s *Service) Summary(ctx context.Context, computerID string) (ComputerSumma
 	}
 	latestRep, hasRep, _ := s.store.LatestReport(rt.ComputerID)
 	latestVer, hasVer, _ := s.store.LatestVerification(rt.ComputerID)
+	hasAppliedSnap, _ := s.store.HasAppliedSnapshot(rt.ComputerID)
 
-	status, score, activeCount := deriveStatusAndScore(rt.EngineKind, agg7d, policy, hasRep, latestRep.Report, hasVer, latestVer.Verification)
+	status, score, activeCount := deriveStatusAndScore(rt.EngineKind, agg7d, policy, hasRep, latestRep.Report, hasVer, latestVer.Verification, hasAppliedSnap, now.UnixMilli())
 	sum := ComputerSummary{
 		ComputerID:             rt.ComputerID,
 		ComputerName:           rt.ComputerName,
@@ -329,8 +388,17 @@ func (s *Service) Overview(ctx context.Context, computerID string, viewerIsOwner
 		Ready:          valid7d >= minTurns && (agg7d.ActiveHours >= 24.0 || valid7d >= 40),
 		WindowDays:     7,
 	}
-	status, score, _ := deriveStatusAndScore(rt.EngineKind, agg7d, policy, hasRep, latestStored.Report, hasVer, latestVer.Verification)
+	hasAppliedSnap, _ := s.store.HasAppliedSnapshot(rt.ComputerID)
+	status, score, _ := deriveStatusAndScore(rt.EngineKind, agg7d, policy, hasRep, latestStored.Report, hasVer, latestVer.Verification, hasAppliedSnap, now.UnixMilli())
 	writable := viewerIsOwner && !isExternalReadOnlyEngine(rt.EngineKind) && rt.EngineKind != EngineKindNone
+
+	// Defense-in-depth: strip sensitive report/snapshot/verification details for non-owners at the Daemon boundary.
+	if !viewerIsOwner {
+		latestPtr = nil
+		recent = []ReportSummary{}
+		verPtr = nil
+		snaps = []TuningSnapshot{}
+	}
 
 	return normalizeOverview(OverviewResponse{
 		Supported:          true,
@@ -443,7 +511,9 @@ func (s *Service) Dismiss(req DismissRequest) (DismissResponse, error) {
 			st.LastSeverity = f.Severity
 			st.DismissedAtMs = nowMs
 			st.DismissedConfigHash = cfgHash
-			if len(f.EvidenceMetrics) > 0 {
+			if pm, ok := stored.PrimaryMetrics[f.DedupFingerprint]; ok {
+				st.DismissedMetricVal = pm
+			} else if len(f.EvidenceMetrics) > 0 {
 				st.DismissedMetricVal = f.EvidenceMetrics[0].Value
 			}
 			_ = s.store.UpsertDedupState(st)
@@ -544,8 +614,11 @@ func (s *Service) evaluateAndPersistLocked(triggerMode string, force bool, thCtx
 		latestStored.Report.SecondaryFindings = evalRes.Report.SecondaryFindings
 		latestStored.Report.SampleTurns = evalRes.Report.SampleTurns
 		latestStored.Report.HealthScore = evalRes.Report.HealthScore
+		latestStored.Report.Severity = evalRes.Report.Severity
+		latestStored.Report.PrimaryBottleneck = evalRes.Report.PrimaryBottleneck
 		latestStored.FindingPlans = evalRes.FindingPlans
 		latestStored.ReloadMeta = evalRes.ReloadMeta
+		latestStored.PrimaryMetrics = evalRes.PrimaryMetrics
 		if err := s.store.SaveReport(latestStored); err != nil {
 			return Report{}, err
 		}
@@ -562,9 +635,24 @@ func (s *Service) evaluateAndPersistLocked(triggerMode string, force bool, thCtx
 			_ = s.store.SaveReport(latestStored)
 		}
 		if err := s.store.SaveReport(StoredReport{
-			Report:       evalRes.Report,
-			FindingPlans: evalRes.FindingPlans,
-			ReloadMeta:   evalRes.ReloadMeta,
+			Report:         evalRes.Report,
+			FindingPlans:   evalRes.FindingPlans,
+			ReloadMeta:     evalRes.ReloadMeta,
+			PrimaryMetrics: evalRes.PrimaryMetrics,
+		}); err != nil {
+			return Report{}, err
+		}
+		return evalRes.Report, nil
+	}
+	if hasLatest {
+		return latestStored.Report, nil
+	}
+	if triggerMode == TriggerManual {
+		if err := s.store.SaveReport(StoredReport{
+			Report:         evalRes.Report,
+			FindingPlans:   evalRes.FindingPlans,
+			ReloadMeta:     evalRes.ReloadMeta,
+			PrimaryMetrics: evalRes.PrimaryMetrics,
 		}); err != nil {
 			return Report{}, err
 		}
@@ -600,18 +688,27 @@ func deriveStatusAndScore(
 	rep Report,
 	hasVer bool,
 	ver Verification,
+	hasAppliedSnap bool,
+	nowMs int64,
 ) (status string, score int, actionable int) {
-	if engineKind == EngineKindNone && agg.Metrics.ValidTurns == 0 && !hasRep {
+	if engineKind == EngineKindNone && !hasAppliedSnap {
 		return StatusHiddenCloudOnly, 100, 0
 	}
 	if hasVer && ver.Verdict == VerdictRegressed {
 		return StatusRegressed, max(40, rep.HealthScore), countActionableFindings(rep)
 	}
-	if hasRep && rep.Status != ReportStatusDismissed && rep.Status != ReportStatusSuperseded {
+	snoozedActive := rep.Status == ReportStatusSnoozed && (rep.SnoozedUntilMs == nil || *rep.SnoozedUntilMs > nowMs)
+	if hasRep &&
+		rep.Status != ReportStatusDismissed &&
+		rep.Status != ReportStatusSuperseded &&
+		rep.Status != ReportStatusApplied &&
+		!snoozedActive {
 		active := countActionableFindings(rep)
 		switch rep.Severity {
 		case ReportSeverityCritical:
-			return StatusCritical, rep.HealthScore, active
+			if active > 0 {
+				return StatusCritical, rep.HealthScore, active
+			}
 		case ReportSeverityAdvisory:
 			if active > 0 {
 				return StatusAdvisory, rep.HealthScore, active

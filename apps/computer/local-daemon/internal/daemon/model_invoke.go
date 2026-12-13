@@ -239,6 +239,9 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 	if reportedModel == "" {
 		reportedModel = invokeModel
 	}
+	if localEngine == "" && command.RuntimeType == "pi" {
+		localEngine = d.resolveLocalPiEngine(command.RuntimeType, reportedModel)
+	}
 	if result.Usage != nil {
 		promptTokens := max(result.Usage.InputTokens, max(result.Usage.CachedInputTokens, 0)+max(result.Usage.CacheWriteInputTokens, 0))
 		outTokens := max(result.Usage.OutputTokens, 0)

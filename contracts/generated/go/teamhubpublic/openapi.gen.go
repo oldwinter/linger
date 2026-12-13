@@ -5021,6 +5021,24 @@ func (e LocalHealthImpactCategory) Valid() bool {
 	}
 }
 
+// Defines values for LocalHealthManualCommandKind.
+const (
+	LocalHealthManualCommandKindShellCommand  LocalHealthManualCommandKind = "shell_command"
+	LocalHealthManualCommandKindUiInstruction LocalHealthManualCommandKind = "ui_instruction"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthManualCommandKind enum.
+func (e LocalHealthManualCommandKind) Valid() bool {
+	switch e {
+	case LocalHealthManualCommandKindShellCommand:
+		return true
+	case LocalHealthManualCommandKindUiInstruction:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalHealthParamLayer.
 const (
 	LocalHealthParamLayerDaemon   LocalHealthParamLayer = "daemon"
@@ -20130,14 +20148,20 @@ type LocalHealthFindingSeverity string
 // LocalHealthImpactCategory defines model for LocalHealthImpactCategory.
 type LocalHealthImpactCategory string
 
-// LocalHealthManualCommand Copyable shell or environment tuning instruction for read-only external BYOK engines.
+// LocalHealthManualCommand Copyable shell or UI guidance instruction for read-only external engines or manual actions.
 type LocalHealthManualCommand struct {
 	Command string `json:"command"`
 
 	// Engine Active local inference engine family observed on the Local Computer.
-	Engine    LocalHealthEngineKind `json:"engine"`
-	LabelCode string                `json:"label_code"`
+	Engine LocalHealthEngineKind `json:"engine"`
+
+	// Kind Distinguishes copyable CLI commands from localized UI guidance steps.
+	Kind      *LocalHealthManualCommandKind `json:"kind,omitempty"`
+	LabelCode string                        `json:"label_code"`
 }
+
+// LocalHealthManualCommandKind Distinguishes copyable CLI commands from localized UI guidance steps.
+type LocalHealthManualCommandKind string
 
 // LocalHealthMetricDelta Before-versus-after comparison for one metric during post-tuning verification.
 type LocalHealthMetricDelta struct {

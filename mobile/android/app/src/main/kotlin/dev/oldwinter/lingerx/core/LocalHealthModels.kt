@@ -133,7 +133,25 @@ data class LocalHealthManualCommandDto(
     val engine: String = "",
     @SerialName("label_code") val labelCode: String = "",
     val command: String = "",
-)
+    val kind: String = "",
+) {
+    val isUiInstruction: Boolean
+        get() {
+            val k = kind.trim().lowercase(Locale.ROOT)
+            if (k == "ui_instruction") return true
+            if (k == "shell_command") return false
+            return labelCode.trim().lowercase(Locale.ROOT) in UI_INSTRUCTION_LABEL_CODES
+        }
+
+    companion object {
+        private val UI_INSTRUCTION_LABEL_CODES = setOf(
+            "local_health.manual.lmstudio_reduce_context",
+            "local_health.manual.download_lighter_variant",
+            "local_health.manual.choose_lighter_quant",
+            "local_health.manual.upgrade_higher_quality_variant",
+        )
+    }
+}
 
 @Serializable
 data class LocalHealthFindingDto(

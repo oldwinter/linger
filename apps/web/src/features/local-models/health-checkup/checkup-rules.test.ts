@@ -18,15 +18,18 @@ import {
   escapeShellArg,
   extractConflictInfo,
   FORBIDDEN_SIMPLE_JARGON_RE,
+  formatDiffValueWithUnit,
   formatParamDiffDisplay,
   getAmbientStatusDotTone,
   isComputerSummaryActionable,
+  isExternalEngineKind,
   isHiddenCheckupOverview,
   MAX_SIMPLE_CARDS,
   projectSimpleCheckup,
   rankFindings,
   resolveBottleneckLabel,
   resolveLocalAgentComputerId,
+  resolveManualInstructionText,
   selectAmbientTargetComputer,
   shouldBreakThroughSnooze,
 } from "./checkup-rules";
@@ -477,5 +480,77 @@ describe("checkup-rules pure logic & property invariants", () => {
     // Backward-compatible null/undefined tolerance for optional findings arrays.
     expect(rankFindings(undefined)).toEqual([]);
     expect(rankFindings(null)).toEqual([]);
+  });
+
+  it("handles singular/plural diff units (P2-1), EXTERNAL_ENGINES (P2-3), UI instructions (P2-4), and leading-dash shell args (P2-8)", () => {
+    // P2-1: exact singular/plural handling
+    expect(formatDiffValueWithUnit("1", "slots")).toBe("1 slot");
+    expect(formatDiffValueWithUnit("2", "slots")).toBe("2 slots");
+    expect(formatDiffValueWithUnit("1", "reqs")).toBe("1 req");
+    expect(formatDiffValueWithUnit("1", "turns")).toBe("1 turn");
+    expect(formatDiffValueWithUnit("1", "tokens")).toBe("1 token");
+    expect(formatDiffValueWithUnit("1", "hours")).toBe("1 hour");
+    expect(formatDiffValueWithUnit("1", "days")).toBe("1 day");
+    expect(
+      formatParamDiffDisplay({
+        after_value: "1",
+        before_value: "2",
+        knob_key: "daemon.max_concurrency:qwen3-14b-q4",
+        layer: "daemon",
+        unit: "slots",
+      }),
+    ).toEqual({
+      after: "1 slot",
+      before: "2 slots",
+      knob: "daemon.max_concurrency:qwen3-14b-q4",
+    });
+
+    // P2-3: managed llamacpp is NOT external; omlx_attached IS external
+    expect(isExternalEngineKind("ollama")).toBe(true);
+    expect(isExternalEngineKind("lmstudio")).toBe(true);
+    expect(isExternalEngineKind("omlx_attached")).toBe(true);
+    expect(isExternalEngineKind("llamacpp")).toBe(false);
+    expect(isExternalEngineKind("omlx_managed")).toBe(false);
+
+    // P2-4: UI instructions are classified distinctly and localized instead of copied as shell commands
+    const uiCmds = buildExternalEngineCommands(
+      makeFinding({
+        engine: "lmstudio",
+        manual_commands: [
+          {
+            command: "context_length=16384, concurrent_predictions=1",
+            engine: "lmstudio",
+            kind: "ui_instruction",
+            label_code: "local_health.manual.lmstudio_reduce_context",
+          },
+        ],
+      }),
+    );
+    expect(uiCmds).toHaveLength(1);
+    expect(uiCmds[0]!.kind).toBe("ui_instruction");
+    expect(resolveManualInstructionText(uiCmds[0]!, enT)).toContain(
+      "LM Studio",
+    );
+
+    // P2-8: leading-dash model IDs are quoted and guarded with `--` before positional args
+    expect(escapeShellArg("--gpu=off")).toBe("'--gpu=off'");
+    const dashModelCmds = buildExternalEngineCommands(
+      makeFinding({
+        engine: "lmstudio",
+        manual_commands: [],
+        model_id: "--evil-flag",
+        param_diffs: [
+          {
+            after_value: "16384",
+            before_value: "32768",
+            knob_key: "n_ctx",
+            layer: "external",
+          },
+        ],
+      }),
+    );
+    expect(dashModelCmds[0]!.command).toBe(
+      "lms load --context-length 16384 -- '--evil-flag'",
+    );
   });
 });

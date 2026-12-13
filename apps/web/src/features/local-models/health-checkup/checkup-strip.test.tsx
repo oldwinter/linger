@@ -329,4 +329,33 @@ describe("LocalModelCheckupStrip", () => {
     ).toBeNull();
     expect(nonOwnerRender.queryByTestId("strip-rollback-button")).toBeNull();
   });
+
+  it("renders a single status indicator inside StatusPill without a duplicate leading dot (P2-2)", async () => {
+    const client = createMockCheckupClient({
+      onGetOverview: () =>
+        makeOverview({
+          active_verification: makeVerification({
+            rollback_recommended: true,
+            verdict: "regressed",
+          }),
+          snapshots: [makeSnapshot()],
+          status: "regressed",
+        }),
+    });
+
+    renderWithQuery(
+      <LocalModelCheckupStrip
+        client={client}
+        computerId="cmp-1"
+        tenantId="tenant-1"
+      />,
+    );
+
+    const strip = await screen.findByTestId("local-model-checkup-strip");
+    // Only the StatusPill CSS ::before dot should render (no outer size-1.5 sibling dot).
+    const extraDots = strip.querySelectorAll(".rounded-full.size-1\\.5");
+    expect(extraDots).toHaveLength(0);
+    const dangerPills = strip.querySelectorAll(".town-badge.town-badge-danger");
+    expect(dangerPills).toHaveLength(1);
+  });
 });

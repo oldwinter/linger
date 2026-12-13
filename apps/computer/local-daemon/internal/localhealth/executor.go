@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const defaultSagaLeaseTTL = 90 * time.Second
+
 // KnobApplier executes real Daemon-layer knob reads, hot-reloads, and rollbacks.
 type KnobApplier interface {
 	ReadKnob(knobKey string) (string, bool)
@@ -59,7 +61,10 @@ func (e *Executor) PrepareApply(req PrepareApplyRequest) (PrepareApplyResponse, 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	// 1. Idempotency check (double-click protection).
+	// 0. Reap any expired in-flight Saga leases on this Computer before checking locks.
+	e.reapExpiredInFlightLocked(context.Background(), req.ComputerID)
+
+	// 1. Idempotency check (double-click protection & terminal key collision guard).
 	if existing, ok, err := e.store.GetSnapshotByIdempotencyKey(req.IdempotencyKey); err != nil {
 		return PrepareApplyResponse{}, err
 	} else if ok {
@@ -82,6 +87,12 @@ func (e *Executor) PrepareApply(req PrepareApplyRequest) (PrepareApplyResponse, 
 				ConflictCode: ConflictApplyInProgress,
 				DriftedKeys:  []string{},
 				Message:      "a tuning application for this idempotency key is already in progress",
+			}
+		default:
+			return PrepareApplyResponse{}, &ConflictError{
+				ConflictCode: ConflictConfigDrifted,
+				DriftedKeys:  []string{},
+				Message:      fmt.Sprintf("idempotency_key %q was already used by terminal snapshot %s (status=%s); generate a new idempotency_key to retry", req.IdempotencyKey, existing.Snapshot.SnapshotID, existing.Snapshot.Status),
 			}
 		}
 	}
@@ -249,6 +260,8 @@ func (e *Executor) PrepareApply(req PrepareApplyRequest) (PrepareApplyResponse, 
 		BeforeStateJSON:       string(beforeJSON),
 		DiffSteps:             allSteps,
 		AutoRollbackGuard:     guard,
+		UpdatedAtMs:           nowMs,
+		LeaseExpiresAtMs:      nowMs + int64(defaultSagaLeaseTTL/time.Millisecond),
 	}
 	if err := e.store.CreateSnapshot(rec); err != nil {
 		return PrepareApplyResponse{}, err
@@ -297,7 +310,10 @@ func (e *Executor) ApplyDaemon(ctx context.Context, req ApplyDaemonRequest) (App
 		beforeEnv.Daemon = map[string]string{}
 	}
 
+	nowMs := e.now().UnixMilli()
 	rec.Snapshot.Status = SnapshotStatusApplying
+	rec.UpdatedAtMs = nowMs
+	rec.LeaseExpiresAtMs = nowMs + int64(defaultSagaLeaseTTL/time.Millisecond)
 	if err := e.store.UpdateSnapshot(rec); err != nil {
 		return ApplyDaemonResponse{}, err
 	}
@@ -329,6 +345,9 @@ func (e *Executor) ApplyDaemon(ctx context.Context, req ApplyDaemonRequest) (App
 		daemonAfter[st.KnobKey] = st.AfterValue
 		appliedKeys = append(appliedKeys, st.KnobKey)
 		completedIdx = append(completedIdx, i)
+		stepNow := e.now().UnixMilli()
+		rec.UpdatedAtMs = stepNow
+		rec.LeaseExpiresAtMs = stepNow + int64(defaultSagaLeaseTTL/time.Millisecond)
 		_ = e.store.UpdateSnapshot(rec)
 	}
 
@@ -353,6 +372,9 @@ func (e *Executor) ApplyDaemon(ctx context.Context, req ApplyDaemonRequest) (App
 	afterEnv := snapshotStateEnvelope{Daemon: daemonAfter}
 	afterRaw, _ := json.Marshal(afterEnv)
 	rec.AfterStateJSON = string(afterRaw)
+	finNow := e.now().UnixMilli()
+	rec.UpdatedAtMs = finNow
+	rec.LeaseExpiresAtMs = finNow + int64(defaultSagaLeaseTTL/time.Millisecond)
 	if err := e.store.UpdateSnapshot(rec); err != nil {
 		return ApplyDaemonResponse{}, err
 	}
@@ -399,7 +421,40 @@ func (e *Executor) FinalizeSnapshot(ctx context.Context, req FinalizeSnapshotReq
 		return FinalizeSnapshotResponse{}, &ControlError{Code: "LOCAL_HEALTH_NOT_FOUND", Message: "tuning snapshot not found"}
 	}
 
-	if req.Outcome == "failed_compensate" {
+	switch req.Outcome {
+	case "inspect":
+		var verPtr *Verification
+		if vRec, vOK, vErr := e.store.GetVerificationBySnapshot(rec.Snapshot.SnapshotID); vErr == nil && vOK {
+			v := vRec.Verification
+			verPtr = &v
+		}
+		return FinalizeSnapshotResponse{
+			Snapshot:              normalizeSnapshot(rec.Snapshot),
+			Verification:          verPtr,
+			CompensatedDaemonKeys: []string{},
+		}, nil
+
+	case "failed_compensate":
+		if rec.Snapshot.Status == SnapshotStatusRolledBackOnError {
+			return FinalizeSnapshotResponse{
+				Snapshot:              normalizeSnapshot(rec.Snapshot),
+				CompensatedDaemonKeys: []string{},
+			}, nil
+		}
+		if rec.Snapshot.Status == SnapshotStatusApplied {
+			return FinalizeSnapshotResponse{}, &ConflictError{
+				ConflictCode: ConflictAlreadyApplied,
+				DriftedKeys:  []string{},
+				Message:      fmt.Sprintf("snapshot %s is already applied and cannot be compensated via failed_compensate", rec.Snapshot.SnapshotID),
+			}
+		}
+		if rec.Snapshot.Status != SnapshotStatusPendingApply && rec.Snapshot.Status != SnapshotStatusApplying {
+			return FinalizeSnapshotResponse{}, &ConflictError{
+				ConflictCode: ConflictConfigDrifted,
+				DriftedKeys:  []string{},
+				Message:      fmt.Sprintf("cannot compensate snapshot %s from status %s", rec.Snapshot.SnapshotID, rec.Snapshot.Status),
+			}
+		}
 		var beforeEnv snapshotStateEnvelope
 		_ = json.Unmarshal([]byte(rec.BeforeStateJSON), &beforeEnv)
 		var completedIdx []int
@@ -413,10 +468,30 @@ func (e *Executor) FinalizeSnapshot(ctx context.Context, req FinalizeSnapshotReq
 			Snapshot:              normalizeSnapshot(rec.Snapshot),
 			CompensatedDaemonKeys: nonNilStrings(compensated),
 		}, nil
-	}
 
-	if req.Outcome != "succeeded" {
-		return FinalizeSnapshotResponse{}, &ControlError{Code: "LOCAL_HEALTH_INVALID", Message: "outcome must be succeeded or failed_compensate"}
+	case "succeeded":
+		if rec.Snapshot.Status == SnapshotStatusApplied {
+			var verPtr *Verification
+			if vRec, vOK, vErr := e.store.GetVerificationBySnapshot(rec.Snapshot.SnapshotID); vErr == nil && vOK {
+				v := vRec.Verification
+				verPtr = &v
+			}
+			return FinalizeSnapshotResponse{
+				Snapshot:              normalizeSnapshot(rec.Snapshot),
+				Verification:          verPtr,
+				CompensatedDaemonKeys: []string{},
+			}, nil
+		}
+		if rec.Snapshot.Status != SnapshotStatusPendingApply && rec.Snapshot.Status != SnapshotStatusApplying {
+			return FinalizeSnapshotResponse{}, &ConflictError{
+				ConflictCode: ConflictConfigDrifted,
+				DriftedKeys:  []string{},
+				Message:      fmt.Sprintf("cannot finalize snapshot %s as succeeded from status %s", rec.Snapshot.SnapshotID, rec.Snapshot.Status),
+			}
+		}
+
+	default:
+		return FinalizeSnapshotResponse{}, &ControlError{Code: "LOCAL_HEALTH_INVALID", Message: "outcome must be succeeded, failed_compensate, or inspect"}
 	}
 
 	var afterEnv snapshotStateEnvelope
@@ -440,6 +515,8 @@ func (e *Executor) FinalizeSnapshot(ctx context.Context, req FinalizeSnapshotReq
 	rec.Snapshot.Status = SnapshotStatusApplied
 	rec.Snapshot.AppliedAtMs = &nowMs
 	rec.Snapshot.CanRollback = true
+	rec.UpdatedAtMs = nowMs
+	rec.LeaseExpiresAtMs = 0
 	if err := e.store.UpdateSnapshot(rec); err != nil {
 		return FinalizeSnapshotResponse{}, err
 	}
@@ -506,6 +583,17 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 	}
 
 	switch req.Phase {
+	case "inspect":
+		return RollbackDaemonResponse{
+			AlreadyRolledBack:  rec.Snapshot.Status == SnapshotStatusRolledBack,
+			Snapshot:           normalizeSnapshot(rec.Snapshot),
+			TeamHubBeforeState: beforeEnv.TeamHub,
+			RestoredDaemonKeys: []string{},
+			SkippedDaemonKeys:  []string{},
+			RestoredKeys:       []string{},
+			SkippedKeys:        []string{},
+		}, nil
+
 	case "", "prepare_and_apply_daemon":
 		if rec.Snapshot.Status == SnapshotStatusRolledBack {
 			return RollbackDaemonResponse{
@@ -518,14 +606,16 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 				SkippedKeys:        []string{},
 			}, nil
 		}
+		nowMs := e.now().UnixMilli()
 		if rec.Snapshot.Status == SnapshotStatusRollingBack {
-			return RollbackDaemonResponse{}, &ConflictError{
-				ConflictCode: ConflictRollbackInProgress,
-				DriftedKeys:  []string{},
-				Message:      "rollback is already in progress for this snapshot",
+			if nowMs < effectiveLeaseExpiryMs(rec) {
+				return RollbackDaemonResponse{}, &ConflictError{
+					ConflictCode: ConflictRollbackInProgress,
+					DriftedKeys:  []string{},
+					Message:      "rollback is already in progress for this snapshot",
+				}
 			}
-		}
-		if rec.Snapshot.Status != SnapshotStatusApplied {
+		} else if rec.Snapshot.Status != SnapshotStatusApplied && rec.Snapshot.Status != SnapshotStatusFailedNeedsReconcile {
 			return RollbackDaemonResponse{}, &ControlError{
 				Code:    "LOCAL_HEALTH_INVALID",
 				Message: fmt.Sprintf("snapshot %s cannot be rolled back from status %s", rec.Snapshot.SnapshotID, rec.Snapshot.Status),
@@ -538,7 +628,7 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 		}
 		var drifted []string
 		for _, st := range rec.DiffSteps {
-			if st.Layer != LayerDaemon {
+			if st.Layer != LayerDaemon || st.Status == "rolled_back" || st.Status == "skipped_drifted" {
 				continue
 			}
 			expectedAfter := afterEnv.Daemon[st.KnobKey]
@@ -564,6 +654,8 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 		}
 
 		rec.Snapshot.Status = SnapshotStatusRollingBack
+		rec.UpdatedAtMs = nowMs
+		rec.LeaseExpiresAtMs = nowMs + int64(defaultSagaLeaseTTL/time.Millisecond)
 		if err := e.store.UpdateSnapshot(rec); err != nil {
 			return RollbackDaemonResponse{}, err
 		}
@@ -573,6 +665,13 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 		for i := len(rec.DiffSteps) - 1; i >= 0; i-- {
 			st := &rec.DiffSteps[i]
 			if st.Layer != LayerDaemon {
+				continue
+			}
+			if st.Status == "rolled_back" {
+				continue
+			}
+			if st.Status == "skipped_drifted" && !req.Force {
+				skipped = append(skipped, st.KnobKey)
 				continue
 			}
 			if !req.Force && req.SkipDriftedKeys && slices.Contains(drifted, st.KnobKey) {
@@ -586,6 +685,15 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 			}
 			if e.applier != nil {
 				if err := e.applier.RestoreKnob(ctx, st.KnobKey, st.TargetID, beforeVal); err != nil {
+					failNow := e.now().UnixMilli()
+					rec.Snapshot.Status = SnapshotStatusFailedNeedsReconcile
+					rec.Snapshot.ErrorDetail = ptrString(fmt.Sprintf("restore knob %s: %v", st.KnobKey, err))
+					rec.UpdatedAtMs = failNow
+					rec.LeaseExpiresAtMs = 0
+					_ = e.store.UpdateSnapshot(rec)
+					if len(restored) > 0 {
+						_, _ = e.store.IncrementDaemonConfigGen()
+					}
 					return RollbackDaemonResponse{}, fmt.Errorf("restore knob %s: %w", st.KnobKey, err)
 				}
 			}
@@ -593,6 +701,9 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 			st.Status = "rolled_back"
 			restored = append(restored, st.KnobKey)
 		}
+		doneNow := e.now().UnixMilli()
+		rec.UpdatedAtMs = doneNow
+		rec.LeaseExpiresAtMs = doneNow + int64(defaultSagaLeaseTTL/time.Millisecond)
 		if err := e.store.UpdateSnapshot(rec); err != nil {
 			return RollbackDaemonResponse{}, err
 		}
@@ -610,56 +721,39 @@ func (e *Executor) RollbackDaemon(ctx context.Context, req RollbackDaemonRequest
 		}, nil
 
 	case "finalize":
+		if rec.Snapshot.Status == SnapshotStatusRolledBack {
+			restoredKeys, skippedKeys := summarizeRollbackStepKeys(rec.DiffSteps, req)
+			return RollbackDaemonResponse{
+				AlreadyRolledBack:  true,
+				Snapshot:           normalizeSnapshot(rec.Snapshot),
+				RestoredDaemonKeys: []string{},
+				SkippedDaemonKeys:  []string{},
+				RestoredKeys:       nonNilStrings(restoredKeys),
+				SkippedKeys:        nonNilStrings(skippedKeys),
+			}, nil
+		}
+		if rec.Snapshot.Status != SnapshotStatusRollingBack {
+			return RollbackDaemonResponse{}, &ConflictError{
+				ConflictCode: ConflictRollbackInProgress,
+				DriftedKeys:  []string{},
+				Message:      fmt.Sprintf("cannot finalize rollback for snapshot %s from status %s (expected rolling_back)", rec.Snapshot.SnapshotID, rec.Snapshot.Status),
+			}
+		}
 		nowMs := e.now().UnixMilli()
 		reason := nonEmpty(req.Reason, "user_manual")
 		rec.Snapshot.Status = SnapshotStatusRolledBack
 		rec.Snapshot.RolledBackAtMs = &nowMs
 		rec.Snapshot.RollbackReason = &reason
 		rec.Snapshot.CanRollback = false
+		rec.UpdatedAtMs = nowMs
+		rec.LeaseExpiresAtMs = 0
 		if err := e.store.UpdateSnapshot(rec); err != nil {
 			return RollbackDaemonResponse{}, err
 		}
 
-		if vRec, vOK, vErr := e.store.GetVerificationBySnapshot(rec.Snapshot.SnapshotID); vErr == nil && vOK {
-			vRec.Verification.Verdict = VerdictRolledBack
-			vRec.Verification.RollbackRecommended = false
-			vRec.Verification.EvaluatedAtMs = &nowMs
-			vRec.Verification.UpdatedAtMs = nowMs
-			if reason == "auto_rollback_guard" {
-				vRec.Verification.AutoRollbackTriggered = true
-			}
-			_ = e.store.UpsertVerification(vRec)
-		}
+		e.settleRolledBackVerificationAndCooldownLocked(rec, nowMs, reason)
 
-		// Persist 30-day post-rollback anti-nag cooldown for every rolled-back finding.
-		if storedRep, found, repErr := e.store.GetReport(rec.Snapshot.ReportID); repErr == nil && found {
-			var matched []Finding
-			for _, f := range append(append([]Finding(nil), storedRep.Report.Findings...), storedRep.Report.SecondaryFindings...) {
-				if slices.Contains(rec.Snapshot.FindingIDs, f.FindingID) {
-					matched = append(matched, f)
-				}
-			}
-			_ = RecordRollbackCooldown(e.store, nowMs, matched)
-		}
-
-		restoredKeys := []string{}
-		skippedKeys := []string{}
-		for _, st := range rec.DiffSteps {
-			switch st.Layer {
-			case LayerDaemon:
-				if st.Status == "skipped_drifted" {
-					skippedKeys = append(skippedKeys, st.KnobKey)
-				} else {
-					restoredKeys = append(restoredKeys, st.KnobKey)
-				}
-			default:
-				if !req.Force && req.SkipDriftedKeys && slices.Contains(req.TeamHubDriftedKeys, st.KnobKey) {
-					skippedKeys = append(skippedKeys, st.KnobKey)
-				} else {
-					restoredKeys = append(restoredKeys, st.KnobKey)
-				}
-			}
-		}
+		restoredKeys, skippedKeys := summarizeRollbackStepKeys(rec.DiffSteps, req)
 		return RollbackDaemonResponse{
 			Snapshot:           normalizeSnapshot(rec.Snapshot),
 			RestoredDaemonKeys: []string{},
@@ -707,7 +801,8 @@ func (e *Executor) ExecuteLocalApply(ctx context.Context, req PrepareApplyReques
 }
 
 // RecoverUnfinishedOnStartup scans for pending_apply, applying, or rolling_back
-// snapshots left behind by a previous Daemon crash and safely rolls them back.
+// snapshots left behind by a previous Daemon crash and safely converges them
+// without overwriting skipped_drifted steps or decrementing daemon_config_gen.
 func (e *Executor) RecoverUnfinishedOnStartup(ctx context.Context) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -718,31 +813,169 @@ func (e *Executor) RecoverUnfinishedOnStartup(ctx context.Context) (int, error) 
 	}
 	recovered := 0
 	for i := range unfinished {
-		rec := unfinished[i]
-		var beforeEnv snapshotStateEnvelope
-		_ = json.Unmarshal([]byte(rec.BeforeStateJSON), &beforeEnv)
-		var daemonIdx []int
-		hasDoneTeamHub := false
-		for idx, st := range rec.DiffSteps {
-			if st.Layer == LayerDaemon && (st.Status == "done" || rec.Snapshot.Status == SnapshotStatusRollingBack) {
-				daemonIdx = append(daemonIdx, idx)
-			}
-			if st.Layer == LayerTeamHub && st.Status == "done" {
-				hasDoneTeamHub = true
-			}
-		}
-		e.compensateDaemonStepsLocked(ctx, &rec, beforeEnv.Daemon, daemonIdx, "recovered unfinished snapshot after daemon restart")
-		if hasDoneTeamHub {
-			rec.Snapshot.Status = SnapshotStatusFailedNeedsReconcile
-			_ = e.store.UpdateSnapshot(rec)
-		}
+		e.recoverUnfinishedSnapshotLocked(ctx, unfinished[i], "recovered unfinished snapshot after daemon restart")
 		recovered++
 	}
 	return recovered, nil
 }
 
+func effectiveLeaseExpiryMs(rec SnapshotRecord) int64 {
+	if rec.LeaseExpiresAtMs > 0 {
+		return rec.LeaseExpiresAtMs
+	}
+	base := max(rec.UpdatedAtMs, rec.Snapshot.CreatedAtMs)
+	return base + int64(defaultSagaLeaseTTL/time.Millisecond)
+}
+
+func (e *Executor) reapExpiredInFlightLocked(ctx context.Context, computerID string) {
+	unfinished, err := e.store.ListUnfinishedSnapshots()
+	if err != nil {
+		return
+	}
+	nowMs := e.now().UnixMilli()
+	for i := range unfinished {
+		u := unfinished[i]
+		if computerID != "" && u.Snapshot.ComputerID != computerID {
+			continue
+		}
+		if nowMs >= effectiveLeaseExpiryMs(u) {
+			e.recoverUnfinishedSnapshotLocked(ctx, u, "saga lease expired")
+		}
+	}
+}
+
+func (e *Executor) recoverUnfinishedSnapshotLocked(ctx context.Context, rec SnapshotRecord, detail string) {
+	var beforeEnv snapshotStateEnvelope
+	_ = json.Unmarshal([]byte(rec.BeforeStateJSON), &beforeEnv)
+	nowMs := e.now().UnixMilli()
+
+	if rec.Snapshot.Status == SnapshotStatusRollingBack {
+		var daemonIdx []int
+		hasTeamHubStep := false
+		for idx, st := range rec.DiffSteps {
+			if st.Layer == LayerTeamHub {
+				hasTeamHubStep = true
+				continue
+			}
+			if st.Layer == LayerDaemon && st.Status != "skipped_drifted" && st.Status != "rolled_back" {
+				daemonIdx = append(daemonIdx, idx)
+			}
+		}
+		restoredAny := false
+		var restoreErr error
+		for i := len(daemonIdx) - 1; i >= 0; i-- {
+			st := &rec.DiffSteps[daemonIdx[i]]
+			beforeVal := beforeEnv.Daemon[st.KnobKey]
+			if beforeVal == "" {
+				beforeVal = st.BeforeValue
+			}
+			if e.applier != nil {
+				if err := e.applier.RestoreKnob(ctx, st.KnobKey, st.TargetID, beforeVal); err != nil {
+					restoreErr = err
+					break
+				}
+			}
+			e.restoreOverrideLocked(st.KnobKey, beforeVal)
+			st.Status = "rolled_back"
+			restoredAny = true
+		}
+		if restoredAny {
+			_, _ = e.store.IncrementDaemonConfigGen()
+		}
+		rec.UpdatedAtMs = nowMs
+		rec.LeaseExpiresAtMs = 0
+		if restoreErr != nil {
+			rec.Snapshot.Status = SnapshotStatusFailedNeedsReconcile
+			rec.Snapshot.ErrorDetail = ptrString(fmt.Sprintf("%s: %v", detail, restoreErr))
+			rec.Snapshot.CanRollback = true
+			_ = e.store.UpdateSnapshot(rec)
+			return
+		}
+		if hasTeamHubStep {
+			rec.Snapshot.Status = SnapshotStatusFailedNeedsReconcile
+			rec.Snapshot.ErrorDetail = ptrString(detail + ": teamhub rollback requires reconciliation")
+			rec.Snapshot.CanRollback = true
+			_ = e.store.UpdateSnapshot(rec)
+			return
+		}
+		reason := "rollback_recovered"
+		rec.Snapshot.Status = SnapshotStatusRolledBack
+		rec.Snapshot.RolledBackAtMs = &nowMs
+		rec.Snapshot.RollbackReason = &reason
+		rec.Snapshot.ErrorDetail = ptrString(detail)
+		rec.Snapshot.CanRollback = false
+		_ = e.store.UpdateSnapshot(rec)
+		e.settleRolledBackVerificationAndCooldownLocked(rec, nowMs, reason)
+		return
+	}
+
+	// pending_apply or applying: compensate only completed Daemon steps.
+	var daemonIdx []int
+	hasDoneTeamHub := false
+	for idx, st := range rec.DiffSteps {
+		if st.Layer == LayerDaemon && st.Status == "done" {
+			daemonIdx = append(daemonIdx, idx)
+		}
+		if st.Layer == LayerTeamHub && st.Status == "done" {
+			hasDoneTeamHub = true
+		}
+	}
+	e.compensateDaemonStepsLocked(ctx, &rec, beforeEnv.Daemon, daemonIdx, detail)
+	if hasDoneTeamHub {
+		rec.Snapshot.Status = SnapshotStatusFailedNeedsReconcile
+		rec.UpdatedAtMs = e.now().UnixMilli()
+		rec.LeaseExpiresAtMs = 0
+		_ = e.store.UpdateSnapshot(rec)
+	}
+}
+
+func (e *Executor) settleRolledBackVerificationAndCooldownLocked(rec SnapshotRecord, nowMs int64, reason string) {
+	if vRec, vOK, vErr := e.store.GetVerificationBySnapshot(rec.Snapshot.SnapshotID); vErr == nil && vOK {
+		vRec.Verification.Verdict = VerdictRolledBack
+		vRec.Verification.RollbackRecommended = false
+		vRec.Verification.EvaluatedAtMs = &nowMs
+		vRec.Verification.UpdatedAtMs = nowMs
+		if reason == "auto_rollback_guard" {
+			vRec.Verification.AutoRollbackTriggered = true
+		}
+		_ = e.store.UpsertVerification(vRec)
+	}
+	if storedRep, found, repErr := e.store.GetReport(rec.Snapshot.ReportID); repErr == nil && found {
+		var matched []Finding
+		for _, f := range append(append([]Finding(nil), storedRep.Report.Findings...), storedRep.Report.SecondaryFindings...) {
+			if slices.Contains(rec.Snapshot.FindingIDs, f.FindingID) {
+				matched = append(matched, f)
+			}
+		}
+		_ = RecordRollbackCooldown(e.store, nowMs, matched)
+	}
+}
+
+func summarizeRollbackStepKeys(steps []MutationStep, req RollbackDaemonRequest) (restoredKeys, skippedKeys []string) {
+	restoredKeys = []string{}
+	skippedKeys = []string{}
+	for _, st := range steps {
+		switch st.Layer {
+		case LayerDaemon:
+			if st.Status == "skipped_drifted" {
+				skippedKeys = append(skippedKeys, st.KnobKey)
+			} else {
+				restoredKeys = append(restoredKeys, st.KnobKey)
+			}
+		default:
+			if !req.Force && req.SkipDriftedKeys && slices.Contains(req.TeamHubDriftedKeys, st.KnobKey) {
+				skippedKeys = append(skippedKeys, st.KnobKey)
+			} else {
+				restoredKeys = append(restoredKeys, st.KnobKey)
+			}
+		}
+	}
+	return restoredKeys, skippedKeys
+}
+
 func (e *Executor) compensateDaemonStepsLocked(ctx context.Context, rec *SnapshotRecord, daemonBefore map[string]string, completedIdx []int, detail string) []string {
 	compensated := []string{}
+	var restoreErr error
 	for i := len(completedIdx) - 1; i >= 0; i-- {
 		st := &rec.DiffSteps[completedIdx[i]]
 		beforeVal := daemonBefore[st.KnobKey]
@@ -750,34 +983,35 @@ func (e *Executor) compensateDaemonStepsLocked(ctx context.Context, rec *Snapsho
 			beforeVal = st.BeforeValue
 		}
 		if e.applier != nil {
-			_ = e.applier.RestoreKnob(ctx, st.KnobKey, st.TargetID, beforeVal)
+			if err := e.applier.RestoreKnob(ctx, st.KnobKey, st.TargetID, beforeVal); err != nil && restoreErr == nil {
+				restoreErr = err
+				continue
+			}
 		}
 		e.restoreOverrideLocked(st.KnobKey, beforeVal)
 		st.Status = "compensated"
 		compensated = append(compensated, st.KnobKey)
 	}
-	// Restore daemon_config_gen to exact pre-apply generation on apply failure compensation.
-	if rec.DaemonConfigGenBefore > 0 {
-		e.restoreDaemonConfigGenLocked(rec.DaemonConfigGenBefore)
+	// Never decrement daemon_config_gen; keep optimistic-lock generations strictly monotonic.
+	if len(compensated) > 0 {
+		_, _ = e.store.IncrementDaemonConfigGen()
 	}
 	nowMs := e.now().UnixMilli()
 	reason := "apply_partial_failure"
-	rec.Snapshot.Status = SnapshotStatusRolledBackOnError
+	if restoreErr != nil {
+		rec.Snapshot.Status = SnapshotStatusFailedNeedsReconcile
+		rec.Snapshot.ErrorDetail = ptrString(fmt.Sprintf("%s (compensation failed: %v)", detail, restoreErr))
+	} else {
+		rec.Snapshot.Status = SnapshotStatusRolledBackOnError
+		rec.Snapshot.ErrorDetail = ptrString(detail)
+	}
 	rec.Snapshot.RolledBackAtMs = &nowMs
 	rec.Snapshot.RollbackReason = &reason
-	rec.Snapshot.ErrorDetail = ptrString(detail)
 	rec.Snapshot.CanRollback = false
+	rec.UpdatedAtMs = nowMs
+	rec.LeaseExpiresAtMs = 0
 	_ = e.store.UpdateSnapshot(*rec)
 	return compensated
-}
-
-func (e *Executor) restoreDaemonConfigGenLocked(targetGen int64) {
-	if e.store == nil {
-		return
-	}
-	e.store.mu.Lock()
-	defer e.store.mu.Unlock()
-	_, _ = e.store.db.Exec(`UPDATE health_policy SET daemon_config_gen = ?, updated_at_ms = ? WHERE id = 1`, targetGen, e.now().UnixMilli())
 }
 
 func (e *Executor) restoreOverrideLocked(knobKey, beforeVal string) {

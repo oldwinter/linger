@@ -173,8 +173,9 @@ export function LocalModelCheckupStrip({
     (item) => !item.applied,
   );
   const firstExternalCommand = externalMode
-    ? findings.flatMap((finding) => buildExternalEngineCommands(finding))[0]
-        ?.command
+    ? findings
+        .flatMap((finding) => buildExternalEngineCommands(finding))
+        .find((item) => item.kind === "shell_command")?.command
     : undefined;
   const isRegressed =
     data.status === "regressed" ||
@@ -208,13 +209,6 @@ export function LocalModelCheckupStrip({
           data-checkup-state="external_readonly"
         >
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-xs">
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                hasCommands ? "bg-telemetry-warn" : "bg-telemetry-ok",
-              )}
-            />
             <StatusPill tone="info">
               {t(m.externalEngineReadOnlyBadge)}
             </StatusPill>
@@ -261,7 +255,7 @@ export function LocalModelCheckupStrip({
                 ariaLabel={t(m.stripCollectingProgress, { current, target })}
                 remainingSeconds={current}
                 size={20}
-                tone="default"
+                tone="progress"
                 totalSeconds={target}
               />
               <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -379,10 +373,6 @@ export function LocalModelCheckupStrip({
           data-checkup-state={isRegressed ? "regressed" : "critical"}
         >
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-xs">
-            <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full bg-telemetry-bad"
-            />
             <StatusPill tone="danger">
               {isRegressed ? t(m.statusRegressed) : t(m.statusCritical)}
             </StatusPill>
@@ -446,10 +436,6 @@ export function LocalModelCheckupStrip({
         data-checkup-state="advisory"
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-xs">
-          <span
-            aria-hidden="true"
-            className="size-1.5 shrink-0 rounded-full bg-telemetry-warn"
-          />
           <StatusPill tone="warning">{t(m.statusAdvisory)}</StatusPill>
           <span className="min-w-0 font-medium text-foreground">
             {advisoryHeadline}

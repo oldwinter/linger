@@ -312,16 +312,9 @@ func evalR01OOMStepdown(in EvalInput) (plannedFinding, bool) {
 		targetReserve, targetKeep := tightenedCompactionThresholds(model.ContextTokens)
 		beforeComp := formatCompactionValue(in.Host.PiCompactionReserve, in.Host.PiCompactionKeepRecent)
 		afterComp := formatCompactionValue(targetReserve, targetKeep)
-		kComp := KnobPiCompactionPrefix + model.ModelID
-		diffs = append(diffs, ParamDiff{
-			KnobKey: kComp, Layer: LayerDaemon, TargetID: ptrString(model.ModelID),
-			BeforeValue: beforeComp, AfterValue: afterComp,
-		})
-		steps = append(steps, MutationStep{
-			KnobKey: kComp, Layer: LayerDaemon, TargetID: model.ModelID,
-			BeforeValue: beforeComp, AfterValue: afterComp,
-			Payload: map[string]any{"model_id": model.ModelID, "reserve_tokens": targetReserve, "keep_recent_tokens": targetKeep},
-		})
+		compDiff, compStep := buildPiCompactionChange(model.ModelID, beforeComp, afterComp, targetReserve, targetKeep)
+		diffs = append(diffs, compDiff)
+		steps = append(steps, compStep)
 		if isManagedOMLX(in.EngineKind) && in.Host.OMLXMaxContextTokens > 16384 {
 			nextCtx := max(uint64(8192), in.Host.OMLXMaxContextTokens/2)
 			diffs = append(diffs, ParamDiff{
@@ -510,6 +503,7 @@ func evalR03QueueContention(in EvalInput, minTurns int) (plannedFinding, bool) {
 			Engine:    in.EngineKind,
 			LabelCode: "local_health.manual.set_parallel_1",
 			Command:   "export OLLAMA_NUM_PARALLEL=1",
+			Kind:      ManualCommandKindShell,
 		}}
 	} else {
 		if in.ActiveModel.Concurrency > 1 {
@@ -609,6 +603,7 @@ func evalR04KVCacheThrash(in EvalInput) (plannedFinding, bool) {
 			Engine:    in.EngineKind,
 			LabelCode: "local_health.manual.enable_kv_quant",
 			Command:   "export OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0",
+			Kind:      ManualCommandKindShell,
 		}}
 	} else {
 		reserve, keep := tightenedCompactionThresholds(in.ActiveModel.ContextTokens)
@@ -737,7 +732,8 @@ func evalR05DecodeTooSlow(in EvalInput, minTurns int) (plannedFinding, bool) {
 		manuals = []ManualCommand{{
 			Engine:    in.EngineKind,
 			LabelCode: "local_health.manual.download_lighter_variant",
-			Command:   fmt.Sprintf("Download %s (%s) in Local Models", lighterCatalog.ModelID, lighterCatalog.Quant),
+			Command:   lighterCatalog.ModelID,
+			Kind:      ManualCommandKindUIInstruction,
 		}}
 	default:
 		actionKind = ActionKindManualGuide
@@ -752,7 +748,8 @@ func evalR05DecodeTooSlow(in EvalInput, minTurns int) (plannedFinding, bool) {
 		manuals = []ManualCommand{{
 			Engine:    in.EngineKind,
 			LabelCode: "local_health.manual.choose_lighter_quant",
-			Command:   "Switch to a Q4_K_M or smaller parameter variant for faster local decode speed",
+			Command:   "Q4_K_M",
+			Kind:      ManualCommandKindUIInstruction,
 		}}
 	}
 
@@ -938,4 +935,16 @@ func evalR06ReasoningBloat(in EvalInput) (plannedFinding, bool) {
 		steps:         steps,
 		primaryMetric: ratio,
 	}, true
+}
+
+func buildPiCompactionChange(modelID, beforeComp, afterComp string, targetReserve, targetKeep int) (ParamDiff, MutationStep) {
+	kComp := KnobPiCompactionPrefix + modelID
+	return ParamDiff{
+			KnobKey: kComp, Layer: LayerDaemon, TargetID: ptrString(modelID),
+			BeforeValue: beforeComp, AfterValue: afterComp,
+		}, MutationStep{
+			KnobKey: kComp, Layer: LayerDaemon, TargetID: modelID,
+			BeforeValue: beforeComp, AfterValue: afterComp,
+			Payload: map[string]any{"model_id": modelID, "reserve_tokens": targetReserve, "keep_recent_tokens": targetKeep},
+		}
 }

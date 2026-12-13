@@ -47,6 +47,7 @@ import dev.oldwinter.lingerx.core.LocalHealthConflictCode
 import dev.oldwinter.lingerx.core.LocalHealthConflictDto
 import dev.oldwinter.lingerx.core.LocalHealthDismissVerb
 import dev.oldwinter.lingerx.core.LocalHealthFindingDto
+import dev.oldwinter.lingerx.core.LocalHealthManualCommandDto
 import dev.oldwinter.lingerx.core.LocalHealthMetricDeltaDto
 import dev.oldwinter.lingerx.core.LocalHealthOverviewDto
 import dev.oldwinter.lingerx.core.LocalHealthParamDiffDto
@@ -54,7 +55,6 @@ import dev.oldwinter.lingerx.core.LocalHealthProjection
 import dev.oldwinter.lingerx.core.LocalHealthRollbackDriftDialogState
 import dev.oldwinter.lingerx.core.LocalHealthTuningSnapshotDto
 import dev.oldwinter.lingerx.core.LocalHealthVerificationDto
-import dev.oldwinter.lingerx.core.formatHealthParam
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
@@ -171,7 +171,7 @@ internal fun LocalModelCheckupExpertView(
             label = stringResource(if (runBusy) R.string.local_health_running else R.string.local_health_run_now),
             loading = runBusy || loading,
             enabled = caps.canRunCheckup && !runBusy,
-            onClick = { onRunCheckup(!overview.samplingProgress.ready) },
+            onClick = { onRunCheckup(true) },
         )
     }
 
@@ -427,8 +427,9 @@ private fun ExpertFindingCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 finding.evidenceMetrics.forEach { metric ->
-                    val formatted = String.format(Locale.US, "%.1f%s", metric.value, metric.unit)
-                    TownBadge(label = "${metric.key}: $formatted")
+                    val label = healthMetricLabel(metric.key)
+                    val formatted = LocalHealthProjection.formatMetricValue(metric.value, metric.unit)
+                    TownBadge(label = "$label: $formatted")
                 }
             }
         }
@@ -476,7 +477,7 @@ private fun ExpertFindingCard(
                     color = colors.successText,
                 )
                 Text(
-                    text = formatCodeSummary(finding.benefitCode, finding.benefitParams),
+                    text = benefitLabel(finding.benefitCode),
                     style = TownTheme.typography.meta.tabular(),
                     color = colors.inkSecondary,
                 )
@@ -495,46 +496,67 @@ private fun ExpertFindingCard(
                     color = colors.warnText,
                 )
                 Text(
-                    text = formatCodeSummary(finding.costCode, finding.costParams),
+                    text = costLabel(finding.costCode),
                     style = TownTheme.typography.meta.tabular(),
                     color = colors.inkSecondary,
                 )
             }
         }
 
-        // Read-only external engine manual commands
+        // Read-only external engine manual commands or localized UI instructions
         if (finding.manualCommands.isNotEmpty()) {
+            val hasShellCommands = finding.manualCommands.any { !it.isUiInstruction }
             Text(
-                text = stringResource(R.string.local_health_manual_commands_title),
+                text = stringResource(
+                    if (hasShellCommands) {
+                        R.string.local_health_manual_commands_title
+                    } else {
+                        R.string.local_health_manual_guide_title
+                    },
+                ),
                 style = TownTheme.typography.eyebrow,
                 color = colors.inkMuted,
             )
             finding.manualCommands.forEach { cmd ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(TownTheme.shapes.control)
-                        .background(colors.codePlateBg)
-                        .border(0.75.dp, colors.codePlateBorder, TownTheme.shapes.control)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                if (cmd.isUiInstruction) {
                     Text(
-                        text = cmd.command,
-                        style = TownTheme.typography.meta.copy(fontFamily = FontFamily.Monospace),
-                        color = colors.codePlateInk,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
+                        text = manualInstructionText(cmd),
+                        style = TownTheme.typography.meta,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(TownTheme.shapes.control)
+                            .background(colors.muted.copy(alpha = 0.65f))
+                            .border(0.75.dp, colors.borderHairline, TownTheme.shapes.control)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                     )
-                    TownCompactButton(
-                        label = stringResource(R.string.local_health_copy_cmd_btn),
-                        onClick = {
-                            copyTextToClipboard(context, cmd.command)
-                            onCopyCommandToast()
-                        },
-                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(TownTheme.shapes.control)
+                            .background(colors.codePlateBg)
+                            .border(0.75.dp, colors.codePlateBorder, TownTheme.shapes.control)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = cmd.command,
+                            style = TownTheme.typography.meta.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.codePlateInk,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        TownCompactButton(
+                            label = stringResource(R.string.local_health_copy_cmd_btn),
+                            onClick = {
+                                copyTextToClipboard(context, cmd.command)
+                                onCopyCommandToast()
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -556,7 +578,8 @@ private fun ExpertFindingCard(
 @Composable
 private fun ParamDiffBlock(diff: LocalHealthParamDiffDto) {
     val colors = TownTheme.colors
-    val unitSuffix = diff.unit?.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+    val beforeFormatted = LocalHealthProjection.formatDiffValueWithUnit(diff.beforeValue, diff.unit)
+    val afterFormatted = LocalHealthProjection.formatDiffValueWithUnit(diff.afterValue, diff.unit)
     val monoStyle = TownTheme.typography.meta.tabular().copy(fontFamily = FontFamily.Monospace)
     Column(
         modifier = Modifier
@@ -565,7 +588,7 @@ private fun ParamDiffBlock(diff: LocalHealthParamDiffDto) {
             .border(0.75.dp, colors.borderHairline, TownTheme.shapes.control),
     ) {
         Text(
-            text = "- ${diff.knobKey}: ${diff.beforeValue}$unitSuffix",
+            text = "- ${diff.knobKey}: $beforeFormatted",
             style = monoStyle,
             color = colors.diffDel,
             modifier = Modifier
@@ -576,7 +599,7 @@ private fun ParamDiffBlock(diff: LocalHealthParamDiffDto) {
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            text = "+ ${diff.knobKey}: ${diff.afterValue}$unitSuffix",
+            text = "+ ${diff.knobKey}: $afterFormatted",
             style = monoStyle,
             color = colors.diffAdd,
             modifier = Modifier
@@ -779,21 +802,17 @@ private fun VerificationDeltaRow(delta: LocalHealthMetricDeltaDto) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = delta.metricKey,
+            text = healthMetricLabel(delta.metricKey),
             style = TownTheme.typography.meta,
             color = colors.inkSecondary,
             modifier = Modifier.weight(1f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        val beforeStr = LocalHealthProjection.formatMetricValue(delta.beforeValue, delta.unit)
+        val afterStr = LocalHealthProjection.formatMetricValue(delta.afterValue, delta.unit)
         Text(
-            text = String.format(
-                Locale.US,
-                "%.1f -> %.1f %s",
-                delta.beforeValue,
-                delta.afterValue,
-                delta.unit,
-            ).trim(),
+            text = "$beforeStr -> $afterStr",
             style = TownTheme.typography.badge.tabular(),
             color = colors.inkMuted,
         )
@@ -955,12 +974,109 @@ private fun verificationVerdictLabel(ver: LocalHealthVerificationDto): String =
         else -> stringResource(R.string.local_health_verify_inconclusive)
     }
 
-private fun formatCodeSummary(
-    code: String,
-    params: Map<String, kotlinx.serialization.json.JsonElement>,
-): String {
-    val readable = code.replace('_', ' ').trim().ifBlank { "-" }
-    if (params.isEmpty()) return readable
-    val extras = params.entries.joinToString(", ") { (k, v) -> "$k=${v.formatHealthParam()}" }
-    return "$readable ($extras)"
+@Composable
+private fun benefitLabel(code: String): String = when (code.trim().lowercase(Locale.ROOT)) {
+    "local_health.benefit.reduce_oom_stepdowns", "eliminate_oom_stepdown", "free_unified_memory" ->
+        stringResource(R.string.local_health_benefit_reduce_oom_stepdowns)
+    "local_health.benefit.reclaim_shared_memory", "reduce_vram_contention" ->
+        stringResource(R.string.local_health_benefit_reclaim_shared_memory)
+    "local_health.benefit.reduce_foreground_queue_wait", "reduce_queue_wait" ->
+        stringResource(R.string.local_health_benefit_reduce_foreground_queue_wait)
+    "local_health.benefit.improve_kv_prefix_reuse", "improve_kv_hit" ->
+        stringResource(R.string.local_health_benefit_improve_kv_prefix_reuse)
+    "local_health.benefit.faster_decode_speed", "boost_decode_speed" ->
+        stringResource(R.string.local_health_benefit_faster_decode_speed)
+    "local_health.benefit.reduce_reasoning_latency", "trim_reasoning" ->
+        stringResource(R.string.local_health_benefit_reduce_reasoning_latency)
+    "local_health.benefit.reduce_cold_reload_wait", "reduce_cold_loads" ->
+        stringResource(R.string.local_health_benefit_reduce_cold_reload_wait)
+    "local_health.benefit.release_idle_memory", "reclaim_idle_memory" ->
+        stringResource(R.string.local_health_benefit_release_idle_memory)
+    "local_health.benefit.restore_background_tasks", "fix_standby_starvation" ->
+        stringResource(R.string.local_health_benefit_restore_background_tasks)
+    "local_health.benefit.stabilize_inference_engine", "recover_engine_stability" ->
+        stringResource(R.string.local_health_benefit_stabilize_inference_engine)
+    "local_health.benefit.prevent_thermal_throttling", "mitigate_thermal" ->
+        stringResource(R.string.local_health_benefit_prevent_thermal_throttling)
+    "local_health.benefit.higher_model_quality", "upgrade_headroom" ->
+        stringResource(R.string.local_health_benefit_higher_model_quality)
+    else -> stringResource(R.string.local_health_benefit_generic)
+}
+
+@Composable
+private fun costLabel(code: String): String = when (code.trim().lowercase(Locale.ROOT)) {
+    "local_health.cost.lower_parallelism_or_context", "shorter_context_window", "lower_concurrency" ->
+        stringResource(R.string.local_health_cost_lower_parallelism_or_context)
+    "local_health.cost.close_heavy_apps_or_shorter_ttl" ->
+        stringResource(R.string.local_health_cost_close_heavy_apps_or_shorter_ttl)
+    "local_health.cost.background_staggered" ->
+        stringResource(R.string.local_health_cost_background_staggered)
+    "local_health.cost.earlier_soft_compaction", "slight_context_precision", "minor_long_ctx_precision" ->
+        stringResource(R.string.local_health_cost_earlier_soft_compaction)
+    "local_health.cost.lighter_model_precision" ->
+        stringResource(R.string.local_health_cost_lighter_model_precision)
+    "local_health.cost.shorter_chain_of_thought", "lighter_reasoning_default" ->
+        stringResource(R.string.local_health_cost_shorter_chain_of_thought)
+    "local_health.cost.longer_idle_memory_hold", "longer_idle_retention" ->
+        stringResource(R.string.local_health_cost_longer_idle_memory_hold)
+    "local_health.cost.occasional_cold_reload", "faster_idle_unload" ->
+        stringResource(R.string.local_health_cost_occasional_cold_reload)
+    "local_health.cost.wake_or_reroute_background" ->
+        stringResource(R.string.local_health_cost_wake_or_reroute_background)
+    "local_health.cost.single_slot_or_restart", "engine_reload_required" ->
+        stringResource(R.string.local_health_cost_single_slot_or_restart)
+    "local_health.cost.longer_cooldown_between_jobs" ->
+        stringResource(R.string.local_health_cost_longer_cooldown_between_jobs)
+    "local_health.cost.larger_model_footprint", "more_memory_used" ->
+        stringResource(R.string.local_health_cost_larger_model_footprint)
+    else -> stringResource(R.string.local_health_cost_generic)
+}
+
+@Composable
+private fun healthMetricLabel(key: String): String = when (key.trim().lowercase(Locale.ROOT)) {
+    "oom_stepdown_24h", "oom_stepdown_count" -> stringResource(R.string.local_health_metric_oom_stepdown)
+    "eviction_count_24h" -> stringResource(R.string.local_health_metric_eviction_24h)
+    "external_vram_share_pct" -> stringResource(R.string.local_health_metric_external_vram_share)
+    "external_vram_gb" -> stringResource(R.string.local_health_metric_external_vram_gb)
+    "queued_ms_p95" -> stringResource(R.string.local_health_metric_queued_p95)
+    "queue_yield_count" -> stringResource(R.string.local_health_metric_queue_yields)
+    "cache_hit_rate_pct" -> stringResource(R.string.local_health_metric_cache_hit)
+    "kv_used_pct" -> stringResource(R.string.local_health_metric_kv_used)
+    "kv_degraded_pct" -> stringResource(R.string.local_health_metric_kv_degraded)
+    "decode_tok_s_p50", "decode_tok_s_p50_14d", "decode_tok_s_avg" ->
+        stringResource(R.string.local_health_metric_decode_speed)
+    "user_cancel_rate_pct" -> stringResource(R.string.local_health_metric_cancel_rate)
+    "reasoning_token_ratio_pct" -> stringResource(R.string.local_health_metric_reasoning_share)
+    "ttft_ms_p50" -> stringResource(R.string.local_health_metric_ttft_p50)
+    "ttft_ms_p95" -> stringResource(R.string.local_health_metric_ttft_p95)
+    "cold_load_rate_pct" -> stringResource(R.string.local_health_metric_cold_load_rate)
+    "avg_cold_load_ms" -> stringResource(R.string.local_health_metric_avg_cold_load)
+    "mem_pressure_hours" -> stringResource(R.string.local_health_metric_mem_pressure_hours)
+    "swap_mb" -> stringResource(R.string.local_health_metric_swap_mb)
+    "standby_reject_count_7d", "standby_reject_count" ->
+        stringResource(R.string.local_health_metric_standby_rejects)
+    "standby_reject_rate_6h_pct" -> stringResource(R.string.local_health_metric_standby_reject_rate)
+    "omlx_stall_24h", "omlx_stall_count" -> stringResource(R.string.local_health_metric_omlx_stalls)
+    "error_rate_24h_pct", "error_rate_pct" -> stringResource(R.string.local_health_metric_error_rate)
+    "thermal_throttle_7d", "thermal_throttle_count" ->
+        stringResource(R.string.local_health_metric_thermal_throttles)
+    "decode_decay_pct" -> stringResource(R.string.local_health_metric_decode_decay)
+    "quality_gain" -> stringResource(R.string.local_health_metric_quality_gain)
+    else -> stringResource(R.string.local_health_metric_generic)
+}
+
+@Composable
+internal fun manualInstructionText(cmd: LocalHealthManualCommandDto): String {
+    val target = cmd.command.trim().ifBlank { "-" }
+    return when (cmd.labelCode.trim().lowercase(Locale.ROOT)) {
+        "local_health.manual.lmstudio_reduce_context" ->
+            stringResource(R.string.local_health_manual_instruction_lmstudio_ctx, target)
+        "local_health.manual.download_lighter_variant" ->
+            stringResource(R.string.local_health_manual_instruction_download_lighter, target)
+        "local_health.manual.choose_lighter_quant" ->
+            stringResource(R.string.local_health_manual_instruction_choose_lighter_quant)
+        "local_health.manual.upgrade_higher_quality_variant" ->
+            stringResource(R.string.local_health_manual_instruction_upgrade_quality, target)
+        else -> target
+    }
 }

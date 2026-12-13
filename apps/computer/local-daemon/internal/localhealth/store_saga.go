@@ -16,6 +16,8 @@ type SnapshotRecord struct {
 	DiffSteps             []MutationStep
 	AfterStateJSON        string
 	AutoRollbackGuard     AutoRollbackGuard
+	UpdatedAtMs           int64
+	LeaseExpiresAtMs      int64
 }
 
 // VerificationRecord stores the full tuning_verifications row.
@@ -69,6 +71,7 @@ func aggregateBucketsAndIncidents(buckets []HourlyBucket, incidents []IncidentRe
 	var decodeSum, ttftSum, queuedSum float64
 	var decodeCnt, ttftCnt, queuedCnt int64
 	var promptTok, cachedTok, completionTok, reasoningTok int64
+	var hourlyKVDegraded, incidentKVDegraded int64
 	var decodeSamples, ttftSamples, queuedSamples []float64
 	activeHourSet := make(map[int64]struct{})
 	memPressureHourSet := make(map[int64]struct{})
@@ -96,10 +99,12 @@ func aggregateBucketsAndIncidents(buckets []HourlyBucket, incidents []IncidentRe
 		}
 		isBoundary := hrStartMs < startMs || hrEndMs > endMs
 		if isBoundary && len(b.TurnSamples) > 0 {
+			matchedAny := false
 			for _, ts := range b.TurnSamples {
 				if ts.TsMs < startMs || ts.TsMs >= endMs {
 					continue
 				}
+				matchedAny = true
 				recordHour(b.HourEpoch)
 				agg.RequestCount++
 				if ts.Valid {
@@ -159,18 +164,28 @@ func aggregateBucketsAndIncidents(buckets []HourlyBucket, incidents []IncidentRe
 					agg.EvictionCount++
 				}
 				if ts.IsKVDegraded {
-					agg.KVDegradedCount++
+					hourlyKVDegraded++
 				}
 				if ts.IsQueueYield {
 					agg.QueueYieldCount++
 				}
 			}
+			if b.MemPressureWarn > 0 && (matchedAny || (hrStartMs >= startMs && hrStartMs < endMs)) {
+				memPressureHourSet[b.HourEpoch] = struct{}{}
+			}
 			continue
 		}
 		if isBoundary && len(b.TurnSamples) == 0 {
-			// Synthetic pre-aggregated hourly row: include only when its hour_epoch
-			// falls cleanly inside [startMs, endMs) to prevent split-hour leakage.
-			if hrStartMs < startMs {
+			// Pure memory-pressure hour marker (zero turns) counts whenever its hour starts inside [startMs, endMs).
+			if b.MemPressureWarn > 0 && b.RequestCount == 0 && b.ValidTurnCount == 0 {
+				if hrStartMs >= startMs && hrStartMs < endMs {
+					memPressureHourSet[b.HourEpoch] = struct{}{}
+				}
+				continue
+			}
+			// Synthetic pre-aggregated hourly row without per-turn timestamps:
+			// exclude any straddling boundary hour (left or right) to prevent split-hour leakage.
+			if hrStartMs < startMs || hrEndMs > endMs {
 				continue
 			}
 		}
@@ -200,7 +215,7 @@ func aggregateBucketsAndIncidents(buckets []HourlyBucket, incidents []IncidentRe
 		agg.ColdLoadMsSum += b.ColdLoadMsSum
 		agg.ColdLoadFailCount += b.ColdLoadFailCount
 		agg.EvictionCount += b.EvictionCount
-		agg.KVDegradedCount += b.KVDegradedCount
+		hourlyKVDegraded += b.KVDegradedCount
 		agg.QueueYieldCount += b.QueueYieldCount
 
 		hourPrompt[b.HourEpoch] += b.PromptTokens
@@ -257,9 +272,10 @@ func aggregateBucketsAndIncidents(buckets []HourlyBucket, incidents []IncidentRe
 		case IncidentSoftYield:
 			agg.QueueYieldCount++
 		case IncidentKVDegraded:
-			agg.KVDegradedCount++
+			incidentKVDegraded++
 		}
 	}
+	agg.KVDegradedCount = max(hourlyKVDegraded, incidentKVDegraded)
 
 	agg.ActiveHours = float64(len(activeHourSet))
 	agg.MemPressureHours = int64(len(memPressureHourSet))
@@ -316,6 +332,10 @@ func (s *Store) CreateSnapshot(rec SnapshotRecord) error {
 	fidsJSON, _ := json.Marshal(snap.FindingIDs)
 	diffJSON, _ := json.Marshal(rec.DiffSteps)
 	guardJSON, _ := json.Marshal(rec.AutoRollbackGuard)
+	updatedAtMs := rec.UpdatedAtMs
+	if updatedAtMs <= 0 {
+		updatedAtMs = snap.CreatedAtMs
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -324,31 +344,38 @@ INSERT INTO tuning_snapshots (
     snapshot_id, idempotency_key, report_id, finding_ids_json, computer_id,
     execution_mode, status, daemon_config_gen_before, daemon_config_gen_after,
     before_state_json, diff_json, after_state_json, auto_rollback_guard_json,
-    error_detail, created_at_ms, applied_at_ms, rolled_back_at_ms, rollback_reason
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    error_detail, created_at_ms, updated_at_ms, lease_expires_at_ms,
+    applied_at_ms, rolled_back_at_ms, rollback_reason
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		snap.SnapshotID, snap.IdempotencyKey, snap.ReportID, string(fidsJSON), snap.ComputerID,
 		snap.ExecutionMode, snap.Status, rec.DaemonConfigGenBefore, nullInt64(rec.DaemonConfigGenAfter),
 		rec.BeforeStateJSON, string(diffJSON), nullString(ptrString(rec.AfterStateJSON)), string(guardJSON),
-		derefStr(snap.ErrorDetail), snap.CreatedAtMs, nullInt64(snap.AppliedAtMs),
-		nullInt64(snap.RolledBackAtMs), derefStr(snap.RollbackReason),
+		derefStr(snap.ErrorDetail), snap.CreatedAtMs, updatedAtMs, rec.LeaseExpiresAtMs,
+		nullInt64(snap.AppliedAtMs), nullInt64(snap.RolledBackAtMs), derefStr(snap.RollbackReason),
 	)
 	return err
 }
 
-// UpdateSnapshot persists updated status, steps, states, and timestamps.
+// UpdateSnapshot persists updated status, steps, states, lease, and timestamps.
 func (s *Store) UpdateSnapshot(rec SnapshotRecord) error {
 	snap := normalizeSnapshot(rec.Snapshot)
 	diffJSON, _ := json.Marshal(rec.DiffSteps)
+	updatedAtMs := rec.UpdatedAtMs
+	if updatedAtMs <= 0 {
+		updatedAtMs = s.now().UnixMilli()
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`
 UPDATE tuning_snapshots SET
     status=?, daemon_config_gen_after=?, diff_json=?, after_state_json=?,
-    error_detail=?, applied_at_ms=?, rolled_back_at_ms=?, rollback_reason=?
+    error_detail=?, updated_at_ms=?, lease_expires_at_ms=?,
+    applied_at_ms=?, rolled_back_at_ms=?, rollback_reason=?
 WHERE snapshot_id=?`,
 		snap.Status, nullInt64(rec.DaemonConfigGenAfter), string(diffJSON),
 		nullString(ptrString(rec.AfterStateJSON)), derefStr(snap.ErrorDetail),
+		updatedAtMs, rec.LeaseExpiresAtMs,
 		nullInt64(snap.AppliedAtMs), nullInt64(snap.RolledBackAtMs),
 		derefStr(snap.RollbackReason), snap.SnapshotID,
 	)
@@ -453,11 +480,27 @@ func (s *Store) HasInFlightSnapshot(computerID string, statuses ...string) (bool
 	return cnt > 0, err
 }
 
+// HasAppliedSnapshot reports whether any applied snapshot exists for computerID.
+func (s *Store) HasAppliedSnapshot(computerID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := `SELECT COUNT(1) FROM tuning_snapshots WHERE status = ?`
+	args := []any{SnapshotStatusApplied}
+	if trimmed := strings.TrimSpace(computerID); trimmed != "" {
+		q += ` AND computer_id = ?`
+		args = append(args, trimmed)
+	}
+	var cnt int
+	err := s.db.QueryRow(q, args...).Scan(&cnt)
+	return cnt > 0, err
+}
+
 const selectSnapshotSQL = `
 SELECT snapshot_id, idempotency_key, report_id, finding_ids_json, computer_id,
        execution_mode, status, daemon_config_gen_before, daemon_config_gen_after,
        before_state_json, diff_json, after_state_json, auto_rollback_guard_json,
-       error_detail, created_at_ms, applied_at_ms, rolled_back_at_ms, rollback_reason
+       error_detail, created_at_ms, updated_at_ms, lease_expires_at_ms,
+       applied_at_ms, rolled_back_at_ms, rollback_reason
 FROM tuning_snapshots`
 
 func scanSnapshotRecord(row rowScanner) (SnapshotRecord, error) {
@@ -469,9 +512,13 @@ func scanSnapshotRecord(row rowScanner) (SnapshotRecord, error) {
 		&rec.Snapshot.SnapshotID, &rec.Snapshot.IdempotencyKey, &rec.Snapshot.ReportID,
 		&fidsRaw, &rec.Snapshot.ComputerID, &rec.Snapshot.ExecutionMode, &rec.Snapshot.Status,
 		&rec.DaemonConfigGenBefore, &genAfter, &rec.BeforeStateJSON, &diffRaw, &afterState,
-		&guardRaw, &errDetail, &rec.Snapshot.CreatedAtMs, &appliedAt, &rolledBackAt, &rbReason,
+		&guardRaw, &errDetail, &rec.Snapshot.CreatedAtMs, &rec.UpdatedAtMs, &rec.LeaseExpiresAtMs,
+		&appliedAt, &rolledBackAt, &rbReason,
 	); err != nil {
 		return SnapshotRecord{}, err
+	}
+	if rec.UpdatedAtMs <= 0 {
+		rec.UpdatedAtMs = rec.Snapshot.CreatedAtMs
 	}
 	_ = json.Unmarshal([]byte(fidsRaw), &rec.Snapshot.FindingIDs)
 	_ = json.Unmarshal([]byte(diffRaw), &rec.DiffSteps)
@@ -496,7 +543,7 @@ func scanSnapshotRecord(row rowScanner) (SnapshotRecord, error) {
 		})
 	}
 	rec.Snapshot.ParamDiffs = diffs
-	rec.Snapshot.CanRollback = rec.Snapshot.Status == SnapshotStatusApplied
+	rec.Snapshot.CanRollback = rec.Snapshot.Status == SnapshotStatusApplied || rec.Snapshot.Status == SnapshotStatusFailedNeedsReconcile
 	rec.Snapshot = normalizeSnapshot(rec.Snapshot)
 	return rec, nil
 }

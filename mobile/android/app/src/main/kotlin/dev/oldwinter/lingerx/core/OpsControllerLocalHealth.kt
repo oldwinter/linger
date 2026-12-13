@@ -1,6 +1,8 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
@@ -31,9 +33,23 @@ internal fun OpsController.dismissLocalHealthSheetImpl() {
     }
 }
 
-internal fun OpsController.refreshLocalHealthImpl(computerId: String) {
+internal fun OpsController.refreshLocalHealthImpl(
+    computerId: String,
+    settleReloadStage: Boolean = false,
+) {
     val cid = mutableState.value.modelTargetId?.takeIf { it == computerId } ?: return
-    if (!coreGateway.isActive) return
+    if (!coreGateway.isActive) {
+        if (settleReloadStage) {
+            mutableState.update { st ->
+                if (st.localHealthApplyStage == LocalHealthApplyStage.RELOADING) {
+                    st.copy(localHealthApplyStage = LocalHealthApplyStage.DONE)
+                } else {
+                    st
+                }
+            }
+        }
+        return
+    }
     mutableState.update { it.copy(localHealthLoading = true, localHealthError = null) }
     val payload = buildJsonObject { put("computer_id", cid) }
     dispatchModelCommand(
@@ -41,10 +57,14 @@ internal fun OpsController.refreshLocalHealthImpl(computerId: String) {
         type = "ops.localHealth.overview",
         payload = payload,
         onResult = { resp ->
+            val settledStage: (LocalHealthApplyStage) -> LocalHealthApplyStage = { current ->
+                if (current == LocalHealthApplyStage.RELOADING) LocalHealthApplyStage.DONE else current
+            }
             if (!resp.ok || resp.data == null) {
                 mutableState.update {
                     it.copy(
                         localHealthLoading = false,
+                        localHealthApplyStage = settledStage(it.localHealthApplyStage),
                         localHealthError = resp.message,
                     )
                 }
@@ -52,7 +72,12 @@ internal fun OpsController.refreshLocalHealthImpl(computerId: String) {
             }
             val dto = decodePayload<OpsLocalHealthOverviewDto>(resp.data)
             if (dto == null || (dto.computerId.isNotBlank() && dto.computerId != cid)) {
-                mutableState.update { it.copy(localHealthLoading = false) }
+                mutableState.update {
+                    it.copy(
+                        localHealthLoading = false,
+                        localHealthApplyStage = settledStage(it.localHealthApplyStage),
+                    )
+                }
                 return@dispatchModelCommand
             }
             val nextOverview = if (dto.supported) {
@@ -63,6 +88,7 @@ internal fun OpsController.refreshLocalHealthImpl(computerId: String) {
             mutableState.update {
                 it.copy(
                     localHealthLoading = false,
+                    localHealthApplyStage = settledStage(it.localHealthApplyStage),
                     localHealthOverview = nextOverview,
                     localHealthError = null,
                 )
@@ -186,7 +212,8 @@ internal fun OpsController.applyLocalHealthTuningImpl(
                 }
                 return@dispatchModelCommand
             }
-            val nextStage = if (dto.result?.reloadRequired == true) {
+            val reloadRequired = dto.accepted && dto.result?.reloadRequired == true
+            val nextStage = if (reloadRequired) {
                 LocalHealthApplyStage.RELOADING
             } else {
                 LocalHealthApplyStage.DONE
@@ -202,6 +229,20 @@ internal fun OpsController.applyLocalHealthTuningImpl(
             }
             if (dto.accepted && appliedToast.isNotBlank()) {
                 toastCallback(appliedToast)
+            }
+            if (reloadRequired) {
+                controllerScope.launch(mainCoroutineDispatcher) {
+                    val waitMs = localHealthReloadSettleDelayMs.coerceIn(0L, 8_000L)
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                    }
+                    val current = mutableState.value
+                    if (current.modelTargetId == cid &&
+                        current.localHealthApplyStage == LocalHealthApplyStage.RELOADING
+                    ) {
+                        refreshLocalHealthImpl(cid, settleReloadStage = true)
+                    }
+                }
             }
         },
     )

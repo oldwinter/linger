@@ -28,13 +28,29 @@ export const FORBIDDEN_SIMPLE_JARGON_RE =
 const EXTERNAL_ENGINES = new Set<string>([
   "ollama",
   "lmstudio",
-  "llamacpp",
-  "byok_other",
+  "omlx_attached",
 ]);
 
 // eslint-disable-next-line no-control-regex
 const SHELL_CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/gu;
-const SAFE_SHELL_TOKEN_RE = /^[A-Za-z0-9_./:@%+=,-]+$/u;
+const SAFE_SHELL_TOKEN_RE = /^[A-Za-z0-9_./:@%+=,][A-Za-z0-9_./:@%+=,-]*$/u;
+
+const SINGULAR_DIFF_UNITS: Readonly<Record<string, string>> = {
+  days: "day",
+  hours: "hour",
+  reqs: "req",
+  slots: "slot",
+  tokens: "token",
+  turns: "turn",
+};
+
+const UI_INSTRUCTION_LABEL_CODES = new Set<string>([
+  "local_health.manual.choose_lighter_quant",
+  "local_health.manual.download_lighter_variant",
+  "local_health.manual.lmstudio_reduce_context",
+  "local_health.manual.restart_or_switch_lighter_model",
+  "local_health.manual.upgrade_higher_quality_variant",
+]);
 
 export const MAX_SIMPLE_CARDS = 2;
 
@@ -50,6 +66,7 @@ export interface SimpleCheckupActionCard {
   readonly requiresReload: boolean;
   readonly estimatedReloadSec: number;
   readonly manualCommand?: string;
+  readonly manualInstruction?: ExternalCommandItem;
 }
 
 export interface SimpleVerificationSummary {
@@ -87,6 +104,7 @@ export interface ExternalCommandItem {
   readonly engine: string;
   readonly labelCode: string;
   readonly command: string;
+  readonly kind: "shell_command" | "ui_instruction";
 }
 
 export function isHiddenCheckupOverview(
@@ -434,6 +452,7 @@ export function projectSimpleCheckup(
       const manualCommands = !finding.writable
         ? buildExternalEngineCommands(finding)
         : [];
+      const firstManual = manualCommands[0];
       return {
         findingId: finding.finding_id,
         ruleId: finding.rule_id,
@@ -445,9 +464,10 @@ export function projectSimpleCheckup(
         writable: finding.writable && finding.action_kind === "apply_tuning",
         requiresReload: finding.requires_reload,
         estimatedReloadSec: finding.estimated_reload_sec,
-        ...(manualCommands[0]
-          ? { manualCommand: manualCommands[0].command }
+        ...(firstManual?.kind === "shell_command"
+          ? { manualCommand: firstManual.command }
           : {}),
+        ...(firstManual ? { manualInstruction: firstManual } : {}),
       };
     });
 
@@ -805,17 +825,52 @@ export function resolveRiskBadge(
   return { label: t(m.riskLowConfirm), tone: "neutral" };
 }
 
+export function formatDiffValueWithUnit(
+  value: string,
+  unit?: string | null,
+): string {
+  const trimmedVal = value.trim();
+  const trimmedUnit = unit?.trim() ?? "";
+  if (!trimmedUnit) return trimmedVal;
+  const numeric = Number(trimmedVal);
+  const resolvedUnit =
+    trimmedVal.length > 0 && Number.isFinite(numeric) && numeric === 1
+      ? (SINGULAR_DIFF_UNITS[trimmedUnit.toLowerCase()] ?? trimmedUnit)
+      : trimmedUnit;
+  return `${trimmedVal} ${resolvedUnit}`.trim();
+}
+
 export function formatParamDiffDisplay(diff: LocalHealthParamDiff): {
   readonly before: string;
   readonly after: string;
   readonly knob: string;
 } {
-  const suffix = diff.unit ? ` ${diff.unit}` : "";
   return {
     knob: diff.knob_key,
-    before: `${diff.before_value}${suffix}`.trim(),
-    after: `${diff.after_value}${suffix}`.trim(),
+    before: formatDiffValueWithUnit(diff.before_value, diff.unit),
+    after: formatDiffValueWithUnit(diff.after_value, diff.unit),
   };
+}
+
+export function resolveManualInstructionText(
+  item: ExternalCommandItem,
+  t: Translate,
+): string {
+  switch (item.labelCode) {
+    case "local_health.manual.download_lighter_variant":
+      return t(m.manualInstructionDownloadLighter, { target: item.command });
+    case "local_health.manual.choose_lighter_quant":
+    case "local_health.manual.restart_or_switch_lighter_model":
+      return t(m.manualInstructionChooseLighterQuant, {
+        target: item.command || "Q4_K_M",
+      });
+    case "local_health.manual.upgrade_higher_quality_variant":
+      return t(m.manualInstructionUpgradeVariant, { target: item.command });
+    case "local_health.manual.lmstudio_reduce_context":
+      return t(m.manualInstructionLmStudioReduceContext);
+    default:
+      return item.command;
+  }
 }
 
 /**
@@ -870,11 +925,20 @@ export function buildExternalEngineCommands(
   const paramDiffs = finding.param_diffs ?? [];
   if (manualCommands.length > 0) {
     return manualCommands
-      .map((item) => ({
-        engine: item.engine,
-        labelCode: item.label_code,
-        command: sanitizeShellCommandLine(item.command),
-      }))
+      .map((item) => {
+        const kind: "shell_command" | "ui_instruction" =
+          item.kind === "ui_instruction" ||
+          (item.kind !== "shell_command" &&
+            UI_INSTRUCTION_LABEL_CODES.has(item.label_code))
+            ? "ui_instruction"
+            : "shell_command";
+        return {
+          engine: item.engine,
+          labelCode: item.label_code,
+          command: sanitizeShellCommandLine(item.command),
+          kind,
+        };
+      })
       .filter((item) => item.command.length > 0);
   }
   if (paramDiffs.length === 0) return [];
@@ -897,6 +961,7 @@ export function buildExternalEngineCommands(
           engine: "ollama",
           labelCode: "ollama_env",
           command: `${envPairs.join(" ")} ollama serve`,
+          kind: "shell_command",
         },
       ];
     }
@@ -911,15 +976,24 @@ export function buildExternalEngineCommands(
         flags.push("--ttl", escapeShellArg(diff.after_value));
       }
     }
-    const modelArg = escapeShellArg(finding.model_id || "current-model");
+    const rawModel = (finding.model_id || "current-model")
+      .replace(SHELL_CONTROL_CHARS_RE, "")
+      .trim();
+    const modelArg = escapeShellArg(rawModel || "current-model");
+    const command =
+      flags.length > 0
+        ? rawModel.startsWith("-")
+          ? `lms load ${flags.join(" ")} -- ${modelArg}`
+          : `lms load ${modelArg} ${flags.join(" ")}`
+        : rawModel.startsWith("-")
+          ? `lms load -- ${modelArg}`
+          : `lms load ${modelArg}`;
     return [
       {
         engine: "lmstudio",
         labelCode: "lmstudio_cli",
-        command:
-          flags.length > 0
-            ? `lms load ${modelArg} ${flags.join(" ")}`
-            : `lms load ${modelArg}`,
+        command,
+        kind: "shell_command",
       },
     ];
   }
@@ -937,6 +1011,7 @@ export function buildExternalEngineCommands(
           engine: "llamacpp",
           labelCode: "llamacpp_flags",
           command: `llama-server ${flags.join(" ")}`,
+          kind: "shell_command",
         },
       ];
     }
@@ -951,6 +1026,7 @@ export function buildExternalEngineCommands(
       engine: finding.engine || "byok_other",
       labelCode: "external_env",
       command: fallbackLines.join(" "),
+      kind: "shell_command",
     },
   ];
 }

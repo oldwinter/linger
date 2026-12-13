@@ -323,6 +323,49 @@ object LocalHealthProjection {
         return String.format(Locale.US, "%s%.1f%%", sign, abs(deltaPct))
     }
 
+    private val singularUnitMap = mapOf(
+        "slots" to "slot",
+        "reqs" to "req",
+        "turns" to "turn",
+        "tokens" to "token",
+        "hours" to "hour",
+        "days" to "day",
+        "seconds" to "second",
+        "minutes" to "minute",
+    )
+
+    fun formatDiffValueWithUnit(value: String, unit: String?): String {
+        val trimmedValue = value.trim()
+        val trimmedUnit = unit?.trim().orEmpty()
+        if (trimmedUnit.isEmpty()) return trimmedValue
+        val num = trimmedValue.toDoubleOrNull()
+        val resolvedUnit = if (num != null && abs(num) == 1.0) {
+            singularUnitMap[trimmedUnit.lowercase(Locale.ROOT)] ?: trimmedUnit
+        } else {
+            trimmedUnit
+        }
+        return if (resolvedUnit == "%") {
+            "$trimmedValue%"
+        } else {
+            "$trimmedValue $resolvedUnit"
+        }
+    }
+
+    fun formatMetricValue(value: Double, unit: String): String {
+        val trimmedUnit = unit.trim()
+        val isWhole = abs(value - value.toLong().toDouble()) < 1e-6
+        val numStr = if (trimmedUnit.equals("count", ignoreCase = true) || isWhole) {
+            value.toLong().toString()
+        } else {
+            String.format(Locale.US, "%.1f", value)
+        }
+        return when (trimmedUnit.lowercase(Locale.ROOT)) {
+            "", "count" -> numStr
+            "%" -> "$numStr%"
+            else -> "$numStr $trimmedUnit"
+        }
+    }
+
     fun interpolateTemplate(template: String, params: Map<String, JsonElement>): String {
         if (params.isEmpty() || !template.contains('{')) return template
         var out = template

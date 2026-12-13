@@ -277,6 +277,28 @@ func TestLocalHealthHandlersEndToEndAndSSE(t *testing.T) {
 				},
 			})
 		case "local_health_rollback_daemon":
+			if req.Payload["phase"] == "inspect" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"action": req.Action,
+					"result": map[string]any{
+						"snapshot": map[string]any{
+							"snapshot_id": "snap_1",
+							"computer_id": "comp_1",
+							"status":      "applied",
+							"param_diffs": []map[string]any{
+								{
+									"layer":        "teamhub",
+									"knob_key":     "teamhub.system_route:memory",
+									"target_id":    "memory",
+									"before_value": "follow_another_me",
+									"after_value":  "custom:qwen3-8b@low",
+								},
+							},
+						},
+					},
+				})
+				return
+			}
 			if req.Payload["phase"] == "prepare_and_apply_daemon" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"action": req.Action,
@@ -520,6 +542,27 @@ func TestLocalHealthHandlersAuthorizationConflictsAndOffline(t *testing.T) {
 				},
 			})
 		case "local_health_rollback_daemon":
+			if req.Payload["phase"] == "inspect" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"action": req.Action,
+					"result": map[string]any{
+						"snapshot": map[string]any{
+							"snapshot_id": "snap_1",
+							"computer_id": "comp_1",
+							"status":      "applied",
+							"param_diffs": []map[string]any{
+								{
+									"layer":        "daemon",
+									"knob_key":     "daemon.omlx.max_context_tokens",
+									"before_value": "32768",
+									"after_value":  "16384",
+								},
+							},
+						},
+					},
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"action": req.Action,
 				"result": map[string]any{

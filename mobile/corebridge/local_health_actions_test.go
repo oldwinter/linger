@@ -375,3 +375,47 @@ func TestOpsLocalHealthDemoModeLifecycle(t *testing.T) {
 		t.Fatalf("unexpected demo rollback: %+v err=%v", rbDTO, err)
 	}
 }
+
+func TestWave3C_CorebridgeBusiness404DoesNotDowngradeSupported(t *testing.T) {
+	rt := startLocalHealthMockHostRuntime(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/local-health/apply"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_HEALTH_NOT_FOUND","message":"report not found"}}`))
+		case strings.HasSuffix(r.URL.Path, "/local-health/rollback"):
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_HEALTH_UNSUPPORTED","message":"daemon too old"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	// Business 404 LOCAL_HEALTH_NOT_FOUND on apply must return an error, NOT Supported:false.
+	resp, _, err := dispatchOpsJSON(t, rt, "ops.localHealth.apply", map[string]any{
+		"computer_id":     "comp_1",
+		"report_id":       "rep_gone",
+		"finding_ids":     []string{"f1"},
+		"idempotency_key": "idem_gone",
+	})
+	if err == nil || resp.OK {
+		t.Fatalf("expected apply to fail on business 404 LOCAL_HEALTH_NOT_FOUND, got err=%v resp=%+v", err, resp)
+	}
+	if !strings.Contains(err.Error(), "LOCAL_HEALTH_NOT_FOUND") {
+		t.Fatalf("expected LOCAL_HEALTH_NOT_FOUND error propagated, got %v", err)
+	}
+
+	// 409 LOCAL_HEALTH_UNSUPPORTED on rollback degrades cleanly to Supported:false.
+	resp, rawData, err := dispatchOpsJSON(t, rt, "ops.localHealth.rollback", map[string]any{
+		"computer_id":     "comp_1",
+		"snapshot_id":     "snap_1",
+		"idempotency_key": "idem_old",
+	})
+	if err != nil || !resp.OK {
+		t.Fatalf("expected rollback on 409 LOCAL_HEALTH_UNSUPPORTED to degrade gracefully, err=%v resp=%+v", err, resp)
+	}
+	var rbDTO OpsLocalHealthRollbackDTO
+	if err := json.Unmarshal(rawData, &rbDTO); err != nil || rbDTO.Supported {
+		t.Fatalf("expected supported=false on 409 LOCAL_HEALTH_UNSUPPORTED, got %+v err=%v", rbDTO, err)
+	}
+}

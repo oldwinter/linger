@@ -512,3 +512,88 @@ func TestLocalHealthNullSliceNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestWave3C_UnsupportedErrorAndBusiness404Distinction(t *testing.T) {
+	// 1. HTTP 409 LOCAL_HEALTH_UNSUPPORTED must degrade cleanly as unsupported,
+	//    NOT be misclassified as a tuning conflict.
+	srvUnsupported := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_HEALTH_UNSUPPORTED","message":"daemon does not support local health"}}`))
+	}))
+	defer srvUnsupported.Close()
+
+	client := newTestLocalHealthClient(t, srvUnsupported.URL, api.AuthModeCompanion, "tok")
+	ctx := context.Background()
+
+	ov, err := client.GetLocalHealthOverview(ctx, "ten_1", "comp_old_daemon")
+	if err != nil {
+		t.Fatalf("expected 409 LOCAL_HEALTH_UNSUPPORTED overview to degrade silently, got err=%v", err)
+	}
+	if ov.Supported {
+		t.Fatalf("expected supported=false on 409 LOCAL_HEALTH_UNSUPPORTED")
+	}
+
+	_, applyErr := client.ApplyLocalHealthTuning(ctx, "ten_1", "comp_old_daemon", api.ApplyLocalHealthTuningRequest{
+		ReportID:       "rep_1",
+		FindingIDs:     []string{"f1"},
+		IdempotencyKey: "idem_u1",
+	})
+	if applyErr == nil {
+		t.Fatalf("expected error from ApplyLocalHealthTuning on 409 LOCAL_HEALTH_UNSUPPORTED")
+	}
+	if !api.IsLocalHealthUnsupportedError(applyErr) || !api.IsLocalHealthWriteUnsupportedError(applyErr) {
+		t.Fatalf("expected 409 LOCAL_HEALTH_UNSUPPORTED to match unsupported predicates, got %v", applyErr)
+	}
+	if _, isConflict := api.AsLocalHealthConflict(applyErr); isConflict {
+		t.Fatalf("409 LOCAL_HEALTH_UNSUPPORTED must NOT be wrapped as *LocalHealthConflictError")
+	}
+
+	// 2. Business 404 LOCAL_HEALTH_NOT_FOUND on write endpoints must NOT be treated as unsupported.
+	srvBiz404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_HEALTH_NOT_FOUND","message":"report rep_missing not found"}}`))
+	}))
+	defer srvBiz404.Close()
+
+	bizClient := newTestLocalHealthClient(t, srvBiz404.URL, api.AuthModeCompanion, "tok")
+	_, applyNotFoundErr := bizClient.ApplyLocalHealthTuning(ctx, "ten_1", "comp_1", api.ApplyLocalHealthTuningRequest{
+		ReportID:       "rep_missing",
+		FindingIDs:     []string{"f1"},
+		IdempotencyKey: "idem_nf1",
+	})
+	if applyNotFoundErr == nil {
+		t.Fatalf("expected error on 404 LOCAL_HEALTH_NOT_FOUND")
+	}
+	if api.IsLocalHealthUnsupportedError(applyNotFoundErr) || api.IsLocalHealthWriteUnsupportedError(applyNotFoundErr) {
+		t.Fatalf("404 LOCAL_HEALTH_NOT_FOUND must NEVER be classified as unsupported")
+	}
+
+	_, dismissNotFoundErr := bizClient.DismissLocalHealthFinding(ctx, "ten_1", "comp_1", api.DismissLocalHealthFindingRequest{
+		ReportID: "rep_missing",
+		Action:   api.LocalHealthDismissSnooze,
+	})
+	if dismissNotFoundErr == nil {
+		t.Fatalf("DismissLocalHealthFinding must propagate 404 LOCAL_HEALTH_NOT_FOUND error instead of degrading to unsupported")
+	}
+
+	// 3. ManualCommand Kind round-trips cleanly (P2-4).
+	cmd := api.LocalHealthManualCommand{
+		Engine:    "lmstudio",
+		LabelCode: "local_health.manual.lmstudio_reduce_context",
+		Command:   "8192",
+		Kind:      api.LocalHealthManualCommandKindUIInstruction,
+	}
+	raw, err := json.Marshal(cmd)
+	if err != nil {
+		t.Fatalf("marshal LocalHealthManualCommand: %v", err)
+	}
+	var decoded api.LocalHealthManualCommand
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal LocalHealthManualCommand: %v", err)
+	}
+	if decoded.Kind != api.LocalHealthManualCommandKindUIInstruction {
+		t.Fatalf("expected kind=%q, got %q", api.LocalHealthManualCommandKindUIInstruction, decoded.Kind)
+	}
+}

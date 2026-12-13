@@ -103,7 +103,7 @@ fun LocalModelCheckupCard(
             simpleMode = simpleMode,
             runBusy = runBusy,
             onOpenSheet = onOpenSheet,
-            onRunNow = { onRunNow(false) },
+            onRunNow = { onRunNow(true) },
             modifier = modifier,
         )
         return
@@ -415,7 +415,7 @@ internal fun LocalModelCheckupSheet(
                 LocalHealthApplyConflictBanner(
                     conflict = applyConflict,
                     runBusy = runBusy,
-                    onRerun = { onRunCheckup(false) },
+                    onRerun = { onRunCheckup(true) },
                 )
             }
 
@@ -625,15 +625,23 @@ private fun LocalModelCheckupSimpleView(
                     color = colors.inkSubtle,
                 )
             } else if (card.manualCommands.isNotEmpty()) {
-                val cmd = card.manualCommands.first().command
-                TownSecondaryButton(
-                    label = stringResource(R.string.local_health_copy_cmd_btn),
-                    leadingIconRes = R.drawable.ic_town_copy,
-                    onClick = {
-                        copyTextToClipboard(context, cmd)
-                        onCopyCommandToast()
-                    },
-                )
+                val firstShell = card.manualCommands.firstOrNull { !it.isUiInstruction }
+                if (firstShell != null) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.local_health_copy_cmd_btn),
+                        leadingIconRes = R.drawable.ic_town_copy,
+                        onClick = {
+                            copyTextToClipboard(context, firstShell.command)
+                            onCopyCommandToast()
+                        },
+                    )
+                } else {
+                    Text(
+                        text = manualInstructionText(card.manualCommands.first()),
+                        style = TownTheme.typography.meta,
+                        color = colors.inkSecondary,
+                    )
+                }
             }
         }
     }

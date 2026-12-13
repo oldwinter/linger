@@ -399,6 +399,7 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 	c.cachedAt = now
 	c.lastSampleAt = now
 	c.mu.Unlock()
+	c.notifyHealthSnapshot(snapshot)
 
 	return snapshot, nil
 }

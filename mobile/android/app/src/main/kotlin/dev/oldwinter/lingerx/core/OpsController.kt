@@ -189,6 +189,9 @@ class OpsController(
     internal val mutableState: MutableStateFlow<OpsUiState> get() = _state
     internal val coreGateway: OpsCoreGateway get() = gateway
     internal val toastCallback: (String) -> Unit get() = onToast
+    internal val controllerScope: CoroutineScope get() = scope
+    internal val mainCoroutineDispatcher: CoroutineDispatcher get() = mainDispatcher
+    internal var localHealthReloadSettleDelayMs: Long = 1_500L
     val state: StateFlow<OpsUiState> = _state.asStateFlow()
 
     fun onDirty(dirty: List<String>, activeTab: String) {

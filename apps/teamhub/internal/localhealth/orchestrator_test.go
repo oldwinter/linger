@@ -885,6 +885,16 @@ func TestRollbackDriftProtectionSelectiveAndForce(t *testing.T) {
 					return makeOverview(), nil
 				}
 				if action == "local_health_rollback_daemon" {
+					if payload["phase"] == "inspect" {
+						return map[string]any{
+							"snapshot": map[string]any{
+								"snapshot_id": "snap_1",
+								"computer_id": "comp_1",
+								"status":      "applied",
+								"param_diffs": snapshotDiffs,
+							},
+						}, nil
+					}
 					seenDrifted, _ = payload["teamhub_drifted_keys"].([]string)
 					return map[string]any{
 						"ok":            false,
@@ -939,6 +949,16 @@ func TestRollbackDriftProtectionSelectiveAndForce(t *testing.T) {
 					return makeOverview(), nil
 				}
 				if action == "local_health_rollback_daemon" {
+					if payload["phase"] == "inspect" {
+						return map[string]any{
+							"snapshot": map[string]any{
+								"snapshot_id": "snap_1",
+								"computer_id": "comp_1",
+								"status":      "applied",
+								"param_diffs": snapshotDiffs,
+							},
+						}, nil
+					}
 					if payload["phase"] == "prepare_and_apply_daemon" {
 						return map[string]any{
 							"snapshot": map[string]any{
@@ -1022,6 +1042,16 @@ func TestRollbackDriftProtectionSelectiveAndForce(t *testing.T) {
 			handler: func(_ context.Context, _ ComputerInfo, action string, payload map[string]any) (map[string]any, error) {
 				if action == "local_health_overview" {
 					return makeOverview(), nil
+				}
+				if action == "local_health_rollback_daemon" && payload["phase"] == "inspect" {
+					return map[string]any{
+						"snapshot": map[string]any{
+							"snapshot_id": "snap_1",
+							"computer_id": "comp_1",
+							"status":      "applied",
+							"param_diffs": snapshotDiffs,
+						},
+					}, nil
 				}
 				if action == "local_health_rollback_daemon" && payload["phase"] == "prepare_and_apply_daemon" {
 					return map[string]any{

@@ -255,7 +255,7 @@ export function CheckupVerificationLedger({
                   })}
                   remainingSeconds={verification.post_valid_turns}
                   size={22}
-                  tone="default"
+                  tone="progress"
                   totalSeconds={verification.min_post_turns}
                 />
               ) : isRegressed ? (

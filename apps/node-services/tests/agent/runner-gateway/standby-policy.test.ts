@@ -12,6 +12,9 @@ import {
   DEFAULT_STANDBY_POLICY,
   isStandbyPolicy,
   LOCAL_MODEL_STANDBY_MESSAGE,
+  MAX_FOREGROUND_QUIET_MS,
+  normalizeForegroundQuietMs,
+  resolveForegroundQuietMs,
   resolveStandbyPolicy,
   shouldWakeLocalModel,
 } from "../../../src/agent/runner-gateway/standby-policy.js";
@@ -235,16 +238,8 @@ describe("RuntimeModelCall Issue #944 standby separation and background reportin
       expect(isComputerOffline(standbyError)).toBe(false);
       // Placement cache was NOT evicted on standby, so the next call reuses it.
       expect(placements).toHaveBeenCalledTimes(1);
-      // Background standby failure is reported, NOT silently swallowed.
-      expect(backgroundOutcomes).toEqual([
-        {
-          tenantId: alice.tenantId,
-          agentActorId: alice.agentActorId,
-          kind: "memory",
-          failure: "runtime_unavailable",
-          failureCode: "local_model_standby",
-        },
-      ]);
+      // Expected idle standby MUST NOT report runtime_unavailable to TeamHub Another Me failure alerts.
+      expect(backgroundOutcomes).toEqual([]);
       const invokedLog = logs.find(
         (entry) => entry.event === "model_call.invoked",
       );
@@ -271,7 +266,7 @@ describe("RuntimeModelCall Issue #944 standby separation and background reportin
       });
       expect(isComputerOffline(offlineError)).toBe(true);
       expect(placements).toHaveBeenCalledTimes(1);
-      expect(backgroundOutcomes).toHaveLength(1);
+      expect(backgroundOutcomes).toHaveLength(0);
     } finally {
       modelCall.close();
     }
@@ -432,5 +427,18 @@ describe("RunnerGateway hot standby_policy switching", () => {
     } finally {
       connection.disconnect();
     }
+  });
+
+  it("clamps foreground_quiet_ms to [0, 600_000] to prevent setTimeout overflow and queue starvation (P2-5)", () => {
+    expect(MAX_FOREGROUND_QUIET_MS).toBe(600_000);
+    expect(normalizeForegroundQuietMs(-100)).toBe(0);
+    expect(normalizeForegroundQuietMs(Number.NaN)).toBe(0);
+    expect(normalizeForegroundQuietMs(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(normalizeForegroundQuietMs(45_500.9)).toBe(45_500);
+    expect(normalizeForegroundQuietMs(3_000_000_000)).toBe(600_000);
+    expect(
+      resolveForegroundQuietMs({ foreground_quiet_ms: 2_500_000_000 }, true),
+    ).toBe(600_000);
+    expect(resolveForegroundQuietMs({ foreground_quiet_ms: 0 }, true)).toBe(0);
   });
 });

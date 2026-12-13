@@ -581,8 +581,18 @@ components:
           maxLength: 32
           nullable: true
 
+    LocalHealthManualCommandKind:
+      description: Distinguishes copyable CLI commands from localized UI guidance steps.
+      type: string
+      enum:
+        - shell_command
+        - ui_instruction
+      x-enum-varnames:
+        - LocalHealthManualCommandKindShellCommand
+        - LocalHealthManualCommandKindUiInstruction
+
     LocalHealthManualCommand:
-      description: Copyable shell or environment tuning instruction for read-only external BYOK engines.
+      description: Copyable shell or UI guidance instruction for read-only external engines or manual actions.
       type: object
       additionalProperties: false
       required:
@@ -600,6 +610,8 @@ components:
           type: string
           minLength: 1
           maxLength: 2000
+        kind:
+          $ref: "#/components/schemas/LocalHealthManualCommandKind"
 
     LocalHealthFinding:
       description: Deterministic diagnostic finding with structured evidence, parameter diffs, and rollback guard.

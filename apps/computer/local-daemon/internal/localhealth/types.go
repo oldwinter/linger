@@ -122,6 +122,10 @@ const (
 	ConflictConfigDrifted       = "CONFIG_DRIFTED"
 	ConflictManualDriftDetected = "MANUAL_DRIFT_DETECTED"
 	ConflictRollbackInProgress  = "ROLLBACK_IN_PROGRESS"
+	ConflictAlreadyApplied      = "ALREADY_APPLIED"
+
+	ManualCommandKindShell         = "shell_command"
+	ManualCommandKindUIInstruction = "ui_instruction"
 
 	StandbyPolicySkipWhenStandby = "skip_when_standby"
 	StandbyPolicyWakeOnDemand    = "wake_on_demand"
@@ -243,6 +247,7 @@ type ManualCommand struct {
 	Engine    string `json:"engine"`
 	LabelCode string `json:"label_code"`
 	Command   string `json:"command"`
+	Kind      string `json:"kind,omitempty"`
 }
 
 // Finding matches OpenAPI LocalHealthFinding (strict additionalProperties: false).

@@ -101,12 +101,22 @@ export function shouldWakeLocalModel(
 }
 
 export const DEFAULT_CONSTRAINED_FOREGROUND_QUIET_MS = 20_000;
+export const MAX_FOREGROUND_QUIET_MS = 600_000;
+
+/**
+ * Clamps foreground_quiet_ms to [0, 600_000] (max 10 minutes) so pathological
+ * values cannot overflow Node's 32-bit setTimeout limit or starve background queues.
+ */
+export function normalizeForegroundQuietMs(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(MAX_FOREGROUND_QUIET_MS, Math.trunc(value));
+}
 
 /**
  * Resolves the active foreground quiet window in milliseconds. When the Daemon
  * reports an explicit foreground_quiet_ms override in LocalModelsSnapshot, it
- * hot-applies immediately (including 0 to disable); otherwise the constrained
- * hardware default is preserved.
+ * hot-applies immediately (clamped to [0, 600_000], including 0 to disable);
+ * otherwise the constrained hardware default is preserved.
  */
 export function resolveForegroundQuietMs(
   snapshot: Pick<LocalModelsSnapshot, "foreground_quiet_ms"> | undefined,
@@ -119,9 +129,9 @@ export function resolveForegroundQuietMs(
     Number.isFinite(configured) &&
     configured >= 0
   ) {
-    return Math.trunc(configured);
+    return normalizeForegroundQuietMs(configured);
   }
-  return constrained ? defaultConstrainedMs : 0;
+  return constrained ? normalizeForegroundQuietMs(defaultConstrainedMs) : 0;
 }
 
 /**

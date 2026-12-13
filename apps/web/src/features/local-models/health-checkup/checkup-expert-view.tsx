@@ -38,6 +38,7 @@ import {
   resolveExpertCost,
   resolveExpertRuleSummary,
   resolveExpertRuleTitle,
+  resolveManualInstructionText,
   resolveRiskBadge,
 } from "./checkup-rules";
 import {
@@ -371,13 +372,18 @@ export function CheckupExpertView({
           </div>
         </div>
 
-        {/* External engine read-only command block */}
+        {/* External engine read-only command or localized UI instruction block */}
         {isExternalFinding && commands.length > 0 ? (
           <div className="mt-3 space-y-2">
             {commands.map((item) => (
               <ExternalCommandBlock
-                command={item.command}
+                command={
+                  item.kind === "ui_instruction"
+                    ? resolveManualInstructionText(item, t)
+                    : item.command
+                }
                 key={`${item.engine}:${item.labelCode}:${item.command}`}
+                kind={item.kind}
               />
             ))}
           </div>
