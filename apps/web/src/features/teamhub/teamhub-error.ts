@@ -7,6 +7,7 @@ import type { TeamHubErrorResponse } from "./teamhub-types";
 export class TeamHubError extends Error {
   readonly code: string;
   readonly details?: TeamHubErrorResponse["error"]["details"];
+  readonly driftedKeys?: readonly string[];
   readonly requestId?: string;
   readonly retryAfterSeconds?: number;
   readonly retryable: boolean;
@@ -17,6 +18,7 @@ export class TeamHubError extends Error {
   constructor(input: {
     code: string;
     details?: TeamHubErrorResponse["error"]["details"];
+    driftedKeys?: readonly string[];
     message: string;
     requestId?: string;
     retryAfterSeconds?: number;
@@ -29,6 +31,7 @@ export class TeamHubError extends Error {
     this.code = input.code;
     this.serverMessage = input.serverMessage;
     this.details = input.details;
+    this.driftedKeys = input.driftedKeys;
     this.requestId = input.requestId;
     this.retryAfterSeconds = input.retryAfterSeconds;
     this.retryable = input.retryable ?? false;
@@ -74,9 +77,15 @@ export async function readTeamHubError(response: Response) {
   const details =
     body?.error?.details ??
     (blockedPayload as unknown as TeamHubErrorResponse["error"]["details"]);
+  const rawDriftedKeys = (body?.error as { drifted_keys?: unknown } | undefined)
+    ?.drifted_keys;
+  const driftedKeys = Array.isArray(rawDriftedKeys)
+    ? rawDriftedKeys.filter((item): item is string => typeof item === "string")
+    : undefined;
   return new TeamHubError({
     code,
     details,
+    driftedKeys,
     message: blockedPayload?.message
       ? blockedPayload.message
       : teamHubErrorText(

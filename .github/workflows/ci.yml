@@ -60,6 +60,7 @@ jobs:
       contracts: ${{ steps.filter.outputs.contracts }}
       teamhub: ${{ steps.filter.outputs.teamhub }}
       relay: ${{ steps.filter.outputs.relay }}
+      companion-cloud: ${{ steps.filter.outputs['companion-cloud'] }}
       computer-go: ${{ steps.filter.outputs.computer-go }}
       teamhub-migrations: ${{ steps.filter.outputs.teamhub-migrations }}
     steps:
@@ -480,6 +481,66 @@ jobs:
           path: ~/.cache/go-build
           key: go-relay-${{ runner.os }}-${{ hashFiles('apps/relay/go.sum') }}-${{ github.sha }}
 
+  companion_cloud:
+    name: check (companion-cloud)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['companion-cloud'] == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fail when the path filter failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::The changes job did not succeed ($CHANGES_RESULT); no check can be skipped."
+          exit 1
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: false
+          install: false
+          go: true
+      # Keep Companion Cloud's clean-room module cache isolated from the root
+      # gomod cache so zero upstream Linger dependencies mix into its Go cache.
+      - id: gomod
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-companion-cloud-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('services/companion-cloud/go.sum') }}
+          restore-keys: gomod-companion-cloud-v1-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-companion-cloud-${{ runner.os }}-${{ hashFiles('services/companion-cloud/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-companion-cloud-${{ runner.os }}-${{ hashFiles('services/companion-cloud/go.sum') }}-
+            go-companion-cloud-${{ runner.os }}-
+      - if: github.event_name == 'push'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
+      - name: Check Companion Cloud compliance gate, -race tests, and build
+        run: |
+          make check-companion-cloud
+          make -C services/companion-cloud build
+      - if: success() && github.event_name == 'push'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.gomod.outputs.cache-hit != 'true'
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.gomod.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        with:
+          path: ~/.cache/go-build
+          key: go-companion-cloud-${{ runner.os }}-${{ hashFiles('services/companion-cloud/go.sum') }}-${{ github.sha }}
+
   computer_go:
     name: check (computer-go)
     needs: changes
@@ -773,6 +834,7 @@ jobs:
       - contracts
       - teamhub
       - relay
+      - companion_cloud
       - computer_go
       - computer_go_windows
       - teamhub_cli_windows
@@ -796,11 +858,13 @@ jobs:
             --keep-latest go-computer-go-Linux- \
             --keep-latest go-computer-go-windows- \
             --keep-latest go-relay-Linux- \
+            --keep-latest go-companion-cloud-Linux- \
             --keep-latest go-contracts-Linux- \
             --keep-latest golangci-lint-Linux- \
             --keep-latest golangci-lint-daemon-Linux- \
             --keep-latest gomod-Linux-X64- \
             --keep-latest gomod-relay-v2-Linux-X64- \
+            --keep-latest gomod-companion-cloud-v1-Linux-X64- \
             --keep-latest gomod-Windows-X64- \
             --keep-latest node-modules-Linux-X64- \
             --keep-latest node-cache-Windows-x64-pnpm- \

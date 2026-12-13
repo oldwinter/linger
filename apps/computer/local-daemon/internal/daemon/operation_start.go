@@ -152,7 +152,12 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 			prepared.cancelFrom("operation_lifecycle")
 		}
 	}
-	active := &activeOperation{identity: identity, ctx: operationCtx, cancel: cancel}
+	active := &activeOperation{
+		identity:    identity,
+		ctx:         operationCtx,
+		cancel:      cancel,
+		queueWaitMs: d.extractQueueWaitMs(command.Payload),
+	}
 	emitEvent := d.operationEventEmitter(command, identity, active)
 	var preparedCLI lingercontext.PreparedRunCLI
 	if spec.OperationKind == "run.start" {

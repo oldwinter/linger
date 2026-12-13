@@ -48,6 +48,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localmedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
@@ -226,6 +227,7 @@ type App struct {
 	pairedPhones                   *pairedphone.Service
 	benchmarkHandler               *benchmark.Handler
 	localAiLab                     *localailab.Service
+	localHealthOrchestrator        *localhealth.Orchestrator
 	localMedia                     *localmedia.Service
 	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
 	mobileGateway                  *mobilegateway.Gateway

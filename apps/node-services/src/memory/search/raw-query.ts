@@ -1,8 +1,7 @@
 import type { PersonalKnowledgeQueryRequest } from "@linger/wire-contracts/node-services-internal/client";
 import type { ChunkSearchProvider, IndexedChunkMatch } from "../chunk-index.js";
 import type { RawSourceReference } from "./source-store.js";
-import { searchBm25, tokenizeSearchText } from "../../bm25.js";
-import { rerankLexicalCandidates } from "./lexical-rerank.js";
+import { searchBm25f, type Bm25fDocument } from "../../bm25.js";
 import { chunkSource, type SourceChunk } from "./chunks.js";
 import {
   MAX_SOURCE_FILES,
@@ -168,8 +167,8 @@ async function searchAvailableRawSources(
         (sourcePriority.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
         (sourcePriority.get(b.id) ?? Number.MAX_SAFE_INTEGER),
     );
-  // A missing derived chunk index can fall back to DB-backed Raw BM25, never local files.
-  const documents: Array<{ value: Omit<RawMatch, "score">; text: string }> = [];
+  // A missing derived chunk index can fall back to DB-backed Raw BM25F, never local files.
+  const documents: Array<Bm25fDocument<Omit<RawMatch, "score">>> = [];
   let bytes = 0;
   let limited =
     resolved.sources.length > MAX_SOURCE_FILES ||
@@ -182,29 +181,29 @@ async function searchAvailableRawSources(
       limited = true;
       break;
     }
+    const originKind = rawSourceOriginKind(source);
     const chunks = chunkSource(text);
     for (const chunk of chunks) {
+      const heading =
+        chunk.heading !== "Source text"
+          ? chunk.headingPath.join(" ")
+          : undefined;
       documents.push({
         value: { source, chunk, chunks },
-        text: `${source.title}\n${chunk.heading}\n${chunk.content}`,
+        title: source.title,
+        ...(heading ? { heading } : {}),
+        text: chunk.content,
+        date: source.date,
+        kind: originKind,
       });
     }
   }
   const seen = new Set<string>();
-  // The scan has one ranking, so alternate wordings join the query's terms.
-  const scanQuery = [input.query, ...(input.alternates ?? [])].join(" ");
-  const terms = [...new Set(tokenizeSearchText(scanQuery))];
-  const ranked = searchBm25(documents, scanQuery);
-  const matches = rerankLexicalCandidates(
-    ranked,
-    terms,
-    {
-      matchedTerms: ({ coverage }) => coverage * terms.length,
-      titleTerms: ({ value }) => tokenizeSearchText(value.source.title),
-      score: ({ score }) => score,
-    },
-    ranked.length,
-  )
+  const ranked = searchBm25f(documents, input.query, {
+    ...(input.alternates?.length ? { alternates: input.alternates } : {}),
+    ...(input.as_of ? { asOf: input.as_of } : {}),
+  });
+  const matches = ranked
     .flatMap(({ value, score }) => {
       if (seen.has(value.source.id)) return [];
       seen.add(value.source.id);

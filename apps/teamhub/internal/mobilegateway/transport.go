@@ -679,6 +679,8 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			}
 		case "error":
 			return fmt.Errorf("relay refused the host: %s", message.Code)
+		case "revoke":
+			return errors.New("relay revoked this host")
 		}
 	}
 }

@@ -1814,6 +1814,27 @@ func (e LocalModelRecommendationReason) Valid() bool {
 	}
 }
 
+// Defines values for LocalModelStandbyPolicy.
+const (
+	LocalModelStandbyPolicyFallbackRoute   LocalModelStandbyPolicy = "fallback_route"
+	LocalModelStandbyPolicySkipWhenStandby LocalModelStandbyPolicy = "skip_when_standby"
+	LocalModelStandbyPolicyWakeOnDemand    LocalModelStandbyPolicy = "wake_on_demand"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelStandbyPolicy enum.
+func (e LocalModelStandbyPolicy) Valid() bool {
+	switch e {
+	case LocalModelStandbyPolicyFallbackRoute:
+		return true
+	case LocalModelStandbyPolicySkipWhenStandby:
+		return true
+	case LocalModelStandbyPolicyWakeOnDemand:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelState.
 const (
 	LocalModelStateAbsent      LocalModelState = "absent"
@@ -5623,6 +5644,9 @@ type LocalModelQuantMethod string
 // LocalModelRecommendationReason One structured reason explaining a row's fit and strengths on this host.
 type LocalModelRecommendationReason string
 
+// LocalModelStandbyPolicy Policy governing background model calls when the target local model is unloaded on standby.
+type LocalModelStandbyPolicy string
+
 // LocalModelState absent: not on disk. idle: on disk, holding no memory. loading reserves its memory before it finishes; loaded is registered with the local gateway and Pi.
 type LocalModelState string
 
@@ -5725,15 +5749,21 @@ type LocalModelsSnapshot struct {
 	// Debug Present only when localmodels debug mode (tiny or simulate) is active on the Computer. config_path is shown only to the Computer owner.
 	Debug *LocalModelsDebugInfo `json:"debug,omitempty"`
 
+	// ForegroundQuietMs Optional quiet window in milliseconds after foreground activity before background inference may resume on constrained local hardware.
+	ForegroundQuietMs *int64 `json:"foreground_quiet_ms,omitempty"`
+
 	// Host Hardware and software of the Computer as localmodels reports it.
 	Host   *LocalModelHost `json:"host,omitempty"`
 	Models []LocalModel    `json:"models"`
 
 	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ObservedAt  Timestamp                     `json:"observed_at"`
-	Pools       []LocalModelPool              `json:"pools"`
-	Reason      *LocalModelsUnavailableReason `json:"reason,omitempty"`
-	ToolVersion *string                       `json:"tool_version,omitempty"`
+	ObservedAt Timestamp                     `json:"observed_at"`
+	Pools      []LocalModelPool              `json:"pools"`
+	Reason     *LocalModelsUnavailableReason `json:"reason,omitempty"`
+
+	// StandbyPolicy Policy governing background model calls when the target local model is unloaded on standby.
+	StandbyPolicy *LocalModelStandbyPolicy `json:"standby_policy,omitempty"`
+	ToolVersion   *string                  `json:"tool_version,omitempty"`
 }
 
 // LocalModelsUnavailableCode Why a Computer reports no model library. TOOL_NOT_INSTALLED: its Computer config names no localmodels tool. TOOL_FAILED: the tool did not answer library status.

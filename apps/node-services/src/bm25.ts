@@ -62,3 +62,12 @@ export function tokenizeSearchText(value: string): string[] {
   }
   return tokens;
 }
+
+export {
+  searchBm25f,
+  tokenizeBm25f,
+  type Bm25fDocument,
+  type Bm25fFieldWeights,
+  type Bm25fResult,
+  type Bm25fSearchOptions,
+} from "./bm25f.js";

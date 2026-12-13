@@ -4,6 +4,7 @@ import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 
 import { panelUrlPreviewPlugin } from "./panel-url-preview.mjs";
 import { probeTeamHubHealth } from "./static-host.mjs";
+import { hugeiconsPerIconImports } from "./vitest.hugeicons-imports";
 
 const appRoot = fileURLToPath(new URL(".", import.meta.url));
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -382,6 +383,10 @@ export default defineConfig(({ command, mode }) => {
     },
     plugins: [
       react(),
+      {
+        ...hugeiconsPerIconImports(),
+        apply: "build",
+      },
       {
         name: "commute-editor-url",
         apply: "build",

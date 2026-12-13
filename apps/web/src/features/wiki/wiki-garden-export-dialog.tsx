@@ -435,7 +435,7 @@ function GardenBlockedAlertCard({
 
   return (
     <div
-      className="flex flex-1 flex-col gap-3 overflow-y-auto rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-[var(--app-status-danger-text)]"
+      className="flex shrink-0 flex-col gap-3 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-[var(--app-status-danger-text)]"
       role="alert"
     >
       <div className="flex items-start gap-2.5">
@@ -478,7 +478,7 @@ function GardenBlockedAlertCard({
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <span
-                  className="rounded bg-[var(--app-status-danger-border)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--app-status-danger-text)]"
+                  className="rounded border border-[var(--app-status-danger-border)] bg-app-surface px-1.5 py-0.5 text-[11px] font-medium text-[var(--app-status-danger-text)]"
                   title={finding.rule}
                 >
                   {sevLabel} &middot; {ruleLabel}

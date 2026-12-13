@@ -70,6 +70,20 @@ export const trayMessages = defineMessages("tray", {
     other: "{count} outbound requests awaiting approval",
   },
   privacyNetworkSublabelActive: "Off-device traffic observed recently",
+  localModelCheckup: "Local Model Checkup",
+  localModelCheckupAdvisory: {
+    one: "Local Model Checkup · {count} Suggestion",
+    other: "Local Model Checkup · {count} Suggestions",
+  },
+  localModelCheckupCritical: "Local Model Checkup · Action Needed",
+  localModelCheckupRegressed: "Local Model Checkup · Rollback Ready",
+  localModelCheckupSublabelAdvisory: {
+    one: "{count} tuning suggestion ready",
+    other: "{count} tuning suggestions ready",
+  },
+  localModelCheckupSublabelCritical: "Local inference bottleneck detected",
+  localModelCheckupSublabelRegressed:
+    "Recent tuning regressed · One-click rollback",
   airgapMode: "Air-Gapped Mode",
   airgapSublabelActive: "Hard-locked to local loopback",
   airgapSublabelBlocked: {

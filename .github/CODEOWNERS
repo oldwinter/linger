@@ -9,3 +9,27 @@
 /apps/web/build-assets.mjs @oldwinter
 /.github/CODEOWNERS @oldwinter
 /.github/workflows/evolution-ratchet.yml @oldwinter
+
+# OpenEvolve Track A (Pi compaction and thinking-gear) evaluators and locked holdout.
+/evolution/openevolve/track-a-pi/datasets/holdout.json @oldwinter
+/evolution/openevolve/track-a-pi/datasets/manifest.json @oldwinter
+/evolution/openevolve/track-a-pi/eval_runner.mjs @oldwinter
+/evolution/openevolve/track-a-pi/evaluator.py @oldwinter
+/evolution/openevolve/track-a-pi/track-a-pi.test.mjs @oldwinter
+/evolution/openevolve/track-a-pi/verify_holdout.py @oldwinter
+
+# OpenEvolve Track B (Red/Blue secret redaction co-evolution) evaluators and locked holdout.
+/evolution/openevolve/track-b-redteam/blue_runner.mjs @oldwinter
+/evolution/openevolve/track-b-redteam/coevolution_evaluator.py @oldwinter
+/evolution/openevolve/track-b-redteam/datasets/benign_holdout.json @oldwinter
+/evolution/openevolve/track-b-redteam/datasets/secret_holdout.json @oldwinter
+/evolution/openevolve/track-b-redteam/synth_secrets.py @oldwinter
+/evolution/openevolve/track-b-redteam/track-b-redteam.test.mjs @oldwinter
+/evolution/openevolve/track-b-redteam/verify_holdout.py @oldwinter
+
+# OpenEvolve Track C (Bilingual memory retrieval) evaluators and locked holdout.
+/evolution/openevolve/track-c-memory/datasets/holdout.json @oldwinter
+/evolution/openevolve/track-c-memory/eval_runner.mjs @oldwinter
+/evolution/openevolve/track-c-memory/evaluator.py @oldwinter
+/evolution/openevolve/track-c-memory/track-c-memory.test.mjs @oldwinter
+/evolution/openevolve/track-c-memory/verify_holdout.py @oldwinter

@@ -57,6 +57,12 @@ import {
   CompanionSwitchRow,
 } from "./companion-ui";
 
+function conflictStatusMessage(status: CompanionSyncConflict["status"]) {
+  if (status === "open") return m.syncConflictStatusOpen;
+  if (status === "dismissed") return m.syncConflictStatusDismissed;
+  return m.syncConflictStatusResolved;
+}
+
 export function CompanionSyncSection({
   expert,
   status,
@@ -555,7 +561,7 @@ export function CompanionSyncSection({
                           conflict.status === "open" ? "warning" : "neutral"
                         }
                       >
-                        {conflict.status}
+                        {t(conflictStatusMessage(conflict.status))}
                       </StatusPill>
                     </div>
                     <p className="mt-0.5 text-xs text-muted-foreground">

@@ -1721,7 +1721,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			memBytes,
 			servedID,
 			entry.Parameters,
-			b.cfg.MaxContextTokens,
+			b.effectiveMaxContextTokens(),
 		)
 		family := DetectOMLXModelFamily(servedID, "")
 		profile := ResolveOMLXProfile(servedID, family, contextTokens)

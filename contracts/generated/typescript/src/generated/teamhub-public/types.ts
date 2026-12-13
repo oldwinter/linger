@@ -1733,6 +1733,145 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-health/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read lightweight tenant-wide local model health summaries across owned Local Computers. */
+    get: operations["getTenantLocalHealthSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read full local model health overview, latest report, tuning snapshots, verification state, and policy for one Local Computer. */
+    get: operations["getLocalHealthOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an on-demand local deterministic model health checkup on an owned Local Computer. */
+    post: operations["runLocalHealthCheckup"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/apply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Apply selected local health tuning findings atomically with a rollback snapshot and post-tuning verification window. */
+    post: operations["applyLocalHealthTuning"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Roll back a previously applied local health tuning snapshot with manual drift protection. */
+    post: operations["rollbackLocalHealthTuning"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Snooze, dismiss, or mark viewed a local model health report or finding. */
+    post: operations["dismissLocalHealthFinding"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update local model health checkup cadence, verification window, and future auto-apply policy on one Local Computer. */
+    patch: operations["updateLocalHealthPolicy"];
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/perf-rollup": {
     parameters: {
       query?: never;
@@ -13518,6 +13657,523 @@ export interface components {
     SystemTelemetryErrorResponse: {
       error: components["schemas"]["SystemTelemetryError"];
     };
+    /**
+     * @description Highest tenant-wide local model health severity across owned Local Computers.
+     * @enum {string}
+     */
+    LocalHealthSummarySeverity:
+      | "none"
+      | "collecting"
+      | "healthy"
+      | "advisory"
+      | "critical"
+      | "regressed";
+    /**
+     * @description Active local inference engine family observed on the Local Computer.
+     * @enum {string}
+     */
+    LocalHealthEngineKind:
+      | "llamacpp"
+      | "omlx_managed"
+      | "omlx_attached"
+      | "ollama"
+      | "lmstudio"
+      | "byok_other"
+      | "none";
+    /**
+     * @description Current local model health lifecycle state for one Local Computer.
+     * @enum {string}
+     */
+    LocalHealthStatus:
+      | "hidden_cloud_only"
+      | "collecting"
+      | "healthy"
+      | "advisory"
+      | "critical"
+      | "regressed";
+    /**
+     * @description Deterministic local model health checkup rule identifier.
+     * @enum {string}
+     */
+    LocalHealthRuleId:
+      | "R01_OOM_STEPDOWN"
+      | "R02_EXTERNAL_VRAM_CONTENTION"
+      | "R03_QUEUE_CONTENTION"
+      | "R04_KV_CACHE_THRASH"
+      | "R05_DECODE_TOO_SLOW_FOR_TIER"
+      | "R06_REASONING_BLOAT"
+      | "R07_TTL_TOO_SHORT_COLD_CHURN"
+      | "R08_TTL_TOO_LONG_MEM_PRESSURE"
+      | "R09_STANDBY_BG_STARVATION"
+      | "R10_OMLX_STALL_OR_ERROR_SPIKE"
+      | "R11_THERMAL_THROTTLE_SUSTAINED"
+      | "R12_HEADROOM_UPGRADE_OPPORTUNITY";
+    /** @enum {string} */
+    LocalHealthVerificationVerdict:
+      | "collecting"
+      | "improved"
+      | "neutral"
+      | "regressed"
+      | "inconclusive_low_sample"
+      | "inconclusive_config_drifted"
+      | "rolled_back";
+    /** @description Lightweight per-computer health summary for ambient badges, Live Center, and Desktop tray surfaces. */
+    LocalHealthComputerSummary: {
+      computer_id: components["schemas"]["Id"];
+      computer_name: string;
+      online: boolean;
+      supported: boolean;
+      viewer_is_owner: boolean;
+      writable: boolean;
+      engine_kind: components["schemas"]["LocalHealthEngineKind"];
+      status: components["schemas"]["LocalHealthStatus"];
+      health_score: number;
+      sample_turns: number;
+      min_sample_turns: number;
+      active_report_id?: string | null;
+      active_report_fingerprint?: string | null;
+      top_rule_id?: components["schemas"]["LocalHealthRuleId"] | null;
+      top_bottleneck_code?: string | null;
+      actionable_finding_count: number;
+      /** Format: int64 */
+      snoozed_until_ms?: number | null;
+      verification_verdict?:
+        | components["schemas"]["LocalHealthVerificationVerdict"]
+        | null;
+      rollback_recommended: boolean;
+      /** Format: int64 */
+      updated_at_ms: number;
+    };
+    /** @description Lightweight tenant-wide rollup of local model health across the viewer's Local Computers. */
+    TenantLocalHealthSummaryResponse: {
+      highest_severity: components["schemas"]["LocalHealthSummarySeverity"];
+      actionable_count: number;
+      regressed_count: number;
+      computers: components["schemas"]["LocalHealthComputerSummary"][];
+    };
+    /** @description Sample gate progress before automatic periodic checkup reports are emitted. */
+    LocalHealthSamplingProgress: {
+      valid_turns: number;
+      min_sample_turns: number;
+      /** Format: double */
+      active_hours: number;
+      /** Format: double */
+      min_active_hours: number;
+      ready: boolean;
+      window_days: number;
+    };
+    /** @description Deterministic aggregated local inference metrics over a checkup or verification window. */
+    LocalHealthWindowMetrics: {
+      /** Format: double */
+      decode_tok_s_avg?: number | null;
+      /** Format: double */
+      decode_tok_s_p50?: number | null;
+      /** Format: double */
+      decode_tok_s_p95?: number | null;
+      /** Format: double */
+      ttft_ms_p50?: number | null;
+      /** Format: double */
+      ttft_ms_p95?: number | null;
+      /** Format: double */
+      cache_hit_rate_pct?: number | null;
+      /** Format: double */
+      queued_ms_p95?: number | null;
+      /** Format: double */
+      error_rate_pct: number;
+      /** Format: double */
+      user_cancel_rate_pct: number;
+      /** Format: double */
+      cold_load_rate_pct: number;
+      /** Format: int64 */
+      standby_reject_count: number;
+      /** Format: int64 */
+      oom_stepdown_count: number;
+      /** Format: int64 */
+      thermal_throttle_count: number;
+      /** Format: int64 */
+      omlx_stall_count: number;
+      /** Format: double */
+      reasoning_token_ratio_pct?: number | null;
+      /** Format: int64 */
+      valid_turns: number;
+    };
+    /** @enum {string} */
+    LocalHealthTriggerMode: "periodic" | "critical_event" | "manual";
+    /** @enum {string} */
+    LocalHealthReportSeverity: "healthy" | "advisory" | "critical";
+    /** @enum {string} */
+    LocalHealthReportStatus:
+      | "ready"
+      | "viewed"
+      | "partially_applied"
+      | "applied"
+      | "dismissed"
+      | "snoozed"
+      | "superseded";
+    /** @enum {string} */
+    LocalHealthFindingSeverity: "critical" | "advisory";
+    /** @enum {string} */
+    LocalHealthConfidence: "high" | "medium";
+    /** @enum {string} */
+    LocalHealthImpactCategory:
+      | "stability"
+      | "reliability"
+      | "latency"
+      | "memory"
+      | "quality_upgrade";
+    /** @enum {string} */
+    LocalHealthActionKind: "apply_tuning" | "manual_guide";
+    /** @enum {string} */
+    LocalHealthRiskLevel: "low" | "medium" | "high";
+    /**
+     * @description Whether a finding requires explicit user confirmation or is eligible for future safe auto-apply.
+     * @enum {string}
+     */
+    LocalHealthApplyPolicy: "confirm_required" | "auto_eligible";
+    /** @description Regression guard thresholds frozen with a finding and evaluated during post-tuning verification. */
+    LocalHealthAutoRollbackGuard: {
+      window_sec: number;
+      min_turns: number;
+      /** Format: double */
+      max_error_rate_delta_pct: number;
+      /** Format: double */
+      max_decode_tok_s_drop_pct: number;
+      /** Format: double */
+      max_ttft_ms_increase_pct: number;
+      max_new_oom_stepdowns: number;
+      /** Format: double */
+      max_user_cancel_rate_delta_pct: number;
+    };
+    /** @description Single structured numeric measurement supporting a diagnostic finding. */
+    LocalHealthEvidenceMetric: {
+      key: string;
+      /** Format: double */
+      value: number;
+      unit: string;
+      /** Format: double */
+      threshold?: number | null;
+      /** Format: double */
+      baseline_value?: number | null;
+    };
+    /** @description External desktop application holding significant GPU VRAM or unified memory. */
+    LocalHealthExternalHolder: {
+      name: string;
+      /** Format: double */
+      memory_gb: number;
+    };
+    /**
+     * @description Control plane layer that owns one tuning parameter change.
+     * @enum {string}
+     */
+    LocalHealthParamLayer: "daemon" | "teamhub" | "external";
+    /** @description Exact before and after configuration diff for one tuning knob. */
+    LocalHealthParamDiff: {
+      knob_key: string;
+      layer: components["schemas"]["LocalHealthParamLayer"];
+      target_id?: string | null;
+      before_value: string;
+      after_value: string;
+      unit?: string | null;
+    };
+    /**
+     * @description Distinguishes copyable CLI commands from localized UI guidance steps.
+     * @enum {string}
+     */
+    LocalHealthManualCommandKind: "shell_command" | "ui_instruction";
+    /** @description Copyable shell or UI guidance instruction for read-only external engines or manual actions. */
+    LocalHealthManualCommand: {
+      engine: components["schemas"]["LocalHealthEngineKind"];
+      label_code: string;
+      command: string;
+      kind?: components["schemas"]["LocalHealthManualCommandKind"];
+    };
+    /** @description Scalar parameter value used to interpolate localized benefit and cost copy. */
+    LocalHealthParamValue: string | number;
+    /** @description Structured key-value map for localized benefit or cost message interpolation. */
+    LocalHealthTemplateParams: {
+      [key: string]: components["schemas"]["LocalHealthParamValue"];
+    };
+    /** @description Deterministic diagnostic finding with structured evidence, parameter diffs, and rollback guard. */
+    LocalHealthFinding: {
+      finding_id: string;
+      rule_id: components["schemas"]["LocalHealthRuleId"];
+      dedup_fingerprint: string;
+      severity: components["schemas"]["LocalHealthFindingSeverity"];
+      confidence: components["schemas"]["LocalHealthConfidence"];
+      impact_category: components["schemas"]["LocalHealthImpactCategory"];
+      model_id: string;
+      engine: string;
+      evidence_rule_ids: components["schemas"]["LocalHealthRuleId"][];
+      bottleneck_code: string;
+      action_kind: components["schemas"]["LocalHealthActionKind"];
+      writable: boolean;
+      requires_reload: boolean;
+      estimated_reload_sec: number;
+      risk_level: components["schemas"]["LocalHealthRiskLevel"];
+      apply_policy: components["schemas"]["LocalHealthApplyPolicy"];
+      auto_rollback_guard: components["schemas"]["LocalHealthAutoRollbackGuard"];
+      evidence_metrics: components["schemas"]["LocalHealthEvidenceMetric"][];
+      sparkline_points: number[];
+      /** Format: double */
+      sparkline_threshold?: number | null;
+      external_holders: components["schemas"]["LocalHealthExternalHolder"][];
+      param_diffs: components["schemas"]["LocalHealthParamDiff"][];
+      manual_commands: components["schemas"]["LocalHealthManualCommand"][];
+      benefit_code: string;
+      benefit_params: components["schemas"]["LocalHealthTemplateParams"];
+      cost_code: string;
+      cost_params: components["schemas"]["LocalHealthTemplateParams"];
+      applied: boolean;
+      dismissed: boolean;
+    };
+    /** @description Complete locally computed diagnostic checkup report with ranked findings and frozen metrics. */
+    LocalHealthReport: {
+      report_id: string;
+      computer_id: components["schemas"]["Id"];
+      hardware_fingerprint: string;
+      trigger_mode: components["schemas"]["LocalHealthTriggerMode"];
+      severity: components["schemas"]["LocalHealthReportSeverity"];
+      health_score: number;
+      /** Format: int64 */
+      window_start_ms: number;
+      /** Format: int64 */
+      window_end_ms: number;
+      sample_turns: number;
+      low_sample_warning: boolean;
+      status: components["schemas"]["LocalHealthReportStatus"];
+      primary_bottleneck_code: string;
+      findings: components["schemas"]["LocalHealthFinding"][];
+      secondary_findings: components["schemas"]["LocalHealthFinding"][];
+      metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      /** Format: int64 */
+      created_at_ms: number;
+      /** Format: int64 */
+      notified_at_ms?: number | null;
+      /** Format: int64 */
+      snoozed_until_ms?: number | null;
+      /** Format: int64 */
+      dismissed_at_ms?: number | null;
+    };
+    /** @description Compact history item for a previously generated local health checkup report. */
+    LocalHealthReportSummary: {
+      report_id: string;
+      trigger_mode: components["schemas"]["LocalHealthTriggerMode"];
+      severity: components["schemas"]["LocalHealthReportSeverity"];
+      health_score: number;
+      sample_turns: number;
+      low_sample_warning: boolean;
+      status: components["schemas"]["LocalHealthReportStatus"];
+      primary_bottleneck_code: string;
+      finding_count: number;
+      /** Format: int64 */
+      created_at_ms: number;
+    };
+    /** @enum {string} */
+    LocalHealthDeltaDirection: "improved" | "neutral" | "regressed";
+    /** @description Before-versus-after comparison for one metric during post-tuning verification. */
+    LocalHealthMetricDelta: {
+      metric_key: string;
+      /** Format: double */
+      before_value: number;
+      /** Format: double */
+      after_value: number;
+      /** Format: double */
+      delta_pct: number;
+      unit: string;
+      direction: components["schemas"]["LocalHealthDeltaDirection"];
+    };
+    /** @description Post-tuning 48-hour / N-turn baseline comparison and regression verdict. */
+    LocalHealthVerification: {
+      verification_id: string;
+      snapshot_id: string;
+      report_id: string;
+      computer_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      baseline_start_ms: number;
+      /** Format: int64 */
+      baseline_end_ms: number;
+      /** Format: int64 */
+      eval_start_ms: number;
+      /** Format: int64 */
+      eval_target_end_ms: number;
+      min_post_turns: number;
+      post_valid_turns: number;
+      baseline_metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      post_metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      deltas: components["schemas"]["LocalHealthMetricDelta"][];
+      verdict: components["schemas"]["LocalHealthVerificationVerdict"];
+      rollback_recommended: boolean;
+      auto_rollback_triggered: boolean;
+      /** Format: int64 */
+      evaluated_at_ms?: number | null;
+      /** Format: int64 */
+      updated_at_ms: number;
+    };
+    /** @enum {string} */
+    LocalHealthExecutionMode: "user_confirmed" | "auto_safe";
+    /** @enum {string} */
+    LocalHealthSnapshotStatus:
+      | "pending_apply"
+      | "applying"
+      | "applied"
+      | "rolling_back"
+      | "rolled_back"
+      | "rolled_back_on_error"
+      | "failed_needs_reconcile";
+    /** @description Immutable configuration snapshot recorded before one-click tuning application to guarantee rollback. */
+    LocalHealthTuningSnapshot: {
+      snapshot_id: string;
+      idempotency_key: string;
+      report_id: string;
+      finding_ids: string[];
+      computer_id: components["schemas"]["Id"];
+      execution_mode: components["schemas"]["LocalHealthExecutionMode"];
+      status: components["schemas"]["LocalHealthSnapshotStatus"];
+      param_diffs: components["schemas"]["LocalHealthParamDiff"][];
+      /** Format: int64 */
+      applied_at_ms?: number | null;
+      /** Format: int64 */
+      rolled_back_at_ms?: number | null;
+      rollback_reason?: string | null;
+      can_rollback: boolean;
+      error_detail?: string | null;
+      /** Format: int64 */
+      created_at_ms: number;
+    };
+    /** @enum {string} */
+    LocalHealthPolicyMode: "recommend_only" | "auto_safe" | "disabled";
+    /**
+     * @description Maximum risk tier eligible for future safe automatic tuning.
+     * @enum {string}
+     */
+    LocalHealthAutoRiskLevel: "low" | "medium";
+    /** @description Local checkup cadence, verification window, and future auto-apply policy on one Local Computer. */
+    LocalHealthPolicy: {
+      mode: components["schemas"]["LocalHealthPolicyMode"];
+      periodic_interval_hours: number;
+      verification_hours: number;
+      min_sample_turns: number;
+      max_auto_risk_level: components["schemas"]["LocalHealthAutoRiskLevel"];
+      auto_rollback_enabled: boolean;
+      /** Format: int64 */
+      updated_at_ms: number;
+    };
+    /** @description Full local model health overview for one Local Computer, including reports, snapshots, verification, and policy. */
+    LocalHealthOverviewResponse: {
+      supported: boolean;
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      viewer_is_owner: boolean;
+      writable: boolean;
+      engine_kind: components["schemas"]["LocalHealthEngineKind"];
+      status: components["schemas"]["LocalHealthStatus"];
+      health_score: number;
+      /** Format: int64 */
+      daemon_config_gen: number;
+      sampling_progress: components["schemas"]["LocalHealthSamplingProgress"];
+      current_metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      latest_report: components["schemas"]["LocalHealthReport"] | null;
+      recent_reports: components["schemas"]["LocalHealthReportSummary"][];
+      active_verification:
+        | components["schemas"]["LocalHealthVerification"]
+        | null;
+      snapshots: components["schemas"]["LocalHealthTuningSnapshot"][];
+      policy: components["schemas"]["LocalHealthPolicy"];
+    };
+    RunLocalHealthCheckupRequest: {
+      /** @description When true, emit an on-demand report during the sampling window with low_sample_warning set. */
+      force?: boolean;
+    };
+    RunLocalHealthCheckupResponse: {
+      report: components["schemas"]["LocalHealthReport"];
+      overview: components["schemas"]["LocalHealthOverviewResponse"];
+    };
+    ApplyLocalHealthTuningRequest: {
+      report_id: string;
+      finding_ids: string[];
+      idempotency_key: components["schemas"]["IdempotencyKey"];
+      /** Format: int64 */
+      expected_daemon_config_gen?: number;
+    };
+    ApplyLocalHealthTuningResponse: {
+      snapshot: components["schemas"]["LocalHealthTuningSnapshot"];
+      verification?: components["schemas"]["LocalHealthVerification"] | null;
+      pending_agent_switches: components["schemas"]["Id"][];
+      reload_required: boolean;
+      estimated_reload_sec: number;
+    };
+    /** @enum {string} */
+    LocalHealthApplyConflictErrorCode: "APPLY_IN_PROGRESS" | "CONFIG_DRIFTED";
+    /** @description Error payload returned when tuning application hits concurrency or configuration drift. */
+    LocalHealthApplyConflictError: {
+      code: components["schemas"]["LocalHealthApplyConflictErrorCode"];
+      message: string;
+      request_id: string;
+      drifted_keys?: string[];
+      details?: components["schemas"]["ErrorDetail"][];
+      /** @default false */
+      retryable: boolean;
+    };
+    LocalHealthApplyConflictErrorResponse: {
+      error: components["schemas"]["LocalHealthApplyConflictError"];
+    };
+    RollbackLocalHealthTuningRequest: {
+      snapshot_id: string;
+      idempotency_key: components["schemas"]["IdempotencyKey"];
+      force?: boolean;
+      skip_drifted_keys?: boolean;
+      reason?: string;
+    };
+    RollbackLocalHealthTuningResponse: {
+      snapshot: components["schemas"]["LocalHealthTuningSnapshot"];
+      restored_keys: string[];
+      skipped_keys: string[];
+    };
+    /** @enum {string} */
+    LocalHealthRollbackConflictErrorCode:
+      | "MANUAL_DRIFT_DETECTED"
+      | "ROLLBACK_IN_PROGRESS";
+    /** @description Error payload returned when rollback detects manual configuration drift or an in-progress rollback. */
+    LocalHealthRollbackConflictError: {
+      code: components["schemas"]["LocalHealthRollbackConflictErrorCode"];
+      message: string;
+      request_id: string;
+      drifted_keys: string[];
+      details?: components["schemas"]["ErrorDetail"][];
+      /** @default false */
+      retryable: boolean;
+    };
+    LocalHealthRollbackConflictErrorResponse: {
+      error: components["schemas"]["LocalHealthRollbackConflictError"];
+    };
+    /** @enum {string} */
+    LocalHealthDismissAction: "snooze" | "dismiss" | "mark_viewed";
+    DismissLocalHealthFindingRequest: {
+      report_id: string;
+      action: components["schemas"]["LocalHealthDismissAction"];
+      finding_id?: string;
+      rule_id?: components["schemas"]["LocalHealthRuleId"];
+      dedup_fingerprint?: string;
+      snooze_days?: number;
+    };
+    DismissLocalHealthFindingResponse: {
+      ok: boolean;
+      report_status: components["schemas"]["LocalHealthReportStatus"];
+      /** Format: int64 */
+      muted_until_ms?: number | null;
+    };
+    /** @description Partial update to a Local Computer's health checkup policy. */
+    LocalHealthPolicyPatch: {
+      mode?: components["schemas"]["LocalHealthPolicyMode"];
+      periodic_interval_hours?: number;
+      verification_hours?: number;
+      min_sample_turns?: number;
+      max_auto_risk_level?: components["schemas"]["LocalHealthAutoRiskLevel"];
+      auto_rollback_enabled?: boolean;
+    };
+    UpdateLocalHealthPolicyResponse: {
+      policy: components["schemas"]["LocalHealthPolicy"];
+    };
     /** @description Persistent per-model local inference performance summary aggregated over 7d or 30d in the Daemon SQLite store. */
     LocalModelPerfRollup: {
       model_id: string;
@@ -22738,6 +23394,24 @@ export interface components {
         "application/json": components["schemas"]["SystemTelemetryErrorResponse"];
       };
     };
+    /** @description Tuning application conflicted with an in-flight apply or configuration drift since the checkup report was read. */
+    LocalHealthApplyConflict: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["LocalHealthApplyConflictErrorResponse"];
+      };
+    };
+    /** @description Rollback detected manual configuration edits made after the tuning snapshot was applied, or another rollback is already in progress. */
+    LocalHealthRollbackConflict: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["LocalHealthRollbackConflictErrorResponse"];
+      };
+    };
     /** @description The resource existed but was explicitly removed and cannot be reused. */
     Gone: {
       headers: {
@@ -25791,6 +26465,227 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getTenantLocalHealthSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-wide local model health summary rollup. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TenantLocalHealthSummaryResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getLocalHealthOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Full local model health overview for the requested Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalHealthOverviewResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  runLocalHealthCheckup: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["RunLocalHealthCheckupRequest"];
+      };
+    };
+    responses: {
+      /** @description Newly generated local health checkup report and refreshed overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RunLocalHealthCheckupResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  applyLocalHealthTuning: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ApplyLocalHealthTuningRequest"];
+      };
+    };
+    responses: {
+      /** @description Recorded tuning snapshot, optional verification handle, and reload metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApplyLocalHealthTuningResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["LocalHealthApplyConflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rollbackLocalHealthTuning: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RollbackLocalHealthTuningRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated snapshot status and lists of restored and skipped parameter keys. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RollbackLocalHealthTuningResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["LocalHealthRollbackConflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  dismissLocalHealthFinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DismissLocalHealthFindingRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated report status and optional mute expiry timestamp. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DismissLocalHealthFindingResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateLocalHealthPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalHealthPolicyPatch"];
+      };
+    };
+    responses: {
+      /** @description Updated local model health policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["UpdateLocalHealthPolicyResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getLocalComputerPerfRollup: {

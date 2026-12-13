@@ -90,6 +90,13 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 		"GET /v0/tenants/:/personal-wiki/graph",
 		"POST /v0/work-items/:/comments",
 		"GET /v0/tenants/:/local-computers/:/local-models",
+		"GET /v0/tenants/:/local-health/summary",
+		"GET /v0/tenants/:/local-computers/:/local-health",
+		"POST /v0/tenants/:/local-computers/:/local-health/run",
+		"POST /v0/tenants/:/local-computers/:/local-health/apply",
+		"POST /v0/tenants/:/local-computers/:/local-health/rollback",
+		"POST /v0/tenants/:/local-computers/:/local-health/dismiss",
+		"PATCH /v0/tenants/:/local-computers/:/local-health/policy",
 		"GET /v0/rooms/:/context-telemetry",
 		"GET /v0/tenants/:/usage-summary",
 	}
