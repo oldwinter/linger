@@ -11,7 +11,7 @@ const (
 	// WindowsShellSourcePackPwsh indicates PowerShell 7 installed via the optional `windows-shell` pack.
 	WindowsShellSourcePackPwsh = "pack-pwsh"
 	// WindowsShellSourceBundledPwsh indicates PowerShell 7 bundled in an offline-full build.
-	WindowsShellSourceBundledPwsh = "bundled-pwsh"
+	WindowsShellSourceBundledPwsh = "bundled-pwsh" //nolint:gosec // G101: PowerShell source label constant, not a credential
 	// WindowsShellSourceWindowsPowerShell51 indicates built-in Windows PowerShell 5.1 (`powershell.exe`).
 	WindowsShellSourceWindowsPowerShell51 = "windows-powershell-5.1"
 
