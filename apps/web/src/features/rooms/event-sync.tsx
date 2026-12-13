@@ -36,6 +36,7 @@ import type {
 
 import { needsYouInboxQueryKey } from "./action-center/use-needs-you-inbox";
 import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
+import { notifySidebarOrganizationInvalidated } from "./sidebar-organization/sidebar-organization-sync";
 import {
   anotherMeQueryKey,
   isTenantTeamHubQuery,
@@ -77,6 +78,7 @@ export async function applyTeamHubEventSignal(
   signal: TeamHubEventSignal,
 ) {
   if (signal.type === "stream.resync") {
+    notifySidebarOrganizationInvalidated();
     // Inactive queries are marked stale and reload when they mount again.
     await refreshQueriesInBackground(queryClient, {
       predicate: (query) =>
@@ -307,6 +309,9 @@ async function applyInvalidation(
       return;
     case "document":
       await refreshDocument(queryClient, hint.id);
+      return;
+    case "sidebar-organization":
+      notifySidebarOrganizationInvalidated(hint.id || tenantId);
       return;
   }
 }

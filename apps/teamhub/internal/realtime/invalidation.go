@@ -53,12 +53,16 @@ const (
 	// InvalidateLocalTts: a Local Computer's local TTS snapshot changed.
 	// The id is the Computer ID.
 	InvalidateLocalTts = "local-tts"
+	// InvalidateSidebarOrganization: a Human's sidebar ordering or custom sections changed.
+	// The id is the Tenant ID.
+	InvalidateSidebarOrganization = "sidebar-organization"
 )
 
 var invalidationResources = map[string]bool{
 	InvalidateRoom: true, InvalidateRoomRunStatus: true, InvalidateDirectory: true, InvalidateAgents: true, InvalidateAnotherMe: true,
 	InvalidateComputers: true, InvalidateConnections: true, InvalidateWorkItems: true, InvalidateDocument: true,
 	InvalidateDocumentAccess: true, InvalidateLocalModels: true, InvalidateHerdrCore: true, InvalidateLocalSpeech: true, InvalidateLocalTts: true,
+	InvalidateSidebarOrganization: true,
 }
 
 // ValidInvalidationResource reports whether resource is a published hint type.

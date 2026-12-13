@@ -41,6 +41,7 @@ import { juryCommandDefinitions } from "./jury-commands.js";
 import { memoryCommandDefinitions } from "./memory-commands.js";
 import { workItemCommandDefinitions } from "./work-item-commands.js";
 import { crewCommandDefinitions } from "./crew-commands.js";
+import { sidebarCommandDefinitions } from "./sidebar-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -76,6 +77,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...memoryCommandDefinitions,
   ...workItemCommandDefinitions,
   ...crewCommandDefinitions,
+  ...sidebarCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

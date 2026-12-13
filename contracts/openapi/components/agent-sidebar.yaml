@@ -1,0 +1,316 @@
+components:
+  schemas:
+    AgentSidebarSortMode:
+      type: string
+      enum: [default, running-first, manual]
+      x-enum-varnames:
+        - AgentSidebarSortModeDefault
+        - AgentSidebarSortModeRunningFirst
+        - AgentSidebarSortModeManual
+      description: Ordering strategy for the Messages sidebar room list.
+
+    AgentSidebarRoomKind:
+      type: string
+      enum: [direct, group, thread]
+      x-enum-varnames:
+        - AgentSidebarRoomKindDirect
+        - AgentSidebarRoomKindGroup
+        - AgentSidebarRoomKindThread
+      description: Sidebar Room category.
+
+    AgentSidebarRoomSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - room_id
+        - name
+        - kind
+        - pinned
+      properties:
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        name:
+          type: string
+          maxLength: 200
+        kind:
+          $ref: "#/components/schemas/AgentSidebarRoomKind"
+        direct_agent_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        pinned:
+          type: boolean
+
+    AgentSidebarCustomSection:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - room_ids
+        - collapsed
+        - rooms
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 48
+        room_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        collapsed:
+          type: boolean
+        rooms:
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/AgentSidebarRoomSummary"
+
+    AgentSidebarOrganizationResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sponsor's synchronized sidebar room ordering, pinned rooms, and custom
+        sections with resolved accessible Room metadata.
+      required:
+        - sort_mode
+        - pinned_order
+        - manual_order
+        - custom_sections
+        - collapsed_sections
+        - pinned_rooms
+        - ungrouped_rooms
+      properties:
+        sort_mode:
+          $ref: "#/components/schemas/AgentSidebarSortMode"
+        pinned_order:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        manual_order:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        custom_sections:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/AgentSidebarCustomSection"
+        collapsed_sections:
+          type: object
+          additionalProperties:
+            type: boolean
+        pinned_rooms:
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/AgentSidebarRoomSummary"
+        ungrouped_rooms:
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/AgentSidebarRoomSummary"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        replayed:
+          type: boolean
+        affected_section_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        resolved_room_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+
+    AgentSidebarGroupCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 48
+        room_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        agent_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        collapsed:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentSidebarGroupRenameRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - group
+        - name
+      properties:
+        group:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 48
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentSidebarGroupDeleteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - group
+      properties:
+        group:
+          type: string
+          minLength: 1
+          maxLength: 64
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentSidebarGroupRoomsRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - group
+      properties:
+        group:
+          type: string
+          minLength: 1
+          maxLength: 64
+        room_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        agent_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentSidebarSortRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - sort_mode
+      properties:
+        sort_mode:
+          $ref: "#/components/schemas/AgentSidebarSortMode"
+        manual_order:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        manual_agent_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentSidebarCollapseRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - section
+        - collapsed
+      properties:
+        section:
+          type: string
+          minLength: 1
+          maxLength: 128
+        collapsed:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentSidebarPinRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - pinned
+      properties:
+        room_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        agent_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        pinned:
+          type: boolean
+        order_only:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 256

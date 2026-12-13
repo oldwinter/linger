@@ -3,6 +3,7 @@ package collaboration
 import (
 	"context"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -13,7 +14,7 @@ func (s *Service) UpdateRoomPin(ctx context.Context, accountID, roomID string, p
 	if err != nil {
 		return httpapi.RoomPinState{}, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	queries := s.queries.WithTx(tx)
 	authority, err := queries.GetRoomReadStateAuthority(ctx, store.GetRoomReadStateAuthorityParams{
 		ID: roomID, AccountID: textValue(accountID),
@@ -25,6 +26,14 @@ func (s *Service) UpdateRoomPin(ctx context.Context, accountID, roomID string, p
 		RoomID: roomID, ActorID: authority.ActorID, Pinned: pinned,
 	})
 	if err != nil {
+		return httpapi.RoomPinState{}, err
+	}
+	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
+		TenantID: authority.TenantID,
+		Resource: realtime.InvalidateRoom,
+		ID:       roomID,
+		RoomSeq:  authority.NextRoomSeq,
+	}); err != nil {
 		return httpapi.RoomPinState{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

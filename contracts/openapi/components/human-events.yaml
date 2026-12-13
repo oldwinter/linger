@@ -13,6 +13,8 @@ components:
         herdr-core: a Local Computer's herdr-core terminal state (id is the Computer ID).
         local-speech: a Local Computer's speech model status (id is the Computer ID).
         local-tts: a Local Computer's TTS model status (id is the Computer ID).
+        sidebar-organization: the Human's sidebar room ordering and custom sections changed
+        (id is the Tenant ID).
         Producers add a value here when they start publishing a new resource type.
       enum:
         [
@@ -30,6 +32,7 @@ components:
           herdr-core,
           local-speech,
           local-tts,
+          sidebar-organization,
         ]
     ResourceInvalidatedSseEvent:
       type: object

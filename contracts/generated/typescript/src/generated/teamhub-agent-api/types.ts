@@ -2831,6 +2831,159 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/sidebar": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the Sponsor's sidebar ordering, pinned rooms, and custom groups. */
+    get: operations["getAgentSidebarOrganization"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/groups": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Atomically create a custom sidebar group and optionally assign Rooms or Agent Direct Rooms. */
+    post: operations["createAgentSidebarGroup"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/groups/rename": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Atomically rename an existing custom sidebar group without affecting its Rooms. */
+    post: operations["renameAgentSidebarGroup"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/groups/delete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove a custom sidebar group container without deleting any Rooms. */
+    post: operations["deleteAgentSidebarGroup"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/groups/rooms/add": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Add or move Rooms and Agent Direct Rooms into a custom sidebar group. */
+    post: operations["addAgentSidebarGroupRooms"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/groups/rooms/remove": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove Rooms and Agent Direct Rooms from a custom sidebar group without deleting the Rooms. */
+    post: operations["removeAgentSidebarGroupRooms"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/sort": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update the sidebar sort mode and optionally update manual room order. */
+    post: operations["setAgentSidebarSort"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/collapse": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Collapse or expand a built-in or custom sidebar section. */
+    post: operations["setAgentSidebarCollapse"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/sidebar/pin": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Pin, unpin, or reorder pinned Rooms and Agent Direct Rooms in the sidebar. */
+    post: operations["setAgentSidebarPin"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -7450,6 +7603,87 @@ export interface components {
       entry_agent_actor_id?: components["schemas"]["Id"];
       single_helper_direct_preserved: boolean;
       role_plan: components["schemas"]["CrewScenarioRole"][];
+    };
+    /**
+     * @description Ordering strategy for the Messages sidebar room list.
+     * @enum {string}
+     */
+    AgentSidebarSortMode: "default" | "running-first" | "manual";
+    /**
+     * @description Sidebar Room category.
+     * @enum {string}
+     */
+    AgentSidebarRoomKind: "direct" | "group" | "thread";
+    AgentSidebarRoomSummary: {
+      room_id: string;
+      name: string;
+      kind: components["schemas"]["AgentSidebarRoomKind"];
+      direct_agent_actor_id?: string;
+      pinned: boolean;
+    };
+    AgentSidebarCustomSection: {
+      id: string;
+      name: string;
+      room_ids: string[];
+      collapsed: boolean;
+      rooms: components["schemas"]["AgentSidebarRoomSummary"][];
+    };
+    /** @description Sponsor's synchronized sidebar room ordering, pinned rooms, and custom sections with resolved accessible Room metadata. */
+    AgentSidebarOrganizationResponse: {
+      sort_mode: components["schemas"]["AgentSidebarSortMode"];
+      pinned_order: string[];
+      manual_order: string[];
+      custom_sections: components["schemas"]["AgentSidebarCustomSection"][];
+      collapsed_sections: {
+        [key: string]: boolean;
+      };
+      pinned_rooms: components["schemas"]["AgentSidebarRoomSummary"][];
+      ungrouped_rooms: components["schemas"]["AgentSidebarRoomSummary"][];
+      updated_at?: components["schemas"]["Timestamp"];
+      replayed?: boolean;
+      affected_section_id?: string;
+      resolved_room_ids?: string[];
+    };
+    AgentSidebarGroupCreateRequest: {
+      id?: string;
+      name: string;
+      room_ids?: string[];
+      agent_ids?: string[];
+      collapsed?: boolean;
+      operation_id?: string;
+    };
+    AgentSidebarGroupRenameRequest: {
+      group: string;
+      name: string;
+      operation_id?: string;
+    };
+    AgentSidebarGroupDeleteRequest: {
+      group: string;
+      operation_id?: string;
+    };
+    AgentSidebarGroupRoomsRequest: {
+      group: string;
+      room_ids?: string[];
+      agent_ids?: string[];
+      operation_id?: string;
+    };
+    AgentSidebarSortRequest: {
+      sort_mode: components["schemas"]["AgentSidebarSortMode"];
+      manual_order?: string[];
+      manual_agent_ids?: string[];
+      operation_id?: string;
+    };
+    AgentSidebarCollapseRequest: {
+      section: string;
+      collapsed: boolean;
+      operation_id?: string;
+    };
+    AgentSidebarPinRequest: {
+      room_ids?: string[];
+      agent_ids?: string[];
+      pinned: boolean;
+      order_only?: boolean;
+      operation_id?: string;
     };
   };
   responses: {
@@ -12784,6 +13018,278 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  getAgentSidebarOrganization: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sponsor's current sidebar organization with resolved Room summaries. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentSidebarGroup: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarGroupCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Custom sidebar group created (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  renameAgentSidebarGroup: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarGroupRenameRequest"];
+      };
+    };
+    responses: {
+      /** @description Custom sidebar group renamed (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentSidebarGroup: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarGroupDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Custom sidebar group container removed (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  addAgentSidebarGroupRooms: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarGroupRoomsRequest"];
+      };
+    };
+    responses: {
+      /** @description Rooms assigned to the custom sidebar group (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  removeAgentSidebarGroupRooms: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarGroupRoomsRequest"];
+      };
+    };
+    responses: {
+      /** @description Rooms removed from the custom sidebar group (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentSidebarSort: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarSortRequest"];
+      };
+    };
+    responses: {
+      /** @description Sidebar sort settings updated (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentSidebarCollapse: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarCollapseRequest"];
+      };
+    };
+    responses: {
+      /** @description Sidebar section collapse state updated (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentSidebarPin: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSidebarPinRequest"];
+      };
+    };
+    responses: {
+      /** @description Sidebar pinned state updated (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSidebarOrganizationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
     };
   };
 }

@@ -177,6 +177,7 @@ func readOnlySweepAllowedRoute(method, fullPath, rawPath string) bool {
 		http.MethodGet + " /api/agent/v1/crew/overview",
 		http.MethodPost + " /api/agent/v1/crew/dry-run",
 		http.MethodPost + " /api/agent/v1/crew/resolve",
+		http.MethodGet + " /api/agent/v1/sidebar",
 		http.MethodGet + " /api/agent/v1/computer/local-media/artifacts/:artifactId",
 		http.MethodPost + " /api/agent/v1/messages/read",
 		http.MethodPost + " /api/agent/v1/messages/search",

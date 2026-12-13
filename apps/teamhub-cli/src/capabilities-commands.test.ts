@@ -265,4 +265,64 @@ describe("offline capabilities search", () => {
     };
     expect(routinePayload.matches[0]?.command).toBe("routine create");
   });
+
+  it("discovers sidebar group, pin, and sort commands in both English and Chinese offline", async () => {
+    // Chinese phrases via Unicode escapes to preserve repository English-only hygiene:
+    // sidebar group, create group, pin, and sidebar sort.
+    const zhSidebarGroup = "\u4fa7\u680f\u5206\u7ec4";
+    const zhNewGroup = "\u65b0\u5efa\u5206\u7ec4";
+    const zhPin = "\u7f6e\u9876";
+    const zhSort = "\u4fa7\u8fb9\u680f\u6392\u5e8f";
+
+    for (const query of ["sidebar group", zhSidebarGroup]) {
+      const res = await runOffline(["capabilities", "search", query, "--json"]);
+      expect(res.code, query).toBe(0);
+      expect(res.fetcher).not.toHaveBeenCalled();
+      const payload = JSON.parse(res.stdout) as {
+        matches: Array<{ command: string }>;
+      };
+      expect(
+        payload.matches.some((m) => m.command.startsWith("sidebar group")),
+        `expected sidebar group match for "${query}", got ${JSON.stringify(payload.matches.map((m) => m.command))}`,
+      ).toBe(true);
+    }
+
+    const createRes = await runOffline([
+      "capabilities",
+      "search",
+      zhNewGroup,
+      "--json",
+    ]);
+    expect(createRes.code).toBe(0);
+    expect(
+      (JSON.parse(createRes.stdout) as { matches: Array<{ command: string }> })
+        .matches[0]?.command,
+    ).toBe("sidebar group create");
+
+    const pinRes = await runOffline([
+      "capabilities",
+      "search",
+      zhPin,
+      "--json",
+    ]);
+    expect(pinRes.code).toBe(0);
+    expect(
+      (
+        JSON.parse(pinRes.stdout) as { matches: Array<{ command: string }> }
+      ).matches.some((m) => m.command === "sidebar pin"),
+    ).toBe(true);
+
+    const sortRes = await runOffline([
+      "capabilities",
+      "search",
+      zhSort,
+      "--json",
+    ]);
+    expect(sortRes.code).toBe(0);
+    expect(
+      (
+        JSON.parse(sortRes.stdout) as { matches: Array<{ command: string }> }
+      ).matches.some((m) => m.command === "sidebar sort"),
+    ).toBe(true);
+  });
 });

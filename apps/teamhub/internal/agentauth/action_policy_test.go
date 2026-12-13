@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 141 {
-		t.Fatalf("expected 141 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0) in policy table, got %d", len(all))
+	if len(all) != 144 {
+		t.Fatalf("expected 144 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew + 2 automation/webhook P0 + 3 sidebar organization) in policy table, got %d", len(all))
 	}
 	for _, crewRead := range []string{"get_crew_overview", "dry_run_crew", "resolve_crew_route"} {
 		policy, ok := LookupActionPolicy(crewRead)
@@ -27,6 +27,14 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	}
 	if policy, ok := LookupActionPolicy("diagnose_crew"); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected diagnose_crew policy: ok=%v policy=%+v", ok, policy)
+	}
+	if policy, ok := LookupActionPolicy("sidebar_organization_get"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
+		t.Fatalf("unexpected sidebar_organization_get policy: ok=%v policy=%+v", ok, policy)
+	}
+	for _, sidebarWrite := range []string{"sidebar_organization_update", "sidebar_organization_pin"} {
+		if policy, ok := LookupActionPolicy(sidebarWrite); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected %s policy: ok=%v policy=%+v", sidebarWrite, ok, policy)
+		}
 	}
 	if policy, ok := LookupActionPolicy("bind_external_thread"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.ExternalChannelWrite {
 		t.Fatalf("unexpected bind_external_thread policy: ok=%v policy=%+v", ok, policy)

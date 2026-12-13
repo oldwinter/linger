@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -85,7 +86,7 @@ func NormalizeSidebarOrganization(raw httpapi.RoomSidebarOrganization) (httpapi.
 		seenSectionIDs[id] = struct{}{}
 
 		name := strings.TrimSpace(candidate.Name)
-		if name == "" || utf8.RuneCountInString(name) > MaxSidebarCustomSectionNameRunes || hasControlRune(name) {
+		if !isValidSidebarCustomSectionName(name) {
 			return httpapi.RoomSidebarOrganization{}, ErrInvalidSidebarOrganization
 		}
 
@@ -188,7 +189,8 @@ func (s *Service) RoomSidebarOrganization(ctx context.Context, accountID, tenant
 }
 
 // PutRoomSidebarOrganization validates, normalizes, and upserts the caller's sidebar
-// organization preferences for one Tenant.
+// organization preferences for one Tenant, emitting a realtime invalidation hint so
+// open Desktop/Web clients refresh immediately.
 func (s *Service) PutRoomSidebarOrganization(
 	ctx context.Context,
 	accountID, tenantID string,
@@ -198,16 +200,49 @@ func (s *Service) PutRoomSidebarOrganization(
 	if err != nil {
 		return httpapi.RoomSidebarOrganizationState{}, err
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return httpapi.RoomSidebarOrganizationState{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	queries := s.queries.WithTx(tx)
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, sidebarOrganizationLockKey(tenantID, accountID)); err != nil {
+		return httpapi.RoomSidebarOrganizationState{}, err
+	}
+	state, err := upsertSidebarOrganizationInTx(ctx, queries, accountID, tenantID, normalized)
+	if err != nil {
+		return httpapi.RoomSidebarOrganizationState{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return httpapi.RoomSidebarOrganizationState{}, err
+	}
+	return state, nil
+}
+
+func upsertSidebarOrganizationInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID string,
+	normalized httpapi.RoomSidebarOrganization,
+) (httpapi.RoomSidebarOrganizationState, error) {
 	encoded, err := json.Marshal(normalized)
 	if err != nil {
 		return httpapi.RoomSidebarOrganizationState{}, err
 	}
-	row, err := s.queries.UpsertRoomSidebarOrganization(ctx, store.UpsertRoomSidebarOrganizationParams{
+	row, err := queries.UpsertRoomSidebarOrganization(ctx, store.UpsertRoomSidebarOrganizationParams{
 		AccountID:    accountID,
 		TenantID:     tenantID,
 		Organization: encoded,
 	})
 	if err != nil {
+		return httpapi.RoomSidebarOrganizationState{}, err
+	}
+	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
+		TenantID: tenantID,
+		Resource: realtime.InvalidateSidebarOrganization,
+		ID:       tenantID,
+	}); err != nil {
 		return httpapi.RoomSidebarOrganizationState{}, err
 	}
 	state := httpapi.RoomSidebarOrganizationState{
@@ -218,6 +253,14 @@ func (s *Service) PutRoomSidebarOrganization(
 		state.UpdatedAt = &updatedAt
 	}
 	return state, nil
+}
+
+func isValidSidebarCustomSectionName(name string) bool {
+	return name != "" && utf8.RuneCountInString(name) <= MaxSidebarCustomSectionNameRunes && !hasControlRune(name)
+}
+
+func sidebarOrganizationLockKey(tenantID, accountID string) string {
+	return "sidebar-org|" + tenantID + "|" + accountID
 }
 
 func normalizeSidebarRoomIDList(raw []string, maxItems int) ([]string, error) {

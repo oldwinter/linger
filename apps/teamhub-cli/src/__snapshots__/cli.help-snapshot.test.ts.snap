@@ -5711,6 +5711,217 @@ teamhub routine watch-pr stop https://github.com/oldwinter/linger/pull/42
 {"command":["routine","watch-pr","stop"],"description":"Compatibility alias for teamhub automation watch-pr stop. Stop an active composite watch-pr Automation.","read_only":false,"input_schema":{"type":"object","required":["pr"],"properties":{"pr":{"type":"string","minLength":1,"maxLength":512},"target_agent_id":{"type":"string","minLength":1,"maxLength":64},"mention_actor_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["stopped","pr_subject"],"properties":{"stopped":{"type":"boolean"},"pr_subject":{"type":"string"},"routine_id":{"type":"string"},"routine":{"type":"object"}},"additionalProperties":false},"cli":{"usage":["teamhub routine watch-pr stop <owner/repo#number|github-pr-url> [--target-agent-id <actor-id>] [--mention-actor-id <id>]"],"arguments":["<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42)."],"options":{"--target-agent-id":{"description":"Optional active General Agent Actor ID owned by your Sponsor; stops the PR watch in that Agent's Direct Room."},"--mention-actor-id":{"description":"Optional Agent Actor ID filter; omit to stop any active watch for this PR in the room."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
 ",
   },
+  "sidebar collapse": {
+    "help": "exit 0
+teamhub sidebar collapse <section> [--expanded] [flags]
+Collapse or expand a built-in sidebar section (pinned, running, groups, agents, all) or custom group.
+
+Arguments:
+  <section>  Built-in section (pinned, running, groups, agents, all), custom:<id>, or custom group ID/name.
+
+Options:
+  --expanded  Expand the section instead of collapsing it.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub sidebar collapse sec_life --json
+teamhub sidebar collapse sec_life --expanded --json
+",
+    "schema": "exit 0
+{"command":["sidebar","collapse"],"description":"Collapse or expand a built-in sidebar section (pinned, running, groups, agents, all) or custom group.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["section","collapsed"],"properties":{"section":{"type":"string","minLength":1,"maxLength":128},"collapsed":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<section> [--expanded] [flags]"],"arguments":["<section>  Built-in section (pinned, running, groups, agents, all), custom:<id>, or custom group ID/name."],"options":{"--expanded":{"description":"Expand the section instead of collapsing it.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
+  "sidebar group add": {
+    "help": "exit 0
+teamhub sidebar group add <group> [--room-id <room-id>...] [--agent-id <agent-id>...] [flags]
+Add or move Rooms and Sponsor-owned Agents' Direct Rooms into a custom sidebar group.
+
+Arguments:
+  <group>  Target custom group ID or unique group name.
+
+Options:
+  --room-id <value>  Room ID to add or move into the group (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be added (repeatable or comma-separated).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Each Room belongs to at most one custom group, so adding a Room moves it cleanly out of any previous custom group.
+Examples:
+teamhub sidebar group add sec_life --agent-id actor_bot_1 --room-id room_family --json
+",
+    "schema": "exit 0
+{"command":["sidebar","group","add"],"description":"Add or move Rooms and Sponsor-owned Agents' Direct Rooms into a custom sidebar group.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["group"],"properties":{"group":{"type":"string","minLength":1,"maxLength":64},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"agent_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<group> [--room-id <room-id>...] [--agent-id <agent-id>...] [flags]"],"arguments":["<group>  Target custom group ID or unique group name."],"options":{"--room-id":{"description":"Room ID to add or move into the group (repeatable or comma-separated).","repeatable":true},"--agent-id":{"description":"Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be added (repeatable or comma-separated).","repeatable":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Each Room belongs to at most one custom group, so adding a Room moves it cleanly out of any previous custom group."]}}
+",
+  },
+  "sidebar group create": {
+    "help": "exit 0
+teamhub sidebar group create <name> [--room-id <room-id>...] [--agent-id <agent-id>...] [--id <group-id>] [--collapsed] [flags]
+Atomically create a custom sidebar group and optionally assign Rooms or Sponsor-owned Agents' Direct Rooms.
+
+Arguments:
+  <name>  Display name of the new custom sidebar group (1-48 characters).
+
+Options:
+  --room-id <value>  Room ID to assign into the group (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be assigned (repeatable or comma-separated).
+  --id <value>  Optional stable group ID (1-64 characters); auto-generated if omitted.
+  --collapsed  Start the newly created group collapsed.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Preserves all existing custom groups, pinned rooms, and sort settings.
+Passing --agent-id resolves the Sponsor's active Direct Room automatically.
+Examples:
+teamhub sidebar group create "Daily Life" --agent-id actor_bot_1 --agent-id actor_bot_2 --room-id room_family --json
+",
+    "schema": "exit 0
+{"command":["sidebar","group","create"],"description":"Atomically create a custom sidebar group and optionally assign Rooms or Sponsor-owned Agents' Direct Rooms.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"agent_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<name> [--room-id <room-id>...] [--agent-id <agent-id>...] [--id <group-id>] [--collapsed] [flags]"],"arguments":["<name>  Display name of the new custom sidebar group (1-48 characters)."],"options":{"--room-id":{"description":"Room ID to assign into the group (repeatable or comma-separated).","repeatable":true},"--agent-id":{"description":"Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be assigned (repeatable or comma-separated).","repeatable":true},"--id":{"description":"Optional stable group ID (1-64 characters); auto-generated if omitted."},"--collapsed":{"description":"Start the newly created group collapsed.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Preserves all existing custom groups, pinned rooms, and sort settings.","Passing --agent-id resolves the Sponsor's active Direct Room automatically."]}}
+",
+  },
+  "sidebar group delete": {
+    "help": "exit 0
+teamhub sidebar group delete <group> [flags]
+Remove a custom sidebar group container only; never deletes or leaves any Room.
+
+Arguments:
+  <group>  Custom group ID or unique group name to remove.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Removes only the sidebar group container; every Room stays intact and returns to the default Agents or Groups section.
+Examples:
+teamhub sidebar group delete sec_life --json
+",
+    "schema": "exit 0
+{"command":["sidebar","group","delete"],"description":"Remove a custom sidebar group container only; never deletes or leaves any Room.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["group"],"properties":{"group":{"type":"string","minLength":1,"maxLength":64}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<group> [flags]"],"arguments":["<group>  Custom group ID or unique group name to remove."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Removes only the sidebar group container; every Room stays intact and returns to the default Agents or Groups section."]}}
+",
+  },
+  "sidebar group remove": {
+    "help": "exit 0
+teamhub sidebar group remove <group> [--room-id <room-id>...] [--agent-id <agent-id>...] [flags]
+Remove Rooms or Sponsor-owned Agents' Direct Rooms from a custom sidebar group without deleting them.
+
+Arguments:
+  <group>  Custom group ID or unique group name.
+
+Options:
+  --room-id <value>  Room ID to remove from the group (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be removed (repeatable or comma-separated).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Only unassigns the Room from the group; the Room itself stays intact in Agents or Groups.
+Examples:
+teamhub sidebar group remove sec_life --agent-id actor_bot_1 --json
+",
+    "schema": "exit 0
+{"command":["sidebar","group","remove"],"description":"Remove Rooms or Sponsor-owned Agents' Direct Rooms from a custom sidebar group without deleting them.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["group"],"properties":{"group":{"type":"string","minLength":1,"maxLength":64},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"agent_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<group> [--room-id <room-id>...] [--agent-id <agent-id>...] [flags]"],"arguments":["<group>  Custom group ID or unique group name."],"options":{"--room-id":{"description":"Room ID to remove from the group (repeatable or comma-separated).","repeatable":true},"--agent-id":{"description":"Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be removed (repeatable or comma-separated).","repeatable":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Only unassigns the Room from the group; the Room itself stays intact in Agents or Groups."]}}
+",
+  },
+  "sidebar group rename": {
+    "help": "exit 0
+teamhub sidebar group rename <group> <new-name> [flags]
+Atomically rename an existing custom sidebar group without changing its Rooms.
+
+Arguments:
+  <group>     Existing custom group ID or unique group name.
+  <new-name>  New display name (1-48 characters).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Preserves the group's ID, room list, and collapsed state.
+Examples:
+teamhub sidebar group rename sec_life "Life & Home" --json
+",
+    "schema": "exit 0
+{"command":["sidebar","group","rename"],"description":"Atomically rename an existing custom sidebar group without changing its Rooms.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["group","name"],"properties":{"group":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<group> <new-name> [flags]"],"arguments":["<group>     Existing custom group ID or unique group name.","<new-name>  New display name (1-48 characters)."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Preserves the group's ID, room list, and collapsed state."]}}
+",
+  },
+  "sidebar pin": {
+    "help": "exit 0
+teamhub sidebar pin [--room-id <room-id>...] [--agent-id <agent-id>...] [--unpin | --order] [flags]
+Pin, unpin, or reorder pinned Rooms and Sponsor-owned Agents' Direct Rooms in the sidebar.
+
+Options:
+  --room-id <value>  Room ID to pin, unpin, or place first in pinned order (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be pinned/unpinned (repeatable or comma-separated).
+  --unpin  Unpin the specified Rooms instead of pinning them.
+  --order  Only update pinned_order priority for the specified Rooms without toggling pin status.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Updates both Room pin status and synchronized pinned_order atomically without disturbing custom groups.
+Examples:
+teamhub sidebar pin --agent-id actor_bot_1 --room-id room_family --json
+teamhub sidebar pin --room-id room_family --unpin --json
+teamhub sidebar pin --room-id room_b,room_a --order --json
+",
+    "schema": "exit 0
+{"command":["sidebar","pin"],"description":"Pin, unpin, or reorder pinned Rooms and Sponsor-owned Agents' Direct Rooms in the sidebar.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["pinned"],"properties":{"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"agent_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"pinned":{"type":"boolean"},"order_only":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["[--room-id <room-id>...] [--agent-id <agent-id>...] [--unpin | --order] [flags]"],"arguments":[],"options":{"--room-id":{"description":"Room ID to pin, unpin, or place first in pinned order (repeatable or comma-separated).","repeatable":true},"--agent-id":{"description":"Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be pinned/unpinned (repeatable or comma-separated).","repeatable":true},"--unpin":{"description":"Unpin the specified Rooms instead of pinning them.","boolean":true},"--order":{"description":"Only update pinned_order priority for the specified Rooms without toggling pin status.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Updates both Room pin status and synchronized pinned_order atomically without disturbing custom groups."]}}
+",
+  },
+  "sidebar show": {
+    "help": "exit 0
+teamhub sidebar show [flags]
+Read your Sponsor's sidebar sort mode, pinned rooms, custom groups, and ungrouped accessible rooms.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Returns the synchronized layout shared across Web, Desktop, and Mobile, including room_id and direct_agent_actor_id for every accessible Room.
+Examples:
+teamhub sidebar show --json
+",
+    "schema": "exit 0
+{"command":["sidebar","show"],"description":"Read your Sponsor's sidebar sort mode, pinned rooms, custom groups, and ungrouped accessible rooms.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Returns the synchronized layout shared across Web, Desktop, and Mobile, including room_id and direct_agent_actor_id for every accessible Room."]}}
+",
+  },
+  "sidebar sort": {
+    "help": "exit 0
+teamhub sidebar sort <default|running-first|manual> [--manual-order <room-id>...] [--manual-agent <agent-id>...] [flags]
+Set the sidebar sort mode (default, running-first, or manual) and optionally update manual room order.
+
+Arguments:
+  <mode>  Sidebar sort mode: default, running-first, or manual.
+
+Options:
+  --manual-order <value>  Optional ordered Room IDs for manual sort mode (repeatable or comma-separated).
+  --manual-agent <value>  Optional ordered Sponsor-owned Agent IDs for manual sort mode (repeatable or comma-separated).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Preserves all custom groups, pinned rooms, and collapsed section states.
+Examples:
+teamhub sidebar sort running-first --json
+teamhub sidebar sort manual --manual-order room_a,room_b --json
+",
+    "schema": "exit 0
+{"command":["sidebar","sort"],"description":"Set the sidebar sort mode (default, running-first, or manual) and optionally update manual room order.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["sort_mode"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_agent_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<default|running-first|manual> [--manual-order <room-id>...] [--manual-agent <agent-id>...] [flags]"],"arguments":["<mode>  Sidebar sort mode: default, running-first, or manual."],"options":{"--manual-order":{"description":"Optional ordered Room IDs for manual sort mode (repeatable or comma-separated).","repeatable":true},"--manual-agent":{"description":"Optional ordered Sponsor-owned Agent IDs for manual sort mode (repeatable or comma-separated).","repeatable":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Preserves all custom groups, pinned rooms, and collapsed section states."]}}
+",
+  },
   "slack channels": {
     "help": "exit 0
 List visible channels; does not join automatically.
@@ -6730,6 +6941,7 @@ Commands:
   profile
   room
   routine
+  sidebar
   slack
   system
   task
@@ -9289,6 +9501,164 @@ Options:
 Examples:
 teamhub routine watch-pr stop oldwinter/linger#42
 teamhub routine watch-pr stop https://github.com/oldwinter/linger/pull/42
+",
+  "sidebar": "exit 0
+teamhub sidebar show [flags]
+Read your Sponsor's sidebar sort mode, pinned rooms, custom groups, and ungrouped accessible rooms.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Returns the synchronized layout shared across Web, Desktop, and Mobile, including room_id and direct_agent_actor_id for every accessible Room.
+Examples:
+teamhub sidebar show --json
+
+teamhub sidebar group create <name> [--room-id <room-id>...] [--agent-id <agent-id>...] [--id <group-id>] [--collapsed] [flags]
+Atomically create a custom sidebar group and optionally assign Rooms or Sponsor-owned Agents' Direct Rooms.
+
+Arguments:
+  <name>  Display name of the new custom sidebar group (1-48 characters).
+
+Options:
+  --room-id <value>  Room ID to assign into the group (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be assigned (repeatable or comma-separated).
+  --id <value>  Optional stable group ID (1-64 characters); auto-generated if omitted.
+  --collapsed  Start the newly created group collapsed.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Preserves all existing custom groups, pinned rooms, and sort settings.
+Passing --agent-id resolves the Sponsor's active Direct Room automatically.
+Examples:
+teamhub sidebar group create "Daily Life" --agent-id actor_bot_1 --agent-id actor_bot_2 --room-id room_family --json
+
+teamhub sidebar group rename <group> <new-name> [flags]
+Atomically rename an existing custom sidebar group without changing its Rooms.
+
+Arguments:
+  <group>     Existing custom group ID or unique group name.
+  <new-name>  New display name (1-48 characters).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Preserves the group's ID, room list, and collapsed state.
+Examples:
+teamhub sidebar group rename sec_life "Life & Home" --json
+
+teamhub sidebar group delete <group> [flags]
+Remove a custom sidebar group container only; never deletes or leaves any Room.
+
+Arguments:
+  <group>  Custom group ID or unique group name to remove.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Removes only the sidebar group container; every Room stays intact and returns to the default Agents or Groups section.
+Examples:
+teamhub sidebar group delete sec_life --json
+
+teamhub sidebar group add <group> [--room-id <room-id>...] [--agent-id <agent-id>...] [flags]
+Add or move Rooms and Sponsor-owned Agents' Direct Rooms into a custom sidebar group.
+
+Arguments:
+  <group>  Target custom group ID or unique group name.
+
+Options:
+  --room-id <value>  Room ID to add or move into the group (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be added (repeatable or comma-separated).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Each Room belongs to at most one custom group, so adding a Room moves it cleanly out of any previous custom group.
+Examples:
+teamhub sidebar group add sec_life --agent-id actor_bot_1 --room-id room_family --json
+
+teamhub sidebar group remove <group> [--room-id <room-id>...] [--agent-id <agent-id>...] [flags]
+Remove Rooms or Sponsor-owned Agents' Direct Rooms from a custom sidebar group without deleting them.
+
+Arguments:
+  <group>  Custom group ID or unique group name.
+
+Options:
+  --room-id <value>  Room ID to remove from the group (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be removed (repeatable or comma-separated).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Only unassigns the Room from the group; the Room itself stays intact in Agents or Groups.
+Examples:
+teamhub sidebar group remove sec_life --agent-id actor_bot_1 --json
+
+teamhub sidebar sort <default|running-first|manual> [--manual-order <room-id>...] [--manual-agent <agent-id>...] [flags]
+Set the sidebar sort mode (default, running-first, or manual) and optionally update manual room order.
+
+Arguments:
+  <mode>  Sidebar sort mode: default, running-first, or manual.
+
+Options:
+  --manual-order <value>  Optional ordered Room IDs for manual sort mode (repeatable or comma-separated).
+  --manual-agent <value>  Optional ordered Sponsor-owned Agent IDs for manual sort mode (repeatable or comma-separated).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Preserves all custom groups, pinned rooms, and collapsed section states.
+Examples:
+teamhub sidebar sort running-first --json
+teamhub sidebar sort manual --manual-order room_a,room_b --json
+
+teamhub sidebar collapse <section> [--expanded] [flags]
+Collapse or expand a built-in sidebar section (pinned, running, groups, agents, all) or custom group.
+
+Arguments:
+  <section>  Built-in section (pinned, running, groups, agents, all), custom:<id>, or custom group ID/name.
+
+Options:
+  --expanded  Expand the section instead of collapsing it.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub sidebar collapse sec_life --json
+teamhub sidebar collapse sec_life --expanded --json
+
+teamhub sidebar pin [--room-id <room-id>...] [--agent-id <agent-id>...] [--unpin | --order] [flags]
+Pin, unpin, or reorder pinned Rooms and Sponsor-owned Agents' Direct Rooms in the sidebar.
+
+Options:
+  --room-id <value>  Room ID to pin, unpin, or place first in pinned order (repeatable or comma-separated).
+  --agent-id <value>  Sponsor-owned Agent Actor ID or Agent ID whose Direct Room should be pinned/unpinned (repeatable or comma-separated).
+  --unpin  Unpin the specified Rooms instead of pinning them.
+  --order  Only update pinned_order priority for the specified Rooms without toggling pin status.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Updates both Room pin status and synchronized pinned_order atomically without disturbing custom groups.
+Examples:
+teamhub sidebar pin --agent-id actor_bot_1 --room-id room_family --json
+teamhub sidebar pin --room-id room_family --unpin --json
+teamhub sidebar pin --room-id room_b,room_a --order --json
 ",
   "slack": "exit 0
 slack common operations.
