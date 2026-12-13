@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -662,11 +663,11 @@ fun TerminalDetailScreen(
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .height(32.dp)
+                                        .heightIn(min = 32.dp)
                                         .clip(TownTheme.shapes.pill)
                                         .background(colors.codePlateHeader)
                                         .border(0.75.dp, colors.codePlateBorder, TownTheme.shapes.pill)
-                                        .padding(horizontal = 12.dp),
+                                        .padding(horizontal = 12.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -711,7 +712,7 @@ fun TerminalDetailScreen(
                 if (!isFinished) {
                     TownSecondaryButton(
                         label = stringResource(if (detail.canControl) R.string.terminals_release_control else R.string.terminals_take_control),
-                        enabled = detail.attachActive && detail.attachMode == "websocket" && !detail.actionBusy,
+                        enabled = detail.attachActive && (detail.attachMode == "websocket" || detail.attachMode == "polling") && !detail.actionBusy,
                         onClick = { controller.toggleControl() },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1079,16 +1080,16 @@ private fun LiveAttachPill(
 
     Box(
         modifier = Modifier
-            .height(TownTheme.spacing.touchTarget)
+            .heightIn(min = TownTheme.spacing.touchTarget)
             .clickable(enabled = !disabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Row(
             modifier = Modifier
-                .height(32.dp)
+                .heightIn(min = 32.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(bg)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -1132,7 +1133,7 @@ private fun PlateToolbarPill(
     ) {
         Box(
             modifier = Modifier
-                .height(28.dp)
+                .heightIn(min = 28.dp)
                 .clip(shape)
                 .background(colors.codePlateBg)
                 .border(
@@ -1140,7 +1141,7 @@ private fun PlateToolbarPill(
                     color = if (active) colors.codePlateInk.copy(alpha = 0.45f) else colors.codePlateBorder,
                     shape = shape,
                 )
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -1186,12 +1187,12 @@ private fun DetailKeycapButton(
     ) {
         Box(
             modifier = Modifier
-                .height(34.dp)
+                .heightIn(min = 34.dp)
                 .defaultMinSize(minWidth = 38.dp)
                 .clip(shape)
                 .background(bg)
                 .border(0.75.dp, borderColor, shape)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(

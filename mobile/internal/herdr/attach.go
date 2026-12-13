@@ -226,7 +226,9 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 		close(done)
 		return nil
 	}
+	a.mode = AttachModePolling
 	a.mu.Unlock()
+	a.emitMode(AttachModePolling)
 
 	go a.runSessionLoop(runCtx, nil, canUpgradeWS)
 	return nil
@@ -813,12 +815,15 @@ func (a *AttachClient) runPollingLoop(ctx context.Context, retryWS bool) *wsConn
 		a.mu.Unlock()
 		return nil
 	}
+	prevMode := a.mode
 	a.mode = AttachModePolling
 	interval := a.opts.PollInterval
 	readLines := a.opts.ReadLines
 	reconnectDelay := a.opts.ReconnectInitialWait
 	a.mu.Unlock()
-	a.emitMode(AttachModePolling)
+	if prevMode != AttachModePolling {
+		a.emitMode(AttachModePolling)
+	}
 
 	pollOnce := func() {
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

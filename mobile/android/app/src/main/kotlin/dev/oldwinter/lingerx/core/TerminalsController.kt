@@ -86,7 +86,10 @@ data class TerminalDetailUiState(
     val scrollBottomSeq: Long = 0L,
 ) {
     val canControl: Boolean
-        get() = attachActive && attachMode == "websocket" && !observe && terminal?.isStatusFinished == false
+        get() = attachActive &&
+            (attachMode == "websocket" || attachMode == "polling") &&
+            !observe &&
+            terminal?.isStatusFinished != true
 
     val filteredOutput: OutputFilterResult
         get() = if (searchOpen && searchQuery.isNotBlank()) {
@@ -146,6 +149,7 @@ class TerminalsController(
 
     private var listLoadJob: Job? = null
     private var detailLoadJob: Job? = null
+    private var attachStartJob: Job? = null
     private var detailPollJob: Job? = null
     private var detailSessionSeq: Long = 0L
 
@@ -295,11 +299,13 @@ class TerminalsController(
         val resolvedComp = computerId.trim().ifBlank { _list.value.selectedComputerId }
         val knownTerm = _list.value.terminals.firstOrNull { it.address == cleanAddr }
 
+        val prevAddr = _detail.value.address
         detailSessionSeq++
         val sessionId = detailSessionSeq
         detailLoadJob?.cancel()
+        attachStartJob?.cancel()
+        attachStartJob = null
         stopFallbackPolling()
-        stopNativeAttachAsync()
 
         _detail.value = TerminalDetailUiState(
             address = cleanAddr,
@@ -312,6 +318,10 @@ class TerminalsController(
         if (!isNativeCoreActive()) return
 
         detailLoadJob = scope.launch(ioDispatcher) {
+            if (prevAddr.isNotBlank()) {
+                dispatch("terminals.attach.stop", buildJsonObject { put("address", prevAddr) })
+                if (sessionId != detailSessionSeq) return@launch
+            }
             val readOk = fetchReadSnapshotLocked(
                 sessionId = sessionId,
                 address = cleanAddr,
@@ -322,7 +332,7 @@ class TerminalsController(
             if (sessionId != detailSessionSeq) return@launch
             val termFinished = _detail.value.terminal?.isStatusFinished == true
             if (readOk && !termFinished) {
-                startAttachInternal(sessionId = sessionId, address = cleanAddr, computerId = resolvedComp)
+                startAttachInternal(sessionId = sessionId, address = cleanAddr, computerId = _detail.value.computerId)
             }
         }
     }
@@ -332,6 +342,8 @@ class TerminalsController(
         detailSessionSeq++
         detailLoadJob?.cancel()
         detailLoadJob = null
+        attachStartJob?.cancel()
+        attachStartJob = null
         stopFallbackPolling()
         if (prevAddr.isNotBlank() && isNativeCoreActive()) {
             stopNativeAttachAsync(prevAddr)
@@ -370,7 +382,8 @@ class TerminalsController(
             stopAttach()
         } else {
             val sessionId = detailSessionSeq
-            scope.launch(ioDispatcher) {
+            attachStartJob?.cancel()
+            attachStartJob = scope.launch(ioDispatcher) {
                 startAttachInternal(sessionId = sessionId, address = cur.address, computerId = cur.computerId)
             }
         }
@@ -378,26 +391,41 @@ class TerminalsController(
 
     fun toggleControl() {
         val cur = _detail.value
-        if (cur.actionBusy || !cur.attachActive || cur.attachMode != "websocket" ||
-            cur.terminal?.isStatusFinished != false || !isNativeCoreActive()) return
+        val modeSupported = cur.attachMode == "websocket" || cur.attachMode == "polling"
+        if (cur.actionBusy || !cur.attachActive || !modeSupported ||
+            cur.terminal?.isStatusFinished == true || !isNativeCoreActive()) return
         val sessionId = detailSessionSeq
         val observe = !cur.observe
         _detail.update { it.copy(actionBusy = true, observe = true, error = null) }
         scope.launch(ioDispatcher) {
             val response = dispatch("terminals.attach.mode", buildJsonObject {
                 put("address", cur.address)
-                put("computer_id", cur.computerId)
+                if (cur.computerId.isNotBlank()) put("computer_id", cur.computerId)
                 put("observe", observe)
             })
             if (sessionId != detailSessionSeq) return@launch
             val state = response.data?.let {
                 runCatching { CoreBridgeJson.decodeFromJsonElement<TerminalAttachStateDto>(it) }.getOrNull()
             }
+            val respMode = state?.mode.orEmpty()
+            val respModeSupported = respMode == "websocket" || respMode == "polling"
+            val compMatches = cur.computerId.isBlank() ||
+                state?.computerId.isNullOrBlank() ||
+                state?.computerId == cur.computerId
             val confirmed = response.ok && state?.active == true && state.address == cur.address &&
-                state.computerId == cur.computerId && state.mode == "websocket" && state.observe == observe
+                compMatches && respModeSupported && state.observe == observe
             _detail.update { prev ->
-                prev.copy(actionBusy = false, observe = !confirmed || observe || !prev.attachActive,
-                    error = if (confirmed) null else response.message ?: strings(R.string.terminals_mode_failed))
+                val stillLive = prev.attachActive &&
+                    (prev.attachMode == "websocket" || prev.attachMode == "polling")
+                val errMsg = response.message?.takeIf { it.isNotBlank() }
+                    ?: strings(R.string.terminals_mode_failed).ifBlank { "Unable to switch terminal control." }
+                prev.copy(
+                    computerId = state?.computerId?.takeIf { it.isNotBlank() } ?: prev.computerId,
+                    attachMode = if (confirmed) respMode else prev.attachMode,
+                    actionBusy = false,
+                    observe = !confirmed || observe || !stillLive,
+                    error = if (confirmed) null else errMsg,
+                )
             }
             if (!confirmed && observe) stopAttach()
         }
@@ -405,6 +433,8 @@ class TerminalsController(
 
     fun stopAttach() {
         val cur = _detail.value
+        attachStartJob?.cancel()
+        attachStartJob = null
         stopFallbackPolling()
         _detail.update { it.copy(attachActive = false, observe = true, attachMode = "disconnected") }
         if (cur.address.isNotBlank() && isNativeCoreActive()) {
@@ -480,7 +510,7 @@ class TerminalsController(
                     prev.copy(
                         attachMode = mode,
                         attachActive = active,
-                        observe = prev.observe || mode != "websocket",
+                        observe = if (active) prev.observe else true,
                         error = if (active) null else prev.error,
                     )
                 }
@@ -513,6 +543,7 @@ class TerminalsController(
                     val eff = if (code != null && code != 0) "error" else "done"
                     prev.copy(
                         attachActive = false,
+                        observe = true,
                         attachMode = "disconnected",
                         terminal = existing.copy(
                             state = "finished",
@@ -678,6 +709,7 @@ class TerminalsController(
                     it.copy(
                         actionBusy = false,
                         attachActive = false,
+                        observe = true,
                         attachMode = "disconnected",
                         error = null,
                     )
@@ -953,6 +985,7 @@ class TerminalsController(
                 _detail.update { prev ->
                     if (prev.address != address) return@update prev
                     prev.copy(
+                        computerId = decoded.computerId.ifBlank { prev.computerId },
                         attachActive = true,
                         attachMode = decoded.mode.ifBlank { "polling" },
                         observe = true,

@@ -234,8 +234,8 @@ fun TownBottomBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(58.dp)
-                .padding(horizontal = 4.dp),
+                .heightIn(min = 58.dp)
+                .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             visibleTabs(activeTab).forEach { spec ->
@@ -256,13 +256,14 @@ fun TownBottomBar(
                     RootTab.MORE -> needsYouCount > 0 && LocalModes.current?.session?.simple == true
                     else -> false
                 }
-                val pipColor = if (spec.tab == RootTab.LIVE) colors.dangerDot else colors.ink
+                val pipColor = if (spec.tab == RootTab.LIVE || spec.tab == RootTab.MORE) colors.dangerDot else colors.ink
                 val pipCutout = if (selected) colors.muted else barColor
 
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .height(54.dp)
+                        .heightIn(min = 54.dp)
+                        .padding(vertical = 2.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -429,7 +430,7 @@ fun TownNavigationRail(
                         RootTab.MORE -> needsYouCount > 0 && LocalModes.current?.session?.simple == true
                         else -> false
                     }
-                    val pipColor = if (spec.tab == RootTab.LIVE) colors.dangerDot else colors.ink
+                    val pipColor = if (spec.tab == RootTab.LIVE || spec.tab == RootTab.MORE) colors.dangerDot else colors.ink
                     val cutout = if (selected) tileBg else colors.sidebar
                     val tileShape = RoundedCornerShape(9.dp)
 
@@ -1317,7 +1318,7 @@ fun TownCompactButton(
         Row(
             modifier = Modifier
                 .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
-                .height(32.dp)
+                .heightIn(min = 32.dp)
                 .clip(shape)
                 .background(bg)
                 .then(
@@ -1327,7 +1328,7 @@ fun TownCompactButton(
                         Modifier
                     },
                 )
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         ) {

@@ -233,6 +233,8 @@ class TerminalsModelsTest {
 
         assertEquals("def", TerminalsLogic.appendOutputBuffer("abc", "def", replace = true))
         assertEquals("cdef", TerminalsLogic.appendOutputBuffer("abc", "def", replace = false, maxChars = 4))
+        // Never split a UTF-16 surrogate pair when trimming to maxChars.
+        assertEquals("bc", TerminalsLogic.appendOutputBuffer("🚀", "bc", replace = false, maxChars = 3))
     }
 
     @Test
@@ -552,6 +554,80 @@ class TerminalsModelsTest {
             assertEquals("", controller.detail.value.promptDraft)
             controller.closeDetail()
             controller.reset()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `polling fallback, companion empty computerId, and null terminal metadata all allow explicit control takeover`() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val dispatched = mutableListOf<Pair<String, JsonElement?>>()
+        val controller = TerminalsController(
+            scope = scope,
+            isNativeCoreActive = { true },
+            dispatch = { type, payload ->
+                dispatched.add(type to payload)
+                when (type) {
+                    "terminals.read" -> ActionResponseDto(
+                        ok = true,
+                        // Omit terminal metadata and computer_id to simulate transient GetTerminal failure in Companion mode.
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"address":"local/t1","computer_id":"","text":"ready","complete":true,"lines":120,"line_count":1,"attach_mode":"disconnected"}""",
+                        ),
+                    )
+                    "terminals.attach.start" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"address":"local/t1","computer_id":"comp_companion","active":true,"mode":"polling","observe":true}""",
+                        ),
+                    )
+                    "terminals.attach.mode" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"address":"local/t1","computer_id":"comp_companion","active":true,"mode":"polling","observe":${payload?.jsonObject?.get("observe")}}""",
+                        ),
+                    )
+                    "terminals.sendPrompt" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement("""{"ok":true,"address":"local/t1","sent":true}"""),
+                    )
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        try {
+            controller.openDetail("local/t1")
+            assertNull(controller.detail.value.terminal)
+            assertEquals("polling", controller.detail.value.attachMode)
+            assertEquals("comp_companion", controller.detail.value.computerId)
+            assertTrue(controller.detail.value.observe)
+            assertFalse(controller.detail.value.canControl)
+
+            // Take control even while in polling mode with null terminal metadata.
+            controller.toggleControl()
+            assertTrue(controller.detail.value.canControl)
+            assertFalse(controller.detail.value.observe)
+            assertNull(controller.detail.value.error)
+
+            controller.sendPrompt("echo ok")
+            assertTrue(dispatched.any { it.first == "terminals.sendPrompt" })
+
+            // Release control returns to observe-only.
+            controller.toggleControl()
+            assertFalse(controller.detail.value.canControl)
+            assertTrue(controller.detail.value.observe)
+
+            // Disconnected mode event always resets observe-only.
+            controller.toggleControl()
+            assertTrue(controller.detail.value.canControl)
+            controller.handleAttachEvent(
+                TerminalAttachEventDto(kind = "mode", address = "local/t1", computerId = "comp_companion", mode = "disconnected"),
+            )
+            assertFalse(controller.detail.value.canControl)
+            assertTrue(controller.detail.value.observe)
         } finally {
             scope.cancel()
         }
