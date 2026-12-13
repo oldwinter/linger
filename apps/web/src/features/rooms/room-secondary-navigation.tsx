@@ -2332,7 +2332,7 @@ export function RoomSecondaryNavigation({
         actorId={actorId}
         archivedChats={archivedChats}
         canArchiveOrRestoreRoom={canArchiveOrRestoreRoom}
-        onOpenAdvancedTemplates={() => setLocalAgentDialogMode("create")}
+        onOpenAdvancedTemplates={() => setCreateLocalAgentOpen(true)}
         state={sidebarHelpers}
         tenantId={tenant.id}
       />

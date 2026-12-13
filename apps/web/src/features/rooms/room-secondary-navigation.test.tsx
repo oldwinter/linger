@@ -399,6 +399,7 @@ describe("RoomSecondaryNavigation attention", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
     const items = await screen.findAllByRole("menuitem");
     expect(items.map((item) => item.textContent)).toEqual([
+      "New helper",
       "Create Agent",
       "Create Room",
     ]);
