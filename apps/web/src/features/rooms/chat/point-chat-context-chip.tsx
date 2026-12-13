@@ -10,144 +10,19 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
 import { pointChatContextMessages as m } from "./point-chat-context.messages";
+import type { PointChatEnvelopeV1 } from "./point-chat-envelope";
 
-export const POINT_CHAT_ENVELOPE_PREFIX = "<!-- lingerx:point-chat:v1 ";
-export const POINT_CHAT_ENVELOPE_SUFFIX = " -->";
-
-export interface PointChatEnvelopeBounds {
-  readonly x: number;
-  readonly y: number;
-  readonly w: number;
-  readonly h: number;
-}
-
-export interface PointChatEnvelopeV1 {
-  readonly v: 1;
-  readonly untrustedScreenContext: true;
-  readonly mode: "element" | "window" | "region";
-  readonly app: string;
-  readonly bundleId?: string;
-  readonly windowTitle?: string;
-  readonly browserUrl?: string;
-  readonly role?: string;
-  readonly label?: string;
-  readonly text?: string;
-  readonly surrounding?: string;
-  readonly bounds?: PointChatEnvelopeBounds;
-  readonly isSecure?: boolean;
-  readonly screenshotAttached?: boolean;
-}
-
-export interface ParsedPointChatContext {
-  readonly cleanBody: string;
-  readonly context: PointChatEnvelopeV1 | null;
-}
-
-function asOptionalString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function asOptionalBounds(value: unknown): PointChatEnvelopeBounds | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const rec = value as Record<string, unknown>;
-  const w =
-    typeof rec.w === "number" && Number.isFinite(rec.w)
-      ? rec.w
-      : typeof rec.width === "number" && Number.isFinite(rec.width)
-        ? rec.width
-        : undefined;
-  const h =
-    typeof rec.h === "number" && Number.isFinite(rec.h)
-      ? rec.h
-      : typeof rec.height === "number" && Number.isFinite(rec.height)
-        ? rec.height
-        : undefined;
-  if (
-    typeof rec.x === "number" &&
-    Number.isFinite(rec.x) &&
-    typeof rec.y === "number" &&
-    Number.isFinite(rec.y) &&
-    w !== undefined &&
-    h !== undefined
-  ) {
-    return { x: rec.x, y: rec.y, w, h };
-  }
-  return undefined;
-}
-
-/**
- * Strips a leading `<!-- lingerx:point-chat:v1 {...} -->` envelope from a chat
- * message body and parses the structured screen context via standard
- * `JSON.parse` (which safely unescapes `--\u003E` without ever evaluating HTML).
- */
-export function parsePointChatContext(rawBody: string): ParsedPointChatContext {
-  if (typeof rawBody !== "string") {
-    return { cleanBody: "", context: null };
-  }
-  const trimmedStart = rawBody.trimStart();
-  if (!trimmedStart.startsWith(POINT_CHAT_ENVELOPE_PREFIX)) {
-    return { cleanBody: rawBody, context: null };
-  }
-  const suffixIndex = trimmedStart.indexOf(
-    POINT_CHAT_ENVELOPE_SUFFIX,
-    POINT_CHAT_ENVELOPE_PREFIX.length,
-  );
-  if (suffixIndex < 0) {
-    return { cleanBody: rawBody, context: null };
-  }
-  const jsonPayload = trimmedStart.slice(
-    POINT_CHAT_ENVELOPE_PREFIX.length,
-    suffixIndex,
-  );
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonPayload);
-  } catch {
-    return { cleanBody: rawBody, context: null };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { cleanBody: rawBody, context: null };
-  }
-  const rec = parsed as Record<string, unknown>;
-  const mode = rec.mode;
-  if (
-    rec.v !== 1 ||
-    rec.untrustedScreenContext !== true ||
-    (mode !== "element" && mode !== "window" && mode !== "region") ||
-    typeof rec.app !== "string" ||
-    rec.app.trim().length === 0
-  ) {
-    return { cleanBody: rawBody, context: null };
-  }
-
-  const context: PointChatEnvelopeV1 = {
-    v: 1,
-    untrustedScreenContext: true,
-    mode,
-    app: rec.app.trim(),
-    bundleId: asOptionalString(rec.bundleId),
-    windowTitle: asOptionalString(rec.windowTitle),
-    browserUrl: asOptionalString(rec.browserUrl),
-    role: asOptionalString(rec.role),
-    label: asOptionalString(rec.label),
-    text: asOptionalString(rec.text),
-    surrounding: asOptionalString(rec.surrounding),
-    bounds: asOptionalBounds(rec.bounds),
-    isSecure: typeof rec.isSecure === "boolean" ? rec.isSecure : undefined,
-    screenshotAttached:
-      typeof rec.screenshotAttached === "boolean"
-        ? rec.screenshotAttached
-        : undefined,
-  };
-
-  const remainder = trimmedStart.slice(
-    suffixIndex + POINT_CHAT_ENVELOPE_SUFFIX.length,
-  );
-  const cleanBody = remainder.replace(/^\r?\n(?:\r?\n)?/u, "");
-  return { cleanBody, context };
-}
+export {
+  POINT_CHAT_ENVELOPE_PREFIX,
+  POINT_CHAT_ENVELOPE_SUFFIX,
+  parsePointChatContext,
+  resolvePointChatTextBlock,
+  stripPointChatEnvelopeForPreview,
+  stripPointChatEnvelopeFromSegments,
+  type ParsedPointChatContext,
+  type PointChatEnvelopeBounds,
+  type PointChatEnvelopeV1,
+} from "./point-chat-envelope";
 
 export interface PointChatContextChipProps {
   readonly context: PointChatEnvelopeV1;
@@ -193,7 +68,7 @@ export function PointChatContextChip({ context }: PointChatContextChipProps) {
 
   return (
     <div
-      className="relative mb-1.5 inline-flex max-w-full flex-col items-start"
+      className="relative mb-1.5 flex w-fit max-w-full min-w-0 flex-col items-start"
       data-testid="point-chat-context-chip"
       ref={rootRef}
     >
@@ -201,19 +76,19 @@ export function PointChatContextChip({ context }: PointChatContextChipProps) {
         aria-controls={open ? panelId : undefined}
         aria-expanded={open}
         aria-label={t(m.chipAriaLabel, { app: context.app })}
-        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-app-surface-soft px-2 py-1 text-xs text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="inline-flex min-w-0 max-w-full items-center gap-1.5 overflow-hidden rounded-lg border border-border bg-app-surface-soft px-2 py-1 text-xs text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={() => setOpen((prev) => !prev)}
         type="button"
       >
         <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-muted text-muted-foreground">
           <Icon icon={context.isSecure ? Shield01Icon : LaptopIcon} size={11} />
         </span>
-        <span className="shrink-0 font-medium text-foreground">
+        <span className="min-w-0 truncate font-medium text-foreground">
           {context.app}
         </span>
         {targetLabel && targetLabel !== context.app ? (
           <>
-            <span aria-hidden="true" className="text-muted-foreground">
+            <span aria-hidden="true" className="shrink-0 text-muted-foreground">
               ·
             </span>
             <span className="min-w-0 truncate text-muted-foreground">
@@ -231,7 +106,7 @@ export function PointChatContextChip({ context }: PointChatContextChipProps) {
       {open ? (
         <div
           aria-label={t(m.popoverTitle)}
-          className="mt-1.5 w-96 max-w-[min(24rem,calc(100vw-3rem))] rounded-xl border border-border bg-background p-3 text-left text-xs text-foreground shadow-lg"
+          className="mt-1.5 w-[min(24rem,calc(100vw-3rem))] max-w-full rounded-xl border border-border bg-background p-3 text-left text-xs text-foreground shadow-lg"
           data-testid="point-chat-context-popover"
           id={panelId}
           role="region"

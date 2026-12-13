@@ -898,4 +898,100 @@ describe("RemoteConnectPage", () => {
     expect(await screen.findByTestId("live-sync-degraded-badge")).toBeVisible();
     expect(screen.queryByTestId("live-sync-badge")).not.toBeInTheDocument();
   });
+
+  it("strips Point & Chat comment envelopes in /remote sidebar previews and renders context chip in timeline (#1101)", async () => {
+    const host = generateKeyPair();
+    const rawPointChat =
+      '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"Chrome","windowTitle":"Billing Console","browserUrl":"https://internal.example/billing","label":"Submit"} -->\n\nWhy is this button disabled?';
+    const mock = createMockTeamHubNoiseServer({
+      hostKeyPair: host,
+      rooms: [
+        {
+          created_at: "2026-12-01T00:00:00Z",
+          created_by: {
+            display_name: "Ada",
+            id: "actor_human",
+            kind: "human",
+            tenant_id: "tenant_1",
+          },
+          description: "Support",
+          id: "room_1",
+          kind: "collaboration",
+          latest_message: {
+            author: {
+              display_name: "Ada",
+              id: "actor_human",
+              kind: "human",
+              tenant_id: "tenant_1",
+            },
+            created_at: "2026-12-13T10:00:00Z",
+            id: "msg_pc_1",
+            raw_message: rawPointChat,
+            room_seq: 1,
+          },
+          latest_room_seq: 1,
+          name: "Point & Chat Room",
+          read_through_room_seq: 1,
+          tenant_id: "tenant_1",
+          unread_mention_count: 0,
+          unread_message_count: 0,
+          updated_at: "2026-12-13T10:00:00Z",
+        },
+      ],
+      roomMessages: {
+        room_1: [
+          {
+            attachments: [],
+            author: {
+              display_name: "Ada",
+              id: "actor_human",
+              kind: "human",
+              tenant_id: "tenant_1",
+            },
+            created_at: "2026-12-13T10:00:00Z",
+            id: "msg_pc_1",
+            message_kind: "conversation",
+            raw_message: rawPointChat,
+            room_id: "room_1",
+            room_seq: 1,
+            segments: [{ content: rawPointChat, type: "text" }],
+            tenant_id: "tenant_1",
+          },
+        ],
+      },
+    });
+
+    const uri = formatPairUri({
+      hostKey: encodeKey(host.publicKey),
+      invite: "invite_point_chat_1",
+      name: "Studio Mac",
+      relays: [
+        { id: "r1", label: "Cloud Relay", url: "wss://relay.lingerx.example" },
+      ],
+    });
+
+    const { container } = render(
+      <RemoteConnectPage
+        keepaliveIntervalMs={0}
+        pageProtocol="https:"
+        webSocketFactory={mock.webSocketFactory}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Pairing URI"), {
+      target: { value: uri },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect Encrypted" }));
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Point & Chat context from Chrome",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("Why is this button disabled?").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(container.textContent).not.toContain("lingerx:point-chat:v1");
+    expect(container.textContent).not.toContain("internal.example/billing");
+  });
 });

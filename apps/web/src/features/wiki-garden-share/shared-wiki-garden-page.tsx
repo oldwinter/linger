@@ -22,6 +22,7 @@ import {
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
@@ -62,7 +63,10 @@ async function readSharedGarden(
     signal,
     ...ANONYMOUS_FETCH_OPTIONS,
   });
-  return result.data as ReadSharedWikiGardenResponse;
+  if (!result.data) {
+    throw new Error("Public Garden snapshot read returned no payload.");
+  }
+  return result.data;
 }
 
 async function askSharedGarden(
@@ -102,6 +106,8 @@ function SharedGardenSurface({ token }: { token: string }) {
   const [selectedSlug, setSelectedSlug] = useState<string | undefined>(
     undefined,
   );
+  const [lastLoadedData, setLastLoadedData] =
+    useState<ReadSharedWikiGardenResponse | null>(null);
   const [filterText, setFilterText] = useState("");
   const [guideOpen, setGuideOpen] = useState(false);
   const [questionInput, setQuestionInput] = useState("");
@@ -142,15 +148,26 @@ function SharedGardenSurface({ token }: { token: string }) {
     enabled: validToken,
     gcTime: 0,
     placeholderData: (previous) => previous,
-    queryFn: ({ signal }) =>
-      readSharedGarden(client, token, selectedSlug, signal),
+    queryFn: async ({ signal }) => {
+      const response = await readSharedGarden(
+        client,
+        token,
+        selectedSlug,
+        signal,
+      );
+      if (response?.snapshot) {
+        setLastLoadedData(response);
+      }
+      return response;
+    },
     queryKey: ["shared-wiki-garden", token, selectedSlug ?? ""],
     retry: false,
     staleTime: 0,
   });
 
-  const data = gardenQuery.data;
+  const data = gardenQuery.data ?? lastLoadedData ?? undefined;
   const snapshot = data?.snapshot;
+  const pageSwitchError = gardenQuery.isError && Boolean(snapshot);
   const pages = useMemo(
     () => (Array.isArray(data?.pages) ? data.pages : []),
     [data?.pages],
@@ -176,10 +193,17 @@ function SharedGardenSurface({ token }: { token: string }) {
   const askMutation = useMutation({
     mutationFn: async (question: string) => {
       const history: AskHistoryMessage[] = exchanges
+        .filter(
+          (item) =>
+            item.response.mode !== "out_of_scope" &&
+            item.question.trim().length > 0 &&
+            typeof item.response.answer === "string" &&
+            item.response.answer.trim().length > 0,
+        )
         .slice(-3)
         .flatMap((item) => [
-          { role: "user" as const, content: item.question },
-          { role: "assistant" as const, content: item.response.answer },
+          { role: "user" as const, content: item.question.trim() },
+          { role: "assistant" as const, content: item.response.answer.trim() },
         ]);
       return await askSharedGarden(client, token, question, history);
     },
@@ -294,7 +318,7 @@ function SharedGardenSurface({ token }: { token: string }) {
         </div>
       </div>
 
-      {!validToken || gardenQuery.isError ? (
+      {!validToken || (gardenQuery.isError && !snapshot) ? (
         <main className="mx-auto max-w-xl px-6 py-16 text-center">
           <h1 className="text-lg font-semibold text-app-ink">
             {t(m.unavailableTitle)}
@@ -302,8 +326,20 @@ function SharedGardenSurface({ token }: { token: string }) {
           <p className="mt-2 text-sm text-app-muted" role="alert">
             {t(m.unavailableBody)}
           </p>
+          {validToken && gardenQuery.isError ? (
+            <div className="mt-5 flex justify-center">
+              <Button
+                loading={gardenQuery.isFetching}
+                onClick={() => void gardenQuery.refetch()}
+                size="compact"
+                tone="secondary"
+              >
+                {t(commonMessages.retry)}
+              </Button>
+            </div>
+          ) : null}
         </main>
-      ) : gardenQuery.isPending ? (
+      ) : gardenQuery.isPending && !snapshot ? (
         <main className="mx-auto flex max-w-xl items-center justify-center gap-2 px-6 py-20 text-sm text-app-muted">
           <Spinner size={16} />
           <span role="status">{t(m.loading)}</span>
@@ -395,6 +431,22 @@ function SharedGardenSurface({ token }: { token: string }) {
                 className="min-w-0 rounded-xl border border-app-border bg-app-surface p-5 sm:p-7"
                 ref={articleTopRef}
               >
+                {pageSwitchError ? (
+                  <div
+                    className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2.5 text-xs text-[var(--app-status-danger-text)]"
+                    role="alert"
+                  >
+                    <span>{t(m.pageLoadFailed)}</span>
+                    <Button
+                      loading={gardenQuery.isFetching}
+                      onClick={() => void gardenQuery.refetch()}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(commonMessages.retry)}
+                    </Button>
+                  </div>
+                ) : null}
                 {activePage ? (
                   <article>
                     <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-app-muted">
@@ -406,7 +458,7 @@ function SharedGardenSurface({ token }: { token: string }) {
 
                     <SharedWikiGardenMarkdown
                       approvedSlugs={approvedSlugs}
-                      markdown={activePage.sanitized_markdown}
+                      markdown={activePage.sanitized_markdown ?? ""}
                       onSelectSlug={selectPageSlug}
                     />
 

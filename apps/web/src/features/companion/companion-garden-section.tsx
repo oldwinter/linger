@@ -22,6 +22,7 @@ import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
+import { downloadLocalGardenBundle } from "./companion-garden-export";
 import {
   bindCompanionGardenCustomDomain,
   invalidateCompanionQueries,
@@ -80,6 +81,7 @@ export function CompanionGardenSection({
   const queryClient = useQueryClient();
 
   const [notice, setNotice] = useState<string | null>(null);
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
   const [blocked, setBlocked] = useState<CompanionSecretBlockedResponse | null>(
     null,
   );
@@ -101,35 +103,53 @@ export function CompanionGardenSection({
   );
 
   const publishMutation = useMutation({
-    mutationFn: (options: {
+    mutationFn: async (options: {
       readonly localOnly: boolean;
       readonly slug?: string;
       readonly title?: string;
-    }) =>
-      publishCompanionGarden(client, tenantId, {
+    }) => {
+      const outcome = await publishCompanionGarden(client, tenantId, {
         local_only: options.localOnly,
         ...(options.slug ? { slug: options.slug } : {}),
         ...(options.title ? { title: options.title } : {}),
-      }),
+      });
+      if (outcome.blocked || !outcome.garden.local_only) {
+        return { downloaded: null, outcome };
+      }
+      const downloaded = await downloadLocalGardenBundle(outcome.garden);
+      return { downloaded, outcome };
+    },
     onError: () => {
       setBlocked(null);
+      setExportWarning(null);
       setNotice(null);
     },
-    onSuccess: (outcome) => {
+    onSuccess: ({ downloaded, outcome }) => {
       if (outcome.blocked) {
         setNotice(null);
+        setExportWarning(null);
         setBlocked(outcome.response);
         return;
       }
       setBlocked(null);
       if (outcome.garden.local_only) {
-        setNotice(
-          t(m.gardenLocalExportDone, {
-            digest: shortKeyDigest(outcome.garden.bundle_sha256),
-            pages: outcome.garden.page_count,
-          }),
-        );
+        if (downloaded && downloaded.fileCount > 0) {
+          setExportWarning(null);
+          setNotice(
+            t(m.gardenLocalExportDownloaded, {
+              digest: shortKeyDigest(outcome.garden.bundle_sha256),
+              filename: downloaded.filename,
+              pages: outcome.garden.page_count,
+            }),
+          );
+        } else {
+          setNotice(null);
+          setExportWarning(
+            t(m.gardenLocalExportEmpty, { pages: outcome.garden.page_count }),
+          );
+        }
       } else {
+        setExportWarning(null);
         setNotice(
           t(m.gardenPublishedDone, { pages: outcome.garden.page_count }),
         );
@@ -222,6 +242,9 @@ export function CompanionGardenSection({
       title={t(m.gardenSectionTitle)}
     >
       {notice ? <FormFeedback tone="success">{notice}</FormFeedback> : null}
+      {exportWarning ? (
+        <FormFeedback tone="danger">{exportWarning}</FormFeedback>
+      ) : null}
       {publishMutation.isError ? (
         <FormFeedback tone="danger">
           {publishMutation.error.message}

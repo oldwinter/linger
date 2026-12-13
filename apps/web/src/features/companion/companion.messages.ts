@@ -73,6 +73,7 @@ export const companionMessages = defineMessages("companion", {
     other: "{count} open conflicts",
   },
   syncConflictsEmpty: "No open sync conflicts.",
+  syncConflictsLoadFailed: "Could not load sync conflicts right now.",
   syncConflictsShowAll: "Show resolved",
   syncConflictsShowOpen: "Open only",
   syncConflictCompareAction: "Compare & resolve",
@@ -195,6 +196,10 @@ export const companionMessages = defineMessages("companion", {
   gardenLocalExportAction: "Export local bundle (Free)",
   gardenLocalExportDone:
     "Built {pages} pages locally (0 B outbound · SHA-256 {digest}).",
+  gardenLocalExportDownloaded:
+    "Downloaded {filename} ({pages} pages · 0 B outbound · SHA-256 {digest}).",
+  gardenLocalExportEmpty:
+    "Local export built {pages} pages, but no downloadable files were returned.",
   gardenPublishedDone: "Published hosted Public Garden ({pages} pages).",
   gardenListEmpty:
     "No hosted Public Gardens yet. Approve pages in Wiki › Public Garden, then publish here or directly from Wiki.",

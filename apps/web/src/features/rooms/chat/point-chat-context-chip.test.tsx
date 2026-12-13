@@ -9,6 +9,8 @@ import {
   POINT_CHAT_ENVELOPE_SUFFIX,
   PointChatContextChip,
   parsePointChatContext,
+  stripPointChatEnvelopeForPreview,
+  stripPointChatEnvelopeFromSegments,
 } from "./point-chat-context-chip";
 
 afterEach(() => {
@@ -159,5 +161,64 @@ describe("PointChatContextChip", () => {
     expect(screen.getByTestId("point-chat-context-popover")).toHaveTextContent(
       zhCN.pointChatContext.modeWindow,
     );
+  });
+
+  it("truncates long application names without shrink-0 overflow on narrow 390px viewports (#1101)", () => {
+    const longApp =
+      "ExtremelyLongDesktopApplicationNameThatShouldTruncateCleanlyOnMobile390px";
+    render(
+      <PointChatContextChip
+        context={{
+          app: longApp,
+          label: "Main Inspector Panel",
+          mode: "element",
+          untrustedScreenContext: true,
+          v: 1,
+        }}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", {
+      name: `Point & Chat context from ${longApp}`,
+    });
+    expect(trigger.className).toContain("min-w-0");
+    expect(trigger.className).toContain("max-w-full");
+    expect(trigger.className).toContain("overflow-hidden");
+
+    const appLabel = screen.getByText(longApp);
+    expect(appLabel.className).toContain("min-w-0");
+    expect(appLabel.className).toContain("truncate");
+    expect(appLabel.className).not.toContain("shrink-0");
+  });
+
+  it("strips comment envelopes for sidebar previews and preserves mention segments (#1101)", () => {
+    const envelope =
+      '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"VS Code","windowTitle":"app.tsx","label":"Editor"} -->';
+    expect(
+      stripPointChatEnvelopeForPreview(`${envelope}\n\n@codex check this bug`),
+    ).toBe("@codex check this bug");
+    expect(stripPointChatEnvelopeForPreview(`${envelope}\n\n`)).toBe(
+      "VS Code · Editor",
+    );
+
+    const stripped = stripPointChatEnvelopeFromSegments([
+      { content: `${envelope}\n\n`, type: "text" },
+      {
+        content: "@codex",
+        target: "actor-codex",
+        target_type: "agent",
+        type: "reference",
+      },
+      { content: " check this bug", type: "text" },
+    ]);
+    expect(stripped).toEqual([
+      {
+        content: "@codex",
+        target: "actor-codex",
+        target_type: "agent",
+        type: "reference",
+      },
+      { content: " check this bug", type: "text" },
+    ]);
   });
 });

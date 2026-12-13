@@ -530,4 +530,248 @@ describe("SharedWikiGardenPage", () => {
     expect(badAnchors).toHaveLength(0);
     expect(screen.getByText("BadTraversal")).toBeTruthy();
   });
+
+  it("survives null sanitized_markdown, renders same-page heading anchors with ids, and preserves inline backtick Obsidian links (#1099)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/shared-wiki-garden/read",
+      async ({ request }) => {
+        const body = (await request.json()) as { page_slug?: string };
+        const slug = body.page_slug ?? "null-page";
+        return {
+          snapshot: {
+            id: "snap_md_edge",
+            title: "Markdown Edge Garden",
+            description: "",
+            page_count: 2,
+            guide_enabled: false,
+            created_at: "2026-12-09T08:00:00Z",
+          },
+          pages: [
+            {
+              slug: "null-page",
+              title: "Null Markdown Page",
+              collection: "topics",
+              sha256: "a".repeat(64),
+            },
+            {
+              slug: "design-notes",
+              title: "Design Notes",
+              collection: "topics",
+              sha256: "b".repeat(64),
+            },
+          ],
+          active_page:
+            slug === "design-notes"
+              ? {
+                  slug: "design-notes",
+                  title: "Design Notes",
+                  collection: "topics",
+                  sanitized_markdown: [
+                    "# Design Notes",
+                    "",
+                    "Jump to [Details Section](#details-section) or open [[null-page]].",
+                    "",
+                    "Literal syntax: `[[design-notes]]` and `` `[[null-page]]` ``.",
+                    "",
+                    "## Details Section",
+                    "",
+                    "First details block.",
+                    "",
+                    "## Details Section",
+                    "",
+                    "Second details block.",
+                  ].join("\n"),
+                  sha256: "b".repeat(64),
+                  backlinks: [],
+                }
+              : {
+                  slug: "null-page",
+                  title: "Null Markdown Page",
+                  collection: "topics",
+                  sanitized_markdown: null as unknown as string,
+                  sha256: "a".repeat(64),
+                  backlinks: [],
+                },
+          graph: { nodes: [], edges: [] },
+        };
+      },
+    );
+
+    renderSharedGarden(runtime);
+    expect(await screen.findByText("Markdown Edge Garden")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Design Notes/ }));
+    await screen.findByText("First details block.");
+
+    // In-page anchor link has no target="_blank" and matches heading id.
+    const anchor = screen.getByRole("link", { name: "Details Section" });
+    expect(anchor.getAttribute("href")).toBe("#details-section");
+    expect(anchor.getAttribute("target")).toBeNull();
+    expect(anchor.getAttribute("rel")).toBeNull();
+
+    const headings = screen.getAllByRole("heading", {
+      level: 2,
+      name: "Details Section",
+    });
+    expect(headings).toHaveLength(2);
+    expect(headings[0]?.getAttribute("id")).toBe("details-section");
+    expect(headings[1]?.getAttribute("id")).toBe("details-section-1");
+
+    // Inline code backticks preserve literal Obsidian [[slug]] syntax verbatim.
+    const inlineCodes = Array.from(document.querySelectorAll("code")).map(
+      (node) => node.textContent,
+    );
+    expect(inlineCodes).toContain("[[design-notes]]");
+    expect(inlineCodes).toContain("`[[null-page]]`");
+    expect(inlineCodes.join(" ")).not.toContain("./design-notes.md");
+
+    // Prose Obsidian link still renders as an internal button.
+    expect(
+      screen.getByRole("button", { name: "null-page" }),
+    ).toBeInTheDocument();
+  });
+
+  it("omits out_of_scope empty answers from Guide follow-up history and preserves loaded garden with retry on page-switch HTTP 500 (#1099)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failSecondPage = true;
+    const seenHistories: Array<unknown> = [];
+
+    runtime.server.on(
+      "POST",
+      "/v0/shared-wiki-garden/read",
+      async ({ request }) => {
+        const body = (await request.json()) as { page_slug?: string };
+        const slug = body.page_slug ?? "architecture";
+        if (slug === "hybrid-search" && failSecondPage) {
+          return new Response(
+            JSON.stringify({
+              error: { code: "INTERNAL", message: "Transient read failure" },
+            }),
+            { headers: { "content-type": "application/json" }, status: 500 },
+          );
+        }
+        return {
+          snapshot: {
+            id: "snap_resilient",
+            title: "Resilient Garden",
+            description: "",
+            page_count: 2,
+            guide_enabled: true,
+            created_at: "2026-12-09T08:00:00Z",
+          },
+          pages: [
+            {
+              slug: "architecture",
+              title: "Architecture Overview",
+              collection: "topics",
+              sha256: "a".repeat(64),
+            },
+            {
+              slug: "hybrid-search",
+              title: "Hybrid Search",
+              collection: "topics",
+              sha256: "b".repeat(64),
+            },
+          ],
+          active_page:
+            slug === "hybrid-search"
+              ? {
+                  slug: "hybrid-search",
+                  title: "Hybrid Search",
+                  collection: "topics",
+                  sanitized_markdown:
+                    "# Hybrid Search\n\nRecovered search page body.\n",
+                  sha256: "b".repeat(64),
+                  backlinks: [],
+                }
+              : {
+                  slug: "architecture",
+                  title: "Architecture Overview",
+                  collection: "topics",
+                  sanitized_markdown:
+                    "# Architecture Overview\n\nStill visible during transient errors.\n",
+                  sha256: "a".repeat(64),
+                  backlinks: [],
+                },
+          graph: { nodes: [], edges: [] },
+        };
+      },
+    );
+
+    let askCall = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/shared-wiki-garden/ask",
+      async ({ request }) => {
+        askCall++;
+        const body = (await request.json()) as {
+          history?: Array<{ content: string; role: string }>;
+          question?: string;
+        };
+        seenHistories.push(body.history);
+        if (
+          Array.isArray(body.history) &&
+          body.history.some((entry) => !entry.content?.trim())
+        ) {
+          return new Response(
+            JSON.stringify({
+              error: { code: "BAD_REQUEST", message: "Empty history entry" },
+            }),
+            { headers: { "content-type": "application/json" }, status: 400 },
+          );
+        }
+        if (askCall === 1) {
+          return {
+            answer: "",
+            citations: [],
+            grounded: false,
+            mode: "out_of_scope",
+            sandbox_guarantees: ["snapshot_only"],
+          };
+        }
+        return {
+          answer: "Architecture overview explains the core layout.",
+          citations: [],
+          grounded: true,
+          mode: "model",
+          sandbox_guarantees: ["snapshot_only"],
+        };
+      },
+    );
+
+    renderSharedGarden(runtime);
+    await screen.findByText("Still visible during transient errors.");
+
+    // 1. Guide out_of_scope empty answer followed by a second question succeeds without HTTP 400.
+    fireEvent.click(screen.getByRole("button", { name: "Ask guide" }));
+    const input = await screen.findByLabelText(
+      "Ask a question about this Public Garden",
+    );
+    fireEvent.change(input, { target: { value: "Off-topic weather?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await screen.findByText("Outside snapshot");
+
+    fireEvent.change(input, { target: { value: "Summarize architecture" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await screen.findByText("Architecture overview explains the core layout.");
+    expect(seenHistories).toEqual([undefined, undefined]);
+
+    // 2. Page switch HTTP 500 preserves loaded garden + offers working Retry button.
+    fireEvent.click(screen.getByRole("button", { name: /Hybrid Search/ }));
+    expect(
+      await screen.findByText(
+        "Could not load that page right now. Showing the last loaded page.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("Resilient Garden")).toBeTruthy();
+    expect(
+      screen.getByText("Still visible during transient errors."),
+    ).toBeTruthy();
+
+    failSecondPage = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("Recovered search page body.");
+  });
 });

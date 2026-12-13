@@ -45,5 +45,7 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   permissionGrant: "Grant",
   permissionOpenSettings: "Open System Settings",
   permissionRelaunch: "Relaunch LingerX",
+  permissionActionFailed:
+    "Could not update macOS permissions. Open System Settings and try again.",
   saveFailed: "Could not update Point & Chat settings.",
 });

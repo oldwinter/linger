@@ -28,6 +28,11 @@ import { setThemePreference, useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { PointChatContextChip } from "@/features/rooms/chat/point-chat-context-chip";
+import {
+  parsePointChatContext,
+  stripPointChatEnvelopeForPreview,
+} from "@/features/rooms/chat/point-chat-envelope";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
@@ -1036,7 +1041,9 @@ export function RemoteConnectPage({
                           </div>
                           {room.latest_message?.raw_message ? (
                             <span className="truncate text-2xs text-app-muted">
-                              {room.latest_message.raw_message}
+                              {stripPointChatEnvelopeForPreview(
+                                room.latest_message.raw_message,
+                              )}
                             </span>
                           ) : null}
                         </button>
@@ -1271,6 +1278,16 @@ export function RemoteConnectPage({
                             : author?.kind === "human"
                               ? t(m.messageAuthorHuman)
                               : t(m.messageAuthorSystem);
+                        const {
+                          cleanBody: renderedBody,
+                          context: pointChatContext,
+                        } =
+                          author?.kind === "agent"
+                            ? {
+                                cleanBody: message.raw_message ?? "",
+                                context: null,
+                              }
+                            : parsePointChatContext(message.raw_message ?? "");
                         return (
                           <article
                             className="rounded-xl border border-app-border bg-app-surface-soft px-4 py-3"
@@ -1298,9 +1315,14 @@ export function RemoteConnectPage({
                                 </time>
                               ) : null}
                             </div>
-                            {message.raw_message ? (
+                            {pointChatContext ? (
+                              <PointChatContextChip
+                                context={pointChatContext}
+                              />
+                            ) : null}
+                            {renderedBody ? (
                               <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-app-body">
-                                {message.raw_message}
+                                {renderedBody}
                               </p>
                             ) : null}
                             {card ? (

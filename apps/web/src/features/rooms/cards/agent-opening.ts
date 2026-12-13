@@ -8,6 +8,7 @@ import {
   type Translate,
 } from "@/i18n/language";
 
+import { stripPointChatEnvelopeForPreview } from "../chat/point-chat-envelope";
 import { agentOpeningMessages as m } from "./agent-opening.messages";
 import { cardPromptsMessages } from "./card-prompts.messages";
 import type { DecisionMessageCard } from "./room-message-card-contract";
@@ -162,15 +163,19 @@ export function displayRoomLatestMessage(
   const latest = room.latest_message;
   if (!latest) return "";
   const raw = typeof latest.raw_message === "string" ? latest.raw_message : "";
+  const previewable =
+    latest.author?.kind === "agent"
+      ? raw
+      : stripPointChatEnvelopeForPreview(raw);
   if (
-    !raw ||
+    !previewable ||
     room.kind !== "direct" ||
     latest.author?.kind !== "agent" ||
     (room.direct_peer &&
       (room.direct_peer.kind !== "agent" ||
         latest.author.id !== room.direct_peer.id))
   ) {
-    return raw;
+    return previewable;
   }
   if (raw === m.title.source && latest.room_seq <= 2) return t(m.title);
   if (raw === cardPromptsMessages.profileSetupApps.source) {

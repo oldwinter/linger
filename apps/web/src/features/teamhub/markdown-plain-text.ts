@@ -1,3 +1,5 @@
+import { stripPointChatEnvelopeForPreview } from "@/features/rooms/chat/point-chat-envelope";
+
 const fenceMarker = /^\s{0,3}(`{3,}|~{3,})/;
 const tableDelimiter = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const thematicBreak = /^\s{0,3}([-*_=])(?:\s*\1){2,}\s*$/;
@@ -24,6 +26,7 @@ export function markdownPlainText(markdown: string | null | undefined): string {
   if (typeof markdown !== "string" || markdown.length === 0) return "";
   return extractPlainText(markdown, {
     keepCodeFences: true,
+    preprocess: stripPointChatEnvelopeForPreview,
     tableSeparator: " · ",
   })
     .join("\n")
