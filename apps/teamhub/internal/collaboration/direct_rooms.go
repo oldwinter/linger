@@ -53,7 +53,7 @@ func (s *Service) OpenDirectRoom(ctx context.Context, accountID, tenantID, agent
 		if err := tx.Commit(ctx); err != nil {
 			return DirectRoom{}, err
 		}
-		return DirectRoom{Status: http.StatusCreated, Room: directRoomModel(direct.Room, human, agent, true)}, nil
+		return DirectRoom{Status: http.StatusCreated, Room: directRoomModel(direct.Room, human, agent, true, false)}, nil
 	}
 	creator, err := queries.GetActor(ctx, store.GetActorParams{ID: direct.Room.CreatedByActorID, TenantID: tenantID})
 	if err != nil {
@@ -62,5 +62,5 @@ func (s *Service) OpenDirectRoom(ctx context.Context, accountID, tenantID, agent
 	if err := tx.Commit(ctx); err != nil {
 		return DirectRoom{}, err
 	}
-	return DirectRoom{Status: http.StatusOK, Room: directRoomModel(direct.Room, creator, agent, true)}, nil
+	return DirectRoom{Status: http.StatusOK, Room: directRoomModel(direct.Room, creator, agent, true, false)}, nil
 }

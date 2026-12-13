@@ -91,6 +91,12 @@ const notActions: Record<string, string> = {
     "navigation link to Background Models settings; 'saving' describes token savings, not a save mutation",
   "/src/features/privacy-router/privacy-router-page.tsx: privacyRouter.savingsPresetLink":
     "navigation link to Background Models settings; 'saving' describes token savings, not a save mutation",
+  "/src/features/rooms/room-deck/room-spotlight-card.tsx: roomDeck.quickPeekClose":
+    "folds the inline Quick Peek message preview drawer in place; it closes no dialog or panel",
+  "/src/features/rooms/surprise-room-page.tsx: roomDeck.filterExcludeChannels":
+    "toggles whether external Channel Rooms are excluded from the Surprise me pool; it closes nothing",
+  "/src/features/rooms/surprise-room-page.tsx: roomDeck.filterExcludeAnotherMe":
+    "toggles whether the Another Me Room is excluded from the Surprise me pool; it closes nothing",
 };
 
 type Need = "confirm" | "never" | "close";

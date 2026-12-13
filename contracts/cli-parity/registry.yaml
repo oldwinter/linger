@@ -3253,6 +3253,13 @@ operations:
       - create
     server_action: create_room
   - method: GET
+    path: /v0/tenants/{tenantId}/routines
+    operation_id: listTenantRoutines
+    domain: routine
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human global Routines management view listing accessible Room Routines across the Tenant.
+  - method: GET
     path: /v0/tenants/{tenantId}/side-chats
     operation_id: listTenantSideChats
     domain: room
@@ -3914,3 +3921,94 @@ operations:
     status: exempt
     exemption_reason: human_auth_or_credentials
     notes: Interactive managed runtime setup and browser OAuth sign-in status polling on an owned Local Computer.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/helper-overview
+    operation_id: getHelperOverview
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Composite read projection for Web and Mobile Helper detail view.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/archive-preview
+    operation_id: previewTenantAgentArchive
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human interactive archive impact preview before archiving a Helper.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/archive
+    operation_id: archiveTenantAgent
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Sponsor-confirmed reversible Helper archive action.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/restore
+    operation_id: restoreTenantAgent
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Sponsor-confirmed Helper restore action.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete
+    operation_id: completeHelperGoal
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human goal completion workflow keeping the Helper identity active.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources
+    operation_id: listHelperKnowledgeSources
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Sponsor management of Helper curated notes and attached references.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources
+    operation_id: createHelperKnowledgeSource
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Sponsor management of Helper curated notes and attached references.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources/{sourceId}
+    operation_id: deleteHelperKnowledgeSource
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Sponsor management of Helper curated notes and attached references.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview
+    operation_id: previewHelperHandoff
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human preview step before selective takeaway handoff or experience reuse.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/handoffs
+    operation_id: listHelperHandoffs
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human audit history of selective Helper handoffs.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/handoffs
+    operation_id: commitHelperHandoff
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human confirmation step committing selective Helper handoff or experience reuse.
+  - method: POST
+    path: /v0/tenants/{tenantId}/helpers/intake-plan
+    operation_id: planHelperIntake
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human guided Helper intake and similar-Helper reuse suggestion flow.
+  - method: POST
+    path: /v0/tenants/{tenantId}/helpers/from-conversation
+    operation_id: createOrReuseHelperFromConversation
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human consent-gated conversion of conversation excerpts into a new or reused Helper.

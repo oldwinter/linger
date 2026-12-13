@@ -20,7 +20,8 @@ RETURNING id;
 -- name: GetSideChatDirectPeerForAccount :one
 SELECT peer.id, peer.tenant_id, peer.kind, peer.display_name,
        peer.account_id, peer.handle, peer.created_at,
-       (registration.status = 'active')::boolean AS active
+       (registration.status = 'active')::boolean AS active,
+       (registration.status = 'archived')::boolean AS archived
 FROM rooms side_chat
 JOIN rooms parent
   ON parent.id = side_chat.side_chat_of_room_id

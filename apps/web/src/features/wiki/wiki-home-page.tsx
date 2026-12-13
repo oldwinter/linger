@@ -31,6 +31,7 @@ import { Button } from "@/components/ui/button";
 import { DesktopBarTitle } from "@/app/desktop-frame";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { useTabIndicator } from "@/components/ui/tab-indicator";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import type {
   TeamHubDocument,
@@ -1048,6 +1049,7 @@ function DailyCard({
   viewAll: string;
 }) {
   const t = useT();
+  const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
   // The buttons are named for what they open; the summaries describe them.
   const summaryId = useId();
   // The list leaves out each report's body, where the newest one's "Next"
@@ -1130,24 +1132,26 @@ function DailyCard({
       ) : (
         <p className="wiki-card-note">{t(m.noDailyReports)}</p>
       )}
-      <Link
-        className="wiki-alchemy-teaser mx-8 mt-3"
-        to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
-      >
-        <span className="min-w-0 flex-1">
-          <span className="wiki-alchemy-teaser-title">
-            {t(m.ticketStubsTeaserTitle)}
+      {lifeAlchemyEnabled ? (
+        <Link
+          className="wiki-alchemy-teaser mx-8 mt-3"
+          to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
+        >
+          <span className="min-w-0 flex-1">
+            <span className="wiki-alchemy-teaser-title">
+              {t(m.ticketStubsTeaserTitle)}
+            </span>
+            <span className="wiki-alchemy-teaser-sub">
+              {t(m.ticketStubsTeaserSubtitle)}
+            </span>
           </span>
-          <span className="wiki-alchemy-teaser-sub">
-            {t(m.ticketStubsTeaserSubtitle)}
-          </span>
-        </span>
-        <Icon
-          className="shrink-0 opacity-70"
-          icon={ArrowRight02Icon}
-          size={14}
-        />
-      </Link>
+          <Icon
+            className="shrink-0 opacity-70"
+            icon={ArrowRight02Icon}
+            size={14}
+          />
+        </Link>
+      ) : null}
       {entries.length || recall ? <WikiCardMore to={viewAll} /> : null}
     </section>
   );

@@ -380,3 +380,63 @@ public struct PocketHandoffContentState: Codable, Hashable, Sendable {
         return components.url ?? URL(string: "lingerx://talk")!
     }
 }
+
+/// Novice-facing Helper purpose values matching TeamHub OpenAPI HelperPurpose.
+public enum HelperPurposeKind: String, Codable, Sendable, CaseIterable, Hashable {
+    case oneTimeGoal = "one_time_goal"
+    case ongoingHelp = "ongoing_help"
+    case onDemandQa = "on_demand_qa"
+}
+
+/// Builds validated `lingerx://helpers` and `lingerx://helper/<id>` deep links
+/// for iOS Widgets, Live Activities, and App Intents.
+public enum HelperDeepLinkBuilder {
+    public static func helpersURL(hostId: String? = nil) -> URL {
+        var components = URLComponents()
+        components.scheme = "lingerx"
+        components.host = "helpers"
+        if let safeHost = sanitizeID(hostId) {
+            components.percentEncodedQueryItems = [
+                URLQueryItem(
+                    name: "host_id",
+                    value: PocketHandoffContentState.percentEncodeComponent(safeHost)
+                )
+            ]
+        }
+        return components.url ?? URL(string: "lingerx://helpers")!
+    }
+
+    public static func helperURL(helperId: String, hostId: String? = nil) -> URL? {
+        guard let safeId = sanitizeID(helperId) else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = "lingerx"
+        components.host = "helper"
+        components.percentEncodedPath = "/\(PocketHandoffContentState.percentEncodeComponent(safeId))"
+        if let safeHost = sanitizeID(hostId) {
+            components.percentEncodedQueryItems = [
+                URLQueryItem(
+                    name: "host_id",
+                    value: PocketHandoffContentState.percentEncodeComponent(safeHost)
+                )
+            ]
+        }
+        return components.url
+    }
+
+    private static func sanitizeID(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128 else { return nil }
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x41 && v <= 0x5A) ||
+                (v >= 0x61 && v <= 0x7A) ||
+                (v >= 0x30 && v <= 0x39) ||
+                v == 0x5F || v == 0x2D
+            if !ok { return nil }
+        }
+        return trimmed
+    }
+}

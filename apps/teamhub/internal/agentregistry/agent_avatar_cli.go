@@ -353,6 +353,9 @@ func computeNextAgentAvatarMutation(
 			if clearingImage {
 				return "figure:" + current.Figure + ":" + chosenHex, avatarImageMutation{clear: true}, nil
 			}
+			if !current.HasAvatarImage {
+				return "", avatarImageMutation{}, ErrAgentAvatarInvalid
+			}
 			return "image:" + chosenHex, avatarImageMutation{}, nil
 		}
 		return "figure:" + fig + ":" + chosenHex, avatarImageMutation{clear: current.HasAvatarImage || clearingImage}, nil

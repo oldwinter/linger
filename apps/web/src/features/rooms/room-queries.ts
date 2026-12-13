@@ -1,4 +1,4 @@
-import { queryOptions } from "@tanstack/react-query";
+import { type QueryClient, queryOptions } from "@tanstack/react-query";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -77,6 +77,27 @@ export function roomDocumentsQueryKey(tenantId: string, roomId: string) {
 
 export function roomRoutinesQueryKey(tenantId: string, roomId: string) {
   return [...teamHubQueryRoot, tenantId, "room", roomId, "routines"] as const;
+}
+
+export function tenantRoutinesQueryKey(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "routines"] as const;
+}
+
+export async function invalidateRoutineQueries(
+  queryClient: QueryClient,
+  tenantId: string,
+  roomId?: string,
+): Promise<void> {
+  await Promise.all([
+    queryClient.invalidateQueries({
+      queryKey: tenantRoutinesQueryKey(tenantId),
+    }),
+    roomId
+      ? queryClient.invalidateQueries({
+          queryKey: roomRoutinesQueryKey(tenantId, roomId),
+        })
+      : undefined,
+  ]);
 }
 
 export function roomTeamMdQueryKey(tenantId: string, roomId: string) {

@@ -169,6 +169,16 @@ class TeamHubGhostStore implements GhostStore<LocalRuntimeSettings> {
       const activationReady = snapshotActivationReady(snapshot, ghost.revision);
       this.#updateCache(agentId, ghost);
       return { revision: ghost.revision, activationReady };
+    } catch (error) {
+      if (
+        isTeamHubNotFound(error) &&
+        !this.#closed &&
+        this.#refreshReads.get(agentId)?.token === refreshToken
+      ) {
+        this.#updateCache(agentId, undefined);
+        this.#recordNotFound(agentId);
+      }
+      throw error;
     } finally {
       if (this.#refreshReads.get(agentId)?.token === refreshToken) {
         this.#refreshReads.delete(agentId);

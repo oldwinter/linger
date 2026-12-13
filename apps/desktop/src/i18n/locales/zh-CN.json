@@ -746,15 +746,21 @@
     "restore": "还原"
   },
   "tray": {
+    "about": "关于 LingerX",
     "actionCenter": "实时中心…",
+    "activeRoomSubtitle": "会话运行中",
     "autoWaiting": "等待任务空闲后自动更新（{version}）",
     "available": "LingerX {version} 已发布。点击打开下载页面。",
     "availableTitle": "有可用更新",
     "cancelUpdateWait": "取消等待",
     "checkForUpdates": "检查更新…",
     "checkingForUpdates": "正在检查更新…",
+    "closeAllPinnedCards": {
+      "other": "关闭全部悬浮卡片 ({count})"
+    },
     "computerUse": "电脑操作",
     "connect": "连接这台电脑…",
+    "copyRecentLogs": "复制最近日志",
     "deferredEngineCancelDrainAction": "继续允许新任务直到空闲",
     "deferredEngineDrainAction": "当前任务完成后立即切新引擎",
     "deferredEngineDraining": "正在排空任务以切换引擎（{version}）…",
@@ -769,44 +775,108 @@
       "other": "新引擎 {version} 待切换（{count} 个活跃任务）"
     },
     "deferredEngineSwitching": "正在切换后台引擎（{version}）…",
+    "devicesAndTools": "设备与工具",
     "download": "下载 LingerX {version}…",
     "downloading": "正在下载更新 {version}…",
+    "elapsedHours": "{count}小时",
+    "elapsedMinutes": "{count}分钟",
+    "elapsedSeconds": "{count}秒",
     "enrollFailed": "无法连接这台电脑",
+    "failedRunSubtitle": "运行失败",
     "hudIsland": "桌面灵动岛",
+    "interfaceModeExpert": "专家模式",
+    "interfaceModeSimple": "极简模式",
+    "interfaceModeUnavailable": "打开主窗口后可切换模式",
+    "localRunningFallback": {
+      "other": "本机正在运行 {count} 个任务"
+    },
+    "logsCopiedBody": "已将脱敏后的最近日志复制到剪贴板。",
+    "logsCopiedTitle": "已复制最近日志",
+    "logsCopyEmptyBody": "当前还没有可复制的日志记录。",
+    "logsCopyFailedBody": "读取日志失败，请尝试“查看日志”。",
     "mobileCompanion": "移动端伴侣…",
+    "needsYouMenu": "待你处理",
+    "needsYouMenuWithCount": "待你处理 ({count})",
     "newNote": "新建随手记",
     "open": "打开 LingerX",
+    "openTerminalWorkspace": "打开终端工作空间…",
+    "pinnedCardsWall": "悬浮卡片墙…",
     "preventSleep": "空闲时保持唤醒",
+    "privacyNetwork": "隐私与网络",
+    "privacyNetworkLocalQuiet": "隐私与网络 · 本机无外发",
+    "privacyNetworkPending": {
+      "other": "隐私与网络 · {count} 项外网待批"
+    },
+    "privacyNetworkSublabelActive": "近期存在外发流量 · 点击查看",
+    "privacyNetworkSublabelLocal": "本机护航 · 当前无外发",
+    "privacyNetworkSublabelPending": {
+      "other": "{count} 项外网请求待审批"
+    },
     "quickAsk": "快问 Another Me",
+    "quickAskDefault": "快问",
+    "quickAskNamed": "快问 {name}",
+    "quickDispatchDefault": "快速派活",
+    "quickDispatchNamed": "快速派活给 {name}",
     "quit": "退出 LingerX",
     "ready": "LingerX {version} 已下载。点击重启 LingerX 完成更新。",
     "readyTitle": "更新已就绪",
     "reconnect": "重新连接这台电脑",
     "resetHudPosition": "重置灵动岛到顶部居中",
     "restartToUpdate": "重启以更新（{version}）",
+    "riskHigh": "高风险",
+    "riskLow": "待审批",
+    "riskMedium": "需确认",
+    "runningMenu": "运行中任务",
+    "runningMenuWithCount": "运行中任务 ({count})",
     "saveDiagnostics": "保存诊断信息…",
     "sendDiagnostics": "发送诊断信息…",
     "serviceAutoWaiting": "等待任务空闲后自动更新服务",
     "serviceDownloading": "正在下载服务更新…",
     "serviceInstalling": "正在更新服务…",
     "serviceWaiting": "任务完成后更新服务",
+    "settings": "设置…",
     "showLogs": "查看日志",
     "signInFirst": "请先登录",
     "signInFirstDetail": "请先在窗口中登录 LingerX，然后再次选择“连接这台电脑”。",
+    "statusActiveBoth": "在线 · {needsYou} 项待你处理 · {running} 个运行中",
+    "statusNeedsYouOnly": {
+      "other": "在线 · {count} 项待你处理"
+    },
+    "statusRunningOnly": {
+      "other": "在线 · {count} 个运行中"
+    },
     "stopAllComputerUse": "停止全部电脑操作",
     "stopTasksAndUpdateNow": "停止任务并立即更新（{version}）",
     "stopTasksAndUpdateServicesNow": "停止任务并立即更新服务",
     "stopUsingApp": "停止操作 {app}",
+    "terminalMachineLocal": "本机",
+    "terminalStatusBlocked": "等待输入",
+    "terminalStatusWorking": "运行中",
+    "terminalsMenu": "终端工作空间",
+    "terminalsMenuWithCount": "终端工作空间 ({count})",
     "tooltip": "LingerX · {status}",
+    "tooltipComputerUse": "LingerX · 正在操作 {app}…",
+    "tooltipNeedsYou": {
+      "other": "LingerX · {count} 项待你处理"
+    },
+    "tooltipNeedsYouAndRunning": "LingerX · {needsYou} 项待你处理 · {running} 个运行中",
+    "tooltipRunning": {
+      "other": "LingerX · {count} 个任务运行中"
+    },
+    "trackingDueSoon": "即将到期",
+    "trackingOverdue": "已逾期",
     "tryUpdatingAgain": "重新尝试更新",
     "unreadMentions": {
-      "other": "{count} 条未读提及"
+      "other": "{count} 项待处理"
     },
     "updateFailed": "更新失败：{reason}",
     "updateServices": "更新服务",
+    "viewAllNeedsYou": "在实时中心查看全部待办…",
+    "viewAllRunning": "在实时中心查看全部运行中…",
     "viewRunningTasks": {
       "other": "查看运行中任务（{count}）…"
     },
-    "waiting": "任务完成后将更新到 {version}"
+    "waiting": "任务完成后将更新到 {version}",
+    "waitingApprovalSubtitle": "等待审批"
   }
 }

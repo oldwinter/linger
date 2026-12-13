@@ -149,6 +149,9 @@ fun RoomsScreen(
     roomAdmin: RoomAdminController? = null,
     onOpenQuickTalk: (() -> Unit)? = null,
     selectedRoomId: String? = null,
+    onOpenHelpers: (() -> Unit)? = null,
+    activeHelpersCount: Int = 0,
+    archivedHelpersCount: Int = 0,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -519,6 +522,9 @@ fun RoomsScreen(
                     !showOrganizeSheet && moveSectionTarget == null && sectionActionsTarget == null &&
                     deleteSectionTarget == null && sectionEditorState == null,
             )
+            if (onOpenHelpers != null && !searchOpen) {
+                MyHelpersQuickEntryRow(activeHelpersCount, archivedHelpersCount) { haptics?.tick(); onOpenHelpers() }
+            }
             if (simple) SimpleActivityRow(modes.pending, scope, onOpenLiveApprovals)
             if (!simple) {
                 TownUnderlineTabs(

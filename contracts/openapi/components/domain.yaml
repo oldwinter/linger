@@ -475,6 +475,19 @@ components:
           description: >-
             Optional built-in Agent template identifier. When supplied without explicit
             skill_bindings, TeamHub binds the template's available recommended Skills.
+        helper_purpose:
+          $ref: "./helpers.yaml#/components/schemas/HelperPurpose"
+        helper_rule:
+          type: string
+          maxLength: 500
+          description: >-
+            Optional concise completion criterion, reminder preference, or preferred reference
+            guidance shown on the Helper surface. Never enables a Routine automatically.
+        open_direct_room:
+          type: boolean
+          description: >-
+            When true, opens or creates the Sponsor's Direct Room with the newly created Agent and
+            returns direct_room_id on TenantAgent.
     TenantAgentAvatarUpdateRequest:
       type: object
       additionalProperties: false
@@ -513,6 +526,18 @@ components:
           description: Updated Agent instructions. Omit to preserve the current instructions; changes require the Sponsor and an idle Agent.
         runtime:
           $ref: "#/components/schemas/AgentRuntimeConfig"
+        helper_purpose:
+          $ref: "./helpers.yaml#/components/schemas/HelperPurpose"
+        helper_rule:
+          type: string
+          maxLength: 500
+          description: Updated Helper follow-up rule; pass empty string to clear it.
+        pause_routines_on_purpose_change:
+          type: boolean
+          description: >-
+            When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence
+            preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when
+            leaving ongoing_help.
     AgentVisibilityScope:
       type: string
       enum: [sponsor, workspace]
@@ -664,6 +689,20 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         visibility_scope:
           $ref: "#/components/schemas/AgentVisibilityScope"
+        status:
+          $ref: "./helpers.yaml#/components/schemas/TenantAgentStatus"
+        archived_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: When the Agent was archived. Omitted while active.
+        helper_purpose:
+          $ref: "./helpers.yaml#/components/schemas/HelperPurpose"
+        helper_rule:
+          type: string
+          maxLength: 500
+          description: Concise user-facing completion criterion, reminder preference, or reference guidance. Omitted when empty.
+        direct_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Live Direct Room ID between the signed-in Human and this Agent, when one exists.
     AnotherMe:
       type: object
       additionalProperties: false
@@ -936,6 +975,9 @@ components:
           $ref: "./common.yaml#/components/schemas/ActorRef"
         direct_peer_active:
           type: boolean
+        direct_peer_archived:
+          type: boolean
+          description: True when this Direct Room's peer Agent is archived (read-only history until restored). Omitted otherwise.
         parent_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Parent Collaboration Room when kind is thread. Omitted otherwise.
@@ -1039,6 +1081,9 @@ components:
           $ref: "./common.yaml#/components/schemas/ActorRef"
         direct_peer_active:
           type: boolean
+        direct_peer_archived:
+          type: boolean
+          description: True when this Direct Room's peer Agent is archived (read-only history until restored). Omitted otherwise.
         parent_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Parent Collaboration Room when kind is thread.

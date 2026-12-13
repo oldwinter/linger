@@ -25,6 +25,7 @@ describe("primary navigation registry", () => {
       "pulse",
       "wiki",
       "dashboard",
+      "routines",
       "connectors",
     ]);
     expect(resolved.utilityItems).toEqual([]);
@@ -59,6 +60,7 @@ describe("primary navigation registry", () => {
       "pulse",
       "wiki",
       "dashboard",
+      "routines",
       "connectors",
     ]);
     expect(legacyUntouched.utilityIds).toEqual([]);
@@ -87,6 +89,7 @@ describe("primary navigation registry", () => {
       "pulse",
       "wiki",
       "connectors",
+      "routines",
     ]);
     expect(customUser.utilityIds).toEqual(["action-center"]);
   });
@@ -127,9 +130,11 @@ describe("primary navigation registry", () => {
     // Newly introduced items inherit their registry default placements.
     expect(getPrimaryNavPlacement(normalized, "action-center")).toBe("primary");
     expect(getPrimaryNavPlacement(normalized, "pulse")).toBe("primary");
+    expect(getPrimaryNavPlacement(normalized, "routines")).toBe("primary");
     expect(getPrimaryNavPlacement(normalized, "connectors")).toBe("primary");
     expect(normalized.hiddenIds).toContain("briefing");
     expect(normalized.hiddenIds).toContain("studio");
+    expect(normalized.hiddenIds).not.toContain("routines");
     expect(normalized.hiddenIds).not.toContain("connectors");
     expect(normalized.utilityIds).not.toContain("action-center");
   });
@@ -166,8 +171,12 @@ describe("primary navigation registry", () => {
       "studio",
       "connectors",
       "action-center",
+      "routines",
     ]);
     expect(getPrimaryNavPlacement(fromLegacyDefault, "pulse")).toBe("primary");
+    expect(getPrimaryNavPlacement(fromLegacyDefault, "routines")).toBe(
+      "primary",
+    );
     expect(getPrimaryNavPlacement(fromLegacyDefault, "connectors")).toBe(
       "hidden",
     );
@@ -248,6 +257,7 @@ describe("primary navigation registry", () => {
       "library",
       "pulse",
       "wiki",
+      "routines",
       "connectors",
     ]);
 
@@ -267,6 +277,7 @@ describe("primary navigation registry", () => {
       "dashboard",
       "library",
       "pulse",
+      "routines",
       "connectors",
     ]);
     expect(resolvePrimaryNavZones(movedToUtility, null).utilityItems).toEqual([
@@ -288,6 +299,7 @@ describe("primary navigation registry", () => {
       "pulse",
       "dashboard",
       "wiki",
+      "routines",
       "connectors",
     ]);
 

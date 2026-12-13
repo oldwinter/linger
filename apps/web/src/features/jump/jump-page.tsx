@@ -5,6 +5,7 @@ import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { useMeetings } from "@/features/memory/memory-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
@@ -32,6 +33,7 @@ export function JumpPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const { language, t } = useTranslation();
+  const labs = useExperimentalFeaturesControl();
   const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
@@ -53,7 +55,7 @@ export function JumpPage() {
       rooms: rooms.data?.items ?? [],
       t,
       tenantId,
-    }),
+    }).filter((place) => labs.isJumpPlaceVisible(place.id)),
     query,
   );
   const active = Math.min(activeIndex, Math.max(places.length - 1, 0));

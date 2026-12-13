@@ -15,11 +15,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/livekit/protocol/livekit"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestVoiceInitialMediaStartKeepsSpeechAudioAndTranscriptTail(t *testing.T) {
@@ -285,10 +283,10 @@ func assertInitialStopBeforeMedia(t *testing.T) {
 		}
 		recorder.report(ctx, prefix, "active", start, 0)
 	}
-	recorder.handle = func(path string, _ []byte) proto.Message {
+	recorder.handle = func(path string, _ []byte) any {
 		if strings.HasSuffix(path, "/DeleteRoom") {
 			deleted.Store(true)
-			return &livekit.DeleteRoomResponse{}
+			return map[string]any{}
 		}
 		return nil
 	}

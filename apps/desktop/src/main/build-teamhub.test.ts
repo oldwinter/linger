@@ -126,7 +126,7 @@ it("reads the commit git archive records in a source package", async () => {
   );
 });
 
-it("builds each TeamHub command for Windows from the source package", async () => {
+it("builds the single TeamHub multicall binary for Windows from the source package", async () => {
   const f = fixture();
   const output = path.join(f.root, "out");
   const manifest = await buildTeamhub("win32-x64", f.archive, output);
@@ -140,8 +140,13 @@ it("builds each TeamHub command for Windows from the source package", async () =
     "migrate",
     "account",
   ]);
+  expect(manifest.binaries.migrate).toEqual(manifest.binaries.teamhub);
+  expect(manifest.binaries.account).toEqual(manifest.binaries.teamhub);
+  expect(manifest.binaries.teamhub?.file).toBe("teamhub.exe");
+  expect(existsSync(path.join(output, "migrate.exe"))).toBe(false);
+  expect(existsSync(path.join(output, "account.exe"))).toBe(false);
   const built = JSON.parse(
-    readFileSync(path.join(output, "migrate.exe"), "utf8"),
+    readFileSync(path.join(output, "teamhub.exe"), "utf8"),
   );
   expect(built).toMatchObject({ goos: "windows", goarch: "amd64", cgo: "0" });
   expect(built.args).toEqual([
@@ -150,18 +155,18 @@ it("builds each TeamHub command for Windows from the source package", async () =
     "-ldflags",
     "-s -w",
     "-o",
-    path.join(output, "migrate.exe"),
-    "./cmd/migrate",
+    path.join(output, "teamhub.exe"),
+    "./cmd/teamhub",
   ]);
   expect(path.basename(path.dirname(built.cwd))).toBe("apps");
   // The packaging check refuses a changed binary or another source package.
   await expect(
     verifyTeamhub(output, "win32-x64", "0".repeat(64)),
   ).rejects.toThrow("another target or source package");
-  writeFileSync(path.join(output, "account.exe"), "changed");
+  writeFileSync(path.join(output, "teamhub.exe"), "changed");
   await expect(
     verifyTeamhub(output, "win32-x64", manifest.sourceArchiveSha256),
-  ).rejects.toThrow("account.exe does not match");
+  ).rejects.toThrow("teamhub.exe does not match");
 }, 30_000);
 
 it("stamps the shipped archive digest when compiling from a separate full archive of the same commit", async () => {

@@ -86,6 +86,9 @@ sealed interface AppRoute {
     data class Briefing(val returnRoute: AppRoute? = null) : AppRoute
     data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
     data class SettingsDetail(val section: SettingsDetailSection) : AppRoute
+    data object Helpers : AppRoute
+    data class HelperDetail(val helperId: String, val fromArchived: Boolean = false) : AppRoute
+    data object ArchivedHelpers : AppRoute
 }
 
 data class MinimizedVoiceCall(
@@ -145,6 +148,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
 
     val modes = InterfaceModeStore(application)
+    val experimentalFeatures = ExperimentalFeaturesStore(application)
     private val draftStorage by lazy { KeystoreSecretStore(application) }
     private val drafts = ScopedDrafts(
         scope = viewModelScope,
@@ -156,6 +160,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun beginAction(action: AdvancedAction): ActionReceipt? {
         val session = modes.current ?: return null
+        if (action == AdvancedAction.JURY &&
+            experimentalFeatures.current?.isEffectiveEnabled(ExperimentalFeatureId.LOCAL_JURY, session.simple) != true
+        ) {
+            return null
+        }
         val core = uiState.value.core
         val account = core.modeAccount() ?: return null
         if (core.demoMode || !core.isConnected || !session.simple || core.draftTarget(account) != session.target) return null
@@ -249,6 +258,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         },
         strings = { resId -> appString(resId) },
     )
+
+    val helpers = HelpersController(viewModelScope, { _uiState.value }, { refreshScopes(it) }, { m, e -> showToast(message = m, isError = e) }, ::appString)
 
     /** Library Docs trees and Document Reader (DocsController.kt). */
     val docs = DocsController(
@@ -422,7 +433,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 _uiState.update { it.copy(nativeCoreActive = true, bannerError = null) }
                 val initialScopes = buildList {
-                    addAll(listOf("core", "discovered", "rooms", "live", "work", "library", "settings"))
+                    addAll(listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings"))
                     if (startInDemo) {
                         addAll(DEMO_ROOM_IDS.map { "room:$it" })
                     }
@@ -656,6 +667,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 runCatching { CoreBridgeJson.decodeFromJsonElement<SettingsScopeDto>(el) }
                     .onSuccess { scope -> next = next.copy(settingsScope = scope) }
             }
+            applyHelpersSnapshotElement(resp.data["helpers"])
             val openRoomId = (next.route as? AppRoute.RoomChat)?.roomId
             if (openRoomId != null) {
                 decodedRoomDetails[openRoomId]?.let { detail ->
@@ -993,8 +1005,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    internal fun setRoute(route: AppRoute) { _uiState.update { it.copy(route = route) } }
+
     fun navigateBack(): Boolean {
         return when (val route = _uiState.value.route) {
+            is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> navigateBackFromHelpersRoute(route)
             is AppRoute.Briefing -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
                 _uiState.update { it.copy(route = dest) }
@@ -1826,7 +1841,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (resp.ok) {
                 clearDemoRuntimeCaches()
             }
-            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
             _uiState.update { st ->
                 val awaitingRelayCode = resp.ok && st.core.relayPendingCode.isNotBlank()
                 st.copy(
@@ -1862,7 +1877,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (resp.ok) {
                 clearDemoRuntimeCaches()
             }
-            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
             _uiState.update {
                 it.copy(
                     busy = false,
@@ -1929,7 +1944,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (resp.ok) {
                 clearDemoRuntimeCaches()
             }
-            refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+            refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
             _uiState.update {
                 it.copy(
                     busy = false,
@@ -1950,6 +1965,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         wikiMemory.reset()
         terminals.reset()
         companion.reset()
+        helpers.resetForHostSwitch()
         clearDemoRuntimeCaches()
         localMessages.clear()
         previousWorkStatuses.clear()
@@ -1987,7 +2003,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             CoreBridge.dispatch("host.disconnect")
             resetToConnect()
             refreshScopes(
-                listOf("core", "discovered", "rooms", "live", "work", "library", "settings"),
+                listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings"),
             )
         }
     }
@@ -2011,7 +2027,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     if (!resp.ok && !resp.message.isNullOrBlank()) {
                         _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
                     }
-                    refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+                    refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
                 }
             } finally {
                 _uiState.update { it.copy(isRefreshing = false) }
@@ -2041,7 +2057,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                         val openRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
                         val scopes = buildList {
-                            addAll(listOf("core", "rooms", "live", "work", "library", "settings"))
+                            addAll(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
                             if (openRoomId != null && !isLocalDemoRoom(openRoomId)) {
                                 add("room:$openRoomId")
                             }
@@ -2182,16 +2198,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun routeDeepLink(uri: String) {
-        when (val dest = DeepLinkRoutes.resolve(uri)) {
-            is DeepLinkDestination.Pair -> pairWithUri(uri)
-            is DeepLinkDestination.Room -> openRoom(dest.roomId)
-            is DeepLinkDestination.Approvals -> _uiState.update {
-                it.copy(route = AppRoute.Main(RootTab.LIVE))
-            }
-            DeepLinkDestination.None -> Unit
-        }
-    }
+    private fun routeDeepLink(uri: String) = routeDeepLinkUri(uri)
 
     fun clearBannerError() {
         _uiState.update { it.copy(bannerError = null) }

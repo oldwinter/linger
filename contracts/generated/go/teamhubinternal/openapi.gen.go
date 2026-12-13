@@ -917,6 +917,48 @@ func (e FinishAgentLocalRunRequestTerminalType) Valid() bool {
 	}
 }
 
+// Defines values for HelperKnowledgeSourceKind.
+const (
+	HelperKnowledgeSourceKindDocument HelperKnowledgeSourceKind = "document"
+	HelperKnowledgeSourceKindNote     HelperKnowledgeSourceKind = "note"
+	HelperKnowledgeSourceKindWikiPage HelperKnowledgeSourceKind = "wiki_page"
+)
+
+// Valid indicates whether the value is a known member of the HelperKnowledgeSourceKind enum.
+func (e HelperKnowledgeSourceKind) Valid() bool {
+	switch e {
+	case HelperKnowledgeSourceKindDocument:
+		return true
+	case HelperKnowledgeSourceKindNote:
+		return true
+	case HelperKnowledgeSourceKindWikiPage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperPurpose.
+const (
+	HelperPurposeOnDemandQa  HelperPurpose = "on_demand_qa"
+	HelperPurposeOneTimeGoal HelperPurpose = "one_time_goal"
+	HelperPurposeOngoingHelp HelperPurpose = "ongoing_help"
+)
+
+// Valid indicates whether the value is a known member of the HelperPurpose enum.
+func (e HelperPurpose) Valid() bool {
+	switch e {
+	case HelperPurposeOnDemandQa:
+		return true
+	case HelperPurposeOneTimeGoal:
+		return true
+	case HelperPurposeOngoingHelp:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrAgentEventReportKind.
 const (
 	HerdrAgentEventReportKindAgentBlocked  HerdrAgentEventReportKind = "agent_blocked"
@@ -3655,11 +3697,30 @@ type AgentIdentity struct {
 	// AgentType Persisted Agent runtime type.
 	AgentType AgentType `json:"agent_type"`
 
+	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	HelperPurpose    *HelperPurpose                  `json:"helper_purpose,omitempty"`
+	HelperRule       *string                         `json:"helper_rule,omitempty"`
+	KnowledgeSources *[]AgentIdentityKnowledgeSource `json:"knowledge_sources,omitempty"`
+
 	// RepresentedHuman Human represented by this AnotherMe. Present only for an authorized active AnotherMe identity.
 	RepresentedHuman *AgentRepresentedHumanRef `json:"represented_human,omitempty"`
 
 	// Sponsor Trusted Human sponsor identity derived from the active Agent registration.
 	Sponsor AgentSponsorRef `json:"sponsor"`
+}
+
+// AgentIdentityKnowledgeSource defines model for AgentIdentityKnowledgeSource.
+type AgentIdentityKnowledgeSource struct {
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id     `json:"document_id,omitempty"`
+	Excerpt    *string `json:"excerpt,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id              Id                        `json:"id"`
+	ProvenanceLabel *string                   `json:"provenance_label,omitempty"`
+	SourceKind      HelperKnowledgeSourceKind `json:"source_kind"`
+	Title           string                    `json:"title"`
+	WikiPageKey     *string                   `json:"wiki_page_key,omitempty"`
 }
 
 // AgentLocalRun defines model for AgentLocalRun.
@@ -4825,6 +4886,12 @@ type GetAgentRuntimeSessionResult struct {
 	Available bool                 `json:"available"`
 	Session   *AgentRuntimeSession `json:"session,omitempty"`
 }
+
+// HelperKnowledgeSourceKind defines model for HelperKnowledgeSourceKind.
+type HelperKnowledgeSourceKind string
+
+// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+type HelperPurpose string
 
 // HerdrAgentEventReport defines model for HerdrAgentEventReport.
 type HerdrAgentEventReport struct {

@@ -33,6 +33,10 @@ val releaseVersionCode: Int = (findProperty("lingerVersionCode") as String?)
 
 val releaseKeystorePath: String = System.getenv("ANDROID_KEYSTORE_PATH").orEmpty().trim()
 val hasReleaseKeystore: Boolean = releaseKeystorePath.isNotEmpty() && file(releaseKeystorePath).isFile
+val uncompressedNativeLibs: Boolean = providers
+    .gradleProperty("linger.uncompressedNativeLibs")
+    .map { it.trim().equals("true", ignoreCase = true) }
+    .getOrElse(false)
 
 android {
     namespace = "dev.oldwinter.lingerx"
@@ -120,10 +124,18 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        // Retain only LingerX's supported languages (default English + Simplified Chinese)
+        // and drop unused Material/AndroidX locale entries from resources.arsc.
+        localeFilters += listOf("en", "zh-rCN")
+    }
+
     packaging {
         jniLibs {
-            // Required for 16 KB page-aligned uncompressed .so loading on Android 15+.
-            useLegacyPackaging = false
+            // Compress .so libraries in direct-install APKs; Android extracts them on install
+            // and mmaps their 16 KB PT_LOAD-aligned ELF segments from file offset 0.
+            // Pass -Plinger.uncompressedNativeLibs=true for Play Store AAB / uncompressed builds.
+            useLegacyPackaging = !uncompressedNativeLibs
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

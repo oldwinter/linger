@@ -1,0 +1,1044 @@
+components:
+  schemas:
+    HelperPurpose:
+      type: string
+      enum: [one_time_goal, ongoing_help, on_demand_qa]
+      x-enum-varnames:
+        - HelperPurposeOneTimeGoal
+        - HelperPurposeOngoingHelp
+        - HelperPurposeOnDemandQa
+      description: >-
+        Adjustable user-facing purpose of a Helper: one_time_goal (finite goal),
+        ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa
+        (reference-backed Q&A without automatic reminders).
+    TenantAgentStatus:
+      type: string
+      enum: [active, archived]
+      x-enum-varnames:
+        - TenantAgentStatusActive
+        - TenantAgentStatusArchived
+      description: Lifecycle status of a visible Tenant Agent registration.
+    TenantAgentListStatusFilter:
+      type: string
+      enum: [active, archived, all]
+      x-enum-varnames:
+        - TenantAgentListStatusFilterActive
+        - TenantAgentListStatusFilterArchived
+        - TenantAgentListStatusFilterAll
+      description: Filter for listing active, archived, or all visible Tenant Agents.
+    HelperReference:
+      type: object
+      additionalProperties: false
+      required: [actor_id, name]
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        helper_purpose:
+          $ref: "#/components/schemas/HelperPurpose"
+        helper_rule:
+          type: string
+          maxLength: 500
+        direct_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    HelperGoalSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - number
+        - title
+        - description
+        - kind
+        - state
+        - version
+        - deliverables
+        - pending_decision_count
+        - unresolved_child_count
+        - can_complete
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        number:
+          type: integer
+          format: int64
+          minimum: 1
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        description:
+          type: string
+          maxLength: 50000
+        kind:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemKind"
+        state:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemState"
+        resolution:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemResolution"
+        wait_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        origin_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        work_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        active_task_status:
+          $ref: "./task-executions.yaml#/components/schemas/TaskExecutionStatus"
+        deliverables:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemDeliverable"
+        pending_decision_count:
+          type: integer
+          minimum: 0
+        unresolved_child_count:
+          type: integer
+          minimum: 0
+        can_complete:
+          type: boolean
+          description: True when state is not resolved and no open blockers prevent normal completion.
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    HelperPendingDecision:
+      type: object
+      additionalProperties: false
+      required: [decision_id, room_id, room_name, message_id, created_at]
+      properties:
+        decision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          maxLength: 240
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    HelperKnowledgeSourceKind:
+      type: string
+      enum: [note, document, wiki_page]
+      x-enum-varnames:
+        - HelperKnowledgeSourceKindNote
+        - HelperKnowledgeSourceKindDocument
+        - HelperKnowledgeSourceKindWikiPage
+    HelperKnowledgeSource:
+      type: object
+      additionalProperties: false
+      required: [id, agent_actor_id, source_kind, title, created_at, updated_at]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_kind:
+          $ref: "#/components/schemas/HelperKnowledgeSourceKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        content:
+          type: string
+          maxLength: 8000
+          description: Stored body for curated note entries. Omitted for document or wiki_page references.
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        wiki_page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        provenance_label:
+          type: string
+          maxLength: 200
+        source_handoff_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    HelperKnowledgeSourceListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/HelperKnowledgeSource"
+    HelperKnowledgeSourceCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [source_kind]
+      properties:
+        source_kind:
+          $ref: "#/components/schemas/HelperKnowledgeSourceKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: Required when source_kind is note.
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Required when source_kind is document. Must be readable by the Sponsor in the same Tenant.
+        wiki_page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required when source_kind is wiki_page. Must name a single non-wildcard Personal Wiki page owned by the Sponsor.
+        provenance_label:
+          type: string
+          maxLength: 200
+    HelperOverview:
+      type: object
+      additionalProperties: false
+      required:
+        - agent
+        - goals
+        - pending_decisions
+        - routines
+        - knowledge_sources
+        - recent_handoffs
+        - active_run_count
+        - shared_room_count
+      properties:
+        agent:
+          $ref: "./domain.yaml#/components/schemas/TenantAgent"
+        direct_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        goals:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/HelperGoalSummary"
+        pending_decisions:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/HelperPendingDecision"
+        routines:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "./routines.yaml#/components/schemas/Routine"
+        knowledge_sources:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/HelperKnowledgeSource"
+        recent_handoffs:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/HelperHandoff"
+        active_run_count:
+          type: integer
+          minimum: 0
+        shared_room_count:
+          type: integer
+          minimum: 0
+    AgentArchiveActiveRun:
+      type: object
+      additionalProperties: false
+      required: [run_id, context_key, status]
+      properties:
+        run_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        context_key:
+          type: string
+          minLength: 1
+          maxLength: 256
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          type: string
+          enum: [running, queued, steering]
+          x-enum-varnames:
+            - AgentArchiveActiveRunStatusRunning
+            - AgentArchiveActiveRunStatusQueued
+            - AgentArchiveActiveRunStatusSteering
+    AgentArchiveOpenWorkItem:
+      type: object
+      additionalProperties: false
+      required: [id, number, title, kind, state]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        number:
+          type: integer
+          format: int64
+          minimum: 1
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        kind:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemKind"
+        state:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemState"
+        origin_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        work_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        active_task_status:
+          $ref: "./task-executions.yaml#/components/schemas/TaskExecutionStatus"
+    AgentArchiveRoutineImpact:
+      type: object
+      additionalProperties: false
+      required: [id, room_id, room_name, name, enabled, is_listener]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        enabled:
+          type: boolean
+        cadence_kind:
+          $ref: "./routines.yaml#/components/schemas/RoutineCadenceKind"
+        is_listener:
+          type: boolean
+    AgentArchiveSharedRoomImpact:
+      type: object
+      additionalProperties: false
+      required: [room_id, room_name, enabled_mention_routine_count]
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        enabled_mention_routine_count:
+          type: integer
+          minimum: 0
+    AgentArchiveEffects:
+      type: object
+      additionalProperties: false
+      required:
+        - preserves_history_read_only
+        - preserves_search
+        - pauses_direct_routines
+        - preserves_shared_rooms
+        - auto_reopens_routines_on_restore
+        - replays_missed_work_on_restore
+      properties:
+        preserves_history_read_only:
+          type: boolean
+        preserves_search:
+          type: boolean
+        pauses_direct_routines:
+          type: boolean
+        preserves_shared_rooms:
+          type: boolean
+        auto_reopens_routines_on_restore:
+          type: boolean
+        replays_missed_work_on_restore:
+          type: boolean
+    AgentArchivePreview:
+      type: object
+      additionalProperties: false
+      required:
+        - agent_actor_id
+        - status
+        - configuration_revision
+        - can_archive_immediately
+        - active_runs
+        - pending_decisions
+        - open_work_items
+        - routines_to_pause
+        - shared_rooms
+        - effects
+      properties:
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/TenantAgentStatus"
+        configuration_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        direct_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        can_archive_immediately:
+          type: boolean
+        active_runs:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentArchiveActiveRun"
+        pending_decisions:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/HelperPendingDecision"
+        open_work_items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentArchiveOpenWorkItem"
+        routines_to_pause:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentArchiveRoutineImpact"
+        shared_rooms:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentArchiveSharedRoomImpact"
+        effects:
+          $ref: "#/components/schemas/AgentArchiveEffects"
+    AgentArchiveActiveRunPolicy:
+      type: string
+      enum: [block, cancel_and_archive]
+      x-enum-varnames:
+        - AgentArchiveActiveRunPolicyBlock
+        - AgentArchiveActiveRunPolicyCancelAndArchive
+    AgentArchivePendingDecisionPolicy:
+      type: string
+      enum: [block, keep_open]
+      x-enum-varnames:
+        - AgentArchivePendingDecisionPolicyBlock
+        - AgentArchivePendingDecisionPolicyKeepOpen
+    AgentArchiveOpenWorkPolicy:
+      type: string
+      enum: [keep_open, block, unassign]
+      x-enum-varnames:
+        - AgentArchiveOpenWorkPolicyKeepOpen
+        - AgentArchiveOpenWorkPolicyBlock
+        - AgentArchiveOpenWorkPolicyUnassign
+    AgentArchiveRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_configuration_revision]
+      properties:
+        expected_configuration_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        active_run_policy:
+          $ref: "#/components/schemas/AgentArchiveActiveRunPolicy"
+          description: Defaults to block.
+        pending_decision_policy:
+          $ref: "#/components/schemas/AgentArchivePendingDecisionPolicy"
+          description: Defaults to block.
+        open_work_policy:
+          $ref: "#/components/schemas/AgentArchiveOpenWorkPolicy"
+          description: Defaults to keep_open.
+    AgentArchiveResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - agent
+        - paused_routine_ids
+        - canceled_run_ids
+        - unassigned_work_item_ids
+        - kept_open_work_item_ids
+        - kept_pending_decision_ids
+      properties:
+        agent:
+          $ref: "./domain.yaml#/components/schemas/TenantAgent"
+        paused_routine_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        canceled_run_ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        unassigned_work_item_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        kept_open_work_item_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        kept_pending_decision_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+    AgentRestoreRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_configuration_revision]
+      properties:
+        expected_configuration_revision:
+          type: integer
+          format: int64
+          minimum: 1
+    AgentRestoreResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - agent
+        - paused_routine_count
+        - open_work_item_count
+        - pending_decision_count
+      properties:
+        agent:
+          $ref: "./domain.yaml#/components/schemas/TenantAgent"
+        paused_routine_count:
+          type: integer
+          minimum: 0
+        open_work_item_count:
+          type: integer
+          minimum: 0
+        pending_decision_count:
+          type: integer
+          minimum: 0
+    HelperGoalCompleteRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version:
+          type: integer
+          format: int64
+          minimum: 1
+        summary:
+          type: string
+          maxLength: 2000
+          description: Optional completion summary recorded as a Work Item deliverable and comment.
+        force:
+          type: boolean
+          description: When true, overrides open Close Guard blockers with a required audit force_reason.
+        force_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    HelperGoalCompleteResponse:
+      type: object
+      additionalProperties: false
+      required: [work_item, agent, suggested_handoff_targets]
+      properties:
+        work_item:
+          $ref: "./work-items.yaml#/components/schemas/WorkItem"
+        agent:
+          $ref: "./domain.yaml#/components/schemas/TenantAgent"
+        suggested_handoff_targets:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/HelperReference"
+    HelperHandoffMode:
+      type: string
+      enum: [to_existing_helper, to_new_helper]
+      x-enum-varnames:
+        - HelperHandoffModeToExistingHelper
+        - HelperHandoffModeToNewHelper
+    HelperHandoffItemSourceKind:
+      type: string
+      enum:
+        [
+          work_item_summary,
+          deliverable,
+          knowledge_note,
+          memory_summary,
+          helper_rule,
+          custom,
+        ]
+      x-enum-varnames:
+        - HelperHandoffItemSourceKindWorkItemSummary
+        - HelperHandoffItemSourceKindDeliverable
+        - HelperHandoffItemSourceKindKnowledgeNote
+        - HelperHandoffItemSourceKindMemorySummary
+        - HelperHandoffItemSourceKindHelperRule
+        - HelperHandoffItemSourceKindCustom
+    HelperHandoffItemInput:
+      type: object
+      additionalProperties: false
+      required: [title, content]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        source_kind:
+          $ref: "#/components/schemas/HelperHandoffItemSourceKind"
+        source_ref:
+          type: string
+          maxLength: 200
+    HelperHandoffCandidate:
+      type: object
+      additionalProperties: false
+      required: [candidate_id, title, content, source_kind, selected_by_default]
+      properties:
+        candidate_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        source_kind:
+          $ref: "#/components/schemas/HelperHandoffItemSourceKind"
+        source_ref:
+          type: string
+          maxLength: 200
+        selected_by_default:
+          type: boolean
+    HelperHandoffIsolationNotice:
+      type: object
+      additionalProperties: false
+      required:
+        - copies_chat_history
+        - copies_credentials
+        - copies_routines
+        - alters_source_helper
+      properties:
+        copies_chat_history:
+          type: boolean
+        copies_credentials:
+          type: boolean
+        copies_routines:
+          type: boolean
+        alters_source_helper:
+          type: boolean
+    HelperHandoffPreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          $ref: "#/components/schemas/HelperHandoffMode"
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Required when mode is to_existing_helper.
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        selected_items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/HelperHandoffItemInput"
+          description: Explicit subset or edited items to confirm. When omitted, server proposes default non-secret candidates.
+    HelperHandoffPreview:
+      type: object
+      additionalProperties: false
+      required:
+        - source_agent_actor_id
+        - source_agent_name
+        - mode
+        - candidate_items
+        - confirmed_items
+        - payload_sha256
+        - isolation_notice
+      properties:
+        source_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_agent_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        mode:
+          $ref: "#/components/schemas/HelperHandoffMode"
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        candidate_items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/HelperHandoffCandidate"
+        confirmed_items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/HelperHandoffItemInput"
+        payload_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+          description: Deterministic SHA-256 confirmation digest that commitHelperHandoff requires.
+        isolation_notice:
+          $ref: "#/components/schemas/HelperHandoffIsolationNotice"
+    HelperHandoffNewHelperSpec:
+      type: object
+      additionalProperties: false
+      required: [name, helper_purpose]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        helper_purpose:
+          $ref: "#/components/schemas/HelperPurpose"
+        helper_rule:
+          type: string
+          maxLength: 500
+        instructions:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        runtime:
+          $ref: "./domain.yaml#/components/schemas/AgentRuntimeConfig"
+          description: Optional; inherits the source Helper or Another Me Runtime when omitted.
+        initial_goal_title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        open_direct_room:
+          type: boolean
+          description: Defaults to true.
+    HelperHandoffCommitRequest:
+      type: object
+      additionalProperties: false
+      required: [mode, confirmed_payload_sha256, confirmed_items]
+      properties:
+        mode:
+          $ref: "#/components/schemas/HelperHandoffMode"
+        confirmed_payload_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        confirmed_items:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/HelperHandoffItemInput"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        new_helper:
+          $ref: "#/components/schemas/HelperHandoffNewHelperSpec"
+    HelperHandoff:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - source_agent_actor_id
+        - source_agent_name
+        - target_agent_actor_id
+        - target_agent_name
+        - mode
+        - confirmed_payload_sha256
+        - items
+        - created_knowledge_source_ids
+        - created_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_agent_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        source_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        mode:
+          $ref: "#/components/schemas/HelperHandoffMode"
+        confirmed_payload_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/HelperHandoffItemInput"
+        created_knowledge_source_ids:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    HelperHandoffCommitResponse:
+      type: object
+      additionalProperties: false
+      required: [handoff, target_agent, created_knowledge_sources]
+      properties:
+        handoff:
+          $ref: "#/components/schemas/HelperHandoff"
+        target_agent:
+          $ref: "./domain.yaml#/components/schemas/TenantAgent"
+        direct_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_knowledge_sources:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/HelperKnowledgeSource"
+        created_work_item:
+          $ref: "./work-items.yaml#/components/schemas/WorkItem"
+    HelperHandoffListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/HelperHandoff"
+    HelperIntakePlanRequest:
+      type: object
+      additionalProperties: false
+      required: [intent]
+      properties:
+        intent:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        preferred_purpose:
+          $ref: "#/components/schemas/HelperPurpose"
+        source_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_message_ids:
+          type: array
+          uniqueItems: true
+          maxItems: 20
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+    HelperSimilarMatch:
+      type: object
+      additionalProperties: false
+      required: [helper, match_reason]
+      properties:
+        helper:
+          $ref: "#/components/schemas/HelperReference"
+        match_reason:
+          type: string
+          enum: [name_match, description_match, rule_match, knowledge_match]
+          x-enum-varnames:
+            - HelperSimilarMatchReasonName
+            - HelperSimilarMatchReasonDescription
+            - HelperSimilarMatchReasonRule
+            - HelperSimilarMatchReasonKnowledge
+    HelperConversationExtract:
+      type: object
+      additionalProperties: false
+      required: [message_id, author_display_name, excerpt, created_at]
+      properties:
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        author_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        excerpt:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    HelperPurposeOption:
+      type: object
+      additionalProperties: false
+      required: [purpose, follow_up_field, creates_enabled_routine_by_default]
+      properties:
+        purpose:
+          $ref: "#/components/schemas/HelperPurpose"
+        follow_up_field:
+          type: string
+          enum: [completion_criterion, reminder_preference, reference_sources]
+          x-enum-varnames:
+            - HelperFollowUpFieldCompletionCriterion
+            - HelperFollowUpFieldReminderPreference
+            - HelperFollowUpFieldReferenceSources
+        creates_enabled_routine_by_default:
+          type: boolean
+    HelperIntakePlanResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - selected_purpose
+        - purpose_options
+        - similar_helpers
+        - conversation_extracts
+        - default_runtime_available
+        - consent_required
+      properties:
+        selected_purpose:
+          $ref: "#/components/schemas/HelperPurpose"
+        purpose_options:
+          type: array
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/HelperPurposeOption"
+        similar_helpers:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/HelperSimilarMatch"
+        conversation_extracts:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/HelperConversationExtract"
+        default_runtime_available:
+          type: boolean
+        consent_required:
+          type: boolean
+    HelperFromConversationAction:
+      type: string
+      enum: [create_helper, reuse_helper]
+      x-enum-varnames:
+        - HelperFromConversationActionCreateHelper
+        - HelperFromConversationActionReuseHelper
+    HelperReuseMode:
+      type: string
+      enum: [open_and_note, create_goal, add_knowledge_note, send_brief_message]
+      x-enum-varnames:
+        - HelperReuseModeOpenAndNote
+        - HelperReuseModeCreateGoal
+        - HelperReuseModeAddKnowledgeNote
+        - HelperReuseModeSendBriefMessage
+    HelperFromConversationRequest:
+      type: object
+      additionalProperties: false
+      required: [confirmed, action, confirmed_summary]
+      properties:
+        confirmed:
+          type: boolean
+          description: Must be true to confirm explicit user consent before creating or updating any Helper.
+        action:
+          $ref: "#/components/schemas/HelperFromConversationAction"
+        source_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        source_message_ids:
+          type: array
+          uniqueItems: true
+          maxItems: 20
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        confirmed_summary:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Required when action is create_helper.
+        helper_purpose:
+          $ref: "#/components/schemas/HelperPurpose"
+          description: Required when action is create_helper.
+        helper_rule:
+          type: string
+          maxLength: 500
+        description:
+          type: string
+          maxLength: 1000
+        instructions:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        runtime:
+          $ref: "./domain.yaml#/components/schemas/AgentRuntimeConfig"
+        create_initial_goal:
+          type: boolean
+        initial_goal_title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Required when action is reuse_helper.
+        reuse_mode:
+          $ref: "#/components/schemas/HelperReuseMode"
+          description: Defaults to open_and_note when action is reuse_helper.
+        goal_title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        note_title:
+          type: string
+          minLength: 1
+          maxLength: 200
+    HelperFromConversationResponse:
+      type: object
+      additionalProperties: false
+      required: [action, agent, direct_room_id]
+      properties:
+        action:
+          $ref: "#/components/schemas/HelperFromConversationAction"
+        agent:
+          $ref: "./domain.yaml#/components/schemas/TenantAgent"
+        direct_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_work_item:
+          $ref: "./work-items.yaml#/components/schemas/WorkItem"
+        created_knowledge_source:
+          $ref: "#/components/schemas/HelperKnowledgeSource"
+        posted_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"

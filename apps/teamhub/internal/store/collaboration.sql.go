@@ -1205,6 +1205,7 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        coalesce(direct_peer.kind,'')::text AS direct_peer_kind,
        coalesce(direct_peer.display_name,'')::text AS direct_peer_display_name,
        coalesce(direct_registration.status='active',false)::boolean AS direct_peer_active,
+       coalesce(direct_registration.status='archived',false)::boolean AS direct_peer_archived,
        (r.parent_room_id IS NOT NULL)::boolean AS is_thread,
        coalesce(r.parent_room_id,'')::text AS parent_room_id,
        coalesce(r.root_message_id,'')::text AS root_message_id,
@@ -1309,6 +1310,7 @@ type ListRoomsForTenantAccountRow struct {
 	DirectPeerKind                 string             `json:"direct_peer_kind"`
 	DirectPeerDisplayName          string             `json:"direct_peer_display_name"`
 	DirectPeerActive               bool               `json:"direct_peer_active"`
+	DirectPeerArchived             bool               `json:"direct_peer_archived"`
 	IsThread                       bool               `json:"is_thread"`
 	ParentRoomID                   string             `json:"parent_room_id"`
 	RootMessageID                  string             `json:"root_message_id"`
@@ -1363,6 +1365,7 @@ func (q *Queries) ListRoomsForTenantAccount(ctx context.Context, arg ListRoomsFo
 			&i.DirectPeerKind,
 			&i.DirectPeerDisplayName,
 			&i.DirectPeerActive,
+			&i.DirectPeerArchived,
 			&i.IsThread,
 			&i.ParentRoomID,
 			&i.RootMessageID,

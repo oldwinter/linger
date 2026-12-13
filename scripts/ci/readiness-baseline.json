@@ -12,7 +12,7 @@
     "apps/computer/benchmarks/real-app-eval/lib/remote_lib.mjs": 2700,
     "apps/computer/benchmarks/real-app-eval/test_real_app_eval.mjs": 3444,
     "apps/computer/local-daemon/cmd/linger-computer-daemon/main_test.go": 2538,
-    "apps/computer/local-daemon/cmd/linger-computer-daemon/main.go": 2532,
+    "apps/computer/local-daemon/cmd/linger-computer-daemon/main.go": 2536,
     "apps/computer/local-daemon/internal/daemon/core_regression_property_test.go": 1780,
     "apps/computer/local-daemon/internal/daemon/daemon_test.go": 2566,
     "apps/computer/local-daemon/internal/daemon/herdr_core_test.go": 2132,
@@ -271,7 +271,7 @@
     "tests/support/mock-teamhub.ts": 2259
   },
   "complexity": {
-    "apps/computer/local-daemon/cmd/linger-computer-daemon/main.go": 436,
+    "apps/computer/local-daemon/cmd/linger-computer-daemon/main.go": 437,
     "apps/computer/local-daemon/internal/daemon/daemon_test.go": 435,
     "apps/computer/local-daemon/internal/linger/localtools/cua_mac_overhaul_test.go": 1146,
     "apps/computer/local-daemon/internal/linger/localtools/cua.go": 1681,

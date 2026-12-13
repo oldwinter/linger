@@ -2362,3 +2362,28 @@ func (q *Queries) WorkItemDatabaseNow(ctx context.Context) (pgtype.Timestamptz, 
 	err := row.Scan(&column_1)
 	return column_1, err
 }
+
+const workItemHasArchivedAssignedAgent = `-- name: WorkItemHasArchivedAssignedAgent :one
+SELECT EXISTS(
+  SELECT 1
+  FROM work_item_assignments assignment
+  JOIN agent_registrations reg
+    ON reg.actor_id = assignment.actor_id
+   AND reg.tenant_id = assignment.tenant_id
+  WHERE assignment.work_item_id = $1::text
+    AND assignment.tenant_id = $2::text
+    AND reg.status = 'archived'
+)::boolean
+`
+
+type WorkItemHasArchivedAssignedAgentParams struct {
+	WorkItemID string `json:"work_item_id"`
+	TenantID   string `json:"tenant_id"`
+}
+
+func (q *Queries) WorkItemHasArchivedAssignedAgent(ctx context.Context, arg WorkItemHasArchivedAssignedAgentParams) (bool, error) {
+	row := q.db.QueryRow(ctx, workItemHasArchivedAssignedAgent, arg.WorkItemID, arg.TenantID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}

@@ -590,6 +590,18 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     return removed;
   }
 
+  async evictByAgent(agentId: string): Promise<number> {
+    this.#assertOpen();
+    const matching = [...this.#records.entries()].filter(
+      ([, record]) => record.ref.agentId === agentId,
+    );
+    for (const [key, record] of matching) {
+      this.#forget(key);
+      for (const listener of this.#unbindListeners) listener(record.ref);
+    }
+    return matching.length;
+  }
+
   subscribe(
     listener: (record: Readonly<ExecutionContextRecord>) => void,
   ): () => void {

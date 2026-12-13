@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
-import { beginCatchUp, catchUpAttention, catchUpNote } from "./catch-up";
+import {
+  beginCatchUp,
+  buildCatchUpEntries,
+  catchUpAttention,
+  catchUpNote,
+  filterCatchUpEntries,
+  sortCatchUpEntries,
+} from "./catch-up";
 
 function room(
   id: string,
@@ -119,5 +126,62 @@ describe("catch-up walk", () => {
       ]),
     ).toBe("Caught up\n\n- Notes: Ship the brief\n- Launch");
     expect(catchUpNote([])).toBe("");
+  });
+
+  it("excludes left rooms and prioritizes mentions and approvals over ordinary unread", () => {
+    const leftRoom = room("room-left", 4, 0, { participation: "left" });
+    const normal = room("room-normal", 2, 0, {
+      updated_at: "2026-07-24T11:00:00Z",
+    });
+    const mention = room("room-mention", 1, 1, {
+      updated_at: "2026-07-24T09:00:00Z",
+    });
+    const waiting = room("room-approval", 1, 0, {
+      kind: "direct",
+      updated_at: "2026-07-24T08:00:00Z",
+    });
+
+    const walk = beginCatchUp([leftRoom, normal, mention, waiting]);
+    expect(walk.rooms.map((item) => item.id)).toEqual([
+      "room-normal",
+      "room-mention",
+      "room-approval",
+    ]);
+
+    const liveById = new Map(
+      [normal, mention, waiting].map((item) => [item.id, item] as const),
+    );
+    const entries = buildCatchUpEntries(
+      walk.rooms,
+      liveById,
+      new Set(),
+      new Map([
+        [
+          "room-approval",
+          [
+            {
+              assignee_agent_id: "actor-codex",
+              origin_room_id: "room-approval",
+              started_at: "2026-07-24T08:00:00Z",
+              status: "waiting_for_approval",
+              task_id: "task-approve",
+              title: "Deploy check",
+              work_item_id: "wi-1",
+            },
+          ],
+        ],
+      ]),
+      new Set(),
+    );
+
+    expect(
+      sortCatchUpEntries(entries, "priority").map((item) => item.frozen.id),
+    ).toEqual(["room-approval", "room-mention", "room-normal"]);
+    expect(
+      filterCatchUpEntries(entries, "mentions").map((item) => item.frozen.id),
+    ).toEqual(["room-mention"]);
+    expect(
+      filterCatchUpEntries(entries, "direct").map((item) => item.frozen.id),
+    ).toEqual(["room-approval"]);
   });
 });

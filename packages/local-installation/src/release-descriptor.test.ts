@@ -177,6 +177,40 @@ describe("V2 local-installation release descriptors & decoupled bundles", () => 
     );
     expect(thCmd.env.GIN_MODE).toBe("release");
 
+    // V2 bundles ship the single multicall teamhub binary; migrate and account
+    // dispatch via subcommand unless legacy standalone binaries exist on disk.
+    const migrateCmd = planBundleNativeCommand("migrate", home, descriptor, {
+      platform: "win32",
+    });
+    expect(migrateCmd.command).toBe(
+      path.join(home, "store/backend/backend-111111111111/teamhub/teamhub.exe"),
+    );
+    expect(migrateCmd.args).toEqual(["migrate"]);
+    const accountCmd = planBundleNativeCommand("account", home, descriptor, {
+      platform: "darwin",
+    });
+    expect(accountCmd.command).toBe(
+      path.join(home, "store/backend/backend-111111111111/teamhub/teamhub"),
+    );
+    expect(accountCmd.args).toEqual(["account"]);
+
+    const legacyTeamhubDir = path.join(
+      home,
+      "store/backend/backend-111111111111/teamhub",
+    );
+    await mkdir(legacyTeamhubDir, { recursive: true });
+    await writeFile(path.join(legacyTeamhubDir, "migrate"), "#!/bin/sh\n");
+    const legacyMigrateCmd = planBundleNativeCommand(
+      "migrate",
+      home,
+      descriptor,
+      { platform: "darwin" },
+    );
+    expect(legacyMigrateCmd.command).toBe(
+      path.join(legacyTeamhubDir, "migrate"),
+    );
+    expect(legacyMigrateCmd.args).toEqual([]);
+
     const fallbackDeps = path.join(
       home,
       "repo/.simplexai-runtime/offline/node-services",

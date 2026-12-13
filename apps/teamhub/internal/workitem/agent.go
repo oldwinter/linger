@@ -212,6 +212,11 @@ func resolveAgentCreateAssignees(
 		if actor.TenantID != tenantID {
 			return nil, ErrNotFound
 		}
+		if actor.Kind == "agent" {
+			if err := requireActiveAgent(ctx, queries, tenantID, actor.ID); err != nil {
+				return nil, err
+			}
+		}
 		actors[actorID] = actor
 	}
 	return actors, nil

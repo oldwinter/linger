@@ -6,6 +6,15 @@ const state = await vi.hoisted(async () => {
   let trayShouldThrow = false;
   const trays: MockTray[] = [];
   const toolTips: string[] = [];
+  const builtMenus: Array<
+    InstanceType<typeof EventEmitter> & { template: unknown }
+  > = [];
+  const renderTrayIconCalls: unknown[] = [];
+  const createMenuSymbol = vi.fn((symbol: string) => ({
+    symbol,
+    isEmpty: () => false,
+  }));
+  const clipboardWriteText = vi.fn();
 
   class MockTray extends EventEmitter {
     readonly setToolTip = vi.fn((value: string) => {
@@ -26,6 +35,10 @@ const state = await vi.hoisted(async () => {
     EventEmitter,
     trays,
     toolTips,
+    builtMenus,
+    renderTrayIconCalls,
+    createMenuSymbol,
+    clipboardWriteText,
     MockTray,
     setHeadless(value: boolean) {
       headlessSwitch = value ? "headless" : "";
@@ -41,13 +54,25 @@ const state = await vi.hoisted(async () => {
 
 vi.mock("electron", () => ({
   app: {
+    getVersion: () => "0.16.20",
     commandLine: {
       getSwitchValue: (name: string) =>
         name === "ozone-platform" ? state.getOzonePlatform() : "",
     },
   },
+  clipboard: {
+    writeText: state.clipboardWriteText,
+  },
+  Notification: class MockNotification {
+    static isSupported = () => false;
+    show = vi.fn();
+  },
   Menu: {
-    buildFromTemplate: vi.fn((template: unknown) => ({ template })),
+    buildFromTemplate: vi.fn((template: unknown) => {
+      const menu = Object.assign(new state.EventEmitter(), { template });
+      state.builtMenus.push(menu);
+      return menu;
+    }),
   },
   Tray: state.MockTray,
   dialog: { showMessageBox: vi.fn() },
@@ -56,6 +81,7 @@ vi.mock("electron", () => ({
       addRepresentation: vi.fn(),
       setTemplateImage: vi.fn(),
     }),
+    createMenuSymbol: state.createMenuSymbol,
   },
   nativeTheme: Object.assign(new state.EventEmitter(), {
     shouldUseDarkColors: false,
@@ -63,7 +89,10 @@ vi.mock("electron", () => ({
 }));
 
 vi.mock("./tray-icon.js", () => ({
-  renderTrayIcon: () => Buffer.alloc(16),
+  renderTrayIcon: (spec: unknown) => {
+    state.renderTrayIconCalls.push(spec);
+    return Buffer.alloc(16);
+  },
   renderComputerUseBadgeIcon: () => Buffer.alloc(16),
 }));
 
@@ -77,9 +106,25 @@ import type { StatusTone } from "./status.js";
 import { silentLog, stubModule, testHost } from "./test-support.js";
 import { TrayModule } from "./tray.js";
 import {
+  ABOUT_NAVIGATE_PATH,
   ACTION_CENTER_NAVIGATE_PATH,
+  ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+  NETWORK_ACTIVITY_NAVIGATE_PATH,
+  PINNED_CARDS_NAVIGATE_PATH,
+  SETTINGS_NAVIGATE_PATH,
+  TERMINAL_WORKSPACE_NAVIGATE_PATH,
 } from "./tray-menu.js";
+import { IPC } from "../shared/api.js";
+import type { LiveTrayActivitySnapshot } from "./pocket-handoff.js";
+
+const flattenElectronMenu = (
+  items: readonly MenuItemConstructorOptions[],
+): MenuItemConstructorOptions[] =>
+  items.flatMap((item) => [
+    item,
+    ...(Array.isArray(item.submenu) ? flattenElectronMenu(item.submenu) : []),
+  ]);
 
 const startTooltipTray = async (
   systemLanguages: string[] = ["en-US"],
@@ -217,19 +262,19 @@ describe("TrayModule tooltip", () => {
     await f.host.stop("quit");
   });
 
-  it("names one unread and a large count", async () => {
+  it("names one pending item and a large count", async () => {
     const f = await startTooltipTray();
 
     f.tray.setUnreadCount(1);
-    expect(f.toolTip()).toBe("LingerX · Online · Idle · 1 unread mention");
+    expect(f.toolTip()).toBe("LingerX · Online · Idle · 1 pending item");
     f.tray.setUnreadCount(1_234);
-    expect(f.toolTip()).toBe("LingerX · Online · Idle · 1,234 unread mentions");
+    expect(f.toolTip()).toBe("LingerX · Online · Idle · 1,234 pending items");
     f.tray.setUnreadCount(0);
     expect(f.toolTip()).toBe("LingerX · Online · Idle");
     await f.host.stop("quit");
   });
 
-  it("localizes the unread mention count in zh-CN", async () => {
+  it("localizes the pending count in zh-CN", async () => {
     const f = await startTooltipTray(["zh-CN"]);
     f.tray.setUnreadCount(3);
     expect(f.toolTip()).toBe(
@@ -255,7 +300,7 @@ describe("TrayModule tooltip", () => {
     f.status.label = "Running 2 Tasks";
     f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
 
-    expect(f.toolTip()).toBe("LingerX · Running 2 Tasks · 3 unread mentions");
+    expect(f.toolTip()).toBe("LingerX · Running 2 Tasks · 3 pending items");
     await f.host.stop("quit");
   });
 
@@ -347,14 +392,14 @@ describe("TrayModule tooltip", () => {
     }
   });
 
-  it("opens Action Center on the running tab from busy tray and default route when idle", async () => {
+  it("opens Live Center on the running tab from busy tray and default route when idle", async () => {
     const f = await startTooltipTray(["en-US"], { enrolled: true });
     const mockTray = state.trays.at(-1)!;
     const idleMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
       template: MenuItemConstructorOptions[];
     };
     const idleActionCenterItem = idleMenu.template.find(
-      (item) => item.label === "Action Center…",
+      (item) => item.label === "Live Center…",
     );
     expect(idleActionCenterItem).toBeDefined();
     idleActionCenterItem?.click?.(
@@ -373,8 +418,8 @@ describe("TrayModule tooltip", () => {
     const builtMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
       template: MenuItemConstructorOptions[];
     };
-    const runningItem = builtMenu.template.find(
-      (item) => item.label === "View Running Tasks (2)…",
+    const runningItem = flattenElectronMenu(builtMenu.template).find(
+      (item) => item.label === "View All Running in Live Center…",
     );
     expect(runningItem).toBeDefined();
     runningItem?.click?.(undefined as never, undefined, undefined as never);
@@ -558,7 +603,7 @@ describe("TrayModule availability", () => {
 
     hudCustomPos = true;
     bus.emit("hud-island.changed");
-    const resetItem = lastTemplate().find(
+    const resetItem = flattenElectronMenu(lastTemplate()).find(
       (item) => item.label === "Reset HUD to Top Center",
     );
     expect(resetItem).toBeDefined();
@@ -651,10 +696,11 @@ describe("TrayModule availability", () => {
       bus.emit("bundle.update_changed", "downloading");
     }
 
-    // Native menu, icon, and tooltip must only refresh once on entering downloading.
+    // Native menu refreshes once on entering downloading; unchanged icon and
+    // tooltip are skipped entirely by signature deduplication.
     expect(mockTray.setContextMenu).toHaveBeenCalledTimes(1);
-    expect(mockTray.setImage).toHaveBeenCalledTimes(1);
-    expect(mockTray.setToolTip).toHaveBeenCalledTimes(1);
+    expect(mockTray.setImage).toHaveBeenCalledTimes(0);
+    expect(mockTray.setToolTip).toHaveBeenCalledTimes(0);
 
     // Transitioning out of downloading (e.g. staged -> ready) refreshes the menu again.
     bundleState = {
@@ -738,6 +784,505 @@ describe("TrayModule availability", () => {
     shellState = { kind: "ready", version: "0.3.6" };
     bus.emit("update.changed", "ready");
     expect(mockTray.setContextMenu).toHaveBeenCalledTimes(2);
+
+    await host.stop("quit");
+  });
+
+  it("renders dual-count macOS titles, SF Symbols, badges, sublabels, and non-hijacking shortcuts", async () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    const bus = new EventBus();
+    const navigate = vi.fn();
+    const showQuickNote = vi.fn();
+    const closeAllPinned = vi.fn();
+    const refreshIfStale = vi.fn(async () => {});
+    const send = vi.fn();
+    let trayActivity: LiveTrayActivitySnapshot = {
+      needsYouCount: 3,
+      runningCount: 14,
+      waitingWorkItemsCount: 0,
+      needsYouItems: [
+        {
+          id: "dec-1",
+          kind: "decision",
+          decisionId: "dec-1",
+          title: "Approve production deploy",
+          requesterName: "Codex",
+          roomId: "room-deploy",
+          riskTier: "high",
+        },
+        {
+          id: "term-1",
+          kind: "terminal",
+          title: "pnpm deploy",
+          detail: "Needs input",
+          isRemote: false,
+          terminal: { computerId: "cmp-1", address: "main:0.1" },
+        },
+      ],
+      runningItems: [
+        {
+          id: "task-1",
+          kind: "task",
+          title: "Sync repository",
+          assigneeName: "Linger",
+          status: "running",
+          roomId: "room-sync",
+        },
+      ],
+      terminals: [
+        {
+          id: "term-1",
+          label: "pnpm deploy",
+          detail: "Needs input",
+          status: "blocked",
+          isRemote: false,
+          computerId: "cmp-1",
+          address: "main:0.1",
+        },
+      ],
+      herdrAvailable: true,
+      networkPrivacy: {
+        available: true,
+        localOnly: false,
+        pendingApprovals: 2,
+        offDeviceBytes: 1024,
+      },
+      anotherMeName: "Linger",
+    };
+    let statusRunning = 1;
+    const tray = new TrayModule({ quit: vi.fn() });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+          stopComputerUseApp: () => {},
+          stopAllComputerUse: () => {},
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: statusRunning,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        {
+          ...stubModule("WindowManager"),
+          show: vi.fn(),
+          navigate,
+          webContents: () => ({ send, isDestroyed: () => false }),
+        } as never,
+        stubModule("Enrollment"),
+        { ...stubModule("QuickNote"), show: showQuickNote } as never,
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "waiting", version: "0.20.0" }),
+        } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          readRecentLogs: vi.fn(async () => "recent log line"),
+        } as never,
+        {
+          ...stubModule("PocketHandoff"),
+          snapshot: () => ({
+            trayActivity,
+            lastInboxSyncAt: Date.now(),
+          }),
+          refreshIfStale,
+        } as never,
+        {
+          ...stubModule("GlobalShortcut"),
+          state: () => ({
+            quickPanel: {
+              enabled: true,
+              accelerator: "CommandOrControl+Shift+L",
+            },
+            quickNote: {
+              enabled: true,
+              accelerator: "CommandOrControl+Shift+N",
+            },
+          }),
+        } as never,
+        {
+          ...stubModule("PinnedCards"),
+          list: () => ({ items: [{ widgetId: "w-1" }, { widgetId: "w-2" }] }),
+          closeAll: closeAllPinned,
+        } as never,
+        tray,
+      ],
+      {
+        computerId: "cmp-1",
+        tenantId: "tenant-1",
+        autoInstallUpdatesWhenIdle: false,
+      },
+      bus,
+    );
+
+    await host.start();
+    const mockTray = state.trays.at(-1)!;
+    expect(mockTray.setTitle).toHaveBeenLastCalledWith("3 · 14", {
+      fontType: "monospacedDigit",
+    });
+    expect(state.renderTrayIconCalls.at(-1)).toMatchObject({
+      tone: "busy",
+      needsYouActive: true,
+    });
+    expect(state.toolTips.at(-1)).toBe("LingerX · 3 need you · 14 running");
+
+    const lastMenu = () => state.builtMenus.at(-1)!;
+    const lastTemplate = () =>
+      lastMenu().template as MenuItemConstructorOptions[];
+    const flat = flattenElectronMenu(lastTemplate());
+
+    // macOS SF Symbols + native badge & sublabel + acceleratorWorksWhenHidden: false
+    const needsYouMenu = lastTemplate().find(
+      (item) => item.label === "Needs You",
+    );
+    expect(needsYouMenu?.badge).toEqual({ count: 3, type: "alerts" });
+    expect(needsYouMenu?.icon).toBeDefined();
+    expect(state.createMenuSymbol).toHaveBeenCalledWith("bell.badge");
+
+    const quickAsk = lastTemplate().find(
+      (item) => item.label === "Quick Ask Linger",
+    );
+    expect(quickAsk?.accelerator).toBe("CommandOrControl+Shift+L");
+    expect(quickAsk?.acceleratorWorksWhenHidden).toBe(false);
+    expect(quickAsk?.registerAccelerator).toBeUndefined();
+
+    // Checkbox omits icon per macOS HIG.
+    const keepAwake = flat.find(
+      (item) => item.label === "Keep Awake While Idle",
+    );
+    expect(keepAwake?.type).toBe("checkbox");
+    expect(keepAwake?.icon).toBeUndefined();
+
+    // autoInstallUpdatesWhenIdle: false forwarded from config changes waiting label.
+    expect(
+      lastTemplate().some(
+        (item) => item.label === "Updating to 0.20.0 When Tasks Finish",
+      ),
+    ).toBe(true);
+
+    // menu-will-show triggers PocketHandoff.refreshIfStale(3_000).
+    lastMenu().emit("menu-will-show");
+    expect(refreshIfStale).toHaveBeenCalledWith(3_000);
+
+    // Emitting identical pocket-handoff state skips redundant setContextMenu.
+    mockTray.setContextMenu.mockClear();
+    bus.emit("pocket-handoff.updated");
+    expect(mockTray.setContextMenu).not.toHaveBeenCalled();
+
+    // Submenu item clicks navigate accurately.
+    flat
+      .find((item) => item.label === "Approve production deploy")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith("/t/tenant-1/rooms/room-deploy");
+
+    flat
+      .find((item) => item.label === "pnpm deploy")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(
+      "/t/tenant-1/terminal?computerId=cmp-1&address=main%3A0.1",
+    );
+
+    flat
+      .find((item) => item.label === "Open Terminal Workspace…")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(TERMINAL_WORKSPACE_NAVIGATE_PATH);
+
+    flat
+      .find((item) => item.label === "Privacy & Network")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(NETWORK_ACTIVITY_NAVIGATE_PATH);
+
+    flat
+      .find((item) => item.label === "Pinned Cards Wall…")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(PINNED_CARDS_NAVIGATE_PATH);
+
+    flat
+      .find((item) => item.label === "Close All Pinned Cards (2)")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(closeAllPinned).toHaveBeenCalledOnce();
+
+    flat
+      .find((item) => item.label === "Quick Dispatch to Linger")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(showQuickNote).toHaveBeenCalledWith("dispatch");
+
+    flat
+      .find((item) => item.label === "View All Needs You in Live Center…")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(
+      ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
+    );
+
+    flat
+      .find((item) => item.label === "View All Running in Live Center…")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(
+      ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+    );
+
+    flat
+      .find((item) => item.label?.startsWith("About LingerX"))
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(ABOUT_NAVIGATE_PATH);
+
+    flat
+      .find((item) => item.label === "Settings…")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(SETTINGS_NAVIGATE_PATH);
+
+    // Dual-count transitions: Needs You only -> "• 2", Running only -> "5", Idle -> "".
+    statusRunning = 0;
+    trayActivity = {
+      ...trayActivity,
+      needsYouCount: 2,
+      runningCount: 0,
+      runningItems: [],
+    };
+    bus.emit("pocket-handoff.updated");
+    expect(mockTray.setTitle).toHaveBeenLastCalledWith("• 2", {
+      fontType: "monospacedDigit",
+    });
+
+    trayActivity = {
+      ...trayActivity,
+      needsYouCount: 0,
+      runningCount: 5,
+      needsYouItems: [],
+    };
+    bus.emit("pocket-handoff.updated");
+    expect(mockTray.setTitle).toHaveBeenLastCalledWith("5", {
+      fontType: "monospacedDigit",
+    });
+    expect(state.renderTrayIconCalls.at(-1)).toMatchObject({
+      tone: "busy",
+      needsYouActive: false,
+    });
+
+    trayActivity = {
+      ...trayActivity,
+      needsYouCount: 0,
+      runningCount: 0,
+      needsYouItems: [],
+      runningItems: [],
+    };
+    bus.emit("pocket-handoff.updated");
+    expect(mockTray.setTitle).toHaveBeenLastCalledWith("");
+
+    await host.stop("quit");
+  });
+
+  it("uses registerAccelerator: false and skips SF Symbols on Windows", async () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    state.createMenuSymbol.mockClear();
+    const tray = new TrayModule({ quit: vi.fn() });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        {
+          ...stubModule("GlobalShortcut"),
+          state: () => ({
+            quickPanel: {
+              enabled: true,
+              accelerator: "CommandOrControl+Shift+L",
+            },
+            quickNote: {
+              enabled: true,
+              accelerator: "CommandOrControl+Shift+N",
+            },
+          }),
+        } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+    );
+
+    await host.start();
+    const template = state.builtMenus.at(-1)!
+      .template as MenuItemConstructorOptions[];
+    const quickAsk = template.find((item) => item.label === "Quick Ask");
+    expect(quickAsk?.accelerator).toBe("CommandOrControl+Shift+L");
+    expect(quickAsk?.registerAccelerator).toBe(false);
+    expect(quickAsk?.acceleratorWorksWhenHidden).toBeUndefined();
+    expect(quickAsk?.icon).toBeUndefined();
+    expect(state.createMenuSymbol).not.toHaveBeenCalled();
+
+    await host.stop("quit");
+  });
+
+  it("copies recent redacted logs to clipboard and handles empty and failing reads", async () => {
+    const writeClipboard = vi.fn();
+    const showNotification = vi.fn();
+    const readRecentLogs = vi
+      .fn<() => Promise<string | null>>()
+      .mockResolvedValueOnce("line 1\nline 2")
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("EACCES"));
+
+    const tray = new TrayModule({
+      quit: vi.fn(),
+      writeClipboard,
+      showNotification,
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          readRecentLogs,
+        } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+    );
+
+    await host.start();
+    const clickCopy = async () => {
+      const template = state.builtMenus.at(-1)!
+        .template as MenuItemConstructorOptions[];
+      const item = template.find((i) => i.label === "Copy Recent Logs");
+      expect(item).toBeDefined();
+      item?.click?.(undefined as never, undefined, undefined as never);
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    await clickCopy();
+    expect(writeClipboard).toHaveBeenCalledWith("line 1\nline 2");
+    expect(showNotification).toHaveBeenLastCalledWith(
+      "Recent logs copied",
+      "Redacted recent log entries were copied to your clipboard.",
+    );
+
+    await clickCopy();
+    expect(writeClipboard).toHaveBeenCalledTimes(1);
+    expect(showNotification).toHaveBeenLastCalledWith(
+      "Copy Recent Logs",
+      "No log entries are available to copy yet.",
+    );
+
+    await clickCopy();
+    expect(writeClipboard).toHaveBeenCalledTimes(1);
+    expect(showNotification).toHaveBeenLastCalledWith(
+      "Copy Recent Logs",
+      "Couldn't read recent logs. Try Show Logs instead.",
+    );
+
+    await host.stop("quit");
+  });
+
+  it("syncs interface mode between tray radio items and renderer and resets on server change", async () => {
+    const bus = new EventBus();
+    const send = vi.fn();
+    const tray = new TrayModule({ quit: vi.fn() });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        {
+          ...stubModule("WindowManager"),
+          show: vi.fn(),
+          webContents: () => ({ send, isDestroyed: () => false }),
+        } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    const flatMenu = () =>
+      flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+
+    // Before renderer reports a mode, the toggle stays unavailable (disabled label).
+    expect(
+      flatMenu().find((item) => item.label === "Open window to switch mode")
+        ?.enabled,
+    ).toBe(false);
+
+    // Renderer reports "simple" -> radio items appear and clicking "Expert Mode" sends IPC.
+    tray.setInterfaceMode("simple");
+    const simpleRadio = flatMenu().find((item) => item.label === "Simple Mode");
+    const expertRadio = flatMenu().find((item) => item.label === "Expert Mode");
+    expect(simpleRadio?.type).toBe("radio");
+    expect(simpleRadio?.checked).toBe(true);
+    expect(expertRadio?.checked).toBe(false);
+
+    expertRadio?.click?.(undefined as never, undefined, undefined as never);
+    expect(send).toHaveBeenCalledWith(IPC.interfaceModeSetEvent, "expert");
+    expect(
+      flatMenu().find((item) => item.label === "Expert Mode")?.checked,
+    ).toBe(true);
+
+    // Switching servers clears stale mode so another account is never mutated blindly.
+    bus.emit("server.changed", "https://other.example");
+    expect(
+      flatMenu().find((item) => item.label === "Open window to switch mode")
+        ?.enabled,
+    ).toBe(false);
 
     await host.stop("quit");
   });

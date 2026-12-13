@@ -510,7 +510,7 @@ export interface paths {
     };
     /**
      * List every Agent Registration in an accessible Tenant.
-     * @description Returns complete Agent Registration records for every status. Product Clients use created_by and status to determine Sponsor-owned admission candidates.
+     * @description Returns complete Agent Registration records. Defaults to active Agents; pass status=archived or status=all to include Sponsor-owned archived Helpers. Product Clients use created_by and status to determine Sponsor-owned admission candidates.
      */
     get: operations["listTenantAgents"];
     put?: never;
@@ -760,6 +760,255 @@ export interface paths {
     put?: never;
     /** Conflict-aware undo of a recorded memory revision for one Sponsor-owned Agent. */
     post: operations["undoTenantAgentMemory"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/helpers/intake-plan": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Plan a new Helper or find reusable active Helpers for a user intent or selected conversation messages.
+     * @description Read-only planning endpoint. Returns structured purpose options, matching active Helpers owned by the caller for reuse, and validated excerpts for any explicitly selected Room messages the caller is authorized to read.
+     */
+    post: operations["planHelperIntake"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/helpers/from-conversation": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create a new Helper or reuse an existing active Helper from a confirmed brief or selected conversation messages.
+     * @description Requires confirmed=true and an Idempotency-Key. Validates caller read authority over every referenced source message, never copies unselected history, never auto-enables Routines, and never grants external app access automatically.
+     */
+    post: operations["createOrReuseHelperFromConversation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read a Sponsor-owned Helper's workspace summary, goals, pending decisions, routines, knowledge sources, and recent handoffs.
+     * @description Returns the authoritative Helper overview for either an active or archived Sponsor-owned General Agent. Archived Helpers are served read-only. Cross-Tenant or revoked Agents answer 404; non-Sponsor callers in the same Tenant answer 403 AGENT_SPONSOR_REQUIRED.
+     */
+    get: operations["getHelperOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/archive-preview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Preview the impact of archiving one Sponsor-owned Agent without mutating state.
+     * @description Reports live runs, pending decisions, unfinished Work Items, Routines that will be paused, and shared Rooms that remain unaffected. Another Me and revoked Agents return 409 AGENT_ARCHIVE_UNAVAILABLE.
+     */
+    get: operations["previewTenantAgentArchive"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Archive one Sponsor-owned Agent reversibly without deleting its Direct Room or disrupting shared Rooms.
+     * @description Transitions the Agent to archived under optimistic concurrency and transactional blocker checks. Pauses Direct Room and template Routines, clears undelivered proactive wakes, suspends Execution Contexts, and excludes the Agent from default lists, @mentions, new dispatches, scheduled/event wakes, and late runtime callbacks while preserving read-only history and search.
+     */
+    post: operations["archiveTenantAgent"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Restore an archived Sponsor-owned Agent to active without replaying missed work or re-enabling paused Routines.
+     * @description Transitions an archived Agent back to active under optimistic concurrency. Previously paused Routines stay disabled until explicitly enabled by the Human, and missed wakes or schedule slots while archived are never backfilled.
+     */
+    post: operations["restoreTenantAgent"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Complete one goal Work Item for a Sponsor-owned Helper without deleting or archiving the Helper.
+     * @description Runs the Work Item Close Guard to transition the goal Work Item to resolved (completed). Completing a goal never archives or deletes the Helper and never cleans up isolated execution workspaces. Returns active on_demand_qa Helpers as optional handoff suggestions.
+     */
+    post: operations["completeHelperGoal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** List curated notes, attached Documents, and Personal Wiki pages for one Sponsor-owned Helper. */
+    get: operations["listHelperKnowledgeSources"];
+    put?: never;
+    /** Add a curated note, Sponsor-readable Document, or explicit Personal Wiki page to an active Helper. */
+    post: operations["createHelperKnowledgeSource"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources/{sourceId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        sourceId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove one knowledge source from an active Sponsor-owned Helper. */
+    delete: operations["deleteHelperKnowledgeSource"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/handoffs/preview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Preview selective takeaways to hand off to an existing Helper or reuse for a new Helper.
+     * @description Works for both active and archived source Helpers owned by the Sponsor. Returns curated non-secret candidates and a deterministic payload_sha256 confirmation digest. Never copies raw chat transcripts, credentials, or routines.
+     */
+    post: operations["previewHelperHandoff"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/handoffs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** List traceable outgoing and incoming selective handoffs for one Sponsor-owned Helper. */
+    get: operations["listHelperHandoffs"];
+    put?: never;
+    /**
+     * Commit a preview-confirmed selective handoff to an existing Helper or create a new Helper reusing those takeaways.
+     * @description Requires confirmed_payload_sha256 matching the server hash of the confirmed items and an Idempotency-Key. Preserves source Helper state untouched, enforces Tenant and Sponsor isolation, and records a traceable handoff audit entry.
+     */
+    post: operations["commitHelperHandoff"];
     delete?: never;
     options?: never;
     head?: never;
@@ -2117,6 +2366,28 @@ export interface paths {
      * @description A repeated submission applies the same values again, returns the same Room and commits another room.updated event.
      */
     patch: operations["updateRoom"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/routines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List Routines across accessible Rooms in the Tenant.
+     * @description A signed-in Human may list Routines across every non-deleted Room in the Tenant where they are a current participating Room member. Archived Rooms remain visible as read-only; deleted Rooms and Rooms the caller cannot participate in are excluded.
+     */
+    get: operations["listTenantRoutines"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   "/v0/rooms/{roomId}/routines": {
@@ -8515,6 +8786,16 @@ export interface components {
       items: components["schemas"]["AgentTemplatePackage"][];
     };
     /**
+     * @description Filter for listing active, archived, or all visible Tenant Agents.
+     * @enum {string}
+     */
+    TenantAgentListStatusFilter: "active" | "archived" | "all";
+    /**
+     * @description Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+     * @enum {string}
+     */
+    HelperPurpose: "one_time_goal" | "ongoing_help" | "on_demand_qa";
+    /**
      * @description Persisted Agent runtime type.
      * @enum {string}
      */
@@ -8573,6 +8854,11 @@ export interface components {
      * @enum {string}
      */
     AgentVisibilityScope: "sponsor" | "workspace";
+    /**
+     * @description Lifecycle status of a visible Tenant Agent registration.
+     * @enum {string}
+     */
+    TenantAgentStatus: "active" | "archived";
     TenantAgent: {
       actor: components["schemas"]["Actor"];
       /** @description Opaque AgentManagement identifier. */
@@ -8592,6 +8878,14 @@ export interface components {
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
       visibility_scope: components["schemas"]["AgentVisibilityScope"];
+      status?: components["schemas"]["TenantAgentStatus"];
+      /** @description When the Agent was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
+      helper_purpose?: components["schemas"]["HelperPurpose"];
+      /** @description Concise user-facing completion criterion, reminder preference, or reference guidance. Omitted when empty. */
+      helper_rule?: string;
+      /** @description Live Direct Room ID between the signed-in Human and this Agent, when one exists. */
+      direct_room_id?: components["schemas"]["Id"];
     };
     TenantAgentPage: {
       items: components["schemas"]["TenantAgent"][];
@@ -8617,6 +8911,11 @@ export interface components {
       skill_bindings?: components["schemas"]["AgentSkillRegistration"][];
       /** @description Optional built-in Agent template identifier. When supplied without explicit skill_bindings, TeamHub binds the template's available recommended Skills. */
       template_id?: string;
+      helper_purpose?: components["schemas"]["HelperPurpose"];
+      /** @description Optional concise completion criterion, reminder preference, or preferred reference guidance shown on the Helper surface. Never enables a Routine automatically. */
+      helper_rule?: string;
+      /** @description When true, opens or creates the Sponsor's Direct Room with the newly created Agent and returns direct_room_id on TenantAgent. */
+      open_direct_room?: boolean;
     };
     /**
      * @description Runtime availability. Managed Task execution is represented by active_task_count.
@@ -8870,6 +9169,8 @@ export interface components {
       archived_at?: components["schemas"]["Timestamp"];
       direct_peer?: components["schemas"]["ActorRef"];
       direct_peer_active?: boolean;
+      /** @description True when this Direct Room's peer Agent is archived (read-only history until restored). Omitted otherwise. */
+      direct_peer_archived?: boolean;
       /** @description Parent Collaboration Room when kind is thread. Omitted otherwise. */
       parent_room_id?: components["schemas"]["Id"];
       /** @description Parent-timeline Message this Thread is rooted at. Present only when kind is thread. */
@@ -8953,6 +9254,652 @@ export interface components {
       revision_entry: components["schemas"]["AgentMemoryRevision"];
       skipped_conflicts: string[];
     };
+    HelperIntakePlanRequest: {
+      intent: string;
+      preferred_purpose?: components["schemas"]["HelperPurpose"];
+      source_room_id?: components["schemas"]["Id"];
+      source_message_ids?: components["schemas"]["Id"][];
+    };
+    HelperPurposeOption: {
+      purpose: components["schemas"]["HelperPurpose"];
+      /** @enum {string} */
+      follow_up_field:
+        | "completion_criterion"
+        | "reminder_preference"
+        | "reference_sources";
+      creates_enabled_routine_by_default: boolean;
+    };
+    HelperReference: {
+      actor_id: components["schemas"]["Id"];
+      name: string;
+      description?: string;
+      avatar_key?: string;
+      helper_purpose?: components["schemas"]["HelperPurpose"];
+      helper_rule?: string;
+      direct_room_id?: components["schemas"]["Id"];
+    };
+    HelperSimilarMatch: {
+      helper: components["schemas"]["HelperReference"];
+      /** @enum {string} */
+      match_reason:
+        | "name_match"
+        | "description_match"
+        | "rule_match"
+        | "knowledge_match";
+    };
+    HelperConversationExtract: {
+      message_id: components["schemas"]["Id"];
+      author_display_name: string;
+      excerpt: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    HelperIntakePlanResponse: {
+      selected_purpose: components["schemas"]["HelperPurpose"];
+      purpose_options: components["schemas"]["HelperPurposeOption"][];
+      similar_helpers: components["schemas"]["HelperSimilarMatch"][];
+      conversation_extracts: components["schemas"]["HelperConversationExtract"][];
+      default_runtime_available: boolean;
+      consent_required: boolean;
+    };
+    /**
+     * @description Client-generated key scoped to the authenticated principal and operation.
+     * @example web-01JZTEAMHUB000000000000001
+     */
+    IdempotencyKey: string;
+    /** @enum {string} */
+    HelperFromConversationAction: "create_helper" | "reuse_helper";
+    /** @enum {string} */
+    HelperReuseMode:
+      | "open_and_note"
+      | "create_goal"
+      | "add_knowledge_note"
+      | "send_brief_message";
+    HelperFromConversationRequest: {
+      /** @description Must be true to confirm explicit user consent before creating or updating any Helper. */
+      confirmed: boolean;
+      action: components["schemas"]["HelperFromConversationAction"];
+      source_room_id?: components["schemas"]["Id"];
+      source_message_ids?: components["schemas"]["Id"][];
+      confirmed_summary: string;
+      /** @description Required when action is create_helper. */
+      name?: string;
+      /** @description Required when action is create_helper. */
+      helper_purpose?: components["schemas"]["HelperPurpose"];
+      helper_rule?: string;
+      description?: string;
+      instructions?: string;
+      avatar_key?: string;
+      runtime?: components["schemas"]["AgentRuntimeConfig"];
+      create_initial_goal?: boolean;
+      initial_goal_title?: string;
+      /** @description Required when action is reuse_helper. */
+      target_agent_actor_id?: components["schemas"]["Id"];
+      /** @description Defaults to open_and_note when action is reuse_helper. */
+      reuse_mode?: components["schemas"]["HelperReuseMode"];
+      goal_title?: string;
+      note_title?: string;
+    };
+    /** @enum {string} */
+    WorkItemKind: "issue" | "task";
+    /** @enum {string} */
+    WorkItemPriority: "low" | "medium" | "high" | "urgent";
+    /** @enum {string} */
+    WorkItemState: "open" | "in_progress" | "waiting" | "resolved";
+    /** @enum {string} */
+    WorkItemExternalLinkKind:
+      | "pr"
+      | "issue"
+      | "worktree"
+      | "herdr_terminal"
+      | "url";
+    WorkItemExternalLink: {
+      kind: components["schemas"]["WorkItemExternalLinkKind"];
+      label: string;
+      /** @description Optional http or https URL for this external link. */
+      url?: string;
+      /** @description Structured identifier such as owner/repo#42, branch name, or computerId/address. */
+      ref?: string;
+      /** @description Optional cached status badge such as open, merged, ci_failed, or blocked. */
+      status?: string;
+      /** @description Optional single-line status summary. */
+      summary?: string;
+    };
+    /** @enum {string} */
+    WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
+    WorkItemHierarchyRef: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+      state: components["schemas"]["WorkItemState"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+    };
+    /** @enum {string} */
+    WorkItemDeliverableKind:
+      | "pr"
+      | "commit"
+      | "document"
+      | "report"
+      | "url"
+      | "artifact"
+      | "file"
+      | "other";
+    WorkItemDeliverable: {
+      kind: components["schemas"]["WorkItemDeliverableKind"];
+      label: string;
+      /** @description Optional URL, file path, commit SHA, or structured reference for the deliverable. */
+      ref?: string;
+      /** @description Optional concise summary of what this deliverable provides. */
+      summary?: string;
+    };
+    WorkItemAssignment: {
+      actor: components["schemas"]["ActorRef"];
+      assigned_by: components["schemas"]["ActorRef"];
+      assigned_at: components["schemas"]["Timestamp"];
+    };
+    WorkItemAccessGrant: {
+      actor: components["schemas"]["ActorRef"];
+      granted_by: components["schemas"]["ActorRef"];
+      granted_at: components["schemas"]["Timestamp"];
+    };
+    /**
+     * @description A delegated Task's state. None is terminal: a Meta message wakes every state but running.
+     * @enum {string}
+     */
+    TaskExecutionStatus:
+      | "running"
+      | "waiting_for_approval"
+      | "idle"
+      | "failed"
+      | "canceled";
+    WorkItemTaskExecutionSummary: {
+      /** Format: int64 */
+      generation: number;
+      status: components["schemas"]["TaskExecutionStatus"];
+      /** Format: int64 */
+      execution_revision: number;
+      reason_code?: string;
+      /** @enum {string} */
+      desired_control: "run" | "pause" | "terminate";
+      /** Format: int64 */
+      control_revision: number;
+      /** Format: int64 */
+      control_settled_revision: number;
+      /** @description True while the desired control revision has not been settled. */
+      pending_control: boolean;
+      /** @enum {string} */
+      control_outcome?: "applied" | "superseded" | "rejected";
+      execution_updated_at: components["schemas"]["Timestamp"];
+    };
+    ProactiveRuleId: string;
+    /** @enum {string} */
+    ProactiveMandateStrength: "create" | "create_and_delegate";
+    /** @description The authority under which Another Me created a Work Item: one of its Human's active rules as it stood in the guideline version it judged by, and the outside event it acted on. The record never changes; revoked is true once the Human's current rules no longer grant its strength. */
+    WorkItemMandate: {
+      owner_actor_id: string;
+      rule_id: components["schemas"]["ProactiveRuleId"];
+      rule_text: string;
+      guideline_version: number;
+      event_source: string;
+      event_external_id: string;
+      strength: components["schemas"]["ProactiveMandateStrength"];
+      revoked: boolean;
+      /** Format: date-time */
+      recorded_at: string;
+    };
+    WorkItem: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /**
+       * Format: int64
+       * @description Stable Tenant-scoped Work Item display number.
+       */
+      number: number;
+      kind: components["schemas"]["WorkItemKind"];
+      title: string;
+      description: string;
+      referenced_actors: components["schemas"]["ActorRef"][];
+      priority: components["schemas"]["WorkItemPriority"];
+      state: components["schemas"]["WorkItemState"];
+      /** @description Present when state is waiting and explains what external dependency or event the item is waiting on. */
+      wait_reason?: string;
+      /** @description Optional structured source or reference that can wake a waiting Work Item. */
+      wake_source?: string;
+      /** @description Optional timestamp until which this Work Item is snoozed in the Needs You inbox. */
+      snoozed_until?: components["schemas"]["Timestamp"];
+      /** @description Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item. */
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
+      /** @description Optional same-Tenant parent Work Item ID when this Work Item is a sub-item. */
+      parent_work_item_id?: components["schemas"]["Id"];
+      /** @description Summary of the parent Work Item when parent_work_item_id is set. */
+      parent_work_item?: components["schemas"]["WorkItemHierarchyRef"];
+      /** @description Active non-archived child Work Items parented to this Work Item. */
+      child_work_items?: components["schemas"]["WorkItemHierarchyRef"][];
+      /** @description Structured deliverables produced by or attached to this Work Item. */
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
+      /** @description Timestamp when the 72-hour stranded-waiting watchdog last surfaced this Work Item. */
+      waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
+      /** @description Present only while state is resolved. */
+      resolution?: components["schemas"]["WorkItemResolution"];
+      /** Format: int64 */
+      version: number;
+      created_by: components["schemas"]["ActorRef"];
+      updated_by: components["schemas"]["ActorRef"];
+      assignees: components["schemas"]["WorkItemAssignment"][];
+      explicit_access_grants: components["schemas"]["WorkItemAccessGrant"][];
+      origin_room_id?: components["schemas"]["Id"];
+      /** @description Display name of the Origin Room when visible to the caller in the same Tenant. */
+      origin_room_name?: string;
+      /** @description Present only with origin_room_id and bound to that Room. */
+      origin_message_id?: components["schemas"]["Id"];
+      work_room_id?: components["schemas"]["Id"];
+      /** @description True when this Work Item originated in a different Room and was surfaced via Direct Room specialist assignment. */
+      assigned_externally?: boolean;
+      /** @description Current PostgreSQL-authoritative execution projection for a Task. */
+      task_execution?: components["schemas"]["WorkItemTaskExecutionSummary"];
+      /** @description Set when Another Me created the Work Item under one of its Human's rules. */
+      mandate?: components["schemas"]["WorkItemMandate"];
+      /** @description Optional Personal Goal ID this Work Item advances. */
+      goal_id?: components["schemas"]["Id"];
+      /** @description Display title of the linked Personal Goal when owned by the signed-in Human. */
+      goal_title?: string;
+      archived_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    HelperKnowledgeSourceKind: "note" | "document" | "wiki_page";
+    HelperKnowledgeSource: {
+      id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      source_kind: components["schemas"]["HelperKnowledgeSourceKind"];
+      title: string;
+      /** @description Stored body for curated note entries. Omitted for document or wiki_page references. */
+      content?: string;
+      document_id?: components["schemas"]["Id"];
+      wiki_page_key?: string;
+      provenance_label?: string;
+      source_handoff_id?: components["schemas"]["Id"];
+      source_agent_actor_id?: components["schemas"]["Id"];
+      source_work_item_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    HelperFromConversationResponse: {
+      action: components["schemas"]["HelperFromConversationAction"];
+      agent: components["schemas"]["TenantAgent"];
+      direct_room_id: components["schemas"]["Id"];
+      created_work_item?: components["schemas"]["WorkItem"];
+      created_knowledge_source?: components["schemas"]["HelperKnowledgeSource"];
+      posted_message_id?: components["schemas"]["Id"];
+    };
+    HelperGoalSummary: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+      description: string;
+      kind: components["schemas"]["WorkItemKind"];
+      state: components["schemas"]["WorkItemState"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+      wait_reason?: string;
+      /** Format: int64 */
+      version: number;
+      origin_room_id?: components["schemas"]["Id"];
+      work_room_id?: components["schemas"]["Id"];
+      active_task_status?: components["schemas"]["TaskExecutionStatus"];
+      deliverables: components["schemas"]["WorkItemDeliverable"][];
+      pending_decision_count: number;
+      unresolved_child_count: number;
+      /** @description True when state is not resolved and no open blockers prevent normal completion. */
+      can_complete: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    HelperPendingDecision: {
+      decision_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      message_id: components["schemas"]["Id"];
+      title?: string;
+      work_item_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    RoutineCadenceKind:
+      | "daily"
+      | "weekly"
+      | "every_n_hours"
+      | "every_n_minutes"
+      | "once"
+      | "cron"
+      | "once_wait";
+    /** @enum {string} */
+    RoutineWeekday:
+      | "monday"
+      | "tuesday"
+      | "wednesday"
+      | "thursday"
+      | "friday"
+      | "saturday"
+      | "sunday";
+    /** @enum {string} */
+    RoutineWaitEventSource: "github" | "linear" | "webhook" | "quota_reset";
+    RoutineCadence: {
+      kind: components["schemas"]["RoutineCadenceKind"];
+      /** @description IANA timezone used to evaluate the cadence. */
+      timezone: string;
+      /** @description Local hour for daily and weekly cadences. */
+      hour?: number;
+      /** @description Local minute for daily and weekly cadences. */
+      minute?: number;
+      /** @description Selected local weekdays for weekly cadences, ordered Monday through Sunday in responses. Required for weekly cadences. */
+      weekdays?: components["schemas"]["RoutineWeekday"][];
+      /** @description Repeat interval for every_n_hours cadences. */
+      interval_hours?: number;
+      /** @description Repeat interval in minutes for every_n_minutes cadences, in 10-minute increments. */
+      interval_minutes?: number;
+      /**
+       * Format: date-time
+       * @description The one moment a once cadence fires, or the deadline of a once_wait cadence; the Routine is done (disabled) afterwards.
+       */
+      run_at?: string;
+      /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone. */
+      cron_expression?: string;
+      wait_event_source?: components["schemas"]["RoutineWaitEventSource"];
+      /** @description Normalized external event subject key watched by a once_wait Routine. */
+      wait_event_key?: string;
+      /** @description Optional event kind allowlist for a once_wait Routine. */
+      wait_event_kinds?: string[];
+    };
+    RoutineListener: {
+      /**
+       * @description Connected app whose new events the Routine hands to proactive judgement.
+       * @enum {string}
+       */
+      app:
+        | "gmail"
+        | "outlook"
+        | "google_calendar"
+        | "outlook_calendar"
+        | "slack"
+        | "feishu_mail";
+    };
+    /** @enum {string} */
+    RoutineFireStatus:
+      | "fired"
+      | "skipped_precheck"
+      | "skipped_overlap"
+      | "skipped_inactive"
+      | "skipped_closed"
+      | "event_triggered"
+      | "deadline_triggered";
+    RoutineWatchPrState: {
+      /** @description Canonical lowercase GitHub PR reference (owner/repo#n). */
+      pr_subject: string;
+      attempt: number;
+      max_attempts: number;
+      last_head_sha?: string;
+      awaiting_push: boolean;
+      /** @enum {string} */
+      paused_reason?:
+        | "merged"
+        | "closed"
+        | "ready_to_merge"
+        | "needs_owner"
+        | "stopped"
+        | "deadline_reached";
+      work_item_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+    };
+    /** @description A Routine has exactly one of cadence and listener. A listener Routine is AnotherMe's app listener; it can only be paused and resumed, and goes away when the Human revokes AnotherMe's access to the app. */
+    Routine: {
+      id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      created_by_actor_id: components["schemas"]["Id"];
+      name: string;
+      instruction: string;
+      /** @description Optional Agent Actor to mention when the Routine fires. */
+      mention_actor_id?: components["schemas"]["Id"];
+      cadence?: components["schemas"]["RoutineCadence"];
+      listener?: components["schemas"]["RoutineListener"];
+      /** @description Optional model or tier override requested when this Routine fires. */
+      model_override?: string;
+      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      precheck_command?: string;
+      last_fire_status?: components["schemas"]["RoutineFireStatus"];
+      last_fire_at?: components["schemas"]["Timestamp"];
+      last_fire_detail?: string;
+      enabled: boolean;
+      next_run_at?: components["schemas"]["Timestamp"];
+      watch_pr?: components["schemas"]["RoutineWatchPrState"];
+      /** Format: int64 */
+      revision: number;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    HelperHandoffMode: "to_existing_helper" | "to_new_helper";
+    /** @enum {string} */
+    HelperHandoffItemSourceKind:
+      | "work_item_summary"
+      | "deliverable"
+      | "knowledge_note"
+      | "memory_summary"
+      | "helper_rule"
+      | "custom";
+    HelperHandoffItemInput: {
+      title: string;
+      content: string;
+      source_kind?: components["schemas"]["HelperHandoffItemSourceKind"];
+      source_ref?: string;
+    };
+    HelperHandoff: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      source_agent_actor_id: components["schemas"]["Id"];
+      source_agent_name: string;
+      source_work_item_id?: components["schemas"]["Id"];
+      target_agent_actor_id: components["schemas"]["Id"];
+      target_agent_name: string;
+      mode: components["schemas"]["HelperHandoffMode"];
+      confirmed_payload_sha256: string;
+      items: components["schemas"]["HelperHandoffItemInput"][];
+      created_knowledge_source_ids: components["schemas"]["Id"][];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    HelperOverview: {
+      agent: components["schemas"]["TenantAgent"];
+      direct_room_id?: components["schemas"]["Id"];
+      goals: components["schemas"]["HelperGoalSummary"][];
+      pending_decisions: components["schemas"]["HelperPendingDecision"][];
+      routines: components["schemas"]["Routine"][];
+      knowledge_sources: components["schemas"]["HelperKnowledgeSource"][];
+      recent_handoffs: components["schemas"]["HelperHandoff"][];
+      active_run_count: number;
+      shared_room_count: number;
+    };
+    AgentArchiveActiveRun: {
+      run_id: string;
+      context_key: string;
+      room_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "running" | "queued" | "steering";
+    };
+    AgentArchiveOpenWorkItem: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+      kind: components["schemas"]["WorkItemKind"];
+      state: components["schemas"]["WorkItemState"];
+      origin_room_id?: components["schemas"]["Id"];
+      work_room_id?: components["schemas"]["Id"];
+      active_task_status?: components["schemas"]["TaskExecutionStatus"];
+    };
+    AgentArchiveRoutineImpact: {
+      id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      name: string;
+      enabled: boolean;
+      cadence_kind?: components["schemas"]["RoutineCadenceKind"];
+      is_listener: boolean;
+    };
+    AgentArchiveSharedRoomImpact: {
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      enabled_mention_routine_count: number;
+    };
+    AgentArchiveEffects: {
+      preserves_history_read_only: boolean;
+      preserves_search: boolean;
+      pauses_direct_routines: boolean;
+      preserves_shared_rooms: boolean;
+      auto_reopens_routines_on_restore: boolean;
+      replays_missed_work_on_restore: boolean;
+    };
+    AgentArchivePreview: {
+      agent_actor_id: components["schemas"]["Id"];
+      status: components["schemas"]["TenantAgentStatus"];
+      /** Format: int64 */
+      configuration_revision: number;
+      direct_room_id?: components["schemas"]["Id"];
+      can_archive_immediately: boolean;
+      active_runs: components["schemas"]["AgentArchiveActiveRun"][];
+      pending_decisions: components["schemas"]["HelperPendingDecision"][];
+      open_work_items: components["schemas"]["AgentArchiveOpenWorkItem"][];
+      routines_to_pause: components["schemas"]["AgentArchiveRoutineImpact"][];
+      shared_rooms: components["schemas"]["AgentArchiveSharedRoomImpact"][];
+      effects: components["schemas"]["AgentArchiveEffects"];
+    };
+    /** @enum {string} */
+    AgentArchiveActiveRunPolicy: "block" | "cancel_and_archive";
+    /** @enum {string} */
+    AgentArchivePendingDecisionPolicy: "block" | "keep_open";
+    /** @enum {string} */
+    AgentArchiveOpenWorkPolicy: "keep_open" | "block" | "unassign";
+    AgentArchiveRequest: {
+      /** Format: int64 */
+      expected_configuration_revision: number;
+      /** @description Defaults to block. */
+      active_run_policy?: components["schemas"]["AgentArchiveActiveRunPolicy"];
+      /** @description Defaults to block. */
+      pending_decision_policy?: components["schemas"]["AgentArchivePendingDecisionPolicy"];
+      /** @description Defaults to keep_open. */
+      open_work_policy?: components["schemas"]["AgentArchiveOpenWorkPolicy"];
+    };
+    AgentArchiveResponse: {
+      agent: components["schemas"]["TenantAgent"];
+      paused_routine_ids: components["schemas"]["Id"][];
+      canceled_run_ids: string[];
+      unassigned_work_item_ids: components["schemas"]["Id"][];
+      kept_open_work_item_ids: components["schemas"]["Id"][];
+      kept_pending_decision_ids: components["schemas"]["Id"][];
+    };
+    AgentRestoreRequest: {
+      /** Format: int64 */
+      expected_configuration_revision: number;
+    };
+    AgentRestoreResponse: {
+      agent: components["schemas"]["TenantAgent"];
+      paused_routine_count: number;
+      open_work_item_count: number;
+      pending_decision_count: number;
+    };
+    HelperGoalCompleteRequest: {
+      /** Format: int64 */
+      expected_version: number;
+      /** @description Optional completion summary recorded as a Work Item deliverable and comment. */
+      summary?: string;
+      /** @description When true, overrides open Close Guard blockers with a required audit force_reason. */
+      force?: boolean;
+      force_reason?: string;
+    };
+    HelperGoalCompleteResponse: {
+      work_item: components["schemas"]["WorkItem"];
+      agent: components["schemas"]["TenantAgent"];
+      suggested_handoff_targets: components["schemas"]["HelperReference"][];
+    };
+    HelperKnowledgeSourceListResponse: {
+      items: components["schemas"]["HelperKnowledgeSource"][];
+    };
+    HelperKnowledgeSourceCreateRequest: {
+      source_kind: components["schemas"]["HelperKnowledgeSourceKind"];
+      title?: string;
+      /** @description Required when source_kind is note. */
+      content?: string;
+      /** @description Required when source_kind is document. Must be readable by the Sponsor in the same Tenant. */
+      document_id?: components["schemas"]["Id"];
+      /** @description Required when source_kind is wiki_page. Must name a single non-wildcard Personal Wiki page owned by the Sponsor. */
+      wiki_page_key?: string;
+      provenance_label?: string;
+    };
+    HelperHandoffPreviewRequest: {
+      mode: components["schemas"]["HelperHandoffMode"];
+      /** @description Required when mode is to_existing_helper. */
+      target_agent_actor_id?: components["schemas"]["Id"];
+      work_item_id?: components["schemas"]["Id"];
+      /** @description Explicit subset or edited items to confirm. When omitted, server proposes default non-secret candidates. */
+      selected_items?: components["schemas"]["HelperHandoffItemInput"][];
+    };
+    HelperHandoffCandidate: {
+      candidate_id: string;
+      title: string;
+      content: string;
+      source_kind: components["schemas"]["HelperHandoffItemSourceKind"];
+      source_ref?: string;
+      selected_by_default: boolean;
+    };
+    HelperHandoffIsolationNotice: {
+      copies_chat_history: boolean;
+      copies_credentials: boolean;
+      copies_routines: boolean;
+      alters_source_helper: boolean;
+    };
+    HelperHandoffPreview: {
+      source_agent_actor_id: components["schemas"]["Id"];
+      source_agent_name: string;
+      mode: components["schemas"]["HelperHandoffMode"];
+      target_agent_actor_id?: components["schemas"]["Id"];
+      target_agent_name?: string;
+      candidate_items: components["schemas"]["HelperHandoffCandidate"][];
+      confirmed_items: components["schemas"]["HelperHandoffItemInput"][];
+      /** @description Deterministic SHA-256 confirmation digest that commitHelperHandoff requires. */
+      payload_sha256: string;
+      isolation_notice: components["schemas"]["HelperHandoffIsolationNotice"];
+    };
+    HelperHandoffListResponse: {
+      items: components["schemas"]["HelperHandoff"][];
+    };
+    HelperHandoffNewHelperSpec: {
+      name: string;
+      description?: string;
+      helper_purpose: components["schemas"]["HelperPurpose"];
+      helper_rule?: string;
+      instructions?: string;
+      avatar_key?: string;
+      /** @description Optional; inherits the source Helper or Another Me Runtime when omitted. */
+      runtime?: components["schemas"]["AgentRuntimeConfig"];
+      initial_goal_title?: string;
+      /** @description Defaults to true. */
+      open_direct_room?: boolean;
+    };
+    HelperHandoffCommitRequest: {
+      mode: components["schemas"]["HelperHandoffMode"];
+      confirmed_payload_sha256: string;
+      confirmed_items: components["schemas"]["HelperHandoffItemInput"][];
+      work_item_id?: components["schemas"]["Id"];
+      target_agent_actor_id?: components["schemas"]["Id"];
+      new_helper?: components["schemas"]["HelperHandoffNewHelperSpec"];
+    };
+    HelperHandoffCommitResponse: {
+      handoff: components["schemas"]["HelperHandoff"];
+      target_agent: components["schemas"]["TenantAgent"];
+      direct_room_id?: components["schemas"]["Id"];
+      created_knowledge_sources: components["schemas"]["HelperKnowledgeSource"][];
+      created_work_item?: components["schemas"]["WorkItem"];
+    };
     TenantAgentUpdateRequest: {
       /** Format: int64 */
       expected_configuration_revision: number;
@@ -8961,6 +9908,11 @@ export interface components {
       /** @description Updated Agent instructions. Omit to preserve the current instructions; changes require the Sponsor and an idle Agent. */
       instructions?: string;
       runtime?: components["schemas"]["AgentRuntimeConfig"];
+      helper_purpose?: components["schemas"]["HelperPurpose"];
+      /** @description Updated Helper follow-up rule; pass empty string to clear it. */
+      helper_rule?: string;
+      /** @description When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when leaving ongoing_help. */
+      pause_routines_on_purpose_change?: boolean;
     };
     AgentModel: {
       id: string;
@@ -11786,11 +12738,6 @@ export interface components {
         [key: string]: unknown;
       };
     };
-    /**
-     * @description Client-generated key scoped to the authenticated principal and operation.
-     * @example web-01JZTEAMHUB000000000000001
-     */
-    IdempotencyKey: string;
     AgentSkillPackageUploadRequest: {
       /**
        * Format: binary
@@ -11834,6 +12781,8 @@ export interface components {
       latest_message?: components["schemas"]["LatestMessageSummary"];
       direct_peer?: components["schemas"]["ActorRef"];
       direct_peer_active?: boolean;
+      /** @description True when this Direct Room's peer Agent is archived (read-only history until restored). Omitted otherwise. */
+      direct_peer_archived?: boolean;
       /** @description Parent Collaboration Room when kind is thread. */
       parent_room_id?: components["schemas"]["Id"];
       /** @description Parent-timeline Message this Thread is rooted at. Present only when kind is thread. */
@@ -12542,174 +13491,6 @@ export interface components {
       room_member_decision_allowed: boolean;
       card: components["schemas"]["DecisionRequestedMessageCard"];
     };
-    /** @enum {string} */
-    WorkItemKind: "issue" | "task";
-    /** @enum {string} */
-    WorkItemPriority: "low" | "medium" | "high" | "urgent";
-    /** @enum {string} */
-    WorkItemState: "open" | "in_progress" | "waiting" | "resolved";
-    /** @enum {string} */
-    WorkItemExternalLinkKind:
-      | "pr"
-      | "issue"
-      | "worktree"
-      | "herdr_terminal"
-      | "url";
-    WorkItemExternalLink: {
-      kind: components["schemas"]["WorkItemExternalLinkKind"];
-      label: string;
-      /** @description Optional http or https URL for this external link. */
-      url?: string;
-      /** @description Structured identifier such as owner/repo#42, branch name, or computerId/address. */
-      ref?: string;
-      /** @description Optional cached status badge such as open, merged, ci_failed, or blocked. */
-      status?: string;
-      /** @description Optional single-line status summary. */
-      summary?: string;
-    };
-    /** @enum {string} */
-    WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
-    WorkItemHierarchyRef: {
-      id: components["schemas"]["Id"];
-      /** Format: int64 */
-      number: number;
-      title: string;
-      state: components["schemas"]["WorkItemState"];
-      resolution?: components["schemas"]["WorkItemResolution"];
-    };
-    /** @enum {string} */
-    WorkItemDeliverableKind:
-      | "pr"
-      | "commit"
-      | "document"
-      | "report"
-      | "url"
-      | "artifact"
-      | "file"
-      | "other";
-    WorkItemDeliverable: {
-      kind: components["schemas"]["WorkItemDeliverableKind"];
-      label: string;
-      /** @description Optional URL, file path, commit SHA, or structured reference for the deliverable. */
-      ref?: string;
-      /** @description Optional concise summary of what this deliverable provides. */
-      summary?: string;
-    };
-    WorkItemAssignment: {
-      actor: components["schemas"]["ActorRef"];
-      assigned_by: components["schemas"]["ActorRef"];
-      assigned_at: components["schemas"]["Timestamp"];
-    };
-    WorkItemAccessGrant: {
-      actor: components["schemas"]["ActorRef"];
-      granted_by: components["schemas"]["ActorRef"];
-      granted_at: components["schemas"]["Timestamp"];
-    };
-    /**
-     * @description A delegated Task's state. None is terminal: a Meta message wakes every state but running.
-     * @enum {string}
-     */
-    TaskExecutionStatus:
-      | "running"
-      | "waiting_for_approval"
-      | "idle"
-      | "failed"
-      | "canceled";
-    WorkItemTaskExecutionSummary: {
-      /** Format: int64 */
-      generation: number;
-      status: components["schemas"]["TaskExecutionStatus"];
-      /** Format: int64 */
-      execution_revision: number;
-      reason_code?: string;
-      /** @enum {string} */
-      desired_control: "run" | "pause" | "terminate";
-      /** Format: int64 */
-      control_revision: number;
-      /** Format: int64 */
-      control_settled_revision: number;
-      /** @description True while the desired control revision has not been settled. */
-      pending_control: boolean;
-      /** @enum {string} */
-      control_outcome?: "applied" | "superseded" | "rejected";
-      execution_updated_at: components["schemas"]["Timestamp"];
-    };
-    ProactiveRuleId: string;
-    /** @enum {string} */
-    ProactiveMandateStrength: "create" | "create_and_delegate";
-    /** @description The authority under which Another Me created a Work Item: one of its Human's active rules as it stood in the guideline version it judged by, and the outside event it acted on. The record never changes; revoked is true once the Human's current rules no longer grant its strength. */
-    WorkItemMandate: {
-      owner_actor_id: string;
-      rule_id: components["schemas"]["ProactiveRuleId"];
-      rule_text: string;
-      guideline_version: number;
-      event_source: string;
-      event_external_id: string;
-      strength: components["schemas"]["ProactiveMandateStrength"];
-      revoked: boolean;
-      /** Format: date-time */
-      recorded_at: string;
-    };
-    WorkItem: {
-      id: components["schemas"]["Id"];
-      tenant_id: components["schemas"]["Id"];
-      /**
-       * Format: int64
-       * @description Stable Tenant-scoped Work Item display number.
-       */
-      number: number;
-      kind: components["schemas"]["WorkItemKind"];
-      title: string;
-      description: string;
-      referenced_actors: components["schemas"]["ActorRef"][];
-      priority: components["schemas"]["WorkItemPriority"];
-      state: components["schemas"]["WorkItemState"];
-      /** @description Present when state is waiting and explains what external dependency or event the item is waiting on. */
-      wait_reason?: string;
-      /** @description Optional structured source or reference that can wake a waiting Work Item. */
-      wake_source?: string;
-      /** @description Optional timestamp until which this Work Item is snoozed in the Needs You inbox. */
-      snoozed_until?: components["schemas"]["Timestamp"];
-      /** @description Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item. */
-      external_links?: components["schemas"]["WorkItemExternalLink"][];
-      /** @description Optional same-Tenant parent Work Item ID when this Work Item is a sub-item. */
-      parent_work_item_id?: components["schemas"]["Id"];
-      /** @description Summary of the parent Work Item when parent_work_item_id is set. */
-      parent_work_item?: components["schemas"]["WorkItemHierarchyRef"];
-      /** @description Active non-archived child Work Items parented to this Work Item. */
-      child_work_items?: components["schemas"]["WorkItemHierarchyRef"][];
-      /** @description Structured deliverables produced by or attached to this Work Item. */
-      deliverables?: components["schemas"]["WorkItemDeliverable"][];
-      /** @description Timestamp when the 72-hour stranded-waiting watchdog last surfaced this Work Item. */
-      waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
-      /** @description Present only while state is resolved. */
-      resolution?: components["schemas"]["WorkItemResolution"];
-      /** Format: int64 */
-      version: number;
-      created_by: components["schemas"]["ActorRef"];
-      updated_by: components["schemas"]["ActorRef"];
-      assignees: components["schemas"]["WorkItemAssignment"][];
-      explicit_access_grants: components["schemas"]["WorkItemAccessGrant"][];
-      origin_room_id?: components["schemas"]["Id"];
-      /** @description Display name of the Origin Room when visible to the caller in the same Tenant. */
-      origin_room_name?: string;
-      /** @description Present only with origin_room_id and bound to that Room. */
-      origin_message_id?: components["schemas"]["Id"];
-      work_room_id?: components["schemas"]["Id"];
-      /** @description True when this Work Item originated in a different Room and was surfaced via Direct Room specialist assignment. */
-      assigned_externally?: boolean;
-      /** @description Current PostgreSQL-authoritative execution projection for a Task. */
-      task_execution?: components["schemas"]["WorkItemTaskExecutionSummary"];
-      /** @description Set when Another Me created the Work Item under one of its Human's rules. */
-      mandate?: components["schemas"]["WorkItemMandate"];
-      /** @description Optional Personal Goal ID this Work Item advances. */
-      goal_id?: components["schemas"]["Id"];
-      /** @description Display title of the linked Personal Goal when owned by the signed-in Human. */
-      goal_title?: string;
-      archived_at?: components["schemas"]["Timestamp"];
-      created_at: components["schemas"]["Timestamp"];
-      updated_at: components["schemas"]["Timestamp"];
-    };
     /** @description An active Work Item in waiting state or a delegated Task waiting for approval, scoped to the signed-in Human's visibility in this Tenant. */
     NeedsYouInboxWorkItemEntry: {
       work_item: components["schemas"]["WorkItem"];
@@ -13263,119 +14044,6 @@ export interface components {
     RoomUpdateRequest: {
       name?: string;
       description?: string;
-    };
-    /** @enum {string} */
-    RoutineCadenceKind:
-      | "daily"
-      | "weekly"
-      | "every_n_hours"
-      | "every_n_minutes"
-      | "once"
-      | "cron"
-      | "once_wait";
-    /** @enum {string} */
-    RoutineWeekday:
-      | "monday"
-      | "tuesday"
-      | "wednesday"
-      | "thursday"
-      | "friday"
-      | "saturday"
-      | "sunday";
-    /** @enum {string} */
-    RoutineWaitEventSource: "github" | "linear" | "webhook" | "quota_reset";
-    RoutineCadence: {
-      kind: components["schemas"]["RoutineCadenceKind"];
-      /** @description IANA timezone used to evaluate the cadence. */
-      timezone: string;
-      /** @description Local hour for daily and weekly cadences. */
-      hour?: number;
-      /** @description Local minute for daily and weekly cadences. */
-      minute?: number;
-      /** @description Selected local weekdays for weekly cadences, ordered Monday through Sunday in responses. Required for weekly cadences. */
-      weekdays?: components["schemas"]["RoutineWeekday"][];
-      /** @description Repeat interval for every_n_hours cadences. */
-      interval_hours?: number;
-      /** @description Repeat interval in minutes for every_n_minutes cadences, in 10-minute increments. */
-      interval_minutes?: number;
-      /**
-       * Format: date-time
-       * @description The one moment a once cadence fires, or the deadline of a once_wait cadence; the Routine is done (disabled) afterwards.
-       */
-      run_at?: string;
-      /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone. */
-      cron_expression?: string;
-      wait_event_source?: components["schemas"]["RoutineWaitEventSource"];
-      /** @description Normalized external event subject key watched by a once_wait Routine. */
-      wait_event_key?: string;
-      /** @description Optional event kind allowlist for a once_wait Routine. */
-      wait_event_kinds?: string[];
-    };
-    RoutineListener: {
-      /**
-       * @description Connected app whose new events the Routine hands to proactive judgement.
-       * @enum {string}
-       */
-      app:
-        | "gmail"
-        | "outlook"
-        | "google_calendar"
-        | "outlook_calendar"
-        | "slack"
-        | "feishu_mail";
-    };
-    /** @enum {string} */
-    RoutineFireStatus:
-      | "fired"
-      | "skipped_precheck"
-      | "skipped_overlap"
-      | "skipped_inactive"
-      | "skipped_closed"
-      | "event_triggered"
-      | "deadline_triggered";
-    RoutineWatchPrState: {
-      /** @description Canonical lowercase GitHub PR reference (owner/repo#n). */
-      pr_subject: string;
-      attempt: number;
-      max_attempts: number;
-      last_head_sha?: string;
-      awaiting_push: boolean;
-      /** @enum {string} */
-      paused_reason?:
-        | "merged"
-        | "closed"
-        | "ready_to_merge"
-        | "needs_owner"
-        | "stopped"
-        | "deadline_reached";
-      work_item_id?: components["schemas"]["Id"];
-      task_id?: components["schemas"]["Id"];
-    };
-    /** @description A Routine has exactly one of cadence and listener. A listener Routine is AnotherMe's app listener; it can only be paused and resumed, and goes away when the Human revokes AnotherMe's access to the app. */
-    Routine: {
-      id: components["schemas"]["Id"];
-      room_id: components["schemas"]["Id"];
-      created_by_actor_id: components["schemas"]["Id"];
-      name: string;
-      instruction: string;
-      /** @description Optional Agent Actor to mention when the Routine fires. */
-      mention_actor_id?: components["schemas"]["Id"];
-      cadence?: components["schemas"]["RoutineCadence"];
-      listener?: components["schemas"]["RoutineListener"];
-      /** @description Optional model or tier override requested when this Routine fires. */
-      model_override?: string;
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
-      precheck_command?: string;
-      last_fire_status?: components["schemas"]["RoutineFireStatus"];
-      last_fire_at?: components["schemas"]["Timestamp"];
-      last_fire_detail?: string;
-      enabled: boolean;
-      next_run_at?: components["schemas"]["Timestamp"];
-      watch_pr?: components["schemas"]["RoutineWatchPrState"];
-      /** Format: int64 */
-      revision: number;
-      created_at: components["schemas"]["Timestamp"];
-      updated_at: components["schemas"]["Timestamp"];
     };
     RoutinePage: {
       items: components["schemas"]["Routine"][];
@@ -20392,6 +21060,12 @@ export interface operations {
       query?: {
         cursor?: components["parameters"]["Cursor"];
         limit?: components["parameters"]["Limit"];
+        /** @description Filter by lifecycle status (active by default; archived and all include only Sponsor-owned archived Helpers). */
+        status?: components["schemas"]["TenantAgentListStatusFilter"];
+        /** @description Optional filter by configured Helper purpose. */
+        purpose?: components["schemas"]["HelperPurpose"];
+        /** @description Optional case-insensitive search substring over Helper name, description, helper_rule, and knowledge source titles. */
+        q?: string;
       };
       header?: never;
       path: {
@@ -20801,6 +21475,444 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentMemoryUndoResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  planHelperIntake: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HelperIntakePlanRequest"];
+      };
+    };
+    responses: {
+      /** @description Structured intake plan. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperIntakePlanResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createOrReuseHelperFromConversation: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HelperFromConversationRequest"];
+      };
+    };
+    responses: {
+      /** @description Existing Helper reused or idempotent replay returned. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperFromConversationResponse"];
+        };
+      };
+      /** @description Helper created from confirmed brief. */
+      201: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperFromConversationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getHelperOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Helper workspace summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperOverview"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  previewTenantAgentArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Authoritative archive impact preview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentArchivePreview"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  archiveTenantAgent: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentArchiveRequest"];
+      };
+    };
+    responses: {
+      /** @description Agent archived or idempotent replay returned. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentArchiveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  restoreTenantAgent: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Agent restored or idempotent replay returned. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRestoreResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  completeHelperGoal: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HelperGoalCompleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Goal Work Item completed; Helper remains active. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperGoalCompleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listHelperKnowledgeSources: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Helper knowledge sources. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperKnowledgeSourceListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createHelperKnowledgeSource: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HelperKnowledgeSourceCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an earlier creation. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperKnowledgeSource"];
+        };
+      };
+      /** @description Knowledge source added. */
+      201: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperKnowledgeSource"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteHelperKnowledgeSource: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        sourceId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Knowledge source removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  previewHelperHandoff: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HelperHandoffPreviewRequest"];
+      };
+    };
+    responses: {
+      /** @description Preview of exact items that would be transferred upon confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperHandoffPreview"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listHelperHandoffs: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Handoff audit history. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperHandoffListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  commitHelperHandoff: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HelperHandoffCommitRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an earlier committed handoff. */
+      200: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperHandoffCommitResponse"];
+        };
+      };
+      /** @description Handoff committed. */
+      201: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HelperHandoffCommitResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -23178,6 +24290,38 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listTenantRoutines: {
+    parameters: {
+      query?: {
+        cursor?: components["parameters"]["Cursor"];
+        limit?: components["parameters"]["Limit"];
+        /** @description Narrows results to Routines in this Room. A Room the caller cannot participate in returns an empty items array. */
+        room_id?: components["schemas"]["Id"];
+        /** @description Filter Routines by enabled state. */
+        enabled?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-scoped Routines accessible to the caller, newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutinePage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   listRoomRoutines: {

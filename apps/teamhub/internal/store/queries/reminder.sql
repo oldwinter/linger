@@ -64,6 +64,74 @@ WHERE room_id=sqlc.arg(room_id)::text
 ORDER BY created_at DESC, id DESC
 LIMIT sqlc.arg(list_limit)::int;
 
+-- name: ListTenantRemindersForHuman :many
+-- Lists Routines across every non-deleted Room in the Tenant where the Human
+-- Account is currently participating, matching ResolveReminderHumanRoomAuthority.
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id=reminder.room_id
+ AND room.tenant_id=reminder.tenant_id
+JOIN actors caller
+  ON caller.tenant_id=room.tenant_id
+ AND caller.account_id=sqlc.arg(account_id)::text
+ AND caller.kind='human'
+JOIN room_members membership
+  ON membership.room_id=room.id
+ AND membership.actor_id=caller.id
+WHERE reminder.tenant_id=sqlc.arg(tenant_id)::text
+  AND room.deleted_at IS NULL
+  AND room_actor_participating(room.id, caller.id)
+  AND (
+    sqlc.narg(room_id)::text IS NULL
+    OR reminder.room_id=sqlc.narg(room_id)::text
+  )
+  AND (
+    sqlc.narg(room_id)::text IS NOT NULL
+    OR (
+      (
+        room.direct_agent_actor_id IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM agent_registrations peer
+          WHERE peer.actor_id=room.direct_agent_actor_id
+            AND peer.tenant_id=room.tenant_id
+            AND peer.status='active'
+        )
+      )
+      AND (
+        reminder.template_agent_actor_id IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM agent_registrations template_agent
+          WHERE template_agent.actor_id=reminder.template_agent_actor_id
+            AND template_agent.tenant_id=reminder.tenant_id
+            AND template_agent.status='active'
+        )
+      )
+      AND (
+        reminder.mention_actor_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1
+          FROM agent_registrations mentioned
+          WHERE mentioned.actor_id=reminder.mention_actor_id
+            AND mentioned.tenant_id=reminder.tenant_id
+            AND mentioned.status<>'active'
+        )
+      )
+    )
+  )
+  AND (
+    sqlc.narg(enabled)::boolean IS NULL
+    OR reminder.enabled=sqlc.narg(enabled)::boolean
+  )
+  AND (
+    sqlc.narg(cursor_created_at)::timestamptz IS NULL
+    OR (reminder.created_at, reminder.id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.narg(cursor_id)::text)
+  )
+ORDER BY reminder.created_at DESC, reminder.id DESC
+LIMIT sqlc.arg(list_limit)::int;
+
 -- name: UpdateRoomReminder :one
 UPDATE room_reminders
 SET name=sqlc.arg(name),
@@ -90,10 +158,34 @@ WHERE id=sqlc.arg(id)::text
   AND tenant_id=sqlc.arg(tenant_id)::text
   AND room_id=sqlc.arg(room_id)::text
   AND revision=sqlc.arg(expected_revision)::bigint
-  AND (NOT sqlc.arg(enabled)::boolean OR template_agent_actor_id IS NULL OR EXISTS (
-      SELECT 1 FROM agent_registrations registration
-      WHERE registration.actor_id=room_reminders.template_agent_actor_id AND registration.status='active'
-  ))
+  AND (
+    NOT sqlc.arg(enabled)::boolean
+    OR (
+      (
+        template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations registration
+          WHERE registration.actor_id=room_reminders.template_agent_actor_id AND registration.status='active'
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM rooms room
+        JOIN agent_registrations registration
+          ON registration.actor_id=room.direct_agent_actor_id
+         AND registration.tenant_id=room.tenant_id
+        WHERE room.id=room_reminders.room_id
+          AND room.direct_agent_actor_id IS NOT NULL
+          AND registration.status<>'active'
+      )
+      AND (
+        sqlc.narg(mention_actor_id)::text IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations registration
+          WHERE registration.actor_id=sqlc.narg(mention_actor_id)::text
+            AND registration.tenant_id=room_reminders.tenant_id
+            AND registration.status<>'active'
+        )
+      )
+    )
+  )
 RETURNING *;
 
 -- name: DeleteRoomReminder :one
@@ -360,6 +452,30 @@ WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
         AND member.tenant_id = reminder.tenant_id
         AND member.actor_id = sqlc.arg(owner_actor_id)::text
   )
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
+  )
 ORDER BY reminder.created_at ASC, reminder.id ASC;
 
 -- name: LockActiveOnceWaitReminder :one
@@ -374,6 +490,30 @@ WHERE reminder.id = sqlc.arg(id)::text
   AND reminder.tenant_id = sqlc.arg(tenant_id)::text
   AND reminder.cadence_kind = 'once_wait'
   AND reminder.enabled
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
+  )
 FOR UPDATE OF reminder;
 
 -- name: FinishOnceWaitReminder :one
@@ -428,6 +568,30 @@ WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
   AND reminder.enabled
   AND reminder.wait_event_source = 'quota_reset'
   AND (sqlc.arg(wait_event_key)::text = '' OR reminder.wait_event_key = sqlc.arg(wait_event_key)::text)
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
+  )
 ORDER BY reminder.next_run_at ASC NULLS LAST, reminder.id ASC
 LIMIT 100;
 
@@ -528,6 +692,30 @@ WHERE id = sqlc.arg(id)::text
         AND room.tenant_id = room_reminders.tenant_id
         AND room.deleted_at IS NULL
         AND room.archived_at IS NULL
+        AND (
+            room.direct_agent_actor_id IS NULL OR EXISTS (
+                SELECT 1 FROM agent_registrations reg
+                WHERE reg.actor_id = room.direct_agent_actor_id
+                  AND reg.tenant_id = room.tenant_id
+                  AND reg.status = 'active'
+            )
+        )
+  )
+  AND (
+      room_reminders.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room_reminders.template_agent_actor_id
+            AND reg.tenant_id = room_reminders.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      room_reminders.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room_reminders.mention_actor_id
+            AND reg.tenant_id = room_reminders.tenant_id
+            AND reg.status <> 'active'
+      )
   )
   AND EXISTS (
       SELECT 1

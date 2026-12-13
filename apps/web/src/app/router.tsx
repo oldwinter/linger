@@ -470,6 +470,11 @@ export function createAppRoutes(
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("routines"),
+          path: "routines",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
           lazy: lazySecondaryRoute("briefing"),
           path: "briefing",
         },
@@ -1060,6 +1065,7 @@ function createSettingsRoute(): RouteObject {
       { loader: openGeneral, path: "ambient-recall" },
       // Legacy settings URL redirects to the top-level Briefing workspace.
       { loader: openBriefing, path: "voice-companion" },
+      { lazy: lazySettingsRoute("labs"), path: "labs" },
       { lazy: lazySettingsRoute("about"), path: "about" },
       { loader: openGeneral, path: "account" },
       { loader: openGeneral, path: "language" },

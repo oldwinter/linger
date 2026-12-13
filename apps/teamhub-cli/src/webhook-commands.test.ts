@@ -265,6 +265,67 @@ describe("webhook CLI commands", () => {
     }
   });
 
+  it("uses LingerX UI branding and handles server-redacted Agent API responses", async () => {
+    expect(WEBHOOK_SECRET_UI_ONLY_HINT).toContain("LingerX UI");
+    expect(WEBHOOK_SECRET_UI_ONLY_HINT).not.toContain("Linger UI");
+
+    const { root, env } = await setupRoom("room");
+    const opaqueHandle = "wh_99887766554433221100ffeeddccbbaa";
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      Response.json(
+        {
+          endpoint: {
+            id: opaqueHandle,
+            tenant_id: "tenant_one",
+            owner_actor_id: "actor_human",
+            name: "Sentry Prod",
+            ingest_path: WEBHOOK_SECRET_UI_ONLY_HINT,
+            adapter: "sentry",
+            secret_epoch: 1,
+            filters: {},
+            rate_limit_per_hour: 200,
+            enabled: true,
+            created_by_actor_id: "actor_agent",
+            created_at: "2026-12-13T00:00:00Z",
+            updated_at: "2026-12-13T00:00:00Z",
+          },
+          secret: WEBHOOK_SECRET_UI_ONLY_HINT,
+        },
+        { status: 201 },
+      ),
+    );
+
+    let jsonOut = "";
+    const code = await runCli(
+      [
+        "webhook",
+        "create",
+        "--name",
+        "Sentry Prod",
+        "--adapter",
+        "sentry",
+        "--json",
+      ],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          jsonOut += chunk;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(code).toBe(0);
+    const parsed = JSON.parse(jsonOut) as {
+      endpoint: { id: string; ingest_path: string };
+      secret: string;
+    };
+    expect(parsed.endpoint.id).toBe(opaqueHandle);
+    expect(parsed.endpoint.ingest_path).toBe(WEBHOOK_SECRET_UI_ONLY_HINT);
+    expect(parsed.secret).toBe(WEBHOOK_SECRET_UI_ONLY_HINT);
+  });
+
   it("supports routine create with --cron, --model, --precheck and routine watch-pr", async () => {
     const { root, env } = await setupRoom("room");
     const calls: Array<{ url: string; body: Record<string, unknown> }> = [];

@@ -6,6 +6,7 @@ require (
 	github.com/flynn/noise v1.1.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/makiuchi-d/gozxing v0.1.1
+	github.com/mattn/go-sqlite3 v1.14.54
 	golang.org/x/crypto v0.57.0
 	modernc.org/sqlite v1.60.1
 	pgregory.net/rapid v1.3.0

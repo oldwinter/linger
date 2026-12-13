@@ -1,6 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ComponentType } from "react";
 
+import { createExperimentalRouteComponent } from "@/features/labs/route";
+
 import {
   teamHubIdentityQueryOptions,
   tenantRoomsQueryOptions,
@@ -30,6 +32,7 @@ export type SecondaryRouteKey =
   | "surprise-room"
   | "agent-can-do"
   | "connected-apps"
+  | "routines"
   | "briefing"
   | "studio"
   | "moments"
@@ -150,16 +153,31 @@ export async function loadSecondaryRoute(
         Component: (await import("@/features/apps/connected-apps-page"))
           .ConnectedAppsPage,
       };
+    case "routines":
+      return {
+        Component: (await import("@/features/routines/routines-page"))
+          .RoutinesPage,
+      };
     case "briefing":
       return {
-        Component: (
-          await import("@/features/voice-companion/voice-companion-page")
-        ).BriefingRoutePage,
+        Component: createExperimentalRouteComponent(
+          "voice-companion-bot-fm",
+          async () => ({
+            Component: (
+              await import("@/features/voice-companion/voice-companion-page")
+            ).BriefingRoutePage,
+          }),
+        ),
       };
     case "studio":
       return {
-        Component: (await import("@/features/live-studio/live-studio-page"))
-          .LiveStudioPage,
+        Component: createExperimentalRouteComponent(
+          "live-studio",
+          async () => ({
+            Component: (await import("@/features/live-studio/live-studio-page"))
+              .LiveStudioPage,
+          }),
+        ),
       };
     case "moments":
       return {

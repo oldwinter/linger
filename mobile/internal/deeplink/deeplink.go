@@ -34,6 +34,8 @@ const (
 	KindBriefing Kind = "briefing"
 	KindRoom     Kind = "room"
 	KindWidget   Kind = "widget"
+	KindHelpers  Kind = "helpers"
+	KindHelper   Kind = "helper"
 )
 
 // Reason classifies why Parse rejected a deep-link URI so callers can surface
@@ -106,6 +108,7 @@ type Link struct {
 	RawURI     string
 	HostID     string
 	RoomID     string
+	HelperID   string
 	DecisionID string
 	BriefingID string
 	WidgetID   string
@@ -380,6 +383,41 @@ func Parse(raw string) (Link, error) {
 			HostID:   hostID,
 		}, nil
 
+	case string(KindHelpers):
+		if len(segments) > 0 {
+			return Link{}, newParseError(ReasonMalformed, "helpers link must not include path segments")
+		}
+		if err := rejectUnknownParams(q, "host_id"); err != nil {
+			return Link{}, err
+		}
+		hostID, err := optionalID(q, "host_id")
+		if err != nil {
+			return Link{}, err
+		}
+		return Link{
+			Kind:   KindHelpers,
+			RawURI: trimmed,
+			HostID: hostID,
+		}, nil
+
+	case string(KindHelper):
+		if len(segments) != 1 || !isValidID(segments[0]) {
+			return Link{}, newParseError(ReasonInvalidID, "missing or invalid helper_id path segment")
+		}
+		if err := rejectUnknownParams(q, "host_id"); err != nil {
+			return Link{}, err
+		}
+		hostID, err := optionalID(q, "host_id")
+		if err != nil {
+			return Link{}, err
+		}
+		return Link{
+			Kind:     KindHelper,
+			RawURI:   trimmed,
+			HelperID: segments[0],
+			HostID:   hostID,
+		}, nil
+
 	default:
 		return Link{}, newParseError(ReasonUnknownRoute, "unsupported deep-link route")
 	}
@@ -524,6 +562,32 @@ func BuildWidgetURI(widgetID, roomID, hostID string) string {
 	if id := strings.TrimSpace(roomID); isValidID(id) {
 		q.Set("room_id", id)
 	}
+	if id := strings.TrimSpace(hostID); isValidID(id) {
+		q.Set("host_id", id)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// BuildHelpersURI builds a canonical lingerx://helpers deep link.
+func BuildHelpersURI(hostID string) string {
+	u := url.URL{Scheme: "lingerx", Host: string(KindHelpers)}
+	q := url.Values{}
+	if id := strings.TrimSpace(hostID); isValidID(id) {
+		q.Set("host_id", id)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// BuildHelperURI builds a canonical lingerx://helper/<helperID> deep link, or "" if helperID is invalid.
+func BuildHelperURI(helperID, hostID string) string {
+	helperID = strings.TrimSpace(helperID)
+	if !isValidID(helperID) {
+		return ""
+	}
+	u := url.URL{Scheme: "lingerx", Host: string(KindHelper), Path: "/" + helperID}
+	q := url.Values{}
 	if id := strings.TrimSpace(hostID); isValidID(id) {
 		q.Set("host_id", id)
 	}

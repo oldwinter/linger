@@ -79,6 +79,9 @@ func (d *Daemon) handleSystemTelemetryCommand(ctx context.Context, stream transp
 	commandCtx, cancel := context.WithDeadline(ctx, expiresAt)
 	defer cancel()
 
+	if d.localAiControl != nil {
+		d.localAiControl.NoteTelemetryDemand()
+	}
 	snapshot, err := d.systemTelemetry.Sample(commandCtx)
 	if err != nil {
 		slog.Warn("system_telemetry.sample_failed", "error", err)

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sdepth_more_labs_title">实验性功能</string>
+    <string name="sdepth_more_labs_sub">按需开启探索预览与诊断工具</string>
+    <string name="labs_title">实验性功能</string>
+    <string name="labs_subtitle">按需开启探索预览与诊断工具</string>
+    <string name="labs_intro">抢先体验尚未打磨成熟的新特性。所有开关默认关闭且即时生效，关闭不会删除任何已保存的数据。</string>
+    <string name="labs_simple_mode_notice">当前处于极简模式：聊天与菜单中的实验入口将保持隐藏，切换到专家模式后才会显示。</string>
+    <string name="labs_disable_all">全部关闭</string>
+    <string name="labs_disabled_one_toast">已关闭 1 项实验性功能。</string>
+    <string name="labs_disabled_all_toast">已关闭 %1$d 项实验性功能。</string>
+    <string name="labs_undo">撤销</string>
+    <string name="labs_section_previews">探索中的体验</string>
+    <string name="labs_section_diagnostics">内部诊断工具</string>
+    <string name="labs_feature_tear_off_title">通勤简报撕页与悬浮卡片</string>
+    <string name="labs_feature_tear_off_desc">在消息菜单中撕下通勤简报，并在「更多」中显示悬浮卡片墙；关闭不会删除已有卡片。</string>
+    <string name="labs_feature_local_jury_title">脑洞陪审团（/jury）</string>
+    <string name="labs_feature_local_jury_desc">在聊天中输入 /jury 发起本地多角色表决；关闭后历史裁决卡仍可正常阅读。</string>
+    <string name="labs_feature_briefing_title">通勤每日早报</string>
+    <string name="labs_feature_briefing_desc">在「更多」中显示每日早报语音伴侣入口。</string>
+    <string name="labs_feature_instant_replay_title">刚才那一下（重连诊断复演）</string>
+    <string name="labs_feature_instant_replay_desc">在群聊中录制并导出断网重连去重观测记录，用于排查投递异常。</string>
+</resources>

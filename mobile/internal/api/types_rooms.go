@@ -19,22 +19,23 @@ type LatestMessageSummary struct {
 
 // Room represents a Room detail record from GET/POST/PATCH /v0/rooms/:roomId.
 type Room struct {
-	ID               string     `json:"id"`
-	TenantID         string     `json:"tenant_id"`
-	Kind             string     `json:"kind"` // "group" | "direct" | "thread" | "work"
-	Name             string     `json:"name"`
-	Description      *string    `json:"description,omitempty"`
-	CreatedBy        ActorRef   `json:"created_by"`
-	DirectPeer       *ActorRef  `json:"direct_peer,omitempty"`
-	DirectPeerActive *bool      `json:"direct_peer_active,omitempty"`
-	ParentRoomID     *string    `json:"parent_room_id,omitempty"`
-	RootMessageID    *string    `json:"root_message_id,omitempty"`
-	SideChatOfRoomID *string    `json:"side_chat_of_room_id,omitempty"`
-	Participation    *string    `json:"participation,omitempty"`
-	SnapshotRoomSeq  *int64     `json:"snapshot_room_seq,omitempty"`
-	ArchivedAt       *time.Time `json:"archived_at,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	ID                 string     `json:"id"`
+	TenantID           string     `json:"tenant_id"`
+	Kind               string     `json:"kind"` // "group" | "direct" | "thread" | "work"
+	Name               string     `json:"name"`
+	Description        *string    `json:"description,omitempty"`
+	CreatedBy          ActorRef   `json:"created_by"`
+	DirectPeer         *ActorRef  `json:"direct_peer,omitempty"`
+	DirectPeerActive   *bool      `json:"direct_peer_active,omitempty"`
+	DirectPeerArchived *bool      `json:"direct_peer_archived,omitempty"`
+	ParentRoomID       *string    `json:"parent_room_id,omitempty"`
+	RootMessageID      *string    `json:"root_message_id,omitempty"`
+	SideChatOfRoomID   *string    `json:"side_chat_of_room_id,omitempty"`
+	Participation      *string    `json:"participation,omitempty"`
+	SnapshotRoomSeq    *int64     `json:"snapshot_room_seq,omitempty"`
+	ArchivedAt         *time.Time `json:"archived_at,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 // RoomListItem is returned by GET /v0/tenants/:tenantId/rooms.
@@ -47,6 +48,7 @@ type RoomListItem struct {
 	CreatedBy          ActorRef              `json:"created_by"`
 	DirectPeer         *ActorRef             `json:"direct_peer,omitempty"`
 	DirectPeerActive   *bool                 `json:"direct_peer_active,omitempty"`
+	DirectPeerArchived *bool                 `json:"direct_peer_archived,omitempty"`
 	ParentRoomID       *string               `json:"parent_room_id,omitempty"`
 	RootMessageID      *string               `json:"root_message_id,omitempty"`
 	SideChatOfRoomID   *string               `json:"side_chat_of_room_id,omitempty"`

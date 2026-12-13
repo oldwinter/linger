@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,10 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/livekit/protocol/livekit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestLiveKitPublisherDepartureReleasesSessionAfterGrace(t *testing.T) {
@@ -57,15 +56,15 @@ func TestLiveKitPublisherDepartureReleasesSessionAfterGrace(t *testing.T) {
 							t.Error(err)
 						}
 					}
-					participants := &livekit.ListParticipantsResponse{}
+					var participants []map[string]any
 					if publisherPresent.Load() {
-						participants.Participants = []*livekit.ParticipantInfo{{Identity: "publisher", State: livekit.ParticipantInfo_ACTIVE}}
+						participants = []map[string]any{{"identity": "publisher", "state": "ACTIVE"}}
 					}
-					encoded, err := proto.Marshal(participants)
+					encoded, err := json.Marshal(map[string]any{"participants": participants})
 					if err != nil {
 						t.Error(err)
 					}
-					response.Header().Set("Content-Type", "application/protobuf")
+					response.Header().Set("Content-Type", "application/json")
 					_, _ = response.Write(encoded)
 					return
 				}
@@ -75,7 +74,7 @@ func TestLiveKitPublisherDepartureReleasesSessionAfterGrace(t *testing.T) {
 				if strings.HasSuffix(request.URL.Path, "/DeleteRoom") {
 					deleted.Store(true)
 				}
-				response.Header().Set("Content-Type", "application/protobuf")
+				response.Header().Set("Content-Type", "application/json")
 				response.WriteHeader(http.StatusOK)
 			}))
 			defer server.Close()

@@ -382,4 +382,94 @@ describe("Agent identity HTTP resolver", () => {
       );
     },
   );
+
+  it("parses optional Helper purpose, guideline, and attached knowledge sources", async () => {
+    const resolver = createAgentIdentityHttpResolver({
+      baseUrl: "https://teamhub.example.test",
+      serviceToken: "service-token",
+      fetch: vi.fn(async () =>
+        Response.json({
+          agent_id: "agent_helper_1",
+          agent_type: "general",
+          actor: {
+            id: "actor_helper_1",
+            kind: "agent",
+            display_name: "Handbook QA",
+          },
+          sponsor,
+          helper_purpose: "on_demand_qa",
+          helper_rule: "Cite attached references only.",
+          knowledge_sources: [
+            {
+              id: "aks_1",
+              source_kind: "note",
+              title: "Onboarding checklist",
+              provenance_label: "From Launch Helper",
+              excerpt: "Verify team access on day one.",
+            },
+            {
+              id: "aks_2",
+              source_kind: "document",
+              title: "Team Handbook",
+              document_id: "doc_1",
+            },
+          ],
+        }),
+      ),
+    });
+
+    await expect(resolver.resolveIdentity("agent_helper_1")).resolves.toEqual({
+      actorId: "actor_helper_1",
+      agentType: "general",
+      sponsor: {
+        actorId: "actor_sponsor",
+        displayName: "Human Sponsor",
+      },
+      helperPurpose: "on_demand_qa",
+      helperRule: "Cite attached references only.",
+      knowledgeSources: [
+        {
+          id: "aks_1",
+          sourceKind: "note",
+          title: "Onboarding checklist",
+          provenanceLabel: "From Launch Helper",
+          excerpt: "Verify team access on day one.",
+        },
+        {
+          id: "aks_2",
+          sourceKind: "document",
+          title: "Team Handbook",
+          documentId: "doc_1",
+        },
+      ],
+    });
+  });
+
+  it("rejects invalid helper_purpose values in identity payloads", async () => {
+    const resolver = createAgentIdentityHttpResolver({
+      baseUrl: "https://teamhub.example.test",
+      serviceToken: "service-token",
+      fetch: vi.fn(async () =>
+        Response.json({
+          agent_id: "agent_helper_bad",
+          agent_type: "general",
+          actor: {
+            id: "actor_helper_bad",
+            kind: "agent",
+            display_name: "Bad Helper",
+          },
+          sponsor,
+          helper_purpose: "unknown_mode",
+        }),
+      ),
+    });
+
+    await expect(
+      resolver.resolveIdentity("agent_helper_bad"),
+    ).rejects.toMatchObject({
+      name: "AgentIdentityHttpError",
+      kind: "permanent",
+      status: 200,
+    });
+  });
 });
