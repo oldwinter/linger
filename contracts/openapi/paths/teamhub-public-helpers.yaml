@@ -1,0 +1,413 @@
+helperOverview:
+  get:
+    tags: [Agents]
+    operationId: getHelperOverview
+    summary: Read a Sponsor-owned Helper's workspace summary, goals, pending decisions, routines, knowledge sources, and recent handoffs.
+    description: >-
+      Returns the authoritative Helper overview for either an active or archived Sponsor-owned
+      General Agent. Archived Helpers are served read-only. Cross-Tenant or revoked Agents answer
+      404; non-Sponsor callers in the same Tenant answer 403 AGENT_SPONSOR_REQUIRED.
+    responses:
+      "200":
+        description: Helper workspace summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperOverview"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentArchivePreview:
+  get:
+    tags: [Agents]
+    operationId: previewTenantAgentArchive
+    summary: Preview the impact of archiving one Sponsor-owned Agent without mutating state.
+    description: >-
+      Reports live runs, pending decisions, unfinished Work Items, Routines that will be paused,
+      and shared Rooms that remain unaffected. Another Me and revoked Agents return 409
+      AGENT_ARCHIVE_UNAVAILABLE.
+    responses:
+      "200":
+        description: Authoritative archive impact preview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/AgentArchivePreview"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+agentArchive:
+  post:
+    tags: [Agents]
+    operationId: archiveTenantAgent
+    summary: Archive one Sponsor-owned Agent reversibly without deleting its Direct Room or disrupting shared Rooms.
+    description: >-
+      Transitions the Agent to archived under optimistic concurrency and transactional blocker
+      checks. Pauses Direct Room and template Routines, clears undelivered proactive wakes, suspends
+      Execution Contexts, and excludes the Agent from default lists, @mentions, new dispatches,
+      scheduled/event wakes, and late runtime callbacks while preserving read-only history and
+      search.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/AgentArchiveRequest"
+    responses:
+      "200":
+        description: Agent archived or idempotent replay returned.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/AgentArchiveResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+agentRestore:
+  post:
+    tags: [Agents]
+    operationId: restoreTenantAgent
+    summary: Restore an archived Sponsor-owned Agent to active without replaying missed work or re-enabling paused Routines.
+    description: >-
+      Transitions an archived Agent back to active under optimistic concurrency. Previously paused
+      Routines stay disabled until explicitly enabled by the Human, and missed wakes or schedule
+      slots while archived are never backfilled.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/AgentRestoreRequest"
+    responses:
+      "200":
+        description: Agent restored or idempotent replay returned.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/AgentRestoreResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+helperGoalComplete:
+  post:
+    tags: [Agents, Work Items]
+    operationId: completeHelperGoal
+    summary: Complete one goal Work Item for a Sponsor-owned Helper without deleting or archiving the Helper.
+    description: >-
+      Runs the Work Item Close Guard to transition the goal Work Item to resolved (completed).
+      Completing a goal never archives or deletes the Helper and never cleans up isolated
+      execution workspaces. Returns active on_demand_qa Helpers as optional handoff suggestions.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/HelperGoalCompleteRequest"
+    responses:
+      "200":
+        description: Goal Work Item completed; Helper remains active.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperGoalCompleteResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+helperKnowledgeSources:
+  get:
+    tags: [Agents]
+    operationId: listHelperKnowledgeSources
+    summary: List curated notes, attached Documents, and Personal Wiki pages for one Sponsor-owned Helper.
+    responses:
+      "200":
+        description: Helper knowledge sources.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperKnowledgeSourceListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Agents]
+    operationId: createHelperKnowledgeSource
+    summary: Add a curated note, Sponsor-readable Document, or explicit Personal Wiki page to an active Helper.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/HelperKnowledgeSourceCreateRequest"
+    responses:
+      "201":
+        description: Knowledge source added.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperKnowledgeSource"
+      "200":
+        description: Idempotent replay of an earlier creation.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperKnowledgeSource"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+helperKnowledgeSourceItem:
+  delete:
+    tags: [Agents]
+    operationId: deleteHelperKnowledgeSource
+    summary: Remove one knowledge source from an active Sponsor-owned Helper.
+    responses:
+      "204":
+        description: Knowledge source removed.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+helperHandoffPreview:
+  post:
+    tags: [Agents]
+    operationId: previewHelperHandoff
+    summary: Preview selective takeaways to hand off to an existing Helper or reuse for a new Helper.
+    description: >-
+      Works for both active and archived source Helpers owned by the Sponsor. Returns curated
+      non-secret candidates and a deterministic payload_sha256 confirmation digest. Never copies raw
+      chat transcripts, credentials, or routines.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/HelperHandoffPreviewRequest"
+    responses:
+      "200":
+        description: Preview of exact items that would be transferred upon confirmation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperHandoffPreview"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+helperHandoffs:
+  get:
+    tags: [Agents]
+    operationId: listHelperHandoffs
+    summary: List traceable outgoing and incoming selective handoffs for one Sponsor-owned Helper.
+    responses:
+      "200":
+        description: Handoff audit history.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperHandoffListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Agents]
+    operationId: commitHelperHandoff
+    summary: Commit a preview-confirmed selective handoff to an existing Helper or create a new Helper reusing those takeaways.
+    description: >-
+      Requires confirmed_payload_sha256 matching the server hash of the confirmed items and an
+      Idempotency-Key. Preserves source Helper state untouched, enforces Tenant and Sponsor
+      isolation, and records a traceable handoff audit entry.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/HelperHandoffCommitRequest"
+    responses:
+      "201":
+        description: Handoff committed.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperHandoffCommitResponse"
+      "200":
+        description: Idempotent replay of an earlier committed handoff.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperHandoffCommitResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+helperIntakePlan:
+  post:
+    tags: [Agents]
+    operationId: planHelperIntake
+    summary: Plan a new Helper or find reusable active Helpers for a user intent or selected conversation messages.
+    description: >-
+      Read-only planning endpoint. Returns structured purpose options, matching active Helpers owned
+      by the caller for reuse, and validated excerpts for any explicitly selected Room messages
+      the caller is authorized to read.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/HelperIntakePlanRequest"
+    responses:
+      "200":
+        description: Structured intake plan.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperIntakePlanResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+helperFromConversation:
+  post:
+    tags: [Agents]
+    operationId: createOrReuseHelperFromConversation
+    summary: Create a new Helper or reuse an existing active Helper from a confirmed brief or selected conversation messages.
+    description: >-
+      Requires confirmed=true and an Idempotency-Key. Validates caller read authority over every
+      referenced source message, never copies unselected history, never auto-enables Routines, and
+      never grants external app access automatically.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/helpers.yaml#/components/schemas/HelperFromConversationRequest"
+    responses:
+      "201":
+        description: Helper created from confirmed brief.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperFromConversationResponse"
+      "200":
+        description: Existing Helper reused or idempotent replay returned.
+        headers:
+          Idempotent-Replay:
+            $ref: "../components/common.yaml#/components/headers/IdempotentReplay"
+        content:
+          application/json:
+            schema:
+              $ref: "../components/helpers.yaml#/components/schemas/HelperFromConversationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
