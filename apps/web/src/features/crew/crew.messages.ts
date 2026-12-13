@@ -70,7 +70,7 @@ export const crewMessages = defineMessages("crew", {
   templateExpertPanelDesc:
     "Agree on who coordinates, who researches, and who wraps up—while quick questions still go to one helper.",
   templateLifeAssistantDesc:
-    "Group concrete everyday routines and errands under one calm starting point without sharing private files or turning on reminders.",
+    "Group concrete everyday tasks and errands under one calm starting point without sharing private files or turning on reminders.",
   templateLifeWheelDesc:
     "Look at your broader rhythm across 8 life areas and pick only the ones you care about right now—combinable with any other view.",
   templateMixedHint:
@@ -233,7 +233,7 @@ export const crewMessages = defineMessages("crew", {
   guaranteePermissionsUnchanged:
     "App permissions and access boundaries stay unchanged",
   guaranteeRoutinesUnchanged:
-    "No routines or reminders are created or turned on",
+    "No automations or reminders are created or turned on",
   guaranteeActiveTasksUnchanged:
     "Active tasks keep their current helper and plan",
   guaranteeSingleHelperPreserved:
@@ -310,7 +310,7 @@ export const crewMessages = defineMessages("crew", {
   confirmGuarantee:
     "Affects future requests only. Past chats, file permissions, active tasks, and existing reminders stay untouched. Nothing is sent or shared.",
   confirmSeparateFlowsNote:
-    "Archiving a helper, creating a new helper, or editing routines always uses its own separate confirmation.",
+    "Archiving a helper, creating a new helper, or editing automations always uses its own separate confirmation.",
   backToEdit: "Back to edit",
   backToOverview: "Back to crew",
   applyAction: "Apply changes",
@@ -375,7 +375,7 @@ export const crewMessages = defineMessages("crew", {
   // Cold start (new user single follow-up question)
   coldStartTitle: "What is one thing you would like to take off your plate?",
   coldStartDescription:
-    "There is not enough activity yet to suggest changes from history. Tell Another Me one routine or goal you want help with.",
+    "There is not enough activity yet to suggest changes from history. Tell Another Me one recurring habit or goal you want help with.",
   coldStartInputLabel: "One thing you want help organizing",
   coldStartInputPlaceholder:
     "For example: weekly newsletter, trip notes, or weekend plans…",
