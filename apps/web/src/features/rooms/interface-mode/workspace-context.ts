@@ -1,10 +1,25 @@
-import { createContext, useContext, type ComponentType } from "react";
+import {
+  createContext,
+  useContext,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import type { useInterfacePreferences } from "./use-interface-preferences";
+
+export interface CrewOrganizerOpenIntent {
+  readonly entry: "manual" | "proactive";
+  readonly initialStep?: "preview" | "review";
+  readonly revisionId?: string;
+  readonly suggestionId?: string;
+}
 
 type Workspace = ReturnType<typeof useInterfacePreferences> & {
   ComposerTools: ComponentType<{ attach: () => void }>;
   Invitation: ComponentType<{ busy: boolean }>;
+  anotherMeRoomId?: string;
+  openCrewOrganizer?: (intent?: CrewOrganizerOpenIntent) => void;
+  renderCrewProactiveCard?: (busy: boolean) => ReactNode;
   rooms: TeamHubRoomListItem[];
   pending: number;
   busy: boolean;

@@ -10,6 +10,7 @@ import { useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { QuietRemindersControl } from "@/features/rooms/another-me-quiet-control";
+import { CrewMyRulesSection } from "@/features/crew/crew-my-rules-section";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 
 import { Button } from "@/components/ui/button";
@@ -101,6 +102,12 @@ export function MyRulesPage() {
             variant="settings"
           />
         </section>
+      ) : null}
+      {identity.data ? (
+        <CrewMyRulesSection
+          accountId={identity.data.account.id}
+          tenantId={tenantId}
+        />
       ) : null}
       {rules.isPending ? (
         <div

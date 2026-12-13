@@ -39,6 +39,7 @@ import {
   type TestTenantAgent,
 } from "./teamhub-seed";
 import { installLocalAiTestSeedRoutes } from "./teamhub-test-companion-health";
+import { installAnotherMeCrewSeedRoutes } from "./teamhub-test-crew";
 import { teamHubErrorResponse, TeamHubTestServer } from "./teamhub-test-server";
 import { installUsageTelemetrySeedRoutes } from "./teamhub-usage-summary-fixture";
 import { installWikiProposalSeedRoutes } from "./teamhub-test-wiki-proposals";
@@ -65,6 +66,7 @@ export function createTestTeamHubRuntime(
 ): TestTeamHubRuntime {
   const server = new TeamHubTestServer();
   installSeedRoutes(server, seed);
+  installAnotherMeCrewSeedRoutes(server, seed);
   installUsageTelemetrySeedRoutes(server);
   installWikiProposalSeedRoutes(server);
   const client = createHttpTeamHubClient({
@@ -1607,14 +1609,6 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         };
       },
     )
-    .on("GET", "/v0/tenants/{tenantId}/another-me", () => {
-      const agent = seed.tenantAgents.find(
-        (candidate) => candidate.agent_type === "anotherme",
-      );
-      return agent
-        ? { agent_actor_id: agent.actor.id, room_id: "room-another-me" }
-        : {};
-    })
     .on("GET", "/v0/tenants/{tenantId}/system-model-routes", () => {
       const agent = seed.tenantAgents.find(
         (candidate) => candidate.agent_type === "anotherme",

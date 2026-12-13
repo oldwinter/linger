@@ -211,6 +211,7 @@ import type { AgentComputerIdentity } from "./agent-computer-identity";
 import { LayoutLauncher } from "./living-ui/launcher";
 import { useAgentLayout } from "./living-ui/use-agent-layout";
 import { ArchivedRoomsSection } from "./archived-rooms-section";
+import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { groupDirectRoomsByPurpose } from "@/features/helpers/profile";
 import {
   HelperPurposeSidebarGroups,
@@ -388,6 +389,7 @@ export function RoomSecondaryNavigation({
     : undefined;
   const [createLocalAgentOpen, setCreateLocalAgentOpen] = useState(false);
   const [filterSortMenuOpen, setFilterSortMenuOpen] = useState(false);
+  const interfaceMode = useInterfaceMode();
   const [filterMode, setFilterModeState] = useState<RoomFilterMode>(() =>
     readRoomFilterMode(accountId),
   );
@@ -1488,6 +1490,16 @@ export function RoomSecondaryNavigation({
                       setSectionDialogIntent({ mode: "create" })
                     }
                     onOpenChange={setFilterSortMenuOpen}
+                    onOrganizeCrew={
+                      interfaceMode?.openCrewOrganizer
+                        ? () => {
+                            interfaceMode.openCrewOrganizer?.({
+                              entry: "manual",
+                            });
+                            onCloseMobile();
+                          }
+                        : undefined
+                    }
                     open={filterSortMenuOpen}
                     sortMode={organization.sortMode}
                   />

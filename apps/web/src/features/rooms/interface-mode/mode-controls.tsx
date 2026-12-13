@@ -13,6 +13,7 @@ import { useNavigate } from "react-router";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { crewEntryMessages as crewEntry } from "@/features/crew/crew-entry.messages";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -100,6 +101,16 @@ export function RecentChats({
             icon: <Icon icon={Search01Icon} size={15} />,
             onSelect: onSearch,
           },
+          ...(mode?.openCrewOrganizer
+            ? [
+                {
+                  id: "action:organize-crew",
+                  label: t(crewEntry.organizeMyCrew),
+                  icon: <Icon icon={SparklesIcon} size={15} />,
+                  onSelect: () => mode.openCrewOrganizer?.({ entry: "manual" }),
+                },
+              ]
+            : []),
           ...recent,
           ...(mode?.openArchivedHelpers && archivedCount > 0
             ? [
@@ -239,6 +250,14 @@ export function ModeCommands({
       label: t(mode.simple ? m.expert : m.simple),
       onSelect: () => mode.choose(mode.simple ? "expert" : "simple"),
     },
+    ...(mode.openCrewOrganizer
+      ? [
+          {
+            label: t(crewEntry.organizeMyCrew),
+            onSelect: () => mode.openCrewOrganizer?.({ entry: "manual" }),
+          },
+        ]
+      : []),
     ...(onboarding
       ? [
           {
