@@ -42,6 +42,7 @@ import { useRoomActivity } from "@/features/rooms/use-room-activity";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useTranslation } from "@/i18n/use-translation";
 
+import { formatAiTuneChipLabel } from "./ai-tuner-labels";
 import {
   classifyWmoWeatherCode,
   computeSolarPhase,
@@ -356,10 +357,41 @@ export function WorldRadioPage({
   }, [embedded, navigate, postcardOpen, tenantId]);
 
   const resolvedTheme = resolveWorldRadioGlobeTheme(radio.globeTheme, appTheme);
-  const nowDate = useMemo(() => new Date(nowMs), [nowMs]);
+  const minuteBucket = Math.floor(nowMs / 60_000);
+  const minuteDate = useMemo(
+    () => new Date(minuteBucket * 60_000),
+    [minuteBucket],
+  );
+  const hasTimeFilter =
+    (radio.aiTuneFilter.localHourMin !== undefined &&
+      radio.aiTuneFilter.localHourMax !== undefined) ||
+    Boolean(radio.aiTuneFilter.solarPhase);
+  const filterMinuteBucket = hasTimeFilter ? minuteBucket : 0;
   const visibleStations = useMemo(
-    () => filterWorldRadioStations(radio, nowDate),
-    [nowDate, radio],
+    () =>
+      filterWorldRadioStations(
+        {
+          stations: radio.stations,
+          daemonBridgeAvailable: radio.daemonBridgeAvailable,
+          countryLock: radio.countryLock,
+          languageFilterMode: radio.languageFilterMode,
+          skipKnownLanguages: radio.skipKnownLanguages,
+          learnLanguages: radio.learnLanguages,
+          aiTuneFilter: radio.aiTuneFilter,
+        },
+        hasTimeFilter ? new Date(filterMinuteBucket * 60_000) : undefined,
+      ),
+    [
+      filterMinuteBucket,
+      hasTimeFilter,
+      radio.aiTuneFilter,
+      radio.countryLock,
+      radio.daemonBridgeAvailable,
+      radio.languageFilterMode,
+      radio.learnLanguages,
+      radio.skipKnownLanguages,
+      radio.stations,
+    ],
   );
 
   const station = radio.currentStation;
@@ -370,9 +402,11 @@ export function WorldRadioPage({
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
-  const localClock = station ? estimateLocalTime(station.lon, nowDate) : null;
+  const localClock = station
+    ? estimateLocalTime(station.lon, minuteDate)
+    : null;
   const solarPhase = station
-    ? computeSolarPhase(station.lat, station.lon, nowDate)
+    ? computeSolarPhase(station.lat, station.lon, minuteDate)
     : "day";
   const weather = station ? radio.weatherByStationId[station.id] : undefined;
   const weatherLabel = weather
@@ -803,20 +837,23 @@ export function WorldRadioPage({
 
             {radio.aiTuneChips.length > 0 ? (
               <div className="wr-chip-row" data-testid="world-radio-ai-chips">
-                {radio.aiTuneChips.map((chip) => (
-                  <button
-                    aria-label={t(m.aiTuneRemoveChip, { label: chip.label })}
-                    className="wr-chip"
-                    data-active="true"
-                    data-voice-risk="never"
-                    key={chip.id}
-                    onClick={() => removeWorldRadioAiChip(chip)}
-                    type="button"
-                  >
-                    <span>{chip.label}</span>
-                    <Icon icon={Cancel01Icon} size={10} />
-                  </button>
-                ))}
+                {radio.aiTuneChips.map((chip) => {
+                  const chipLabel = formatAiTuneChipLabel(chip, language);
+                  return (
+                    <button
+                      aria-label={t(m.aiTuneRemoveChip, { label: chipLabel })}
+                      className="wr-chip"
+                      data-active="true"
+                      data-voice-risk="never"
+                      key={chip.id}
+                      onClick={() => removeWorldRadioAiChip(chip)}
+                      type="button"
+                    >
+                      <span>{chipLabel}</span>
+                      <Icon icon={Cancel01Icon} size={10} />
+                    </button>
+                  );
+                })}
                 <button
                   aria-label={t(m.aiTuneClear)}
                   className="wr-chip"
@@ -860,12 +897,14 @@ export function WorldRadioPage({
             role="slider"
             tabIndex={0}
           >
-            <span className="wr-vernier-readout">
-              {formatLongitudeReadout(dialLon)}
-            </span>
-            <span aria-hidden="true" className="wr-vernier-band">
-              SW &middot; 180&deg;W &mdash; 0&deg; &mdash; 180&deg;E
-            </span>
+            <div className="wr-vernier-head">
+              <span className="wr-vernier-readout">
+                {formatLongitudeReadout(dialLon)}
+              </span>
+              <span aria-hidden="true" className="wr-vernier-band">
+                SW &middot; 180&deg;W &mdash; 0&deg; &mdash; 180&deg;E
+              </span>
+            </div>
             <div aria-hidden="true" className="wr-vernier-track">
               {VERNIER_TICKS.map((idx) => (
                 <span
@@ -877,12 +916,12 @@ export function WorldRadioPage({
                   key={idx}
                 />
               ))}
+              <span
+                aria-hidden="true"
+                className="wr-vernier-needle"
+                style={{ left: `${needlePct}%` }}
+              />
             </div>
-            <span
-              aria-hidden="true"
-              className="wr-vernier-needle"
-              style={{ left: `${needlePct}%` }}
-            />
           </div>
 
           {/* Editorial Masthead + Controls */}
@@ -1035,7 +1074,7 @@ export function WorldRadioPage({
 
               <button
                 aria-label={t(m.roamNext)}
-                className="wr-hud-btn"
+                className="wr-hud-btn wr-dock-roam-btn"
                 data-testid="world-radio-roam-next"
                 onClick={() =>
                   void roamNextWorldRadioStation({ playStatic: true })
@@ -1052,10 +1091,11 @@ export function WorldRadioPage({
                     isFavorite ? t(m.favoriteRemove) : t(m.favoriteAdd)
                   }
                   aria-pressed={isFavorite}
-                  className="wr-hud-btn"
+                  className="wr-hud-btn wr-dock-icon-btn"
                   data-active={isFavorite}
                   data-voice-risk={isFavorite ? "never" : undefined}
                   onClick={() => toggleWorldRadioFavorite(station)}
+                  title={isFavorite ? t(m.favoriteRemove) : t(m.favoriteAdd)}
                   type="button"
                 >
                   <Icon icon={FavouriteIcon} size={14} />
@@ -1065,8 +1105,9 @@ export function WorldRadioPage({
               <button
                 aria-label={radio.muted ? t(m.unmuteAudio) : t(m.muteAudio)}
                 aria-pressed={radio.muted}
-                className="wr-hud-btn"
+                className="wr-hud-btn wr-dock-icon-btn"
                 onClick={() => setWorldRadioMuted(!radio.muted)}
+                title={radio.muted ? t(m.unmuteAudio) : t(m.muteAudio)}
                 type="button"
               >
                 <Icon
@@ -1076,26 +1117,30 @@ export function WorldRadioPage({
               </button>
 
               <div
-                className="wr-segmented"
-                role="radiogroup"
                 aria-label={t(m.sourceLabel)}
+                className="wr-segmented wr-dock-source-switch"
+                role="radiogroup"
               >
                 <button
                   aria-checked={radio.sourceMode === "world-radio"}
+                  aria-label={t(m.sourceWorldRadio)}
                   className="wr-segmented-btn"
                   data-active={radio.sourceMode === "world-radio"}
                   onClick={() => void setWorldRadioSourceMode("world-radio")}
                   role="radio"
+                  title={t(m.sourceWorldRadio)}
                   type="button"
                 >
                   <Icon icon={Globe02Icon} size={12} />
                 </button>
                 <button
                   aria-checked={radio.sourceMode === "local-ambient"}
+                  aria-label={t(m.sourceLocalAmbient)}
                   className="wr-segmented-btn"
                   data-active={radio.sourceMode === "local-ambient"}
                   onClick={() => void setWorldRadioSourceMode("local-ambient")}
                   role="radio"
+                  title={t(m.sourceLocalAmbient)}
                   type="button"
                 >
                   <Icon icon={HeadphonesIcon} size={12} />

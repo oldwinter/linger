@@ -871,10 +871,12 @@
   color: var(--wr-muted);
 }
 
-/* Horizontal Hairline Analog Shortwave Tuning Dial (40px tall) */
+/* Horizontal Hairline Analog Shortwave Tuning Dial (layered header + scale track) */
 .wr-vernier-wrap {
   position: relative;
-  height: 40px;
+  display: flex;
+  flex-direction: column;
+  height: 46px;
   border-radius: 7px;
   border: 1px solid var(--wr-border);
   background: var(--wr-subtle-surface);
@@ -884,14 +886,26 @@
   touch-action: none;
 }
 
+.wr-vernier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 4px 10px 2px;
+  line-height: 1.2;
+  pointer-events: none;
+}
+
 .wr-vernier-track {
   position: relative;
+  flex: 1;
+  min-height: 22px;
   width: 100%;
-  height: 100%;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  padding: 0 12px 4px;
+  padding: 6px 12px 4px;
 }
 
 .wr-vernier-tick {
@@ -911,7 +925,7 @@
 
 .wr-vernier-needle {
   position: absolute;
-  top: 0;
+  top: 2px;
   bottom: 0;
   width: 1.5px;
   background: var(--wr-accent);
@@ -933,28 +947,22 @@
 }
 
 .wr-vernier-readout {
-  position: absolute;
-  top: 4px;
-  left: 10px;
   font-family: var(--app-font-mono);
   font-size: 9.5px;
   letter-spacing: 0.06em;
   color: var(--wr-muted);
   font-variant-numeric: tabular-nums;
-  pointer-events: none;
+  white-space: nowrap;
 }
 
 .wr-vernier-band {
-  position: absolute;
-  top: 4px;
-  right: 10px;
   font-family: var(--app-font-mono);
   font-size: 9px;
   letter-spacing: 0.08em;
   color: var(--wr-muted);
   opacity: 0.62;
   font-variant-numeric: tabular-nums;
-  pointer-events: none;
+  white-space: nowrap;
 }
 
 /* Editorial Masthead & Tactile Controls Row */
@@ -1151,6 +1159,15 @@
   resize: vertical;
 }
 
+/* Below the md breakpoint, the shell mobile header already renders the compact
+ * Local Lock control; suppress the desktop frame bar on World Radio to avoid
+ * duplicate Local Lock rows on narrow viewports (e.g. 390x844). */
+@media (max-width: 767.98px) {
+  .app-work-surface:has(.wr-stage) > .desktop-frame-bar {
+    display: none;
+  }
+}
+
 /* ---------------------------------------------------------------------------
  * Mobile Viewport Rhythm (<= 640px) — zero horizontal overflow, airy globe
  * ------------------------------------------------------------------------- */
@@ -1201,7 +1218,7 @@
   }
 
   .wr-vernier-wrap {
-    height: 36px;
+    height: 42px;
   }
 
   .wr-dock-main {
@@ -1215,14 +1232,49 @@
 
   .wr-dock-actions {
     width: 100%;
+    flex-wrap: nowrap;
     justify-content: flex-start;
-    gap: 6px;
+    gap: 5px;
   }
 
   .wr-translate-btn {
+    flex: 1 1 auto;
+    min-width: 0;
     height: 30px;
-    padding: 0 9px;
-    font-size: 11.5px;
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 11px;
+  }
+
+  .wr-translate-btn > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wr-dock-roam-btn {
+    flex-shrink: 0;
+    height: 30px;
+    padding: 0 7px;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .wr-dock-icon-btn {
+    flex-shrink: 0;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .wr-dock-source-switch {
+    flex-shrink: 0;
+  }
+
+  .wr-dock-source-switch .wr-segmented-btn {
+    padding: 0 7px;
   }
 
   .wr-recall-banner {

@@ -693,6 +693,8 @@ export async function tuneWorldRadioStation(
   const bridge = await resolveDaemonBridge();
   if (myGen !== tuneGen) return false;
   if (state.airGapped || isOfflineBrowser()) {
+    clearStreamObservers();
+    audioEngine?.suspendSync();
     setState({
       sourceMode: "local-ambient",
       errorCode: "air_gapped",
@@ -784,7 +786,7 @@ export async function tuneWorldRadioStation(
                   : {}),
             });
           } else if (event.type === "stream_error") {
-            if (state.playbackStatus === "playing") {
+            if (myGen === tuneGen && state.playbackStatus === "playing") {
               void roamNextWorldRadioStation({ playStatic: false });
             }
           }
@@ -808,7 +810,8 @@ export async function tuneWorldRadioStation(
       timeoutMs: STREAM_PROBE_TIMEOUT_MS,
     });
     if (myGen !== tuneGen) {
-      engine.pause();
+      // A newer tune generation or explicit pause/reset already owns the singleton
+      // audio engine; never call engine.pause() from a superseded generation.
       return false;
     }
 
@@ -1105,6 +1108,8 @@ export async function applyWorldRadioAiTunePrompt(
       trimmed,
       state.skipKnownLanguages,
       new Date(),
+      undefined,
+      getLanguage(),
     );
     setState({
       aiTuneFilter: result.filter,
@@ -1140,7 +1145,7 @@ export function removeWorldRadioAiChip(chip: WorldRadioAiTuneChip): void {
   const nextFilter = removeAiTuneChip(state.aiTuneFilter, chip);
   setState({
     aiTuneFilter: nextFilter,
-    aiTuneChips: buildAiTuneChips(nextFilter),
+    aiTuneChips: buildAiTuneChips(nextFilter, getLanguage()),
     ...(isAiTuneFilterEmpty(nextFilter) ? { aiTunePrompt: "" } : {}),
   });
 }
@@ -1299,8 +1304,10 @@ export async function triggerWorldRadioBreakRecall(
     ...(roomId ? { roomId } : {}),
   });
   if (state.playbackStatus === "playing" && audioEngine) {
+    const recallGen = tuneGen;
     audioEngine.playCalmChime();
     await audioEngine.fadeOutAndPause(2_500);
+    if (recallGen !== tuneGen) return;
     setState({ playbackStatus: "paused" });
     notifyWorldRadioPlaybackActive(false);
     syncDesktopState();

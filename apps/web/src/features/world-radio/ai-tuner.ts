@@ -3,6 +3,13 @@ import {
   type WorldRadioBridgeConfig,
 } from "@/features/teamhub/world-radio-client";
 
+import {
+  formatAiTuneCountriesLabel,
+  formatAiTuneHoursLabel,
+  formatAiTuneLanguagesLabel,
+  formatAiTuneSolarLabel,
+  formatAiTuneTagLabel,
+} from "./ai-tuner-labels";
 import { estimateLocalTime, computeSolarPhase } from "./geo-math";
 import type {
   WorldRadioAiTuneChip,
@@ -550,24 +557,26 @@ export function applyAiTuneFilterWithFallback(
 
 export function buildAiTuneChips(
   filter: WorldRadioAiTuneFilter,
+  locale = "en",
 ): WorldRadioAiTuneChip[] {
   const chips: WorldRadioAiTuneChip[] = [];
   if (filter.localHourMin !== undefined && filter.localHourMax !== undefined) {
-    const start = `${String(filter.localHourMin).padStart(2, "0")}:00`;
-    const end = `${String(filter.localHourMax).padStart(2, "0")}:00`;
     chips.push({
       id: `hours:${filter.localHourMin}-${filter.localHourMax}`,
       kind: "hours",
       value: `${filter.localHourMin}-${filter.localHourMax}`,
-      label: `Local ${start}\u2013${end}`,
+      label: formatAiTuneHoursLabel(
+        filter.localHourMin,
+        filter.localHourMax,
+        locale,
+      ),
     });
   } else if (filter.solarPhase) {
     chips.push({
       id: `solar:${filter.solarPhase}`,
       kind: "solar",
       value: filter.solarPhase,
-      label:
-        filter.solarPhase.charAt(0).toUpperCase() + filter.solarPhase.slice(1),
+      label: formatAiTuneSolarLabel(filter.solarPhase, locale),
     });
   }
 
@@ -576,19 +585,16 @@ export function buildAiTuneChips(
       id: `tag:${tag}`,
       kind: "tag",
       value: tag,
-      label: tag.charAt(0).toUpperCase() + tag.slice(1),
+      label: formatAiTuneTagLabel(tag, locale),
     });
   }
 
   if (filter.countries && filter.countries.length > 0) {
-    const shown = filter.countries.slice(0, 4).join("/");
-    const suffix =
-      filter.countries.length > 4 ? ` +${filter.countries.length - 4}` : "";
     chips.push({
       id: `country:${filter.countries.join(",")}`,
       kind: "country",
       value: filter.countries.join(","),
-      label: `${shown}${suffix}`,
+      label: formatAiTuneCountriesLabel(filter.countries, locale),
     });
   }
 
@@ -597,7 +603,11 @@ export function buildAiTuneChips(
       id: `include-lang:${filter.includeLanguages.join(",")}`,
       kind: "include-lang",
       value: filter.includeLanguages.join(","),
-      label: `Lang ${filter.includeLanguages.map((l) => l.toUpperCase()).join("/")}`,
+      label: formatAiTuneLanguagesLabel(
+        "include-lang",
+        filter.includeLanguages,
+        locale,
+      ),
     });
   }
 
@@ -606,7 +616,11 @@ export function buildAiTuneChips(
       id: `exclude-lang:${filter.excludeLanguages.join(",")}`,
       kind: "exclude-lang",
       value: filter.excludeLanguages.join(","),
-      label: `Exclude ${filter.excludeLanguages.map((l) => l.toUpperCase()).join("/")}`,
+      label: formatAiTuneLanguagesLabel(
+        "exclude-lang",
+        filter.excludeLanguages,
+        locale,
+      ),
     });
   }
 
@@ -726,6 +740,7 @@ export async function runAiTuneQuery(
   userLanguages: readonly string[],
   now: Date = new Date(),
   signal?: AbortSignal,
+  locale = "en",
 ): Promise<{
   readonly filter: WorldRadioAiTuneFilter;
   readonly chips: readonly WorldRadioAiTuneChip[];
@@ -793,7 +808,7 @@ export async function runAiTuneQuery(
       if (!isAiTuneFilterEmpty(mapped)) {
         return {
           filter: mapped,
-          chips: buildAiTuneChips(mapped),
+          chips: buildAiTuneChips(mapped, locale),
           viaDaemon: true,
         };
       }
@@ -803,7 +818,7 @@ export async function runAiTuneQuery(
   const localFilter = parseAiTunePrompt(prompt, nowIso, userLanguages);
   return {
     filter: localFilter,
-    chips: buildAiTuneChips(localFilter),
+    chips: buildAiTuneChips(localFilter, locale),
     viaDaemon: false,
   };
 }
