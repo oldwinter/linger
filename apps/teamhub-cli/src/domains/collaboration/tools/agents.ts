@@ -267,6 +267,11 @@ export const dispatchAgentInputSchema = z
         maxLength: 120,
       })
       .optional(),
+    crew_scenario_id: teamHubIdSchema
+      .optional()
+      .describe(
+        "Optional active crew scenario ID to attach confirmed scenario role guidance and record a task observation.",
+      ),
   })
   .strict()
   .describe(

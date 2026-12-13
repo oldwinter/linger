@@ -337,6 +337,7 @@ describe("TeamHub Agent API contract", () => {
     );
     expect(Object.keys(component.components?.responses ?? {}).sort()).toEqual(
       [
+        "BadGateway",
         "BadRequest",
         "Conflict",
         "Forbidden",

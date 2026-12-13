@@ -1039,6 +1039,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/agents/{agentId}/proactive/crew-check": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Evaluate whether new structured usage evidence warrants a low-interruption proactive crew suggestion for Another Me */
+    post: operations["checkProactiveCrew"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/agents/{agentId}/task-progress": {
     parameters: {
       query?: never;
@@ -4182,6 +4202,77 @@ export interface components {
       memory?: components["schemas"]["UserMemoryRevision"];
     };
     /**
+     * @description Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
+     * @enum {string}
+     */
+    CrewGroupPurposeSlot:
+      | "one_time_goal"
+      | "ongoing_help"
+      | "on_demand_qa"
+      | "finished_shelf"
+      | "scenario_entry";
+    /**
+     * @description Canonical ordered focus areas for the life_wheel template. Users select only the areas they care about; omitted or absent areas are never scored, judged, or auto-populated.
+     * @enum {string}
+     */
+    CrewLifeWheelArea:
+      | "health"
+      | "career"
+      | "finances"
+      | "growth"
+      | "family"
+      | "intimacy"
+      | "friends"
+      | "leisure";
+    AgentCrewGroupRef: {
+      id: components["schemas"]["Id"];
+      group_key: string;
+      name: string;
+      purpose_slot: components["schemas"]["CrewGroupPurposeSlot"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
+      member_actor_ids: components["schemas"]["Id"][];
+    };
+    /**
+     * @description Template classification for a scenario, group, or suggestion, including mixed combinations.
+     * @enum {string}
+     */
+    CrewEffectiveTemplateKind:
+      | "by_purpose"
+      | "expert_panel"
+      | "life_assistant"
+      | "life_wheel"
+      | "mixed";
+    /** @enum {string} */
+    CrewRoleKind: "coordinator" | "specialist" | "reviewer" | "reference";
+    /** @enum {string} */
+    CrewHandoffMode: "ask_user_first" | "direct_report" | "on_demand";
+    CrewScenarioRole: {
+      actor_id: components["schemas"]["Id"];
+      display_name: string;
+      role_kind: components["schemas"]["CrewRoleKind"];
+      responsibility: string;
+      handoff_to_actor_id?: components["schemas"]["Id"];
+      handoff_mode: components["schemas"]["CrewHandoffMode"];
+      ordinal: number;
+    };
+    AgentCrewScenarioRef: {
+      id: components["schemas"]["Id"];
+      scenario_key: string;
+      name: string;
+      template_kind: components["schemas"]["CrewEffectiveTemplateKind"];
+      focus_area?: components["schemas"]["CrewLifeWheelArea"];
+      entry_agent_actor_id: components["schemas"]["Id"];
+      single_helper_direct_preserved: boolean;
+      roles: components["schemas"]["CrewScenarioRole"][];
+    };
+    AgentCrewContext: {
+      /** Format: int64 */
+      crew_state_version: number;
+      single_helper_direct_preserved: boolean;
+      groups: components["schemas"]["AgentCrewGroupRef"][];
+      scenarios: components["schemas"]["AgentCrewScenarioRef"][];
+    };
+    /**
      * @description Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
      * @enum {string}
      */
@@ -4221,6 +4312,7 @@ export interface components {
       actor: components["schemas"]["AgentActorRef"];
       sponsor: components["schemas"]["AgentSponsorRef"];
       represented_human?: components["schemas"]["AgentRepresentedHumanRef"];
+      crew_context?: components["schemas"]["AgentCrewContext"];
       helper_purpose?: components["schemas"]["HelperPurpose"];
       helper_rule?: string;
       knowledge_sources?: components["schemas"]["AgentIdentityKnowledgeSource"][];
@@ -4334,6 +4426,20 @@ export interface components {
     };
     ProactiveTrackResponse: {
       tracking_item_id: string;
+    };
+    ProactiveCrewCheckResponse: {
+      /** @enum {string} */
+      action:
+        | "disabled"
+        | "snoozed"
+        | "unchanged"
+        | "insufficient_evidence"
+        | "unavailable"
+        | "suppressed"
+        | "no_change_needed"
+        | "proposed";
+      suggestion_id?: components["schemas"]["Id"];
+      reason_code?: string;
     };
     TaskProgressStep: {
       title: string;
@@ -6853,6 +6959,31 @@ export interface operations {
         };
       };
       400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  checkProactiveCrew: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Crew proactive evaluation outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ProactiveCrewCheckResponse"];
+        };
+      };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };

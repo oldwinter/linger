@@ -31,6 +31,10 @@ export const taskCreateOptions: Readonly<Record<string, CommandOption>> = {
     description:
       'Optional Personal Wiki context mount ("auto" or a project/page slug or key) injected into the Task brief.',
   },
+  "--crew-scenario": {
+    description:
+      "Optional active crew scenario ID to apply confirmed scenario role routing and record a task observation.",
+  },
 };
 
 export const parseTaskWorktreeFlags = (

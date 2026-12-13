@@ -376,6 +376,9 @@ const agentDispatch = definition(
     "--name": flag(
       "Optional Task title when --mode task is used (auto-derived from content when omitted).",
     ),
+    "--crew-scenario": flag(
+      "Optional active crew scenario ID for scenario role guidance.",
+    ),
   },
   async (args, reader) => {
     assertPositionals(args, 0);
@@ -392,6 +395,7 @@ const agentDispatch = definition(
         content: await markdownBodySource(args, reader),
         ...optional("mode", mode),
         ...optional("name", option(args, "--name")),
+        ...optional("crew_scenario_id", option(args, "--crew-scenario")),
       }),
     };
   },
@@ -1549,6 +1553,7 @@ const taskCreate = definition(
         ...(skills.length ? { skills } : {}),
         ...parseTaskWorktreeFlags(args),
         ...optional("wiki_context", option(args, "--wiki-context")),
+        ...optional("crew_scenario_id", option(args, "--crew-scenario")),
       }),
     };
   },

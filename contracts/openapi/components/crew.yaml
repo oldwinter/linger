@@ -1,0 +1,1768 @@
+components:
+  schemas:
+    CrewTemplateKind:
+      type: string
+      enum:
+        - by_purpose
+        - expert_panel
+        - life_assistant
+        - life_wheel
+      x-enum-varnames:
+        - CrewTemplateByPurpose
+        - CrewTemplateExpertPanel
+        - CrewTemplateLifeAssistant
+        - CrewTemplateLifeWheel
+      description: >-
+        Built-in combinable organization lens. Clients localize labels in plain user-facing
+        language without exposing internal methodology names.
+
+    CrewEffectiveTemplateKind:
+      type: string
+      enum:
+        - by_purpose
+        - expert_panel
+        - life_assistant
+        - life_wheel
+        - mixed
+      x-enum-varnames:
+        - CrewEffectiveTemplateByPurpose
+        - CrewEffectiveTemplateExpertPanel
+        - CrewEffectiveTemplateLifeAssistant
+        - CrewEffectiveTemplateLifeWheel
+        - CrewEffectiveTemplateMixed
+      description: Template classification for a scenario, group, or suggestion, including mixed combinations.
+
+    CrewTemplateLens:
+      type: string
+      enum:
+        - auto
+        - by_purpose
+        - expert_panel
+        - life_assistant
+        - life_wheel
+      x-enum-varnames:
+        - CrewTemplateLensAuto
+        - CrewTemplateLensByPurpose
+        - CrewTemplateLensExpertPanel
+        - CrewTemplateLensLifeAssistant
+        - CrewTemplateLensLifeWheel
+
+    CrewLifeWheelArea:
+      type: string
+      enum:
+        - health
+        - career
+        - finances
+        - growth
+        - family
+        - intimacy
+        - friends
+        - leisure
+      x-enum-varnames:
+        - CrewLifeWheelAreaHealth
+        - CrewLifeWheelAreaCareer
+        - CrewLifeWheelAreaFinances
+        - CrewLifeWheelAreaGrowth
+        - CrewLifeWheelAreaFamily
+        - CrewLifeWheelAreaIntimacy
+        - CrewLifeWheelAreaFriends
+        - CrewLifeWheelAreaLeisure
+      description: >-
+        Canonical ordered focus areas for the life_wheel template. Users select only the areas
+        they care about; omitted or absent areas are never scored, judged, or auto-populated.
+
+    CrewGroupPurposeSlot:
+      type: string
+      enum:
+        - one_time_goal
+        - ongoing_help
+        - on_demand_qa
+        - finished_shelf
+        - scenario_entry
+      x-enum-varnames:
+        - CrewGroupSlotOneTimeGoal
+        - CrewGroupSlotOngoingHelp
+        - CrewGroupSlotOnDemandQA
+        - CrewGroupSlotFinishedShelf
+        - CrewGroupSlotScenarioEntry
+      description: >-
+        Organizational placement slot for a crew group. finished_shelf only organizes completed
+        scenarios visually and never archives an underlying Helper.
+
+    CrewRoleKind:
+      type: string
+      enum:
+        - coordinator
+        - specialist
+        - reviewer
+        - reference
+      x-enum-varnames:
+        - CrewRoleCoordinator
+        - CrewRoleSpecialist
+        - CrewRoleReviewer
+        - CrewRoleReference
+
+    CrewHandoffMode:
+      type: string
+      enum:
+        - ask_user_first
+        - direct_report
+        - on_demand
+      x-enum-varnames:
+        - CrewHandoffAskUserFirst
+        - CrewHandoffDirectReport
+        - CrewHandoffOnDemand
+
+    CrewAvailabilityStatus:
+      type: string
+      enum:
+        - ready
+        - offline
+        - unconfigured
+      x-enum-varnames:
+        - CrewAvailabilityReady
+        - CrewAvailabilityOffline
+        - CrewAvailabilityUnconfigured
+
+    CrewDiagnosisVerdict:
+      type: string
+      enum:
+        - propose
+        - no_change_needed
+        - needs_input
+      x-enum-varnames:
+        - CrewVerdictPropose
+        - CrewVerdictNoChangeNeeded
+        - CrewVerdictNeedsInput
+
+    CrewSuggestionOrigin:
+      type: string
+      enum:
+        - manual
+        - proactive
+      x-enum-varnames:
+        - CrewSuggestionOriginManual
+        - CrewSuggestionOriginProactive
+
+    CrewSuggestionStatus:
+      type: string
+      enum:
+        - proposed
+        - snoozed
+        - dismissed
+        - applied
+        - expired
+        - superseded
+      x-enum-varnames:
+        - CrewSuggestionStatusProposed
+        - CrewSuggestionStatusSnoozed
+        - CrewSuggestionStatusDismissed
+        - CrewSuggestionStatusApplied
+        - CrewSuggestionStatusExpired
+        - CrewSuggestionStatusSuperseded
+
+    CrewEvidenceKind:
+      type: string
+      enum:
+        - work_item_outcome
+        - work_item_reassignment
+        - manual_handoff_pattern
+        - room_handoff
+        - routine_overlap
+        - agent_usage_summary
+        - task_observation
+        - user_feedback
+      x-enum-varnames:
+        - CrewEvidenceWorkItemOutcome
+        - CrewEvidenceWorkItemReassignment
+        - CrewEvidenceManualHandoffPattern
+        - CrewEvidenceRoomHandoff
+        - CrewEvidenceRoutineOverlap
+        - CrewEvidenceAgentUsageSummary
+        - CrewEvidenceTaskObservation
+        - CrewEvidenceUserFeedback
+
+    CrewFactBasis:
+      type: string
+      enum:
+        - observed_fact
+        - inferred_pattern
+        - user_stated_goal
+      x-enum-varnames:
+        - CrewFactObserved
+        - CrewFactInferred
+        - CrewFactUserStatedGoal
+
+    CrewOperationKind:
+      type: string
+      enum:
+        - upsert_group
+        - assign_group_member
+        - remove_group_member
+        - upsert_scenario
+        - set_scenario_role
+        - remove_scenario_role
+      x-enum-varnames:
+        - CrewOpUpsertGroup
+        - CrewOpAssignGroupMember
+        - CrewOpRemoveGroupMember
+        - CrewOpUpsertScenario
+        - CrewOpSetScenarioRole
+        - CrewOpRemoveScenarioRole
+
+    CrewOperationTargetKind:
+      type: string
+      enum:
+        - group
+        - helper
+        - scenario
+      x-enum-varnames:
+        - CrewOpTargetGroup
+        - CrewOpTargetHelper
+        - CrewOpTargetScenario
+
+    CrewFollowupKind:
+      type: string
+      enum:
+        - archive_helper
+        - create_helper
+        - handoff_experience
+        - routine_adjustment
+      x-enum-varnames:
+        - CrewFollowupArchiveHelper
+        - CrewFollowupCreateHelper
+        - CrewFollowupHandoffExperience
+        - CrewFollowupRoutineAdjustment
+
+    CrewUnchangedGuaranteeCode:
+      type: string
+      enum:
+        - history_preserved
+        - memory_isolated
+        - permissions_unchanged
+        - routines_unchanged
+        - active_tasks_unchanged
+        - single_helper_direct_preserved
+        - no_group_chat_created
+      x-enum-varnames:
+        - CrewGuaranteeHistoryPreserved
+        - CrewGuaranteeMemoryIsolated
+        - CrewGuaranteePermissionsUnchanged
+        - CrewGuaranteeRoutinesUnchanged
+        - CrewGuaranteeActiveTasksUnchanged
+        - CrewGuaranteeSingleHelperDirectPreserved
+        - CrewGuaranteeNoGroupChatCreated
+
+    CrewFeedbackOutcome:
+      type: string
+      enum:
+        - keep_helpful
+        - tweak_needed
+        - revert_preferred
+      x-enum-varnames:
+        - CrewFeedbackKeepHelpful
+        - CrewFeedbackTweakNeeded
+        - CrewFeedbackRevertPreferred
+
+    CrewReviewReadiness:
+      type: string
+      enum:
+        - insufficient_data
+        - ready
+      x-enum-varnames:
+        - CrewReviewInsufficientData
+        - CrewReviewReady
+
+    CrewAvailability:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          $ref: "#/components/schemas/CrewAvailabilityStatus"
+        reason_code:
+          type: string
+          maxLength: 64
+        model_label:
+          type: string
+          maxLength: 120
+
+    CrewTemplateDefinition:
+      type: object
+      additionalProperties: false
+      required: [id, label_key, summary_key, combinable]
+      properties:
+        id:
+          $ref: "#/components/schemas/CrewTemplateKind"
+        label_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        summary_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+        combinable:
+          type: boolean
+        default_focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Ordered default focus areas when the template supports domain selection
+            (populated on life_wheel in canonical order).
+
+    CrewPreferences:
+      type: object
+      additionalProperties: false
+      required:
+        - proactive_enabled
+        - preferred_templates
+        - declined_matter_keys
+        - updated_at
+      properties:
+        proactive_enabled:
+          type: boolean
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        preferred_templates:
+          type: array
+          maxItems: 4
+          items:
+            $ref: "#/components/schemas/CrewTemplateKind"
+        declined_matter_keys:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CrewPreferencesUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        proactive_enabled:
+          type: boolean
+        clear_snooze:
+          type: boolean
+        snooze_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        preferred_templates:
+          type: array
+          maxItems: 4
+          items:
+            $ref: "#/components/schemas/CrewTemplateKind"
+        clear_declined_matter_keys:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+
+    CrewHelperSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - actor_id
+        - display_name
+        - description
+        - status
+        - eligible_for_crew
+        - group_ids
+        - scenario_ids
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        status:
+          type: string
+          enum: [active, archived]
+          x-enum-varnames:
+            - CrewHelperStatusActive
+            - CrewHelperStatusArchived
+        eligible_for_crew:
+          type: boolean
+        avatar_key:
+          type: string
+          maxLength: 64
+        group_ids:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        scenario_ids:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+
+    CrewGroup:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - group_key
+        - name
+        - template_kind
+        - purpose_slot
+        - member_actor_ids
+        - revision
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        group_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        template_kind:
+          $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        purpose_slot:
+          $ref: "#/components/schemas/CrewGroupPurposeSlot"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
+        member_actor_ids:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CrewScenarioRole:
+      type: object
+      additionalProperties: false
+      required:
+        - actor_id
+        - display_name
+        - role_kind
+        - responsibility
+        - handoff_mode
+        - ordinal
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role_kind:
+          $ref: "#/components/schemas/CrewRoleKind"
+        responsibility:
+          type: string
+          minLength: 1
+          maxLength: 240
+        handoff_to_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        handoff_mode:
+          $ref: "#/components/schemas/CrewHandoffMode"
+        ordinal:
+          type: integer
+          minimum: 0
+          maximum: 50
+
+    CrewScenario:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - scenario_key
+        - name
+        - template_kind
+        - entry_agent_actor_id
+        - single_helper_direct_preserved
+        - roles
+        - revision
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scenario_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        template_kind:
+          $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
+        group_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        entry_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        single_helper_direct_preserved:
+          type: boolean
+        roles:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewScenarioRole"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CrewEvidenceItem:
+      type: object
+      additionalProperties: false
+      required:
+        - evidence_id
+        - kind
+        - window_days
+        - helper_actor_ids
+        - summary
+      properties:
+        evidence_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          $ref: "#/components/schemas/CrewEvidenceKind"
+        window_days:
+          type: integer
+          minimum: 1
+          maximum: 365
+        occurred_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        helper_actor_ids:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        numerator:
+          type: integer
+          minimum: 0
+        denominator:
+          type: integer
+          minimum: 0
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 280
+
+    CrewFact:
+      type: object
+      additionalProperties: false
+      required:
+        - statement
+        - basis
+        - evidence_ids
+      properties:
+        statement:
+          type: string
+          minLength: 1
+          maxLength: 280
+        basis:
+          $ref: "#/components/schemas/CrewFactBasis"
+        evidence_ids:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+
+    CrewBottleneck:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - summary
+        - helper_actor_ids
+        - evidence_ids
+      properties:
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 64
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 280
+        helper_actor_ids:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        evidence_ids:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+
+    CrewOperationPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        group_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        group_name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        purpose_slot:
+          $ref: "#/components/schemas/CrewGroupPurposeSlot"
+        template_kind:
+          $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
+        member_actor_ids:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        scenario_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        scenario_name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        entry_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        role_kind:
+          $ref: "#/components/schemas/CrewRoleKind"
+        responsibility:
+          type: string
+          minLength: 1
+          maxLength: 240
+        handoff_to_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        handoff_mode:
+          $ref: "#/components/schemas/CrewHandoffMode"
+
+    CrewDirectReportDisclosure:
+      type: object
+      additionalProperties: false
+      description: >-
+        Server-computed disclosure for direct_report handoff roles identifying the exact
+        sender helper, final recipient helper, and bounded deliverable scope before human confirmation.
+      required:
+        - sender_actor_id
+        - sender_display_name
+        - recipient_actor_id
+        - recipient_display_name
+        - content_scope
+      properties:
+        sender_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        sender_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        recipient_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        recipient_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        content_scope:
+          type: string
+          minLength: 1
+          maxLength: 200
+
+    CrewProposedOperation:
+      type: object
+      additionalProperties: false
+      required:
+        - operation_id
+        - kind
+        - template_lens
+        - target_kind
+        - target_label
+        - before_summary
+        - after_summary
+        - impact_scope
+        - payload
+        - evidence_ids
+        - selectable
+      properties:
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        kind:
+          $ref: "#/components/schemas/CrewOperationKind"
+        template_lens:
+          $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        target_kind:
+          $ref: "#/components/schemas/CrewOperationTargetKind"
+        target_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        before_summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        after_summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        impact_scope:
+          type: string
+          minLength: 1
+          maxLength: 240
+        payload:
+          $ref: "#/components/schemas/CrewOperationPayload"
+        evidence_ids:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        selectable:
+          type: boolean
+        direct_report_disclosure:
+          $ref: "#/components/schemas/CrewDirectReportDisclosure"
+
+    CrewOutOfScopeFollowup:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - summary
+        - requires_separate_confirmation
+      properties:
+        kind:
+          $ref: "#/components/schemas/CrewFollowupKind"
+        target_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        requires_separate_confirmation:
+          type: boolean
+
+    CrewUnchangedGuarantee:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code:
+          $ref: "#/components/schemas/CrewUnchangedGuaranteeCode"
+
+    CrewDryRunExampleStep:
+      type: object
+      additionalProperties: false
+      required: [step_label]
+      properties:
+        operation_id:
+          type: string
+          maxLength: 64
+        step_label:
+          type: string
+          minLength: 1
+          maxLength: 180
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        role_kind:
+          $ref: "#/components/schemas/CrewRoleKind"
+        handoff_mode:
+          $ref: "#/components/schemas/CrewHandoffMode"
+
+    CrewDryRunExample:
+      type: object
+      additionalProperties: false
+      required:
+        - sample_request
+        - before_summary
+        - after_steps
+      properties:
+        sample_request:
+          type: string
+          minLength: 1
+          maxLength: 240
+        before_summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        after_steps:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/CrewDryRunExampleStep"
+
+    CrewSuggestion:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - origin
+        - status
+        - verdict
+        - template_lens
+        - recommended_template
+        - matter_key
+        - base_crew_version
+        - headline
+        - summary
+        - facts
+        - bottlenecks
+        - operations
+        - evidence_items
+        - unchanged_guarantees
+        - out_of_scope_followups
+        - stale
+        - created_at
+        - expires_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        origin:
+          $ref: "#/components/schemas/CrewSuggestionOrigin"
+        status:
+          $ref: "#/components/schemas/CrewSuggestionStatus"
+        verdict:
+          $ref: "#/components/schemas/CrewDiagnosisVerdict"
+        template_lens:
+          $ref: "#/components/schemas/CrewTemplateLens"
+        recommended_template:
+          $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+        matter_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+        base_crew_version:
+          type: integer
+          format: int64
+          minimum: 1
+        headline:
+          type: string
+          minLength: 1
+          maxLength: 160
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 600
+        warm_note:
+          type: string
+          maxLength: 200
+        uncertainty_note:
+          type: string
+          maxLength: 280
+        clarifying_question:
+          type: string
+          maxLength: 280
+        suggested_focus_prompts:
+          type: array
+          maxItems: 5
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+        facts:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/CrewFact"
+        bottlenecks:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/CrewBottleneck"
+        operations:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewProposedOperation"
+        evidence_items:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/CrewEvidenceItem"
+        dry_run_example:
+          $ref: "#/components/schemas/CrewDryRunExample"
+        unchanged_guarantees:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/CrewUnchangedGuarantee"
+        out_of_scope_followups:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/CrewOutOfScopeFollowup"
+        model_used:
+          type: string
+          maxLength: 120
+        stale:
+          type: boolean
+        stale_reason:
+          type: string
+          maxLength: 64
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        applied_revision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CrewWindowMetrics:
+      type: object
+      additionalProperties: false
+      required:
+        - comparable_task_count
+        - manual_handoff_count
+        - reassignment_count
+        - repeat_reminder_count
+        - window_days
+      properties:
+        comparable_task_count:
+          type: integer
+          minimum: 0
+        manual_handoff_count:
+          type: integer
+          minimum: 0
+        reassignment_count:
+          type: integer
+          minimum: 0
+        repeat_reminder_count:
+          type: integer
+          minimum: 0
+        window_days:
+          type: integer
+          minimum: 1
+        since:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CrewFeedbackRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - revision_id
+        - outcome
+        - created_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        revision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        outcome:
+          $ref: "#/components/schemas/CrewFeedbackOutcome"
+        note:
+          type: string
+          maxLength: 400
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CrewRevisionReview:
+      type: object
+      additionalProperties: false
+      required:
+        - revision_id
+        - readiness
+        - minimum_comparable_tasks
+        - before
+        - after
+        - feedback
+      properties:
+        revision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        readiness:
+          $ref: "#/components/schemas/CrewReviewReadiness"
+        minimum_comparable_tasks:
+          type: integer
+          minimum: 1
+        before:
+          $ref: "#/components/schemas/CrewWindowMetrics"
+        after:
+          $ref: "#/components/schemas/CrewWindowMetrics"
+        feedback:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewFeedbackRecord"
+
+    CrewRevisionSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - base_crew_version
+        - applied_crew_version
+        - template_kind
+        - applied_operation_ids
+        - summary
+        - undoable
+        - applied_at
+        - review
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        base_crew_version:
+          type: integer
+          format: int64
+          minimum: 1
+        applied_crew_version:
+          type: integer
+          format: int64
+          minimum: 2
+        template_kind:
+          $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        applied_operation_ids:
+          type: array
+          maxItems: 30
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 300
+        warm_note:
+          type: string
+          maxLength: 200
+        undoable:
+          type: boolean
+        undo_blocked_reason:
+          type: string
+          maxLength: 64
+        applied_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        undone_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        review:
+          $ref: "#/components/schemas/CrewRevisionReview"
+
+    CrewOverview:
+      type: object
+      additionalProperties: false
+      required:
+        - crew_state_version
+        - availability
+        - preferences
+        - templates
+        - helpers
+        - groups
+        - scenarios
+        - recent_suggestions
+        - recent_revisions
+      properties:
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 1
+        availability:
+          $ref: "#/components/schemas/CrewAvailability"
+        preferences:
+          $ref: "#/components/schemas/CrewPreferences"
+        templates:
+          type: array
+          maxItems: 4
+          items:
+            $ref: "#/components/schemas/CrewTemplateDefinition"
+        helpers:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/CrewHelperSummary"
+        groups:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CrewGroup"
+        scenarios:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CrewScenario"
+        active_suggestion:
+          $ref: "#/components/schemas/CrewSuggestion"
+        recent_suggestions:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewSuggestion"
+        recent_revisions:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewRevisionSummary"
+        another_me_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    CrewDiagnoseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        template_lens:
+          $ref: "#/components/schemas/CrewTemplateLens"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Optional structured life-domain areas selected by the user (e.g. a subset of the
+            8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these
+            areas and forbids mutating untagged or unselected-area objects without scoring absent
+            areas. Diagnosis still reads the owner's structured private workspace metadata
+            (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional
+            focus_prompt, recent feedback notes, and suppression reasons — never raw chat message
+            bodies, attachments, personal wiki, or memory text) and sends it to the owner's
+            configured Another Me model runtime (which may use an external model provider),
+            retaining suggestion and model-call records server-side.
+        focus_prompt:
+          type: string
+          maxLength: 400
+        window_days:
+          type: integer
+          minimum: 7
+          maximum: 90
+        reopen_suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    CrewDiagnoseResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - suggestion
+        - crew_state_version
+      properties:
+        suggestion:
+          $ref: "#/components/schemas/CrewSuggestion"
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 1
+        model_used:
+          type: string
+          maxLength: 120
+
+    CrewOperationOverride:
+      type: object
+      additionalProperties: false
+      required: [operation_id]
+      properties:
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        target_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        entry_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        handoff_to_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        group_name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        handoff_mode:
+          $ref: "#/components/schemas/CrewHandoffMode"
+
+    CrewDryRunRequest:
+      type: object
+      additionalProperties: false
+      required: [sample_request]
+      properties:
+        sample_request:
+          type: string
+          minLength: 1
+          maxLength: 500
+        suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        selected_operation_ids:
+          type: array
+          maxItems: 30
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        operation_overrides:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/CrewOperationOverride"
+        scenario_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Optional structured focus area filter for rehearsal. When omitted on a suggestion
+            dry-run, inherits the suggestion's focus_areas.
+
+    CrewRouteStep:
+      type: object
+      additionalProperties: false
+      required: [label]
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        display_name:
+          type: string
+          maxLength: 120
+        role_kind:
+          $ref: "#/components/schemas/CrewRoleKind"
+        handoff_mode:
+          $ref: "#/components/schemas/CrewHandoffMode"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 200
+        direct_report_disclosure:
+          $ref: "#/components/schemas/CrewDirectReportDisclosure"
+
+    CrewRoutePreview:
+      type: object
+      additionalProperties: false
+      required: [mode, summary, steps]
+      properties:
+        mode:
+          type: string
+          enum: [single_helper, manual_handoff, crew_scenario]
+          x-enum-varnames:
+            - CrewRouteModeSingleHelper
+            - CrewRouteModeManualHandoff
+            - CrewRouteModeCrewScenario
+        scenario_key:
+          type: string
+          maxLength: 80
+        scenario_name:
+          type: string
+          maxLength: 80
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 280
+        steps:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/CrewRouteStep"
+
+    CrewDryRunResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - dispatched
+        - sample_request
+        - before_route
+        - after_route
+        - single_helper_direct_preserved
+        - unchanged_guarantees
+      properties:
+        dispatched:
+          type: boolean
+          const: false
+        sample_request:
+          type: string
+          minLength: 1
+          maxLength: 500
+        before_route:
+          $ref: "#/components/schemas/CrewRoutePreview"
+        after_route:
+          $ref: "#/components/schemas/CrewRoutePreview"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+        single_helper_direct_preserved:
+          type: boolean
+        unchanged_guarantees:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/CrewUnchangedGuarantee"
+
+    CrewApplyRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - expected_crew_version
+        - selected_operation_ids
+      properties:
+        expected_crew_version:
+          type: integer
+          format: int64
+          minimum: 1
+        selected_operation_ids:
+          type: array
+          minItems: 1
+          maxItems: 30
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        operation_overrides:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/CrewOperationOverride"
+
+    CrewApplyResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - revision
+        - crew_state_version
+        - applied_operation_ids
+        - groups
+        - scenarios
+        - unchanged_guarantees
+      properties:
+        revision:
+          $ref: "#/components/schemas/CrewRevisionSummary"
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 2
+        applied_operation_ids:
+          type: array
+          maxItems: 30
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        groups:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CrewGroup"
+        scenarios:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CrewScenario"
+        unchanged_guarantees:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/CrewUnchangedGuarantee"
+
+    CrewSuggestionActionRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [snooze, dismiss, reopen]
+          x-enum-varnames:
+            - CrewSuggestionActionSnooze
+            - CrewSuggestionActionDismiss
+            - CrewSuggestionActionReopen
+        snooze_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+        suppress_scope:
+          type: string
+          enum: [matter, all_proactive]
+          x-enum-varnames:
+            - CrewSuppressScopeMatter
+            - CrewSuppressScopeAllProactive
+        reason:
+          type: string
+          maxLength: 240
+
+    CrewSuggestionActionResponse:
+      type: object
+      additionalProperties: false
+      required: [suggestion, preferences]
+      properties:
+        suggestion:
+          $ref: "#/components/schemas/CrewSuggestion"
+        preferences:
+          $ref: "#/components/schemas/CrewPreferences"
+
+    CrewUndoRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_crew_version]
+      properties:
+        expected_crew_version:
+          type: integer
+          format: int64
+          minimum: 2
+
+    CrewUndoResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - revision
+        - crew_state_version
+        - groups
+        - scenarios
+      properties:
+        revision:
+          $ref: "#/components/schemas/CrewRevisionSummary"
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 2
+        groups:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CrewGroup"
+        scenarios:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CrewScenario"
+
+    CrewFeedbackRequest:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome:
+          $ref: "#/components/schemas/CrewFeedbackOutcome"
+        note:
+          type: string
+          maxLength: 400
+
+    CrewFeedbackResponse:
+      type: object
+      additionalProperties: false
+      required: [feedback, preferences, review]
+      properties:
+        feedback:
+          $ref: "#/components/schemas/CrewFeedbackRecord"
+        preferences:
+          $ref: "#/components/schemas/CrewPreferences"
+        review:
+          $ref: "#/components/schemas/CrewRevisionReview"
+
+    CrewScenarioDispatchRequest:
+      type: object
+      additionalProperties: false
+      required: [title, requirement]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        requirement:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        mode:
+          type: string
+          enum: [work_item, direct]
+          default: work_item
+          x-enum-varnames:
+            - CrewDispatchModeWorkItem
+            - CrewDispatchModeDirect
+
+    CrewScenarioDispatchResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - observation_id
+        - scenario_id
+        - scenario_key
+        - dispatched_actor_id
+        - handoff_mode
+        - crew_state_version
+        - role_plan
+      properties:
+        observation_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scenario_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scenario_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        dispatched_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        handoff_mode:
+          $ref: "#/components/schemas/CrewHandoffMode"
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 1
+        role_plan:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewScenarioRole"
+
+    CrewTaskObservationOutcomeRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [completed, failed, canceled]
+          x-enum-varnames:
+            - CrewObservationStatusCompleted
+            - CrewObservationStatusFailed
+            - CrewObservationStatusCanceled
+        manual_handoff_needed:
+          type: boolean
+        reassigned:
+          type: boolean
+        repeat_reminder_count:
+          type: integer
+          minimum: 0
+          maximum: 100
+
+    CrewTaskObservationOutcomeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          observation_id,
+          status,
+          manual_handoff_needed,
+          reassigned,
+          repeat_reminder_count,
+        ]
+      properties:
+        observation_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          type: string
+          enum: [running, completed, failed, canceled]
+          x-enum-varnames:
+            - CrewObservationRespRunning
+            - CrewObservationRespCompleted
+            - CrewObservationRespFailed
+            - CrewObservationRespCanceled
+        manual_handoff_needed:
+          type: boolean
+        reassigned:
+          type: boolean
+        repeat_reminder_count:
+          type: integer
+          minimum: 0
+
+    CrewResolveRouteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        scenario_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scenario_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        direct_qa:
+          type: boolean
+        target_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    CrewResolveRouteResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - route_mode
+        - crew_state_version
+        - single_helper_direct_preserved
+        - role_plan
+      properties:
+        route_mode:
+          type: string
+          enum: [single_helper_direct, crew_scenario]
+          x-enum-varnames:
+            - CrewResolvedRouteSingleHelperDirect
+            - CrewResolvedRouteCrewScenario
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 1
+        scenario_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scenario_key:
+          type: string
+          maxLength: 80
+        scenario_name:
+          type: string
+          maxLength: 80
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
+        entry_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        single_helper_direct_preserved:
+          type: boolean
+        role_plan:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewScenarioRole"
+
+    AgentCrewGroupRef:
+      type: object
+      additionalProperties: false
+      required: [id, group_key, name, purpose_slot, member_actor_ids]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        group_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        purpose_slot:
+          $ref: "#/components/schemas/CrewGroupPurposeSlot"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
+        member_actor_ids:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+
+    AgentCrewScenarioRef:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - scenario_key
+        - name
+        - template_kind
+        - entry_agent_actor_id
+        - single_helper_direct_preserved
+        - roles
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scenario_key:
+          type: string
+          minLength: 1
+          maxLength: 80
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        template_kind:
+          $ref: "#/components/schemas/CrewEffectiveTemplateKind"
+        focus_area:
+          $ref: "#/components/schemas/CrewLifeWheelArea"
+        entry_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        single_helper_direct_preserved:
+          type: boolean
+        roles:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/CrewScenarioRole"
+
+    AgentCrewContext:
+      type: object
+      additionalProperties: false
+      required:
+        - crew_state_version
+        - single_helper_direct_preserved
+        - groups
+        - scenarios
+      properties:
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 1
+        single_helper_direct_preserved:
+          type: boolean
+        groups:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentCrewGroupRef"
+        scenarios:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentCrewScenarioRef"
+
+    ProactiveCrewCheckResponse:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum:
+            - disabled
+            - snoozed
+            - unchanged
+            - insufficient_evidence
+            - unavailable
+            - suppressed
+            - no_change_needed
+            - proposed
+          x-enum-varnames:
+            - ProactiveCrewCheckDisabled
+            - ProactiveCrewCheckSnoozed
+            - ProactiveCrewCheckUnchanged
+            - ProactiveCrewCheckInsufficientEvidence
+            - ProactiveCrewCheckUnavailable
+            - ProactiveCrewCheckSuppressed
+            - ProactiveCrewCheckNoChangeNeeded
+            - ProactiveCrewCheckProposed
+        suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        reason_code:
+          type: string
+          maxLength: 64

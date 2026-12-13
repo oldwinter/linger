@@ -87,6 +87,8 @@ components:
           $ref: "#/components/schemas/AgentSponsorRef"
         represented_human:
           $ref: "#/components/schemas/AgentRepresentedHumanRef"
+        crew_context:
+          $ref: "./crew.yaml#/components/schemas/AgentCrewContext"
         helper_purpose:
           $ref: "./helpers.yaml#/components/schemas/HelperPurpose"
         helper_rule:

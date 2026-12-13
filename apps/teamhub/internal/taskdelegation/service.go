@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
@@ -29,8 +30,10 @@ import (
 )
 
 const (
-	createTaskTool    = "create_task"
-	maxSelectedSkills = 10
+	createTaskTool                 = "create_task"
+	maxSelectedSkills              = 10
+	crewScenarioAutoTargetSentinel = "__crew_scenario_entry__"
+	maxCombinedCrewBriefRunes      = 50000
 	// MaxRunningTasks bounds concurrent AlterEgos competing for one Computer.
 	MaxRunningTasks = 10
 )
@@ -54,14 +57,15 @@ var (
 // CreateInput holds parameters for delegating a Task (with optional Skill
 // selection) to self or a Sponsor-owned specialist Agent.
 type CreateInput struct {
-	InvocationID string
-	Name         string
-	Requirement  string
-	AgentID      string
-	Skills       []string
-	Worktree     bool
-	BaseBranch   string
-	WikiContext  string
+	InvocationID   string
+	Name           string
+	Requirement    string
+	AgentID        string
+	Skills         []string
+	Worktree       bool
+	BaseBranch     string
+	WikiContext    string
+	CrewScenarioID string
 }
 
 // UnavailableSkillsError describes requested names outside the Agent's effective Skill set.
@@ -112,11 +116,15 @@ func (s *Service) Create(
 	input.Name = strings.TrimSpace(input.Name)
 	input.Requirement = strings.TrimSpace(input.Requirement)
 	input.AgentID = strings.TrimSpace(input.AgentID)
+	input.CrewScenarioID = strings.TrimSpace(input.CrewScenarioID)
 	if !invocationPattern.MatchString(input.InvocationID) || input.Name == "" || input.Requirement == "" ||
 		utf8.RuneCountInString(input.Name) > 120 || utf8.RuneCountInString(input.Requirement) > 20000 {
 		return CreateResult{}, ErrInvalid
 	}
 	if input.AgentID != "" && input.AgentID != "self" && !actorIDPattern.MatchString(input.AgentID) {
+		return CreateResult{}, ErrInvalid
+	}
+	if input.CrewScenarioID != "" && !actorIDPattern.MatchString(input.CrewScenarioID) {
 		return CreateResult{}, ErrInvalid
 	}
 	var err error
@@ -144,10 +152,38 @@ func (s *Service) Create(
 	if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" {
 		return CreateResult{}, ErrForbidden
 	}
-	assigneeActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
-	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, worktreeSpec, wikiContext, input.Skills...)
+	autoCrewEntry := input.CrewScenarioID != "" && (input.AgentID == "" || input.AgentID == "self")
+	hashTargetActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
+	if autoCrewEntry {
+		hashTargetActorID = crewScenarioAutoTargetSentinel
+	}
+	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, hashTargetActorID, worktreeSpec, wikiContext, input.CrewScenarioID, input.Skills...)
 	if err != nil {
 		return CreateResult{}, err
+	}
+	assigneeActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
+	if autoCrewEntry {
+		// Check for a previously committed receipt BEFORE resolving the mutable live
+		// scenario entry so retries after an entry change, undo, or helper archive still replay.
+		if replayResult, replayed, replayErr := s.lookupCreateReplay(ctx, token, preflight.AgentActorID, input.InvocationID, requestHash); replayErr != nil {
+			return CreateResult{}, replayErr
+		} else if replayed {
+			return replayResult, nil
+		}
+		ownerActorID := preflight.SponsorActorID
+		if preflight.UserArtifactOwnerActorID != "" {
+			ownerActorID = preflight.UserArtifactOwnerActorID
+		}
+		readTx, rErr := s.pool.Begin(ctx)
+		if rErr != nil {
+			return CreateResult{}, rErr
+		}
+		prePlan, pErr := crew.ResolveScenarioPlanInTx(ctx, store.New(readTx), preflight.TenantID, ownerActorID, input.CrewScenarioID)
+		_ = readTx.Rollback(ctx)
+		if pErr != nil {
+			return CreateResult{}, pErr
+		}
+		assigneeActorID = prePlan.EntryActorID
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -206,10 +242,36 @@ func (s *Service) Create(
 			Replay:           true,
 		}, nil
 	}
+	var scenarioPlan *crew.ScenarioExecutionPlan
+	crewBriefPrefix := ""
+	if scenarioID := input.CrewScenarioID; scenarioID != "" {
+		plan, pErr := resolveCrewPlan(ctx, queries, authorization, scenarioID)
+		if pErr != nil {
+			return CreateResult{}, pErr
+		}
+		if autoCrewEntry {
+			if plan.EntryActorID != assigneeActorID {
+				return CreateResult{}, ErrConflict
+			}
+		} else if !scenarioContainsActor(plan, assigneeActorID) {
+			return CreateResult{}, fmt.Errorf("%w: target agent is not part of the active crew scenario", ErrInvalid)
+		}
+		scenarioPlan = &plan
+		crewBriefPrefix = crew.RenderScenarioBriefPrefix(plan)
+	}
 	taskID, mountedWikiPages, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
-		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec, wikiContext)
+		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec, wikiContext, crewBriefPrefix)
 	if err != nil {
 		return CreateResult{}, err
+	}
+	if scenarioPlan != nil {
+		ownerActorID := authorization.SponsorActorID
+		if authorization.UserArtifactOwnerActorID != "" {
+			ownerActorID = authorization.UserArtifactOwnerActorID
+		}
+		if _, obsErr := crew.RecordObservationInTx(ctx, queries, authorization.TenantID, ownerActorID, *scenarioPlan, taskID, "", "", assigneeActorID); obsErr != nil {
+			return CreateResult{}, obsErr
+		}
 	}
 	body, err := json.Marshal(persistedCreate{
 		TaskID:           taskID,
@@ -233,6 +295,46 @@ func (s *Service) Create(
 	}, nil
 }
 
+func (s *Service) lookupCreateReplay(
+	ctx context.Context,
+	token, expectedAgentActorID, invocationID string,
+	requestHash []byte,
+) (CreateResult, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	authorization, err := s.contexts.AuthorizeInTx(ctx, tx, token, createTaskTool)
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	if authorization.Target.Kind != "room" || authorization.RoomID == "" || authorization.ParticipantTaskID != "" ||
+		authorization.AgentActorID != expectedAgentActorID {
+		return CreateResult{}, false, ErrForbidden
+	}
+	receipt, replay, err := agentauth.LookupReceipt(ctx, tx, authorization.Principal, createTaskTool, invocationID, requestHash)
+	if errors.Is(err, agentauth.ErrReceiptConflict) {
+		return CreateResult{}, false, ErrIdempotencyConflict
+	}
+	if err != nil || !replay {
+		return CreateResult{}, false, err
+	}
+	var stored persistedCreate
+	if err := json.Unmarshal(receipt.Body, &stored); err != nil || stored.TaskID == "" {
+		return CreateResult{}, false, ErrUnavailable
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CreateResult{}, false, err
+	}
+	return CreateResult{
+		TaskID:           stored.TaskID,
+		AssigneeAgentID:  stored.AssigneeAgentID,
+		MountedWikiPages: stored.MountedWikiPages,
+		Replay:           true,
+	}, true, nil
+}
+
 // StartInTx starts a Task for the authorized caller's own AlterEgo in the
 // caller's transaction, from its Room Context, within the running-Task cap.
 // sourceKey keeps the Task's origin unique; the caller owns idempotency.
@@ -250,7 +352,7 @@ func StartForAgentInTx(
 	authorization agentauth.Authorization,
 	assigneeActorID, name, requirement, sourceKey string,
 ) (string, error) {
-	taskID, _, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil, taskexecution.TaskWorktreeSpec{}, "")
+	taskID, _, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil, taskexecution.TaskWorktreeSpec{}, "", "")
 	return taskID, err
 }
 
@@ -261,7 +363,7 @@ func startForAgentWithOptionsInTx(
 	assigneeActorID, name, requirement, sourceKey string,
 	skills []string,
 	worktreeSpec taskexecution.TaskWorktreeSpec,
-	wikiContext string,
+	wikiContext, crewBriefPrefix string,
 ) (string, []string, error) {
 	name, requirement = strings.TrimSpace(name), strings.TrimSpace(requirement)
 	if name == "" || requirement == "" || utf8.RuneCountInString(name) > 120 || utf8.RuneCountInString(requirement) > 20000 {
@@ -387,6 +489,12 @@ func startForAgentWithOptionsInTx(
 			if err != nil {
 				return "", nil, err
 			}
+		}
+	}
+	if crewBriefPrefix != "" {
+		effectiveRequirement, err = composeCrewBrief(crewBriefPrefix, effectiveRequirement, maxCombinedCrewBriefRunes)
+		if err != nil {
+			return "", nil, err
 		}
 	}
 	created, err := typedcard.CreateDelegatedTaskInTx(ctx, tx, queries, typedcard.DelegatedTaskInput{
@@ -600,8 +708,8 @@ func startedByProactiveWake(ctx context.Context, queries *store.Queries, authori
 	return err == nil && source != reminder.SourceScheduled, err
 }
 
-func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, worktreeSpec taskexecution.TaskWorktreeSpec, wikiContext string, skills ...string) ([]byte, error) {
-	// Requests without cross-Agent assignment, Skills, worktree isolation, or wiki context keep the same receipt hash across upgrades.
+func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, worktreeSpec taskexecution.TaskWorktreeSpec, wikiContext, crewScenarioID string, skills ...string) ([]byte, error) {
+	// Requests without cross-Agent assignment, Skills, worktree isolation, wiki context, or crew scenario keep the same receipt hash across upgrades.
 	parts := []string{name, requirement}
 	crossAgent := assigneeActorID != "" && assigneeActorID != callerActorID
 	if crossAgent {
@@ -618,6 +726,9 @@ func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string,
 	}
 	if wikiContext != "" {
 		parts = append(parts, "\x00wiki_context", wikiContext)
+	}
+	if crewScenarioID != "" {
+		parts = append(parts, "\x00crew_scenario", crewScenarioID)
 	}
 	encoded, err := json.Marshal(parts)
 	if err != nil {

@@ -61,6 +61,9 @@ export const createContextInstructionsFeature = (): FeatureDeclaration =>
             connectableAppKeys: facts.connectableAppKeys,
             instructionTier: facts.instructionTier,
             shellDialect: facts.shellDialect,
+            ...(view.identity.crewContext
+              ? { crewContext: view.identity.crewContext }
+              : {}),
             ...contextPromptInput,
           });
         },
