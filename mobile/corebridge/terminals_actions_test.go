@@ -808,3 +808,171 @@ func TestTerminalsDemoModeEndToEnd(t *testing.T) {
 		t.Fatalf("expected launched terminal output, got ok=%v %+v", ok, launchedRead)
 	}
 }
+
+func TestMergeHerdrMachinesPreservesNonZeroCountsAndMetadata(t *testing.T) {
+	online := true
+	machRes := []herdr.MachineView{
+		{Name: "remote-a", State: "connected", Version: "0.1.21", LiveCount: 0, BlockedCount: 0},
+		{Name: "remote-b", State: "connected", LiveCount: -3, BlockedCount: -1},
+	}
+	listRes := []herdr.MachineView{
+		{Name: " remote-a ", ID: "mach-a", Host: "10.0.0.10", Online: &online, LiveCount: 2, BlockedCount: 1},
+		{Name: "remote-b", ID: "mach-b", Host: "10.0.0.11", Version: "0.1.21", LiveCount: 1},
+	}
+	statusRes := []herdr.MachineView{
+		{Name: "remote-a", LiveCount: 1, BlockedCount: 0},
+		{Name: "remote-b", BlockedCount: 1},
+	}
+
+	merged := mergeHerdrMachines(machRes, listRes, statusRes)
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 merged machines, got %+v", merged)
+	}
+	a, b := merged[0], merged[1]
+	if a.Name != "remote-a" || a.ID != "mach-a" || a.Host != "10.0.0.10" ||
+		a.Version != "0.1.21" || !a.IsOnline() || a.LiveCount != 2 || a.BlockedCount != 1 {
+		t.Fatalf("remote-a merge lost fields or counts: %+v", a)
+	}
+	if b.Name != "remote-b" || b.ID != "mach-b" || b.Host != "10.0.0.11" ||
+		b.Version != "0.1.21" || b.LiveCount != 1 || b.BlockedCount != 1 {
+		t.Fatalf("remote-b merge lost fields or counts: %+v", b)
+	}
+}
+
+func TestTerminalsListMergesAndDerivesRemoteMachineCounts(t *testing.T) {
+	t.Run("merges non-zero counts when machines endpoint returns zero", func(t *testing.T) {
+		online := true
+		fakeTeamHub, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(fakeTeamHub.Close)
+		fakeTeamHub.SeedAllFixtures()
+
+		wrapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idx := strings.Index(r.URL.Path, "/herdr-core")
+			if idx < 0 {
+				fakeTeamHub.Server.Config.Handler.ServeHTTP(w, r)
+				return
+			}
+			sub := r.URL.Path[idx+len("/herdr-core"):]
+			w.Header().Set("Content-Type", "application/json")
+			switch sub {
+			case "/machines":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"machines": []herdr.MachineView{
+						{Name: "remote-a", State: "connected", Version: "0.1.21", LiveCount: 0, BlockedCount: 0},
+						{Name: "remote-b", State: "connected", Version: "0.1.21", LiveCount: 0, BlockedCount: 0},
+					},
+				})
+			case "/terminals":
+				_ = json.NewEncoder(w).Encode(herdr.ListTerminalsResult{
+					Terminals: []herdr.Terminal{},
+					Machines: []herdr.MachineView{
+						{Name: "remote-a", ID: "mach-a", Host: "10.0.0.10", State: "connected", Online: &online, LiveCount: 2, BlockedCount: 1},
+						{Name: "remote-b", ID: "mach-b", Host: "10.0.0.11", State: "connected", Online: &online, LiveCount: 1, BlockedCount: 0},
+					},
+				})
+			case "/status":
+				_ = json.NewEncoder(w).Encode(herdr.CoreStatus{
+					Available:    true,
+					Version:      "0.1.21",
+					LiveCount:    3,
+					BlockedCount: 1,
+					Machines: []herdr.MachineView{
+						{Name: "remote-a", State: "connected", LiveCount: 2, BlockedCount: 1},
+						{Name: "remote-b", State: "connected", LiveCount: 1, BlockedCount: 0},
+					},
+				})
+			case "/templates":
+				_ = json.NewEncoder(w).Encode(map[string]any{"templates": []herdr.TemplateInfo{}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(wrapped.Close)
+
+		host := newFakeHostBridge()
+		cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir()})
+		rt, err := StartWithOptions(cfg, host, StartOptions{CoalesceWindow: 5 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("StartWithOptions: %v", err)
+		}
+		t.Cleanup(func() { _ = rt.Stop() })
+
+		loginPayload, _ := json.Marshal(map[string]any{
+			"url":              wrapped.URL,
+			"email":            "alex@linger.dev",
+			"password":         "linger-pass",
+			"allow_plain_http": true,
+		})
+		loginReq, _ := json.Marshal(ActionRequest{ID: "r_login", Type: "auth.loginDirect", Payload: loginPayload})
+		if raw, dErr := rt.Dispatch(loginReq); dErr != nil {
+			t.Fatalf("auth.loginDirect: %v (%s)", dErr, string(raw))
+		}
+
+		ok, code, res := dispatchTerminalsTest[TerminalsListResultDTO](t, rt, "terminals.list", nil)
+		if !ok || code != "" {
+			t.Fatalf("terminals.list failed: ok=%v code=%s", ok, code)
+		}
+		if len(res.Machines) != 2 {
+			t.Fatalf("expected 2 machines, got %+v", res.Machines)
+		}
+		if res.Machines[0].Name != "remote-a" || res.Machines[0].ID != "mach-a" || res.Machines[0].Host != "10.0.0.10" ||
+			res.Machines[0].LiveCount != 2 || res.Machines[0].BlockedCount != 1 {
+			t.Fatalf("unexpected remote-a DTO: %+v", res.Machines[0])
+		}
+		if res.Machines[1].Name != "remote-b" || res.Machines[1].ID != "mach-b" || res.Machines[1].Host != "10.0.0.11" ||
+			res.Machines[1].LiveCount != 1 || res.Machines[1].BlockedCount != 0 {
+			t.Fatalf("unexpected remote-b DTO: %+v", res.Machines[1])
+		}
+		if res.CoreStatus == nil || len(res.CoreStatus.Machines) != 2 || res.CoreStatus.Machines[0].LiveCount != 2 {
+			t.Fatalf("expected CoreStatus.Machines to carry merged counts, got %+v", res.CoreStatus)
+		}
+	})
+
+	t.Run("derives per-machine live and blocked counts from terminals when backend omits them", func(t *testing.T) {
+		harness := newFakeHerdrHarness()
+		harness.machines = []herdr.MachineView{
+			{Name: "remote-a", ID: "mach-a", Host: "10.0.0.10", State: "connected", Version: "0.1.21"},
+			{Name: "remote-b", ID: "mach-b", Host: "10.0.0.11", State: "connected", Version: "0.1.21"},
+		}
+		harness.terminals = []herdr.Terminal{
+			{
+				Address: "remote-a/t1",
+				State:   "live",
+				Status:  &herdr.OSCStatus{State: "blocked", Kind: "permission", Msg: "Approve?"},
+			},
+			{
+				Address: "remote-a/t2",
+				State:   "live",
+				Status:  &herdr.OSCStatus{State: "working", Msg: "Building"},
+			},
+			{
+				Address: "remote-a/t3",
+				State:   "finished",
+				Status:  &herdr.OSCStatus{State: "blocked", Msg: "Stale finished block"},
+			},
+			{
+				Address: "remote-b/t1",
+				State:   "live",
+				Status:  &herdr.OSCStatus{State: "done", Msg: "Turn complete"},
+			},
+		}
+		rt, _ := startConnectedTerminalsRuntime(t, harness)
+
+		ok, code, res := dispatchTerminalsTest[TerminalsListResultDTO](t, rt, "terminals.list", nil)
+		if !ok || code != "" {
+			t.Fatalf("terminals.list failed: ok=%v code=%s", ok, code)
+		}
+		if len(res.Machines) != 2 {
+			t.Fatalf("expected 2 machines, got %+v", res.Machines)
+		}
+		if res.Machines[0].Name != "remote-a" || res.Machines[0].LiveCount != 2 || res.Machines[0].BlockedCount != 1 {
+			t.Fatalf("remote-a fallback counts wrong: %+v", res.Machines[0])
+		}
+		if res.Machines[1].Name != "remote-b" || res.Machines[1].LiveCount != 1 || res.Machines[1].BlockedCount != 0 {
+			t.Fatalf("remote-b fallback counts wrong: %+v", res.Machines[1])
+		}
+	})
+}
