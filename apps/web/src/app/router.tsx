@@ -470,6 +470,11 @@ export function createAppRoutes(
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("routines"),
+          path: "routines",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
           lazy: lazySecondaryRoute("briefing"),
           path: "briefing",
         },

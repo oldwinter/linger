@@ -23,6 +23,7 @@ import {
   Message01Icon,
   Mic01Icon,
   Plug01Icon,
+  Pulse01Icon,
   Search01Icon,
   Settings01Icon,
   Shield01Icon,
@@ -414,7 +415,7 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "new-document") return LibrariesIcon;
   if (id === "capture-spark") return Idea01Icon;
   if (id === "new-goal") return Flag01Icon;
-  if (id === "open-action-center") return Activity01Icon;
+  if (id === "open-action-center") return Pulse01Icon;
   if (id === "toggle-sidebar") return Compass01Icon;
   return Compass01Icon;
 }

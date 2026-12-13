@@ -584,7 +584,7 @@ func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(
 			handle(conn, frame)
 		}
 	}
-	conn = newACPConn(stdinWrite, wrappedHandle)
+	conn = newACPConnWithLabel(stdinWrite, wrappedHandle, byor.DisplayName)
 	p.conn = conn
 	go func() {
 		p.waitErr = cmd.Wait()

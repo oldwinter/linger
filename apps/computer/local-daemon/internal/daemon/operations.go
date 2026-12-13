@@ -118,8 +118,12 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 			(classified.Code == "model_unavailable" || (classified.Code == "model_not_offered" && result.ModelRejected)) {
 			d.onModelUnavailable(spec.Provider, spec.Model)
 		}
-		if classified.Code == "authentication_required" && d.isByokRun(spec) {
-			result.FailureCode = "byok_authentication_failed"
+		if classified.Code == "authentication_required" {
+			if d.isByokRun(spec) {
+				result.FailureCode = "byok_authentication_failed"
+			} else if d.onRuntimeAuthFailure != nil && spec.Provider != "" {
+				d.onRuntimeAuthFailure(spec.Provider)
+			}
 		}
 	}
 	finishLogArgs := []any{

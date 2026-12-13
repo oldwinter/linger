@@ -2368,6 +2368,28 @@ export interface paths {
     patch: operations["updateRoom"];
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/routines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List Routines across accessible Rooms in the Tenant.
+     * @description A signed-in Human may list Routines across every non-deleted Room in the Tenant where they are a current participating Room member. Archived Rooms remain visible as read-only; deleted Rooms and Rooms the caller cannot participate in are excluded.
+     */
+    get: operations["listTenantRoutines"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/routines": {
     parameters: {
       query?: never;
@@ -24268,6 +24290,38 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listTenantRoutines: {
+    parameters: {
+      query?: {
+        cursor?: components["parameters"]["Cursor"];
+        limit?: components["parameters"]["Limit"];
+        /** @description Narrows results to Routines in this Room. A Room the caller cannot participate in returns an empty items array. */
+        room_id?: components["schemas"]["Id"];
+        /** @description Filter Routines by enabled state. */
+        enabled?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-scoped Routines accessible to the caller, newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutinePage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   listRoomRoutines: {

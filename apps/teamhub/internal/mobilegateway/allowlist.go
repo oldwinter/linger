@@ -131,6 +131,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/mobile/relays"},
 	{"POST", "/v0/mobile/relays"},
 	{"DELETE", "/v0/mobile/relays/:"},
+	{"GET", "/v0/tenants/:/routines"},
 	{"GET", "/v0/rooms/:/routines"},
 	{"POST", "/v0/rooms/:/routines"},
 	{"PATCH", "/v0/routines/:"},

@@ -2421,7 +2421,10 @@ a[href][aria-disabled="true"],
   }
   :root[data-desktop-shell]
     .primary-navigation-items
-    .room-rail-link[aria-current="page"]:not(:hover, :focus-visible) {
+    .room-rail-link:is([aria-current="page"], [data-active="true"]):not(
+      :hover,
+      :focus-visible
+    ) {
     background: transparent;
   }
   :root[data-desktop-shell] .primary-navigation-items .room-rail-link > svg {
@@ -2439,7 +2442,7 @@ a[href][aria-disabled="true"],
   }
   :root[data-desktop-shell]
     .primary-navigation-items
-    .room-rail-link[aria-current="page"]
+    .room-rail-link:is([aria-current="page"], [data-active="true"])
     > svg {
     opacity: 1;
   }
@@ -6388,7 +6391,8 @@ button.question-choice:focus-visible {
     box-shadow var(--app-floating-duration) var(--app-out-quint);
 }
 
-.primary-navigation-items .room-rail-link[aria-current="page"] {
+.primary-navigation-items
+  .room-rail-link:is([aria-current="page"], [data-active="true"]) {
   background: hsl(var(--town-sidebar-muted));
   color: hsl(var(--town-sidebar-foreground));
 }
@@ -6491,7 +6495,7 @@ button.question-choice:focus-visible {
     margin-left: 2px;
   }
   .app-navigation[data-expanded="true"]
-    .room-rail-link:not([aria-current="page"]):hover {
+    .room-rail-link:not([aria-current="page"], [data-active="true"]):hover {
     background: hsl(var(--town-sidebar-muted) / 0.6);
     color: hsl(var(--town-sidebar-foreground));
   }
@@ -7501,7 +7505,10 @@ button.question-choice:focus-visible {
 
   :root[data-desktop-shell][data-theme="dark"]
     .primary-navigation-items
-    .room-rail-link[aria-current="page"]:not(:hover, :focus-visible) {
+    .room-rail-link:is([aria-current="page"], [data-active="true"]):not(
+      :hover,
+      :focus-visible
+    ) {
     background: var(--app-selected);
     box-shadow: inset 0 0 0 1px rgb(255 255 255 / 6%);
   }

@@ -202,6 +202,10 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
     const resumedWorkItems: Array<{ workItemId: string; state: string }> = [];
 
     runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
       .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => {
         if (failInboxLoad) {
           return new Response(JSON.stringify({ message: "upstream timeout" }), {
@@ -312,13 +316,16 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
     fireEvent.click(within(errorAlert).getByRole("button", { name: "Retry" }));
 
     const decisionsRegion = await screen.findByRole("region", {
-      name: "Decisions waiting on you",
+      name: "Needs you",
     });
-    const decisionRows = within(decisionsRegion).getAllByRole("listitem");
-    expect(decisionRows).toHaveLength(2);
-
-    const slackRow = decisionRows[0]!;
-    const githubRow = decisionRows[1]!;
+    // dec-ext-slack-1 is attached to wi-delegated-1 (elevating it into Needs you
+    // with the inline decision card); dec-ext-github-2 is standalone.
+    const slackRow = within(decisionsRegion).getByTestId(
+      "live-center-work-item-wi-delegated-1",
+    );
+    const githubRow = within(decisionsRegion).getByTestId(
+      "live-center-decision-dec-ext-github-2",
+    );
 
     // Expand Slack request details -> safe https:// source link renders with noopener/noreferrer.
     fireEvent.click(
@@ -343,18 +350,18 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
       within(githubRow).queryByRole("link", { name: "Open source thread" }),
     ).toBeNull();
 
-    // 3. Open SnoozePresetBar on Slack decision card -> Escape dismisses ONLY the bar, NOT the drawer.
-    fireEvent.click(within(slackRow).getByRole("button", { name: "Snooze" }));
+    // 3. Open SnoozePresetBar on GitHub decision card -> Escape dismisses ONLY the bar, NOT the drawer.
+    fireEvent.click(within(githubRow).getByRole("button", { name: "Snooze" }));
     expect(
-      within(slackRow).getByRole("button", { name: "Snooze until 1 hour" }),
+      within(githubRow).getByRole("button", { name: "Snooze until 1 hour" }),
     ).toHaveFocus();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(
-      within(slackRow).queryByRole("button", { name: "Cancel" }),
+      within(githubRow).queryByRole("button", { name: "Cancel" }),
     ).not.toBeInTheDocument();
     expect(
-      within(slackRow).getByRole("button", { name: "Snooze" }),
+      within(githubRow).getByRole("button", { name: "Snooze" }),
     ).toHaveFocus();
 
     // 4. Sponsor grants Slack external access and declines GitHub external access.
@@ -392,18 +399,15 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
       ]),
     );
 
-    // 5. Waiting tab displays delegated specialist badge, localized wake_source,
+    // 5. Waiting section displays delegated specialist badge, localized wake_source,
     // safe PR link only (blocking hostless https:// and javascript:), and supports Resume.
-    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
     const waitingRegion = await screen.findByRole("region", {
-      name: "Waiting on external dependencies",
+      name: "Waiting",
     });
     expect(
       within(waitingRegion).getByText("Executing Agent: Security Auditor"),
     ).toBeVisible();
-    expect(
-      within(waitingRegion).getByText("Wake source: GitHub · PR #408"),
-    ).toBeVisible();
+    expect(within(waitingRegion).getByText("GitHub · PR #408")).toBeVisible();
 
     const prLink = within(waitingRegion).getByRole("link", {
       name: /PR #408/i,
@@ -469,7 +473,7 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
     );
 
     const decisionsRegion = await screen.findByRole("region", {
-      name: "Decisions waiting on you",
+      name: "Needs you",
     });
     expect(
       within(decisionsRegion).getByText("Bob Chen on Slack"),

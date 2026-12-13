@@ -72,11 +72,13 @@ const TaskConversationDialog = lazy(() =>
 );
 
 interface AgentTaskItemDetailProps {
+  alwaysShowJumpToRoom?: boolean;
   currentActorId?: string;
   entry: AgentSidebarEntry;
   index: number;
   nowMs: number;
   onBack: () => void;
+  onJumpToRoom?: (roomId: string) => void;
   onOpenItem?: (workItemId: string) => void;
   onStep?: (delta: -1 | 1) => void;
   roomId: string;
@@ -87,11 +89,13 @@ interface AgentTaskItemDetailProps {
 const DESCRIPTION_COLLAPSE_THRESHOLD = 280;
 
 export function AgentTaskItemDetail({
+  alwaysShowJumpToRoom = false,
   currentActorId,
   entry,
   index,
   nowMs,
   onBack,
+  onJumpToRoom,
   onOpenItem,
   onStep,
   roomId,
@@ -320,7 +324,9 @@ export function AgentTaskItemDetail({
   ];
 
   const jumpRoomId = item.work_room_id ?? item.origin_room_id;
-  const canJumpToRoom = Boolean(jumpRoomId && jumpRoomId !== roomId);
+  const canJumpToRoom = Boolean(
+    jumpRoomId && (alwaysShowJumpToRoom || jumpRoomId !== roomId),
+  );
   const description = item.description.trim();
   const isLongDescription = description.length > DESCRIPTION_COLLAPSE_THRESHOLD;
   const shownDescription =
@@ -487,11 +493,15 @@ export function AgentTaskItemDetail({
             {canJumpToRoom && jumpRoomId ? (
               <button
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                onClick={() =>
-                  void navigate(
-                    `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(jumpRoomId)}/chat`,
-                  )
-                }
+                onClick={() => {
+                  if (onJumpToRoom) {
+                    onJumpToRoom(jumpRoomId);
+                  } else {
+                    void navigate(
+                      `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(jumpRoomId)}/chat`,
+                    );
+                  }
+                }}
                 type="button"
               >
                 <Icon icon={Message01Icon} size={12} />
@@ -864,12 +874,14 @@ export function AgentTaskStandaloneDecisionDetail({
   currentActorId,
   decision,
   onBack,
+  onJumpToRoom,
   tenantId,
 }: {
   agentName: string;
   currentActorId?: string;
   decision: TeamHubNeedsYouDecisionItem;
   onBack: () => void;
+  onJumpToRoom?: (roomId: string, messageId?: string) => void;
   tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -879,7 +891,7 @@ export function AgentTaskStandaloneDecisionDetail({
       className="flex min-h-0 flex-1 flex-col outline-none"
       data-testid="agent-task-decision-detail"
     >
-      <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-2.5 py-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-2.5 py-2">
         <button
           className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           onClick={onBack}
@@ -888,6 +900,21 @@ export function AgentTaskStandaloneDecisionDetail({
           <Icon icon={ArrowLeft01Icon} size={14} />
           <span>{t(m.backToList)}</span>
         </button>
+        {onJumpToRoom && decision.room_id ? (
+          <button
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            onClick={() => onJumpToRoom(decision.room_id, decision.message_id)}
+            type="button"
+          >
+            <Icon icon={Message01Icon} size={12} />
+            <span className="max-w-32 truncate">
+              {decision.room_name
+                ? t(m.jumpToRoom, { room: decision.room_name })
+                : t(m.jumpToChat)}
+            </span>
+            <Icon icon={ArrowUpRight01Icon} size={12} />
+          </button>
+        ) : null}
       </div>
       <div className="workspace-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3">
         <div className="flex flex-col gap-1">
