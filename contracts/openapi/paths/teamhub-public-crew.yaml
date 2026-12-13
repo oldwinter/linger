@@ -71,6 +71,11 @@ crewDryRun:
     tags: [Crew]
     operationId: dryRunCrewPlan
     summary: Rehearse one sample request against current vs previewed crew operations without dispatching any task.
+    description: >-
+      Validates suggestion freshness, parent-operation dependencies, focus_areas boundaries,
+      direct_report recipients, and active helper status identically to apply. Returns 409 with
+      CREW_SUGGESTION_STALE, CREW_SUGGESTION_EXPIRED, CREW_HELPER_ARCHIVED, or CREW_HELPER_UNAVAILABLE
+      when the suggestion cannot be rehearsed against live state.
     requestBody:
       required: true
       content:
@@ -196,6 +201,12 @@ crewRevisionUndo:
     tags: [Crew]
     operationId: undoCrewRevision
     summary: Restore the pre-apply crew groups and scenarios for a revision without overwriting later edits.
+    description: >-
+      Replays with the original Idempotency-Key return 200 with Idempotent-Replay: true.
+      Returns 409 with CREW_VERSION_CONFLICT, CREW_UNDO_CONFLICT (including when an active
+      scenario still references a group to be deleted or undo would restore an archived helper),
+      CREW_REVISION_ALREADY_UNDONE (when retried with a new Idempotency-Key), or
+      IDEMPOTENCY_KEY_REUSED.
     parameters:
       - $ref: "../components/common.yaml#/components/parameters/IdempotencyKey"
     requestBody:

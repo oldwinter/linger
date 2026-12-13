@@ -661,6 +661,36 @@ components:
         handoff_mode:
           $ref: "#/components/schemas/CrewHandoffMode"
 
+    CrewDirectReportDisclosure:
+      type: object
+      additionalProperties: false
+      description: >-
+        Server-computed disclosure for direct_report handoff roles identifying the exact
+        sender helper, final recipient helper, and bounded deliverable scope before human confirmation.
+      required:
+        - sender_actor_id
+        - sender_display_name
+        - recipient_actor_id
+        - recipient_display_name
+        - content_scope
+      properties:
+        sender_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        sender_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        recipient_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        recipient_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        content_scope:
+          type: string
+          minLength: 1
+          maxLength: 200
+
     CrewProposedOperation:
       type: object
       additionalProperties: false
@@ -716,6 +746,8 @@ components:
             maxLength: 128
         selectable:
           type: boolean
+        direct_report_disclosure:
+          $ref: "#/components/schemas/CrewDirectReportDisclosure"
 
     CrewOutOfScopeFollowup:
       type: object
@@ -1110,8 +1142,14 @@ components:
             $ref: "#/components/schemas/CrewLifeWheelArea"
           description: >-
             Optional structured life-domain areas selected by the user (e.g. a subset of the
-            8 life_wheel domains). When provided, diagnosis and proposed operations stay within
-            these areas and never score or speculate about unselected areas.
+            8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these
+            areas and forbids mutating untagged or unselected-area objects without scoring absent
+            areas. Diagnosis still reads the owner's structured private workspace metadata
+            (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional
+            focus_prompt, recent feedback notes, and suppression reasons — never raw chat message
+            bodies, attachments, personal wiki, or memory text) and sends it to the owner's
+            configured Another Me model runtime (which may use an external model provider),
+            retaining suggestion and model-call records server-side.
         focus_prompt:
           type: string
           maxLength: 400
@@ -1216,6 +1254,8 @@ components:
           type: string
           minLength: 1
           maxLength: 200
+        direct_report_disclosure:
+          $ref: "#/components/schemas/CrewDirectReportDisclosure"
 
     CrewRoutePreview:
       type: object

@@ -15541,7 +15541,7 @@ type CrewBottleneck struct {
 
 // CrewDiagnoseRequest defines model for CrewDiagnoseRequest.
 type CrewDiagnoseRequest struct {
-	// FocusAreas Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). When provided, diagnosis and proposed operations stay within these areas and never score or speculate about unselected areas.
+	// FocusAreas Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side.
 	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
 	FocusPrompt *string              `json:"focus_prompt,omitempty"`
 
@@ -15560,6 +15560,19 @@ type CrewDiagnoseResponse struct {
 
 // CrewDiagnosisVerdict defines model for CrewDiagnosisVerdict.
 type CrewDiagnosisVerdict string
+
+// CrewDirectReportDisclosure Server-computed disclosure for direct_report handoff roles identifying the exact sender helper, final recipient helper, and bounded deliverable scope before human confirmation.
+type CrewDirectReportDisclosure struct {
+	ContentScope string `json:"content_scope"`
+
+	// RecipientActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RecipientActorId     Id     `json:"recipient_actor_id"`
+	RecipientDisplayName string `json:"recipient_display_name"`
+
+	// SenderActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SenderActorId     Id     `json:"sender_actor_id"`
+	SenderDisplayName string `json:"sender_display_name"`
+}
 
 // CrewDryRunExample defines model for CrewDryRunExample.
 type CrewDryRunExample struct {
@@ -15812,14 +15825,17 @@ type CrewPreferencesUpdateRequest struct {
 
 // CrewProposedOperation defines model for CrewProposedOperation.
 type CrewProposedOperation struct {
-	AfterSummary  string               `json:"after_summary"`
-	BeforeSummary string               `json:"before_summary"`
-	EvidenceIds   []string             `json:"evidence_ids"`
-	ImpactScope   string               `json:"impact_scope"`
-	Kind          CrewOperationKind    `json:"kind"`
-	OperationId   string               `json:"operation_id"`
-	Payload       CrewOperationPayload `json:"payload"`
-	Selectable    bool                 `json:"selectable"`
+	AfterSummary  string `json:"after_summary"`
+	BeforeSummary string `json:"before_summary"`
+
+	// DirectReportDisclosure Server-computed disclosure for direct_report handoff roles identifying the exact sender helper, final recipient helper, and bounded deliverable scope before human confirmation.
+	DirectReportDisclosure *CrewDirectReportDisclosure `json:"direct_report_disclosure,omitempty"`
+	EvidenceIds            []string                    `json:"evidence_ids"`
+	ImpactScope            string                      `json:"impact_scope"`
+	Kind                   CrewOperationKind           `json:"kind"`
+	OperationId            string                      `json:"operation_id"`
+	Payload                CrewOperationPayload        `json:"payload"`
+	Selectable             bool                        `json:"selectable"`
 
 	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TargetActorId *Id                     `json:"target_actor_id,omitempty"`
@@ -15891,11 +15907,14 @@ type CrewRoutePreviewMode string
 // CrewRouteStep defines model for CrewRouteStep.
 type CrewRouteStep struct {
 	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ActorId     *Id              `json:"actor_id,omitempty"`
-	DisplayName *string          `json:"display_name,omitempty"`
-	HandoffMode *CrewHandoffMode `json:"handoff_mode,omitempty"`
-	Label       string           `json:"label"`
-	RoleKind    *CrewRoleKind    `json:"role_kind,omitempty"`
+	ActorId *Id `json:"actor_id,omitempty"`
+
+	// DirectReportDisclosure Server-computed disclosure for direct_report handoff roles identifying the exact sender helper, final recipient helper, and bounded deliverable scope before human confirmation.
+	DirectReportDisclosure *CrewDirectReportDisclosure `json:"direct_report_disclosure,omitempty"`
+	DisplayName            *string                     `json:"display_name,omitempty"`
+	HandoffMode            *CrewHandoffMode            `json:"handoff_mode,omitempty"`
+	Label                  string                      `json:"label"`
+	RoleKind               *CrewRoleKind               `json:"role_kind,omitempty"`
 }
 
 // CrewScenario defines model for CrewScenario.

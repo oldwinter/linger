@@ -8310,7 +8310,10 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Rehearse one sample request against current vs previewed crew operations without dispatching any task. */
+    /**
+     * Rehearse one sample request against current vs previewed crew operations without dispatching any task.
+     * @description Validates suggestion freshness, parent-operation dependencies, focus_areas boundaries, direct_report recipients, and active helper status identically to apply. Returns 409 with CREW_SUGGESTION_STALE, CREW_SUGGESTION_EXPIRED, CREW_HELPER_ARCHIVED, or CREW_HELPER_UNAVAILABLE when the suggestion cannot be rehearsed against live state.
+     */
     post: operations["dryRunCrewPlan"];
     delete?: never;
     options?: never;
@@ -8370,7 +8373,10 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Restore the pre-apply crew groups and scenarios for a revision without overwriting later edits. */
+    /**
+     * Restore the pre-apply crew groups and scenarios for a revision without overwriting later edits.
+     * @description Replays with the original Idempotency-Key return 200 with Idempotent-Replay: true. Returns 409 with CREW_VERSION_CONFLICT, CREW_UNDO_CONFLICT (including when an active scenario still references a group to be deleted or undo would restore an archived helper), CREW_REVISION_ALREADY_UNDONE (when retried with a new Idempotency-Key), or IDEMPOTENCY_KEY_REUSED.
+     */
     post: operations["undoCrewRevision"];
     delete?: never;
     options?: never;
@@ -21330,6 +21336,14 @@ export interface components {
       handoff_to_actor_id?: components["schemas"]["Id"];
       handoff_mode?: components["schemas"]["CrewHandoffMode"];
     };
+    /** @description Server-computed disclosure for direct_report handoff roles identifying the exact sender helper, final recipient helper, and bounded deliverable scope before human confirmation. */
+    CrewDirectReportDisclosure: {
+      sender_actor_id: components["schemas"]["Id"];
+      sender_display_name: string;
+      recipient_actor_id: components["schemas"]["Id"];
+      recipient_display_name: string;
+      content_scope: string;
+    };
     CrewProposedOperation: {
       operation_id: string;
       kind: components["schemas"]["CrewOperationKind"];
@@ -21343,6 +21357,7 @@ export interface components {
       payload: components["schemas"]["CrewOperationPayload"];
       evidence_ids: string[];
       selectable: boolean;
+      direct_report_disclosure?: components["schemas"]["CrewDirectReportDisclosure"];
     };
     /** @enum {string} */
     CrewEvidenceKind:
@@ -21492,7 +21507,7 @@ export interface components {
     };
     CrewDiagnoseRequest: {
       template_lens?: components["schemas"]["CrewTemplateLens"];
-      /** @description Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). When provided, diagnosis and proposed operations stay within these areas and never score or speculate about unselected areas. */
+      /** @description Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side. */
       focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
       focus_prompt?: string;
       window_days?: number;
@@ -21527,6 +21542,7 @@ export interface components {
       role_kind?: components["schemas"]["CrewRoleKind"];
       handoff_mode?: components["schemas"]["CrewHandoffMode"];
       label: string;
+      direct_report_disclosure?: components["schemas"]["CrewDirectReportDisclosure"];
     };
     CrewRoutePreview: {
       /** @enum {string} */
