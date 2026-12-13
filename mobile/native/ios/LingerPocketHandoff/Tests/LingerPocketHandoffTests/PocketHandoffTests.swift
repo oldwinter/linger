@@ -689,4 +689,14 @@ struct PocketHandoffTests {
         #expect(await controller.phaseHistory == [.listening, .connectingMac, .speaking, .dismissed])
     }
     #endif
+
+    @Test("Builds validated helper deep-link URLs matching TeamHub and Android routes")
+    func helperDeepLinkBuilder() throws {
+        #expect(HelperDeepLinkBuilder.helpersURL().absoluteString == "lingerx://helpers")
+        #expect(HelperDeepLinkBuilder.helpersURL(hostId: "mac-studio-01").absoluteString == "lingerx://helpers?host_id=mac-studio-01")
+        #expect(HelperDeepLinkBuilder.helperURL(helperId: "agt_42", hostId: "mac-studio-01")?.absoluteString == "lingerx://helper/agt_42?host_id=mac-studio-01")
+        #expect(HelperDeepLinkBuilder.helperURL(helperId: "../etc/passwd") == nil)
+        #expect(HelperDeepLinkBuilder.helperURL(helperId: "  ") == nil)
+        #expect(HelperPurposeKind.allCases.map(\.rawValue) == ["one_time_goal", "ongoing_help", "on_demand_qa"])
+    }
 }

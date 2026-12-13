@@ -28,6 +28,11 @@ type TenantAgent struct {
 	Actor                 Actor                    `json:"actor"`
 	AgentManagementID     string                   `json:"agent_management_id"`
 	AgentType             string                   `json:"agent_type"`
+	Status                string                   `json:"status,omitempty"`
+	ArchivedAt            *time.Time               `json:"archived_at,omitempty"`
+	HelperPurpose         *string                  `json:"helper_purpose,omitempty"`
+	HelperRule            *string                  `json:"helper_rule,omitempty"`
+	DirectRoomID          *string                  `json:"direct_room_id,omitempty"`
 	AvatarImageURL        *string                  `json:"avatar_image_url,omitempty"`
 	AvatarKey             *string                  `json:"avatar_key,omitempty"`
 	ConfigurationRevision int64                    `json:"configuration_revision"`
@@ -373,6 +378,13 @@ type WorkItemAssignment struct {
 	Actor      ActorRef  `json:"actor"`
 	AssignedBy *ActorRef `json:"assigned_by,omitempty"`
 	AssignedAt time.Time `json:"assigned_at"`
+}
+
+type WorkItemDeliverable struct {
+	Kind    string  `json:"kind"`
+	Label   string  `json:"label"`
+	Ref     *string `json:"ref,omitempty"`
+	Summary *string `json:"summary,omitempty"`
 }
 
 type WorkItemTaskExecutionSummary struct {

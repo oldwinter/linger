@@ -173,7 +173,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 		PushProvider:            rt.pushProv,
 		AndroidProgressNotifier: progressNotifier,
 		OnNotify: func() {
-			rt.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
+			rt.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "helpers", "settings")
 		},
 		OnNavigate: func(tab int, path string) {
 			rt.emitEvent(EventEnvelope{
@@ -665,7 +665,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			return nil, "", err
 		}
 		r.disableDemoIfActive()
-		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"connected": true}, "", nil
 
 	case "host.reconnect":
@@ -683,7 +683,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.mu.Lock()
 		r.httpClient = nil
 		r.mu.Unlock()
-		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"disconnected": true}, "", nil
 
 	case "host.refresh":
@@ -693,7 +693,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := r.store.RefreshActiveHost(ctx); err != nil {
 			return nil, "", err
 		}
-		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"refreshed": true}, "", nil
 
 	case "host.probe":
@@ -786,7 +786,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.media != nil {
 			_ = r.media.clear()
 		}
-		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"unpaired": true}, "", nil
 
 	case "companion.devices":
@@ -1496,6 +1496,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if data, code, handled, err := r.dispatchSettingsDepthAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
+		if data, code, handled, err := r.dispatchHelpersAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }
@@ -1603,6 +1606,9 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 				SkillManifests:    nonNilSlice(snap.SkillManifests),
 				ActorAvatars:      BuildActorAvatarMap(agents, actors, nil, nil),
 			}
+
+		case sc == "helpers":
+			data["helpers"] = r.buildHelpersScope(snap)
 
 		case sc == "settings":
 			hosts := snap.Hosts

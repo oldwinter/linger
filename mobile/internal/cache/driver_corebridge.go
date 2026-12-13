@@ -63,44 +63,71 @@ type memEmbeddingRow struct {
 	vecBlob    []byte
 }
 
+type memHelperRow struct {
+	tenantID  string
+	helperID  string
+	archived  int64
+	payload   string
+	updatedAt string
+}
+
+type memRecoveredDraftRow struct {
+	id             string
+	tenantID       string
+	helperID       string
+	roomID         string
+	idempotencyKey string
+	text           string
+	reasonCode     string
+	createdAt      string
+}
+
 type memoryDB struct {
-	mu          sync.RWMutex
-	closed      bool
-	maxVersion  int64
-	nextOutbox  int64
-	rooms       map[string]memPayloadRow
-	messages    map[string]memMessageRow
-	actors      map[string]memPayloadRow
-	workItems   map[string]memPayloadRow
-	routines    map[string]memPayloadRow
-	rtPages     map[[2]string]string
-	pocketNotes map[string]memPocketNoteRow
-	documents   map[string]memPayloadRow
-	localModels map[string]string
-	searchFTS   []memFTSRow
-	outbox      []memOutboxRow
-	outboxKeys  map[string]struct{}
-	embeddings  map[string]memEmbeddingRow
-	memories    map[string]memPayloadRow
-	wikiNodes   map[string]memPayloadRow
+	mu              sync.RWMutex
+	closed          bool
+	maxVersion      int64
+	appliedVersions map[int64]bool
+	nextOutbox      int64
+	rooms           map[string]memPayloadRow
+	messages        map[string]memMessageRow
+	actors          map[string]memPayloadRow
+	workItems       map[string]memPayloadRow
+	routines        map[string]memPayloadRow
+	rtPages         map[[2]string]string
+	pocketNotes     map[string]memPocketNoteRow
+	documents       map[string]memPayloadRow
+	localModels     map[string]string
+	searchFTS       []memFTSRow
+	outbox          []memOutboxRow
+	outboxKeys      map[string]struct{}
+	embeddings      map[string]memEmbeddingRow
+	memories        map[string]memPayloadRow
+	wikiNodes       map[string]memPayloadRow
+	helpers         map[string]memHelperRow
+	recoveredDrafts map[string]memRecoveredDraftRow
+	recoveredKeys   map[string]struct{}
 }
 
 func newMemoryDB() *memoryDB {
 	return &memoryDB{
-		nextOutbox:  1,
-		rooms:       map[string]memPayloadRow{},
-		messages:    map[string]memMessageRow{},
-		actors:      map[string]memPayloadRow{},
-		workItems:   map[string]memPayloadRow{},
-		routines:    map[string]memPayloadRow{},
-		rtPages:     map[[2]string]string{},
-		pocketNotes: map[string]memPocketNoteRow{},
-		documents:   map[string]memPayloadRow{},
-		localModels: map[string]string{},
-		outboxKeys:  map[string]struct{}{},
-		embeddings:  map[string]memEmbeddingRow{},
-		memories:    map[string]memPayloadRow{},
-		wikiNodes:   map[string]memPayloadRow{},
+		appliedVersions: map[int64]bool{},
+		nextOutbox:      1,
+		rooms:           map[string]memPayloadRow{},
+		messages:        map[string]memMessageRow{},
+		actors:          map[string]memPayloadRow{},
+		workItems:       map[string]memPayloadRow{},
+		routines:        map[string]memPayloadRow{},
+		rtPages:         map[[2]string]string{},
+		pocketNotes:     map[string]memPocketNoteRow{},
+		documents:       map[string]memPayloadRow{},
+		localModels:     map[string]string{},
+		outboxKeys:      map[string]struct{}{},
+		embeddings:      map[string]memEmbeddingRow{},
+		memories:        map[string]memPayloadRow{},
+		wikiNodes:       map[string]memPayloadRow{},
+		helpers:         map[string]memHelperRow{},
+		recoveredDrafts: map[string]memRecoveredDraftRow{},
+		recoveredKeys:   map[string]struct{}{},
 	}
 }
 
@@ -124,23 +151,27 @@ func (m *memoryDB) Execute(ctx context.Context, rawSQL string, args ...any) erro
 }
 
 type memoryDBSnapshot struct {
-	maxVersion  int64
-	nextOutbox  int64
-	rooms       map[string]memPayloadRow
-	messages    map[string]memMessageRow
-	actors      map[string]memPayloadRow
-	workItems   map[string]memPayloadRow
-	routines    map[string]memPayloadRow
-	rtPages     map[[2]string]string
-	pocketNotes map[string]memPocketNoteRow
-	documents   map[string]memPayloadRow
-	localModels map[string]string
-	searchFTS   []memFTSRow
-	outbox      []memOutboxRow
-	outboxKeys  map[string]struct{}
-	embeddings  map[string]memEmbeddingRow
-	memories    map[string]memPayloadRow
-	wikiNodes   map[string]memPayloadRow
+	maxVersion      int64
+	appliedVersions map[int64]bool
+	nextOutbox      int64
+	rooms           map[string]memPayloadRow
+	messages        map[string]memMessageRow
+	actors          map[string]memPayloadRow
+	workItems       map[string]memPayloadRow
+	routines        map[string]memPayloadRow
+	rtPages         map[[2]string]string
+	pocketNotes     map[string]memPocketNoteRow
+	documents       map[string]memPayloadRow
+	localModels     map[string]string
+	searchFTS       []memFTSRow
+	outbox          []memOutboxRow
+	outboxKeys      map[string]struct{}
+	embeddings      map[string]memEmbeddingRow
+	memories        map[string]memPayloadRow
+	wikiNodes       map[string]memPayloadRow
+	helpers         map[string]memHelperRow
+	recoveredDrafts map[string]memRecoveredDraftRow
+	recoveredKeys   map[string]struct{}
 }
 
 func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
@@ -150,28 +181,33 @@ func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
 		embeddings[k] = v
 	}
 	return memoryDBSnapshot{
-		maxVersion:  m.maxVersion,
-		nextOutbox:  m.nextOutbox,
-		rooms:       maps.Clone(m.rooms),
-		messages:    maps.Clone(m.messages),
-		actors:      maps.Clone(m.actors),
-		workItems:   maps.Clone(m.workItems),
-		routines:    maps.Clone(m.routines),
-		rtPages:     maps.Clone(m.rtPages),
-		pocketNotes: maps.Clone(m.pocketNotes),
-		documents:   maps.Clone(m.documents),
-		localModels: maps.Clone(m.localModels),
-		searchFTS:   slices.Clone(m.searchFTS),
-		outbox:      slices.Clone(m.outbox),
-		outboxKeys:  maps.Clone(m.outboxKeys),
-		embeddings:  embeddings,
-		memories:    maps.Clone(m.memories),
-		wikiNodes:   maps.Clone(m.wikiNodes),
+		maxVersion:      m.maxVersion,
+		appliedVersions: maps.Clone(m.appliedVersions),
+		nextOutbox:      m.nextOutbox,
+		rooms:           maps.Clone(m.rooms),
+		messages:        maps.Clone(m.messages),
+		actors:          maps.Clone(m.actors),
+		workItems:       maps.Clone(m.workItems),
+		routines:        maps.Clone(m.routines),
+		rtPages:         maps.Clone(m.rtPages),
+		pocketNotes:     maps.Clone(m.pocketNotes),
+		documents:       maps.Clone(m.documents),
+		localModels:     maps.Clone(m.localModels),
+		searchFTS:       slices.Clone(m.searchFTS),
+		outbox:          slices.Clone(m.outbox),
+		outboxKeys:      maps.Clone(m.outboxKeys),
+		embeddings:      embeddings,
+		memories:        maps.Clone(m.memories),
+		wikiNodes:       maps.Clone(m.wikiNodes),
+		helpers:         maps.Clone(m.helpers),
+		recoveredDrafts: maps.Clone(m.recoveredDrafts),
+		recoveredKeys:   maps.Clone(m.recoveredKeys),
 	}
 }
 
 func (m *memoryDB) restoreLocked(s memoryDBSnapshot) {
 	m.maxVersion = s.maxVersion
+	m.appliedVersions = s.appliedVersions
 	m.nextOutbox = s.nextOutbox
 	m.rooms = s.rooms
 	m.messages = s.messages
@@ -188,6 +224,9 @@ func (m *memoryDB) restoreLocked(s memoryDBSnapshot) {
 	m.embeddings = s.embeddings
 	m.memories = s.memories
 	m.wikiNodes = s.wikiNodes
+	m.helpers = s.helpers
+	m.recoveredDrafts = s.recoveredDrafts
+	m.recoveredKeys = s.recoveredKeys
 }
 
 func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
@@ -225,6 +264,13 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 	norm := normalizeSQL(rawSQL)
 
 	switch {
+	case norm == "SELECT version FROM schema_migrations":
+		vals := make([][]any, 0, len(m.appliedVersions))
+		for v := range m.appliedVersions {
+			vals = append(vals, []any{v})
+		}
+		return Rows{Values: vals}, nil
+
 	case strings.HasPrefix(norm, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"):
 		return Rows{Values: [][]any{{m.maxVersion}}}, nil
 
@@ -332,6 +378,41 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 	case strings.HasPrefix(norm, "SELECT payload_json FROM wiki_nodes"):
 		return queryPayloadTable(m.wikiNodes, optionalStringArg(args, 0)), nil
 
+	case strings.HasPrefix(norm, "SELECT payload_json FROM helpers_cache WHERE tenant_id = ?"):
+		tenantID := asString(args, 0)
+		list := make([]memHelperRow, 0, len(m.helpers))
+		for _, r := range m.helpers {
+			if r.tenantID == tenantID {
+				list = append(list, r)
+			}
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].archived != list[j].archived {
+				return list[i].archived < list[j].archived
+			}
+			return list[i].updatedAt > list[j].updatedAt
+		})
+		vals := make([][]any, len(list))
+		for i, r := range list {
+			vals[i] = []any{r.payload}
+		}
+		return Rows{Values: vals}, nil
+
+	case strings.HasPrefix(norm, "SELECT id, tenant_id, helper_id, room_id, idempotency_key, text, reason_code, created_at FROM helper_recovered_drafts WHERE tenant_id = ?"):
+		tenantID := asString(args, 0)
+		list := make([]memRecoveredDraftRow, 0, len(m.recoveredDrafts))
+		for _, r := range m.recoveredDrafts {
+			if r.tenantID == tenantID {
+				list = append(list, r)
+			}
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].createdAt > list[j].createdAt })
+		vals := make([][]any, len(list))
+		for i, r := range list {
+			vals[i] = []any{r.id, r.tenantID, r.helperID, r.roomID, r.idempotencyKey, r.text, r.reasonCode, r.createdAt}
+		}
+		return Rows{Values: vals}, nil
+
 	case strings.HasPrefix(norm, "SELECT COUNT(*) FROM "):
 		table := strings.TrimSpace(strings.TrimPrefix(norm, "SELECT COUNT(*) FROM "))
 		return Rows{Values: [][]any{{m.tableCountLocked(table)}}}, nil
@@ -353,8 +434,11 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES ("):
 		rest := strings.TrimPrefix(norm, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (")
 		var v int64
-		if _, err := fmt.Sscanf(rest, "%d", &v); err == nil && v > m.maxVersion {
-			m.maxVersion = v
+		if _, err := fmt.Sscanf(rest, "%d", &v); err == nil {
+			m.appliedVersions[v] = true
+			if v > m.maxVersion {
+				m.maxVersion = v
+			}
 		}
 		return nil
 
@@ -408,6 +492,78 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 
 	case strings.HasPrefix(norm, "INSERT INTO local_models_snapshot("):
 		m.localModels[asString(args, 0)] = asString(args, 1)
+		return nil
+
+	case strings.HasPrefix(norm, "DELETE FROM search_fts WHERE entity_type='helper' AND entity_id IN ("):
+		tenantID := asString(args, 0)
+		tenantHelpers := map[string]struct{}{}
+		for _, h := range m.helpers {
+			if h.tenantID == tenantID {
+				tenantHelpers[h.helperID] = struct{}{}
+			}
+		}
+		dst := m.searchFTS[:0]
+		for _, r := range m.searchFTS {
+			if r.entityType == "helper" {
+				if _, ok := tenantHelpers[r.entityID]; ok {
+					continue
+				}
+			}
+			dst = append(dst, r)
+		}
+		m.searchFTS = dst
+		return nil
+
+	case norm == "DELETE FROM helpers_cache WHERE tenant_id = ?":
+		tenantID := asString(args, 0)
+		for k, h := range m.helpers {
+			if h.tenantID == tenantID {
+				delete(m.helpers, k)
+			}
+		}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO helpers_cache("):
+		tid := asString(args, 0)
+		hid := asString(args, 1)
+		m.helpers[tid+"\x00"+hid] = memHelperRow{
+			tenantID:  tid,
+			helperID:  hid,
+			archived:  asInt64(args, 4),
+			payload:   asString(args, 5),
+			updatedAt: asString(args, 6),
+		}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO helper_recovered_drafts("):
+		id := asString(args, 0)
+		ikey := asString(args, 4)
+		if _, dup := m.recoveredDrafts[id]; dup {
+			return nil
+		}
+		if _, dup := m.recoveredKeys[ikey]; dup {
+			return nil
+		}
+		m.recoveredKeys[ikey] = struct{}{}
+		m.recoveredDrafts[id] = memRecoveredDraftRow{
+			id:             id,
+			tenantID:       asString(args, 1),
+			helperID:       asString(args, 2),
+			roomID:         asString(args, 3),
+			idempotencyKey: ikey,
+			text:           asString(args, 5),
+			reasonCode:     asString(args, 6),
+			createdAt:      asString(args, 7),
+		}
+		return nil
+
+	case norm == "DELETE FROM helper_recovered_drafts WHERE tenant_id = ? AND id = ?":
+		tid := asString(args, 0)
+		id := asString(args, 1)
+		if row, ok := m.recoveredDrafts[id]; ok && row.tenantID == tid {
+			delete(m.recoveredDrafts, id)
+			delete(m.recoveredKeys, row.idempotencyKey)
+		}
 		return nil
 
 	case strings.HasPrefix(norm, "DELETE FROM search_fts WHERE entity_type='"):
@@ -550,6 +706,10 @@ func (m *memoryDB) tableCountLocked(table string) int64 {
 		return int64(len(m.memories))
 	case "wiki_nodes":
 		return int64(len(m.wikiNodes))
+	case "helpers_cache":
+		return int64(len(m.helpers))
+	case "helper_recovered_drafts":
+		return int64(len(m.recoveredDrafts))
 	default:
 		return 0
 	}
@@ -586,6 +746,11 @@ func (m *memoryDB) clearTableLocked(table string) {
 		clear(m.memories)
 	case "wiki_nodes":
 		clear(m.wikiNodes)
+	case "helpers_cache":
+		clear(m.helpers)
+	case "helper_recovered_drafts":
+		clear(m.recoveredDrafts)
+		clear(m.recoveredKeys)
 	}
 }
 
