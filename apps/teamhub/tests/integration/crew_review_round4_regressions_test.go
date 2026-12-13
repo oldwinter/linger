@@ -2,6 +2,8 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -922,5 +924,431 @@ func TestCrewReviewR4_UnsupportedRemoveRoleEntryOverrideRejected(t *testing.T) {
 	}
 	if !strings.Contains(bothApplied.Revision.Summary, "Gamma") || !strings.Contains(bothApplied.Revision.Summary, "Beta") {
 		t.Fatalf("receipt must reflect both Gamma entry and Beta removal, got %q", bothApplied.Revision.Summary)
+	}
+}
+
+// TestCrewReviewR5_CrossInstanceManualOrderingAndOwnerIsolation verifies that PostgreSQL-ordered
+// diagnosis request tokens retain the latest valid goal across multiple crew.Service instances
+// sharing the same DB, without blocking on invalid newer requests, breaking sequential re-diagnosis,
+// leaking across owners, or breaking legacy suggestions lacking diagnosis_request_token.
+func TestCrewReviewR5_CrossInstanceManualOrderingAndOwnerIsolation(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	tpl := httpapi.CrewEffectiveTemplateExpertPanel
+	slot := httpapi.CrewGroupSlotOngoingHelp
+
+	env, pool := newConnectedAnotherMeEnv(t, nil)
+	alice := env.login("alice", alicePassword)
+	alpha := createTestHelper(t, env, alice, "Alpha", "Helper", "Only test.", "r5-ord-a")
+
+	makeGroupOp := func(name string, in crew.DiagnosisInput) httpapi.CrewProposedOperation {
+		return httpapi.CrewProposedOperation{
+			OperationId: "op_grp", Kind: httpapi.CrewOpUpsertGroup, TemplateLens: tpl,
+			TargetKind: httpapi.CrewOpTargetGroup, TargetLabel: name,
+			BeforeSummary: "None", AfterSummary: "Group " + name,
+			ImpactScope: "New tasks only.", EvidenceIds: firstEvidenceIDs(in), Selectable: true,
+			Payload: httpapi.CrewOperationPayload{
+				GroupKey: ptrStr("r5_grp"), GroupName: ptrStr(name),
+				TemplateKind: &tpl, PurposeSlot: &slot,
+				MemberActorIds: &[]string{alpha.Actor.ID},
+			},
+		}
+	}
+
+	modes := []string{
+		"split_old_first",
+		"split_new_first",
+		"split_new_invalid",
+		"single_old_first",
+		"single_new_first",
+		"single_new_invalid",
+	}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			entered := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			release := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			diag := ctxScriptedCrewDiagnoser{
+				fn: func(c context.Context, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+					idx := 0
+					if in.FocusPrompt == "new" {
+						idx = 1
+					}
+					close(entered[idx])
+					select {
+					case <-release[idx]:
+					case <-c.Done():
+						return crew.DiagnosisDraft{}, c.Err()
+					}
+					op := makeGroupOp(in.FocusPrompt, in)
+					if strings.HasSuffix(mode, "new_invalid") && idx == 1 {
+						op.OperationId = ""
+					}
+					return crew.DiagnosisDraft{
+						Verdict:             httpapi.CrewVerdictPropose,
+						RecommendedTemplate: tpl,
+						MatterKey:           "r5_" + mode + "_" + in.FocusPrompt,
+						Headline:            "Organize " + in.FocusPrompt,
+						Summary:             "Group " + in.FocusPrompt,
+						Operations:          []httpapi.CrewProposedOperation{op},
+						ModelUsed:           "controlled-r5-model",
+					}, nil
+				},
+			}
+
+			svcA := crew.New(pool, nil, diag, nil)
+			svcs := []*crew.Service{svcA, svcA}
+			if strings.HasPrefix(mode, "split") {
+				svcs[1] = crew.New(pool, nil, diag, nil)
+			}
+
+			results := []chan error{make(chan error, 1), make(chan error, 1)}
+			for i, label := range []string{"old", "new"} {
+				lbl := label
+				idx := i
+				go func() {
+					_, err := svcs[idx].DiagnoseForOwner(ctx, acmeTenant, "actor_acme_alice", httpapi.CrewSuggestionOriginManual, httpapi.CrewDiagnoseRequest{
+						FocusPrompt: &lbl,
+					})
+					results[idx] <- err
+				}()
+				select {
+				case <-entered[idx]:
+				case <-ctx.Done():
+					t.Fatalf("timed out waiting for request %s", lbl)
+				}
+			}
+
+			order := []int{0, 1}
+			if strings.Contains(mode, "new_") {
+				order = []int{1, 0}
+			}
+			var errs [2]error
+			for _, idx := range order {
+				close(release[idx])
+				select {
+				case errs[idx] = <-results[idx]:
+				case <-ctx.Done():
+					t.Fatalf("timed out waiting for completion idx=%d", idx)
+				}
+			}
+
+			var headline string
+			if err := pool.QueryRow(ctx, `
+				SELECT payload_json->>'headline'
+				FROM crew_suggestions
+				WHERE tenant_id = $1 AND owner_actor_id = 'actor_acme_alice' AND status = 'proposed'
+			`, acmeTenant).Scan(&headline); err != nil {
+				t.Fatalf("query active proposed headline: %v", err)
+			}
+
+			if strings.HasSuffix(mode, "new_invalid") {
+				if !errors.Is(errs[1], crew.ErrInvalidModelOutput) || errs[0] != nil || !strings.Contains(headline, "old") {
+					t.Fatalf("invalid newer request must not block valid older request: old=%v new=%v active=%q", errs[0], errs[1], headline)
+				}
+				return
+			}
+			if errs[1] != nil || !strings.Contains(headline, "new") {
+				t.Fatalf("newer request must win and be retained: old=%v new=%v active=%q", errs[0], errs[1], headline)
+			}
+			if order[0] == 1 && !errors.Is(errs[0], crew.ErrSuggestionStale) {
+				t.Fatalf("late older request must fail ErrSuggestionStale, got %v", errs[0])
+			}
+			if order[0] == 0 && errs[0] != nil {
+				t.Fatalf("earlier request finishing before newer request should succeed, got %v", errs[0])
+			}
+		})
+	}
+
+	t.Run("sequential_cross_instance_cross_owner_and_legacy_rows", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		// 1. Insert a legacy suggestion row WITHOUT diagnosis_request_token in payload_json.
+		legacyPayload, _ := json.Marshal(map[string]any{
+			"headline":   "Legacy proposal",
+			"summary":    "Pre-token proposal",
+			"operations": []any{},
+		})
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO crew_suggestions (
+				id, tenant_id, owner_actor_id, origin, status, verdict,
+				template_lens, recommended_template, focus_areas, matter_key,
+				evidence_fingerprint, base_crew_version, model_used, payload_json, expires_at
+			) VALUES (
+				'csug_r5_legacy', $1, 'actor_acme_alice', 'manual', 'proposed', 'propose',
+				'auto', 'expert_panel', ARRAY[]::text[], 'legacy_matter',
+				'legacy_fp', 1, 'legacy-model', $2::jsonb, NOW() + INTERVAL '24 hours'
+			)
+		`, acmeTenant, string(legacyPayload)); err != nil {
+			t.Fatalf("insert legacy suggestion: %v", err)
+		}
+
+		// 2. Two independent instances run sequential diagnoses on Alice -> both succeed and supersede legacy.
+		seqDiag := ctxScriptedCrewDiagnoser{
+			fn: func(_ context.Context, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+				return crew.DiagnosisDraft{
+					Verdict:             httpapi.CrewVerdictPropose,
+					RecommendedTemplate: tpl,
+					MatterKey:           "r5_seq_" + in.FocusPrompt,
+					Headline:            "Seq " + in.FocusPrompt,
+					Summary:             "Seq " + in.FocusPrompt,
+					Operations:          []httpapi.CrewProposedOperation{makeGroupOp(in.FocusPrompt, in)},
+					ModelUsed:           "controlled-r5-model",
+				}, nil
+			},
+		}
+		svc1 := crew.New(pool, nil, seqDiag, nil)
+		svc2 := crew.New(pool, nil, seqDiag, nil)
+		p1, p2 := "seq_one", "seq_two"
+		r1, err := svc1.DiagnoseForOwner(ctx, acmeTenant, "actor_acme_alice", httpapi.CrewSuggestionOriginManual, httpapi.CrewDiagnoseRequest{FocusPrompt: &p1})
+		if err != nil {
+			t.Fatalf("sequential diagnose 1 after legacy row failed: %v", err)
+		}
+		r2, err := svc2.DiagnoseForOwner(ctx, acmeTenant, "actor_acme_alice", httpapi.CrewSuggestionOriginManual, httpapi.CrewDiagnoseRequest{FocusPrompt: &p2})
+		if err != nil {
+			t.Fatalf("sequential diagnose 2 on second instance failed: %v", err)
+		}
+		var stLegacy, stR1, stR2 string
+		if err := pool.QueryRow(ctx, `SELECT status FROM crew_suggestions WHERE id='csug_r5_legacy'`).Scan(&stLegacy); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT status FROM crew_suggestions WHERE id=$1`, r1.Suggestion.Id).Scan(&stR1); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT status FROM crew_suggestions WHERE id=$1`, r2.Suggestion.Id).Scan(&stR2); err != nil {
+			t.Fatal(err)
+		}
+		if stLegacy != "superseded" || stR1 != "superseded" || stR2 != "proposed" {
+			t.Fatalf("expected legacy=superseded r1=superseded r2=proposed, got %s %s %s", stLegacy, stR1, stR2)
+		}
+
+		// 3. Different owner (Bob) completing concurrently on svc2 MUST NOT block Alice's earlier in-flight diagnosis on svc1.
+		seedPeerHumanActor(t, pool)
+		aliceEntered := make(chan struct{})
+		aliceRelease := make(chan struct{})
+		isoDiag := ctxScriptedCrewDiagnoser{
+			fn: func(c context.Context, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+				if in.OwnerActorID == "actor_acme_alice" {
+					close(aliceEntered)
+					select {
+					case <-aliceRelease:
+					case <-c.Done():
+						return crew.DiagnosisDraft{}, c.Err()
+					}
+					return crew.DiagnosisDraft{
+						Verdict:             httpapi.CrewVerdictPropose,
+						RecommendedTemplate: tpl,
+						MatterKey:           "r5_iso_alice",
+						Headline:            "Alice isolated",
+						Summary:             "Alice isolated",
+						Operations:          []httpapi.CrewProposedOperation{makeGroupOp("AliceIso", in)},
+						ModelUsed:           "controlled-r5-model",
+					}, nil
+				}
+				opBob := httpapi.CrewProposedOperation{
+					OperationId: "op_grp_bob", Kind: httpapi.CrewOpUpsertGroup, TemplateLens: tpl,
+					TargetKind: httpapi.CrewOpTargetGroup, TargetLabel: "BobIso",
+					BeforeSummary: "None", AfterSummary: "Group BobIso",
+					ImpactScope: "New tasks only.", EvidenceIds: firstEvidenceIDs(in), Selectable: true,
+					Payload: httpapi.CrewOperationPayload{
+						GroupKey: ptrStr("r5_bob_grp"), GroupName: ptrStr("BobIso"),
+						TemplateKind: &tpl, PurposeSlot: &slot,
+					},
+				}
+				return crew.DiagnosisDraft{
+					Verdict:             httpapi.CrewVerdictPropose,
+					RecommendedTemplate: tpl,
+					MatterKey:           "r5_iso_bob",
+					Headline:            "Bob isolated",
+					Summary:             "Bob isolated",
+					Operations:          []httpapi.CrewProposedOperation{opBob},
+					ModelUsed:           "controlled-r5-model",
+				}, nil
+			},
+		}
+		isoSvc1 := crew.New(pool, nil, isoDiag, nil)
+		isoSvc2 := crew.New(pool, nil, isoDiag, nil)
+		alicePrompt, bobPrompt := "alice_iso", "bob_iso"
+		aliceDone := make(chan error, 1)
+		go func() {
+			_, err := isoSvc1.DiagnoseForOwner(ctx, acmeTenant, "actor_acme_alice", httpapi.CrewSuggestionOriginManual, httpapi.CrewDiagnoseRequest{FocusPrompt: &alicePrompt})
+			aliceDone <- err
+		}()
+		<-aliceEntered
+		if _, err := isoSvc2.DiagnoseForOwner(ctx, acmeTenant, "actor_acme_bob", httpapi.CrewSuggestionOriginManual, httpapi.CrewDiagnoseRequest{FocusPrompt: &bobPrompt}); err != nil {
+			t.Fatalf("bob diagnose failed: %v", err)
+		}
+		close(aliceRelease)
+		if err := <-aliceDone; err != nil {
+			t.Fatalf("bob committing concurrently on another instance must NOT fail alice's diagnosis, got %v", err)
+		}
+	})
+}
+
+// TestCrewReviewR5_UpsertScenarioTargetActorIdOverrideSemantics verifies that inapplicable
+// target_actor_id overrides on upsert_scenario and upsert_group fail closed 400 with zero writes,
+// while dedicated entry_agent_actor_id and explicitly linked target==entry overrides stay valid.
+func TestCrewReviewR5_UpsertScenarioTargetActorIdOverrideSemantics(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	var alphaID, betaID, gammaID string
+	var linkedTarget bool
+	tpl := httpapi.CrewEffectiveTemplateExpertPanel
+	slot := httpapi.CrewGroupSlotOngoingHelp
+
+	diag := &scriptedCrewDiagnoser{
+		handler: func(call int, in crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+			evIDs := firstEvidenceIDs(in)
+			scOp := httpapi.CrewProposedOperation{
+				OperationId: "op_sc", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl,
+				TargetKind: httpapi.CrewOpTargetScenario, TargetLabel: "Plan",
+				BeforeSummary: "None", AfterSummary: "Alpha enters Plan.",
+				ImpactScope: "New tasks only.", EvidenceIds: evIDs, Selectable: true,
+				Payload: httpapi.CrewOperationPayload{
+					ScenarioKey: ptrStr("r5_sc"), ScenarioName: ptrStr("Plan"),
+					TemplateKind: &tpl, EntryAgentActorId: ptrStr(alphaID),
+				},
+			}
+			if linkedTarget {
+				scOp.TargetActorId = ptrStr(alphaID)
+			}
+			grpOp := httpapi.CrewProposedOperation{
+				OperationId: "op_grp", Kind: httpapi.CrewOpUpsertGroup, TemplateLens: tpl,
+				TargetKind: httpapi.CrewOpTargetGroup, TargetLabel: "Plan Group",
+				BeforeSummary: "None", AfterSummary: "Group with Alpha.",
+				ImpactScope: "New tasks only.", EvidenceIds: evIDs, Selectable: true,
+				Payload: httpapi.CrewOperationPayload{
+					GroupKey: ptrStr("r5_grp"), GroupName: ptrStr("Plan Group"),
+					TemplateKind: &tpl, PurposeSlot: &slot,
+					MemberActorIds: &[]string{alphaID},
+				},
+			}
+			return crew.DiagnosisDraft{
+				Verdict:             httpapi.CrewVerdictPropose,
+				RecommendedTemplate: tpl,
+				MatterKey:           fmt.Sprintf("r5_ov_%d", call),
+				Headline:            "Plan setup",
+				Summary:             "Create plan scenario and group.",
+				Operations:          []httpapi.CrewProposedOperation{grpOp, scOp},
+				ModelUsed:           "controlled-r5-model",
+			}, nil
+		},
+	}
+
+	env, pool := newConnectedAnotherMeEnv(t, nil, withDeps(func(d *app.Deps) { d.CrewDiagnoser = diag }))
+	alice := env.login("alice", alicePassword)
+	alphaID = createTestHelper(t, env, alice, "Alpha", "A", "Only test.", "r5ov-a").Actor.ID
+	betaID = createTestHelper(t, env, alice, "Beta", "B", "Only test.", "r5ov-b").Actor.ID
+	gammaID = createTestHelper(t, env, alice, "Gamma", "C", "Only test.", "r5ov-c").Actor.ID
+	base := "/v0/tenants/" + acmeTenant + "/crew/"
+
+	// 1. Standard unlinked upsert_scenario & upsert_group: target_actor_id override MUST fail 400 with 0 writes.
+	stD, _, bodyD := env.request(alice, http.MethodPost, base+"diagnose", map[string]any{"focus_prompt": "Plan"}, "")
+	if stD != http.StatusOK {
+		t.Fatalf("diagnose status=%d body=%s", stD, bodyD)
+	}
+	var dResp httpapi.CrewDiagnoseResponse
+	decode(t, bodyD, &dResp)
+
+	for _, badCase := range []struct {
+		name string
+		opID string
+		ov   []map[string]any
+	}{
+		{name: "scenario_target_only", opID: "op_sc", ov: []map[string]any{{"operation_id": "op_sc", "target_actor_id": betaID}}},
+		{name: "group_target_only", opID: "op_grp", ov: []map[string]any{{"operation_id": "op_grp", "target_actor_id": betaID}}},
+	} {
+		stDry, _, dryB := env.request(alice, http.MethodPost, base+"dry-run", map[string]any{
+			"suggestion_id": dResp.Suggestion.Id, "selected_operation_ids": []string{badCase.opID},
+			"operation_overrides": badCase.ov, "sample_request": "Plan",
+		}, "")
+		stAp, _, apB := env.request(alice, http.MethodPost, base+"suggestions/"+dResp.Suggestion.Id+"/apply", map[string]any{
+			"expected_crew_version": dResp.CrewStateVersion, "selected_operation_ids": []string{badCase.opID},
+			"operation_overrides": badCase.ov,
+		}, "r5ov-bad-"+badCase.name)
+		if stDry != http.StatusBadRequest || !strings.Contains(string(dryB), badCase.opID) {
+			t.Fatalf("%s dry-run want 400 naming %s, got %d body=%s", badCase.name, badCase.opID, stDry, dryB)
+		}
+		if stAp != http.StatusBadRequest || !strings.Contains(string(apB), badCase.opID) {
+			t.Fatalf("%s apply want 400 naming %s, got %d body=%s", badCase.name, badCase.opID, stAp, apB)
+		}
+	}
+	var writes int
+	if err := pool.QueryRow(t.Context(), `
+		SELECT (SELECT count(*) FROM crew_scenarios)
+		     + (SELECT count(*) FROM crew_groups)
+		     + (SELECT count(*) FROM crew_revisions)
+		     + (SELECT count(*) FROM crew_owner_states WHERE state_version <> 1)
+	`).Scan(&writes); err != nil || writes != 0 {
+		t.Fatalf("rejected overrides must write 0 rows, err=%v writes=%d", err, writes)
+	}
+
+	// Dedicated entry_agent_actor_id override on unlinked upsert_scenario succeeds 200 in dry-run & apply!
+	entryOv := []map[string]any{{"operation_id": "op_sc", "entry_agent_actor_id": betaID}}
+	stDryOk, _, dryOkB := env.request(alice, http.MethodPost, base+"dry-run", map[string]any{
+		"suggestion_id": dResp.Suggestion.Id, "selected_operation_ids": []string{"op_sc"},
+		"operation_overrides": entryOv, "sample_request": "Plan",
+	}, "")
+	if stDryOk != http.StatusOK || !strings.Contains(string(dryOkB), "Beta") {
+		t.Fatalf("dedicated entry_agent_actor_id dry-run failed: %d body=%s", stDryOk, dryOkB)
+	}
+	stApOk, _, apOkB := env.request(alice, http.MethodPost, base+"suggestions/"+dResp.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version": dResp.CrewStateVersion, "selected_operation_ids": []string{"op_sc"},
+		"operation_overrides": entryOv,
+	}, "r5ov-entry-ok")
+	if stApOk != http.StatusOK {
+		t.Fatalf("dedicated entry_agent_actor_id apply failed: %d body=%s", stApOk, apOkB)
+	}
+	var apOk httpapi.CrewApplyResponse
+	decode(t, apOkB, &apOk)
+	if len(apOk.Scenarios) != 1 || apOk.Scenarios[0].EntryAgentActorId != betaID {
+		t.Fatalf("expected entry Beta, got %+v", apOk.Scenarios)
+	}
+
+	// 2. Explicitly linked upsert_scenario (target_actor_id == entry_agent_actor_id == Alpha):
+	//    conflicting target+entry -> 400 (0 writes); agreeing target+entry -> 200; linked target-only -> 200!
+	linkedTarget = true
+	stD2, _, bodyD2 := env.request(alice, http.MethodPost, base+"diagnose", map[string]any{"focus_prompt": "Linked plan"}, "")
+	if stD2 != http.StatusOK {
+		t.Fatalf("linked diagnose status=%d body=%s", stD2, bodyD2)
+	}
+	var d2 httpapi.CrewDiagnoseResponse
+	decode(t, bodyD2, &d2)
+
+	conflictOv := []map[string]any{{"operation_id": "op_sc", "target_actor_id": betaID, "entry_agent_actor_id": gammaID}}
+	stDryConf, _, dryConfB := env.request(alice, http.MethodPost, base+"dry-run", map[string]any{
+		"suggestion_id": d2.Suggestion.Id, "selected_operation_ids": []string{"op_sc"},
+		"operation_overrides": conflictOv, "sample_request": "Plan",
+	}, "")
+	stApConf, _, apConfB := env.request(alice, http.MethodPost, base+"suggestions/"+d2.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version": d2.CrewStateVersion, "selected_operation_ids": []string{"op_sc"},
+		"operation_overrides": conflictOv,
+	}, "r5ov-linked-conflict")
+	if stDryConf != http.StatusBadRequest || stApConf != http.StatusBadRequest {
+		t.Fatalf("conflicting target+entry on linked scenario must fail 400, got dry=%d (%s) apply=%d (%s)", stDryConf, dryConfB, stApConf, apConfB)
+	}
+
+	linkedOnlyOv := []map[string]any{{"operation_id": "op_sc", "target_actor_id": gammaID}}
+	stDryLinked, _, dryLinkedB := env.request(alice, http.MethodPost, base+"dry-run", map[string]any{
+		"suggestion_id": d2.Suggestion.Id, "selected_operation_ids": []string{"op_sc"},
+		"operation_overrides": linkedOnlyOv, "sample_request": "Plan",
+	}, "")
+	if stDryLinked != http.StatusOK || !strings.Contains(string(dryLinkedB), "Gamma") {
+		t.Fatalf("linked target_actor_id dry-run failed: %d body=%s", stDryLinked, dryLinkedB)
+	}
+	stApLinked, _, apLinkedB := env.request(alice, http.MethodPost, base+"suggestions/"+d2.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version": d2.CrewStateVersion, "selected_operation_ids": []string{"op_sc"},
+		"operation_overrides": linkedOnlyOv,
+	}, "r5ov-linked-apply")
+	if stApLinked != http.StatusOK {
+		t.Fatalf("linked target_actor_id apply failed: %d body=%s", stApLinked, apLinkedB)
+	}
+	var apLinked httpapi.CrewApplyResponse
+	decode(t, apLinkedB, &apLinked)
+	if len(apLinked.Scenarios) != 1 || apLinked.Scenarios[0].EntryAgentActorId != gammaID {
+		t.Fatalf("linked target_actor_id apply must set entry Gamma, got %+v", apLinked.Scenarios)
 	}
 }

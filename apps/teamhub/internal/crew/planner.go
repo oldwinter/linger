@@ -50,6 +50,7 @@ func ResolveSelectedOperations(
 
 	explicitlyAssigned := collectExplicitGroupMemberAssignments(suggestion.Operations)
 	seenSelected := make(map[string]struct{}, len(selectedIDs))
+	explicitEntryOps := make(map[string]bool)
 	resolved := make([]ResolvedOperation, 0, len(selectedIDs))
 	for _, rawID := range selectedIDs {
 		id := strings.TrimSpace(rawID)
@@ -67,8 +68,12 @@ func ResolveSelectedOperations(
 		op := cloneProposedOperation(baseOp)
 		stripExplicitlyAssignedGroupMembers(&op, explicitlyAssigned)
 		if ov, hasOverride := overrideByID[id]; hasOverride {
-			if err := applyOperationOverride(&op, ov, helpers); err != nil {
+			entryUpdated, err := applyOperationOverride(&op, ov, helpers)
+			if err != nil {
 				return nil, err
+			}
+			if entryUpdated {
+				explicitEntryOps[id] = true
 			}
 		}
 		if err := verifyOperationHelpers(op, helpers); err != nil {
@@ -117,15 +122,14 @@ func ResolveSelectedOperations(
 		if !isScenarioOperationKind(op.Kind) {
 			continue
 		}
-		ov, hasOv := overrideByID[op.OperationId]
-		if !hasOv || ov.EntryAgentActorId == nil {
+		if !explicitEntryOps[op.OperationId] {
 			continue
 		}
 		sk := derefStr(op.Payload.ScenarioKey)
-		if sk == "" {
+		chosen := derefStr(op.Payload.EntryAgentActorId)
+		if sk == "" || chosen == "" {
 			continue
 		}
-		chosen := strings.TrimSpace(*ov.EntryAgentActorId)
 		if prev, exists := explicitEntryByScenario[sk]; exists && prev.actorID != chosen {
 			opA, opB := prev.opID, op.OperationId
 			if opA > opB {
@@ -186,52 +190,69 @@ func applyOperationOverride(
 	op *httpapi.CrewProposedOperation,
 	ov httpapi.CrewOperationOverride,
 	helpers map[string]HelperRecord,
-) error {
+) (bool, error) {
+	explicitEntryUpdated := false
 	if ov.TargetActorId != nil {
 		actorID := strings.TrimSpace(*ov.TargetActorId)
-		if isRemovalOperationKind(op.Kind) {
-			if err := requireOwnerHelperAllowArchived(actorID, helpers); err != nil {
-				return err
+		switch op.Kind {
+		case httpapi.CrewOpUpsertGroup:
+			return false, fmt.Errorf("%w: operation %q (%s) does not support target_actor_id override", ErrInvalid, op.OperationId, op.Kind)
+		case httpapi.CrewOpUpsertScenario:
+			prevTarget := derefStr(op.TargetActorId)
+			prevEntry := derefStr(op.Payload.EntryAgentActorId)
+			if prevTarget == "" || prevTarget != prevEntry {
+				return false, fmt.Errorf("%w: operation %q (%s) does not support target_actor_id override; use entry_agent_actor_id", ErrInvalid, op.OperationId, op.Kind)
 			}
-		} else if err := requireActiveHelper(actorID, helpers); err != nil {
-			return err
-		}
-		prevActorID := derefStr(op.TargetActorId)
-		op.TargetActorId = &actorID
-		op.TargetLabel = helpers[actorID].DisplayName
-		// If this operation also set entry_agent_actor_id to the previous target actor, keep them aligned unless overridden separately.
-		if ov.EntryAgentActorId == nil && prevActorID != "" && derefStr(op.Payload.EntryAgentActorId) == prevActorID {
+			if ov.EntryAgentActorId != nil && strings.TrimSpace(*ov.EntryAgentActorId) != actorID {
+				return false, fmt.Errorf("%w: operation %q has conflicting target_actor_id and entry_agent_actor_id overrides", ErrInvalid, op.OperationId)
+			}
+			if err := requireActiveHelper(actorID, helpers); err != nil {
+				return false, err
+			}
+			op.TargetActorId = &actorID
 			copyID := actorID
 			op.Payload.EntryAgentActorId = &copyID
+			explicitEntryUpdated = true
+		default:
+			if isRemovalOperationKind(op.Kind) {
+				if err := requireOwnerHelperAllowArchived(actorID, helpers); err != nil {
+					return false, err
+				}
+			} else if err := requireActiveHelper(actorID, helpers); err != nil {
+				return false, err
+			}
+			op.TargetActorId = &actorID
+			op.TargetLabel = helpers[actorID].DisplayName
 		}
 	}
 	if ov.EntryAgentActorId != nil {
 		if op.Kind != httpapi.CrewOpUpsertScenario && op.Kind != httpapi.CrewOpSetScenarioRole {
-			return fmt.Errorf("%w: operation %q (%s) does not support entry_agent_actor_id override", ErrInvalid, op.OperationId, op.Kind)
+			return false, fmt.Errorf("%w: operation %q (%s) does not support entry_agent_actor_id override", ErrInvalid, op.OperationId, op.Kind)
 		}
 		actorID := strings.TrimSpace(*ov.EntryAgentActorId)
 		if err := requireActiveHelper(actorID, helpers); err != nil {
-			return err
+			return false, err
 		}
 		op.Payload.EntryAgentActorId = &actorID
+		explicitEntryUpdated = true
 	}
 	if ov.HandoffToActorId != nil {
 		if op.Kind != httpapi.CrewOpSetScenarioRole {
-			return fmt.Errorf("%w: operation %q (%s) does not support handoff_to_actor_id override", ErrInvalid, op.OperationId, op.Kind)
+			return false, fmt.Errorf("%w: operation %q (%s) does not support handoff_to_actor_id override", ErrInvalid, op.OperationId, op.Kind)
 		}
 		actorID := strings.TrimSpace(*ov.HandoffToActorId)
 		if err := requireActiveHelper(actorID, helpers); err != nil {
-			return err
+			return false, err
 		}
 		op.Payload.HandoffToActorId = &actorID
 	}
 	if ov.GroupName != nil {
 		if op.Kind != httpapi.CrewOpUpsertGroup {
-			return fmt.Errorf("%w: operation %q (%s) does not support group_name override", ErrInvalid, op.OperationId, op.Kind)
+			return false, fmt.Errorf("%w: operation %q (%s) does not support group_name override", ErrInvalid, op.OperationId, op.Kind)
 		}
 		name := strings.TrimSpace(*ov.GroupName)
 		if name == "" || len([]rune(name)) > 80 {
-			return fmt.Errorf("%w: override group_name must be 1..80 characters", ErrInvalid)
+			return false, fmt.Errorf("%w: override group_name must be 1..80 characters", ErrInvalid)
 		}
 		op.Payload.GroupName = &name
 		if op.TargetKind == httpapi.CrewOpTargetGroup {
@@ -240,15 +261,15 @@ func applyOperationOverride(
 	}
 	if ov.HandoffMode != nil {
 		if op.Kind != httpapi.CrewOpSetScenarioRole {
-			return fmt.Errorf("%w: operation %q (%s) does not support handoff_mode override", ErrInvalid, op.OperationId, op.Kind)
+			return false, fmt.Errorf("%w: operation %q (%s) does not support handoff_mode override", ErrInvalid, op.OperationId, op.Kind)
 		}
 		if !validHandoffMode(*ov.HandoffMode) {
-			return fmt.Errorf("%w: invalid override handoff_mode", ErrInvalid)
+			return false, fmt.Errorf("%w: invalid override handoff_mode", ErrInvalid)
 		}
 		mode := *ov.HandoffMode
 		op.Payload.HandoffMode = &mode
 	}
-	return nil
+	return explicitEntryUpdated, nil
 }
 
 func isRemovalOperationKind(kind httpapi.CrewOperationKind) bool {

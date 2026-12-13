@@ -989,6 +989,9 @@ func TestResolveSelectedOperations_RejectsUnsupportedOverrideFields(t *testing.T
 		{name: "handoff_mode_on_remove_role", opID: "op_rm_role", ov: httpapi.CrewOperationOverride{OperationId: "op_rm_role", HandoffMode: &modeAsk}},
 		{name: "handoff_to_on_upsert_scenario", opID: "op_sc", ov: httpapi.CrewOperationOverride{OperationId: "op_sc", HandoffToActorId: &actorB}},
 		{name: "group_name_on_upsert_scenario", opID: "op_sc", ov: httpapi.CrewOperationOverride{OperationId: "op_sc", GroupName: &newGrpName}},
+		{name: "target_on_upsert_group", opID: "op_grp", ov: httpapi.CrewOperationOverride{OperationId: "op_grp", TargetActorId: &actorB}},
+		{name: "target_on_unlinked_upsert_scenario", opID: "op_sc", ov: httpapi.CrewOperationOverride{OperationId: "op_sc", TargetActorId: &actorB}},
+		{name: "target_and_entry_on_unlinked_upsert_scenario", opID: "op_sc", ov: httpapi.CrewOperationOverride{OperationId: "op_sc", TargetActorId: &actorB, EntryAgentActorId: &actorB}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -997,5 +1000,66 @@ func TestResolveSelectedOperations_RejectsUnsupportedOverrideFields(t *testing.T
 				t.Fatalf("expected ErrInvalid naming %q, got %v", tc.opID, err)
 			}
 		})
+	}
+
+	// Upsert scenario with target_actor_id != entry_agent_actor_id rejects target_actor_id override.
+	mismatchedTargetSug := httpapi.CrewSuggestion{
+		Operations: []httpapi.CrewProposedOperation{{
+			OperationId: "op_sc_mismatch", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl, TargetActorId: &actorB,
+			Payload: httpapi.CrewOperationPayload{ScenarioKey: &scKey, ScenarioName: &scName, TemplateKind: &tpl, EntryAgentActorId: &actorA},
+		}},
+	}
+	if _, err := ResolveSelectedOperations(mismatchedTargetSug, []string{"op_sc_mismatch"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc_mismatch", TargetActorId: &actorC},
+	}, helpers); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "op_sc_mismatch") {
+		t.Fatalf("mismatched target_actor_id on upsert_scenario must fail ErrInvalid, got %v", err)
+	}
+
+	// Explicitly linked upsert_scenario (target_actor_id == entry_agent_actor_id):
+	// target-only updates entry, matching target+entry succeeds, conflicting target+entry or cross-op conflict fails.
+	roleRev := httpapi.CrewRoleReviewer
+	respText := "Review"
+	linkedSug := httpapi.CrewSuggestion{
+		Operations: []httpapi.CrewProposedOperation{
+			{
+				OperationId: "op_sc_linked", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl, TargetActorId: &actorA,
+				Payload: httpapi.CrewOperationPayload{ScenarioKey: &scKey, ScenarioName: &scName, TemplateKind: &tpl, EntryAgentActorId: &actorA},
+			},
+			{
+				OperationId: "op_role_sib", Kind: httpapi.CrewOpSetScenarioRole, TemplateLens: tpl, TargetActorId: &actorB,
+				Payload: httpapi.CrewOperationPayload{ScenarioKey: &scKey, RoleKind: &roleRev, Responsibility: &respText, HandoffMode: &modeAsk},
+			},
+		},
+	}
+	resLinkedOnly, err := ResolveSelectedOperations(linkedSug, []string{"op_sc_linked"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc_linked", TargetActorId: &actorB},
+	}, helpers)
+	if err != nil {
+		t.Fatalf("linked target_actor_id override must succeed, got %v", err)
+	}
+	_, simLinked := SimulateCrewState(nil, nil, resLinkedOnly, helpers)
+	if len(simLinked) != 1 || simLinked[0].EntryAgentActorId != actorB {
+		t.Fatalf("linked target_actor_id override must update entry to %s, got %+v", actorB, simLinked)
+	}
+	resLinkedBothAgree, err := ResolveSelectedOperations(linkedSug, []string{"op_sc_linked"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc_linked", TargetActorId: &actorC, EntryAgentActorId: &actorC},
+	}, helpers)
+	if err != nil {
+		t.Fatalf("agreeing target+entry override on linked upsert_scenario must succeed, got %v", err)
+	}
+	_, simAgree := SimulateCrewState(nil, nil, resLinkedBothAgree, helpers)
+	if len(simAgree) != 1 || simAgree[0].EntryAgentActorId != actorC {
+		t.Fatalf("agreeing target+entry override must set entry to %s, got %+v", actorC, simAgree)
+	}
+	if _, err := ResolveSelectedOperations(linkedSug, []string{"op_sc_linked"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc_linked", TargetActorId: &actorB, EntryAgentActorId: &actorC},
+	}, helpers); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "op_sc_linked") {
+		t.Fatalf("conflicting target+entry on same linked upsert_scenario must fail ErrInvalid, got %v", err)
+	}
+	if _, err := ResolveSelectedOperations(linkedSug, []string{"op_sc_linked", "op_role_sib"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc_linked", TargetActorId: &actorB},
+		{OperationId: "op_role_sib", EntryAgentActorId: &actorC},
+	}, helpers); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "conflicting explicit entry_agent_actor_id") {
+		t.Fatalf("linked target override conflicting with sibling role entry override must fail ErrInvalid, got %v", err)
 	}
 }

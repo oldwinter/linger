@@ -242,7 +242,7 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	}
 
 	now = s.clockNow()
-	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items)
+	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items, 0)
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
@@ -270,9 +270,7 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		reason := "CREW_SUGGESTION_STALE"
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnchanged, ReasonCode: &reason}, nil
 	}
-	liveSugs, err := txQueries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID,
-	})
+	liveSugs, err := listOwnerSuggestions(ctx, txQueries, tenantID, ownerActorID)
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}

@@ -11,6 +11,17 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const allocateCrewDiagnosisToken = `-- name: AllocateCrewDiagnosisToken :one
+SELECT txid_current()::bigint AS token
+`
+
+func (q *Queries) AllocateCrewDiagnosisToken(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, allocateCrewDiagnosisToken)
+	var token int64
+	err := row.Scan(&token)
+	return token, err
+}
+
 const bumpCrewOwnerStateVersion = `-- name: BumpCrewOwnerStateVersion :one
 UPDATE public.crew_owner_states
 SET state_version = state_version + 1,
@@ -508,6 +519,37 @@ func (q *Queries) GetCrewTaskObservationByID(ctx context.Context, arg GetCrewTas
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getMaxCommittedManualDiagnosisToken = `-- name: GetMaxCommittedManualDiagnosisToken :one
+SELECT coalesce(
+    max(
+        CASE
+            WHEN (payload_json ->> 'diagnosis_request_token') ~ '^[0-9]+$'
+            THEN (payload_json ->> 'diagnosis_request_token')::bigint
+            ELSE 0
+        END
+    ),
+    0
+)::bigint AS max_token
+FROM public.crew_suggestions
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND origin <> 'proactive'
+  AND base_crew_version = $3::bigint
+`
+
+type GetMaxCommittedManualDiagnosisTokenParams struct {
+	TenantID        string `json:"tenant_id"`
+	OwnerActorID    string `json:"owner_actor_id"`
+	BaseCrewVersion int64  `json:"base_crew_version"`
+}
+
+func (q *Queries) GetMaxCommittedManualDiagnosisToken(ctx context.Context, arg GetMaxCommittedManualDiagnosisTokenParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getMaxCommittedManualDiagnosisToken, arg.TenantID, arg.OwnerActorID, arg.BaseCrewVersion)
+	var max_token int64
+	err := row.Scan(&max_token)
+	return max_token, err
 }
 
 const getNextCrewRevisionAppliedAtForScenarios = `-- name: GetNextCrewRevisionAppliedAtForScenarios :one

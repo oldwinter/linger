@@ -123,9 +123,10 @@ type storedSuggestionPayload struct {
 	EvidenceItems         []httpapi.CrewEvidenceItem       `json:"evidence_items"`
 	DryRunExample         *httpapi.CrewDryRunExample       `json:"dry_run_example,omitempty"`
 	OutOfScopeFollowups   []httpapi.CrewOutOfScopeFollowup `json:"out_of_scope_followups"`
+	DiagnosisRequestToken int64                            `json:"diagnosis_request_token,omitempty"`
 }
 
-func encodeSuggestionPayload(draft DiagnosisDraft, evidenceItems []httpapi.CrewEvidenceItem) ([]byte, error) {
+func encodeSuggestionPayload(draft DiagnosisDraft, evidenceItems []httpapi.CrewEvidenceItem, requestToken int64) ([]byte, error) {
 	if evidenceItems == nil {
 		evidenceItems = []httpapi.CrewEvidenceItem{}
 	}
@@ -142,6 +143,7 @@ func encodeSuggestionPayload(draft DiagnosisDraft, evidenceItems []httpapi.CrewE
 		EvidenceItems:         evidenceItems,
 		DryRunExample:         draft.DryRunExample,
 		OutOfScopeFollowups:   draft.OutOfScopeFollowups,
+		DiagnosisRequestToken: requestToken,
 	}
 	return json.Marshal(payload)
 }

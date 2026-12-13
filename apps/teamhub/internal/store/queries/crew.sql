@@ -536,6 +536,26 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY created_at DESC, id DESC
 LIMIT 20;
 
+-- name: AllocateCrewDiagnosisToken :one
+SELECT txid_current()::bigint AS token;
+
+-- name: GetMaxCommittedManualDiagnosisToken :one
+SELECT coalesce(
+    max(
+        CASE
+            WHEN (payload_json ->> 'diagnosis_request_token') ~ '^[0-9]+$'
+            THEN (payload_json ->> 'diagnosis_request_token')::bigint
+            ELSE 0
+        END
+    ),
+    0
+)::bigint AS max_token
+FROM public.crew_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND origin <> 'proactive'
+  AND base_crew_version = sqlc.arg(base_crew_version)::bigint;
+
 -- name: UpdateCrewSuggestionStatus :one
 UPDATE public.crew_suggestions
 SET status = sqlc.arg(status)::text,
