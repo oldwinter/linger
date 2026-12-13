@@ -105,6 +105,7 @@ type Config struct {
 	LocalMedia       LocalMediaConfig
 	RoutinePrecheck  RoutinePrecheckConfig
 	Enterprise       EnterpriseConfig
+	Companion        CompanionConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
 	Jobs JobsConfig
@@ -291,6 +292,9 @@ func Load(edits ...func(*Config)) (Config, error) {
 		return Config{}, err
 	}
 	if err := applyEnterpriseEnvironment(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := applyCompanion(&cfg); err != nil {
 		return Config{}, err
 	}
 	// Caller edits land after every environment-reading helper, so a valid
@@ -587,6 +591,9 @@ func validate(cfg *Config) error {
 		return err
 	}
 	if err := validateEnterprise(&cfg.Enterprise); err != nil {
+		return err
+	}
+	if err := validateCompanion(&cfg.Companion); err != nil {
 		return err
 	}
 	return validateRoomDocument(&cfg.RoomDocument)

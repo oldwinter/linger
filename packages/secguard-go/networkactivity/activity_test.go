@@ -3,6 +3,7 @@ package networkactivity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -203,5 +204,68 @@ func TestControlledBoundaries(t *testing.T) {
 			}
 			t.Logf("controlled peer %s, transport sent %d, received %d", tc.want, sent, received)
 		})
+	}
+}
+
+func TestGuardedServerTransportBlocksWithZeroEgress(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "unexpected")
+	}))
+	defer srv.Close()
+
+	l := &Ledger{}
+	for _, src := range []string{SourceSync, SourceRelay, SourceGarden} {
+		t.Run(src, func(t *testing.T) {
+			ctx := l.WithScope(context.Background(), Scope{Owner: "acct-1"}, nil)
+			client := &http.Client{
+				Transport: GuardedServerTransport(nil, l, src, "publish", func(context.Context, Event) bool {
+					return false
+				}),
+			}
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/test", strings.NewReader("payload"))
+			resp, err := client.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if !errors.Is(err, ErrBlocked) || !errors.Is(err, ErrDenied) {
+				t.Fatalf("err = %v, want ErrBlocked wrapping ErrDenied", err)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("upstream received %d requests while blocked, want 0", hits.Load())
+	}
+	events := l.Snapshot("acct-1")
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want 3: %+v", len(events), events)
+	}
+	for _, e := range events {
+		if e.State != "blocked" || e.Boundary != "blocked" || e.Sent != 0 || e.Received != 0 {
+			t.Fatalf("unexpected blocked event: %+v", e)
+		}
+	}
+}
+
+func TestSourceSocketRecordsRelayFramesAndBlocked(t *testing.T) {
+	l := &Ledger{}
+	sock := NewSourceSocket(l, Scope{Owner: "acct-relay"}, &net.TCPAddr{IP: net.ParseIP("192.168.1.20"), Port: 7787}, "192.168.1.20", SourceRelay, "lan")
+	sock.Frame(128, 0)
+	sock.Frame(0, 64)
+	sock.RecordBlocked()
+
+	events := l.Snapshot("acct-relay")
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want 3: %+v", len(events), events)
+	}
+	if events[0].Source != SourceRelay || events[0].Kind != "lan" || events[0].Boundary != "lan" || events[0].Sent != 128 || events[0].State != "sent" {
+		t.Fatalf("unexpected sent frame event: %+v", events[0])
+	}
+	if events[1].Source != SourceRelay || events[1].Received != 64 || events[1].State != "receiving" {
+		t.Fatalf("unexpected received frame event: %+v", events[1])
+	}
+	if events[2].Source != SourceRelay || events[2].State != "blocked" || events[2].Boundary != "blocked" || events[2].Sent != 0 || events[2].Received != 0 {
+		t.Fatalf("unexpected blocked socket event: %+v", events[2])
 	}
 }

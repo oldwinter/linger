@@ -1,0 +1,936 @@
+package companionclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
+	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+)
+
+const (
+	maxCASConflictRetries = 3
+	maxDecompressedBytes  = 64 << 20
+)
+
+// CommitFileEntry describes one chunked file inside an encrypted CommitPayload.
+type CommitFileEntry struct {
+	Path      string    `json:"path"`
+	SHA256    string    `json:"sha256"`
+	Size      int64     `json:"size"`
+	ChunkIDs  []string  `json:"chunk_ids"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Deleted   bool      `json:"deleted,omitempty"`
+}
+
+// CommitPayload is the zero-knowledge manifest encrypted under K_meta_enc.
+type CommitPayload struct {
+	Version        int               `json:"v"`
+	CommitID       string            `json:"commit_id"`
+	ParentCommitID string            `json:"parent_commit_id"`
+	DeviceID       string            `json:"device_id"`
+	Kind           string            `json:"kind"` // "sync" | "rollback"
+	CreatedAt      time.Time         `json:"created_at"`
+	VectorClock    map[string]int64  `json:"vector_clock"`
+	Files          []CommitFileEntry `json:"files"`
+}
+
+type localSnapshotArchive struct {
+	Version int        `json:"v"`
+	Files   []SyncFile `json:"files"`
+}
+
+// Sync runs one incremental E2EE sync pass against Companion Cloud:
+// collects files from all registered adapters, runs mandatory secret scanning,
+// splits files into 256 KiB chunks with HMAC convergent dedup, uploads only
+// missing zstd+XChaCha20-Poly1305 encrypted blobs, and commits with CAS.
+// On 409 COMMIT_CONFLICT, divergent files are preserved losslessly as
+// "<stem>.conflict-<device>-<ts>.md" copies and persisted in companion_sync_conflicts.
+func (s *Service) Sync(ctx context.Context, tenantID, accountID string) (SyncResult, error) {
+	if s.IsAirGapped(ctx, tenantID, accountID) {
+		s.recordBlocked(ctx, tenantID, accountID, "sync", "push", "")
+		return SyncResult{}, ErrAirGapped
+	}
+	state, err := s.loadOrInitState(ctx, tenantID, accountID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if state.EndpointURL == "" || state.Mode == ModeLocalOnly {
+		return SyncResult{}, ErrNotConfigured
+	}
+	eval, err := s.evaluateStateEntitlement(state)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if !eval.HasFeature(companioncrypto.FeatureE2EESync) {
+		return SyncResult{}, ErrEntitlementRequired
+	}
+	bearerToken, err := s.openBearerToken(state)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	keys, err := s.openKeySet(state)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	defer keys.Zeroize()
+
+	localFiles, err := s.collectAndScanAll(ctx, tenantID, accountID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	return s.pushFilesWithCAS(ctx, &state, bearerToken, keys, localFiles, "sync")
+}
+
+func (s *Service) pushFilesWithCAS(
+	ctx context.Context,
+	state *ClientState,
+	bearerToken string,
+	keys *companioncrypto.KeySet,
+	localFiles []SyncFile,
+	commitKind string,
+) (SyncResult, error) {
+	workingFiles := cloneSyncFiles(localFiles)
+	parentCommitID := state.LastHeadCommitID
+	clock := maps.Clone(state.VectorClock)
+	if clock == nil {
+		clock = map[string]int64{}
+	}
+
+	totalUploaded := 0
+	totalReused := 0
+	conflictsCreated := 0
+
+	for attempt := 0; attempt <= maxCASConflictRetries; attempt++ {
+		entries, blobMap, totalBytes := chunkAndIndexFiles(keys.ChunkMAC, workingFiles)
+		allBlobIDs := make([]string, 0, len(blobMap))
+		for id := range blobMap {
+			allBlobIDs = append(allBlobIDs, id)
+		}
+		slices.Sort(allBlobIDs)
+
+		missing, err := s.cloud.MissingBlobs(ctx, state.EndpointURL, bearerToken, state.VaultID, allBlobIDs)
+		if err != nil {
+			s.persistSyncError(ctx, state, err)
+			return SyncResult{}, err
+		}
+		missingSet := make(map[string]struct{}, len(missing))
+		for _, id := range missing {
+			missingSet[id] = struct{}{}
+		}
+		totalReused += len(allBlobIDs) - len(missing)
+
+		for _, blobID := range missing {
+			plainChunk, ok := blobMap[blobID]
+			if !ok {
+				continue
+			}
+			compressed, cErr := compressZstd(plainChunk)
+			if cErr != nil {
+				return SyncResult{}, cErr
+			}
+			aad := blobAAD(state.VaultID, blobID)
+			cipherBytes, sErr := companioncrypto.SealXChaCha(keys.BlobEnc, compressed, aad)
+			if sErr != nil {
+				return SyncResult{}, sErr
+			}
+			if uErr := s.cloud.PutBlob(ctx, state.EndpointURL, bearerToken, state.VaultID, blobID, cipherBytes); uErr != nil {
+				s.persistSyncError(ctx, state, uErr)
+				return SyncResult{}, uErr
+			}
+			totalUploaded++
+		}
+
+		nextClock := maps.Clone(clock)
+		nextClock[state.DeviceID]++
+		now := s.now().UTC()
+		commitID := idgen.New("cmpc")
+
+		payload := CommitPayload{
+			Version:        1,
+			CommitID:       commitID,
+			ParentCommitID: parentCommitID,
+			DeviceID:       state.DeviceID,
+			Kind:           commitKind,
+			CreatedAt:      now,
+			VectorClock:    nextClock,
+			Files:          entries,
+		}
+		cipherCommitB64, err := sealCommitPayload(keys.MetaEnc, state.VaultID, payload)
+		if err != nil {
+			return SyncResult{}, err
+		}
+
+		resp, err := s.cloud.PostCommit(ctx, state.EndpointURL, bearerToken, state.VaultID, CloudCommitRequest{
+			ExpectedParentCommitID: parentCommitID,
+			CommitID:               commitID,
+			DeviceID:               state.DeviceID,
+			CiphertextCommit:       cipherCommitB64,
+			SnapshotMeta: CloudSnapshotMeta{
+				FileCount:  len(entries),
+				TotalBytes: totalBytes,
+				DeviceID:   state.DeviceID,
+				Kind:       commitKind,
+				CreatedAt:  now,
+			},
+		})
+		if err == nil {
+			state.LastHeadCommitID = resp.CommitID
+			if state.LastHeadCommitID == "" {
+				state.LastHeadCommitID = commitID
+			}
+			state.LastServerSeq = resp.ServerSeq
+			state.VectorClock = nextClock
+			state.LastSyncedAt = &now
+			state.LastSyncError = ""
+			if _, saveErr := s.repo.UpsertClientState(ctx, *state); saveErr != nil {
+				return SyncResult{}, saveErr
+			}
+			return SyncResult{
+				CommitID:         state.LastHeadCommitID,
+				ServerSeq:        resp.ServerSeq,
+				UploadedBlobs:    totalUploaded,
+				ReusedBlobs:      totalReused,
+				SyncedFiles:      len(entries),
+				ConflictsCreated: conflictsCreated,
+				SyncedAt:         now,
+			}, nil
+		}
+
+		var conflictErr *CommitConflictError
+		if !errors.As(err, &conflictErr) || attempt == maxCASConflictRetries {
+			s.persistSyncError(ctx, state, err)
+			return SyncResult{}, err
+		}
+
+		// Handle 409 COMMIT_CONFLICT losslessly by reconstructing remote head,
+		// comparing vector clocks, preserving divergent copies as
+		// .conflict-<device>-<ts>.md, and retrying CAS against head_commit_id.
+		mergedFiles, mergedClock, createdConflicts, mergeErr := s.reconcileConflict(
+			ctx, *state, bearerToken, keys, workingFiles, clock, commitID, conflictErr.Conflict,
+		)
+		if mergeErr != nil {
+			s.persistSyncError(ctx, state, mergeErr)
+			return SyncResult{}, mergeErr
+		}
+		conflictsCreated += len(createdConflicts)
+		workingFiles = mergedFiles
+		clock = mergedClock
+		parentCommitID = conflictErr.Conflict.HeadCommitID
+		if conflictErr.Conflict.HeadServerSeq > state.LastServerSeq {
+			state.LastServerSeq = conflictErr.Conflict.HeadServerSeq
+		}
+	}
+
+	return SyncResult{}, ErrCommitConflict
+}
+
+func (s *Service) reconcileConflict(
+	ctx context.Context,
+	state ClientState,
+	bearerToken string,
+	keys *companioncrypto.KeySet,
+	localFiles []SyncFile,
+	localClock map[string]int64,
+	localCommitID string,
+	conflict CloudCommitConflictResponse,
+) ([]SyncFile, map[string]int64, []SyncConflictRecord, error) {
+	remoteCommits := conflict.Commits
+	if len(remoteCommits) == 0 {
+		fetched, err := s.cloud.ListCommits(ctx, state.EndpointURL, bearerToken, state.VaultID, state.LastServerSeq)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		remoteCommits = fetched
+	}
+	if len(remoteCommits) == 0 {
+		return localFiles, localClock, nil, nil
+	}
+
+	headRecord := remoteCommits[len(remoteCommits)-1]
+	for _, c := range remoteCommits {
+		if c.CommitID == conflict.HeadCommitID {
+			headRecord = c
+			break
+		}
+	}
+	remotePayload, err := openCommitPayload(keys.MetaEnc, state.VaultID, headRecord.CommitID, headRecord.CiphertextCommit)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("decrypt remote head commit %s: %w", headRecord.CommitID, err)
+	}
+	remoteFiles, err := s.downloadCommitFiles(ctx, state, bearerToken, keys, remotePayload)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	localByPath := map[string]SyncFile{}
+	for _, f := range localFiles {
+		localByPath[f.Path] = f
+	}
+	remoteByPath := map[string]SyncFile{}
+	for _, f := range remoteFiles {
+		remoteByPath[f.Path] = f
+	}
+
+	relation := compareVectorClocks(localClock, remotePayload.VectorClock)
+	now := s.now().UTC()
+	merged := make([]SyncFile, 0, len(localByPath)+len(remoteByPath))
+	createdConflicts := make([]SyncConflictRecord, 0)
+	appliedToLocal := make([]SyncFile, 0)
+
+	allPaths := map[string]struct{}{}
+	for p := range localByPath {
+		allPaths[p] = struct{}{}
+	}
+	for p := range remoteByPath {
+		allPaths[p] = struct{}{}
+	}
+	sortedPaths := make([]string, 0, len(allPaths))
+	for p := range allPaths {
+		sortedPaths = append(sortedPaths, p)
+	}
+	slices.Sort(sortedPaths)
+
+	for _, p := range sortedPaths {
+		lf, hasLocal := localByPath[p]
+		rf, hasRemote := remoteByPath[p]
+		switch {
+		case hasLocal && !hasRemote:
+			merged = append(merged, lf)
+		case !hasLocal && hasRemote:
+			merged = append(merged, rf)
+			appliedToLocal = append(appliedToLocal, rf)
+		case bytes.Equal(lf.Content, rf.Content) && lf.Deleted == rf.Deleted:
+			merged = append(merged, lf)
+		case relation == clockBefore:
+			// Remote strictly dominates local: fast-forward to remote.
+			merged = append(merged, rf)
+			appliedToLocal = append(appliedToLocal, rf)
+		case relation == clockAfter:
+			// Local strictly dominates remote: retain local.
+			merged = append(merged, lf)
+		default:
+			// Concurrent divergence: keep remote at source_path AND preserve local
+			// losslessly at <stem>.conflict-<device>-<ts>.md (never overwrite/drop!).
+			remoteDev := remotePayload.DeviceID
+			if remoteDev == "" {
+				remoteDev = headRecord.DeviceID
+			}
+			conflictPath := ConflictFilePath(p, remoteDev, now)
+			conflictFile := SyncFile{
+				Path:      conflictPath,
+				Content:   slices.Clone(lf.Content),
+				UpdatedAt: now,
+			}
+			merged = append(merged, rf, conflictFile)
+			appliedToLocal = append(appliedToLocal, rf, conflictFile)
+
+			localText := ""
+			if utf8.Valid(lf.Content) {
+				localText = string(lf.Content)
+			}
+			remoteText := ""
+			if utf8.Valid(rf.Content) {
+				remoteText = string(rf.Content)
+			}
+			rec, err := s.repo.CreateConflict(ctx, SyncConflictRecord{
+				ID:             idgen.New("cmpcf"),
+				TenantID:       state.TenantID,
+				AccountID:      state.AccountID,
+				SourcePath:     p,
+				ConflictPath:   conflictPath,
+				LocalCommitID:  localCommitID,
+				RemoteCommitID: headRecord.CommitID,
+				RemoteDeviceID: remoteDev,
+				LocalContent:   localText,
+				RemoteContent:  remoteText,
+				Status:         ConflictStatusOpen,
+			})
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			createdConflicts = append(createdConflicts, rec)
+		}
+	}
+
+	if len(appliedToLocal) > 0 {
+		if err := s.applyToAdapters(ctx, state.TenantID, state.AccountID, appliedToLocal); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+
+	mergedClock := mergeVectorClocks(localClock, remotePayload.VectorClock)
+	return merged, mergedClock, createdConflicts, nil
+}
+
+// ListConflicts returns unresolved (or all) lossless sync conflicts for the caller.
+func (s *Service) ListConflicts(ctx context.Context, tenantID, accountID string, openOnly bool) ([]SyncConflictRecord, error) {
+	return s.repo.ListConflicts(ctx, tenantID, accountID, openOnly)
+}
+
+// ResolveConflict resolves a lossless sync conflict by keeping local, remote,
+// or merged content, applying the chosen content via adapters, and marking the
+// conflict record resolved.
+func (s *Service) ResolveConflict(ctx context.Context, tenantID, accountID, conflictID, resolution, mergedContent string) (SyncConflictRecord, error) {
+	record, found, err := s.repo.GetConflict(ctx, conflictID, tenantID, accountID)
+	if err != nil {
+		return SyncConflictRecord{}, err
+	}
+	if !found {
+		return SyncConflictRecord{}, ErrConflictNotFound
+	}
+
+	now := s.now().UTC()
+	var (
+		newStatus string
+		toApply   []SyncFile
+	)
+	switch resolution {
+	case ResolutionKeepLocal:
+		newStatus = ConflictStatusResolvedLocal
+		toApply = []SyncFile{
+			{Path: record.SourcePath, Content: []byte(record.LocalContent), UpdatedAt: now},
+			{Path: record.ConflictPath, Deleted: true, UpdatedAt: now},
+		}
+	case ResolutionKeepRemote:
+		newStatus = ConflictStatusResolvedRemote
+		toApply = []SyncFile{
+			{Path: record.SourcePath, Content: []byte(record.RemoteContent), UpdatedAt: now},
+			{Path: record.ConflictPath, Deleted: true, UpdatedAt: now},
+		}
+	case ResolutionKeepMerged:
+		newStatus = ConflictStatusResolvedMerged
+		toApply = []SyncFile{
+			{Path: record.SourcePath, Content: []byte(mergedContent), UpdatedAt: now},
+			{Path: record.ConflictPath, Deleted: true, UpdatedAt: now},
+		}
+	case ResolutionDismiss:
+		newStatus = ConflictStatusDismissed
+	default:
+		return SyncConflictRecord{}, fmt.Errorf("%w: invalid conflict resolution %q", ErrInvalidConfig, resolution)
+	}
+
+	if len(toApply) > 0 {
+		if err := s.applyToAdapters(ctx, tenantID, accountID, toApply); err != nil {
+			return SyncConflictRecord{}, err
+		}
+	}
+	return s.repo.ResolveConflict(ctx, conflictID, tenantID, accountID, newStatus)
+}
+
+// ListSnapshots returns Cloud Time Machine snapshots (when configured and not
+// Air-Gapped) merged with local protection snapshots (including pre_rollback).
+func (s *Service) ListSnapshots(ctx context.Context, tenantID, accountID string) ([]SnapshotSummary, error) {
+	localRows, err := s.repo.ListLocalSnapshots(ctx, tenantID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SnapshotSummary, 0, len(localRows))
+	for _, row := range localRows {
+		out = append(out, SnapshotSummary{
+			ID:             row.ID,
+			Source:         "local",
+			Kind:           row.Kind,
+			CommitID:       row.SourceCommitID,
+			FileCount:      row.FileCount,
+			TotalBytes:     row.TotalBytes,
+			Summary:        row.Summary,
+			CreatedAt:      row.CreatedAt,
+			TargetCommitID: row.TargetCommitID,
+		})
+	}
+
+	state, found, err := s.repo.GetClientState(ctx, tenantID, accountID)
+	if err != nil || !found || state.EndpointURL == "" || state.Mode == ModeLocalOnly || state.VaultID == "" {
+		return out, err
+	}
+	if s.IsAirGapped(ctx, tenantID, accountID) {
+		return out, nil
+	}
+	if bearerToken, tokenErr := s.openBearerToken(state); tokenErr == nil {
+		if cloudSnaps, cloudErr := s.cloud.ListSnapshots(ctx, state.EndpointURL, bearerToken, state.VaultID); cloudErr == nil {
+			for _, c := range cloudSnaps {
+				kind := c.SnapshotMeta.Kind
+				if kind == "" {
+					kind = "sync"
+				}
+				createdAt := c.CreatedAt
+				if createdAt.IsZero() {
+					createdAt = c.SnapshotMeta.CreatedAt
+				}
+				out = append(out, SnapshotSummary{
+					ID:         c.CommitID,
+					Source:     "cloud",
+					Kind:       kind,
+					CommitID:   c.CommitID,
+					ServerSeq:  c.ServerSeq,
+					DeviceID:   c.DeviceID,
+					FileCount:  c.SnapshotMeta.FileCount,
+					TotalBytes: c.SnapshotMeta.TotalBytes,
+					Summary:    fmt.Sprintf("Cloud snapshot #%d (%d files)", c.ServerSeq, c.SnapshotMeta.FileCount),
+					CreatedAt:  createdAt.UTC(),
+				})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b SnapshotSummary) int {
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		if a.CreatedAt.Before(b.CreatedAt) {
+			return 1
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	return out, nil
+}
+
+// RollbackToSnapshot restores either a Cloud Time Machine snapshot or a local
+// snapshot. It ALWAYS creates and persists a local pre_rollback protection
+// snapshot of the current workspace BEFORE modifying any local state; if
+// creating the protection snapshot fails, the rollback aborts without touching
+// local data.
+func (s *Service) RollbackToSnapshot(ctx context.Context, tenantID, accountID, snapshotID string) (RollbackResult, error) {
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" {
+		return RollbackResult{}, ErrSnapshotNotFound
+	}
+	state, err := s.loadOrInitState(ctx, tenantID, accountID)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+
+	// Step 1 (mandatory safety gate): capture current local files into a
+	// compressed local pre_rollback protection snapshot BEFORE touching state.
+	currentLocalFiles, err := s.collectRawAll(ctx, tenantID, accountID)
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("collect local state for pre_rollback snapshot: %w", err)
+	}
+	preRollback, err := s.saveLocalSnapshot(
+		ctx, tenantID, accountID,
+		LocalSnapshotKindPreRollback,
+		state.LastHeadCommitID,
+		snapshotID,
+		fmt.Sprintf("Automatic pre-rollback protection before restoring %s", snapshotID),
+		currentLocalFiles,
+	)
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("create mandatory pre_rollback protection snapshot: %w", err)
+	}
+
+	// Step 2: check if target is a local snapshot first (works even offline / Air-Gapped!).
+	if localTarget, found, lErr := s.repo.GetLocalSnapshot(ctx, snapshotID, tenantID, accountID); lErr != nil {
+		return RollbackResult{}, lErr
+	} else if found {
+		restoredFiles, decErr := decodeLocalSnapshotPayload(localTarget.PayloadZstd)
+		if decErr != nil {
+			return RollbackResult{}, decErr
+		}
+		if applyErr := s.applyToAdapters(ctx, tenantID, accountID, restoredFiles); applyErr != nil {
+			return RollbackResult{}, applyErr
+		}
+		return RollbackResult{
+			PreRollbackSnapshotID: preRollback.ID,
+			RestoredSnapshotID:    localTarget.ID,
+			NewCommitID:           state.LastHeadCommitID,
+			RestoredFiles:         len(restoredFiles),
+			RolledBackAt:          s.now().UTC(),
+		}, nil
+	}
+
+	// Step 3: restore from Cloud Time Machine snapshot.
+	if s.IsAirGapped(ctx, tenantID, accountID) {
+		s.recordBlocked(ctx, tenantID, accountID, "sync", "rollback", "")
+		return RollbackResult{}, ErrAirGapped
+	}
+	if state.EndpointURL == "" || state.Mode == ModeLocalOnly {
+		return RollbackResult{}, ErrNotConfigured
+	}
+	bearerToken, err := s.openBearerToken(state)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+	keys, err := s.openKeySet(state)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+	defer keys.Zeroize()
+
+	cloudSnaps, err := s.cloud.ListSnapshots(ctx, state.EndpointURL, bearerToken, state.VaultID)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+	var targetRecord *CloudCommitRecord
+	for i := range cloudSnaps {
+		if cloudSnaps[i].CommitID == snapshotID {
+			targetRecord = &cloudSnaps[i]
+			break
+		}
+	}
+	if targetRecord == nil {
+		return RollbackResult{}, ErrSnapshotNotFound
+	}
+
+	targetPayload, err := openCommitPayload(keys.MetaEnc, state.VaultID, targetRecord.CommitID, targetRecord.CiphertextCommit)
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("decrypt target cloud snapshot %s: %w", snapshotID, err)
+	}
+	restoredFiles, err := s.downloadCommitFiles(ctx, state, bearerToken, keys, targetPayload)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+
+	if err := s.applyToAdapters(ctx, tenantID, accountID, restoredFiles); err != nil {
+		return RollbackResult{}, err
+	}
+
+	// Append a forward rollback commit preserving audit history.
+	pushRes, err := s.pushFilesWithCAS(ctx, &state, bearerToken, keys, restoredFiles, "rollback")
+	if err != nil {
+		return RollbackResult{}, err
+	}
+
+	return RollbackResult{
+		PreRollbackSnapshotID: preRollback.ID,
+		RestoredSnapshotID:    targetRecord.CommitID,
+		NewCommitID:           pushRes.CommitID,
+		RestoredFiles:         len(restoredFiles),
+		RolledBackAt:          pushRes.SyncedAt,
+	}, nil
+}
+
+func (s *Service) saveLocalSnapshot(
+	ctx context.Context,
+	tenantID, accountID, kind, sourceCommitID, targetCommitID, summary string,
+	files []SyncFile,
+) (LocalSnapshotRecord, error) {
+	var totalBytes int64
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		totalBytes += int64(len(f.Content))
+		paths = append(paths, f.Path)
+	}
+	slices.Sort(paths)
+	manifestBytes, err := json.Marshal(map[string]any{
+		"file_count": len(files),
+		"paths":      paths,
+	})
+	if err != nil {
+		return LocalSnapshotRecord{}, err
+	}
+	archiveJSON, err := json.Marshal(localSnapshotArchive{
+		Version: 1,
+		Files:   files,
+	})
+	if err != nil {
+		return LocalSnapshotRecord{}, err
+	}
+	payloadZstd, err := compressZstd(archiveJSON)
+	if err != nil {
+		return LocalSnapshotRecord{}, err
+	}
+	return s.repo.CreateLocalSnapshot(ctx, LocalSnapshotRecord{
+		ID:             idgen.New("cmpsnp"),
+		TenantID:       tenantID,
+		AccountID:      accountID,
+		Kind:           kind,
+		SourceCommitID: sourceCommitID,
+		TargetCommitID: targetCommitID,
+		Summary:        summary,
+		FileCount:      len(files),
+		TotalBytes:     totalBytes,
+		ManifestJSON:   manifestBytes,
+		PayloadZstd:    payloadZstd,
+	})
+}
+
+func decodeLocalSnapshotPayload(payloadZstd []byte) ([]SyncFile, error) {
+	raw, err := decompressZstd(payloadZstd)
+	if err != nil {
+		return nil, err
+	}
+	var arch localSnapshotArchive
+	if err := json.Unmarshal(raw, &arch); err != nil {
+		return nil, err
+	}
+	return arch.Files, nil
+}
+
+func (s *Service) downloadCommitFiles(
+	ctx context.Context,
+	state ClientState,
+	bearerToken string,
+	keys *companioncrypto.KeySet,
+	payload CommitPayload,
+) ([]SyncFile, error) {
+	files := make([]SyncFile, 0, len(payload.Files))
+	chunkCache := map[string][]byte{}
+	for _, entry := range payload.Files {
+		if entry.Deleted {
+			files = append(files, SyncFile{
+				Path:      entry.Path,
+				UpdatedAt: entry.UpdatedAt,
+				Deleted:   true,
+			})
+			continue
+		}
+		var assembled bytes.Buffer
+		for _, blobID := range entry.ChunkIDs {
+			plainChunk, cached := chunkCache[blobID]
+			if !cached {
+				cipherBytes, err := s.cloud.GetBlob(ctx, state.EndpointURL, bearerToken, state.VaultID, blobID)
+				if err != nil {
+					return nil, err
+				}
+				compressed, err := companioncrypto.OpenXChaCha(keys.BlobEnc, cipherBytes, blobAAD(state.VaultID, blobID))
+				if err != nil {
+					return nil, fmt.Errorf("decrypt blob %s: %w", blobID, err)
+				}
+				plainChunk, err = decompressZstd(compressed)
+				if err != nil {
+					return nil, fmt.Errorf("decompress blob %s: %w", blobID, err)
+				}
+				if gotID := companioncrypto.ChunkID(keys.ChunkMAC, plainChunk); gotID != blobID {
+					return nil, fmt.Errorf("blob %s failed HMAC integrity verification", blobID)
+				}
+				chunkCache[blobID] = plainChunk
+			}
+			assembled.Write(plainChunk)
+		}
+		content := assembled.Bytes()
+		sum := sha256.Sum256(content)
+		if entry.SHA256 != "" && hex.EncodeToString(sum[:]) != entry.SHA256 {
+			return nil, fmt.Errorf("file %s failed SHA-256 verification after reassembly", entry.Path)
+		}
+		files = append(files, SyncFile{
+			Path:      entry.Path,
+			Content:   content,
+			UpdatedAt: entry.UpdatedAt,
+		})
+	}
+	return files, nil
+}
+
+func chunkAndIndexFiles(chunkMACKey [companioncrypto.MasterKeyBytes]byte, files []SyncFile) ([]CommitFileEntry, map[string][]byte, int64) {
+	sorted := cloneSyncFiles(files)
+	slices.SortFunc(sorted, func(a, b SyncFile) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	entries := make([]CommitFileEntry, 0, len(sorted))
+	blobMap := make(map[string][]byte)
+	var totalBytes int64
+
+	for _, f := range sorted {
+		if f.Deleted {
+			entries = append(entries, CommitFileEntry{
+				Path:      f.Path,
+				ChunkIDs:  []string{},
+				UpdatedAt: f.UpdatedAt,
+				Deleted:   true,
+			})
+			continue
+		}
+		sum := sha256.Sum256(f.Content)
+		chunkIDs := make([]string, 0, (len(f.Content)/SyncChunkSize)+1)
+		if len(f.Content) == 0 {
+			id := companioncrypto.ChunkID(chunkMACKey, []byte{})
+			blobMap[id] = []byte{}
+			chunkIDs = append(chunkIDs, id)
+		} else {
+			for offset := 0; offset < len(f.Content); offset += SyncChunkSize {
+				end := min(offset+SyncChunkSize, len(f.Content))
+				chunk := f.Content[offset:end]
+				id := companioncrypto.ChunkID(chunkMACKey, chunk)
+				if _, exists := blobMap[id]; !exists {
+					blobMap[id] = slices.Clone(chunk)
+				}
+				chunkIDs = append(chunkIDs, id)
+			}
+		}
+		totalBytes += int64(len(f.Content))
+		entries = append(entries, CommitFileEntry{
+			Path:      f.Path,
+			SHA256:    hex.EncodeToString(sum[:]),
+			Size:      int64(len(f.Content)),
+			ChunkIDs:  chunkIDs,
+			UpdatedAt: f.UpdatedAt,
+		})
+	}
+	return entries, blobMap, totalBytes
+}
+
+func sealCommitPayload(metaEncKey [companioncrypto.MasterKeyBytes]byte, vaultID string, payload CommitPayload) (string, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	compressed, err := compressZstd(raw)
+	if err != nil {
+		return "", err
+	}
+	sealed, err := companioncrypto.SealXChaCha(metaEncKey, compressed, commitAAD(vaultID, payload.CommitID))
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func openCommitPayload(metaEncKey [companioncrypto.MasterKeyBytes]byte, vaultID, commitID, ciphertextB64 string) (CommitPayload, error) {
+	sealed, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(ciphertextB64))
+	if err != nil {
+		return CommitPayload{}, err
+	}
+	compressed, err := companioncrypto.OpenXChaCha(metaEncKey, sealed, commitAAD(vaultID, commitID))
+	if err != nil {
+		return CommitPayload{}, err
+	}
+	raw, err := decompressZstd(compressed)
+	if err != nil {
+		return CommitPayload{}, err
+	}
+	var payload CommitPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return CommitPayload{}, err
+	}
+	return payload, nil
+}
+
+func blobAAD(vaultID, blobID string) []byte {
+	return []byte("lingerx-companion/v1/blob:" + vaultID + ":" + blobID)
+}
+
+func commitAAD(vaultID, commitID string) []byte {
+	return []byte("lingerx-companion/v1/commit:" + vaultID + ":" + commitID)
+}
+
+func vaultHeaderAAD(vaultID string) []byte {
+	return []byte("lingerx-companion/v1/vault-header:" + vaultID)
+}
+
+func compressZstd(plain []byte) ([]byte, error) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Close()
+	return enc.EncodeAll(plain, make([]byte, 0, len(plain))), nil
+}
+
+func decompressZstd(compressed []byte) ([]byte, error) {
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxDecompressedBytes))
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeAll(compressed, nil)
+}
+
+type clockRelation int
+
+const (
+	clockEqual clockRelation = iota
+	clockBefore
+	clockAfter
+	clockConcurrent
+)
+
+func compareVectorClocks(a, b map[string]int64) clockRelation {
+	keys := map[string]struct{}{}
+	for k := range a {
+		keys[k] = struct{}{}
+	}
+	for k := range b {
+		keys[k] = struct{}{}
+	}
+	aLess := false
+	bLess := false
+	for k := range keys {
+		va := a[k]
+		vb := b[k]
+		if va < vb {
+			aLess = true
+		} else if va > vb {
+			bLess = true
+		}
+	}
+	switch {
+	case !aLess && !bLess:
+		return clockEqual
+	case aLess && !bLess:
+		return clockBefore
+	case !aLess && bLess:
+		return clockAfter
+	default:
+		return clockConcurrent
+	}
+}
+
+func mergeVectorClocks(a, b map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		if cur, ok := out[k]; !ok || v > cur {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+var deviceSlugUnsafePattern = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+// ConflictFilePath formats a deterministic, lossless conflict sibling path in
+// the canonical form "<stem>.conflict-<device>-<ts>.md" (preserving the file's
+// directory and using .md for Markdown or extensionless files).
+func ConflictFilePath(sourcePath, remoteDeviceID string, ts time.Time) string {
+	clean := normalizeSyncPath(sourcePath)
+	dir := path.Dir(clean)
+	base := path.Base(clean)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if ext == "" {
+		ext = ".md"
+	}
+	dev := strings.Trim(deviceSlugUnsafePattern.ReplaceAllString(strings.TrimSpace(remoteDeviceID), "-"), "-")
+	if dev == "" {
+		dev = "remote"
+	}
+	if len(dev) > 24 {
+		dev = dev[:24]
+	}
+	stamp := ts.UTC().Format("20060102T150405Z")
+	filename := fmt.Sprintf("%s.conflict-%s-%s%s", stem, dev, stamp, ext)
+	if dir == "." || dir == "" {
+		return filename
+	}
+	return dir + "/" + filename
+}
+
+func cloneSyncFiles(files []SyncFile) []SyncFile {
+	out := make([]SyncFile, len(files))
+	for i, f := range files {
+		out[i] = SyncFile{
+			Path:      f.Path,
+			Content:   slices.Clone(f.Content),
+			UpdatedAt: f.UpdatedAt,
+			Deleted:   f.Deleted,
+		}
+	}
+	return out
+}

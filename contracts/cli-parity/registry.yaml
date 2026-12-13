@@ -4352,3 +4352,115 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Human enterprise admin reporting of daily shared inference pool usage aggregates.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/status
+    operation_id: getCompanionStatus
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Companion Settings status view across E2EE vault, sync cursor, Relay, entitlement, and hosted Public Gardens.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/companion/config
+    operation_id: updateCompanionConfig
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human-controlled Companion Cloud endpoint, Air-Gapped security boundary, and custom entitlement public key settings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/auth
+    operation_id: authenticateCompanionCloud
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human Companion Cloud account login or registration exchanging user password for a locally sealed token.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/recovery-phrase
+    operation_id: initializeCompanionRecoveryPhrase
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human E2EE 24-word BIP-39 recovery phrase generation and vault unlock boundary.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/sync
+    operation_id: triggerCompanionSync
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-triggered incremental E2EE Companion sync pass from Companion Settings UI.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/conflicts
+    operation_id: listCompanionSyncConflicts
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human review list of lossless multi-device E2EE sync conflict copies.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/conflicts/{conflictId}/resolve
+    operation_id: resolveCompanionSyncConflict
+    domain: companion
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human resolution choice selecting local, remote, or merged content for an E2EE sync conflict.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/snapshots
+    operation_id: listCompanionSnapshots
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Cloud Time Machine snapshot browser listing cloud and local pre-rollback snapshots.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback
+    operation_id: rollbackCompanionSnapshot
+    domain: companion
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human-confirmed Cloud Time Machine rollback with automatic pre_rollback protection snapshot.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/gardens
+    operation_id: listCompanionGardens
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden hosting dashboard listing published static garden deployments.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/gardens/publish
+    operation_id: publishCompanionGarden
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden static build and Companion Cloud publish workflow.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/companion/gardens/{slug}
+    operation_id: unpublishCompanionGarden
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden unpublish action removing a hosted static site from Companion Cloud.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain
+    operation_id: bindCompanionGardenCustomDomain
+    domain: companion
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Public Garden custom domain binding and DNS verification workflow.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/relay
+    operation_id: getCompanionRelayStatus
+    domain: companion
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human Companion zero-config Relay connectivity and LAN/Tailscale pairing status view.
+  - method: GET
+    path: /v0/tenants/{tenantId}/companion/entitlement
+    operation_id: getCompanionEntitlement
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human offline Ed25519 LGRENT1 entitlement status and optional cloud refresh.
+  - method: POST
+    path: /v0/tenants/{tenantId}/companion/entitlement/redeem
+    operation_id: redeemCompanionEntitlementCode
+    domain: companion
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human license voucher redemption or offline LGRENT1 token installation.

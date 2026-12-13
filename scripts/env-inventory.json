@@ -337,6 +337,14 @@
         "TEAMHUB_ENTERPRISE_LICENSE_GRACE_DAYS",
         "TEAMHUB_ENTERPRISE_LICENSE_PUBLIC_KEY"
       ]
+    },
+    "companion": {
+      "owner": "docs",
+      "description": "Optional LingerX Companion engine controls read by TeamHub: TEAMHUB_COMPANION_AIR_GAPPED enforces process-wide zero-egress blocking for Companion and Relay links (default false); TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY registers a self-hosted Ed25519 public key for offline LGRENT1 entitlement verification. TEAMHUB_COMPANION_ENDPOINT is documented in .env.example.",
+      "names": [
+        "TEAMHUB_COMPANION_AIR_GAPPED",
+        "TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY"
+      ]
     }
   }
 }

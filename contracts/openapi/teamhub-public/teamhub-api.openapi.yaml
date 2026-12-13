@@ -69,6 +69,8 @@ tags:
     description: Human-readable local Agent Vault Mirror with secret redaction, explicit external-edit apply-back, and reversible Local Recovery time-machine snapshots.
   - name: Enterprise
     description: On-premises Team Edition organization governance, offline Ed25519 licensing, RBAC and offboarding, SSO/OIDC/LDAP providers, security policy locks, tamper-evident audit exports, and shared inference pool.
+  - name: Companion
+    description: Local-first LingerX Companion engine for E2EE cross-device sync, Cloud Time Machine snapshots, zero-config Relay, Public Garden publishing, offline Ed25519 entitlements, and Air-Gapped egress protection.
 security:
   - sessionCookie: []
 paths:
@@ -7498,6 +7500,38 @@ paths:
     $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotDiff'
   /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore:
     $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotRestore'
+  /v0/tenants/{tenantId}/companion/status:
+    $ref: '../paths/teamhub-public-companion.yaml#/status'
+  /v0/tenants/{tenantId}/companion/config:
+    $ref: '../paths/teamhub-public-companion.yaml#/config'
+  /v0/tenants/{tenantId}/companion/auth:
+    $ref: '../paths/teamhub-public-companion.yaml#/auth'
+  /v0/tenants/{tenantId}/companion/recovery-phrase:
+    $ref: '../paths/teamhub-public-companion.yaml#/recoveryPhrase'
+  /v0/tenants/{tenantId}/companion/sync:
+    $ref: '../paths/teamhub-public-companion.yaml#/sync'
+  /v0/tenants/{tenantId}/companion/conflicts:
+    $ref: '../paths/teamhub-public-companion.yaml#/conflicts'
+  /v0/tenants/{tenantId}/companion/conflicts/{conflictId}/resolve:
+    $ref: '../paths/teamhub-public-companion.yaml#/conflictResolve'
+  /v0/tenants/{tenantId}/companion/snapshots:
+    $ref: '../paths/teamhub-public-companion.yaml#/snapshots'
+  /v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback:
+    $ref: '../paths/teamhub-public-companion.yaml#/snapshotRollback'
+  /v0/tenants/{tenantId}/companion/gardens:
+    $ref: '../paths/teamhub-public-companion.yaml#/gardens'
+  /v0/tenants/{tenantId}/companion/gardens/publish:
+    $ref: '../paths/teamhub-public-companion.yaml#/gardenPublish'
+  /v0/tenants/{tenantId}/companion/gardens/{slug}:
+    $ref: '../paths/teamhub-public-companion.yaml#/gardenItem'
+  /v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain:
+    $ref: '../paths/teamhub-public-companion.yaml#/gardenCustomDomain'
+  /v0/tenants/{tenantId}/companion/relay:
+    $ref: '../paths/teamhub-public-companion.yaml#/relay'
+  /v0/tenants/{tenantId}/companion/entitlement:
+    $ref: '../paths/teamhub-public-companion.yaml#/entitlement'
+  /v0/tenants/{tenantId}/companion/entitlement/redeem:
+    $ref: '../paths/teamhub-public-companion.yaml#/entitlementRedeem'
   /v0/channels:
     get:
       tags: [Channels]

@@ -8495,6 +8495,314 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/companion/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read the signed-in Human's LingerX Companion configuration, E2EE vault state, sync cursor, Relay status, entitlement, and hosted Public Gardens. */
+    get: operations["getCompanionStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/config": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update Companion Cloud endpoint, mode, sync/relay toggles, Air-Gapped hard-block flag, or self-hosted entitlement public key. */
+    patch: operations["updateCompanionConfig"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/auth": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Register or sign into the configured Companion Cloud server and seal the returned session credential locally with AAD. */
+    post: operations["authenticateCompanionCloud"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/recovery-phrase": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Generate a 24-word BIP-39 recovery phrase and initialize the two-layer E2EE vault envelope, or unlock an existing vault from a 24-word phrase. */
+    post: operations["initializeCompanionRecoveryPhrase"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/sync": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an incremental E2EE sync pass with mandatory secret scanning, 256 KiB chunk deduplication, CAS commit, and lossless conflict materialization. */
+    post: operations["triggerCompanionSync"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/conflicts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List lossless sync conflict copies created by concurrent multi-device edits. */
+    get: operations["listCompanionSyncConflicts"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/conflicts/{conflictId}/resolve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        conflictId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Resolve one lossless sync conflict by keeping local, remote, or merged content. */
+    post: operations["resolveCompanionSyncConflict"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/snapshots": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List Cloud Time Machine snapshots and local pre-rollback protection snapshots. */
+    get: operations["listCompanionSnapshots"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        snapshotId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Roll back to a Cloud Time Machine or local snapshot after automatically creating a local pre_rollback protection snapshot. */
+    post: operations["rollbackCompanionSnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List hosted Public Garden deployments for the signed-in Human. */
+    get: operations["listCompanionGardens"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens/publish": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Build a fail-closed, secret-scanned, strict-CSP zero-CDN static Public Garden and either return it locally (free) or publish to Companion Cloud. */
+    post: operations["publishCompanionGarden"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens/{slug}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Unpublish a hosted Public Garden from Companion Cloud. */
+    delete: operations["unpublishCompanionGarden"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Bind or verify a custom domain for a hosted Public Garden. */
+    post: operations["bindCompanionGardenCustomDomain"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/relay": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read Companion Relay node configuration, connectivity, LAN/Tailscale addresses, and optionally refresh /v1/relay/info from Companion Cloud. */
+    get: operations["getCompanionRelayStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/entitlement": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Evaluate the signed-in Human's offline Ed25519 LGRENT1 entitlement state (or refresh it from Companion Cloud). */
+    get: operations["getCompanionEntitlement"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/entitlement/redeem": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Redeem a Companion license voucher code via Companion Cloud or install an offline Ed25519 LGRENT1 token directly. */
+    post: operations["redeemCompanionEntitlementCode"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/channels": {
     parameters: {
       query?: never;
@@ -21130,6 +21438,251 @@ export interface components {
       skipped_items: components["schemas"]["RecoveryRestoreSkippedItem"][];
       mirror_synced_at: components["schemas"]["Timestamp"];
       status: components["schemas"]["VaultMirrorStatus"];
+    };
+    /**
+     * @description Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+     * @enum {string}
+     */
+    CompanionMode: "local_only" | "self_hosted" | "official";
+    /**
+     * @description Offline Ed25519 entitlement lifecycle state.
+     * @enum {string}
+     */
+    CompanionEntitlementState:
+      | "active"
+      | "grace_period"
+      | "expired"
+      | "free"
+      | "self_hosted";
+    /** @enum {string} */
+    CompanionEntitlementPlan:
+      | "free"
+      | "companion_sync"
+      | "companion_pro"
+      | "self_hosted";
+    CompanionEntitlementQuotas: {
+      /** Format: int64 */
+      sync_storage_bytes: number;
+      max_devices: number;
+      max_gardens: number;
+      snapshot_retention_days: number;
+    };
+    CompanionEntitlementResponse: {
+      state: components["schemas"]["CompanionEntitlementState"];
+      plan: components["schemas"]["CompanionEntitlementPlan"];
+      features: string[];
+      quotas: components["schemas"]["CompanionEntitlementQuotas"];
+      expires_at?: components["schemas"]["Timestamp"];
+      grace_until?: components["schemas"]["Timestamp"];
+      key_id?: string;
+      /** @description Always true. Local core features, LAN/Tailscale pairing, local export/import, and local static Garden export are permanently free. */
+      local_features_free: boolean;
+    };
+    CompanionRelayStatusResponse: {
+      enabled: boolean;
+      air_gapped: boolean;
+      relay_url: string;
+      static_public_key: string;
+      spki_pins: string[];
+      connected: boolean;
+      lan_addresses: string[];
+      tailscale_addresses: string[];
+    };
+    CompanionGardenDeployment: {
+      slug: string;
+      title: string;
+      public_url: string;
+      custom_domain: string;
+      /** @enum {string} */
+      custom_domain_status: "none" | "pending" | "verified" | "failed";
+      verification_token: string;
+      page_count: number;
+      bundle_sha256: string;
+      /** @enum {string} */
+      status: "published" | "unpublished";
+      published_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    CompanionStatusResponse: {
+      mode: components["schemas"]["CompanionMode"];
+      endpoint_url: string;
+      vault_id: string;
+      device_id: string;
+      device_name: string;
+      configured: boolean;
+      authenticated: boolean;
+      vault_unlocked: boolean;
+      sync_enabled: boolean;
+      relay_enabled: boolean;
+      air_gapped: boolean;
+      air_gapped_by_env: boolean;
+      custom_entitlement_public_key: string;
+      last_head_commit_id: string;
+      /** Format: int64 */
+      last_server_seq: number;
+      last_synced_at?: components["schemas"]["Timestamp"];
+      last_sync_error: string;
+      open_conflict_count: number;
+      entitlement: components["schemas"]["CompanionEntitlementResponse"];
+      relay: components["schemas"]["CompanionRelayStatusResponse"];
+      gardens: components["schemas"]["CompanionGardenDeployment"][];
+    };
+    UpdateCompanionConfigRequest: {
+      endpoint_url?: string;
+      mode?: components["schemas"]["CompanionMode"];
+      device_name?: string;
+      sync_enabled?: boolean;
+      relay_enabled?: boolean;
+      air_gapped?: boolean;
+      custom_entitlement_public_key?: string;
+    };
+    CompanionAuthRequest: {
+      /** @enum {string} */
+      action: "register" | "login";
+      email: string;
+      password: string;
+    };
+    CompanionRecoveryPhraseRequest: {
+      /** @enum {string} */
+      action: "generate" | "unlock";
+      /** @description 24-word BIP-39 English recovery phrase required when action is unlock. */
+      mnemonic?: string;
+    };
+    CompanionRecoveryPhraseResponse: {
+      vault_id: string;
+      unlocked: boolean;
+      /** @description Returned once only when action is generate so the Human can back up their 24-word phrase offline. */
+      mnemonic?: string;
+      verify_tag: string;
+    };
+    CompanionSyncResponse: {
+      commit_id: string;
+      /** Format: int64 */
+      server_seq: number;
+      uploaded_blobs: number;
+      reused_blobs: number;
+      synced_files: number;
+      conflicts_created: number;
+      synced_at: components["schemas"]["Timestamp"];
+    };
+    CompanionSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: string;
+      masked_location: string;
+    };
+    CompanionSecretBlockedResponse: {
+      /** @enum {string} */
+      code: "COMPANION_SECRET_SCAN_BLOCKED" | "GARDEN_SECRET_SCAN_BLOCKED";
+      message: string;
+      findings: components["schemas"]["CompanionSecretFinding"][];
+    };
+    CompanionSyncConflict: {
+      id: components["schemas"]["Id"];
+      source_path: string;
+      conflict_path: string;
+      local_commit_id: string;
+      remote_commit_id: string;
+      remote_device_id: string;
+      local_content: string;
+      remote_content: string;
+      /** @enum {string} */
+      status:
+        | "open"
+        | "resolved_local"
+        | "resolved_remote"
+        | "resolved_merged"
+        | "dismissed";
+      resolved_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    CompanionSyncConflictListResponse: {
+      items: components["schemas"]["CompanionSyncConflict"][];
+    };
+    ResolveCompanionSyncConflictRequest: {
+      /** @enum {string} */
+      resolution: "keep_local" | "keep_remote" | "keep_merged" | "dismiss";
+      merged_content?: string;
+    };
+    CompanionSnapshotSummary: {
+      id: string;
+      /** @enum {string} */
+      source: "cloud" | "local";
+      /** @enum {string} */
+      kind: "sync" | "rollback" | "pre_rollback" | "manual" | "sync_checkpoint";
+      commit_id: string;
+      /** Format: int64 */
+      server_seq: number;
+      device_id: string;
+      file_count: number;
+      /** Format: int64 */
+      total_bytes: number;
+      summary: string;
+      target_commit_id?: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    CompanionSnapshotListResponse: {
+      items: components["schemas"]["CompanionSnapshotSummary"][];
+    };
+    CompanionRollbackResponse: {
+      pre_rollback_snapshot_id: string;
+      restored_snapshot_id: string;
+      new_commit_id: string;
+      restored_files: number;
+      rolled_back_at: components["schemas"]["Timestamp"];
+    };
+    CompanionGardenListResponse: {
+      items: components["schemas"]["CompanionGardenDeployment"][];
+    };
+    PublishCompanionGardenRequest: {
+      slug?: string;
+      title?: string;
+      description?: string;
+      /**
+       * @description When true, builds and returns the static zero-CDN bundle locally without making any outbound network call (permanently free).
+       * @default false
+       */
+      local_only: boolean;
+      page_keys?: string[];
+    };
+    CompanionGardenPublishedFile: {
+      path: string;
+      content_type: string;
+      sha256: string;
+      /** @description Populated for local_only static exports so the client can save the bundle offline. */
+      content_base64?: string;
+    };
+    PublishCompanionGardenResponse: {
+      slug: string;
+      title: string;
+      local_only: boolean;
+      public_url: string;
+      page_count: number;
+      bundle_sha256: string;
+      csp_policy: string;
+      published_at: components["schemas"]["Timestamp"];
+      files: components["schemas"]["CompanionGardenPublishedFile"][];
+    };
+    CompanionGardenCustomDomainRequest: {
+      domain: string;
+      /** @default false */
+      verify: boolean;
+    };
+    CompanionGardenCustomDomainResponse: {
+      slug: string;
+      domain: string;
+      /** @enum {string} */
+      status: "none" | "pending" | "verified" | "failed";
+      verification_token: string;
+      cname_target: string;
+    };
+    RedeemCompanionEntitlementRequest: {
+      /** @description License or voucher redemption code submitted to Companion Cloud POST /v1/billing/redeem. */
+      code?: string;
+      /** @description Optional offline LGRENT1 Ed25519 entitlement token installed directly without network access. */
+      token?: string;
     };
     /**
      * @description Network IM channel provider identifier.
@@ -37102,6 +37655,492 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  getCompanionStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Complete Companion status view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateCompanionConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateCompanionConfigRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Companion status view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionStatusResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  authenticateCompanionCloud: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanionAuthRequest"];
+      };
+    };
+    responses: {
+      /** @description Authenticated Companion status view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionStatusResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  initializeCompanionRecoveryPhrase: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanionRecoveryPhraseRequest"];
+      };
+    };
+    responses: {
+      /** @description E2EE vault initialized or unlocked. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionRecoveryPhraseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  triggerCompanionSync: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Incremental E2EE sync completed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSyncResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description Sync hard-blocked because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSecretBlockedResponse"];
+        };
+      };
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCompanionSyncConflicts: {
+    parameters: {
+      query?: {
+        status?: "open" | "all";
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sync conflicts ordered newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSyncConflictListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  resolveCompanionSyncConflict: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        conflictId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ResolveCompanionSyncConflictRequest"];
+      };
+    };
+    responses: {
+      /** @description Resolved sync conflict record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSyncConflict"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCompanionSnapshots: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Combined cloud and local snapshot list ordered newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSnapshotListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rollbackCompanionSnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        snapshotId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Rollback completed with pre_rollback protection snapshot ID. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionRollbackResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCompanionGardens: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Hosted Public Garden deployments. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionGardenListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  publishCompanionGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PublishCompanionGardenRequest"];
+      };
+    };
+    responses: {
+      /** @description Public Garden static bundle built locally or published to Companion Cloud. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PublishCompanionGardenResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Publish hard-blocked because ScanSecretsForGarden detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSecretBlockedResponse"];
+        };
+      };
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  unpublishCompanionGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Public Garden unpublished. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  bindCompanionGardenCustomDomain: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanionGardenCustomDomainRequest"];
+      };
+    };
+    responses: {
+      /** @description Custom domain binding or verification status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionGardenCustomDomainResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getCompanionRelayStatus: {
+    parameters: {
+      query?: {
+        refresh?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Companion Relay status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionRelayStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getCompanionEntitlement: {
+    parameters: {
+      query?: {
+        refresh?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Offline-verified entitlement state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionEntitlementResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  redeemCompanionEntitlementCode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RedeemCompanionEntitlementRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified and sealed entitlement state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionEntitlementResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   listIMChannels: {

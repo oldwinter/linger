@@ -621,6 +621,81 @@ type CommandReplay struct {
 	CredentialID   pgtype.Text        `json:"credential_id"`
 }
 
+type CompanionClientState struct {
+	TenantID                   string             `json:"tenant_id"`
+	AccountID                  string             `json:"account_id"`
+	EndpointUrl                string             `json:"endpoint_url"`
+	Mode                       string             `json:"mode"`
+	VaultID                    string             `json:"vault_id"`
+	DeviceID                   string             `json:"device_id"`
+	DeviceName                 string             `json:"device_name"`
+	SyncEnabled                bool               `json:"sync_enabled"`
+	RelayEnabled               bool               `json:"relay_enabled"`
+	AirGapped                  bool               `json:"air_gapped"`
+	AuthTokenSealed            []byte             `json:"auth_token_sealed"`
+	MasterKeySealed            []byte             `json:"master_key_sealed"`
+	RecoverySalt               []byte             `json:"recovery_salt"`
+	EntitlementTokenSealed     []byte             `json:"entitlement_token_sealed"`
+	CustomEntitlementPublicKey string             `json:"custom_entitlement_public_key"`
+	RelayUrl                   string             `json:"relay_url"`
+	RelayStaticPublicKey       string             `json:"relay_static_public_key"`
+	RelaySpkiPins              []byte             `json:"relay_spki_pins"`
+	LastHeadCommitID           string             `json:"last_head_commit_id"`
+	LastServerSeq              int64              `json:"last_server_seq"`
+	VectorClock                []byte             `json:"vector_clock"`
+	LastSyncedAt               pgtype.Timestamptz `json:"last_synced_at"`
+	LastSyncError              string             `json:"last_sync_error"`
+	CreatedAt                  pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                  pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CompanionGardenDeployment struct {
+	Slug               string             `json:"slug"`
+	TenantID           string             `json:"tenant_id"`
+	AccountID          string             `json:"account_id"`
+	Title              string             `json:"title"`
+	PublicUrl          string             `json:"public_url"`
+	CustomDomain       string             `json:"custom_domain"`
+	CustomDomainStatus string             `json:"custom_domain_status"`
+	VerificationToken  string             `json:"verification_token"`
+	PageCount          int32              `json:"page_count"`
+	BundleSha256       string             `json:"bundle_sha256"`
+	Status             string             `json:"status"`
+	PublishedAt        pgtype.Timestamptz `json:"published_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CompanionLocalSnapshot struct {
+	ID             string             `json:"id"`
+	TenantID       string             `json:"tenant_id"`
+	AccountID      string             `json:"account_id"`
+	Kind           string             `json:"kind"`
+	SourceCommitID string             `json:"source_commit_id"`
+	TargetCommitID string             `json:"target_commit_id"`
+	Summary        string             `json:"summary"`
+	FileCount      int32              `json:"file_count"`
+	TotalBytes     int64              `json:"total_bytes"`
+	ManifestJson   []byte             `json:"manifest_json"`
+	PayloadZstd    []byte             `json:"payload_zstd"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+type CompanionSyncConflict struct {
+	ID             string             `json:"id"`
+	TenantID       string             `json:"tenant_id"`
+	AccountID      string             `json:"account_id"`
+	SourcePath     string             `json:"source_path"`
+	ConflictPath   string             `json:"conflict_path"`
+	LocalCommitID  string             `json:"local_commit_id"`
+	RemoteCommitID string             `json:"remote_commit_id"`
+	RemoteDeviceID string             `json:"remote_device_id"`
+	LocalContent   string             `json:"local_content"`
+	RemoteContent  string             `json:"remote_content"`
+	Status         string             `json:"status"`
+	ResolvedAt     pgtype.Timestamptz `json:"resolved_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
 type ComposioSetting struct {
 	Singleton        bool               `json:"singleton"`
 	ApiKeyCiphertext []byte             `json:"api_key_ciphertext"`

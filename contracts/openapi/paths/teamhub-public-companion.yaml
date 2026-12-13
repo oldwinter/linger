@@ -1,0 +1,502 @@
+status:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Companion]
+    operationId: getCompanionStatus
+    summary: Read the signed-in Human's LingerX Companion configuration, E2EE vault state, sync cursor, Relay status, entitlement, and hosted Public Gardens.
+    responses:
+      "200":
+        description: Complete Companion status view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionStatusResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+config:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  patch:
+    tags: [Companion]
+    operationId: updateCompanionConfig
+    summary: Update Companion Cloud endpoint, mode, sync/relay toggles, Air-Gapped hard-block flag, or self-hosted entitlement public key.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/companion.yaml#/components/schemas/UpdateCompanionConfigRequest"
+    responses:
+      "200":
+        description: Updated Companion status view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionStatusResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+auth:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Companion]
+    operationId: authenticateCompanionCloud
+    summary: Register or sign into the configured Companion Cloud server and seal the returned session credential locally with AAD.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/companion.yaml#/components/schemas/CompanionAuthRequest"
+    responses:
+      "200":
+        description: Authenticated Companion status view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionStatusResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+recoveryPhrase:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Companion]
+    operationId: initializeCompanionRecoveryPhrase
+    summary: Generate a 24-word BIP-39 recovery phrase and initialize the two-layer E2EE vault envelope, or unlock an existing vault from a 24-word phrase.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/companion.yaml#/components/schemas/CompanionRecoveryPhraseRequest"
+    responses:
+      "200":
+        description: E2EE vault initialized or unlocked.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionRecoveryPhraseResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+sync:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Companion]
+    operationId: triggerCompanionSync
+    summary: Run an incremental E2EE sync pass with mandatory secret scanning, 256 KiB chunk deduplication, CAS commit, and lossless conflict materialization.
+    responses:
+      "200":
+        description: Incremental E2EE sync completed.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionSyncResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "422":
+        description: Sync hard-blocked because the secret scanner detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionSecretBlockedResponse"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+conflicts:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Companion]
+    operationId: listCompanionSyncConflicts
+    summary: List lossless sync conflict copies created by concurrent multi-device edits.
+    parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [open, all]
+          x-enum-varnames:
+            - CompanionConflictFilterOpen
+            - CompanionConflictFilterAll
+          default: open
+    responses:
+      "200":
+        description: Sync conflicts ordered newest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionSyncConflictListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+conflictResolve:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: conflictId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Companion]
+    operationId: resolveCompanionSyncConflict
+    summary: Resolve one lossless sync conflict by keeping local, remote, or merged content.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/companion.yaml#/components/schemas/ResolveCompanionSyncConflictRequest"
+    responses:
+      "200":
+        description: Resolved sync conflict record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionSyncConflict"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+snapshots:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Companion]
+    operationId: listCompanionSnapshots
+    summary: List Cloud Time Machine snapshots and local pre-rollback protection snapshots.
+    responses:
+      "200":
+        description: Combined cloud and local snapshot list ordered newest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionSnapshotListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+snapshotRollback:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: snapshotId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  post:
+    tags: [Companion]
+    operationId: rollbackCompanionSnapshot
+    summary: Roll back to a Cloud Time Machine or local snapshot after automatically creating a local pre_rollback protection snapshot.
+    responses:
+      "200":
+        description: Rollback completed with pre_rollback protection snapshot ID.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionRollbackResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+gardens:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Companion]
+    operationId: listCompanionGardens
+    summary: List hosted Public Garden deployments for the signed-in Human.
+    responses:
+      "200":
+        description: Hosted Public Garden deployments.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionGardenListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+gardenPublish:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Companion]
+    operationId: publishCompanionGarden
+    summary: Build a fail-closed, secret-scanned, strict-CSP zero-CDN static Public Garden and either return it locally (free) or publish to Companion Cloud.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/companion.yaml#/components/schemas/PublishCompanionGardenRequest"
+    responses:
+      "200":
+        description: Public Garden static bundle built locally or published to Companion Cloud.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/PublishCompanionGardenResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "422":
+        description: Publish hard-blocked because ScanSecretsForGarden detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionSecretBlockedResponse"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+gardenItem:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: slug
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 160
+        pattern: "^[a-z0-9][a-z0-9-]{0,159}$"
+  delete:
+    tags: [Companion]
+    operationId: unpublishCompanionGarden
+    summary: Unpublish a hosted Public Garden from Companion Cloud.
+    responses:
+      "204":
+        description: Public Garden unpublished.
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+gardenCustomDomain:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+    - name: slug
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 160
+        pattern: "^[a-z0-9][a-z0-9-]{0,159}$"
+  post:
+    tags: [Companion]
+    operationId: bindCompanionGardenCustomDomain
+    summary: Bind or verify a custom domain for a hosted Public Garden.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/companion.yaml#/components/schemas/CompanionGardenCustomDomainRequest"
+    responses:
+      "200":
+        description: Custom domain binding or verification status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionGardenCustomDomainResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+relay:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Companion]
+    operationId: getCompanionRelayStatus
+    summary: Read Companion Relay node configuration, connectivity, LAN/Tailscale addresses, and optionally refresh /v1/relay/info from Companion Cloud.
+    parameters:
+      - name: refresh
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+    responses:
+      "200":
+        description: Companion Relay status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionRelayStatusResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+entitlement:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  get:
+    tags: [Companion]
+    operationId: getCompanionEntitlement
+    summary: Evaluate the signed-in Human's offline Ed25519 LGRENT1 entitlement state (or refresh it from Companion Cloud).
+    parameters:
+      - name: refresh
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+    responses:
+      "200":
+        description: Offline-verified entitlement state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionEntitlementResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+entitlementRedeem:
+  parameters:
+    - $ref: "../teamhub-public/teamhub-api.openapi.yaml#/components/parameters/TenantId"
+  post:
+    tags: [Companion]
+    operationId: redeemCompanionEntitlementCode
+    summary: Redeem a Companion license voucher code via Companion Cloud or install an offline Ed25519 LGRENT1 token directly.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/companion.yaml#/components/schemas/RedeemCompanionEntitlementRequest"
+    responses:
+      "200":
+        description: Verified and sealed entitlement state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/companion.yaml#/components/schemas/CompanionEntitlementResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
