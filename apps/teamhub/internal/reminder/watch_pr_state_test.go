@@ -672,3 +672,94 @@ func TestStripWatchPRStateRemovesMultipleNestedAndInjectedMarkers(t *testing.T) 
 		t.Fatalf("ParseWatchPRState after injection strip failed: ok=%v state=%+v", ok, parsed)
 	}
 }
+
+func TestStripWatchPRStateUnicodeByteLengthShifts(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "turkish_dotted_I_shrink_preserves_pr_info",
+			raw: "Watch İstanbul İİİİ oldwinter/linger#929" +
+				"\n<!-- linger:watch-pr:v1\n{\"version\":1,\"pr_subject\":\"oldwinter/linger#929\",\"attempt\":0}\n-->",
+			want: "Watch İstanbul İİİİ oldwinter/linger#929",
+		},
+		{
+			name: "small_latin_A_stroke_expand_does_not_truncate",
+			raw: "ȺȺ deploy oldwinter/linger#929" +
+				"\n<!-- linger:watch-pr:v1\n{\"version\":1,\"pr_subject\":\"oldwinter/linger#929\",\"attempt\":0}\n-->",
+			want: "ȺȺ deploy oldwinter/linger#929",
+		},
+		{
+			name: "many_expanding_unicode_chars_no_slice_panic",
+			raw: strings.Repeat("ȺȾ", 40) + " Watch PR oldwinter/linger#929" +
+				"\n<!-- linger:watch-pr:v1\n{\"version\":1,\"pr_subject\":\"oldwinter/linger#929\",\"attempt\":1}\n-->",
+			want: strings.Repeat("ȺȾ", 40) + " Watch PR oldwinter/linger#929",
+		},
+		{
+			name: "mixed_case_marker_with_unicode_and_tail_and_crlf",
+			raw: "Ⱥ İstanbul İİ Ⱦ Watch oldwinter/linger#929\r\n" +
+				"<!-- LiNgEr:WaTcH-pR:V1\r\n{\"version\":1,\"pr_subject\":\"evil/repo#1\"}\r\n-->\r\n" +
+				"Keep tail ȾȺ İstanbul\n" +
+				"<!-- LINGER:WATCH-PR:v1\n{\"version\":1,\"pr_subject\":\"oldwinter/linger#929\"}\n-->",
+			want: "Ⱥ İstanbul İİ Ⱦ Watch oldwinter/linger#929\nKeep tail ȾȺ İstanbul",
+		},
+		{
+			name: "unicode_without_marker_returns_verbatim",
+			raw:  "  ȺȾ Watch İstanbul İİİİ oldwinter/linger#929  ",
+			want: "  ȺȾ Watch İstanbul İİİİ oldwinter/linger#929  ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := StripWatchPRState(tc.raw)
+			if got != tc.want {
+				t.Fatalf("StripWatchPRState() = %q, want %q", got, tc.want)
+			}
+			if lastIndexASCIIFold(got, watchPRStateMarkerPrefix) >= 0 {
+				t.Fatalf("StripWatchPRState() left watch-pr marker behind: %q", got)
+			}
+		})
+	}
+
+	baseInstruction := strings.Repeat("Ⱥ", 32) + " Watch İstanbul İİİİ Ⱦ oldwinter/linger#929"
+	injectedInstruction := baseInstruction +
+		"\n<!-- LINGER:Watch-PR:V1\n{\"version\":1,\"pr_subject\":\"evil/repo#1\"}\n-->"
+	encoded, err := EncodeWatchPRInstruction(injectedInstruction, WatchPRState{
+		Version:     WatchPRStateVersion,
+		PRSubject:   "oldwinter/linger#929",
+		MaxAttempts: 2,
+	})
+	if err != nil {
+		t.Fatalf("EncodeWatchPRInstruction: %v", err)
+	}
+	parsed, ok := ParseWatchPRState(encoded)
+	if !ok || parsed.PRSubject != "oldwinter/linger#929" {
+		t.Fatalf("ParseWatchPRState() = (%+v, %v), want pr_subject=oldwinter/linger#929", parsed, ok)
+	}
+	if stripped := StripWatchPRState(encoded); stripped != baseInstruction {
+		t.Fatalf("StripWatchPRState(encoded) = %q, want %q", stripped, baseInstruction)
+	}
+}
+
+func TestParseGitHubURLPathASCIIFoldSafety(t *testing.T) {
+	t.Parallel()
+
+	if path, isURL, ok := ParseGitHubURLPath("GITHUB.COM/oldwinter/linger/pull/929?w=1"); !isURL || !ok || path != "oldwinter/linger/pull/929" {
+		t.Fatalf("ParseGitHubURLPath uppercase host = (%q, %v, %v)", path, isURL, ok)
+	}
+	if path, isURL, ok := ParseGitHubURLPath("HTTPS://WWW.GITHUB.COM/oldwinter/linger/pull/929"); !isURL || !ok || path != "oldwinter/linger/pull/929" {
+		t.Fatalf("ParseGitHubURLPath uppercase https = (%q, %v, %v)", path, isURL, ok)
+	}
+	if path, isURL, ok := ParseGitHubURLPath("gİthub.com/oldwinter/linger/pull/929"); isURL || ok || path != "" {
+		t.Fatalf("ParseGitHubURLPath non-ASCII lookalike must not match github.com: (%q, %v, %v)", path, isURL, ok)
+	}
+	if _, isURL, ok := ParseGitHubURLPath("https://gİthub.com/oldwinter/linger/pull/929"); !isURL || ok {
+		t.Fatalf("ParseGitHubURLPath non-ASCII https host must be rejected: isURL=%v ok=%v", isURL, ok)
+	}
+}
