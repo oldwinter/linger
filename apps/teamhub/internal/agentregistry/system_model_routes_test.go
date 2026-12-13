@@ -117,4 +117,26 @@ func TestPickDefaultTokenSavingTarget(t *testing.T) {
 	if !ok || computerID != "comp_local" || runtimeType != httpapi.LocalRuntimeTypePi || model != "local/qwen3-8b" {
 		t.Fatalf("unexpected auto target: ok=%v comp=%q rt=%q model=%q", ok, computerID, runtimeType, model)
 	}
+
+	// Offline computers must never be selected as auto token-saving targets.
+	offlineOnly := []store.RuntimeLocalComputer{
+		{
+			ComputerID:         "comp_offline",
+			Status:             "offline",
+			RuntimeDiagnostics: []byte(`[{"type":"pi","status":"ready","models":[{"id":"local/qwen3-8b","is_default":true}]}]`),
+		},
+	}
+	if _, _, _, ok := pickDefaultTokenSavingTarget(offlineOnly); ok {
+		t.Fatal("expected offline computer to be skipped when auto-selecting token-saving target")
+	}
+
+	// When both offline and online ready Pi computers exist, select the online one.
+	mixed := []store.RuntimeLocalComputer{
+		offlineOnly[0],
+		withPi[0],
+	}
+	computerID, runtimeType, model, ok = pickDefaultTokenSavingTarget(mixed)
+	if !ok || computerID != "comp_local" || runtimeType != httpapi.LocalRuntimeTypePi || model != "local/qwen3-8b" {
+		t.Fatalf("expected online computer comp_local, got ok=%v comp=%q rt=%q model=%q", ok, computerID, runtimeType, model)
+	}
 }

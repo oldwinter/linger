@@ -373,6 +373,166 @@ func TestSSERehydratorAnthropicInputJSONDeltaAndNoRecursiveExpansion(t *testing.
 	}
 }
 
+func TestSSERehydratorOpenAIChatToolCallFlushesToToolCallsNotContent(t *testing.T) {
+	t.Parallel()
+
+	vault := NewVault(VaultConfig{})
+	_ = vault.GetOrCreatePlaceholder("s1", CategoryEmail, "ops@northstar.io")
+
+	// Trailing "{" inside tool_calls arguments is buffered as a possible placeholder prefix
+	// until finish_reason arrives without delta.tool_calls (and in a second case, until [DONE]).
+	sseWithFinish := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"send","arguments":"{\"to\":\"{{EMAIL_1}}\",\"meta\":{"}}]}}]}`,
+		``,
+		`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	rehydrator := NewSSERehydrator(vault, "s1", ProtocolOpenAIChat)
+	out := rehydrator.ProcessChunk(sseWithFinish) + rehydrator.Flush()
+
+	var argsBuf strings.Builder
+	var contentBuf strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "data: ") || strings.TrimSpace(line) == "data: [DONE]" {
+			continue
+		}
+		var frame struct {
+			Choices []struct {
+				Delta struct {
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						Index    int `json:"index"`
+						Function struct {
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &frame); err != nil {
+			t.Fatalf("invalid frame JSON: %v", err)
+		}
+		for _, ch := range frame.Choices {
+			contentBuf.WriteString(ch.Delta.Content)
+			for _, tc := range ch.Delta.ToolCalls {
+				argsBuf.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
+	if contentBuf.Len() != 0 {
+		t.Fatalf("expected empty delta.content, got leaked tool args %q", contentBuf.String())
+	}
+	wantArgs := `{"to":"ops@northstar.io","meta":{`
+	if argsBuf.String() != wantArgs {
+		t.Fatalf("tool_calls arguments = %q, want %q", argsBuf.String(), wantArgs)
+	}
+
+	// Also verify flushRemainingFrames at [DONE] when no finish_reason was sent.
+	sseDoneOnly := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"function":{"arguments":"{\"a\":\"{"}}]}}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	r2 := NewSSERehydrator(vault, "s1", ProtocolOpenAIChat)
+	out2 := r2.ProcessChunk(sseDoneOnly) + r2.Flush()
+	var tc2Args strings.Builder
+	var tc2Content strings.Builder
+	for _, line := range strings.Split(out2, "\n") {
+		if !strings.HasPrefix(line, "data: ") || strings.TrimSpace(line) == "data: [DONE]" {
+			continue
+		}
+		var frame struct {
+			Choices []struct {
+				Delta struct {
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						Index    int `json:"index"`
+						Function struct {
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &frame); err != nil {
+			t.Fatalf("invalid frame JSON: %v", err)
+		}
+		for _, ch := range frame.Choices {
+			tc2Content.WriteString(ch.Delta.Content)
+			for _, tc := range ch.Delta.ToolCalls {
+				if tc.Index != 2 {
+					t.Fatalf("expected tool_call index 2, got %d", tc.Index)
+				}
+				tc2Args.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
+	if tc2Content.Len() != 0 {
+		t.Fatalf("expected empty content on [DONE] flush, got %q", tc2Content.String())
+	}
+	if tc2Args.String() != `{"a":"{` {
+		t.Fatalf("tool_call args on [DONE] = %q, want %q", tc2Args.String(), `{"a":"{`)
+	}
+}
+
+func TestSSERehydratorPreservesEventDataPairingWhenFlushingPreFrames(t *testing.T) {
+	t.Parallel()
+
+	vault := NewVault(VaultConfig{})
+	// Trailing "{" stays buffered until content_block_stop triggers a synthetic preFrame.
+	anthropicSSE := strings.Join([]string{
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"prefix {"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+	}, "\n")
+
+	rehydrator := NewSSERehydrator(vault, "s1", ProtocolAnthropicMessages)
+	out := rehydrator.ProcessChunk(anthropicSSE) + rehydrator.Flush()
+
+	// Every SSE event block with a data: line must pair event: <type> with data.type == <type>.
+	blocks := strings.Split(strings.TrimSpace(out), "\n\n")
+	seenStop := false
+	for _, blk := range blocks {
+		blk = strings.TrimSpace(blk)
+		if blk == "" {
+			continue
+		}
+		var evName, dataLine string
+		for _, line := range strings.Split(blk, "\n") {
+			if strings.HasPrefix(line, "event:") {
+				evName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			} else if strings.HasPrefix(line, "data:") {
+				dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			}
+		}
+		if dataLine == "" {
+			t.Fatalf("unexpected event block without data line: %q", blk)
+		}
+		var payload struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(dataLine), &payload); err != nil {
+			t.Fatalf("unmarshal data line %q: %v", dataLine, err)
+		}
+		if evName != payload.Type {
+			t.Fatalf("SSE event/data mismatch in block %q: event=%q data.type=%q", blk, evName, payload.Type)
+		}
+		if payload.Type == "content_block_stop" {
+			seenStop = true
+		}
+	}
+	if !seenStop {
+		t.Fatalf("expected content_block_stop event in output: %q", out)
+	}
+}
+
 func splitByByte(s string) []string {
 	out := make([]string, len(s))
 	for i := 0; i < len(s); i++ {

@@ -128,6 +128,7 @@ function localizeSourceLabel(
 ): string {
   switch (raw) {
     case "Goal Contract":
+    case "Goals":
       return t(m.sourceGoalContract);
     case "Work Items":
       return t(m.sourceWorkItems);
@@ -176,8 +177,9 @@ function localizeEditionHeadline(
   edition: NonNullable<ReturnType<typeof useMomentsEdition>["data"]>,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
+  const momentsList = Array.isArray(edition.moments) ? edition.moments : [];
   const { active_goals, fresh_ideas, verified_checkpoints } = edition.metrics;
-  if (active_goals === 0 && fresh_ideas === 0 && edition.moments.length === 0) {
+  if (active_goals === 0 && fresh_ideas === 0 && momentsList.length === 0) {
     return t(m.headlineQuiet);
   }
   if (active_goals > 0 && verified_checkpoints > 0) {
@@ -198,7 +200,7 @@ function localizeEditionHeadline(
       sparks: fresh_ideas,
     });
   }
-  return t(m.headlineEditionUpdates, { count: edition.moments.length });
+  return t(m.headlineEditionUpdates, { count: momentsList.length });
 }
 
 function localizeEditionNarration(
@@ -219,11 +221,15 @@ function localizeEditionNarration(
   if (pendingNeedsYouCount > 0) {
     parts.push(t(m.narrationNeedsYou, { count: pendingNeedsYouCount }));
   }
-  const top = edition.focus_priorities[0];
+  const top = Array.isArray(edition.focus_priorities)
+    ? edition.focus_priorities[0]
+    : undefined;
   if (top) {
     parts.push(t(m.narrationFocusLead, { title: top.title }));
   }
-  const latest = edition.moments[0];
+  const latest = Array.isArray(edition.moments)
+    ? edition.moments[0]
+    : undefined;
   if (latest) {
     parts.push(t(m.narrationLatestMoment, { title: latest.title }));
   }

@@ -55,7 +55,10 @@ export function assignableLocalModelAgents(
       (snapshot.availability.active_task_count ?? 0) > 0,
     ]),
   );
-  const writableGrant = input.computer?.workspace_grants.find(
+  const workspaceGrants = Array.isArray(input.computer?.workspace_grants)
+    ? input.computer.workspace_grants
+    : [];
+  const writableGrant = workspaceGrants.find(
     (grant) => grant.mode === "workspace-write",
   );
   const result: AssignableLocalModelAgent[] = [];
@@ -70,9 +73,7 @@ export function assignableLocalModelAgents(
       const existingGrantId = placement.workspace_grant_id;
       const grantStillPresent =
         !input.computer ||
-        input.computer.workspace_grants.some(
-          (grant) => grant.grant_id === existingGrantId,
-        );
+        workspaceGrants.some((grant) => grant.grant_id === existingGrantId);
       grantId = grantStillPresent ? existingGrantId : writableGrant?.grant_id;
     } else {
       grantId = writableGrant?.grant_id;

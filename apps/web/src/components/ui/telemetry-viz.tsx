@@ -123,11 +123,12 @@ export function formatDurationMs(durationMs: number): string {
     return `${Math.round(durationMs)}ms`;
   }
   const seconds = durationMs / 1_000;
-  if (seconds < 60) {
+  if (seconds < 59.95) {
     return `${seconds >= 10 ? seconds.toFixed(1) : seconds.toFixed(2).replace(/0$/u, "").replace(/\.0$/u, "")}s`;
   }
-  const mins = Math.floor(seconds / 60);
-  const remSec = Math.round(seconds % 60);
+  const roundedSeconds = Math.round(seconds);
+  const mins = Math.floor(roundedSeconds / 60);
+  const remSec = roundedSeconds % 60;
   return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
 }
 
@@ -490,9 +491,11 @@ export function LatencyWaterfall({
 }: LatencyWaterfallProps) {
   if (rows.length === 0) return null;
   const visibleRows = rows.slice(0, maxRows);
+  const finiteNonNeg = (value: number) =>
+    Number.isFinite(value) && value > 0 ? value : 0;
   const computedEnd = visibleRows.reduce(
     (acc, row) =>
-      Math.max(acc, Math.max(0, row.offsetMs) + Math.max(0, row.durationMs)),
+      Math.max(acc, finiteNonNeg(row.offsetMs) + finiteNonNeg(row.durationMs)),
     0,
   );
   const spanMs = Math.max(
@@ -508,10 +511,10 @@ export function LatencyWaterfall({
     >
       {visibleRows.map((row) => {
         const offsetPct = clampPercentage(
-          (Math.max(0, row.offsetMs) / spanMs) * 100,
+          (finiteNonNeg(row.offsetMs) / spanMs) * 100,
         );
         const rawWidthPct = clampPercentage(
-          (Math.max(0, row.durationMs) / spanMs) * 100,
+          (finiteNonNeg(row.durationMs) / spanMs) * 100,
         );
         const widthPct = Math.min(100 - offsetPct, Math.max(rawWidthPct, 2));
         const fill = row.failed

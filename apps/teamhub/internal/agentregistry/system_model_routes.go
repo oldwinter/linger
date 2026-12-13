@@ -360,7 +360,7 @@ func pickDefaultTokenSavingTarget(
 	computers []store.RuntimeLocalComputer,
 ) (string, httpapi.LocalRuntimeType, string, bool) {
 	for _, computer := range computers {
-		if computer.Status == "removed" || computer.RemovedAt.Valid {
+		if computer.Status != "online" || computer.RemovedAt.Valid {
 			continue
 		}
 		runtimes, err := projectStoredRuntimes(computer.RuntimeDiagnostics)

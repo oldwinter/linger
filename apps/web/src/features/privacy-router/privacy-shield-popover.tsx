@@ -39,8 +39,12 @@ export const GLOSSARY_CATEGORIES: readonly EntityCategory[] = [
   "SECRET",
 ];
 
-export function categoryMessage(category: EntityCategory) {
-  switch (category) {
+export function categoryMessage(category: string) {
+  switch (
+    String(category ?? "")
+      .trim()
+      .toUpperCase()
+  ) {
     case "API_KEY":
       return m.categoryApiKey;
     case "PRIVATE_KEY":
@@ -71,6 +75,8 @@ export function categoryMessage(category: EntityCategory) {
       return m.categorySourceCode;
     case "CONTRACT":
       return m.categoryContract;
+    default:
+      return m.categoryCustomTerm;
   }
 }
 

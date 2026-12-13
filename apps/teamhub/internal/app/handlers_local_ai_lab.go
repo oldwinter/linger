@@ -1006,23 +1006,29 @@ func (a *App) setSavingsReferenceModel(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "model_id is required")
 		return
 	}
+	modelID := strings.TrimSpace(req.ModelID)
+	live, liveErr := a.fetchNodeServicesJSON(
+		c.Request.Context(),
+		http.MethodPut,
+		"/internal/v1/hybrid-router/savings/reference-model",
+		map[string]any{"model_id": modelID},
+		localAiControlTimeout,
+	)
+	if isNodeServicesBadRequest(liveErr) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Unsupported savings reference model_id")
+		return
+	}
 	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
 	if err != nil {
 		a.internalError(c, "read privacy router config", err)
 		return
 	}
-	cfg.ReferenceModelID = strings.TrimSpace(req.ModelID)
+	cfg.ReferenceModelID = modelID
 	if _, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg); err != nil {
 		a.writeLocalAiLabSaveError(c, "save savings reference model", err)
 		return
 	}
-	if live, liveErr := a.fetchNodeServicesJSON(
-		c.Request.Context(),
-		http.MethodPut,
-		"/internal/v1/hybrid-router/savings/reference-model",
-		map[string]any{"model_id": cfg.ReferenceModelID},
-		localAiControlTimeout,
-	); liveErr == nil {
+	if liveErr == nil {
 		c.JSON(http.StatusOK, live)
 		return
 	}
@@ -1505,13 +1511,26 @@ func (a *App) fetchNodeServicesJSON(
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("node services returned HTTP %d", resp.StatusCode)
+		return nil, &nodeServicesStatusError{StatusCode: resp.StatusCode}
 	}
 	var decoded map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
 		return nil, err
 	}
 	return decoded, nil
+}
+
+type nodeServicesStatusError struct {
+	StatusCode int
+}
+
+func (e *nodeServicesStatusError) Error() string {
+	return fmt.Sprintf("node services returned HTTP %d", e.StatusCode)
+}
+
+func isNodeServicesBadRequest(err error) bool {
+	var statusErr *nodeServicesStatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest
 }
 
 func gameModeStateForEnabled(enabled bool) string {

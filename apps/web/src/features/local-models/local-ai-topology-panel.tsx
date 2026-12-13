@@ -170,6 +170,8 @@ export function LocalAiTopologyPanel({
   const [open, setOpen] = useState(initialOpen);
   const panelId = useId();
   const queriesEnabled = open && Boolean(tenantId && computerId) && !offline;
+  const ownerDiagnosticsEnabled =
+    queriesEnabled && view?.viewer_is_owner !== false;
 
   const gatewayQuery = useQuery({
     ...localGatewayQueryOptions(client, tenantId, computerId),
@@ -179,7 +181,7 @@ export function LocalAiTopologyPanel({
 
   const companionQuery = useQuery({
     ...localAiCompanionHealthQueryOptions(client, tenantId, computerId),
-    enabled: queriesEnabled,
+    enabled: ownerDiagnosticsEnabled,
   });
 
   const systemRoutesQuery = useSystemModelRoutes(open ? tenantId : "");
@@ -203,7 +205,7 @@ export function LocalAiTopologyPanel({
           signal,
         }),
       ),
-    enabled: queriesEnabled,
+    enabled: ownerDiagnosticsEnabled,
     refetchOnWindowFocus: false,
     retry: false,
   });
@@ -220,7 +222,7 @@ export function LocalAiTopologyPanel({
           },
         ),
       ),
-    enabled: queriesEnabled,
+    enabled: ownerDiagnosticsEnabled,
     refetchOnWindowFocus: false,
     retry: false,
   });
@@ -336,13 +338,19 @@ export function LocalAiTopologyPanel({
   // 5. Privacy Airlock summary
   const privacy = privacyQuery.data;
   const classifierStatus = privacy?.classifier_status;
-  const hotLlmReady = Boolean(classifierStatus?.hot_llm_available);
-  const privacyRouteKind: RouteKind =
-    privacy?.policy?.mode === "off"
-      ? "cloud_fallback"
-      : hotLlmReady
-        ? "local_hot_only"
-        : "local_resident";
+  const privacyOff = privacy?.policy?.mode === "off";
+  const hotLlmRequested =
+    !privacyOff &&
+    (classifierStatus?.active_engine === "hot_llm" ||
+      (classifierStatus?.active_engine == null &&
+        Boolean(privacy?.policy?.local_classifier_enabled)));
+  const hotLlmReady =
+    hotLlmRequested && Boolean(classifierStatus?.hot_llm_available);
+  const privacyRouteKind: RouteKind = privacyOff
+    ? "cloud_fallback"
+    : hotLlmReady
+      ? "local_hot_only"
+      : "local_resident";
   const privacyMaskedRaw = privacy?.session_audit?.total_masked;
   const privacyMasked =
     typeof privacyMaskedRaw === "number" && Number.isFinite(privacyMaskedRaw)
@@ -767,19 +775,21 @@ export function LocalAiTopologyPanel({
                       <span className="inline-flex items-center gap-1.5 font-medium">
                         <HealthDot
                           tone={
-                            privacy.policy.mode === "off"
+                            privacyOff
                               ? "muted"
-                              : hotLlmReady
-                                ? "ok"
-                                : "warn"
+                              : hotLlmRequested && !hotLlmReady
+                                ? "warn"
+                                : "ok"
                           }
                         />
-                        {hotLlmReady
-                          ? t(m.privacyL1AndL2, {
-                              model:
-                                classifierStatus?.hot_llm_model || "Hot LLM",
-                            })
-                          : t(m.privacyL1Only)}
+                        {privacyOff
+                          ? t(m.routeCloudFallback)
+                          : hotLlmReady
+                            ? t(m.privacyL1AndL2, {
+                                model:
+                                  classifierStatus?.hot_llm_model || "Hot LLM",
+                              })
+                            : t(m.privacyL1Only)}
                       </span>
                       {privacyMasked > 0 ? (
                         <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">

@@ -268,10 +268,15 @@ export function useFlashbackAction(tenantId: string) {
         ),
       );
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, variables) => {
       await queryClient.invalidateQueries({
         queryKey: ["life-alchemy", "overview", tenantId],
       });
+      if (variables.action === "save_note") {
+        await queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "pocket-notes"],
+        });
+      }
     },
   });
 }

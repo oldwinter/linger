@@ -398,7 +398,16 @@ func (s *Service) UpdateTicket(ctx context.Context, tenantID, ownerActorID, tick
 		}
 		note := existing.FlippedNote
 		if nextNote != nil {
-			note = *nextNote
+			preserveRedacted := false
+			if input.Redact && strings.TrimSpace(existing.FlippedNote) != "" {
+				projectedExisting, _ := projectText(existing.FlippedNote, MaxFlippedNoteRunes, true)
+				if *nextNote == projectedExisting {
+					preserveRedacted = true
+				}
+			}
+			if !preserveRedacted {
+				note = *nextNote
+			}
 		}
 		stamp := existing.StampKind
 		if nextStamp != nil {

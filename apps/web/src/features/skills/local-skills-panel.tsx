@@ -97,9 +97,11 @@ export function LocalSkillsPanel({
   const runtimesToScan = useMemo<readonly TeamHubLocalRuntimeType[]>(() => {
     if (!activeComputer || activeComputer.status !== "online") return [];
     if (selectedHarness === "all") return availableRuntimes;
-    return availableRuntimes.includes(selectedHarness)
-      ? [selectedHarness]
-      : [selectedHarness];
+    if (availableRuntimes.includes(selectedHarness)) {
+      return [selectedHarness];
+    }
+    const fallback = availableRuntimes[0];
+    return fallback ? [fallback] : [selectedHarness];
   }, [activeComputer, availableRuntimes, selectedHarness]);
 
   const scanQueries = useQueries({
@@ -388,7 +390,10 @@ export function LocalSkillsPanel({
                             <span>
                               {formatSkillBytes(candidate.size_bytes)}
                             </span>
-                            {candidate.risk_flags.map((flag) => (
+                            {(Array.isArray(candidate.risk_flags)
+                              ? candidate.risk_flags
+                              : []
+                            ).map((flag) => (
                               <span
                                 className="rounded bg-muted px-1.5 py-0 text-[10px] text-foreground"
                                 key={flag}

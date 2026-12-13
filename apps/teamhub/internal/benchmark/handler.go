@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -271,7 +272,7 @@ func parseOptionalFloatPtr(raw string) (*float64, bool) {
 		return nil, true
 	}
 	val, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
 		return nil, false
 	}
 	return &val, true

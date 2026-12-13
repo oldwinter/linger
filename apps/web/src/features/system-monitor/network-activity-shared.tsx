@@ -26,6 +26,7 @@ const names = {
   text: m.text,
   metadata: m.metadata,
   active: m.active,
+  pending: m.pending,
   receiving: m.receiving,
   complete: m.complete,
   cancelled: m.cancelled,

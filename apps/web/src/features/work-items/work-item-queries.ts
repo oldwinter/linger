@@ -420,6 +420,10 @@ export function transitionWorkItemRequest(
     client.api.POST("/v0/work-items/{workItemId}/transitions", {
       body: {
         expected_version: input.expectedVersion,
+        ...(input.force !== undefined ? { force: input.force } : {}),
+        ...(input.forceReason !== undefined
+          ? { force_reason: input.forceReason }
+          : {}),
         resolution: input.resolution,
         state: input.state,
         wait_reason: input.waitReason,

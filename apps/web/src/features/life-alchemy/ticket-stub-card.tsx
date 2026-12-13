@@ -164,7 +164,7 @@ export function TicketStubCard({
   ticket: LifeTicket;
   onSaveAnnotation: (input: {
     ticketId: string;
-    flippedNote: string;
+    flippedNote?: string;
     stampKind: LifeTicketStampKind;
   }) => Promise<void>;
   isSaving: boolean;
@@ -225,7 +225,9 @@ export function TicketStubCard({
     setSaveSuccess(false);
     try {
       await onSaveAnnotation({
-        flippedNote: draftNote,
+        ...(draftNoteOverride !== null
+          ? { flippedNote: draftNoteOverride }
+          : {}),
         stampKind: draftStamp,
         ticketId: ticket.id,
       });

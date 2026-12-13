@@ -46,11 +46,15 @@ func (a *App) scanLocalSkills(c *gin.Context) {
 func localSkillScanModel(scan roomagent.LocalSkillScan) httpapi.LocalSkillScan {
 	items := make([]httpapi.LocalSkillCandidate, 0, len(scan.Items))
 	for _, item := range scan.Items {
+		normalizations := make([]string, len(item.Normalizations))
+		copy(normalizations, item.Normalizations)
+		riskFlags := make([]string, len(item.RiskFlags))
+		copy(riskFlags, item.RiskFlags)
 		model := httpapi.LocalSkillCandidate{
 			NativeSource: item.NativeSource, NativeEnabled: item.NativeEnabled,
 			CandidateRef: item.CandidateRef, Name: item.Name, Description: item.Description,
 			PackageSha256: item.PackageSHA256, FileCount: item.FileCount, SizeBytes: item.SizeBytes,
-			Normalizations: append([]string(nil), item.Normalizations...), RiskFlags: append([]string(nil), item.RiskFlags...),
+			Normalizations: normalizations, RiskFlags: riskFlags,
 			Importability: httpapi.LocalSkillCandidateImportability(item.Importability),
 		}
 		if item.ErrorCode != "" {

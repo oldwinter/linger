@@ -565,6 +565,7 @@ func decodeAgentLocalArenaDebateResponse(raw []byte, includeTranscript bool) (te
 		return teamhubagentapi.AgentLocalArenaDebateResponse{}, errors.New("missing debate_id or verdict_card")
 	}
 
+	normalizedVerdict := normalizeAgentVerdictCard(upstream.VerdictCard)
 	resp := teamhubagentapi.AgentLocalArenaDebateResponse{
 		DebateId:         upstream.DebateID,
 		Topic:            upstream.Topic,
@@ -573,7 +574,7 @@ func decodeAgentLocalArenaDebateResponse(raw []byte, includeTranscript bool) (te
 		CompletedRounds:  upstream.CompletedRounds,
 		TotalTokens:      upstream.TotalTokens,
 		BudgetExhausted:  upstream.BudgetExhausted,
-		VerdictCard:      upstream.VerdictCard,
+		VerdictCard:      normalizedVerdict,
 	}
 	if includeTranscript {
 		rounds := make([]teamhubagentapi.AgentLocalArenaDebateRound, 0, len(upstream.Rounds))
@@ -618,6 +619,65 @@ func convertAgentVerdictCardToPublic(card teamhubagentapi.JuryVerdictCard) (http
 		return httpapi.JuryVerdictCard{}, err
 	}
 	return pub, nil
+}
+
+func clipVerdictRunes(s string, maxRunes int) string {
+	trimmed := strings.TrimSpace(s)
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
+func normalizeAgentVerdictCard(card teamhubagentapi.JuryVerdictCard) teamhubagentapi.JuryVerdictCard {
+	card.DebateId = clipVerdictRunes(card.DebateId, 128)
+	card.Topic = clipVerdictRunes(card.Topic, 500)
+	card.Summary = clipVerdictRunes(card.Summary, 2000)
+	if card.RoundsCompleted < 1 {
+		card.RoundsCompleted = 1
+	} else if card.RoundsCompleted > 12 {
+		card.RoundsCompleted = 12
+	}
+	if len(card.Jurors) > juryverdict.MaxJurors {
+		card.Jurors = card.Jurors[:juryverdict.MaxJurors]
+	}
+	for i := range card.Jurors {
+		card.Jurors[i].PersonaId = clipVerdictRunes(card.Jurors[i].PersonaId, 128)
+		card.Jurors[i].Name = clipVerdictRunes(card.Jurors[i].Name, 120)
+		card.Jurors[i].RoleLabel = clipVerdictRunes(card.Jurors[i].RoleLabel, 120)
+		card.Jurors[i].ModelId = clipVerdictRunes(card.Jurors[i].ModelId, 200)
+		card.Jurors[i].Headline = clipVerdictRunes(card.Jurors[i].Headline, 320)
+	}
+	if len(card.Consensus) > juryverdict.MaxListItems {
+		card.Consensus = card.Consensus[:juryverdict.MaxListItems]
+	}
+	for i := range card.Consensus {
+		card.Consensus[i] = clipVerdictRunes(card.Consensus[i], 400)
+	}
+	if len(card.RecommendedNextSteps) > juryverdict.MaxListItems {
+		card.RecommendedNextSteps = card.RecommendedNextSteps[:juryverdict.MaxListItems]
+	}
+	for i := range card.RecommendedNextSteps {
+		card.RecommendedNextSteps[i] = clipVerdictRunes(card.RecommendedNextSteps[i], 400)
+	}
+	if len(card.Divergences) > juryverdict.MaxListItems {
+		card.Divergences = card.Divergences[:juryverdict.MaxListItems]
+	}
+	for i := range card.Divergences {
+		card.Divergences[i].Topic = clipVerdictRunes(card.Divergences[i].Topic, 240)
+		if len(card.Divergences[i].Positions) > juryverdict.MaxJurors {
+			card.Divergences[i].Positions = card.Divergences[i].Positions[:juryverdict.MaxJurors]
+		}
+		for k := range card.Divergences[i].Positions {
+			card.Divergences[i].Positions[k].PersonaId = clipVerdictRunes(card.Divergences[i].Positions[k].PersonaId, 128)
+			card.Divergences[i].Positions[k].Stance = clipVerdictRunes(card.Divergences[i].Positions[k].Stance, 320)
+		}
+	}
+	return card
 }
 
 func convertPublicVerdictCardToAgent(card httpapi.JuryVerdictCard) (teamhubagentapi.JuryVerdictCard, error) {

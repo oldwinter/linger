@@ -552,3 +552,38 @@ func TestAgentPostRoomJuryVerdictSecurityAndIdempotency(t *testing.T) {
 		t.Fatalf("giant payload status=%d want 413", recGiant.Code)
 	}
 }
+
+func TestNormalizeAgentVerdictCardClipsLongNodeServicesFields(t *testing.T) {
+	t.Parallel()
+	longStr := strings.Repeat("x", 900)
+	rawMap := sampleAgentMagiVerdictCard(strings.Repeat("s", 2200))
+	rawMap["topic"] = longStr
+	rawMap["rounds_completed"] = 0
+	rawMap["consensus"] = []string{longStr}
+	rawMap["recommended_next_steps"] = []string{longStr}
+	rawMap["divergences"] = []map[string]any{
+		{
+			"topic": longStr,
+			"positions": []map[string]any{
+				{"personaId": "magi_melchior", "stance": longStr},
+			},
+		},
+	}
+	rawBytes, err := json.Marshal(rawMap)
+	if err != nil {
+		t.Fatalf("marshal raw card: %v", err)
+	}
+	var card teamhubagentapi.JuryVerdictCard
+	if err := json.Unmarshal(rawBytes, &card); err != nil {
+		t.Fatalf("unmarshal agent card: %v", err)
+	}
+
+	normalized := normalizeAgentVerdictCard(card)
+	pub, err := convertAgentVerdictCardToPublic(normalized)
+	if err != nil {
+		t.Fatalf("convertAgentVerdictCardToPublic: %v", err)
+	}
+	if _, err := juryverdict.Validate(pub); err != nil {
+		t.Fatalf("normalized verdict failed strict validation: %v", err)
+	}
+}

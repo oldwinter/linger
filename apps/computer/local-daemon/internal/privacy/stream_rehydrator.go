@@ -274,11 +274,12 @@ func (r *RehydratingReader) Close() error {
 // consecutive SSE JSON delta frames (e.g. "{{COMP" then "ANY_1}}") are cleanly
 // restored while preserving valid JSON escaping on every emitted frame.
 type SSERehydrator struct {
-	vault     *Vault
-	sessionID string
-	protocol  WireProtocol
-	streams   map[string]*StreamRehydrator
-	lineBuf   string
+	vault             *Vault
+	sessionID         string
+	protocol          WireProtocol
+	streams           map[string]*StreamRehydrator
+	lineBuf           string
+	pendingEventLines string
 	// Track Anthropic content block delta types so flush emits a matching delta type.
 	anthropicDeltaKind map[string]string
 }
@@ -334,6 +335,10 @@ func (s *SSERehydrator) Flush() string {
 		out.WriteString(s.processLine(line))
 	}
 	out.WriteString(s.flushRemainingFrames())
+	if s.pendingEventLines != "" {
+		out.WriteString(s.pendingEventLines)
+		s.pendingEventLines = ""
+	}
 	return out.String()
 }
 
@@ -358,9 +363,22 @@ func (s *SSERehydrator) processLine(rawLine string) string {
 		ending = ""
 	}
 
+	if strings.HasPrefix(line, "event:") {
+		// Hold event: lines until the paired data: line arrives so synthetic
+		// preFrames (e.g. content_block_delta) are emitted before this event.
+		s.pendingEventLines += rawLine
+		return ""
+	}
 	if !strings.HasPrefix(line, "data:") {
+		if s.pendingEventLines != "" {
+			held := s.pendingEventLines
+			s.pendingEventLines = ""
+			return held + rawLine
+		}
 		return rawLine
 	}
+	heldEvent := s.pendingEventLines
+	s.pendingEventLines = ""
 	prefix := "data:"
 	payload := strings.TrimPrefix(line, "data:")
 	if strings.HasPrefix(payload, " ") {
@@ -369,18 +387,18 @@ func (s *SSERehydrator) processLine(rawLine string) string {
 	}
 	trimmed := strings.TrimSpace(payload)
 	if trimmed == "" {
-		return rawLine
+		return heldEvent + rawLine
 	}
 	if trimmed == "[DONE]" {
 		flushed := s.flushRemainingFrames()
-		return flushed + prefix + "[DONE]" + ending
+		return flushed + heldEvent + prefix + "[DONE]" + ending
 	}
 
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
 		// Non-JSON data line: run plain stream rehydrator so nothing breaks.
 		rehydrated := s.streamFor("raw").Process(payload)
-		return prefix + rehydrated + ending
+		return heldEvent + prefix + rehydrated + ending
 	}
 
 	var preFrames string
@@ -397,9 +415,9 @@ func (s *SSERehydrator) processLine(rawLine string) string {
 
 	encoded, err := json.Marshal(obj)
 	if err != nil {
-		return rawLine
+		return heldEvent + rawLine
 	}
-	return preFrames + prefix + string(encoded) + ending
+	return preFrames + heldEvent + prefix + string(encoded) + ending
 }
 
 func (s *SSERehydrator) detectFrameProtocol(obj map[string]any) WireProtocol {
@@ -475,10 +493,20 @@ func (s *SSERehydrator) transformOpenAIChatFrame(obj map[string]any) {
 					}
 				}
 			}
+			if finished {
+				s.flushPendingOpenAIToolCalls(idxKey, delta)
+			}
 		} else if finished {
-			// If finish frame carries empty/missing delta, flush pending content into delta.
-			if r, exists := s.streams["chat:"+idxKey+":content"]; exists && r.HasPending() {
-				ch["delta"] = map[string]any{"content": r.Flush()}
+			// If finish frame carries empty/missing delta, flush pending content and tool calls into delta.
+			flushedDelta := map[string]any{}
+			for _, field := range []string{"content", "reasoning_content", "refusal"} {
+				if r, exists := s.streams["chat:"+idxKey+":"+field]; exists && r.HasPending() {
+					flushedDelta[field] = r.Flush()
+				}
+			}
+			s.flushPendingOpenAIToolCalls(idxKey, flushedDelta)
+			if len(flushedDelta) > 0 {
+				ch["delta"] = flushedDelta
 			}
 		}
 
@@ -486,6 +514,64 @@ func (s *SSERehydrator) transformOpenAIChatFrame(obj map[string]any) {
 		if msg, ok := ch["message"].(map[string]any); ok {
 			s.rehydrateValueStateless(msg)
 		}
+	}
+}
+
+func (s *SSERehydrator) flushPendingOpenAIToolCalls(idxKey string, delta map[string]any) {
+	prefix := "chat:" + idxKey + ":tc:"
+	var tcKeys []string
+	for k, r := range s.streams {
+		if strings.HasPrefix(k, prefix) && r.HasPending() {
+			tcKeys = append(tcKeys, k)
+		}
+	}
+	if len(tcKeys) == 0 {
+		return
+	}
+	sort.Strings(tcKeys)
+	existing, _ := delta["tool_calls"].([]any)
+	for _, k := range tcKeys {
+		tail := s.streams[k].Flush()
+		if tail == "" {
+			continue
+		}
+		tcIdx, _ := strconv.Atoi(strings.TrimPrefix(k, prefix))
+		merged := false
+		for _, tcAny := range existing {
+			tc, ok := tcAny.(map[string]any)
+			if !ok {
+				continue
+			}
+			idxVal := -1
+			if num, ok := tc["index"].(float64); ok {
+				idxVal = int(num)
+			} else if num, ok := tc["index"].(int); ok {
+				idxVal = num
+			}
+			if idxVal != tcIdx {
+				continue
+			}
+			fn, ok := tc["function"].(map[string]any)
+			if !ok {
+				fn = map[string]any{}
+				tc["function"] = fn
+			}
+			prev, _ := fn["arguments"].(string)
+			fn["arguments"] = prev + tail
+			merged = true
+			break
+		}
+		if !merged {
+			existing = append(existing, map[string]any{
+				"index": tcIdx,
+				"function": map[string]any{
+					"arguments": tail,
+				},
+			})
+		}
+	}
+	if len(existing) > 0 {
+		delta["tool_calls"] = existing
 	}
 }
 
@@ -656,15 +742,31 @@ func (s *SSERehydrator) flushRemainingFrames() string {
 			if len(parts) >= 2 {
 				choiceIdx, _ = strconv.Atoi(parts[1])
 			}
-			field := "content"
-			if len(parts) >= 3 && parts[2] != "tc" {
-				field = parts[2]
+			var delta map[string]any
+			if len(parts) >= 4 && parts[2] == "tc" {
+				tcIdx, _ := strconv.Atoi(parts[3])
+				delta = map[string]any{
+					"tool_calls": []map[string]any{
+						{
+							"index": tcIdx,
+							"function": map[string]any{
+								"arguments": tail,
+							},
+						},
+					},
+				}
+			} else {
+				field := "content"
+				if len(parts) >= 3 && parts[2] != "" {
+					field = parts[2]
+				}
+				delta = map[string]any{field: tail}
 			}
 			frame := map[string]any{
 				"choices": []map[string]any{
 					{
 						"index": choiceIdx,
-						"delta": map[string]any{field: tail},
+						"delta": delta,
 					},
 				},
 			}

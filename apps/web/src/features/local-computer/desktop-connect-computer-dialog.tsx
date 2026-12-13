@@ -69,6 +69,8 @@ export function DesktopConnectComputerDialog({
   const allowLanId = useId();
   const allowLanHintId = useId();
   const [state, setState] = useState<DesktopTailscaleMeshState | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [tab, setTab] = useState<"add" | "join">("add");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const tabInitializedRef = useRef(false);
@@ -96,30 +98,41 @@ export function DesktopConnectComputerDialog({
 
   useEffect(() => {
     let active = true;
+    setLoadError(false);
     void bridge
       .getState()
       .then((initial) => {
         if (!active) return;
         const normalized = normalizeDesktopTailscaleMeshState(initial);
-        if (!normalized) return;
+        if (!normalized) {
+          setLoadError(true);
+          return;
+        }
+        setLoadError(false);
         setState(normalized);
         if (!tabInitializedRef.current) {
           tabInitializedRef.current = true;
           setTab(normalized.mode === "remote_spoke" ? "join" : "add");
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!active) return;
+        setLoadError(true);
+      });
 
     const off = bridge.onState((next) => {
       if (!active) return;
       const normalized = normalizeDesktopTailscaleMeshState(next);
-      if (normalized) setState(normalized);
+      if (normalized) {
+        setLoadError(false);
+        setState(normalized);
+      }
     });
     return () => {
       active = false;
       off();
     };
-  }, [bridge]);
+  }, [bridge, reloadNonce]);
 
   const inviteExpiresAt = state?.invite?.expiresAt;
   useEffect(() => {
@@ -338,14 +351,27 @@ export function DesktopConnectComputerDialog({
         ) : null}
 
         {!state ? (
-          <p className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
-            <Icon
-              className="animate-spin motion-reduce:animate-none"
-              icon={Loading03Icon}
-              size={14}
-            />
-            {t(m.joiningButton)}
-          </p>
+          loadError ? (
+            <div className="space-y-3 py-4">
+              <FormFeedback tone="danger">{t(m.loadFailed)}</FormFeedback>
+              <Button
+                onClick={() => setReloadNonce((n) => n + 1)}
+                size="compact"
+                tone="secondary"
+              >
+                {t(m.retryLoad)}
+              </Button>
+            </div>
+          ) : (
+            <p className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+              <Icon
+                className="animate-spin motion-reduce:animate-none"
+                icon={Loading03Icon}
+                size={14}
+              />
+              {t(m.joiningButton)}
+            </p>
+          )
         ) : tab === "add" ? (
           state.mode === "remote_spoke" ? (
             <div className="space-y-3 rounded-xl border border-border bg-muted/30 p-4">

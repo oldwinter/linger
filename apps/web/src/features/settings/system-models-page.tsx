@@ -155,7 +155,7 @@ export function SystemModelsPage() {
     (item) => item.effective?.source === "another_me_fallback",
   ).length;
   const followingCount = Math.max(0, workloadItems.length - customCount);
-  const topologyUrl = `/t/${encodeURIComponent(tenantId)}/settings/models?section=topology`;
+  const topologyUrl = `/t/${encodeURIComponent(tenantId)}/settings/models?tab=local&section=topology`;
   const systemMonitorUrl = `/t/${encodeURIComponent(tenantId)}/settings/system`;
 
   async function saveWorkload(

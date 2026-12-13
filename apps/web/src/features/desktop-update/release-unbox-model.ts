@@ -446,22 +446,21 @@ export function mergeReleaseHighlights(params: {
     )
     .sort((a, b) => compareSemver(b.version, a.version));
 
-  let matched: DesktopChangelogEntry[];
+  let matched: DesktopChangelogEntry[] = [];
   if (hasValidCurrent && hasValidBaseline) {
     matched = validEntries.filter(
       (entry) =>
         compareSemver(entry.version, normalizedBaseline) > 0 &&
         compareSemver(entry.version, normalizedCurrent) <= 0,
     );
-  } else if (replayLatest) {
+  }
+  if (matched.length === 0 && replayLatest) {
     const exact = hasValidCurrent
       ? validEntries.find(
           (entry) => normalizeSemver(entry.version) === normalizedCurrent,
         )
       : undefined;
     matched = exact ? [exact] : validEntries.slice(0, 1);
-  } else {
-    matched = [];
   }
 
   if (matched.length === 0) {
