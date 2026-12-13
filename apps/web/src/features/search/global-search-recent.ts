@@ -84,7 +84,9 @@ export type SearchTarget =
         | "new-room"
         | "open-action-center"
         | "toggle-airgap"
-        | "toggle-sidebar";
+        | "toggle-sidebar"
+        | "world-radio-roam"
+        | "world-radio-toggle";
       path?: string;
       name: string;
       detail: string;

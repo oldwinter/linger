@@ -10,6 +10,7 @@ import {
   type HudOpenTarget,
   type HudQuickPanelMode,
   type HudSnapshot,
+  type HudWorldRadioAction,
   type LingerHudIslandApi,
 } from "../shared/hud-island.js";
 
@@ -75,6 +76,8 @@ const api: LingerHudIslandApi = {
     }
     return paths;
   },
+  worldRadioAction: (action: HudWorldRadioAction) =>
+    ipcRenderer.send(HUD_ISLAND_IPC.worldRadioAction, action),
 };
 
 contextBridge.exposeInMainWorld("lingerHudIsland", api);

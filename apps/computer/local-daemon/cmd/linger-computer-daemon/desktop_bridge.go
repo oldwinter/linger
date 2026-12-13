@@ -100,30 +100,31 @@ type desktopBridge struct {
 	verifyPeer        func(net.Conn) error
 	authSem           chan struct{}
 
-	mu                     sync.Mutex
-	listener               net.Listener
-	ownedSocket            bool
-	authToken              string
-	started                bool
-	closed                 bool
-	loopCancel             context.CancelFunc
-	active                 *desktopBridgeClient
-	handshaking            map[net.Conn]struct{}
-	clientEpoch            uint64
-	permissions            bool
-	preparedShutdownReason string
-	pending                map[string]chan desktopLine
-	onStopComputerUseApp   func(bundleID string, pid int)
-	onStopAllComputerUse   func()
-	onDrainEnter           func(reason string)
-	onDrainEnterSnapshot   func(reason string) (bool, int, int)
-	onDrainExit            func()
-	onInterruptForUpdate   func(reason string)
-	onAirgapSet            func(enabled bool, source string) error
-	onModuleSet            func(module string, enabled bool) error
-	statusSource           desktopStatusSource
-	shutdown               func(reason string)
-	shutdownOnce           sync.Once
+	mu                       sync.Mutex
+	listener                 net.Listener
+	ownedSocket              bool
+	authToken                string
+	started                  bool
+	closed                   bool
+	loopCancel               context.CancelFunc
+	active                   *desktopBridgeClient
+	handshaking              map[net.Conn]struct{}
+	clientEpoch              uint64
+	permissions              bool
+	preparedShutdownReason   string
+	pending                  map[string]chan desktopLine
+	onStopComputerUseApp     func(bundleID string, pid int)
+	onStopAllComputerUse     func()
+	onDrainEnter             func(reason string)
+	onDrainEnterSnapshot     func(reason string) (bool, int, int)
+	onDrainExit              func()
+	onInterruptForUpdate     func(reason string)
+	onAirgapSet              func(enabled bool, source string) error
+	onModuleSet              func(module string, enabled bool) error
+	onSetWorldRadioAirGapped func(enabled bool)
+	statusSource             desktopStatusSource
+	shutdown                 func(reason string)
+	shutdownOnce             sync.Once
 
 	wg sync.WaitGroup
 }
@@ -186,6 +187,12 @@ func (b *desktopBridge) SetUpdateDrainHandlers(onEnter func(reason string), onEx
 func (b *desktopBridge) SetUpdateDrainSnapshotHandler(onEnterSnapshot func(reason string) (bool, int, int)) {
 	b.mu.Lock()
 	b.onDrainEnterSnapshot = onEnterSnapshot
+	b.mu.Unlock()
+}
+
+func (b *desktopBridge) SetWorldRadioAirGapHandler(onSet func(enabled bool)) {
+	b.mu.Lock()
+	b.onSetWorldRadioAirGapped = onSet
 	b.mu.Unlock()
 }
 
@@ -582,6 +589,26 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		b.mu.Unlock()
 		if cb != nil {
 			go cb(reason)
+		}
+		return false
+	case "world_radio.set_air_gapped":
+		cb := b.onSetWorldRadioAirGapped
+		enabled := line.Enabled != nil && *line.Enabled
+		reqID := line.ID
+		b.mu.Unlock()
+		if cb != nil {
+			cb(enabled)
+		}
+		if reqID != "" {
+			_ = client.writeJSON(struct {
+				Type    string `json:"type"`
+				ID      string `json:"id"`
+				Enabled bool   `json:"enabled"`
+			}{
+				Type:    "world_radio.air_gap_ack",
+				ID:      reqID,
+				Enabled: enabled,
+			})
 		}
 		return false
 	case "airgap.set":

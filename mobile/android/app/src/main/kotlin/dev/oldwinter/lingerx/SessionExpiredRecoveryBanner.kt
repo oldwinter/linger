@@ -24,6 +24,7 @@ import dev.oldwinter.lingerx.ui.components.toActions
 import dev.oldwinter.lingerx.ui.screens.BriefingScreen
 import dev.oldwinter.lingerx.ui.screens.PinnedCardsScreen
 import dev.oldwinter.lingerx.ui.screens.VoiceScreen
+import dev.oldwinter.lingerx.ui.screens.WorldRadioScreen
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
 @Composable
@@ -32,6 +33,19 @@ internal fun RenderBriefingDestination(viewModel: LingerAppViewModel) {
         controller = viewModel.companion,
         onBack = { viewModel.navigateBack() },
         onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
+    )
+}
+
+@Composable
+internal fun RenderWorldRadioDestination(
+    viewModel: LingerAppViewModel,
+    isDark: Boolean,
+) {
+    WorldRadioScreen(
+        controller = viewModel.worldRadio,
+        isSystemDark = isDark,
+        onBack = { viewModel.navigateBack() },
+        onShowToast = { msg -> viewModel.showToast(msg) },
     )
 }
 

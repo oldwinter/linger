@@ -2,6 +2,7 @@ import {
   ArrowUpRight01Icon,
   Cancel01Icon,
   FlashIcon,
+  Globe02Icon,
   PinIcon,
   PinOffIcon,
   ShuffleIcon,
@@ -18,6 +19,7 @@ import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { SubpageHeader } from "@/components/ui/subpage-header";
 import { showToast } from "@/components/ui/toast-store";
+import { ExperimentalGate } from "@/features/labs/experimental-gate";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -1108,6 +1110,21 @@ export function SurpriseRoomPage() {
           ) : null}
 
           <RoomDeckShortcutBar items={shortcutItems} />
+          <ExperimentalGate id="voice-companion-bot-fm">
+            <div className="flex justify-center pt-1">
+              <Link
+                className={buttonClassName({
+                  size: "compact",
+                  tone: "ghost",
+                })}
+                data-testid="surprise-world-radio-break"
+                to={`/t/${encodeURIComponent(tenantId)}/radio?break=5`}
+              >
+                <Icon icon={Globe02Icon} size={13} />
+                <span>{t(dm.worldRadioBreakLink)}</span>
+              </Link>
+            </div>
+          </ExperimentalGate>
         </>
       )}
     </RoomDeckPageShell>

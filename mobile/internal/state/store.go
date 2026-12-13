@@ -475,6 +475,22 @@ func (s *AppStore) SetUpdatePreferences(u config.UpdatePreferences) error {
 	return s.UpdatePreferences(p)
 }
 
+// WorldRadioPreferences returns normalized World Radio preferences.
+func (s *AppStore) WorldRadioPreferences() config.WorldRadioPreferences {
+	return s.cfg.WorldRadioPreferences()
+}
+
+// UpdateWorldRadioPreferences atomically mutates and persists World Radio preferences
+// and notifies listeners when updated.
+func (s *AppStore) UpdateWorldRadioPreferences(mutate func(*config.WorldRadioPreferences) error) (config.WorldRadioPreferences, error) {
+	updated, err := s.cfg.UpdateWorldRadioPreferences(mutate)
+	if err != nil {
+		return config.WorldRadioPreferences{}, err
+	}
+	s.notify()
+	return updated, nil
+}
+
 func (s *AppStore) notify() {
 	s.mu.RLock()
 	fn := s.onNotify
@@ -854,11 +870,11 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	s.mu.Lock()
 	prev := s.effectivePreferencesLocked()
 	prevDisk := s.cfg.Preferences()
-	if prefs == prev && i18n.ActivePreference() == prefs.Language {
+	if prefs.Equal(prev) && i18n.ActivePreference() == prefs.Language {
 		s.mu.Unlock()
 		return nil
 	}
-	disk := prefs
+	disk := prefs.Clone()
 	themeChanged := prefs.Theme != prev.Theme
 	langChanged := prefs.Language != prev.Language
 	if themeChanged {
@@ -875,7 +891,7 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	onLang := s.onLanguageChanged
 	s.mu.Unlock()
 
-	if disk != prevDisk {
+	if !disk.Equal(prevDisk) {
 		if err := s.cfg.SetPreferences(disk); err != nil {
 			return err
 		}

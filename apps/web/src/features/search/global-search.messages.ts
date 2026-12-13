@@ -93,5 +93,13 @@ export const searchMessages = defineMessages("search", {
   actionOpenActionCenterDetail: "Review approvals, mentions, and running tasks",
   actionToggleSidebar: "Toggle sidebar",
   actionToggleSidebarDetail: "Show or hide the current navigation sidebar",
+  actionWorldRadioRoam: "Roam next station",
+  actionWorldRadioRoamDetail:
+    "Tune World Radio to another live station around the globe",
+  actionWorldRadioToggle: "Toggle World Radio",
+  actionWorldRadioToggleDetail: "Play or pause live World Radio & Bot FM audio",
+  actionWorldRadioBreak: "5-min Globe Break",
+  actionWorldRadioBreakDetail:
+    "Open the fullscreen World Radio globe for a 5-minute break",
   openJumpPage: "Full Jump page",
 });

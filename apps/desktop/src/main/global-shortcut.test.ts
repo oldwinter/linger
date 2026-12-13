@@ -1,6 +1,10 @@
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+  DEFAULT_WORLD_RADIO_STATE,
+  type WorldRadioDesktopState,
+} from "../shared/world-radio.js";
 import { ConfigStore } from "./config.js";
 import type { Logger } from "./log.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
@@ -33,6 +37,8 @@ const {
   GlobalShortcutModule,
   QUICK_NOTE_ACCELERATOR,
   QUICK_PANEL_ACCELERATOR,
+  WORLD_RADIO_NEXT_ACCELERATOR,
+  WORLD_RADIO_TOGGLE_ACCELERATOR,
   isValidGlobalAccelerator,
   isValidReasoningEffortPreference,
 } = await import("./global-shortcut.js");
@@ -291,5 +297,93 @@ describe("GlobalShortcut module", () => {
       [QUICK_PANEL_ACCELERATOR],
       [QUICK_NOTE_ACCELERATOR],
     ]);
+  });
+
+  it("registers World Radio shortcuts ONLY when labEnabled is true and unregisters immediately when disabled", async () => {
+    const dispatchCommand = vi.fn();
+    let radioState: WorldRadioDesktopState = { ...DEFAULT_WORLD_RADIO_STATE };
+    const worldRadio: Module & {
+      state: () => WorldRadioDesktopState;
+      dispatchCommand: typeof dispatchCommand;
+    } = {
+      name: "WorldRadio",
+      dependsOn: [],
+      start: async () => {},
+      stop: async () => {},
+      state: () => radioState,
+      dispatchCommand,
+    };
+    const quickNote: Module & {
+      show: (mode?: string) => void;
+      toggle: (mode?: string) => void;
+    } = {
+      name: "QuickNote",
+      dependsOn: [],
+      start: async () => {},
+      stop: async () => {},
+      show: vi.fn(),
+      toggle: vi.fn(),
+    };
+
+    const configFile = path.join(tempDirectory(), "config.json");
+    const config = new ConfigStore(configFile);
+    const bus = new EventBus();
+    const logs: { event: string; fields?: Record<string, unknown> }[] = [];
+    const log: Logger = {
+      info: () => {},
+      warn: (event, fields) => logs.push({ event, fields }),
+      error: () => {},
+    };
+    const module = new GlobalShortcutModule();
+    const host = new ModuleHost([quickNote, worldRadio, module], {
+      config,
+      log,
+      bus,
+    });
+
+    await host.start();
+
+    // Zero global key grabs when Labs World Radio is OFF.
+    expect(WORLD_RADIO_NEXT_ACCELERATOR).toBe("CommandOrControl+Alt+Shift+R");
+    expect(WORLD_RADIO_TOGGLE_ACCELERATOR).toBe("CommandOrControl+Alt+Shift+P");
+    expect(fake.callbacks.has(WORLD_RADIO_NEXT_ACCELERATOR)).toBe(false);
+    expect(fake.callbacks.has(WORLD_RADIO_TOGGLE_ACCELERATOR)).toBe(false);
+    expect(module.worldRadioShortcutsState().next.registered).toBe(false);
+    expect(module.worldRadioShortcutsState().toggle.registered).toBe(false);
+
+    // Enabling Labs World Radio immediately registers both shortcuts.
+    radioState = { ...DEFAULT_WORLD_RADIO_STATE, labEnabled: true };
+    bus.emit("world-radio.state-changed", radioState);
+    expect(fake.callbacks.has(WORLD_RADIO_NEXT_ACCELERATOR)).toBe(true);
+    expect(fake.callbacks.has(WORLD_RADIO_TOGGLE_ACCELERATOR)).toBe(true);
+    expect(module.state().worldRadioNext?.registered).toBe(true);
+    expect(module.state().worldRadioToggle?.registered).toBe(true);
+
+    // Invoking accelerators dispatches next / toggle to WorldRadio.
+    fake.callbacks.get(WORLD_RADIO_NEXT_ACCELERATOR)!();
+    fake.callbacks.get(WORLD_RADIO_TOGGLE_ACCELERATOR)!();
+    expect(dispatchCommand).toHaveBeenNthCalledWith(1, { action: "next" });
+    expect(dispatchCommand).toHaveBeenNthCalledWith(2, { action: "toggle" });
+
+    // Customizing and colliding with Quick Note flags conflict cleanly.
+    const collided = module.update({
+      worldRadioNext: { accelerator: QUICK_NOTE_ACCELERATOR },
+      worldRadioToggle: { accelerator: "CommandOrControl+Alt+Shift+M" },
+    });
+    expect(collided.worldRadioNext?.conflict).toBe(true);
+    expect(collided.worldRadioNext?.registered).toBe(false);
+    expect(collided.worldRadioToggle?.registered).toBe(true);
+    expect(config.get().shortcuts?.worldRadioToggleAccelerator).toBe(
+      "CommandOrControl+Alt+Shift+M",
+    );
+
+    // Disabling Labs World Radio unregisters immediately with zero remaining grabs.
+    radioState = { ...DEFAULT_WORLD_RADIO_STATE, labEnabled: false };
+    bus.emit("world-radio.state-changed", radioState);
+    expect(fake.callbacks.has("CommandOrControl+Alt+Shift+M")).toBe(false);
+    expect(module.worldRadioShortcutsState().toggle.registered).toBe(false);
+    expect(module.worldRadioShortcutsState().next.registered).toBe(false);
+
+    await host.stop("quit");
   });
 });

@@ -115,6 +115,16 @@ export function useOpenResult({
         window.dispatchEvent(new CustomEvent("linger:toggle-sidebar"));
         return;
       }
+      if (result.command.action === "world-radio-roam") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:world-radio-roam"));
+        return;
+      }
+      if (result.command.action === "world-radio-toggle") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:world-radio-toggle"));
+        return;
+      }
       if (result.command.action === "toggle-airgap") {
         onClose();
         window.dispatchEvent(new CustomEvent("linger:toggle-airgap"));

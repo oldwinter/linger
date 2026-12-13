@@ -193,6 +193,7 @@ export const roomDeckMessages = defineMessages("roomDeck", {
     other: "{count} snoozed",
   },
   inboxZeroGoSurprise: "Wander in Surprise me",
+  worldRadioBreakLink: "Take a 5-min World Radio break",
   inboxZeroShowList: "Review walked chats ({count})",
   inboxZeroHideList: "Hide walked chats",
 

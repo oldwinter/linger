@@ -817,6 +817,13 @@ function RoomShellContent({
           );
           return;
         }
+        if (path === "/__world-radio") {
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setMobileNavigationOpen(false);
+          void navigate(`/t/${encodeURIComponent(tenantId)}/radio`);
+          return;
+        }
         if (path === "/__terminals") {
           if (inert) return;
           requestPocketNoteClose();

@@ -339,6 +339,8 @@ export function useSearchGroups({
       .filter(
         (command) =>
           coreModules.isSearchCommandVisible(command.id) &&
+          (!command.experimentalFeatureId ||
+            labs.isEffectiveEnabled(command.experimentalFeatureId)) &&
           matches([command.title, command.detail, ...(command.keywords ?? [])]),
       )
       .map((command, index) => ({

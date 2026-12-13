@@ -10,6 +10,7 @@ const ALLOWED_CSS_FILES = [
   "app/globals.css",
   "app/live-studio.css",
   "app/visual-theme.css",
+  "app/world-radio.css",
   "components/knowledge-document.css",
   "components/read-only-blocknote-document.css",
   // Upstream lazy-loaded Desktop updater sheet (only imported inside Desktop builds).

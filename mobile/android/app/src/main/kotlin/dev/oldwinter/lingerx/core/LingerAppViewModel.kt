@@ -83,7 +83,7 @@ sealed interface AppRoute {
         val computerId: String = "",
         val returnToLive: Boolean = false,
     ) : AppRoute
-    data class Briefing(val returnRoute: AppRoute? = null) : AppRoute
+    data class Briefing(val returnRoute: AppRoute? = null) : AppRoute; data class WorldRadio(val returnRoute: AppRoute? = null) : AppRoute
     data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
     data class SettingsDetail(val section: SettingsDetailSection) : AppRoute
     data object Helpers : AppRoute
@@ -298,13 +298,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         strings = { resId -> appString(resId) },
     )
 
-    /** Wave 5 Companion Surfaces: Briefing, QuickTalk, and Pinned Cards. */
+    /** Wave 5 Companion Surfaces: Briefing, QuickTalk, Pinned Cards, and World Radio. */
     val companion = CompanionSurfacesController(
-        scope = viewModelScope,
-        isNativeCoreActive = { _uiState.value.nativeCoreActive },
-        showToast = { message, isError -> showToast(message, isError = isError) },
-        strings = { resId -> appString(resId) },
+        viewModelScope, { _uiState.value.nativeCoreActive },
+        { message, isError -> showToast(message, isError = isError) }, ::appString,
     )
+    val worldRadio = WorldRadioController(application.applicationContext, viewModelScope, { _uiState.value.nativeCoreActive }, { m, e -> showToast(m, isError = e) }, ::appString)
 
     private fun seedLocalDemoCaches(seed: LingerUiState) {
         val msgsByRoom = defaultPreviewMessages()
@@ -1018,6 +1017,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update { it.copy(route = dest) }
                 true
             }
+            is AppRoute.WorldRadio -> navigateBackFromWorldRadio(route)
             is AppRoute.PinnedCards -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
                 _uiState.update { it.copy(route = dest) }
@@ -2231,7 +2231,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         voicePack.resolveAutoResumeRoom(roomId, _uiState.value.let { it.nativeCoreActive && it.core.isConnected })?.let(::openVoice)
     }
     override fun onCleared() {
-        toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); voiceController.disconnect(); CoreBridge.stop(); super.onCleared()
+        toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release(); voiceController.disconnect(); CoreBridge.stop(); super.onCleared()
     }
 
     companion object {

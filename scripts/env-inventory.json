@@ -357,6 +357,14 @@
         "LINGER_TEAMHUB_URL",
         "LINGER_TENANT_ID"
       ]
+    },
+    "world-radio": {
+      "owner": "docs",
+      "description": "Optional Labs World Radio controls: LINGER_AIR_GAPPED enforces zero-egress air-gap blocking on the Local Computer Daemon's World Radio loopback gateway (default false); VITE_LINGERX_ENABLE_PUBLIC_RADIO_DIRECTORY toggles bundling/loading of the public radio-browser.info curated directory at Web build time (set to 0 for BYO M3U/OPML-only builds).",
+      "names": [
+        "LINGER_AIR_GAPPED",
+        "VITE_LINGERX_ENABLE_PUBLIC_RADIO_DIRECTORY"
+      ]
     }
   }
 }

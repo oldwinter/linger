@@ -160,15 +160,36 @@ func NormalizeRoutePreference(raw string) string {
 
 // AppPreferences stores user-level mobile client settings.
 type AppPreferences struct {
-	Theme               ThemePreference    `json:"theme"`
-	Language            LanguagePreference `json:"language"`
-	BiometricLock       bool               `json:"biometric_lock"`
-	CompactMode         bool               `json:"compact_mode"`
-	HapticsDisabled     bool               `json:"haptics_disabled,omitempty"`
-	ComposerReturnSends bool               `json:"composer_return_sends,omitempty"`
-	ActiveHostID        string             `json:"active_host_id,omitempty"`
-	EdgeAI              EdgeAIPreferences  `json:"edge_ai,omitempty"`
-	Updates             UpdatePreferences  `json:"updates,omitempty"`
+	Theme               ThemePreference       `json:"theme"`
+	Language            LanguagePreference    `json:"language"`
+	BiometricLock       bool                  `json:"biometric_lock"`
+	CompactMode         bool                  `json:"compact_mode"`
+	HapticsDisabled     bool                  `json:"haptics_disabled,omitempty"`
+	ComposerReturnSends bool                  `json:"composer_return_sends,omitempty"`
+	ActiveHostID        string                `json:"active_host_id,omitempty"`
+	EdgeAI              EdgeAIPreferences     `json:"edge_ai,omitempty"`
+	Updates             UpdatePreferences     `json:"updates,omitempty"`
+	WorldRadio          WorldRadioPreferences `json:"world_radio,omitempty"`
+}
+
+// Clone returns a deep copy of AppPreferences including nested slices.
+func (p AppPreferences) Clone() AppPreferences {
+	p.WorldRadio = p.WorldRadio.Clone()
+	return p
+}
+
+// Equal reports deep equality between two AppPreferences values.
+func (p AppPreferences) Equal(other AppPreferences) bool {
+	return p.Theme == other.Theme &&
+		p.Language == other.Language &&
+		p.BiometricLock == other.BiometricLock &&
+		p.CompactMode == other.CompactMode &&
+		p.HapticsDisabled == other.HapticsDisabled &&
+		p.ComposerReturnSends == other.ComposerReturnSends &&
+		p.ActiveHostID == other.ActiveHostID &&
+		p.EdgeAI == other.EdgeAI &&
+		p.Updates == other.Updates &&
+		p.WorldRadio.Equal(other.WorldRadio)
 }
 
 // HapticsEnabled reports whether tactile haptic feedback is enabled (on by default).
@@ -450,8 +471,11 @@ func (s *Store) Load() {
 			app.EdgeAI = NormalizeEdgeAIPreferences(app.EdgeAI)
 		}
 		app.Updates = NormalizeUpdatePreferences(app.Updates)
+		if !app.WorldRadio.IsZero() {
+			app.WorldRadio = NormalizeWorldRadioPreferences(app.WorldRadio)
+		}
 	}
-	s.app = app
+	s.app = app.Clone()
 
 	orgs := map[string]RoomSidebarOrganization{}
 	var rawOrgs map[string]json.RawMessage
@@ -886,7 +910,7 @@ func (s *Store) SetActiveHost(id string) error {
 func (s *Store) Preferences() AppPreferences {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.app
+	return s.app.Clone()
 }
 
 // SetPreferences validates and persists app preferences.
@@ -897,10 +921,43 @@ func (s *Store) SetPreferences(p AppPreferences) error {
 		p.EdgeAI = NormalizeEdgeAIPreferences(p.EdgeAI)
 	}
 	p.Updates = NormalizeUpdatePreferences(p.Updates)
+	if !p.WorldRadio.IsZero() {
+		p.WorldRadio = NormalizeWorldRadioPreferences(p.WorldRadio)
+	}
+	cloned := p.Clone()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.app = p
+	s.app = cloned
 	return s.prefs.Set(prefsAppKey, s.app)
+}
+
+// WorldRadioPreferences returns normalized World Radio preferences (with canonical defaults).
+func (s *Store) WorldRadioPreferences() WorldRadioPreferences {
+	s.mu.RLock()
+	wr := s.app.WorldRadio.Clone()
+	s.mu.RUnlock()
+	return NormalizeWorldRadioPreferences(wr)
+}
+
+// UpdateWorldRadioPreferences atomically mutates, normalizes, and persists World Radio
+// preferences without clobbering concurrent mutations to other AppPreferences fields.
+func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) error) (WorldRadioPreferences, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := NormalizeWorldRadioPreferences(s.app.WorldRadio)
+	if mutate != nil {
+		if err := mutate(&current); err != nil {
+			return WorldRadioPreferences{}, err
+		}
+	}
+	normalized := NormalizeWorldRadioPreferences(current)
+	prev := s.app.WorldRadio
+	s.app.WorldRadio = normalized.Clone()
+	if err := s.prefs.Set(prefsAppKey, s.app); err != nil {
+		s.app.WorldRadio = prev
+		return WorldRadioPreferences{}, err
+	}
+	return normalized.Clone(), nil
 }
 
 // RoomSidebarOrganization returns the persisted Room sidebar organization for
