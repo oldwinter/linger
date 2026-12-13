@@ -19,6 +19,7 @@ import { Icon } from "@/components/ui/icon";
 import { UpstreamAttributionFooter } from "@/components/upstream-attribution";
 import {
   publicEnterpriseSSOProvidersQueryOptions,
+  resolveSafeEnterpriseSsoRedirectUrl,
   startEnterpriseSSOLogin,
   type PublicEnterpriseSSOProvider,
 } from "@/features/enterprise/enterprise-discovery";
@@ -60,14 +61,18 @@ export function TeamHubLoginPage({
     ...publicEnterpriseSSOProvidersQueryOptions(client),
     enabled: workspaceState === "remote",
   });
-  const ssoProviders: readonly PublicEnterpriseSSOProvider[] = ssoProvidersQuery
-    .data?.enterprise_mode
+  const rawSsoProviders = ssoProvidersQuery.data?.enterprise_mode
     ? ssoProvidersQuery.data.providers
+    : [];
+  const ssoProviders: readonly PublicEnterpriseSSOProvider[] = Array.isArray(
+    rawSsoProviders,
+  )
+    ? rawSsoProviders
     : [];
   const hasSsoProviders = ssoProviders.length > 0;
   const ssoOnlyEnforced =
     hasSsoProviders &&
-    ssoProviders.every((provider) => provider.enforce_sso_only);
+    ssoProviders.some((provider) => Boolean(provider.enforce_sso_only));
 
   async function handleStartSso(provider: PublicEnterpriseSSOProvider) {
     if (startingSsoSlug) return;
@@ -78,9 +83,14 @@ export function TeamHubLoginPage({
       const result = await startEnterpriseSSOLogin(client, provider.slug, {
         ...(returnTo ? { post_login_path: returnTo } : {}),
       });
-      if (result.authorization_url) {
-        window.location.assign(result.authorization_url);
+      const safeRedirectUrl = resolveSafeEnterpriseSsoRedirectUrl(
+        result?.authorization_url,
+      );
+      if (!safeRedirectUrl) {
+        setSsoError(t(m.ssoInvalidRedirectUrl));
+        return;
       }
+      window.location.assign(safeRedirectUrl);
     } catch {
       setSsoError(t(m.ssoStartFailed));
     } finally {

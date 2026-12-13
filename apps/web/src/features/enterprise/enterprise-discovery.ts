@@ -253,11 +253,15 @@ export function publicEnterpriseSSOProvidersQueryOptions(
     queryKey: enterpriseQueryKeys.publicSSOProviders(),
     queryFn: async ({ signal }) => {
       try {
-        return await startSilentAuthenticationRequest(() =>
+        const data = await startSilentAuthenticationRequest(() =>
           teamHubData(
             client.api.GET("/v0/enterprise/sso/providers", { signal }),
           ),
         );
+        return {
+          enterprise_mode: Boolean(data?.enterprise_mode),
+          providers: Array.isArray(data?.providers) ? data.providers : [],
+        };
       } catch (error) {
         if (isEnterpriseUnavailableError(error)) {
           return { enterprise_mode: false, providers: [] };
@@ -268,6 +272,24 @@ export function publicEnterpriseSSOProvidersQueryOptions(
     staleTime: 60_000,
     retry: false,
   });
+}
+
+export function resolveSafeEnterpriseSsoRedirectUrl(
+  rawUrl: unknown,
+): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export async function startEnterpriseSSOLogin(

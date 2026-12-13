@@ -49,4 +49,6 @@ export const authMessages = defineMessages("auth", {
   ssoDivider: "or sign in with email",
   ssoOnlyNotice: "Your organization requires enterprise SSO sign-in.",
   ssoStartFailed: "Unable to start enterprise SSO sign-in. Try again.",
+  ssoInvalidRedirectUrl:
+    "The SSO provider returned an invalid sign-in URL. Contact your administrator.",
 });

@@ -9,6 +9,8 @@ import {
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { TeamHubLoginPage } from "@/features/auth/teamhub-login-page";
 import type {
   PrivacyRouterClient,
@@ -40,6 +42,7 @@ import { EnterpriseSettingsPage } from "./enterprise-settings-page";
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
 });
 
 function makeStatus(
@@ -1020,5 +1023,174 @@ describe("Enterprise low-intrusion integration points", () => {
     expect(
       await screen.findByText("Enterprise mode is not active"),
     ).toBeVisible();
+  });
+
+  it("survives Go null models slice and unknown enum statuses on Inference Pool tab (#1097)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    seedEnterpriseServer(runtime, {
+      nodes: [
+        {
+          ...makeInferenceNodes()[0]!,
+          name: "future-node-01",
+          models: null as unknown as string[],
+          status: "warming_up" as EnterpriseInferenceNode["status"],
+          health_status:
+            "initializing" as EnterpriseInferenceNode["health_status"],
+          provider_kind:
+            "future_engine" as EnterpriseInferenceNode["provider_kind"],
+        },
+      ],
+    });
+
+    renderConsole(
+      runtime,
+      "/t/tenant-northstar/settings/enterprise?tab=inference",
+    );
+
+    expect(await screen.findByText("future-node-01")).toBeVisible();
+    expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Custom")).toBeVisible();
+  });
+
+  it("keeps hash-chain verification on the unfiltered chain when audit category filter is active and localizes boundary labels (#1097)", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const threeEvents: EnterpriseAuditEvent[] = [
+      {
+        ...makeAuditEvents()[0]!,
+        id: "evt-1",
+        chain_seq: 1,
+        category: "inference",
+        prev_hash: GENESIS_PREV_HASH,
+        event_hash: "1".repeat(64),
+        metadata: {
+          domain_class: "private_lan",
+          bytes_sent: 0,
+          local_tokens: 1000,
+          pool_tokens: 0,
+          cloud_tokens: 0,
+          airgap_locked: true,
+        },
+      },
+      {
+        ...makeAuditEvents()[1]!,
+        id: "evt-2",
+        chain_seq: 2,
+        category: "policy",
+        prev_hash: "1".repeat(64),
+        event_hash: "2".repeat(64),
+        metadata: {
+          domain_class: "loopback",
+          bytes_sent: 0,
+          local_tokens: 0,
+          pool_tokens: 0,
+          cloud_tokens: 0,
+          airgap_locked: true,
+        },
+      },
+      {
+        ...makeAuditEvents()[0]!,
+        id: "evt-3",
+        chain_seq: 3,
+        category: "inference",
+        action: "inference.pool.complete.2",
+        prev_hash: "2".repeat(64),
+        event_hash: "3".repeat(64),
+        metadata: {
+          domain_class: "private_lan",
+          bytes_sent: 0,
+          local_tokens: 500,
+          pool_tokens: 0,
+          cloud_tokens: 0,
+          airgap_locked: true,
+        },
+      },
+    ];
+    seedEnterpriseServer(runtime, { auditEvents: threeEvents });
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/enterprise/audit-events",
+      ({ query }) => {
+        const category = query.get("category");
+        const matched = category
+          ? threeEvents.filter((ev) => ev.category === category)
+          : threeEvents;
+        return { events: matched, has_more: false };
+      },
+    );
+
+    renderConsole(runtime, "/t/tenant-northstar/settings/enterprise?tab=audit");
+
+    expect(await screen.findByText("ZERO_EXFILTRATION_VERIFIED")).toBeVisible();
+    // Localized boundary label is rendered instead of raw private_lan
+    expect(
+      (await screen.findAllByText(zhCN.enterprise.auditBoundaryPrivateLan))
+        .length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText("private_lan")).not.toBeInTheDocument();
+
+    // Filter by category "inference" (returns seq #1 and #3, skipping #2)
+    const categoryTrigger = screen.getByRole("combobox", {
+      name: zhCN.enterprise.auditFilterCategoryAria,
+    });
+    fireEvent.click(categoryTrigger);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: zhCN.enterprise.auditCategoryInference,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-enterprise-audit-filtered-note="true"]'),
+      ).not.toBeNull();
+    });
+    expect(await screen.findByText("#1")).toBeVisible();
+    expect(screen.getByText("#3")).toBeVisible();
+    expect(screen.queryByText("#2")).not.toBeInTheDocument();
+    // Verdict remains ZERO_EXFILTRATION_VERIFIED, never false CHAIN_INTEGRITY_VIOLATION
+    expect(
+      document
+        .querySelector("[data-enterprise-compliance-verdict]")
+        ?.getAttribute("data-enterprise-compliance-verdict"),
+    ).toBe("ZERO_EXFILTRATION_VERIFIED");
+    expect(
+      screen.queryByText("CHAIN_INTEGRITY_VIOLATION"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders an explicit error alert and working retry button on Security Policy Lock HTTP 500 (#1097)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    seedEnterpriseServer(runtime);
+    let attempts = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/enterprise/security-policy",
+      () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return teamHubErrorResponse(
+            500,
+            "INTERNAL_ERROR",
+            "policy database unavailable",
+          );
+        }
+        return makePolicy();
+      },
+    );
+
+    renderConsole(
+      runtime,
+      "/t/tenant-northstar/settings/enterprise?tab=policy",
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Something went wrong on the server/i);
+
+    const retryButton = screen.getByRole("button", { name: "Try again" });
+    fireEvent.click(retryButton);
+
+    expect(await screen.findByText("Policy v3")).toBeVisible();
+    expect(attempts).toBe(2);
   });
 });

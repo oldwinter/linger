@@ -679,4 +679,52 @@ describe("RelayMuxClient end-to-end encrypted sessions", () => {
     ]);
     client.disconnect();
   });
+
+  it("rejects openEventStream when the server replies with application/json instead of text/event-stream (#1098)", async () => {
+    const host = generateKeyPair();
+    const server = createMockNoiseServer({
+      hostKeyPair: host,
+      onRequest({ streamId, head }, ctx) {
+        if (head.path.startsWith("/v0/events")) {
+          ctx.sendFrame(
+            FRAME_TYPES.RESPONSE,
+            streamId,
+            encoder.encode(
+              JSON.stringify({
+                status: 200,
+                headers: { "Content-Type": ["application/json"] },
+              }),
+            ),
+          );
+          ctx.sendFrame(
+            FRAME_TYPES.DATA,
+            streamId,
+            encoder.encode(JSON.stringify({ items: [] })),
+          );
+          ctx.sendFrame(FRAME_TYPES.END, streamId);
+        }
+      },
+    });
+
+    const client = await RelayMuxClient.connect({
+      endpointUrl: "wss://relay.lingerx.example",
+      routeTier: "relay",
+      hostPublicKey: host.publicKey,
+      hello: { type: "pair", invite: "inv_sse_json", name: "Browser" },
+      keepaliveIntervalMs: 0,
+      webSocketFactory: server.webSocketFactory,
+    });
+
+    await expect(
+      client.openEventStream({
+        path: "/v0/events?room=room_1%3A0",
+        onEvent: () => undefined,
+      }),
+    ).rejects.toMatchObject({
+      status: 200,
+      code: "INVALID_EVENT_STREAM",
+    } satisfies Partial<RelayHttpError>);
+
+    client.disconnect();
+  });
 });

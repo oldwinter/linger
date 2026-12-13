@@ -93,7 +93,10 @@ function draftFromPolicy(policy: EnterpriseSecurityPolicy): PolicyDraft {
   return {
     networkMode: parsed.network_mode,
     allowedDomainsText: parsed.allowed_egress_domains.join("\n"),
-    allowedCidrsText: (policy.allowed_egress_cidrs ?? []).join("\n"),
+    allowedCidrsText: (Array.isArray(policy.allowed_egress_cidrs)
+      ? policy.allowed_egress_cidrs
+      : []
+    ).join("\n"),
     privacyAirlockLocked: parsed.privacy_airlock_locked,
     privacyMinMode: parsed.privacy_min_mode,
     privacyRequiredCategories: [...parsed.privacy_required_block_categories],
@@ -102,11 +105,15 @@ function draftFromPolicy(policy: EnterpriseSecurityPolicy): PolicyDraft {
     privacyDisallowCloudOverride: parsed.privacy_disallow_cloud_override,
     dlpRedactSecrets: policy.dlp_redact_secrets,
     mcpPolicyMode: parsed.mcp_policy_mode,
-    allowedMcpServersText: (policy.allowed_mcp_servers ?? []).join(", "),
+    allowedMcpServersText: (Array.isArray(policy.allowed_mcp_servers)
+      ? policy.allowed_mcp_servers
+      : []
+    ).join(", "),
     modelSourcePolicy: parsed.model_source_policy,
-    allowedModelProvidersText: (policy.allowed_model_providers ?? []).join(
-      ", ",
-    ),
+    allowedModelProvidersText: (Array.isArray(policy.allowed_model_providers)
+      ? policy.allowed_model_providers
+      : []
+    ).join(", "),
     allowExternalApps: parsed.allow_external_apps,
     allowExternalChannels: parsed.allow_external_channels,
     allowWebSearch: policy.allow_web_search,
@@ -328,7 +335,41 @@ export function EnterprisePolicyTab({
     );
   }
 
-  if (policyQuery.isLoading || !draft) {
+  if (policyQuery.isLoading) {
+    return (
+      <div className="flex flex-col gap-4" data-enterprise-tab-panel="policy">
+        <Skeleton className="h-40 w-full rounded-xl" />
+        <Skeleton className="h-56 w-full rounded-xl" />
+      </div>
+    );
+  }
+
+  if (policyQuery.isError || !policyQuery.data) {
+    return (
+      <div
+        className="flex flex-col gap-3"
+        data-enterprise-policy-error="true"
+        data-enterprise-tab-panel="policy"
+      >
+        <FormFeedback tone="danger">
+          {(policyQuery.isError ? errorMessage(policyQuery.error) : "") ||
+            t(m.policyLoadError)}
+        </FormFeedback>
+        <div>
+          <Button
+            loading={policyQuery.isFetching}
+            onClick={() => void policyQuery.refetch()}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.retryAction)}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!draft) {
     return (
       <div className="flex flex-col gap-4" data-enterprise-tab-panel="policy">
         <Skeleton className="h-40 w-full rounded-xl" />

@@ -30,6 +30,7 @@ const decoder = new TextDecoder("utf-8");
 interface MockTeamHubState {
   sseStreamId: number | null;
   sseOpenCount: number;
+  ssePaths: string[];
   sentMessages: { roomId: string; raw_message: string }[];
   submittedDecisions: {
     decisionId: string;
@@ -37,20 +38,27 @@ interface MockTeamHubState {
     expected_version: number;
   }[];
   pushSseEvent: (eventPayload: unknown) => void;
+  endSseStream: () => void;
   approvePending: () => void;
 }
 
 function createMockTeamHubNoiseServer(options: {
   hostKeyPair: X25519KeyPair;
   welcome?: WelcomePayload;
+  rooms?: unknown[];
+  roomMessages?: Record<string, unknown[]>;
+  sseMode?: "stream" | "json-rest";
+  deferSendMessage?: boolean;
 }) {
   let serverSend: NoiseCipherState | null = null;
   let serverRecv: NoiseCipherState | null = null;
   let activeSocket: BinaryWebSocket | null = null;
+  const deferredSendCallbacks: (() => void)[] = [];
 
-  const state: MockTeamHubState = {
+  const state: MockTeamHubState & { flushDeferredSends: () => void } = {
     sseStreamId: null,
     sseOpenCount: 0,
+    ssePaths: [],
     sentMessages: [],
     submittedDecisions: [],
     pushSseEvent(eventPayload: unknown) {
@@ -60,6 +68,15 @@ function createMockTeamHubNoiseServer(options: {
       );
       const frame = encodeFrame(FRAME_TYPES.DATA, state.sseStreamId, chunk);
       const ct = serverSend.encryptWithAd(new Uint8Array(0), frame);
+      queueMicrotask(() => {
+        activeSocket?.onmessage?.({ data: ct } as MessageEvent);
+      });
+    },
+    endSseStream() {
+      if (!serverSend || !activeSocket || state.sseStreamId === null) return;
+      const frame = encodeFrame(FRAME_TYPES.END, state.sseStreamId);
+      const ct = serverSend.encryptWithAd(new Uint8Array(0), frame);
+      state.sseStreamId = null;
       queueMicrotask(() => {
         activeSocket?.onmessage?.({ data: ct } as MessageEvent);
       });
@@ -75,6 +92,10 @@ function createMockTeamHubNoiseServer(options: {
       queueMicrotask(() => {
         activeSocket?.onmessage?.({ data: ct } as MessageEvent);
       });
+    },
+    flushDeferredSends() {
+      const pending = deferredSendCallbacks.splice(0);
+      for (const fn of pending) fn();
     },
   };
 
@@ -221,7 +242,7 @@ function createMockTeamHubNoiseServer(options: {
             head.path === "/v0/tenants/tenant_1/rooms"
           ) {
             emitJson(serverSend, socket, frame.streamId, 200, {
-              items: [
+              items: options.rooms ?? [
                 {
                   id: "room_1",
                   tenant_id: "tenant_1",
@@ -297,16 +318,19 @@ function createMockTeamHubNoiseServer(options: {
             return;
           }
 
-          if (
-            head.method === "GET" &&
-            head.path.startsWith("/v0/rooms/room_1/messages")
-          ) {
+          const roomMessagesMatch =
+            head.method === "GET"
+              ? /^\/v0\/rooms\/([^/?]+)\/messages/u.exec(head.path)
+              : null;
+          if (roomMessagesMatch) {
+            const roomId = decodeURIComponent(roomMessagesMatch[1]!);
+            const customItems = options.roomMessages?.[roomId];
             emitJson(serverSend, socket, frame.streamId, 200, {
-              items: [
+              items: customItems ?? [
                 {
                   id: "msg_1",
                   tenant_id: "tenant_1",
-                  room_id: "room_1",
+                  room_id: roomId,
                   room_seq: 1,
                   author: {
                     id: "actor_agent",
@@ -332,34 +356,44 @@ function createMockTeamHubNoiseServer(options: {
             return;
           }
 
-          if (
-            head.method === "POST" &&
-            head.path === "/v0/rooms/room_1/messages"
-          ) {
+          const postRoomMatch =
+            head.method === "POST"
+              ? /^\/v0\/rooms\/([^/?]+)\/messages$/u.exec(head.path)
+              : null;
+          if (postRoomMatch) {
+            const roomId = decodeURIComponent(postRoomMatch[1]!);
             const payload = JSON.parse(decoder.decode(bodyBytes)) as {
               raw_message: string;
             };
             state.sentMessages.push({
-              roomId: "room_1",
+              roomId,
               raw_message: payload.raw_message,
             });
-            emitJson(serverSend, socket, frame.streamId, 201, {
-              id: "msg_2",
-              tenant_id: "tenant_1",
-              room_id: "room_1",
-              room_seq: 2,
-              author: {
-                id: "actor_human",
+            const sendCipher = serverSend;
+            const streamId = frame.streamId;
+            const reply = () =>
+              emitJson(sendCipher, socket, streamId, 201, {
+                id: `msg_${roomId}_${state.sentMessages.length + 1}`,
                 tenant_id: "tenant_1",
-                kind: "human",
-                display_name: "Ada",
-              },
-              message_kind: "conversation",
-              raw_message: payload.raw_message,
-              segments: [{ type: "text", content: payload.raw_message }],
-              attachments: [],
-              created_at: "2026-12-13T10:02:00Z",
-            });
+                room_id: roomId,
+                room_seq: 2,
+                author: {
+                  id: "actor_human",
+                  tenant_id: "tenant_1",
+                  kind: "human",
+                  display_name: "Ada",
+                },
+                message_kind: "conversation",
+                raw_message: payload.raw_message,
+                segments: [{ type: "text", content: payload.raw_message }],
+                attachments: [],
+                created_at: "2026-12-13T10:02:00Z",
+              });
+            if (options.deferSendMessage) {
+              deferredSendCallbacks.push(reply);
+            } else {
+              reply();
+            }
             return;
           }
 
@@ -398,12 +432,14 @@ function createMockTeamHubNoiseServer(options: {
             return;
           }
 
-          if (
-            head.method === "GET" &&
-            head.path === "/v0/rooms/room_1/events"
-          ) {
-            state.sseStreamId = frame.streamId;
+          if (head.method === "GET" && head.path.startsWith("/v0/events")) {
             state.sseOpenCount += 1;
+            state.ssePaths.push(head.path);
+            if (options.sseMode === "json-rest") {
+              emitJson(serverSend, socket, frame.streamId, 200, { items: [] });
+              return;
+            }
+            state.sseStreamId = frame.streamId;
             const headFrame = encodeFrame(
               FRAME_TYPES.RESPONSE,
               frame.streamId,
@@ -618,5 +654,248 @@ describe("RemoteConnectPage", () => {
     expect(
       await screen.findByText(zhCN.remoteRelay.errorInvalidPairUri),
     ).toBeVisible();
+    expect(screen.getByText(zhCN.remoteRelay.connectCardHint)).toBeVisible();
+    expect(zhCN.remoteRelay.connectCardHint).toContain(zhCN.settings.title);
+    expect(zhCN.remoteRelay.connectCardHint).toContain(zhCN.settings.phones);
+  });
+
+  it("prevents cross-room message leak when switching rooms while send or decision is in flight (#1098)", async () => {
+    const host = generateKeyPair();
+    const mock = createMockTeamHubNoiseServer({
+      hostKeyPair: host,
+      deferSendMessage: true,
+      rooms: [
+        {
+          id: "room_1",
+          tenant_id: "tenant_1",
+          kind: "collaboration",
+          name: "Room Alpha",
+          description: "Private room A",
+          created_by: {
+            id: "actor_human",
+            tenant_id: "tenant_1",
+            kind: "human",
+            display_name: "Ada",
+          },
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-13T10:00:00Z",
+          latest_room_seq: 1,
+          read_through_room_seq: 1,
+          unread_message_count: 0,
+          unread_mention_count: 0,
+        },
+        {
+          id: "room_2",
+          tenant_id: "tenant_1",
+          kind: "collaboration",
+          name: "Room Beta",
+          description: "Other room B",
+          created_by: {
+            id: "actor_human",
+            tenant_id: "tenant_1",
+            kind: "human",
+            display_name: "Ada",
+          },
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-13T10:00:00Z",
+          latest_room_seq: 1,
+          read_through_room_seq: 1,
+          unread_message_count: 0,
+          unread_mention_count: 0,
+        },
+      ],
+      roomMessages: {
+        room_1: [
+          {
+            id: "msg_a_1",
+            tenant_id: "tenant_1",
+            room_id: "room_1",
+            room_seq: 1,
+            author: {
+              id: "actor_human",
+              tenant_id: "tenant_1",
+              kind: "human",
+              display_name: "Ada",
+            },
+            message_kind: "conversation",
+            raw_message: "Initial message in Room Alpha",
+            segments: [
+              { type: "text", content: "Initial message in Room Alpha" },
+            ],
+            attachments: [],
+            created_at: "2026-12-13T10:00:00Z",
+          },
+        ],
+        room_2: [
+          {
+            id: "msg_b_1",
+            tenant_id: "tenant_1",
+            room_id: "room_2",
+            room_seq: 1,
+            author: {
+              id: "actor_human",
+              tenant_id: "tenant_1",
+              kind: "human",
+              display_name: "Ada",
+            },
+            message_kind: "conversation",
+            raw_message: "Initial message in Room Beta",
+            segments: [
+              { type: "text", content: "Initial message in Room Beta" },
+            ],
+            attachments: [],
+            created_at: "2026-12-13T10:00:00Z",
+          },
+        ],
+      },
+    });
+    const uri = formatPairUri({
+      name: "Studio Mac",
+      hostKey: encodeKey(host.publicKey),
+      invite: "invite_race_1",
+      relays: [
+        { id: "r1", url: "wss://relay.lingerx.example", label: "Cloud Relay" },
+      ],
+    });
+
+    render(
+      <RemoteConnectPage
+        keepaliveIntervalMs={0}
+        pageProtocol="https:"
+        webSocketFactory={mock.webSocketFactory}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Pairing URI"), {
+      target: { value: uri },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect Encrypted" }));
+
+    expect(
+      await screen.findByText("Initial message in Room Alpha"),
+    ).toBeVisible();
+
+    // Start sending a secret message in Room Alpha while response is delayed
+    fireEvent.change(screen.getByLabelText("Message"), {
+      target: { value: "ROOM_A_SECRET_LEAK_PAYLOAD_999" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    // Switch immediately to Room Beta before Room Alpha's POST resolves
+    fireEvent.click(screen.getByRole("button", { name: /Room Beta/i }));
+    expect(
+      await screen.findByText("Initial message in Room Beta"),
+    ).toBeVisible();
+
+    // Now resolve the in-flight Room Alpha POST response
+    mock.state.flushDeferredSends();
+
+    await waitFor(() =>
+      expect(mock.state.sentMessages).toEqual([
+        { roomId: "room_1", raw_message: "ROOM_A_SECRET_LEAK_PAYLOAD_999" },
+      ]),
+    );
+    // Room Alpha payload must NEVER appear inside Room Beta's timeline
+    expect(
+      screen.queryByText("ROOM_A_SECRET_LEAK_PAYLOAD_999"),
+    ).not.toBeInTheDocument();
+
+    // Approving a Needs You decision belonging to room_1 while room_2 is selected
+    // must NOT inject room_1's updated message into room_2's timeline
+    fireEvent.click(screen.getByRole("tab", { name: /Needs You/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(
+      await screen.findByText("Approved: Allow git push to release branch"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /Rooms/i }));
+    expect(
+      screen.queryByText("Deployment is ready for approval."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("tracks real SSE state on /v0/events, drops green badge on END or JSON response, and handles author: null (#1098)", async () => {
+    const host = generateKeyPair();
+    const mock = createMockTeamHubNoiseServer({
+      hostKeyPair: host,
+      roomMessages: {
+        room_1: [
+          {
+            id: "msg_null_author",
+            tenant_id: "tenant_1",
+            room_id: "room_1",
+            room_seq: 1,
+            author: null,
+            message_kind: "conversation",
+            raw_message: "Message with Go null author",
+            segments: [
+              { type: "text", content: "Message with Go null author" },
+            ],
+            attachments: [],
+            created_at: "2026-12-13T10:00:00Z",
+          },
+        ],
+      },
+    });
+    const uri = formatPairUri({
+      name: "Studio Mac",
+      hostKey: encodeKey(host.publicKey),
+      invite: "invite_sse_null_1",
+      relays: [
+        { id: "r1", url: "wss://relay.lingerx.example", label: "Cloud Relay" },
+      ],
+    });
+
+    const first = render(
+      <RemoteConnectPage
+        keepaliveIntervalMs={0}
+        pageProtocol="https:"
+        webSocketFactory={mock.webSocketFactory}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Pairing URI"), {
+      target: { value: uri },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect Encrypted" }));
+
+    // author: null message renders safely without crashing
+    expect(
+      await screen.findByText("Message with Go null author"),
+    ).toBeVisible();
+    expect(screen.getByText("Unknown")).toBeVisible();
+
+    // Real /v0/events SSE stream activates live badge
+    expect(await screen.findByTestId("live-sync-badge")).toBeVisible();
+    expect(mock.state.ssePaths[0]).toMatch(
+      /^\/v0\/events\?room=room_1%3A\d+$/u,
+    );
+
+    // When SSE stream sends END, green live badge drops to degraded state
+    mock.state.endSseStream();
+    expect(await screen.findByTestId("live-sync-degraded-badge")).toBeVisible();
+    expect(screen.queryByTestId("live-sync-badge")).not.toBeInTheDocument();
+
+    first.unmount();
+
+    // Non-SSE JSON response on /v0/events must never show green live badge
+    const jsonMock = createMockTeamHubNoiseServer({
+      hostKeyPair: host,
+      sseMode: "json-rest",
+    });
+    render(
+      <RemoteConnectPage
+        keepaliveIntervalMs={0}
+        pageProtocol="https:"
+        webSocketFactory={jsonMock.webSocketFactory}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Pairing URI"), {
+      target: { value: uri },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect Encrypted" }));
+
+    expect(await screen.findByTestId("live-sync-degraded-badge")).toBeVisible();
+    expect(screen.queryByTestId("live-sync-badge")).not.toBeInTheDocument();
   });
 });

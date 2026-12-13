@@ -74,7 +74,7 @@ function isAuditOutcome(value: string): value is EnterpriseAuditOutcome {
   return (AUDIT_OUTCOMES as readonly string[]).includes(value);
 }
 
-function categoryMessage(category: EnterpriseAuditCategory) {
+function categoryMessage(category: string) {
   switch (category) {
     case "auth":
       return m.auditCategoryAuth;
@@ -91,11 +91,12 @@ function categoryMessage(category: EnterpriseAuditCategory) {
     case "session":
       return m.auditCategorySession;
     case "system":
+    default:
       return m.auditCategorySystem;
   }
 }
 
-function outcomeMessage(outcome: EnterpriseAuditOutcome) {
+function outcomeMessage(outcome: string) {
   switch (outcome) {
     case "success":
       return m.auditOutcomeSuccess;
@@ -104,12 +105,13 @@ function outcomeMessage(outcome: EnterpriseAuditOutcome) {
     case "failure":
       return m.auditOutcomeFailure;
     case "warning":
+    default:
       return m.auditOutcomeWarning;
   }
 }
 
 function outcomeTone(
-  outcome: EnterpriseAuditOutcome,
+  outcome: string,
 ): "success" | "danger" | "warning" | "neutral" {
   switch (outcome) {
     case "success":
@@ -119,6 +121,24 @@ function outcomeTone(
       return "danger";
     case "warning":
       return "warning";
+    default:
+      return "neutral";
+  }
+}
+
+function boundaryMessage(domainClass: string) {
+  switch (domainClass) {
+    case "loopback":
+      return m.auditBoundaryLoopback;
+    case "private_lan":
+      return m.auditBoundaryPrivateLan;
+    case "allowlisted":
+      return m.auditBoundaryAllowlisted;
+    case "internet":
+    case "metadata_blocked":
+      return m.auditBoundaryInternet;
+    default:
+      return null;
   }
 }
 
@@ -162,8 +182,20 @@ export function EnterpriseAuditTab({
   const [exportError, setExportError] = useState<string | null>(null);
   const [cmdCopied, setCmdCopied] = useState(false);
 
-  const eventsQuery = useQuery(
+  const hasServerFilter =
+    (categoryFilter !== "all" && isAuditCategory(categoryFilter)) ||
+    (outcomeFilter !== "all" && isAuditOutcome(outcomeFilter)) ||
+    actionFilter.trim().length > 0;
+  const hasActiveFilter = hasServerFilter || boundaryFilter !== "all";
+
+  const fullChainQuery = useQuery(
     enterpriseAuditEventsQueryOptions(client, tenantId, {
+      limit: 200,
+    }),
+  );
+
+  const filteredEventsQuery = useQuery({
+    ...enterpriseAuditEventsQueryOptions(client, tenantId, {
       ...(categoryFilter !== "all" && isAuditCategory(categoryFilter)
         ? { category: categoryFilter }
         : {}),
@@ -173,16 +205,32 @@ export function EnterpriseAuditTab({
       ...(actionFilter.trim() ? { action: actionFilter.trim() } : {}),
       limit: 200,
     }),
-  );
+    enabled: hasServerFilter,
+  });
+
+  const activeTableQuery = hasServerFilter
+    ? filteredEventsQuery
+    : fullChainQuery;
 
   const exportMutation = useExportEnterpriseAuditReportMutation(
     client,
     tenantId,
   );
 
+  const fullChainEvents = useMemo(
+    () =>
+      Array.isArray(fullChainQuery.data?.events)
+        ? fullChainQuery.data.events
+        : [],
+    [fullChainQuery.data],
+  );
+
   const rawEvents = useMemo(
-    () => eventsQuery.data?.events ?? [],
-    [eventsQuery.data],
+    () =>
+      Array.isArray(activeTableQuery.data?.events)
+        ? activeTableQuery.data.events
+        : [],
+    [activeTableQuery.data],
   );
 
   const filteredEvents = useMemo(() => {
@@ -199,14 +247,21 @@ export function EnterpriseAuditTab({
     });
   }, [boundaryFilter, rawEvents]);
 
+  // Always verify hash-chain continuity on the unfiltered sequence so active
+  // category/outcome/action filters never cause false sequence-gap alerts.
   const chainResult = useMemo(
-    () => verifiedSnapshot ?? verifyAuditEventChain(rawEvents),
-    [rawEvents, verifiedSnapshot],
+    () => verifiedSnapshot ?? verifyAuditEventChain(fullChainEvents),
+    [fullChainEvents, verifiedSnapshot],
   );
 
   const compliance = useMemo(
-    () => evaluateAuditCompliance(rawEvents, chainResult, status.strict_airgap),
-    [chainResult, rawEvents, status.strict_airgap],
+    () =>
+      evaluateAuditCompliance(
+        fullChainEvents,
+        chainResult,
+        status.strict_airgap,
+      ),
+    [chainResult, fullChainEvents, status.strict_airgap],
   );
 
   const totalLocalAndPool = compliance.localTokens + compliance.poolTokens;
@@ -219,7 +274,7 @@ export function EnterpriseAuditTab({
 
   function handleVerifyChain() {
     setExportError(null);
-    const result = verifyAuditEventChain(rawEvents);
+    const result = verifyAuditEventChain(fullChainEvents);
     setVerifiedSnapshot(result);
   }
 
@@ -230,12 +285,15 @@ export function EnterpriseAuditTab({
       { from_seq: 1, to_seq: 0, max_events: 10_000 },
       {
         onSuccess: (report) => {
-          const reportChain = verifyAuditEventChain(report.events, {
+          const reportEvents = Array.isArray(report.events)
+            ? report.events
+            : [];
+          const reportChain = verifyAuditEventChain(reportEvents, {
             expectedStartPrevHash: report.start_prev_hash,
           });
           setVerifiedSnapshot(reportChain);
           const reportCompliance = evaluateAuditCompliance(
-            report.events,
+            reportEvents,
             reportChain,
             status.strict_airgap,
           );
@@ -248,7 +306,7 @@ export function EnterpriseAuditTab({
           } else if (format === "csv") {
             triggerEnterpriseFileDownload(
               `lingerx-audit-${tenantId}.csv`,
-              buildAuditExportCsv(report.events),
+              buildAuditExportCsv(reportEvents),
               "text/csv;charset=utf-8",
             );
           } else {
@@ -257,7 +315,7 @@ export function EnterpriseAuditTab({
                 status.organization?.display_name ??
                 status.license.customer_name ??
                 tenantId,
-              report,
+              report: { ...report, events: reportEvents },
               summary: reportCompliance,
               jsonFilename,
             });
@@ -461,10 +519,7 @@ export function EnterpriseAuditTab({
               <div className="w-40">
                 <Select
                   aria-label={t(m.auditFilterCategoryAria)}
-                  onValueChange={(value) => {
-                    setVerifiedSnapshot(null);
-                    setCategoryFilter(value);
-                  }}
+                  onValueChange={setCategoryFilter}
                   value={categoryFilter}
                   variant="field"
                 >
@@ -479,10 +534,7 @@ export function EnterpriseAuditTab({
               <div className="w-36">
                 <Select
                   aria-label={t(m.auditFilterOutcomeAria)}
-                  onValueChange={(value) => {
-                    setVerifiedSnapshot(null);
-                    setOutcomeFilter(value);
-                  }}
+                  onValueChange={setOutcomeFilter}
                   value={outcomeFilter}
                   variant="field"
                 >
@@ -520,7 +572,6 @@ export function EnterpriseAuditTab({
                 aria-label={t(m.auditColAction)}
                 className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onChange={(event) => {
-                  setVerifiedSnapshot(null);
                   setActionFilter(event.target.value);
                 }}
                 placeholder={t(m.auditFilterActionPlaceholder)}
@@ -529,8 +580,34 @@ export function EnterpriseAuditTab({
               />
             </div>
 
-            {eventsQuery.isLoading ? (
+            {hasActiveFilter ? (
+              <div data-enterprise-audit-filtered-note="true">
+                <FormFeedback tone="info">
+                  {t(m.auditFilteredChainNote, {
+                    count: filteredEvents.length,
+                  })}
+                </FormFeedback>
+              </div>
+            ) : null}
+
+            {activeTableQuery.isLoading ? (
               <Skeleton className="h-36 w-full rounded-lg" />
+            ) : activeTableQuery.isError ? (
+              <div className="flex flex-col gap-2">
+                <FormFeedback tone="danger">
+                  {errorMessage(activeTableQuery.error) || t(m.auditLoadError)}
+                </FormFeedback>
+                <div>
+                  <Button
+                    loading={activeTableQuery.isFetching}
+                    onClick={() => void activeTableQuery.refetch()}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(m.retryAction)}
+                  </Button>
+                </div>
+              </div>
             ) : filteredEvents.length === 0 ? (
               <p className="rounded-lg bg-muted/40 px-3 py-3 text-xs text-muted-foreground">
                 {t(m.auditEmpty)}
@@ -568,17 +645,23 @@ export function EnterpriseAuditTab({
                   </thead>
                   <tbody className="divide-y divide-border">
                     {filteredEvents.map((ev) => {
-                      const domainClass =
+                      const rawDomainClass =
                         typeof ev.metadata?.domain_class === "string"
                           ? ev.metadata.domain_class
-                          : "—";
+                          : "";
+                      const domainClassMsg = boundaryMessage(rawDomainClass);
+                      const domainClassDisplay = domainClassMsg
+                        ? t(domainClassMsg)
+                        : rawDomainClass || "—";
                       return (
                         <tr key={ev.id}>
                           <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums text-foreground">
                             #{ev.chain_seq}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums text-muted-foreground">
-                            {ev.occurred_at.replace("T", " ").slice(0, 19)}
+                            {(ev.occurred_at ?? "")
+                              .replace("T", " ")
+                              .slice(0, 19)}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2">
                             <StatusPill tone="neutral">
@@ -591,8 +674,8 @@ export function EnterpriseAuditTab({
                           <td className="px-3 py-2 text-muted-foreground">
                             {ev.actor_email ?? ev.actor_account_id ?? "—"}
                           </td>
-                          <td className="whitespace-nowrap px-3 py-2 font-mono text-muted-foreground">
-                            {domainClass}
+                          <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
+                            {domainClassDisplay}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2">
                             <StatusPill tone={outcomeTone(ev.outcome)}>
@@ -600,7 +683,7 @@ export function EnterpriseAuditTab({
                             </StatusPill>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 font-mono text-muted-foreground">
-                            {ev.event_hash.slice(0, 14)}
+                            {(ev.event_hash ?? "").slice(0, 14)}
                           </td>
                         </tr>
                       );
