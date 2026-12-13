@@ -139,6 +139,7 @@ import {
   UpdaterModule,
   updateInstallFor,
 } from "./updater.js";
+import { buildDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
 import { leaveInstallDir } from "./working-directory.js";
@@ -182,6 +183,9 @@ if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
 
 async function main(lifecycle: AppLifecycle): Promise<void> {
   if (lifecycle.shouldAbortStart()) return;
+  if (typeof app.setAboutPanelOptions === "function") {
+    app.setAboutPanelOptions(buildDesktopAboutPanelOptions(VERSION));
+  }
   if (process.platform === "darwin" && process.env.LINGER_NO_FOCUS === "1") {
     app.dock?.hide();
   }

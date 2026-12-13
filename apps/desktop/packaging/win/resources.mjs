@@ -36,6 +36,8 @@ info.setStringValues(
     InternalName: "LingerX",
     OriginalFilename: "LingerX.exe",
     ProductName: "LingerX",
+    LegalCopyright:
+      "Based on Linger \u00b7 \u00a9 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD.",
     FileVersion: version,
     ProductVersion: version,
   },

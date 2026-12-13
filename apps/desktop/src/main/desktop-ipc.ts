@@ -63,6 +63,11 @@ import {
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
+  UPSTREAM_LINGER_LICENSE_URL,
+  UPSTREAM_LINGER_NOTICE_URL,
+  UPSTREAM_LINGER_REPO_URL,
+} from "./upstream-attribution.js";
+import {
   hasForbiddenObjectKeys,
   rejectForbiddenKeys,
   sanitizeErrorForRenderer,
@@ -138,6 +143,9 @@ const ABOUT_EXTERNAL_URLS: Record<DesktopAboutLinkTarget, string> = {
   repo: "https://github.com/oldwinter/linger",
   releases: "https://github.com/oldwinter/linger/releases",
   issues: "https://github.com/oldwinter/linger/issues",
+  upstream: UPSTREAM_LINGER_REPO_URL,
+  license: UPSTREAM_LINGER_LICENSE_URL,
+  notice: UPSTREAM_LINGER_NOTICE_URL,
 };
 
 const noControlChars = (value: string): boolean => !hasControlChars(value);
@@ -249,7 +257,14 @@ const updatePreferencesPatchInput = z
   })
   .strict();
 const aboutPathTargetInput = z.enum(["config", "logs", "localHome", "updates"]);
-const aboutLinkTargetInput = z.enum(["repo", "releases", "issues"]);
+const aboutLinkTargetInput = z.enum([
+  "repo",
+  "releases",
+  "issues",
+  "upstream",
+  "license",
+  "notice",
+]);
 const changelogVersionInput = z
   .string()
   .trim()

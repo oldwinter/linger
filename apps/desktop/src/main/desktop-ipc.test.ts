@@ -2206,6 +2206,18 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     expect(openExternal).toHaveBeenCalledWith(
       "https://github.com/oldwinter/linger/issues",
     );
+    await f.invoke(IPC.aboutOpenExternal, SERVER, "upstream");
+    expect(openExternal).toHaveBeenCalledWith(
+      "https://github.com/simplexai-labs/linger",
+    );
+    await f.invoke(IPC.aboutOpenExternal, SERVER, "license");
+    expect(openExternal).toHaveBeenCalledWith(
+      "https://github.com/oldwinter/linger/blob/main/LICENSE",
+    );
+    await f.invoke(IPC.aboutOpenExternal, SERVER, "notice");
+    expect(openExternal).toHaveBeenCalledWith(
+      "https://github.com/oldwinter/linger/blob/main/NOTICE",
+    );
     await expect(
       f.invoke(IPC.aboutOpenExternal, SERVER, "https://evil.example.com"),
     ).rejects.toThrow();

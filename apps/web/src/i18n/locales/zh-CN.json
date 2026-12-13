@@ -10737,6 +10737,21 @@
     "unreachableDescription": "请检查网络连接后重试。",
     "viewDiagnosticsAction": "查看诊断"
   },
+  "upstreamAttribution": {
+    "aboutLicenseBadge": "Modified Apache 2.0",
+    "aboutSectionDescription": "LingerX 基于开源项目 Linger 构建，遵循 Modified Apache License 2.0 协议。根据条款 1(b)，完整保留上游 Linger 原始 Logo 与版权声明。",
+    "aboutSectionHeading": "开源许可与版权归属",
+    "licenseLinkShort": "开源协议",
+    "linkLicense": "开源协议（条款 1(b)）",
+    "linkLicenseHint": "Modified Apache License 2.0 协议全文、Logo 与版权保留条款。",
+    "linkNotice": "第三方组件与资产声明（NOTICE）",
+    "linkNoticeHint": "上游 Linger 与内置开源组件的归属说明。",
+    "linkUpstreamRepo": "Linger 上游仓库",
+    "linkUpstreamRepoHint": "simplexai-labs/linger — 原始开源项目。",
+    "open": "打开",
+    "poweredByLinger": "基于 Linger 构建",
+    "railTooltip": "基于 Linger 构建 · © 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD. — 查看开源许可与版权归属"
+  },
   "urlPreview": {
     "checkingSite": "正在确认这个网站能否在应用内显示。",
     "enterUrl": "输入 URL",

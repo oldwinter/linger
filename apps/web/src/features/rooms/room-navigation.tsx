@@ -39,6 +39,7 @@ import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
+import { UpstreamAttributionRailItem } from "@/components/upstream-attribution/upstream-linger-mark";
 import {
   useRoomListWidth,
   useSecondarySidebarCollapsed,
@@ -1638,6 +1639,12 @@ export function RoomNavigation({
             {typeof accountMenu === "function"
               ? accountMenu({ expanded: railExpanded })
               : accountMenu}
+            <UpstreamAttributionRailItem
+              expanded={railExpanded}
+              inert={inert}
+              onSelect={onCloseMobile}
+              to={`${tenantPrefix}/settings/about`}
+            />
           </div>
         </nav>
         {/* Marks the visual Tab position of the portaled chat-list toggle

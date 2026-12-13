@@ -4,6 +4,7 @@ import { NavLink, useLocation, useNavigate, useParams } from "react-router";
 
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon } from "@/components/ui/icon";
+import { UpstreamAttributionFooter } from "@/components/upstream-attribution/upstream-linger-mark";
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
 import { settingsMessages } from "@/features/settings/settings.messages";
 import {
@@ -601,6 +602,9 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
           toastMessage={toastMessage}
           visualState={visualState}
         />
+        <footer className="shrink-0 px-4 py-3 text-center">
+          <UpstreamAttributionFooter />
+        </footer>
       </div>
     </div>
   );

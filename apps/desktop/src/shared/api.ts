@@ -404,7 +404,13 @@ export type DesktopAboutPathTarget =
   | "logs"
   | "localHome"
   | "updates";
-export type DesktopAboutLinkTarget = "repo" | "releases" | "issues";
+export type DesktopAboutLinkTarget =
+  | "repo"
+  | "releases"
+  | "issues"
+  | "upstream"
+  | "license"
+  | "notice";
 
 export interface DesktopUpdateDiagnosticsSnapshot {
   readonly lastCheckedAt?: string;
