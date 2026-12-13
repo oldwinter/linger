@@ -7,6 +7,24 @@ import { useT } from "@/i18n/use-translation";
 import type { AgentPackageBlockedResponse } from "./agent-package-api";
 import { agentPackageMessages as m } from "./agent-package.messages";
 
+function resolveFindingSeverityLabel(
+  severity: string | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (severity?.toLowerCase()) {
+    case "critical":
+      return t(m.findingSeverityCritical);
+    case "high":
+      return t(m.findingSeverityHigh);
+    case "medium":
+      return t(m.findingSeverityMedium);
+    case "low":
+      return t(m.findingSeverityLow);
+    default:
+      return severity ?? "";
+  }
+}
+
 export function AgentPackageBlockedAlert({
   mode,
   onRedactAndExport,
@@ -19,6 +37,7 @@ export function AgentPackageBlockedAlert({
   response: AgentPackageBlockedResponse;
 }) {
   const t = useT();
+  const findings = Array.isArray(response.findings) ? response.findings : [];
   return (
     <div
       className="space-y-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3.5 text-xs"
@@ -41,9 +60,9 @@ export function AgentPackageBlockedAlert({
         </div>
       </div>
 
-      {response.findings.length > 0 ? (
+      {findings.length > 0 ? (
         <ul className="space-y-2">
-          {response.findings.map((finding, idx) => (
+          {findings.map((finding, idx) => (
             <li
               className="space-y-1.5 rounded-lg border border-(--app-status-danger-border)/70 bg-background/80 p-2.5"
               key={`${finding.file}-${finding.line}-${finding.column}-${finding.rule}-${idx}`}
@@ -57,8 +76,11 @@ export function AgentPackageBlockedAlert({
                     rule: finding.rule,
                   })}
                 </span>
-                <span className="inline-block shrink-0 rounded border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-[10px] font-medium uppercase text-(--app-status-danger-text)">
-                  {finding.severity}
+                <span
+                  className="inline-block shrink-0 rounded border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-danger-text)"
+                  data-testid="agent-package-finding-severity"
+                >
+                  {resolveFindingSeverityLabel(finding.severity, t)}
                 </span>
               </div>
               {finding.redacted_snippet ? (

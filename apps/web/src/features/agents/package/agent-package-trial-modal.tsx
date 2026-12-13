@@ -93,6 +93,8 @@ export function AgentPackageTrialModal({
   const archiveBase64Ref = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const sendInFlightRef = useRef(false);
+  const sendEpochRef = useRef(0);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
   const autoSentInitialRef = useRef(false);
 
@@ -100,6 +102,8 @@ export function AgentPackageTrialModal({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      sendEpochRef.current += 1;
+      sendInFlightRef.current = false;
       abortRef.current?.abort();
       abortRef.current = null;
     };
@@ -117,7 +121,7 @@ export function AgentPackageTrialModal({
   }, [messages.length, busy]);
 
   const starterPrompts =
-    manifest?.demo_prompts && manifest.demo_prompts.length > 0
+    Array.isArray(manifest?.demo_prompts) && manifest.demo_prompts.length > 0
       ? manifest.demo_prompts.slice(0, 3)
       : [
           t(m.trialDefaultPrompt1),
@@ -163,9 +167,12 @@ export function AgentPackageTrialModal({
 
   async function sendTurn(rawText: string) {
     const trimmed = rawText.trim();
-    if (!trimmed || busy || trialComplete) return;
+    if (!trimmed || sendInFlightRef.current || busy || trialComplete) return;
     if (trimmed.length > MAX_AGENT_PACKAGE_PREVIEW_MESSAGE_CHARS) return;
 
+    sendInFlightRef.current = true;
+    const epoch = sendEpochRef.current + 1;
+    sendEpochRef.current = epoch;
     setBusy(true);
     setPendingUserPrompt(trimmed);
     setErrorMessage(null);
@@ -216,7 +223,13 @@ export function AgentPackageTrialModal({
         controller.signal,
       );
 
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        sendEpochRef.current !== epoch
+      ) {
+        return;
+      }
 
       if (outcome.blocked) {
         setDraft(trimmed);
@@ -239,7 +252,13 @@ export function AgentPackageTrialModal({
         { role: "assistant", content: response.reply },
       ]);
     } catch (error) {
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        sendEpochRef.current !== epoch
+      ) {
+        return;
+      }
       const mapped = resolvePreviewError(error);
       setDraft(trimmed);
       setErrorMessage(mapped.text);
@@ -248,9 +267,12 @@ export function AgentPackageTrialModal({
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
-      if (mountedRef.current) {
-        setPendingUserPrompt(null);
-        setBusy(false);
+      if (sendEpochRef.current === epoch) {
+        sendInFlightRef.current = false;
+        if (mountedRef.current) {
+          setPendingUserPrompt(null);
+          setBusy(false);
+        }
       }
     }
   }
@@ -265,6 +287,8 @@ export function AgentPackageTrialModal({
   }, [initialPrompt]);
 
   function handleReset() {
+    sendEpochRef.current += 1;
+    sendInFlightRef.current = false;
     abortRef.current?.abort();
     abortRef.current = null;
     setBusy(false);

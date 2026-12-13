@@ -77,6 +77,13 @@ function checklistActionLink(
             labelKey: "agent",
           }
         : { to: `${base}/apps`, labelKey: "connectors" };
+    default:
+      return agentRoomId
+        ? {
+            to: `${base}/rooms/${encodeURIComponent(agentRoomId)}/chat`,
+            labelKey: "agent",
+          }
+        : { to: `${base}/settings/general`, labelKey: "settings" };
   }
 }
 
@@ -135,7 +142,10 @@ export function AgentPackageImportCompleteView({
     [
       "info",
       m.checklistGroupInfo,
-      checklist.filter((item) => item.severity === "info"),
+      checklist.filter(
+        (item) =>
+          item.severity !== "action_required" && item.severity !== "review",
+      ),
     ],
   ];
 

@@ -7,7 +7,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { desktopPlatform } from "@/app/desktop-shell";
@@ -189,6 +189,7 @@ export function AgentPackageExportView({
   const [tagline, setTagline] = useState("");
   const [demoPrompts, setDemoPrompts] = useState<string[]>(["", "", ""]);
 
+  const exportInFlightRef = useRef(false);
   const [busyMode, setBusyMode] = useState<"export" | "redact" | null>(null);
   const [blocked, setBlocked] = useState<AgentPackageBlockedResponse | null>(
     null,
@@ -276,7 +277,15 @@ export function AgentPackageExportView({
   }
 
   async function runExport(redactSecrets: boolean) {
-    if (!hasExportTarget || !passphraseValid || busyMode !== null) return;
+    if (
+      exportInFlightRef.current ||
+      !hasExportTarget ||
+      !passphraseValid ||
+      busyMode !== null
+    ) {
+      return;
+    }
+    exportInFlightRef.current = true;
     setBusyMode(redactSecrets ? "redact" : "export");
     setErrorMessage(null);
     setRevealError(null);
@@ -376,6 +385,7 @@ export function AgentPackageExportView({
           : t(m.genericError),
       );
     } finally {
+      exportInFlightRef.current = false;
       setBusyMode(null);
     }
   }

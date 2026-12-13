@@ -8,7 +8,7 @@ import {
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -16,11 +16,9 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useInterfaceMode as useWorkspaceInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
-import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { SettingsCard, SettingsSection } from "@/features/settings/settings-ui";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -31,27 +29,26 @@ import {
   MAX_AGENT_PACKAGE_PASSPHRASE_CHARS,
   type AgentPackageAgentOverride,
   type AgentPackageBlockedResponse,
-  type AgentPackageConflictPolicy,
   type AgentPackageImportAgentItem,
   type AgentPackageImportResponse,
-  type AgentPackageRuntimeResolutionMatchKind,
   type AgentPackageWorkspaceMergePolicy,
   type AgentPackageWorkspacePreview,
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
+import {
+  AgentPackageImportAgentCard,
+  type PerAgentImportDraft,
+} from "./agent-package-import-agent-card";
 import { AgentPackageImportCompleteView } from "./agent-package-import-complete";
 import {
-  formatRuntimeSummary,
   hasReadyComputerRuntime,
   InlineRuntimeSelector,
   resolveDraftForComputer,
-  RuntimeMatchBadge,
   type TargetRuntimeDraft,
 } from "./agent-package-runtime-selector";
 import { AgentPackageTrialModal } from "./agent-package-trial-modal";
 import {
   invalidatePostImportCaches,
-  PACKAGE_ANOTHER_ME_BADGE_CLASS,
   PACKAGE_FIELD_INPUT_CLASS,
   PACKAGE_SELECT_FIELD_CLASS,
 } from "./agent-package-ui-styles";
@@ -60,14 +57,6 @@ import {
   applyImportedClientPreferences,
   type RestoredClientPreferenceKey,
 } from "./client-preferences";
-
-interface PerAgentDraft {
-  include: boolean;
-  name: string;
-  conflictPolicy: AgentPackageConflictPolicy;
-  useCustomRuntime: boolean;
-  runtime: TargetRuntimeDraft;
-}
 
 function normalizePreviewAgents(
   response: AgentPackageImportResponse,
@@ -83,18 +72,19 @@ function normalizePreviewAgents(
   return [
     {
       slug:
-        response.manifest.name.toLowerCase().replace(/[^a-z0-9]+/gu, "-") ||
-        "agent",
-      agent_type: response.manifest.agent_type ?? "general",
+        (response.manifest?.name ?? "")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/gu, "-") || "agent",
+      agent_type: response.manifest?.agent_type ?? "general",
       conflict_detected: false,
       effective_conflict_policy:
-        response.manifest.agent_type === "anotherme"
+        response.manifest?.agent_type === "anotherme"
           ? "merge_into_another_me"
           : "rename",
       runtime_resolution: {
         status: "needs_setup",
         match_kind: "needs_setup",
-        suggested: response.manifest.suggested_runtime,
+        suggested: response.manifest?.suggested_runtime,
       },
       manifest: response.manifest,
       plan: response.plan,
@@ -131,6 +121,16 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const requestEpochRef = useRef(0);
+  const importInFlightRef = useRef(false);
+  const importInFlightEpochRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestEpochRef.current += 1;
+      importInFlightRef.current = false;
+      importInFlightEpochRef.current = null;
+    };
+  }, []);
 
   const [file, setFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -171,9 +171,9 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     useState<TargetRuntimeDraft>({});
   const [useGlobalRuntimeOverride, setUseGlobalRuntimeOverride] =
     useState(false);
-  const [agentDrafts, setAgentDrafts] = useState<Record<string, PerAgentDraft>>(
-    {},
-  );
+  const [agentDrafts, setAgentDrafts] = useState<
+    Record<string, PerAgentImportDraft>
+  >({});
 
   // Sandbox 3-turn trial modal state (single plaintext packages only)
   const [trialOpen, setTrialOpen] = useState(false);
@@ -199,13 +199,19 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const hasWorkspaceModule = hasWorkspacePreviewContent(
     preview?.workspace_preview,
   );
+  const planStripped = Array.isArray(preview?.plan?.stripped)
+    ? preview.plan.stripped
+    : [];
+  const planWarnings = Array.isArray(preview?.plan?.warnings)
+    ? preview.plan.warnings
+    : [];
 
   function seedDraftsFromPreview(response: AgentPackageImportResponse) {
     const agents = normalizePreviewAgents(response);
     const computers = Array.isArray(response.available_computers)
       ? response.available_computers
       : [];
-    const nextDrafts: Record<string, PerAgentDraft> = {};
+    const nextDrafts: Record<string, PerAgentImportDraft> = {};
     for (const item of agents) {
       nextDrafts[item.slug] = {
         include: true,
@@ -291,6 +297,10 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   }
 
   function handleSelectFile(picked: File | null) {
+    requestEpochRef.current += 1;
+    importInFlightRef.current = false;
+    importInFlightEpochRef.current = null;
+    setBusyMode(null);
     setFile(picked);
     setPassphrase("");
     setPassphrasePrompt(null);
@@ -310,7 +320,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
 
   function updateAgentDraft(
     slug: string,
-    updater: (current: PerAgentDraft) => PerAgentDraft,
+    updater: (current: PerAgentImportDraft) => PerAgentImportDraft,
   ) {
     setAgentDrafts((prev) => {
       const existing = prev[slug];
@@ -401,7 +411,13 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     previewAgents.length === 1;
 
   async function handleConfirmImport() {
-    if (!file || !preview || !canConfirmImport) return;
+    if (importInFlightRef.current || !file || !preview || !canConfirmImport) {
+      return;
+    }
+    const epoch = requestEpochRef.current + 1;
+    requestEpochRef.current = epoch;
+    importInFlightRef.current = true;
+    importInFlightEpochRef.current = epoch;
     setBusyMode("import");
     setBlocked(null);
     setErrorMessage(null);
@@ -471,6 +487,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         agentOverrides: isMultiAgentBundle ? overrides : undefined,
       });
 
+      if (requestEpochRef.current !== epoch) return;
+
       if (outcome.blocked) {
         setBlocked(outcome.response);
         return;
@@ -487,22 +505,36 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           chooseInterfaceMode: interfaceMode?.choose,
         },
       );
-      setAppliedPrefs(restoredPrefs);
+      if (requestEpochRef.current !== epoch) return;
+
       await invalidatePostImportCaches(queryClient, tenantId);
+      if (requestEpochRef.current !== epoch) return;
+
+      setAppliedPrefs(restoredPrefs);
       setCompleted(outcome.response);
     } catch (error) {
+      if (requestEpochRef.current !== epoch) return;
       setErrorMessage(
         error instanceof Error && error.message
           ? error.message
           : t(m.genericError),
       );
     } finally {
-      setBusyMode(null);
+      if (importInFlightEpochRef.current === epoch) {
+        importInFlightRef.current = false;
+        importInFlightEpochRef.current = null;
+      }
+      if (requestEpochRef.current === epoch) {
+        setBusyMode(null);
+      }
     }
   }
 
   function resetAll() {
     requestEpochRef.current += 1;
+    importInFlightRef.current = false;
+    importInFlightEpochRef.current = null;
+    setBusyMode(null);
     setFile(null);
     setPassphrase("");
     setPassphrasePrompt(null);
@@ -846,306 +878,24 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
             <SettingsSection title={t(m.agentsPreviewHeading)}>
               <div className="space-y-3">
                 {previewAgents.map((item) => {
-                  const draft = agentDrafts[item.slug] ?? {
+                  const draft: PerAgentImportDraft = agentDrafts[item.slug] ?? {
                     include: true,
                     name: "",
                     conflictPolicy: item.effective_conflict_policy,
                     useCustomRuntime: false,
                     runtime: {},
                   };
-                  const resolution = item.runtime_resolution;
-                  const activeRuntimeSummary = draft.useCustomRuntime
-                    ? formatRuntimeSummary({
-                        computerName: availableComputers.find(
-                          (c) => c.computer_id === draft.runtime.computerId,
-                        )?.display_name,
-                        runtimeType: draft.runtime.runtimeType,
-                        model: draft.runtime.model,
-                        effort: draft.runtime.reasoningEffort,
-                      })
-                    : useGlobalRuntimeOverride
-                      ? formatRuntimeSummary({
-                          computerName: availableComputers.find(
-                            (c) =>
-                              c.computer_id ===
-                              globalRuntimeOverride.computerId,
-                          )?.display_name,
-                          runtimeType: globalRuntimeOverride.runtimeType,
-                          model: globalRuntimeOverride.model,
-                          effort: globalRuntimeOverride.reasoningEffort,
-                        })
-                      : formatRuntimeSummary({
-                          computerName: resolution.computer_display_name,
-                          runtimeType: resolution.runtime_type,
-                          model: resolution.model,
-                          effort: resolution.reasoning_effort,
-                        });
-                  const suggestedSummary = resolution.suggested
-                    ? formatRuntimeSummary({
-                        runtimeType: resolution.suggested.runtime_type,
-                        model: resolution.suggested.model,
-                        effort: resolution.suggested.reasoning_effort,
-                      })
-                    : "";
-                  const effectiveMatchKind: AgentPackageRuntimeResolutionMatchKind =
-                    draft.useCustomRuntime || useGlobalRuntimeOverride
-                      ? "explicit"
-                      : resolution.match_kind;
-
-                  const conflictOptions: readonly (readonly [
-                    AgentPackageConflictPolicy,
-                    Message<string>,
-                  ])[] =
-                    item.agent_type === "anotherme"
-                      ? [
-                          [
-                            "merge_into_another_me",
-                            m.conflictPolicyMergeAnotherMe,
-                          ],
-                          ["skip", m.conflictPolicySkip],
-                        ]
-                      : [
-                          ["rename", m.conflictPolicyRename],
-                          ["overwrite", m.conflictPolicyOverwrite],
-                          ["skip", m.conflictPolicySkip],
-                        ];
-
                   return (
-                    <div
-                      className={cn(
-                        "space-y-3 rounded-2xl bg-card p-4 shadow-outline transition-opacity",
-                        !draft.include && "opacity-60",
-                      )}
-                      data-testid={`import-agent-card-${item.slug}`}
+                    <AgentPackageImportAgentCard
+                      availableComputers={availableComputers}
+                      draft={draft}
+                      globalRuntimeOverride={globalRuntimeOverride}
+                      isMultiAgentBundle={isMultiAgentBundle}
+                      item={item}
                       key={item.slug}
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="flex min-w-0 flex-1 items-start gap-3">
-                          {isMultiAgentBundle ? (
-                            <input
-                              aria-label={item.manifest.name}
-                              checked={draft.include}
-                              className="mt-1 size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              onChange={(event) =>
-                                updateAgentDraft(item.slug, (current) => ({
-                                  ...current,
-                                  include: event.target.checked,
-                                }))
-                              }
-                              type="checkbox"
-                            />
-                          ) : null}
-                          <ActorAvatar
-                            actorId={`import:${item.slug}`}
-                            avatarKey={item.manifest.avatar_key}
-                            kind="agent"
-                            name={item.manifest.name}
-                            showTitle={false}
-                            size="sm"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <p className="truncate text-sm font-semibold text-foreground">
-                                {item.manifest.name}
-                              </p>
-                              {item.agent_type === "anotherme" ? (
-                                <span
-                                  className={PACKAGE_ANOTHER_ME_BADGE_CLASS}
-                                >
-                                  {t(m.anotherMeBadge)}
-                                </span>
-                              ) : null}
-                              {item.conflict_detected ? (
-                                <span
-                                  className="rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-warning-text)"
-                                  data-testid={`import-conflict-badge-${item.slug}`}
-                                >
-                                  {t(m.conflictDetectedBadge)}
-                                </span>
-                              ) : null}
-                            </div>
-                            {item.manifest.tagline ||
-                            item.manifest.description ? (
-                              <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                                {item.manifest.tagline ||
-                                  item.manifest.description}
-                              </p>
-                            ) : null}
-                            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-                              {item.manifest.has_avatar_image ? (
-                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
-                                  {t(m.agentSummaryAvatar)}
-                                </span>
-                              ) : null}
-                              {item.manifest.has_memory ? (
-                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
-                                  {(item.manifest.journal_months?.length ?? 0) >
-                                  0
-                                    ? t(m.agentSummaryMemoryJournal, {
-                                        months:
-                                          item.manifest.journal_months!.length,
-                                      })
-                                    : t(m.agentSummaryMemory)}
-                                </span>
-                              ) : null}
-                              {item.manifest.skills.length > 0 ? (
-                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
-                                  {t(m.skillsCountBadge, {
-                                    count: item.manifest.skills.length,
-                                  })}
-                                </span>
-                              ) : null}
-                              {item.manifest.schedules_count > 0 ? (
-                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
-                                  {t(m.routinesCountBadge, {
-                                    count: item.manifest.schedules_count,
-                                  })}
-                                </span>
-                              ) : null}
-                              {item.manifest.has_look_around ? (
-                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
-                                  {t(m.agentSummaryLookAround)}
-                                </span>
-                              ) : null}
-                              {item.manifest.mcp_servers_count > 0 ? (
-                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
-                                  {t(m.agentSummaryMcps, {
-                                    count: item.manifest.mcp_servers_count,
-                                  })}
-                                </span>
-                              ) : null}
-                            </div>
-                          </div>
-                        </div>
-                        <RuntimeMatchBadge matchKind={effectiveMatchKind} />
-                      </div>
-
-                      {/* Runtime mapping summary */}
-                      <div className="space-y-1 rounded-xl border border-border/75 bg-muted/25 px-3 py-2 text-[11px]">
-                        {suggestedSummary ? (
-                          <p className="font-mono text-muted-foreground [overflow-wrap:anywhere]">
-                            {t(m.runtimeSuggestedFrom, {
-                              summary: suggestedSummary,
-                            })}
-                          </p>
-                        ) : null}
-                        {activeRuntimeSummary ? (
-                          <p className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                            {t(m.runtimeMappedTo, {
-                              summary: activeRuntimeSummary,
-                            })}
-                          </p>
-                        ) : null}
-                        {!draft.useCustomRuntime &&
-                        !useGlobalRuntimeOverride &&
-                        resolution.reason ? (
-                          <p className="text-muted-foreground [overflow-wrap:anywhere]">
-                            {resolution.reason}
-                          </p>
-                        ) : null}
-                      </div>
-
-                      {/* Conflict Policy + Name Override Row */}
-                      {draft.include ? (
-                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                          <div className="space-y-1 text-xs">
-                            <span className="block font-medium text-foreground">
-                              {t(m.conflictPolicyLabel)}
-                              {item.existing_agent_name ? (
-                                <span className="ml-1.5 font-normal text-muted-foreground">
-                                  (
-                                  {t(m.conflictExistingHint, {
-                                    name: item.existing_agent_name,
-                                  })}
-                                  )
-                                </span>
-                              ) : null}
-                            </span>
-                            <Select
-                              aria-label={`${item.manifest.name} ${t(m.conflictPolicyLabel)}`}
-                              className={PACKAGE_SELECT_FIELD_CLASS}
-                              onValueChange={(value) =>
-                                updateAgentDraft(item.slug, (current) => ({
-                                  ...current,
-                                  conflictPolicy:
-                                    value as AgentPackageConflictPolicy,
-                                }))
-                              }
-                              value={draft.conflictPolicy}
-                              variant="field"
-                            >
-                              {conflictOptions.map(
-                                ([policyValue, labelMsg]) => (
-                                  <SelectItem
-                                    key={policyValue}
-                                    value={policyValue}
-                                  >
-                                    {t(labelMsg)}
-                                  </SelectItem>
-                                ),
-                              )}
-                            </Select>
-                          </div>
-
-                          {item.agent_type !== "anotherme" &&
-                          draft.conflictPolicy !== "skip" ? (
-                            <label className="block space-y-1 text-xs">
-                              <span className="font-medium text-foreground">
-                                {t(m.nameOverrideLabel)}
-                              </span>
-                              <input
-                                className={PACKAGE_FIELD_INPUT_CLASS}
-                                maxLength={120}
-                                onChange={(event) =>
-                                  updateAgentDraft(item.slug, (current) => ({
-                                    ...current,
-                                    name: event.target.value,
-                                  }))
-                                }
-                                placeholder={t(m.nameOverridePlaceholder)}
-                                type="text"
-                                value={draft.name}
-                              />
-                            </label>
-                          ) : null}
-                        </div>
-                      ) : null}
-
-                      {/* Optional Per-Agent Custom Runtime Override */}
-                      {draft.include &&
-                      draft.conflictPolicy !== "skip" &&
-                      availableComputers.length > 0 ? (
-                        <div className="space-y-2 border-t border-border/60 pt-2.5">
-                          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                            <input
-                              checked={draft.useCustomRuntime}
-                              className="size-3.5 cursor-pointer rounded border-border accent-primary"
-                              onChange={(event) =>
-                                updateAgentDraft(item.slug, (current) => ({
-                                  ...current,
-                                  useCustomRuntime: event.target.checked,
-                                }))
-                              }
-                              type="checkbox"
-                            />
-                            <span>{t(m.customizeRuntimeToggle)}</span>
-                          </label>
-                          {draft.useCustomRuntime ? (
-                            <InlineRuntimeSelector
-                              computers={availableComputers}
-                              onChange={(nextRuntime) =>
-                                updateAgentDraft(item.slug, (current) => ({
-                                  ...current,
-                                  runtime: nextRuntime,
-                                }))
-                              }
-                              prefix={item.slug}
-                              value={draft.runtime}
-                            />
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
+                      onUpdateDraft={updateAgentDraft}
+                      useGlobalRuntimeOverride={useGlobalRuntimeOverride}
+                    />
                   );
                 })}
               </div>
@@ -1171,6 +921,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                   data-testid="agent-package-open-trial-button"
                   disabled={!file || busyMode !== null}
                   onClick={() => {
+                    if (!file || busyMode !== null || importInFlightRef.current)
+                      return;
                     setTrialInitialPrompt(null);
                     setTrialOpen(true);
                   }}
@@ -1187,7 +939,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                   {t(m.blindBoxStarterHeading)}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {(preview.manifest.demo_prompts &&
+                  {(Array.isArray(preview.manifest?.demo_prompts) &&
                   preview.manifest.demo_prompts.length > 0
                     ? preview.manifest.demo_prompts.slice(
                         0,
@@ -1196,9 +948,18 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     : [t(m.trialDefaultPrompt1), t(m.trialDefaultPrompt2)]
                   ).map((prompt, idx) => (
                     <button
-                      className="max-w-full rounded-full border border-border bg-muted/35 px-2.5 py-1 text-left text-[11px] text-foreground transition-colors hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]"
+                      className="max-w-full rounded-full border border-border bg-muted/35 px-2.5 py-1 text-left text-[11px] text-foreground transition-colors hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [overflow-wrap:anywhere]"
+                      data-testid={`agent-package-blind-box-starter-${idx}`}
+                      disabled={!file || busyMode !== null}
                       key={`${prompt}-${idx}`}
                       onClick={() => {
+                        if (
+                          !file ||
+                          busyMode !== null ||
+                          importInFlightRef.current
+                        ) {
+                          return;
+                        }
                         setTrialInitialPrompt(prompt);
                         setTrialOpen(true);
                       }}
@@ -1398,16 +1159,15 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           ) : null}
 
           {/* Stripped Items & Safety Warnings */}
-          {preview.plan.stripped.length > 0 ||
-          preview.plan.warnings.length > 0 ? (
+          {planStripped.length > 0 || planWarnings.length > 0 ? (
             <div className="space-y-3 rounded-2xl border border-border bg-card p-4 text-xs shadow-outline">
-              {preview.plan.stripped.length > 0 ? (
+              {planStripped.length > 0 ? (
                 <div>
                   <p className="font-medium text-foreground">
                     {t(m.planStrippedHeading)}
                   </p>
                   <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
-                    {preview.plan.stripped.map((item, idx) => (
+                    {planStripped.map((item, idx) => (
                       <li
                         className="[overflow-wrap:anywhere]"
                         key={`${item.kind}-${item.name}-${idx}`}
@@ -1422,14 +1182,14 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                 </div>
               ) : null}
 
-              {preview.plan.warnings.length > 0 ? (
+              {planWarnings.length > 0 ? (
                 <div>
                   <p className="flex items-center gap-1.5 font-medium text-(--app-status-warning-text)">
                     <Icon icon={Alert02Icon} size={13} />
                     {t(m.planWarningsHeading)}
                   </p>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-(--app-status-warning-text)">
-                    {preview.plan.warnings.map((warning, idx) => (
+                    {planWarnings.map((warning, idx) => (
                       <li
                         className="[overflow-wrap:anywhere]"
                         key={`${warning}-${idx}`}

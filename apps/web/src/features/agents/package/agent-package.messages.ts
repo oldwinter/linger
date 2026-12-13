@@ -111,6 +111,10 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   blockedDescription:
     "Review the redacted excerpts below. Raw secret values are never displayed.",
   findingLocation: "{file} · line {line}, col {column} · {rule}",
+  findingSeverityCritical: "Critical",
+  findingSeverityHigh: "High",
+  findingSeverityMedium: "Medium",
+  findingSeverityLow: "Low",
   autoRedactAction: "Auto-redact & Export",
   autoRedactingAction: "Redacting & exporting…",
   autoRedactHint:
@@ -175,6 +179,9 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   runtimeTargetModel: "Model",
   runtimeTargetEffort: "Thinking effort",
   runtimeEffortDefault: "Runtime default",
+  runtimeEffortLow: "Low",
+  runtimeEffortMedium: "Medium",
+  runtimeEffortHigh: "High",
   runtimeUseGlobal: "Use automatic / global mapping",
   customizeRuntimeToggle: "Customize computer & runtime",
   needsSetupTitle: "No ready local computer detected",

@@ -19,7 +19,11 @@ const RUNTIME_LABELS: Readonly<Record<string, string>> = {
   hermes: "Hermes",
 };
 
-const EFFORT_OPTIONS = ["low", "medium", "high"] as const;
+const EFFORT_OPTIONS = [
+  ["low", m.runtimeEffortLow],
+  ["medium", m.runtimeEffortMedium],
+  ["high", m.runtimeEffortHigh],
+] as const;
 const GLOBAL_INHERIT_VALUE = "__inherit__";
 const DEFAULT_EFFORT_VALUE = "__default__";
 
@@ -34,6 +38,23 @@ export interface TargetRuntimeDraft {
 export function runtimeDisplayLabel(runtimeType?: string): string {
   if (!runtimeType) return "";
   return RUNTIME_LABELS[runtimeType] ?? runtimeType;
+}
+
+export function effortDisplayLabel(
+  effort: string | undefined,
+  t: ReturnType<typeof useT>,
+): string | undefined {
+  if (!effort) return undefined;
+  switch (effort.toLowerCase()) {
+    case "low":
+      return t(m.runtimeEffortLow);
+    case "medium":
+      return t(m.runtimeEffortMedium);
+    case "high":
+      return t(m.runtimeEffortHigh);
+    default:
+      return effort;
+  }
 }
 
 export function formatRuntimeSummary(parts: {
@@ -56,8 +77,14 @@ export function resolveDraftForComputer(
   computers: readonly AgentPackageTargetComputer[],
   draft: TargetRuntimeDraft,
 ): TargetRuntimeDraft {
+  const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
+    computers,
+  )
+    ? computers
+    : [];
   const computer =
-    computers.find((c) => c.computer_id === draft.computerId) ?? computers[0];
+    safeComputers.find((c) => c.computer_id === draft.computerId) ??
+    safeComputers[0];
   if (!computer) return {};
   const grants = Array.isArray(computer.workspace_grants)
     ? computer.workspace_grants
@@ -67,7 +94,10 @@ export function resolveDraftForComputer(
     grants.find((g) => g.grant_id === draft.workspaceGrantId) ?? grants[0];
   const runtime =
     runtimes.find((r) => r.type === draft.runtimeType) ??
-    runtimes.find((r) => r.status === "ready" && r.models.length > 0) ??
+    runtimes.find(
+      (r) =>
+        r.status === "ready" && Array.isArray(r.models) && r.models.length > 0,
+    ) ??
     runtimes[0];
   const models = Array.isArray(runtime?.models) ? runtime.models : [];
   const model =
@@ -86,7 +116,12 @@ export function resolveDraftForComputer(
 export function hasReadyComputerRuntime(
   computers: readonly AgentPackageTargetComputer[],
 ): boolean {
-  return computers.some(
+  const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
+    computers,
+  )
+    ? computers
+    : [];
+  return safeComputers.some(
     (computer) =>
       Array.isArray(computer.workspace_grants) &&
       computer.workspace_grants.length > 0 &&
@@ -153,8 +188,13 @@ export function InlineRuntimeSelector({
   value: TargetRuntimeDraft;
 }) {
   const t = useT();
-  const resolved = resolveDraftForComputer(computers, value);
-  const selectedComputer = computers.find(
+  const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
+    computers,
+  )
+    ? computers
+    : [];
+  const resolved = resolveDraftForComputer(safeComputers, value);
+  const selectedComputer = safeComputers.find(
     (c) => c.computer_id === resolved.computerId,
   );
   const grants = Array.isArray(selectedComputer?.workspace_grants)
@@ -182,7 +222,7 @@ export function InlineRuntimeSelector({
           className={PACKAGE_SELECT_FIELD_CLASS}
           onValueChange={(computerId) =>
             onChange(
-              resolveDraftForComputer(computers, {
+              resolveDraftForComputer(safeComputers, {
                 computerId,
                 reasoningEffort: resolved.reasoningEffort,
               }),
@@ -191,7 +231,7 @@ export function InlineRuntimeSelector({
           value={resolved.computerId ?? GLOBAL_INHERIT_VALUE}
           variant="field"
         >
-          {computers.map((computer) => (
+          {safeComputers.map((computer) => (
             <SelectItem key={computer.computer_id} value={computer.computer_id}>
               {computer.display_name}
             </SelectItem>
@@ -231,8 +271,10 @@ export function InlineRuntimeSelector({
           disabled={runtimes.length === 0}
           onValueChange={(runtimeType) => {
             const nextRuntime = runtimes.find((r) => r.type === runtimeType);
-            const nextModel =
-              nextRuntime?.default_model ?? nextRuntime?.models?.[0];
+            const nextModels = Array.isArray(nextRuntime?.models)
+              ? nextRuntime.models
+              : [];
+            const nextModel = nextRuntime?.default_model ?? nextModels[0];
             onChange({
               ...resolved,
               runtimeType,
@@ -290,9 +332,9 @@ export function InlineRuntimeSelector({
           <SelectItem value={DEFAULT_EFFORT_VALUE}>
             {t(m.runtimeEffortDefault)}
           </SelectItem>
-          {EFFORT_OPTIONS.map((effort) => (
-            <SelectItem key={effort} value={effort}>
-              {effort}
+          {EFFORT_OPTIONS.map(([effortValue, effortLabel]) => (
+            <SelectItem key={effortValue} value={effortValue}>
+              {t(effortLabel)}
             </SelectItem>
           ))}
         </Select>
