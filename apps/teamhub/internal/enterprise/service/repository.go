@@ -154,6 +154,7 @@ type ProvisionSSOSessionTxParams struct {
 	ProviderID             string
 	Subject                string
 	Email                  string
+	EmailVerified          bool
 	DisplayName            string
 	MappedRole             string
 	JITProvisioningEnabled bool

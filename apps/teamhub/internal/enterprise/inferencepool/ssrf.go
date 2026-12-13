@@ -97,6 +97,18 @@ func ValidateNodeURL(rawURL string) (*url.URL, error) {
 			Err:        ErrInvalidNode,
 		}
 	}
+	if strings.Contains(host, "%") {
+		errOut := fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+			return nil, ValidateNodeIP(addr)
+		}
+		return nil, &PoolError{
+			Code:       ErrCodeSSRFBlocked,
+			Message:    fmt.Sprintf("zoned host %q is blocked", host),
+			HTTPStatus: http.StatusForbidden,
+			Err:        errOut,
+		}
+	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
 	if imdsHostnames[lowerHost] {
 		return nil, &PoolError{
@@ -122,6 +134,35 @@ func ValidateNodeIP(addr netip.Addr) error {
 		return &PoolError{
 			Code:       ErrCodeSSRFBlocked,
 			Message:    "invalid IP address",
+			HTTPStatus: http.StatusForbidden,
+			Err:        ErrSSRFBlocked,
+		}
+	}
+	if addr.Zone() != "" {
+		stripped := addr.WithZone("").Unmap()
+		for _, imds := range imdsExactAddrs {
+			if stripped == imds {
+				return &PoolError{
+					Code:       ErrCodeSSRFBlocked,
+					Message:    fmt.Sprintf("zoned cloud metadata address %s is blocked", addr),
+					HTTPStatus: http.StatusForbidden,
+					Err:        fmt.Errorf("%w: %w", ErrSSRFBlocked, ErrIMDSBlocked),
+				}
+			}
+		}
+		for _, prefix := range linkLocalPrefixes {
+			if prefix.Contains(stripped) {
+				return &PoolError{
+					Code:       ErrCodeSSRFBlocked,
+					Message:    fmt.Sprintf("zoned link-local address %s is blocked", addr),
+					HTTPStatus: http.StatusForbidden,
+					Err:        fmt.Errorf("%w: %w", ErrSSRFBlocked, ErrIMDSBlocked),
+				}
+			}
+		}
+		return &PoolError{
+			Code:       ErrCodeSSRFBlocked,
+			Message:    fmt.Sprintf("zoned IP address %s is blocked", addr),
 			HTTPStatus: http.StatusForbidden,
 			Err:        ErrSSRFBlocked,
 		}
@@ -169,6 +210,12 @@ func (d *nodeSSRFDialer) dialPoolNode(ctx context.Context, network, addr string)
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid node dial target %q: %w", ErrSSRFBlocked, addr, err)
+	}
+	if strings.Contains(host, "%") {
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			return nil, ValidateNodeIP(ip)
+		}
+		return nil, fmt.Errorf("%w: zoned host %q is blocked", ErrSSRFBlocked, host)
 	}
 	lowerHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if imdsHostnames[lowerHost] {

@@ -3,7 +3,6 @@ package license
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -17,29 +16,30 @@ const BuiltinKeyIDPrimary = "lingerx-prod-2026-v1"
 // BuiltinKeyIDSecondary is the standby rotation signing key identifier.
 const BuiltinKeyIDSecondary = "lingerx-prod-2026-v2"
 
-// builtinPublicKeysSeeded returns valid 32-byte Ed25519 verification public keys
-// embedded for offline verification. Production signing private keys never live
-// in the repository; deployments may override or extend trusted keys via
+// Embedded offline-generated Ed25519 public verification keys (32 raw bytes
+// each, hex encoded). No signing seeds or private key material ever exist in
+// the repository; deployments may replace trusted keys via
 // TEAMHUB_ENTERPRISE_LICENSE_PUBLIC_KEY.
-func builtinPublicKeys() map[string]ed25519.PublicKey {
-	// Derive deterministic valid Ed25519 public keys from public domain labels
-	// using ed25519.NewKeyFromSeed so the embedded keys are mathematically valid
-	// curve points while clearly non-production until rotated by release ops.
-	keys := make(map[string]ed25519.PublicKey, 2)
-	for _, entry := range []struct {
-		id    string
-		label string
-	}{
-		{id: BuiltinKeyIDPrimary, label: "lingerx.enterprise.license.public-root.2026.v1"},
-		{id: BuiltinKeyIDSecondary, label: "lingerx.enterprise.license.public-root.2026.v2"},
-	} {
-		sum := sha256.Sum256([]byte(entry.label))
-		priv := ed25519.NewKeyFromSeed(sum[:])
-		pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
-		copy(pub, priv.Public().(ed25519.PublicKey))
-		keys[entry.id] = pub
+const (
+	builtinPublicKeyPrimaryHex   = "72f501bfcd8434b09f43d327fc95fd53c65cb3e7448df9f3c5f276dc1eb88777"
+	builtinPublicKeySecondaryHex = "57a4bce9e06159720f094b80bc47f7d8e1fd29ebc3b52e746063d6c25a9fc5aa"
+)
+
+func mustDecodeBuiltinPublicKey(rawHex string) ed25519.PublicKey {
+	raw, err := hex.DecodeString(rawHex)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		panic("enterprise/license: invalid embedded Ed25519 public key")
 	}
-	return keys
+	return ed25519.PublicKey(raw)
+}
+
+// builtinPublicKeys returns defensive copies of the embedded 32-byte Ed25519
+// verification public keys for offline license verification.
+func builtinPublicKeys() map[string]ed25519.PublicKey {
+	return map[string]ed25519.PublicKey{
+		BuiltinKeyIDPrimary:   mustDecodeBuiltinPublicKey(builtinPublicKeyPrimaryHex),
+		BuiltinKeyIDSecondary: mustDecodeBuiltinPublicKey(builtinPublicKeySecondaryHex),
+	}
 }
 
 // KeyRing holds trusted Ed25519 public keys indexed by key_id.
@@ -48,14 +48,15 @@ type KeyRing struct {
 	bareOverride ed25519.PublicKey
 }
 
-// NewKeyRing builds a KeyRing from built-in release keys plus an optional
+// NewKeyRing builds a KeyRing from built-in release keys or an operator-supplied
 // override specification (typically TEAMHUB_ENTERPRISE_LICENSE_PUBLIC_KEY).
 //
 // Supported override formats:
-//   - empty string: uses built-in keys only
+//   - empty string: uses built-in release verification public keys only
 //   - single bare base64/hex 32-byte Ed25519 public key: pins verification exclusively
-//     to that key regardless of key_id (convenient for integration tests and self-signed deployments)
-//   - comma-separated key_id=base64_or_hex pairs: adds or overrides those key_ids on top of built-in keys
+//     to that key regardless of key_id (replaces built-in keys)
+//   - comma-separated key_id=base64_or_hex pairs: replaces built-in keys exclusively
+//     with the operator-supplied key_id mappings
 func NewKeyRing(overrideSpec string) (*KeyRing, error) {
 	trimmed := strings.TrimSpace(overrideSpec)
 	if trimmed == "" {
@@ -69,7 +70,7 @@ func NewKeyRing(overrideSpec string) (*KeyRing, error) {
 			}, nil
 		}
 	}
-	keys := builtinPublicKeys()
+	keys := make(map[string]ed25519.PublicKey)
 	for _, entry := range strings.Split(trimmed, ",") {
 		part := strings.TrimSpace(entry)
 		if part == "" {
@@ -86,6 +87,9 @@ func NewKeyRing(overrideSpec string) (*KeyRing, error) {
 			return nil, fmt.Errorf("%w for key_id %q: %w", ErrInvalidPublicKey, keyID, err)
 		}
 		keys[keyID] = pub
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("%w: no public keys parsed from override specification", ErrInvalidPublicKey)
 	}
 	return &KeyRing{keys: keys}, nil
 }

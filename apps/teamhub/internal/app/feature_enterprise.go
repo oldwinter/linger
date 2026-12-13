@@ -397,6 +397,8 @@ func (a *App) writeEnterpriseError(c *gin.Context, action string, err error) {
 		errors.Is(err, ent.ErrInvalidInviteToken):
 		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", err.Error())
 	case errors.Is(err, ent.ErrEmailDomainNotAllowed),
+		errors.Is(err, ent.ErrEmailNotVerified),
+		errors.Is(err, ent.ErrSSOAccountLinkDenied),
 		errors.Is(err, ent.ErrJITDisabled):
 		a.writeError(c, http.StatusForbidden, "SSO_ACCESS_DENIED", err.Error())
 	case errors.Is(err, ent.ErrNotFound):

@@ -176,16 +176,26 @@ func (m *MemoryRepository) ProvisionSSOSessionTx(_ context.Context, params Provi
 	now := m.now().UTC()
 	email := normalizeEmail(params.Email)
 
-	var existing *Member
+	if !params.EmailVerified {
+		return AuthSessionResult{}, ErrEmailNotVerified
+	}
+
+	var (
+		existing               *Member
+		matchedBySubject       bool
+		existingAccountByEmail bool
+	)
 	for _, mem := range m.members {
 		if mem.OrgID == params.OrgID && mem.SSOProviderID == params.ProviderID && mem.SSOSubject == params.Subject {
 			cp := mem
 			existing = &cp
+			matchedBySubject = true
 			break
 		}
 	}
 	if existing == nil && email != "" {
 		if accID, ok := m.accountsByEmail[email]; ok {
+			existingAccountByEmail = true
 			for _, mem := range m.members {
 				if mem.OrgID == params.OrgID && mem.AccountID == accID {
 					cp := mem
@@ -204,6 +214,11 @@ func (m *MemoryRepository) ProvisionSSOSessionTx(_ context.Context, params Provi
 		case MemberStatusSuspended:
 			return AuthSessionResult{}, ErrMemberSuspended
 		}
+		if !matchedBySubject {
+			if linkErr := validateSSOEmailFallbackLink(*existing); linkErr != nil {
+				return AuthSessionResult{}, linkErr
+			}
+		}
 		member = *existing
 		if params.MappedRole != "" && member.Role != RoleOwner {
 			member.Role = params.MappedRole
@@ -215,6 +230,9 @@ func (m *MemoryRepository) ProvisionSSOSessionTx(_ context.Context, params Provi
 		member.UpdatedAt = now
 		m.members[member.ID] = member
 	} else {
+		if existingAccountByEmail {
+			return AuthSessionResult{}, errSSOJITExistingAccountDenied()
+		}
 		if !params.JITProvisioningEnabled {
 			return AuthSessionResult{}, ErrJITDisabled
 		}

@@ -860,3 +860,56 @@ func withOverride(base map[string]any, k string, v any) map[string]any {
 	out[k] = v
 	return out
 }
+
+func TestSSRFBlocksZonedIPv6LoopbackLinkLocalAndIMDS(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name            string
+		addr            string
+		allowPrivateLAN bool
+		wantErr         error
+	}{
+		{"loopback_zoned", "::1%lo0", false, ErrSSRFBlocked},
+		{"loopback_zoned_lan_true", "::1%lo0", true, ErrSSRFBlocked},
+		{"linklocal_zoned", "fe80::1%en0", true, ErrIMDSBlocked},
+		{"aws_ipv6_imds_zoned", "fd00:ec2::254%en0", true, ErrIMDSBlocked},
+		{"unspecified_zoned", "::%lo0", true, ErrSSRFBlocked},
+		{"multicast_zoned", "ff02::1%en0", true, ErrSSRFBlocked},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := netip.MustParseAddr(tc.addr)
+			policy := SSRFPolicy{AllowPrivateLANIssuer: tc.allowPrivateLAN}
+			if err := ValidateIP(ip, policy); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ValidateIP(%q, allowPrivateLAN=%v) = %v, want %v", tc.addr, tc.allowPrivateLAN, err, tc.wantErr)
+			}
+		})
+	}
+
+	// ValidateEndpointURL must reject percent-encoded IPv6 zones.
+	for _, rawURL := range []string{
+		"http://[::1%25lo0]:8080/secret",
+		"http://[fd00:ec2::254%25en0]/latest/meta-data/",
+		"http://[fe80::1%25en0]/",
+	} {
+		if _, err := ValidateEndpointURL(rawURL, SSRFPolicy{AllowPrivateLANIssuer: false}); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("ValidateEndpointURL(%q) = %v, want ErrSSRFBlocked", rawURL, err)
+		}
+	}
+
+	// Live HTTP client must refuse dialing zoned IPv6 loopback even when a real server listens on [::1].
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("LOOPBACK_INTERNAL_SECRET_OK"))
+	}))
+	srv.Start()
+	defer srv.Close()
+
+	client := NewSafeHTTPClient(SSRFPolicy{AllowPrivateLANIssuer: false})
+	if resp, err := client.Get("http://[::1%25lo0]:" + srv.Listener.Addr().String()[strings.LastIndex(srv.Listener.Addr().String(), ":")+1:] + "/secret"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("NewSafeHTTPClient unexpectedly dialed zoned loopback IPv6 with status=%d", resp.StatusCode)
+	} else if !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("NewSafeHTTPClient zoned loopback err=%v, want ErrSSRFBlocked", err)
+	}
+}

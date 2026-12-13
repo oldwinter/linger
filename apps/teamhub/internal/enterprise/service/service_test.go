@@ -1069,3 +1069,239 @@ func signTestRS256JWT(priv *rsa.PrivateKey, kid string, claims map[string]any) (
 	}
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
+
+func TestOIDCBlocksUnverifiedEmailTakeoverRebindingAndArbitraryRedirectURI(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "idp-sec-k1"
+	const clientID = "linger-enterprise-sec"
+
+	var (
+		mu                sync.Mutex
+		expectedChallenge string
+		expectedNonce     string
+		tokenSubject      string
+		tokenEmail        string
+		tokenVerified     bool
+		idpURL            string
+	)
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA",
+					"use": "sig",
+					"alg": "RS256",
+					"kid": kid,
+					"n":   base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaKey.E)).Bytes()),
+				}},
+			})
+		case "/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			verifier := r.FormValue("code_verifier")
+			sum := sha256.Sum256([]byte(verifier))
+			gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+			mu.Lock()
+			wantChallenge := expectedChallenge
+			nonce := expectedNonce
+			sub := tokenSubject
+			email := tokenEmail
+			verified := tokenVerified
+			mu.Unlock()
+			if gotChallenge != wantChallenge {
+				http.Error(w, "pkce mismatch", http.StatusBadRequest)
+				return
+			}
+			claims := map[string]any{
+				"iss":            idpURL,
+				"sub":            sub,
+				"aud":            clientID,
+				"exp":            now.Add(15 * time.Minute).Unix(),
+				"iat":            now.Unix(),
+				"nonce":          nonce,
+				"email":          email,
+				"email_verified": verified,
+				"name":           "Attacker",
+			}
+			signed, signErr := signTestRS256JWT(rsaKey, kid, claims)
+			if signErr != nil {
+				http.Error(w, signErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tok",
+				"token_type":   "Bearer",
+				"expires_in":   900,
+				"id_token":     signed,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idp.Close()
+	idpURL = idp.URL
+
+	pub, _, env := newSignedTestLicense(t, now, license.EditionEnterprise, 10, 2, license.AllModules(), now.Add(30*24*time.Hour), 7)
+	svc, repo, _ := newTestService(t, &now, config.EnterpriseConfig{
+		Mode:               true,
+		LicensePublicKey:   formatKeyOverride("test-k1", pub),
+		AuditRetentionDays: 365,
+	}, func(o *Options) {
+		o.OIDCClientBuilder = func(cfg sso.ProviderConfig) (*sso.Client, error) {
+			cfg.AllowPrivateLANIssuer = true
+			cfg.RequireHTTPS = false
+			return sso.NewClient(cfg, sso.WithClock(func() time.Time { return now }))
+		}
+	})
+	if _, err := svc.InstallLicense(ctx, "ten_sec", env, AuditActor{AccountID: "acc_owner", Role: RoleOwner}); err != nil {
+		t.Fatalf("InstallLicense: %v", err)
+	}
+
+	org, err := svc.EnsureOrganization(ctx, "ten_sec")
+	if err != nil {
+		t.Fatalf("EnsureOrganization: %v", err)
+	}
+	prov, err := svc.CreateSSOProvider(ctx, "ten_sec", CreateSSOProviderInput{
+		Slug:                   "corp-oidc",
+		DisplayName:            "Corp OIDC",
+		Protocol:               "oidc",
+		Enabled:                true,
+		IssuerURL:              idpURL,
+		AuthorizationEndpoint:  idpURL + "/authorize",
+		TokenEndpoint:          idpURL + "/token",
+		JWKSUri:                idpURL + "/jwks",
+		ClientID:               clientID,
+		AllowedEmailDomains:    []string{"acme.local"},
+		DefaultRole:            RoleMember,
+		JITProvisioningEnabled: true,
+	}, AuditActor{AccountID: "acc_owner", Role: RoleOwner})
+	if err != nil {
+		t.Fatalf("CreateSSOProvider: %v", err)
+	}
+
+	// Seed existing owner already bound to legit-owner-sub-001, an unbound local admin, and an unbound pre-existing local account.
+	repo.SeedAccount("ten_sec", "acc_owner", "act_owner", "owner@acme.local", "Owner")
+	if _, err := repo.UpsertMembership(ctx, Member{
+		ID:            "mem_owner",
+		OrgID:         org.ID,
+		TenantID:      "ten_sec",
+		AccountID:     "acc_owner",
+		ActorID:       "act_owner",
+		Email:         "owner@acme.local",
+		Role:          RoleOwner,
+		Status:        MemberStatusActive,
+		SeatOccupied:  true,
+		SSOProviderID: prov.ID,
+		SSOSubject:    "legit-owner-sub-001",
+	}); err != nil {
+		t.Fatalf("seed owner membership: %v", err)
+	}
+	repo.SeedAccount("ten_sec", "acc_admin", "act_admin", "admin@acme.local", "Admin")
+	if _, err := repo.UpsertMembership(ctx, Member{
+		ID:           "mem_admin",
+		OrgID:        org.ID,
+		TenantID:     "ten_sec",
+		AccountID:    "acc_admin",
+		ActorID:      "act_admin",
+		Email:        "admin@acme.local",
+		Role:         RoleAdmin,
+		Status:       MemberStatusActive,
+		SeatOccupied: true,
+	}); err != nil {
+		t.Fatalf("seed admin membership: %v", err)
+	}
+	repo.SeedAccount("ten_sec", "acc_local_only", "act_local_only", "preexisting@acme.local", "Preexisting")
+
+	// 1. Arbitrary or tampered redirect_uri values MUST be rejected by StartOIDCLogin.
+	for _, badRedirect := range []string{
+		"https://untrusted.example/collect-code",
+		"http://teamhub.local:8080/arbitrary/path",
+		"http://teamhub.local:8080/v0/enterprise/sso/other-slug/callback",
+		"http://teamhub.local:8080/v0/enterprise/sso/corp-oidc/callback?next=https://evil.example",
+		"http://teamhub.local:8080/v0/enterprise/sso/corp-oidc/callback#frag",
+		"https://teamhub.local:8080/v0/enterprise/sso/corp-oidc/callback",
+		"http://user:pass@teamhub.local:8080/v0/enterprise/sso/corp-oidc/callback",
+	} {
+		if _, err := svc.StartOIDCLogin(ctx, StartOIDCLoginInput{
+			ProviderSlugOrID: "corp-oidc",
+			RedirectURI:      badRedirect,
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("StartOIDCLogin(%q) err=%v, want ErrInvalidInput", badRedirect, err)
+		}
+	}
+
+	runAttempt := func(sub, email string, verified bool) error {
+		startRes, err := svc.StartOIDCLogin(ctx, StartOIDCLoginInput{
+			ProviderSlugOrID: "corp-oidc",
+		})
+		if err != nil {
+			t.Fatalf("StartOIDCLogin default redirect_uri: %v", err)
+		}
+		parsedAuth, err := url.Parse(startRes.AuthorizationURL)
+		if err != nil {
+			t.Fatalf("parse auth url: %v", err)
+		}
+		q := parsedAuth.Query()
+		if got := q.Get("redirect_uri"); got != "http://teamhub.local:8080/v0/enterprise/sso/corp-oidc/callback" {
+			t.Fatalf("unexpected default redirect_uri: %q", got)
+		}
+		mu.Lock()
+		expectedNonce = q.Get("nonce")
+		expectedChallenge = q.Get("code_challenge")
+		tokenSubject = sub
+		tokenEmail = email
+		tokenVerified = verified
+		mu.Unlock()
+		_, cbErr := svc.CompleteOIDCCallback(ctx, CompleteOIDCCallbackInput{
+			ProviderSlugOrID:   "corp-oidc",
+			State:              startRes.State,
+			Code:               "code-" + sub,
+			BindingCookieValue: startRes.BindingCookieValue,
+		})
+		return cbErr
+	}
+
+	// 2. email_verified=false against owner account MUST fail with ErrEmailNotVerified and leave owner sso_subject intact.
+	if err := runAttempt("unverified-different-sub-999", "owner@acme.local", false); !errors.Is(err, ErrEmailNotVerified) {
+		t.Fatalf("unverified email callback err=%v, want ErrEmailNotVerified", err)
+	}
+	ownerMem, err := repo.GetMembershipByOrgAndAccount(ctx, org.ID, "acc_owner")
+	if err != nil || ownerMem.SSOSubject != "legit-owner-sub-001" {
+		t.Fatalf("owner membership mutated after unverified attempt: %+v err=%v", ownerMem, err)
+	}
+
+	// 3. Even with email_verified=true, a different sso_subject MUST NOT overwrite existing owner's sso_subject.
+	if err := runAttempt("different-verified-sub-888", "owner@acme.local", true); !errors.Is(err, ErrSSOAccountLinkDenied) {
+		t.Fatalf("rebind existing sso_subject err=%v, want ErrSSOAccountLinkDenied", err)
+	}
+	ownerMem, err = repo.GetMembershipByOrgAndAccount(ctx, org.ID, "acc_owner")
+	if err != nil || ownerMem.SSOSubject != "legit-owner-sub-001" {
+		t.Fatalf("owner membership mutated after verified rebind attempt: %+v err=%v", ownerMem, err)
+	}
+
+	// 4. Even when unbound (sso_subject == ""), privileged local admin account MUST NOT be auto-linked by email.
+	if err := runAttempt("attacker-admin-sub", "admin@acme.local", true); !errors.Is(err, ErrSSOAccountLinkDenied) {
+		t.Fatalf("auto-link privileged local admin err=%v, want ErrSSOAccountLinkDenied", err)
+	}
+
+	// 5. Pre-existing local account without org membership MUST NOT be hijacked via SSO JIT.
+	if err := runAttempt("attacker-preexisting-sub", "preexisting@acme.local", true); !errors.Is(err, ErrSSOAccountLinkDenied) {
+		t.Fatalf("JIT claim of pre-existing local account err=%v, want ErrSSOAccountLinkDenied", err)
+	}
+
+	// 6. Legitimate owner signing in with matching sso_subject and email_verified=true succeeds.
+	if err := runAttempt("legit-owner-sub-001", "owner@acme.local", true); err != nil {
+		t.Fatalf("legitimate owner SSO login failed: %v", err)
+	}
+}

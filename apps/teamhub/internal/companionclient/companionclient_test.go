@@ -867,3 +867,78 @@ func TestSyncThreeWayConflictDetectionWithoutManualVectorClockBump(t *testing.T)
 		t.Fatalf("expected lossless conflict sibling preserving Device B content, got map=%v", snapB)
 	}
 }
+
+func TestOfficialAndLocalOnlyModesRejectCustomEntitlementPublicKey(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedCustom := "attacker-k1:" + base64.RawURLEncoding.EncodeToString(pub)
+	selfSignedProToken, err := companioncrypto.SignEntitlement(companioncrypto.EntitlementClaims{
+		Version:    1,
+		KeyID:      "attacker-k1",
+		Issuer:     "attacker",
+		Subject:    "acct_attacker",
+		Plan:       companioncrypto.PlanCompanionPro,
+		Features:   []string{companioncrypto.FeatureE2EESync, companioncrypto.FeatureZeroConfigRelay, companioncrypto.FeaturePublicGardenHost, companioncrypto.FeatureCustomDomain},
+		IssuedAt:   now.Add(-time.Hour).Unix(),
+		ExpiresAt:  now.Add(365 * 24 * time.Hour).Unix(),
+		GraceUntil: now.Add(380 * 24 * time.Hour).Unix(),
+		TokenID:    "jti_forged_1",
+	}, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(NewMemoryRepository(), testBox(t), Options{
+		Clock: func() time.Time { return now },
+	})
+
+	// 1. Direct UpdateConfig in ModeOfficial with CustomEntitlementPublicKey must be rejected.
+	if _, err := svc.UpdateConfig(ctx, "ten_1", "acct_1", UpdateConfigInput{
+		EndpointURL:                strPtr("https://companion.lingerx.example"),
+		Mode:                       strPtr(ModeOfficial),
+		CustomEntitlementPublicKey: strPtr(encodedCustom),
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("UpdateConfig(ModeOfficial + CustomEntitlementPublicKey) err=%v, want ErrInvalidConfig", err)
+	}
+
+	// 2. Direct UpdateConfig in ModeLocalOnly with CustomEntitlementPublicKey must be rejected.
+	if _, err := svc.UpdateConfig(ctx, "ten_1", "acct_1", UpdateConfigInput{
+		Mode:                       strPtr(ModeLocalOnly),
+		CustomEntitlementPublicKey: strPtr(encodedCustom),
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("UpdateConfig(ModeLocalOnly + CustomEntitlementPublicKey) err=%v, want ErrInvalidConfig", err)
+	}
+
+	// 3. Setting CustomEntitlementPublicKey in ModeSelfHosted and then switching to ModeOfficial
+	// must NOT allow verifying self-signed tokens in ModeOfficial.
+	if _, err := svc.UpdateConfig(ctx, "ten_1", "acct_2", UpdateConfigInput{
+		EndpointURL:                strPtr("https://selfhosted.example"),
+		Mode:                       strPtr(ModeSelfHosted),
+		CustomEntitlementPublicKey: strPtr(encodedCustom),
+	}); err != nil {
+		t.Fatalf("UpdateConfig(ModeSelfHosted + custom key): %v", err)
+	}
+	if _, err := svc.RedeemEntitlement(ctx, "ten_1", "acct_2", "", selfSignedProToken); err != nil {
+		t.Fatalf("RedeemEntitlement in ModeSelfHosted with custom key: %v", err)
+	}
+	// Switch to ModeOfficial: existing sealed token & future redeem must NOT trust CustomEntitlementPublicKey.
+	st, err := svc.UpdateConfig(ctx, "ten_1", "acct_2", UpdateConfigInput{
+		EndpointURL: strPtr("https://companion.lingerx.example"),
+		Mode:        strPtr(ModeOfficial),
+	})
+	if err != nil {
+		t.Fatalf("switch to ModeOfficial: %v", err)
+	}
+	if st.Entitlement.State != companioncrypto.EntitlementStateFree || st.Entitlement.Plan != companioncrypto.PlanFree {
+		t.Fatalf("ModeOfficial trusted persisted custom key: entitlement=%+v, want free", st.Entitlement)
+	}
+	if _, err := svc.RedeemEntitlement(ctx, "ten_1", "acct_2", "", selfSignedProToken); !errors.Is(err, companioncrypto.ErrUnknownEntitlementKey) {
+		t.Fatalf("RedeemEntitlement in ModeOfficial with custom key err=%v, want ErrUnknownEntitlementKey", err)
+	}
+}

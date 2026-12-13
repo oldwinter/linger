@@ -803,3 +803,41 @@ func TestEnterprisePersonalModeZeroRegression(t *testing.T) {
 		t.Fatalf("personal privacy update mode=off should succeed, got status=%d body=%s", privRec.Code, privRec.Body.String())
 	}
 }
+
+func TestEnterpriseSSOStartRejectsUntrustedRedirectURI(t *testing.T) {
+	h := newEnterpriseTestHarness(t, true, false)
+	h.seedUser("owner", "owner@acme.local", ent.RoleOwner)
+
+	base := "/v0/tenants/" + h.tenantID + "/enterprise"
+	createRec := h.do("owner", http.MethodPost, base+"/sso/providers", map[string]any{
+		"slug":                   "corp-idp",
+		"display_name":           "Corp IdP",
+		"protocol":               "oidc",
+		"enabled":                true,
+		"issuer_url":             "https://idp.acme.local",
+		"authorization_endpoint": "https://idp.acme.local/authorize",
+		"token_endpoint":         "https://idp.acme.local/token",
+		"jwks_uri":               "https://idp.acme.local/jwks",
+		"client_id":              "linger-web",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create sso provider: status=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+
+	// Unauthenticated /start with untrusted external redirect_uri MUST return 400.
+	badRec := h.do("", http.MethodPost, "/v0/enterprise/sso/corp-idp/start", map[string]any{
+		"redirect_uri": "https://untrusted.example/collect-code",
+	})
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("untrusted redirect_uri: status=%d body=%s, want 400", badRec.Code, badRec.Body.String())
+	}
+
+	// Unauthenticated /start without redirect_uri derives canonical PublicWebURL callback and returns 200.
+	okRec := h.do("", http.MethodPost, "/v0/enterprise/sso/corp-idp/start", map[string]any{})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("default redirect_uri start: status=%d body=%s, want 200", okRec.Code, okRec.Body.String())
+	}
+	if !strings.Contains(okRec.Body.String(), "redirect_uri=http%3A%2F%2Fteamhub.local%3A8080%2Fv0%2Fenterprise%2Fsso%2Fcorp-idp%2Fcallback") {
+		t.Fatalf("expected canonical derived redirect_uri in authorization_url, got %s", okRec.Body.String())
+	}
+}

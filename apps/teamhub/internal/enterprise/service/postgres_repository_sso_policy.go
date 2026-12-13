@@ -217,7 +217,15 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 		return AuthSessionResult{}, err
 	}
 
-	var existingMember *Member
+	if !params.EmailVerified {
+		return AuthSessionResult{}, ErrEmailNotVerified
+	}
+
+	var (
+		existingMember         *Member
+		matchedBySubject       bool
+		existingAccountByEmail bool
+	)
 	if row, err := q.GetEnterpriseMembershipBySSOSubject(ctx, store.GetEnterpriseMembershipBySSOSubjectParams{
 		OrgID:         params.OrgID,
 		SsoProviderID: toPGText(params.ProviderID),
@@ -230,6 +238,7 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 			row.OffboardedByAccountID, row.OffboardReason, row.CreatedAt, row.UpdatedAt,
 		)
 		existingMember = &m
+		matchedBySubject = true
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return AuthSessionResult{}, mapPGError(err)
 	}
@@ -237,6 +246,7 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 	email := normalizeEmail(params.Email)
 	if existingMember == nil && email != "" {
 		if acc, err := q.GetAccountByEmail(ctx, email); err == nil {
+			existingAccountByEmail = true
 			if row, mErr := q.GetEnterpriseMembershipByOrgAndAccount(ctx, store.GetEnterpriseMembershipByOrgAndAccountParams{
 				OrgID:     params.OrgID,
 				AccountID: acc.ID,
@@ -272,6 +282,11 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 		case MemberStatusSuspended:
 			return AuthSessionResult{}, ErrMemberSuspended
 		}
+		if !matchedBySubject {
+			if linkErr := validateSSOEmailFallbackLink(*existingMember); linkErr != nil {
+				return AuthSessionResult{}, linkErr
+			}
+		}
 		accountID = existingMember.AccountID
 		actorID = existingMember.ActorID
 		accountEmail = existingMember.Email
@@ -299,6 +314,9 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 			return AuthSessionResult{}, err
 		}
 	} else {
+		if existingAccountByEmail {
+			return AuthSessionResult{}, errSSOJITExistingAccountDenied()
+		}
 		if !params.JITProvisioningEnabled {
 			return AuthSessionResult{}, ErrJITDisabled
 		}
