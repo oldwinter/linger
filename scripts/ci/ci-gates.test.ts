@@ -213,6 +213,10 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
     );
     const tearJob = ci.jobs.tear;
     expect(tearJob?.name).toBe("check (tear)");
+    const bunStep = (tearJob?.steps ?? []).find((step) =>
+      String(step.uses ?? "").startsWith("oven-sh/setup-bun@"),
+    );
+    expect(bunStep).toBeDefined();
     const checkStep = (tearJob?.steps ?? []).find(
       (step) => step.uses === "./.github/actions/check",
     );
