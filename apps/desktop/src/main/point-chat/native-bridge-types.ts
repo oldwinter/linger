@@ -1,8 +1,19 @@
-// Structural bridge types matching Track 2A's native accessibility adapter
-// (`./native-ax.ts`) plus a safe runtime fallback loader so Track 2B compiles,
-// bundles, and tests cleanly both before and after Wave 3 merges Track 2A.
+// Static native accessibility bridge wiring & adapter bridging Track 2A's
+// `./native-ax.ts` (`hoverAt`, `adjustDepth`, `extractContext`) to Track 2B's
+// `PointChatController` interface (`hitTest`, `adjustScope`, `inspect`, `windowAt`).
+import { existsSync, readdirSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 import type { PointChatBounds } from "../../shared/point-chat.js";
 import type { Logger } from "../log.js";
+import {
+  createPointNativeBridge as createNativeAxBridge,
+  type NativeExtractedContext,
+  type NativeHoverResult,
+  type NativePointRect,
+  type PointNativeBridge as NativeAxBridge,
+} from "./native-ax.js";
 
 export interface NativePointHit {
   readonly found: boolean;
@@ -57,6 +68,7 @@ export interface NativePointInspectInput {
 
 export interface PointNativeBridge {
   isAvailable?(): boolean;
+  warmup?(): Promise<void>;
   hitTest(
     x: number,
     y: number,
@@ -76,15 +88,317 @@ export interface PointNativeBridge {
 
 export interface PointNativeBridgeLoadOptions {
   readonly log?: Logger;
+  readonly platform?: NodeJS.Platform;
+  readonly arch?: string;
   readonly resourcesPath?: string;
   readonly isPackaged?: boolean;
+  readonly here?: string;
+  readonly helperBinaryPath?: string | null;
+  readonly cacheDir?: string;
   readonly excludePid?: number;
+  readonly dipToPhysicalPoint?: (pt: { x: number; y: number }) => {
+    x: number;
+    y: number;
+  };
+  readonly physicalToDipRect?: (rect: NativePointRect) => NativePointRect;
   readonly moduleLoader?: (specifier: string) => Promise<unknown>;
+}
+
+const MAX_CACHED_TOKEN_DEPTHS = 64;
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const stat = statSync(candidate);
+    if (!stat.isFile()) return false;
+    if (process.platform === "win32") return true;
+    return (stat.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function findNewestCachedMacQueryBinary(cacheDir: string): string | null {
+  try {
+    if (!existsSync(cacheDir)) return null;
+    let bestPath: string | null = null;
+    let bestMtimeMs = -1;
+    for (const name of readdirSync(cacheDir)) {
+      if (!name.startsWith("mac-cg-query-") || name.endsWith(".swift")) {
+        continue;
+      }
+      const fullPath = path.join(cacheDir, name);
+      try {
+        const stat = statSync(fullPath);
+        if (!stat.isFile() || (stat.mode & 0o111) === 0) continue;
+        if (stat.mtimeMs > bestMtimeMs) {
+          bestMtimeMs = stat.mtimeMs;
+          bestPath = fullPath;
+        }
+      } catch {
+        // Ignore racing or unreadable cache entries.
+      }
+    }
+    return bestPath;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the macOS `linger-window-share --query-daemon` binary in order:
+ * 1. Explicit `helperBinaryPath` override
+ * 2. Packaged app resources (`computer/LingerWindowShare.app/Contents/MacOS/linger-window-share`)
+ * 3. Local dev build output (`dist/computer/darwin-<arch>/LingerWindowShare.app/...`)
+ * 4. Cached daemon-compiled `~/Library/Caches/linger/mac-cg-query-*` binary
+ */
+export function resolveMacPointHelperBinary(options: {
+  readonly helperBinaryPath?: string | null;
+  readonly resourcesPath?: string;
+  readonly here?: string;
+  readonly arch?: string;
+  readonly cacheDir?: string;
+}): string | null {
+  const explicit = options.helperBinaryPath?.trim();
+  if (explicit && existsSync(explicit)) {
+    return explicit;
+  }
+
+  const arch = options.arch ?? process.arch;
+  const candidates: string[] = [];
+
+  if (options.resourcesPath) {
+    candidates.push(
+      path.join(
+        options.resourcesPath,
+        "computer",
+        "LingerWindowShare.app",
+        "Contents",
+        "MacOS",
+        "linger-window-share",
+      ),
+      path.join(
+        options.resourcesPath,
+        "LingerWindowShare.app",
+        "Contents",
+        "MacOS",
+        "linger-window-share",
+      ),
+      path.join(options.resourcesPath, "computer", "linger-window-share"),
+    );
+  }
+
+  const devRoots = new Set<string>();
+  if (options.here) {
+    devRoots.add(path.resolve(options.here, "../.."));
+    devRoots.add(path.resolve(options.here, "../../.."));
+  }
+  const cwd = process.cwd();
+  devRoots.add(cwd);
+  devRoots.add(path.join(cwd, "apps", "desktop"));
+
+  for (const root of devRoots) {
+    const targetDir = path.join(root, "dist", "computer", `darwin-${arch}`);
+    candidates.push(
+      path.join(
+        targetDir,
+        "LingerWindowShare.app",
+        "Contents",
+        "MacOS",
+        "linger-window-share",
+      ),
+      path.join(targetDir, "linger-window-share"),
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+
+  const cacheDir =
+    options.cacheDir ?? path.join(os.homedir(), "Library", "Caches", "linger");
+  return findNewestCachedMacQueryBinary(cacheDir);
+}
+
+function firstNonEmpty(
+  ...values: readonly (string | undefined)[]
+): string | undefined {
+  for (const val of values) {
+    const trimmed = val?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+function mapHoverToHit(hit: NativeHoverResult): NativePointHit {
+  const label =
+    firstNonEmpty(
+      hit.title,
+      hit.isSecure ? undefined : hit.valuePreview,
+      hit.description,
+      hit.windowTitle,
+      hit.roleDescription,
+      hit.role,
+      hit.appName,
+    ) ?? "Selected item";
+  return {
+    found: hit.found,
+    mode: hit.kind === "window_fallback" ? "window" : "element",
+    ...(hit.token ? { token: hit.token } : {}),
+    bounds: hit.bounds,
+    appName: hit.appName || "Screen",
+    ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+    ...(hit.appPath ? { appPath: hit.appPath } : {}),
+    ...(hit.pid !== undefined ? { pid: hit.pid } : {}),
+    ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+    ...(hit.role ? { role: hit.role } : {}),
+    ...(hit.subrole ? { subrole: hit.subrole } : {}),
+    label,
+    isSecure: hit.isSecure,
+    scopeDepth: hit.depthIndex,
+    maxScopeDepth: hit.maxDepthIndex,
+  };
+}
+
+function mapContextToInspect(
+  ctx: NativeExtractedContext,
+  token: string | undefined,
+  depthMeta?: { readonly scopeDepth: number; readonly maxScopeDepth: number },
+): NativePointInspectResult {
+  const label =
+    firstNonEmpty(
+      ctx.title,
+      ctx.description,
+      ctx.windowTitle,
+      ctx.roleDescription,
+      ctx.role,
+      ctx.appName,
+    ) ?? "Selected element";
+  const text = ctx.isSecure
+    ? undefined
+    : firstNonEmpty(ctx.value, ctx.title, ctx.description);
+  const selectedText = ctx.isSecure
+    ? undefined
+    : firstNonEmpty(ctx.selectedText);
+  const surroundingLines = ctx.isSecure
+    ? []
+    : ctx.surrounding
+        .map((item) => item.text.trim())
+        .filter((line) => line.length > 0);
+  const surrounding =
+    surroundingLines.length > 0 ? surroundingLines.join("\n") : undefined;
+
+  return {
+    found: ctx.found,
+    mode: ctx.kind === "window_fallback" ? "window" : "element",
+    ...(token ? { token } : {}),
+    bounds: ctx.bounds,
+    appName: ctx.appName || "Screen",
+    ...(ctx.bundleId ? { bundleId: ctx.bundleId } : {}),
+    ...(ctx.appPath ? { appPath: ctx.appPath } : {}),
+    ...(ctx.pid !== undefined ? { pid: ctx.pid } : {}),
+    ...(ctx.windowTitle ? { windowTitle: ctx.windowTitle } : {}),
+    ...(ctx.browserUrl ? { browserUrl: ctx.browserUrl } : {}),
+    ...(ctx.role ? { role: ctx.role } : {}),
+    ...(ctx.subrole ? { subrole: ctx.subrole } : {}),
+    label,
+    ...(text ? { text } : {}),
+    ...(selectedText ? { selectedText } : {}),
+    ...(surrounding ? { surrounding } : {}),
+    isSecure: ctx.isSecure,
+    scopeDepth: depthMeta?.scopeDepth ?? 0,
+    maxScopeDepth: depthMeta?.maxScopeDepth ?? 0,
+  };
+}
+
+/**
+ * Adapts Track 2A's low-level `NativeAxBridge` (`hoverAt`, `adjustDepth`,
+ * `extractContext`) to `PointChatController`'s `PointNativeBridge` contract.
+ */
+export function adaptNativeAxBridge(
+  axBridge: NativeAxBridge,
+  options: {
+    readonly available?: boolean;
+    readonly defaultExcludePid?: number;
+  } = {},
+): PointNativeBridge {
+  const tokenDepths = new Map<
+    string,
+    { readonly scopeDepth: number; readonly maxScopeDepth: number }
+  >();
+  const available = options.available ?? true;
+
+  const rememberDepth = (hit: NativePointHit): void => {
+    if (!hit.token) return;
+    if (tokenDepths.size >= MAX_CACHED_TOKEN_DEPTHS) {
+      const oldest = tokenDepths.keys().next().value;
+      if (oldest !== undefined) tokenDepths.delete(oldest);
+    }
+    tokenDepths.set(hit.token, {
+      scopeDepth: hit.scopeDepth,
+      maxScopeDepth: hit.maxScopeDepth,
+    });
+  };
+
+  const excludePidsFor = (override?: number): readonly number[] => {
+    const pid = override ?? options.defaultExcludePid;
+    return typeof pid === "number" && Number.isFinite(pid) && pid > 0
+      ? [pid]
+      : [];
+  };
+
+  return {
+    isAvailable: () => available,
+    warmup: () => axBridge.warmup(),
+    hitTest: async (x, y, opts) => {
+      const res = await axBridge.hoverAt({
+        x,
+        y,
+        excludePids: excludePidsFor(opts?.excludePid),
+      });
+      if (!res) return null;
+      const mapped = mapHoverToHit(res);
+      rememberDepth(mapped);
+      return mapped;
+    },
+    adjustScope: async (token, delta) => {
+      const res = await axBridge.adjustDepth({ token, delta });
+      if (!res) return null;
+      const mapped = mapHoverToHit(res);
+      rememberDepth(mapped);
+      return mapped;
+    },
+    inspect: async (input) => {
+      const res = await axBridge.extractContext({
+        ...(input.token ? { token: input.token } : {}),
+        x: input.x ?? 0,
+        y: input.y ?? 0,
+        excludePids: excludePidsFor(input.excludePid),
+      });
+      if (!res) return null;
+      const depthMeta = input.token ? tokenDepths.get(input.token) : undefined;
+      return mapContextToInspect(res, input.token, depthMeta);
+    },
+    windowAt: async (x, y, opts) => {
+      const res = await axBridge.hoverAt({
+        x,
+        y,
+        excludePids: excludePidsFor(opts?.excludePid),
+      });
+      return res ? mapHoverToHit(res) : null;
+    },
+    dispose: () => {
+      tokenDepths.clear();
+      axBridge.dispose();
+    },
+  };
 }
 
 export function createNoopPointNativeBridge(): PointNativeBridge {
   return {
     isAvailable: () => false,
+    warmup: async () => undefined,
     hitTest: async () => null,
     adjustScope: async () => null,
     inspect: async () => null,
@@ -103,54 +417,132 @@ function isPointNativeBridge(value: unknown): value is PointNativeBridge {
   );
 }
 
+function isNativeAxBridge(value: unknown): value is NativeAxBridge {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.hoverAt === "function" &&
+    typeof candidate.adjustDepth === "function" &&
+    typeof candidate.extractContext === "function"
+  );
+}
+
 /**
- * Loads `./native-ax.js` dynamically when present (after Wave 3 integrates
- * Track 2A) and falls back to a safe no-op bridge when absent or unsupported.
- * Uses a runtime-assembled specifier so standalone Track 2B bundling succeeds
- * without `native-ax.ts` existing yet.
+ * Statically constructs the cross-platform Point & Chat native accessibility
+ * bridge with zero dynamic-import runtime hazard under esbuild.
+ */
+export function createWiredPointNativeBridge(
+  options: PointNativeBridgeLoadOptions = {},
+): PointNativeBridge {
+  const platform = options.platform ?? process.platform;
+  const helperBinaryPath =
+    platform === "darwin"
+      ? resolveMacPointHelperBinary({
+          helperBinaryPath: options.helperBinaryPath,
+          resourcesPath: options.resourcesPath,
+          here: options.here,
+          arch: options.arch,
+          cacheDir: options.cacheDir,
+        })
+      : (options.helperBinaryPath ?? null);
+
+  if (platform === "darwin" && !helperBinaryPath) {
+    options.log?.warn("point_chat.mac_helper_not_found", {
+      resourcesPath: options.resourcesPath ?? null,
+    });
+    return createNoopPointNativeBridge();
+  }
+
+  const bridgeLog = options.log
+    ? {
+        info: (...args: unknown[]) => {
+          const [msg, fields] = args;
+          options.log?.info(
+            typeof msg === "string" && msg ? msg : "point_chat.native_ax",
+            fields && typeof fields === "object"
+              ? (fields as Record<string, unknown>)
+              : undefined,
+          );
+        },
+        warn: (...args: unknown[]) => {
+          const [msg, fields] = args;
+          options.log?.warn(
+            typeof msg === "string" && msg ? msg : "point_chat.native_ax",
+            fields && typeof fields === "object"
+              ? (fields as Record<string, unknown>)
+              : undefined,
+          );
+        },
+      }
+    : undefined;
+
+  const axBridge = createNativeAxBridge({
+    platform,
+    helperBinaryPath,
+    ...(bridgeLog ? { log: bridgeLog } : {}),
+    ...(options.dipToPhysicalPoint
+      ? { dipToPhysicalPoint: options.dipToPhysicalPoint }
+      : {}),
+    ...(options.physicalToDipRect
+      ? { physicalToDipRect: options.physicalToDipRect }
+      : {}),
+  });
+  return adaptNativeAxBridge(axBridge, {
+    available: true,
+    defaultExcludePid: options.excludePid ?? process.pid,
+  });
+}
+
+/**
+ * Loads the Point & Chat native accessibility bridge. Uses the statically
+ * bundled `./native-ax.ts` adapter by default, and still supports an explicit
+ * `moduleLoader` override for isolated unit tests.
  */
 export async function loadPointNativeBridge(
   options: PointNativeBridgeLoadOptions = {},
 ): Promise<PointNativeBridge> {
-  const specifier = ["./native-ax", ".js"].join("");
-  const loader =
-    options.moduleLoader ?? ((spec: string): Promise<unknown> => import(spec));
-  try {
-    const loaded = (await loader(specifier)) as Record<string, unknown> | null;
-    if (!loaded || typeof loaded !== "object") {
-      return createNoopPointNativeBridge();
-    }
-    const factory =
-      typeof loaded.createPointNativeBridge === "function"
-        ? (loaded.createPointNativeBridge as (
-            opts?: PointNativeBridgeLoadOptions,
-          ) => unknown)
-        : typeof loaded.default === "function"
-          ? (loaded.default as (
+  if (options.moduleLoader) {
+    try {
+      const loaded = (await options.moduleLoader("./native-ax.js")) as Record<
+        string,
+        unknown
+      > | null;
+      if (!loaded || typeof loaded !== "object") {
+        return createNoopPointNativeBridge();
+      }
+      const factory =
+        typeof loaded.createPointNativeBridge === "function"
+          ? (loaded.createPointNativeBridge as (
               opts?: PointNativeBridgeLoadOptions,
             ) => unknown)
-          : undefined;
-    if (factory) {
-      const created = await Promise.resolve(factory(options));
-      if (isPointNativeBridge(created)) return created;
+          : typeof loaded.default === "function"
+            ? (loaded.default as (
+                opts?: PointNativeBridgeLoadOptions,
+              ) => unknown)
+            : undefined;
+      if (factory) {
+        const created = await Promise.resolve(factory(options));
+        if (isPointNativeBridge(created)) return created;
+        if (isNativeAxBridge(created)) {
+          return adaptNativeAxBridge(created, {
+            available: true,
+            defaultExcludePid: options.excludePid ?? process.pid,
+          });
+        }
+      }
+      if (isPointNativeBridge(loaded.default)) {
+        return loaded.default;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") {
+        options.log?.warn("point_chat.native_bridge_unavailable", {
+          error: String(error),
+        });
+      }
     }
-    if (typeof loaded.PointNativeAxBridge === "function") {
-      const Ctor = loaded.PointNativeAxBridge as new (
-        opts?: PointNativeBridgeLoadOptions,
-      ) => unknown;
-      const instance = new Ctor(options);
-      if (isPointNativeBridge(instance)) return instance;
-    }
-    if (isPointNativeBridge(loaded.default)) {
-      return loaded.default;
-    }
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== "ERR_MODULE_NOT_FOUND" && code !== "MODULE_NOT_FOUND") {
-      options.log?.warn("point_chat.native_bridge_unavailable", {
-        error: String(error),
-      });
-    }
+    return createNoopPointNativeBridge();
   }
-  return createNoopPointNativeBridge();
+
+  return createWiredPointNativeBridge(options);
 }

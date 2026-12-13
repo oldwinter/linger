@@ -10,9 +10,9 @@ import type {
 } from "../../shared/point-chat.js";
 
 export const POINT_CHAT_CARD_COMPACT_WIDTH = 424;
-export const POINT_CHAT_CARD_COMPACT_MIN_HEIGHT = 116;
+export const POINT_CHAT_CARD_COMPACT_MIN_HEIGHT = 112;
 export const POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT = 148;
-export const POINT_CHAT_CARD_COMPACT_MAX_HEIGHT = 180;
+export const POINT_CHAT_CARD_COMPACT_MAX_HEIGHT = 440;
 
 export const POINT_CHAT_CARD_EXPANDED_WIDTH = 448;
 export const POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT = 240;
@@ -112,7 +112,10 @@ export function clampCardContentSize(
       ? POINT_CHAT_CARD_EXPANDED_MAX_HEIGHT
       : POINT_CHAT_CARD_COMPACT_MAX_HEIGHT;
   const maxAllowedWidth = Math.max(240, Math.floor(workArea.width - 24));
-  const maxAllowedHeight = Math.max(minHeight, Math.floor(workArea.height - 24));
+  const maxAllowedHeight = Math.max(
+    minHeight,
+    Math.floor(workArea.height - 24),
+  );
   const rawWidth =
     requested.width !== undefined && Number.isFinite(requested.width)
       ? Math.round(requested.width)
@@ -124,7 +127,10 @@ export function clampCardContentSize(
       : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT;
   return {
     width: Math.min(maxAllowedWidth, Math.max(320, rawWidth)),
-    height: Math.min(maxAllowedHeight, Math.min(maxHeight, Math.max(minHeight, rawHeight))),
+    height: Math.min(
+      maxAllowedHeight,
+      Math.min(maxHeight, Math.max(minHeight, rawHeight)),
+    ),
   };
 }
 
@@ -134,10 +140,15 @@ function clampRectToWorkArea(
   margin: number,
 ): PointChatBounds {
   const width = Math.min(Math.max(1, Math.round(rect.width)), workArea.width);
-  const height = Math.min(Math.max(1, Math.round(rect.height)), workArea.height);
-  const minX = workArea.x + Math.min(margin, Math.max(0, workArea.width - width));
+  const height = Math.min(
+    Math.max(1, Math.round(rect.height)),
+    workArea.height,
+  );
+  const minX =
+    workArea.x + Math.min(margin, Math.max(0, workArea.width - width));
   const maxX = workArea.x + Math.max(0, workArea.width - width - margin);
-  const minY = workArea.y + Math.min(margin, Math.max(0, workArea.height - height));
+  const minY =
+    workArea.y + Math.min(margin, Math.max(0, workArea.height - height));
   const maxY = workArea.y + Math.max(0, workArea.height - height - margin);
   const safeMaxX = Math.max(minX, maxX);
   const safeMaxY = Math.max(minY, maxY);
@@ -356,7 +367,10 @@ export function computeMorphedCardBounds(input: {
   readonly stage: "composer" | "chat";
   readonly workArea: PointChatBounds;
   readonly shadowInset?: number;
-}): { readonly bounds: PointChatBounds; readonly visibleBounds: PointChatBounds } {
+}): {
+  readonly bounds: PointChatBounds;
+  readonly visibleBounds: PointChatBounds;
+} {
   const inset = Math.max(0, Math.round(input.shadowInset ?? 0));
   const currentVisible = shrinkFromShadow(input.currentBounds, inset);
   const sized = clampCardContentSize(
@@ -378,9 +392,7 @@ export function computeMorphedCardBounds(input: {
       nextY = currentVisible.y;
       break;
     case "above":
-      nextY = Math.round(
-        currentVisible.y + currentVisible.height - nextHeight,
-      );
+      nextY = Math.round(currentVisible.y + currentVisible.height - nextHeight);
       break;
     case "right":
       nextX = currentVisible.x;
@@ -396,9 +408,7 @@ export function computeMorphedCardBounds(input: {
       break;
     case "inside-bottom-right":
       nextX = Math.round(currentVisible.x + currentVisible.width - nextWidth);
-      nextY = Math.round(
-        currentVisible.y + currentVisible.height - nextHeight,
-      );
+      nextY = Math.round(currentVisible.y + currentVisible.height - nextHeight);
       break;
   }
 

@@ -77,7 +77,12 @@ export type HudIslandConfig = z.infer<typeof hudIslandConfig>;
 
 const pointChatConfig = z.object({
   enabled: z.boolean().default(true),
-  shortcut: z.string().trim().min(1).max(64).default(DEFAULT_POINT_CHAT_ACCELERATOR),
+  shortcut: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(DEFAULT_POINT_CHAT_ACCELERATOR),
   includeScreenshot: z.boolean().default(true),
   includeSurroundingContext: z.boolean().default(true),
   defaultAgentActorId: z.string().trim().min(1).max(128).default("another-me"),

@@ -347,35 +347,38 @@ export function desktopShortcuts(): DesktopShortcutsApi | undefined {
 
 export interface DesktopPointChatSettings {
   readonly enabled: boolean;
-  readonly accelerator: string;
-  readonly defaultAccelerator: string;
-  readonly registered: boolean;
-  readonly conflict: boolean;
-  readonly includeScreenshotByDefault: boolean;
-  readonly includeSurroundingByDefault: boolean;
-  readonly defaultAgentActorId: string | null;
-  readonly registrationError?: string | null;
+  readonly shortcut: string;
+  readonly includeScreenshot: boolean;
+  readonly includeSurroundingContext: boolean;
+  readonly defaultAgentActorId: string;
+}
+
+export interface DesktopPointChatSettingsState {
+  readonly settings: DesktopPointChatSettings;
+  readonly shortcutRegistered: boolean;
+  readonly shortcutError?: string;
+  readonly coreModuleSuspended: boolean;
 }
 
 export interface DesktopPointChatSettingsPatch {
   readonly enabled?: boolean;
-  readonly accelerator?: string | null;
-  readonly includeScreenshotByDefault?: boolean;
-  readonly includeSurroundingByDefault?: boolean;
-  readonly defaultAgentActorId?: string | null;
+  readonly shortcut?: string;
+  readonly includeScreenshot?: boolean;
+  readonly includeSurroundingContext?: boolean;
+  readonly defaultAgentActorId?: string;
 }
 
 export interface DesktopPointChatApi {
-  getSettings(): Promise<DesktopPointChatSettings>;
+  getSettings(): Promise<DesktopPointChatSettingsState>;
   updateSettings(
     patch: DesktopPointChatSettingsPatch,
-  ): Promise<DesktopPointChatSettings>;
+  ): Promise<DesktopPointChatSettingsState>;
   startSession?(): Promise<void | {
     readonly ok: boolean;
     readonly error?: string;
   }>;
   onSettingsChanged?(
-    callback: (settings: DesktopPointChatSettings) => void,
+    callback: (state: DesktopPointChatSettingsState) => void,
   ): () => void;
 }
 

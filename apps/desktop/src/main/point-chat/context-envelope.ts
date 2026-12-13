@@ -341,9 +341,7 @@ function escapeCommentSequences(json: string): string {
   // Neutralize both HTML comment close (`-->`) and open (`<!--`) sequences
   // using valid JSON Unicode escapes so JSON.parse restores exact characters
   // while outer HTML comment boundaries can never be broken.
-  return json
-    .replaceAll("-->", "--\\u003E")
-    .replaceAll("<!--", "\\u003C!--");
+  return json.replaceAll("-->", "--\\u003E").replaceAll("<!--", "\\u003C!--");
 }
 
 function formatEnvelopeString(envelope: PointChatEnvelopeV1): string {
@@ -351,7 +349,9 @@ function formatEnvelopeString(envelope: PointChatEnvelopeV1): string {
   return `${POINT_CHAT_CONTEXT_PREFIX}${safeJson}${POINT_CHAT_CONTEXT_SUFFIX}`;
 }
 
-function enforceEnvelopeFields(envelope: PointChatEnvelopeV1): PointChatEnvelopeV1 {
+function enforceEnvelopeFields(
+  envelope: PointChatEnvelopeV1,
+): PointChatEnvelopeV1 {
   const sanitized = sanitizePointChatCapture({
     mode: envelope.mode,
     appName: envelope.app,
@@ -390,9 +390,7 @@ function enforceEnvelopeFields(envelope: PointChatEnvelopeV1): PointChatEnvelope
  * be <= 4096 UTF-8 bytes with all secrets scrubbed, fence tags neutralized,
  * and `-->` sequences escaped as `--\u003E`.
  */
-export function serializePointChatEnvelope(
-  input: PointChatEnvelopeV1,
-): string {
+export function serializePointChatEnvelope(input: PointChatEnvelopeV1): string {
   let current = enforceEnvelopeFields(input);
   let serialized = formatEnvelopeString(current);
   if (Buffer.byteLength(serialized, "utf8") <= POINT_CHAT_MAX_ENVELOPE_BYTES) {
@@ -400,7 +398,13 @@ export function serializePointChatEnvelope(
   }
 
   const trimField = (
-    key: "surrounding" | "text" | "browserUrl" | "windowTitle" | "label" | "app",
+    key:
+      | "surrounding"
+      | "text"
+      | "browserUrl"
+      | "windowTitle"
+      | "label"
+      | "app",
   ): void => {
     const value = current[key];
     if (!value) return;
@@ -410,7 +414,8 @@ export function serializePointChatEnvelope(
       formatEnvelopeString(withoutField as unknown as PointChatEnvelopeV1),
       "utf8",
     );
-    const available = POINT_CHAT_MAX_ENVELOPE_BYTES - baseBytes - key.length - 8;
+    const available =
+      POINT_CHAT_MAX_ENVELOPE_BYTES - baseBytes - key.length - 8;
     if (available <= 4) {
       if (key === "app") {
         current = { ...current, app: truncateUtf8Bytes(value, 32) || "App" };
@@ -454,7 +459,9 @@ export function serializePointChatEnvelope(
     "label",
     "app",
   ] as const) {
-    if (Buffer.byteLength(serialized, "utf8") <= POINT_CHAT_MAX_ENVELOPE_BYTES) {
+    if (
+      Buffer.byteLength(serialized, "utf8") <= POINT_CHAT_MAX_ENVELOPE_BYTES
+    ) {
       break;
     }
     trimField(field);
@@ -614,6 +621,45 @@ export function buildTargetCaptureRecord(params: {
   };
 }
 
+export function projectCaptureForCardState(params: {
+  readonly capture: PointChatTargetCapture | null;
+  readonly isTextOnly: boolean;
+  readonly includeScreenshot: boolean;
+  readonly screenshot?: {
+    readonly dataUrl: string;
+    readonly byteLength: number;
+  } | null;
+}): PointChatTargetCapture | null {
+  const capture = params.capture;
+  if (!capture) return null;
+  if (params.isTextOnly) {
+    return {
+      ...capture,
+      screenshotDataUrl: undefined,
+      screenshotByteLength: undefined,
+      screenshotUnavailableReason: "text_only_model",
+    };
+  }
+  if (!params.includeScreenshot) {
+    return {
+      ...capture,
+      screenshotUnavailableReason:
+        capture.isSecure && capture.mode !== "region"
+          ? "secure_field"
+          : "disabled_by_user",
+    };
+  }
+  if (params.screenshot) {
+    return {
+      ...capture,
+      screenshotDataUrl: params.screenshot.dataUrl,
+      screenshotByteLength: params.screenshot.byteLength,
+      screenshotUnavailableReason: undefined,
+    };
+  }
+  return capture;
+}
+
 export function buildOptimisticTurnMessage(params: {
   readonly id: string;
   readonly createdAt: string;
@@ -633,11 +679,19 @@ export function buildOptimisticTurnMessage(params: {
           captureSummary: {
             mode: cap.mode,
             appName: cap.appName,
-            ...(cap.appIconDataUrl ? { appIconDataUrl: cap.appIconDataUrl } : {}),
+            ...(cap.appIconDataUrl
+              ? { appIconDataUrl: cap.appIconDataUrl }
+              : {}),
             label: cap.label,
             ...(cap.windowTitle ? { windowTitle: cap.windowTitle } : {}),
             ...(cap.browserUrl ? { browserUrl: cap.browserUrl } : {}),
             ...(cap.role ? { role: cap.role } : {}),
+            ...(!cap.isSecure && (cap.selectedText || cap.text)
+              ? { text: cap.selectedText || cap.text }
+              : {}),
+            ...(!cap.isSecure && cap.surrounding
+              ? { surrounding: cap.surrounding }
+              : {}),
             ...(cap.isSecure ? { isSecure: true } : {}),
             ...(params.screenshotDataUrl
               ? {

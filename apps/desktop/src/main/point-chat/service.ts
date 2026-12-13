@@ -154,17 +154,18 @@ const ACTIVITY_KIND_MAP: Readonly<Record<string, PointChatActivityKind>> = {
   interaction: "response",
 };
 
-const ACTIVITY_DEFAULT_LABELS: Readonly<Record<PointChatActivityKind, string>> = {
-  thinking: "Thinking\u2026",
-  read: "Reading\u2026",
-  search: "Searching\u2026",
-  browse: "Browsing\u2026",
-  command: "Running command\u2026",
-  file_change: "Editing files\u2026",
-  image: "Inspecting image\u2026",
-  delegation: "Delegating\u2026",
-  response: "Writing response\u2026",
-};
+const ACTIVITY_DEFAULT_LABELS: Readonly<Record<PointChatActivityKind, string>> =
+  {
+    thinking: "Thinking\u2026",
+    read: "Reading\u2026",
+    search: "Searching\u2026",
+    browse: "Browsing\u2026",
+    command: "Running command\u2026",
+    file_change: "Editing files\u2026",
+    image: "Inspecting image\u2026",
+    delegation: "Delegating\u2026",
+    response: "Writing response\u2026",
+  };
 
 export function mapRuntimeActivityKind(rawKind: string): PointChatActivityKind {
   return ACTIVITY_KIND_MAP[rawKind] ?? "thinking";
@@ -328,7 +329,9 @@ function resolveAgentOption(
     actorId: agent.actor.id,
     displayName: agent.actor.display_name || "Another Me",
     ...(agent.avatar_key ? { avatarKey: agent.avatar_key } : {}),
-    isAnotherMe: Boolean(anotherMeActorId && agent.actor.id === anotherMeActorId),
+    isAnotherMe: Boolean(
+      anotherMeActorId && agent.actor.id === anotherMeActorId,
+    ),
     ...(modelId ? { modelId } : {}),
     modelLabel,
     isLocal,
@@ -441,7 +444,9 @@ export class PointChatService {
     });
   }
 
-  async resolveAgents(options: { readonly forceRefresh?: boolean } = {}): Promise<PointChatAgentsContext> {
+  async resolveAgents(
+    options: { readonly forceRefresh?: boolean } = {},
+  ): Promise<PointChatAgentsContext> {
     const airgapEnabled = this.#isAirgapEnabled();
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
@@ -582,10 +587,12 @@ export class PointChatService {
     }
   }
 
-  async resolveParentRoomId(
-    actorId: string,
-  ): Promise<
-    | { readonly ok: true; readonly roomId: string; readonly resolvedActorId: string }
+  async resolveParentRoomId(actorId: string): Promise<
+    | {
+        readonly ok: true;
+        readonly roomId: string;
+        readonly resolvedActorId: string;
+      }
     | { readonly ok: false; readonly code: string; readonly error: string }
   > {
     const authResult = await this.#resolveAuth();
@@ -723,7 +730,11 @@ export class PointChatService {
   }): Promise<PointChatStartTurnResult> {
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
-      return { ok: false, code: "EMPTY_PROMPT", error: "Enter a question first." };
+      return {
+        ok: false,
+        code: "EMPTY_PROMPT",
+        error: "Enter a question first.",
+      };
     }
     const agentsContext = await this.resolveAgents();
     if (!agentsContext.connected || !agentsContext.signedIn) {
@@ -735,8 +746,8 @@ export class PointChatService {
     }
     const selectedAgent =
       input.actorId === "another-me"
-        ? agentsContext.agents.find((a) => a.isAnotherMe) ??
-          agentsContext.agents[0]
+        ? (agentsContext.agents.find((a) => a.isAnotherMe) ??
+          agentsContext.agents[0])
         : agentsContext.agents.find((a) => a.actorId === input.actorId);
     if (agentsContext.airgapEnabled && selectedAgent?.blockedByAirgap) {
       return {
@@ -763,7 +774,9 @@ export class PointChatService {
       const createBody: SideChatCreateRequest = {
         ephemeral: true,
         target_agent_actor_id: parentResult.resolvedActorId,
-        ...(input.title?.trim() ? { title: input.title.trim().slice(0, 120) } : {}),
+        ...(input.title?.trim()
+          ? { title: input.title.trim().slice(0, 120) }
+          : {}),
       };
       const createRes = await this.#request(
         auth,
@@ -796,7 +809,10 @@ export class PointChatService {
       const attachmentUploadIds: string[] = [];
       let screenshotAttached = false;
       if (input.attachment && selectedAgent?.supportsVision !== false) {
-        const uploaded = await this.uploadAttachment(created.id, input.attachment);
+        const uploaded = await this.uploadAttachment(
+          created.id,
+          input.attachment,
+        );
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
@@ -855,7 +871,11 @@ export class PointChatService {
   }): Promise<PointChatSendFollowUpResult> {
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
-      return { ok: false, code: "EMPTY_PROMPT", error: "Enter a message first." };
+      return {
+        ok: false,
+        code: "EMPTY_PROMPT",
+        error: "Enter a message first.",
+      };
     }
     const agentsContext = await this.resolveAgents();
     const selectedAgent = agentsContext.agents.find(
@@ -1011,7 +1031,10 @@ export class PointChatService {
       this.#options.log?.warn("point_chat.promote_failed", {
         error: String(error),
       });
-      return { ok: false, error: "Could not open conversation in main window." };
+      return {
+        ok: false,
+        error: "Could not open conversation in main window.",
+      };
     }
   }
 
@@ -1023,7 +1046,10 @@ export class PointChatService {
     | { readonly ok: false; readonly error: string }
   > {
     const audioWavBase64 = input.audioWavBase64.trim();
-    if (audioWavBase64.length < 44 || audioWavBase64.length > MAX_WAV_BASE64_CHARS) {
+    if (
+      audioWavBase64.length < 44 ||
+      audioWavBase64.length > MAX_WAV_BASE64_CHARS
+    ) {
       return { ok: false, error: "Invalid audio recording payload." };
     }
     const authResult = await this.#resolveAuth();
@@ -1061,7 +1087,10 @@ export class PointChatService {
       this.#options.log?.warn("point_chat.transcribe_failed", {
         error: String(error),
       });
-      return { ok: false, error: "Voice transcription service is unavailable." };
+      return {
+        ok: false,
+        error: "Voice transcription service is unavailable.",
+      };
     }
   }
 
@@ -1093,7 +1122,8 @@ export class PointChatService {
     }
 
     let activeRun: PointChatActiveRunInfo | null = null;
-    let error: { readonly code: string; readonly message: string } | null = null;
+    let error: { readonly code: string; readonly message: string } | null =
+      null;
 
     if (statusesRes.ok) {
       const list = (await statusesRes.json()) as Partial<RoomRunStatusList>;
@@ -1132,7 +1162,9 @@ export class PointChatService {
           error = {
             code: failed.failure.code || "RUN_FAILED",
             message:
-              failed.failure.detail || failed.failure.code || "Agent run failed.",
+              failed.failure.detail ||
+              failed.failure.code ||
+              "Agent run failed.",
           };
         }
       }
@@ -1287,7 +1319,10 @@ export class PointChatService {
         try {
           const url = new URL("/v0/events", authResult.auth.serverUrl);
           url.searchParams.append("room", `${sideChatId}:${String(roomSeq)}`);
-          if (this.#isAirgapEnabled() && !isAirgapPermittedUrl(url.toString())) {
+          if (
+            this.#isAirgapEnabled() &&
+            !isAirgapPermittedUrl(url.toString())
+          ) {
             sseConnected = false;
             return;
           }
@@ -1320,7 +1355,13 @@ export class PointChatService {
             if (parsedSeq !== undefined && parsedSeq > roomSeq) {
               roomSeq = parsedSeq;
             }
-            if (shouldRefreshForSseEvent(sseEvent.event, sseEvent.data, sideChatId)) {
+            if (
+              shouldRefreshForSseEvent(
+                sseEvent.event,
+                sseEvent.data,
+                sideChatId,
+              )
+            ) {
               void runRefresh();
             }
           }
@@ -1385,7 +1426,10 @@ function shouldRefreshForSseEvent(
       room_ids?: unknown;
     };
     if (parsed.room_id === sideChatId) return true;
-    if (Array.isArray(parsed.room_ids) && parsed.room_ids.includes(sideChatId)) {
+    if (
+      Array.isArray(parsed.room_ids) &&
+      parsed.room_ids.includes(sideChatId)
+    ) {
       return true;
     }
     if (

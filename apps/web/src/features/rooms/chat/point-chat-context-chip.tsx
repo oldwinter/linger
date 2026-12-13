@@ -17,8 +17,8 @@ export const POINT_CHAT_ENVELOPE_SUFFIX = " -->";
 export interface PointChatEnvelopeBounds {
   readonly x: number;
   readonly y: number;
-  readonly width: number;
-  readonly height: number;
+  readonly w: number;
+  readonly h: number;
 }
 
 export interface PointChatEnvelopeV1 {
@@ -52,22 +52,27 @@ function asOptionalBounds(value: unknown): PointChatEnvelopeBounds | undefined {
     return undefined;
   }
   const rec = value as Record<string, unknown>;
+  const w =
+    typeof rec.w === "number" && Number.isFinite(rec.w)
+      ? rec.w
+      : typeof rec.width === "number" && Number.isFinite(rec.width)
+        ? rec.width
+        : undefined;
+  const h =
+    typeof rec.h === "number" && Number.isFinite(rec.h)
+      ? rec.h
+      : typeof rec.height === "number" && Number.isFinite(rec.height)
+        ? rec.height
+        : undefined;
   if (
     typeof rec.x === "number" &&
     Number.isFinite(rec.x) &&
     typeof rec.y === "number" &&
     Number.isFinite(rec.y) &&
-    typeof rec.width === "number" &&
-    Number.isFinite(rec.width) &&
-    typeof rec.height === "number" &&
-    Number.isFinite(rec.height)
+    w !== undefined &&
+    h !== undefined
   ) {
-    return {
-      x: rec.x,
-      y: rec.y,
-      width: rec.width,
-      height: rec.height,
-    };
+    return { x: rec.x, y: rec.y, w, h };
   }
   return undefined;
 }
@@ -226,7 +231,7 @@ export function PointChatContextChip({ context }: PointChatContextChipProps) {
       {open ? (
         <div
           aria-label={t(m.popoverTitle)}
-          className="mt-1.5 w-80 max-w-[min(22rem,calc(100vw-3rem))] rounded-xl border border-border bg-popover p-3 text-left text-xs text-popover-foreground shadow-lg"
+          className="mt-1.5 w-96 max-w-[min(24rem,calc(100vw-3rem))] rounded-xl border border-border bg-popover p-3 text-left text-xs text-popover-foreground shadow-lg"
           data-testid="point-chat-context-popover"
           id={panelId}
           role="region"
@@ -282,7 +287,7 @@ export function PointChatContextChip({ context }: PointChatContextChipProps) {
                 <dt className="text-[10px] font-medium text-muted-foreground">
                   {t(m.fieldUrl)}
                 </dt>
-                <dd className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">
+                <dd className="mt-0.5 break-words font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
                   {context.browserUrl}
                 </dd>
               </div>

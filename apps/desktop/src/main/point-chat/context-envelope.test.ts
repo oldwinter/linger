@@ -60,7 +60,8 @@ describe("point-chat context-envelope 4-layer privacy pipeline", () => {
         "https://alice:topsecret@app.example.com/oauth?code=oauth123&api_key=sk-1234567890abcdef&tab=logs#access_token=tok999",
       label: "Error log",
       text: `Authorization: Bearer super_secret_token_999\nkey=sk-proj-abcdefghijklmno\njwt=${fakeJwt}`,
-      surrounding: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----",
+      surrounding:
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----",
     });
 
     expect(sanitized.browserUrl).not.toContain("alice");
@@ -117,8 +118,12 @@ describe("point-chat context-envelope 4-layer privacy pipeline", () => {
       text: "T".repeat(3000),
       surrounding: "S".repeat(5000),
     });
-    expect(sanitized.label.length).toBeLessThanOrEqual(POINT_CHAT_MAX_LABEL_CHARS);
-    expect(sanitized.text!.length).toBeLessThanOrEqual(POINT_CHAT_MAX_TEXT_CHARS);
+    expect(sanitized.label.length).toBeLessThanOrEqual(
+      POINT_CHAT_MAX_LABEL_CHARS,
+    );
+    expect(sanitized.text!.length).toBeLessThanOrEqual(
+      POINT_CHAT_MAX_TEXT_CHARS,
+    );
     expect(sanitized.surrounding!.length).toBeLessThanOrEqual(
       POINT_CHAT_MAX_SURROUNDING_CHARS,
     );
@@ -179,7 +184,9 @@ describe("point-chat context-envelope 4-layer privacy pipeline", () => {
       prompt: "Plain user prompt",
     });
     expect(
-      parsePointChatEnvelope(`${POINT_CHAT_CONTEXT_PREFIX}{not-json}${POINT_CHAT_CONTEXT_SUFFIX}\nhi`),
+      parsePointChatEnvelope(
+        `${POINT_CHAT_CONTEXT_PREFIX}{not-json}${POINT_CHAT_CONTEXT_SUFFIX}\nhi`,
+      ),
     ).toEqual({
       envelope: null,
       prompt: `${POINT_CHAT_CONTEXT_PREFIX}{not-json}${POINT_CHAT_CONTEXT_SUFFIX}\nhi`,
@@ -189,8 +196,8 @@ describe("point-chat context-envelope 4-layer privacy pipeline", () => {
         `${POINT_CHAT_CONTEXT_PREFIX}{"v":1,"untrustedScreenContext":false,"mode":"element","app":"X"}${POINT_CHAT_CONTEXT_SUFFIX}\nhi`,
       ).envelope,
     ).toBeNull();
-    expect(sanitizeBrowserUrl("https://user:pw@example.com/a?token=xyz").value).toBe(
-      "https://example.com/a",
-    );
+    expect(
+      sanitizeBrowserUrl("https://user:pw@example.com/a?token=xyz").value,
+    ).toBe("https://example.com/a");
   });
 });

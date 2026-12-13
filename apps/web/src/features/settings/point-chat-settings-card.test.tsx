@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   DesktopPointChatSettings,
   DesktopPointChatSettingsPatch,
+  DesktopPointChatSettingsState,
 } from "@/app/desktop-shell";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -19,41 +20,46 @@ afterEach(() => {
 });
 
 function createMockPointChatBridge(
-  initial: Partial<DesktopPointChatSettings> = {},
+  initial: Partial<Omit<DesktopPointChatSettingsState, "settings">> & {
+    readonly settings?: Partial<DesktopPointChatSettings>;
+  } = {},
 ) {
-  let current: DesktopPointChatSettings = {
-    enabled: true,
-    accelerator: DEFAULT_POINT_CHAT_ACCELERATOR,
-    defaultAccelerator: DEFAULT_POINT_CHAT_ACCELERATOR,
-    registered: true,
-    conflict: false,
-    includeScreenshotByDefault: true,
-    includeSurroundingByDefault: true,
-    defaultAgentActorId: null,
-    ...initial,
+  let current: DesktopPointChatSettingsState = {
+    settings: {
+      enabled: true,
+      shortcut: DEFAULT_POINT_CHAT_ACCELERATOR,
+      includeScreenshot: true,
+      includeSurroundingContext: true,
+      defaultAgentActorId: "another-me",
+      ...initial.settings,
+    },
+    shortcutRegistered: initial.shortcutRegistered ?? true,
+    ...(initial.shortcutError ? { shortcutError: initial.shortcutError } : {}),
+    coreModuleSuspended: initial.coreModuleSuspended ?? false,
   };
   const getSettings = vi.fn(async () => current);
   const updateSettings = vi.fn(async (patch: DesktopPointChatSettingsPatch) => {
     current = {
       ...current,
-      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-      ...(patch.accelerator !== undefined
-        ? { accelerator: patch.accelerator ?? current.defaultAccelerator }
-        : {}),
-      ...(patch.includeScreenshotByDefault !== undefined
-        ? { includeScreenshotByDefault: patch.includeScreenshotByDefault }
-        : {}),
-      ...(patch.includeSurroundingByDefault !== undefined
-        ? { includeSurroundingByDefault: patch.includeSurroundingByDefault }
-        : {}),
-      ...(patch.defaultAgentActorId !== undefined
-        ? { defaultAgentActorId: patch.defaultAgentActorId }
-        : {}),
-      conflict: false,
+      settings: {
+        ...current.settings,
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        ...(patch.shortcut !== undefined ? { shortcut: patch.shortcut } : {}),
+        ...(patch.includeScreenshot !== undefined
+          ? { includeScreenshot: patch.includeScreenshot }
+          : {}),
+        ...(patch.includeSurroundingContext !== undefined
+          ? { includeSurroundingContext: patch.includeSurroundingContext }
+          : {}),
+        ...(patch.defaultAgentActorId !== undefined
+          ? { defaultAgentActorId: patch.defaultAgentActorId }
+          : {}),
+      },
+      shortcutRegistered: true,
     };
     return current;
   });
-  const startSession = vi.fn(async () => undefined);
+  const startSession = vi.fn(async () => ({ ok: true as const }));
   return { getSettings, updateSettings, startSession };
 }
 
@@ -70,7 +76,7 @@ describe("PointChatSettingsCard", () => {
   });
 
   it("renders toggles, hotkey recorder, default agent selector, try button, and macOS permissions strip", async () => {
-    const bridge = createMockPointChatBridge({ conflict: true });
+    const bridge = createMockPointChatBridge({ shortcutRegistered: false });
     const permAct = vi.fn(async () => undefined);
     const permGetOverview = vi.fn(async () => ({
       signing: { mode: "developer-id" as const, stableIdentity: true },
@@ -125,7 +131,7 @@ describe("PointChatSettingsCard", () => {
     fireEvent.click(shotSwitch);
     await waitFor(() =>
       expect(bridge.updateSettings).toHaveBeenCalledWith({
-        includeScreenshotByDefault: false,
+        includeScreenshot: false,
       }),
     );
 
@@ -136,7 +142,7 @@ describe("PointChatSettingsCard", () => {
     fireEvent.click(ctxSwitch);
     await waitFor(() =>
       expect(bridge.updateSettings).toHaveBeenCalledWith({
-        includeSurroundingByDefault: false,
+        includeSurroundingContext: false,
       }),
     );
 
@@ -150,7 +156,7 @@ describe("PointChatSettingsCard", () => {
     });
     await waitFor(() =>
       expect(bridge.updateSettings).toHaveBeenCalledWith({
-        accelerator: "CommandOrControl+Alt+P",
+        shortcut: "CommandOrControl+Alt+P",
         enabled: true,
       }),
     );
@@ -159,7 +165,7 @@ describe("PointChatSettingsCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset default" }));
     await waitFor(() =>
       expect(bridge.updateSettings).toHaveBeenCalledWith({
-        accelerator: null,
+        shortcut: DEFAULT_POINT_CHAT_ACCELERATOR,
         enabled: true,
       }),
     );

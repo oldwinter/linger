@@ -649,18 +649,12 @@ function ConversationMessageRow({
   // outside it follows below.
   const reactionsOnBubble = bubbled;
 
-  // Keyed by position: an edited or streamed body updates in place instead
-  // of remounting its Markdown, and equal bodies never collide.
   const renderText = (block: MessageTextBlock, index: number) => {
     const { cleanBody, context } = pointChat.parsePointChatContext(block.body);
+    const sweep = entering && isAgent && !card && "message-text-sweep";
     return (
       <div
-        className={cn(
-          "message-row-body text-app-ink",
-          // A new Agent reply's words sweep in once its bubble has popped; a
-          // card and a person's own words only pop.
-          entering && isAgent && !card && "message-text-sweep",
-        )}
+        className={cn("message-row-body text-app-ink", sweep)}
         key={`text:${index}`}
       >
         {context ? <pointChat.PointChatContextChip context={context} /> : null}

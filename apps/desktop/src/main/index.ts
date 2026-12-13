@@ -1182,7 +1182,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
     }),
-    wirePointChat({ here, sessionCookie: webSessionCookie, permissions: desktopPermissions }),
+    wirePointChat({
+      here,
+      sessionCookie: webSessionCookie,
+      permissions: desktopPermissions,
+    }),
     pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),

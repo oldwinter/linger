@@ -241,6 +241,11 @@
         white-space: nowrap;
       }
 
+      .marquee-size-badge[data-inside="true"] {
+        right: 6px;
+        bottom: 6px;
+      }
+
       /* ── Floating Context Pill (above or inside highlight box) ── */
       .context-pill {
         position: fixed;
@@ -250,7 +255,7 @@
         display: inline-flex;
         align-items: center;
         gap: 7px;
-        max-width: min(460px, calc(100vw - 16px));
+        max-width: min(500px, calc(100vw - 16px));
         height: 28px;
         padding: 0 10px;
         border-radius: 9px;
@@ -709,6 +714,19 @@
       const extractDepthLabel = (payload) => {
         if (!payload) return "";
         if (
+          typeof payload.scopeDepth === "number" &&
+          typeof payload.maxScopeDepth === "number" &&
+          payload.maxScopeDepth > 0
+        ) {
+          return t("overlayDepthBadge", {
+            current: Math.min(
+              payload.maxScopeDepth + 1,
+              Math.max(1, payload.scopeDepth + 1),
+            ),
+            total: payload.maxScopeDepth + 1,
+          });
+        }
+        if (
           typeof payload.scopeIndex === "number" &&
           typeof payload.scopeCount === "number" &&
           payload.scopeCount > 1
@@ -856,10 +874,12 @@
         const pillW = contextPill.offsetWidth || 240;
         const pillH = contextPill.offsetHeight || 28;
         const vw = window.innerWidth || 1280;
-        const pillY = local.y < 40 ? local.y + 8 : local.y - pillH - 8;
+        const flippedInside = local.y < 40;
+        const pillY = flippedInside ? local.y + 8 : local.y - pillH - 8;
+        const desiredX = flippedInside ? local.x + 8 : local.x;
         const clampedX = Math.max(
           EDGE_MARGIN_PX,
-          Math.min(vw - pillW - EDGE_MARGIN_PX, local.x),
+          Math.min(vw - pillW - EDGE_MARGIN_PX, desiredX),
         );
         contextPill.style.transform = `translate3d(${Math.round(clampedX)}px, ${Math.round(Math.max(EDGE_MARGIN_PX, pillY))}px, 0)`;
       };
@@ -877,6 +897,9 @@
           width,
           height,
         });
+        const vh = window.innerHeight || 800;
+        marqueeSizeBadge.dataset.inside =
+          top + height + 30 > vh ? "true" : "false";
       };
 
       const renderStage = () => {
@@ -1091,13 +1114,14 @@
           width: 1,
           height: 1,
         };
-        api()?.commitElement?.({
-          token: hoveredPayload?.token || "",
+        const commitPayload = {
+          ...(hoveredPayload?.token ? { token: hoveredPayload.token } : {}),
           x: globalPt.x,
           y: globalPt.y,
           bounds,
           mode: hoveredPayload?.mode || "element",
-        });
+        };
+        api()?.commitElement?.(commitPayload);
       });
 
       stageEl.addEventListener("pointerleave", () => {
@@ -1139,6 +1163,19 @@
         }
       });
 
+      const boundsIntersectsDisplay = (bounds) => {
+        const db = overlayState.displayBounds;
+        if (!bounds || !db || !db.width || !db.height) return true;
+        const cx = bounds.x + bounds.width / 2;
+        const cy = bounds.y + bounds.height / 2;
+        return (
+          cx >= db.x &&
+          cx <= db.x + db.width &&
+          cy >= db.y &&
+          cy <= db.y + db.height
+        );
+      };
+
       const applyState = (next) => {
         if (!next || typeof next !== "object") return;
         const prevStage = overlayState.stage;
@@ -1150,6 +1187,11 @@
           if (overlayState.stage !== "picking") {
             hoveredPayload = null;
           }
+        } else if (overlayState.stage === "picking" && "hover" in next) {
+          hoveredPayload =
+            next.hover?.bounds && boundsIntersectsDisplay(next.hover.bounds)
+              ? next.hover
+              : null;
         }
         renderStage();
       };

@@ -426,15 +426,21 @@
 
       /* ── Inline Context Inspector Drawer ── */
       .context-inspector {
-        padding: 10px 12px;
+        padding: 9px 12px 10px;
         border-bottom: 1px solid var(--divider);
         background: var(--surface-soft);
-        max-height: 210px;
+        max-height: 256px;
         overflow-y: auto;
         display: flex;
         flex-direction: column;
-        gap: 8px;
+        gap: 7px;
         flex: none;
+      }
+
+      .inspector-meta-row {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
       }
 
       .inspector-notice {
@@ -499,7 +505,7 @@
 
       .inspector-thumb {
         max-width: 100%;
-        max-height: 112px;
+        max-height: 92px;
         border-radius: 7px;
         border: 1px solid var(--panel-border);
         object-fit: contain;
@@ -511,10 +517,10 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
+        gap: 6px;
         height: 44px;
         min-height: 44px;
-        padding: 0 8px 0 8px;
+        padding: 0 8px;
         border-bottom: 1px solid var(--divider);
         flex: none;
         -webkit-app-region: drag;
@@ -524,7 +530,7 @@
       .chat-header-right {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
         min-width: 0;
         -webkit-app-region: no-drag;
       }
@@ -538,19 +544,19 @@
       }
 
       .privacy-badge {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
+        display: inline-block;
         height: 20px;
+        line-height: 18px;
         padding: 0 7px;
         border-radius: 999px;
         font-size: 10.5px;
         font-weight: 550;
         white-space: nowrap;
-        max-width: 165px;
+        max-width: 156px;
         overflow: hidden;
         text-overflow: ellipsis;
         flex-shrink: 1;
+        min-width: 0;
       }
 
       .privacy-badge[data-tone="ok"] {
@@ -1035,7 +1041,7 @@
       }
 
       .agent-name-text {
-        max-width: 116px;
+        max-width: 102px;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -1185,7 +1191,9 @@
       }
 
       .send-btn:disabled {
-        opacity: 0.35;
+        background: var(--badge-bg);
+        color: var(--muted);
+        opacity: 1;
         cursor: default;
       }
 
@@ -1229,7 +1237,7 @@
       .popover {
         position: absolute;
         z-index: 40;
-        width: 256px;
+        width: 288px;
         max-height: 240px;
         overflow-y: auto;
         padding: 5px;
@@ -1237,8 +1245,8 @@
         background: var(--popover-bg);
         border: 1px solid var(--panel-border-strong);
         box-shadow: var(--popover-shadow);
-        backdrop-filter: blur(20px);
-        -webkit-backdrop-filter: blur(20px);
+        backdrop-filter: blur(22px);
+        -webkit-backdrop-filter: blur(22px);
       }
 
       .popover-agent {
@@ -1572,7 +1580,7 @@
       const COMPOSER_WIDTH = 424;
       const CHAT_WIDTH = 448;
       const MIN_COMPOSER_HEIGHT = 112;
-      const MAX_COMPOSER_HEIGHT = 420;
+      const MAX_COMPOSER_HEIGHT = 440;
       const CHAT_HEIGHT = 520;
       const ENVELOPE_PREFIX = "<!-- lingerx:point-chat:v1 ";
       const ENVELOPE_SUFFIX = " -->";
@@ -2363,25 +2371,37 @@
           contextInspector.appendChild(notice);
         }
 
-        if (
+        const reason = cap.screenshotUnavailableReason;
+        const shouldShowShotNotice =
           cardState.screenRecordingRelaunchRequired ||
           (!cardState.screenRecordingGranted &&
             cardState.includeScreenshot &&
-            !cap.screenshotDataUrl) ||
-          cap.screenshotUnavailableReason
-        ) {
+            !cap.screenshotDataUrl &&
+            !cap.isSecure) ||
+          (Boolean(reason) &&
+            reason !== "disabled_by_user" &&
+            reason !== "secure_field");
+        if (shouldShowShotNotice) {
           const permBanner = document.createElement("div");
           permBanner.className = "inspector-notice";
           permBanner.dataset.tone = "warn";
           const textSpan = document.createElement("span");
+          const reasonLabel =
+            reason === "text_only_model"
+              ? t("screenshotLockedTextOnly")
+              : reason === "capture_failed"
+                ? t("screenshotCaptureFailed")
+                : reason === "permission_denied"
+                  ? t("screenshotPermissionNeeded")
+                  : reason || t("screenshotPermissionNeeded");
           textSpan.textContent = cardState.screenRecordingRelaunchRequired
             ? t("screenshotRelaunchNeeded")
-            : cap.screenshotUnavailableReason ||
-              t("screenshotPermissionNeeded");
+            : reasonLabel;
           permBanner.appendChild(textSpan);
           if (
             !cardState.screenRecordingGranted ||
-            cardState.screenRecordingRelaunchRequired
+            cardState.screenRecordingRelaunchRequired ||
+            reason === "permission_denied"
           ) {
             const btn = document.createElement("button");
             btn.type = "button";
@@ -2397,12 +2417,21 @@
 
         const grid = document.createElement("div");
         grid.className = "inspector-grid";
-        appendInspectorField(grid, t("contextFieldWindow"), cap.windowTitle);
-        appendInspectorField(
-          grid,
-          t("contextFieldRole"),
-          [cap.role, cap.mode].filter(Boolean).join(" · "),
-        );
+        const roleMode = [cap.role, cap.mode].filter(Boolean).join(" · ");
+        if (cap.windowTitle && roleMode) {
+          const metaRow = document.createElement("div");
+          metaRow.className = "inspector-meta-row";
+          appendInspectorField(
+            metaRow,
+            t("contextFieldWindow"),
+            cap.windowTitle,
+          );
+          appendInspectorField(metaRow, t("contextFieldRole"), roleMode);
+          grid.appendChild(metaRow);
+        } else {
+          appendInspectorField(grid, t("contextFieldWindow"), cap.windowTitle);
+          appendInspectorField(grid, t("contextFieldRole"), roleMode);
+        }
         appendInspectorField(
           grid,
           t("contextFieldUrl"),
@@ -2535,7 +2564,13 @@
           return;
         }
 
-        const errText = localError || cardState.error;
+        const stateErr =
+          typeof cardState.error === "string"
+            ? cardState.error
+            : cardState.error && typeof cardState.error === "object"
+              ? cardState.error.message || cardState.error.code || ""
+              : "";
+        const errText = localError || stateErr;
         if (errText) {
           guardBanner.hidden = false;
           guardBanner.dataset.tone = "danger";
@@ -2569,6 +2604,7 @@
         const privacy = privacyDescriptor();
         chatPrivacyBadge.dataset.tone = privacy.tone;
         chatPrivacyBadge.textContent = privacy.label;
+        chatPrivacyBadge.title = privacy.label;
       };
 
       const renderQuickActions = () => {
@@ -2712,21 +2748,45 @@
         chatStream.scrollTop = chatStream.scrollHeight;
       };
 
+      const GENERIC_ACTIVITY_LABELS = new Set([
+        "thinking…",
+        "thinking...",
+        "queued…",
+        "queued...",
+        "reading…",
+        "reading...",
+        "searching…",
+        "searching...",
+        "working…",
+        "working...",
+      ]);
+
       const renderActivityRow = () => {
         const run = cardState.activeRun;
         const show = cardState.stage === "chat" && Boolean(run);
         activityRow.hidden = !show;
         if (!show) return;
         activityDot.dataset.local = selectedAgent()?.isLocal ? "true" : "false";
-        if (run.activityLabel) {
-          activityLabel.textContent = run.activityLabel;
+        const rawLabel =
+          typeof run.activityLabel === "string" ? run.activityLabel.trim() : "";
+        const isGeneric =
+          !rawLabel || GENERIC_ACTIVITY_LABELS.has(rawLabel.toLowerCase());
+        if (rawLabel && !isGeneric) {
+          activityLabel.textContent = rawLabel;
           return;
         }
-        if (run.activityKind === "reading") {
+        if (run.activityKind === "read" || run.activityKind === "reading") {
           activityLabel.textContent = t("activityReading");
-        } else if (run.activityKind === "searching") {
+        } else if (
+          run.activityKind === "search" ||
+          run.activityKind === "searching"
+        ) {
           activityLabel.textContent = t("activitySearching");
-        } else if (run.status === "thinking") {
+        } else if (
+          run.activityKind === "thinking" ||
+          run.status === "thinking" ||
+          run.status === "queued"
+        ) {
           activityLabel.textContent = t("activityThinking");
         } else {
           activityLabel.textContent = t("activityWorking");
@@ -2744,6 +2804,22 @@
           agentPopoverOpen ? "true" : "false",
         );
         if (!agentPopoverOpen) return;
+
+        const anchorBtn =
+          cardState.stage === "chat" ? btnChatAgent : btnComposerAgent;
+        const panelRect = panelEl.getBoundingClientRect?.();
+        const btnRect = anchorBtn.getBoundingClientRect?.();
+        if (
+          panelRect &&
+          btnRect &&
+          panelRect.height > 0 &&
+          btnRect.height > 0
+        ) {
+          const topOffset = Math.round(btnRect.bottom - panelRect.top + 6);
+          agentPopover.style.top = `${Math.max(40, topOffset)}px`;
+        } else {
+          agentPopover.style.top = cardState.stage === "chat" ? "48px" : "80px";
+        }
 
         agentPopover.textContent = "";
         const heading = document.createElement("div");
@@ -2894,22 +2970,25 @@
         if (cardState.stage === "chat") {
           return { width: CHAT_WIDTH, height: CHAT_HEIGHT };
         }
-        const inset = (Number(cardState.shadowInset) || 0) * 2;
         const measured =
           (contextStrip.offsetHeight || 36) +
           (contextInspector.hidden
             ? 0
-            : Math.min(210, contextInspector.scrollHeight || 160)) +
+            : Math.min(256, contextInspector.scrollHeight || 180)) +
           (guardBanner.hidden ? 0 : guardBanner.offsetHeight || 36) +
           (promptInput.offsetHeight || 28) +
           (quickActions.hidden ? 0 : 32) +
           28;
-        const popoverMin = agentPopoverOpen ? 290 : MIN_COMPOSER_HEIGHT;
+        const popoverTop =
+          Number.parseInt(agentPopover.style.top || "80", 10) || 80;
+        const popoverBottom = agentPopoverOpen
+          ? popoverTop + Math.min(240, agentPopover.scrollHeight || 168) + 12
+          : MIN_COMPOSER_HEIGHT;
         const height = Math.min(
           MAX_COMPOSER_HEIGHT,
-          Math.max(popoverMin, Math.round(measured)),
+          Math.max(popoverBottom, Math.round(measured)),
         );
-        return { width: COMPOSER_WIDTH, height: height + inset };
+        return { width: COMPOSER_WIDTH, height };
       };
 
       const scheduleResize = () => {

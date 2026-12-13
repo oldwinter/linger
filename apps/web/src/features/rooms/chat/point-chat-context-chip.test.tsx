@@ -29,7 +29,7 @@ describe("parsePointChatContext", () => {
       label: "Editor",
       text: "line 1\nline 2",
       surrounding: "surrounding context",
-      bounds: { x: 10, y: 20, width: 300, height: 120 },
+      bounds: { x: 10, y: 20, w: 300, h: 120 },
       isSecure: false,
       screenshotAttached: true,
     };

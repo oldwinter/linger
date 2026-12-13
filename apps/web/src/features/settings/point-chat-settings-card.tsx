@@ -11,8 +11,8 @@ import {
   desktopPlatform,
   desktopPointChat,
   isDesktopShell,
-  type DesktopPointChatSettings,
   type DesktopPointChatSettingsPatch,
+  type DesktopPointChatSettingsState,
 } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -34,7 +34,7 @@ import { pointChatSettingsMessages as m } from "./point-chat-settings.messages";
 
 export const DEFAULT_POINT_CHAT_ACCELERATOR =
   "CommandOrControl+Alt+Shift+Space";
-const DEFAULT_AGENT_VALUE = "__default__";
+const DEFAULT_AGENT_VALUE = "another-me";
 
 export interface PointChatAgentOption {
   readonly actorId: string;
@@ -240,9 +240,8 @@ export function PointChatSettingsCard({
   const runtime = useOptionalTeamHubRuntime();
   const inRouter = useInRouterContext();
 
-  const [settings, setSettings] = useState<DesktopPointChatSettings | null>(
-    null,
-  );
+  const [settingsState, setSettingsState] =
+    useState<DesktopPointChatSettingsState | null>(null);
   const [loadedAgents, setLoadedAgents] = useState<
     readonly PointChatAgentOption[]
   >([]);
@@ -262,11 +261,11 @@ export function PointChatSettingsCard({
     void bridge
       .getSettings()
       .then((next) => {
-        if (active) setSettings(next);
+        if (active) setSettingsState(next);
       })
       .catch(() => undefined);
     const unsubscribe = bridge.onSettingsChanged?.((next) => {
-      if (active) setSettings(next);
+      if (active) setSettingsState(next);
     });
     return () => {
       active = false;
@@ -299,7 +298,7 @@ export function PointChatSettingsCard({
       setError(null);
       try {
         const next = await bridge.updateSettings(patch);
-        setSettings(next);
+        setSettingsState(next);
       } catch {
         setError(t(m.saveFailed));
       } finally {
@@ -329,21 +328,26 @@ export function PointChatSettingsCard({
         return;
       }
       setRecording(false);
-      void applyPatch({ accelerator, enabled: true });
+      void applyPatch({ shortcut: accelerator, enabled: true });
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [applyPatch, bridge, recording, t]);
 
-  if (!inDesktop || !bridge || !settings) {
+  if (!inDesktop || !bridge || !settingsState) {
     return null;
   }
 
-  const defaultAccel =
-    settings.defaultAccelerator || DEFAULT_POINT_CHAT_ACCELERATOR;
-  const activeAccel = settings.accelerator || defaultAccel;
+  const { settings, shortcutRegistered, shortcutError, coreModuleSuspended } =
+    settingsState;
+  const defaultAccel = DEFAULT_POINT_CHAT_ACCELERATOR;
+  const activeAccel = settings.shortcut || defaultAccel;
   const formattedAccel = formatPointChatAccelerator(activeAccel);
   const isCustomAccel = !settings.enabled || activeAccel !== defaultAccel;
+  const hasShortcutConflict =
+    settings.enabled &&
+    !coreModuleSuspended &&
+    (!shortcutRegistered || Boolean(shortcutError));
 
   const accessibilityPerm = permOverview?.permissions.find(
     (entry) => entry.id === "accessibility",
@@ -353,7 +357,7 @@ export function PointChatSettingsCard({
   );
 
   const selectedAgentValue =
-    settings.defaultAgentActorId ?? DEFAULT_AGENT_VALUE;
+    settings.defaultAgentActorId || DEFAULT_AGENT_VALUE;
 
   async function handlePermissionAction(entry: DesktopPermissionOverviewEntry) {
     if (!permissionsBridge) return;
@@ -488,7 +492,9 @@ export function PointChatSettingsCard({
 
         {typeof bridge.startSession === "function" ? (
           <Button
-            disabled={!settings.enabled || starting || saving}
+            disabled={
+              !settings.enabled || coreModuleSuspended || starting || saving
+            }
             onClick={() => void handleTryNow()}
             size="compact"
             tone="secondary"
@@ -550,7 +556,7 @@ export function PointChatSettingsCard({
                   disabled={saving}
                   onClick={() => {
                     setRecording(false);
-                    void applyPatch({ accelerator: null, enabled: true });
+                    void applyPatch({ shortcut: defaultAccel, enabled: true });
                   }}
                   size="compact"
                   tone="ghost"
@@ -567,13 +573,12 @@ export function PointChatSettingsCard({
             </p>
           ) : null}
 
-          {settings.enabled &&
-          (settings.conflict || settings.registrationError) ? (
+          {hasShortcutConflict ? (
             <p
               className="mt-2.5 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-foreground"
               role="alert"
             >
-              {settings.registrationError || t(m.shortcutConflict)}
+              {shortcutError || t(m.shortcutConflict)}
             </p>
           ) : null}
         </div>
@@ -590,12 +595,11 @@ export function PointChatSettingsCard({
           </div>
           <SwitchToggle
             ariaLabel={t(m.includeScreenshotLabel)}
-            checked={settings.includeScreenshotByDefault}
+            checked={settings.includeScreenshot}
             disabled={saving}
             onToggle={() =>
               void applyPatch({
-                includeScreenshotByDefault:
-                  !settings.includeScreenshotByDefault,
+                includeScreenshot: !settings.includeScreenshot,
               })
             }
           />
@@ -613,12 +617,11 @@ export function PointChatSettingsCard({
           </div>
           <SwitchToggle
             ariaLabel={t(m.includeSurroundingLabel)}
-            checked={settings.includeSurroundingByDefault}
+            checked={settings.includeSurroundingContext}
             disabled={saving}
             onToggle={() =>
               void applyPatch({
-                includeSurroundingByDefault:
-                  !settings.includeSurroundingByDefault,
+                includeSurroundingContext: !settings.includeSurroundingContext,
               })
             }
           />
@@ -645,7 +648,7 @@ export function PointChatSettingsCard({
             onValueChange={(next) => {
               setRecording(false);
               void applyPatch({
-                defaultAgentActorId: next === DEFAULT_AGENT_VALUE ? null : next,
+                defaultAgentActorId: next,
               });
             }}
             value={selectedAgentValue}

@@ -46,7 +46,10 @@ const mockState = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
   const ipcListeners = new Map<string, Set<(...args: unknown[]) => void>>();
   const shortcutCallbacks = new Map<string, () => void>();
-  const protocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
+  const protocolHandlers = new Map<
+    string,
+    (req: Request) => Response | Promise<Response>
+  >();
   const createdWindows: FakeWindow[] = [];
   const externalWindows: FakeWindow[] = [];
   let permissionCheckHandler:
@@ -135,9 +138,11 @@ const mockState = vi.hoisted(() => {
       this.emit("closed");
     });
     getBounds = vi.fn(() => ({ ...this.bounds }));
-    setBounds = vi.fn((next: { x: number; y: number; width: number; height: number }) => {
-      this.bounds = { ...next };
-    });
+    setBounds = vi.fn(
+      (next: { x: number; y: number; width: number; height: number }) => {
+        this.bounds = { ...next };
+      },
+    );
     setOpacity = vi.fn((value: number) => {
       this.opacity = value;
     });
@@ -152,9 +157,14 @@ const mockState = vi.hoisted(() => {
 
   const fakeSession = {
     protocol: {
-      handle: vi.fn((scheme: string, handler: (req: Request) => Response | Promise<Response>) => {
-        protocolHandlers.set(scheme, handler);
-      }),
+      handle: vi.fn(
+        (
+          scheme: string,
+          handler: (req: Request) => Response | Promise<Response>,
+        ) => {
+          protocolHandlers.set(scheme, handler);
+        },
+      ),
       unhandle: vi.fn((scheme: string) => {
         protocolHandlers.delete(scheme);
       }),
@@ -214,9 +224,11 @@ vi.mock("electron", () => {
       unregister: mockState.unregisterShortcut,
     },
     ipcMain: {
-      handle: vi.fn((channel: string, handler: (...args: unknown[]) => unknown) => {
-        mockState.ipcHandlers.set(channel, handler);
-      }),
+      handle: vi.fn(
+        (channel: string, handler: (...args: unknown[]) => unknown) => {
+          mockState.ipcHandlers.set(channel, handler);
+        },
+      ),
       removeHandler: vi.fn((channel: string) => {
         mockState.ipcHandlers.delete(channel);
       }),
@@ -225,9 +237,11 @@ vi.mock("electron", () => {
         set.add(listener);
         mockState.ipcListeners.set(channel, set);
       }),
-      removeListener: vi.fn((channel: string, listener: (...args: unknown[]) => void) => {
-        mockState.ipcListeners.get(channel)?.delete(listener);
-      }),
+      removeListener: vi.fn(
+        (channel: string, listener: (...args: unknown[]) => void) => {
+          mockState.ipcListeners.get(channel)?.delete(listener);
+        },
+      ),
     },
     nativeTheme: Object.assign(new EventEmitter(), {
       shouldUseDarkColors: false,
@@ -253,6 +267,14 @@ vi.mock(
 vi.mock("../../shell/messages.html", () => ({
   default: "<script>/* messages */</script>",
 }));
+vi.mock("../../shell/point-chat-overlay.html", () => ({
+  default:
+    '<!doctype html><html lang="en"><head><title data-t="overlayPageTitle"></title></head><body></body></html>',
+}));
+vi.mock("../../shell/point-chat-card.html", () => ({
+  default:
+    '<!doctype html><html lang="en"><head><title data-t="cardPageTitle"></title></head><body></body></html>',
+}));
 
 const { PointChatController } = await import("./controller.js");
 const { GlobalShortcutModule } = await import("../global-shortcut.js");
@@ -270,13 +292,17 @@ const log: Logger = {
   error: () => {},
 };
 
-function makeFakeImage(size: { width: number; height: number }, pngSizeBytes = 1024) {
+function makeFakeImage(
+  size: { width: number; height: number },
+  pngSizeBytes = 1024,
+) {
   let currentSize = { ...size };
   const img = {
     getSize: () => ({ ...currentSize }),
     isEmpty: () => false,
-    crop: vi.fn((rect: { x: number; y: number; width: number; height: number }) =>
-      makeFakeImage({ width: rect.width, height: rect.height }, pngSizeBytes),
+    crop: vi.fn(
+      (rect: { x: number; y: number; width: number; height: number }) =>
+        makeFakeImage({ width: rect.width, height: rect.height }, pngSizeBytes),
     ),
     resize: vi.fn((opts: { width?: number; height?: number }) => {
       currentSize = {
@@ -414,7 +440,9 @@ describe("native-bridge-types and screen-crop", () => {
     expect(jpegShot?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
 
     // AppIconCache enforces max 64 LRU entries
-    const getFileIcon = vi.fn(async () => makeFakeImage({ width: 64, height: 64 }, 64));
+    const getFileIcon = vi.fn(async () =>
+      makeFakeImage({ width: 64, height: 64 }, 64),
+    );
     const iconCache = new AppIconCache({ maxEntries: 3, getFileIcon });
     const a1 = await iconCache.getIconDataUrl("/Applications/A.app");
     const a2 = await iconCache.getIconDataUrl("/Applications/A.app");
@@ -447,7 +475,10 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       tenantId: "t_1",
     });
     const bus = new EventBus();
-    const language: Module & { current: () => "en"; t: ReturnType<typeof translator> } = {
+    const language: Module & {
+      current: () => "en";
+      t: ReturnType<typeof translator>;
+    } = {
       name: "Language",
       dependsOn: [],
       start: async () => {},
@@ -456,7 +487,12 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       t: translator("en"),
     };
     const quickNoteHide = vi.fn();
-    const quickNote: Module & { show: () => void; toggle: () => void; hide: () => void; setModuleSuspended: (s: boolean) => void } = {
+    const quickNote: Module & {
+      show: () => void;
+      toggle: () => void;
+      hide: () => void;
+      setModuleSuspended: (s: boolean) => void;
+    } = {
       name: "QuickNote",
       dependsOn: [],
       start: async () => {},
@@ -534,7 +570,10 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       sendFollowUpTurn: vi.fn(async () => ({ ok: true, messageId: "msg_2" })),
       cancelRun: vi.fn(async () => true),
       promoteSideChat,
-      transcribeWav: vi.fn(async () => ({ ok: true as const, transcript: "hello" })),
+      transcribeWav: vi.fn(async () => ({
+        ok: true as const,
+        transcript: "hello",
+      })),
       watchSideChat,
     };
 
@@ -598,12 +637,28 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     const permissions = {
       permissions: {
         status: vi.fn(() => [
-          { id: "screen_recording" as const, state: "granted" as const, relaunch_required: false },
-          { id: "accessibility" as const, state: "granted" as const, relaunch_required: false },
-          { id: "microphone" as const, state: "granted" as const, relaunch_required: false },
+          {
+            id: "screen_recording" as const,
+            state: "granted" as const,
+            relaunch_required: false,
+          },
+          {
+            id: "accessibility" as const,
+            state: "granted" as const,
+            relaunch_required: false,
+          },
+          {
+            id: "microphone" as const,
+            state: "granted" as const,
+            relaunch_required: false,
+          },
         ]),
         prompt: vi.fn(async () => [
-          { id: "microphone" as const, state: "granted" as const, relaunch_required: false },
+          {
+            id: "microphone" as const,
+            state: "granted" as const,
+            relaunch_required: false,
+          },
         ]),
         openSettings: vi.fn(async () => []),
       },
@@ -635,7 +690,12 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     const coreModules = new CoreModulesController();
     const host = new ModuleHost(
       [
-        { name: "Config", dependsOn: [], start: async () => {}, stop: async () => {} },
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
         language,
         quickNote,
         windowManager,
@@ -704,8 +764,16 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     )!;
     expect(() =>
       commitHandler(
-        { sender: overlay1!.webContents, senderFrame: { url: "https://evil.example/" } },
-        { x: 320, y: 220, bounds: { x: 300, y: 200, width: 240, height: 60 }, mode: "element" },
+        {
+          sender: overlay1!.webContents,
+          senderFrame: { url: "https://evil.example/" },
+        },
+        {
+          x: 320,
+          y: 220,
+          bounds: { x: 300, y: 200, width: 240, height: 60 },
+          mode: "element",
+        },
       ),
     ).toThrow("Not allowed");
 
@@ -741,7 +809,8 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     expect(overlay2!.destroyed).toBe(true);
     expect(overlay1!.destroyed).toBe(false);
     expect(overlay1!.ignoreMouseEvents).toBe(true);
-    const lastOverlayPush = overlay1!.webContents.sent.at(-1)?.payload as PointChatOverlayState;
+    const lastOverlayPush = overlay1!.webContents.sent.at(-1)
+      ?.payload as PointChatOverlayState;
     expect(lastOverlayPush.stage).toBe("locked");
     expect(lastOverlayPush.lockedBounds).toEqual({
       x: 300,
@@ -858,7 +927,10 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       POINT_CHAT_IPC.cardSelectAgent,
     )!;
     await selectAgent(
-      { sender: cardWin.webContents, senderFrame: { url: "app://point-chat/chat" } },
+      {
+        sender: cardWin.webContents,
+        senderFrame: { url: "app://point-chat/chat" },
+      },
       "actor_text",
     );
     const textOnlyState: PointChatCardState = h.controller.getCardState();
@@ -869,12 +941,18 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
 
     // Switching to cloud agent under Air-Gap blocks submit with 0 service submit calls
     await selectAgent(
-      { sender: cardWin.webContents, senderFrame: { url: "app://point-chat/chat" } },
+      {
+        sender: cardWin.webContents,
+        senderFrame: { url: "app://point-chat/chat" },
+      },
       "actor_cloud",
     );
     const submitHandler = mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!;
     const blocked = await submitHandler(
-      { sender: cardWin.webContents, senderFrame: { url: "app://point-chat/chat" } },
+      {
+        sender: cardWin.webContents,
+        senderFrame: { url: "app://point-chat/chat" },
+      },
       { prompt: "Send to cloud" },
     );
     expect((blocked as { ok: boolean }).ok).toBe(false);
@@ -942,13 +1020,18 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       POINT_CHAT_IPC.overlayCommitRegion,
     )!;
     const res = await regionHandler(
-      { sender: overlay1.webContents, senderFrame: { url: "app://point-chat/overlay" } },
+      {
+        sender: overlay1.webContents,
+        senderFrame: { url: "app://point-chat/overlay" },
+      },
       { bounds: { x: 100, y: 120, width: 300, height: 180 } },
     );
     expect(res).toEqual({ ok: true });
     const cardState = h.controller.getCardState();
     expect(cardState.capture?.mode).toBe("region");
-    expect(cardState.capture?.screenshotDataUrl).toMatch(/^data:image\/png;base64,/);
+    expect(cardState.capture?.screenshotDataUrl).toMatch(
+      /^data:image\/png;base64,/,
+    );
 
     // Updating shortcut persists & re-registers accelerator cleanly
     const updated = h.controller.updateSettings({
@@ -963,10 +1046,15 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     );
 
     // Closing card destroys locked overlay immediately
-    const closeListeners = mockState.ipcListeners.get(POINT_CHAT_IPC.cardClose)!;
+    const closeListeners = mockState.ipcListeners.get(
+      POINT_CHAT_IPC.cardClose,
+    )!;
     const cardWin = mockState.createdWindows[2]!;
     for (const fn of closeListeners) {
-      fn({ sender: cardWin.webContents, senderFrame: { url: "app://point-chat/chat" } });
+      fn({
+        sender: cardWin.webContents,
+        senderFrame: { url: "app://point-chat/chat" },
+      });
     }
     expect(cardWin.destroyed).toBe(true);
     expect(overlay1.destroyed).toBe(true);

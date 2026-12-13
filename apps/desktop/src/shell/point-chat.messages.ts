@@ -36,6 +36,7 @@ export const pointChatMessages = defineMessages("pointChat", {
   textOnlyTag: "Text only",
   toggleScreenshot: "Screenshot",
   toggleContext: "Context",
+  screenshotCaptureFailed: "Couldn't capture a screenshot for this target",
   screenshotLockedTextOnly: "Text-only model omits images",
   screenshotLockedSecure: "Screenshot blocked for secure fields",
   screenshotPermissionNeeded: "Enable Screen Recording to attach screenshots",

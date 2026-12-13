@@ -214,7 +214,9 @@ export interface PointChatEnvelopeV1 {
 
 export interface DesktopPointChatApi {
   getSettings(): Promise<PointChatSettingsState>;
-  updateSettings(patch: PointChatSettingsPatch): Promise<PointChatSettingsState>;
+  updateSettings(
+    patch: PointChatSettingsPatch,
+  ): Promise<PointChatSettingsState>;
   startSession(): Promise<{ readonly ok: boolean; readonly error?: string }>;
 }
 
@@ -223,7 +225,10 @@ export interface LingerPointChatOverlayApi {
   getState(): Promise<PointChatOverlayState>;
   onState(cb: (state: PointChatOverlayState) => void): () => void;
   onLanguageChanged(cb: (payload: PointChatLocalePayload) => void): () => void;
-  hoverAt(input: { x: number; y: number }): Promise<PointChatHoverPayload | null>;
+  hoverAt(input: {
+    x: number;
+    y: number;
+  }): Promise<PointChatHoverPayload | null>;
   adjustScope(input: {
     token: string;
     delta: -1 | 1;

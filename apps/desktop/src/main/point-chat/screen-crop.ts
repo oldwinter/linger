@@ -1,9 +1,4 @@
-import {
-  app,
-  desktopCapturer,
-  screen,
-  type Display,
-} from "electron";
+import { app, desktopCapturer, screen, type Display } from "electron";
 
 import type { PointChatBounds } from "../../shared/point-chat.js";
 
@@ -16,7 +11,12 @@ export const POINT_CHAT_ICON_CACHE_MAX = 64;
 
 export interface CapturableImage {
   getSize(): { width: number; height: number };
-  crop(rect: { x: number; y: number; width: number; height: number }): CapturableImage;
+  crop(rect: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }): CapturableImage;
   resize(options: {
     width?: number;
     height?: number;
@@ -87,7 +87,12 @@ export function computeThumbnailCropRect(input: {
   readonly regionDip: PointChatBounds;
   readonly displayBounds: PointChatBounds;
   readonly thumbSize: { readonly width: number; readonly height: number };
-}): { readonly x: number; readonly y: number; readonly width: number; readonly height: number } {
+}): {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+} {
   const displayWidth = Math.max(1, input.displayBounds.width);
   const displayHeight = Math.max(1, input.displayBounds.height);
   const thumbWidth = Math.max(1, Math.round(input.thumbSize.width));
@@ -101,12 +106,19 @@ export function computeThumbnailCropRect(input: {
 
   const rawLeft = Math.floor(relX * scaleX);
   const rawTop = Math.floor(relY * scaleY);
-  const rawRight = Math.ceil((relX + Math.max(1, input.regionDip.width)) * scaleX);
-  const rawBottom = Math.ceil((relY + Math.max(1, input.regionDip.height)) * scaleY);
+  const rawRight = Math.ceil(
+    (relX + Math.max(1, input.regionDip.width)) * scaleX,
+  );
+  const rawBottom = Math.ceil(
+    (relY + Math.max(1, input.regionDip.height)) * scaleY,
+  );
 
   const clampedLeft = Math.min(thumbWidth - 1, Math.max(0, rawLeft));
   const clampedTop = Math.min(thumbHeight - 1, Math.max(0, rawTop));
-  const clampedRight = Math.min(thumbWidth, Math.max(clampedLeft + 1, rawRight));
+  const clampedRight = Math.min(
+    thumbWidth,
+    Math.max(clampedLeft + 1, rawRight),
+  );
   const clampedBottom = Math.min(
     thumbHeight,
     Math.max(clampedTop + 1, rawBottom),
@@ -124,7 +136,11 @@ export function computeScaledDownDimensions(
   width: number,
   height: number,
   maxEdge: number = POINT_CHAT_MAX_SCREENSHOT_EDGE,
-): { readonly width: number; readonly height: number; readonly resized: boolean } {
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly resized: boolean;
+} {
   const safeWidth = Math.max(1, Math.round(width));
   const safeHeight = Math.max(1, Math.round(height));
   const longest = Math.max(safeWidth, safeHeight);
@@ -175,13 +191,15 @@ export async function captureScreenRegion(
   if (!sources || sources.length === 0) return null;
 
   const displayIdStr = String(display.id);
-  const allDisplays =
-    deps.getAllDisplays?.() ?? screen.getAllDisplays?.() ?? [display];
+  const allDisplays = deps.getAllDisplays?.() ??
+    screen.getAllDisplays?.() ?? [display];
   const displayIndex = allDisplays.findIndex(
     (entry) => String(entry.id) === displayIdStr,
   );
   const matchedSource =
-    sources.find((source) => String(source.display_id ?? "") === displayIdStr) ??
+    sources.find(
+      (source) => String(source.display_id ?? "") === displayIdStr,
+    ) ??
     (displayIndex >= 0 ? sources[displayIndex] : undefined) ??
     sources[0];
 
@@ -238,6 +256,58 @@ export async function captureScreenRegion(
   };
 }
 
+export interface HideablePanelWindow {
+  isDestroyed(): boolean;
+  hide?(): void;
+  show?(): void;
+  showInactive?(): void;
+  focus?(): void;
+  setOpacity?(opacity: number): void;
+}
+
+export async function captureScreenRegionHidingWindows(options: {
+  readonly bounds: PointChatBounds;
+  readonly hideDelayMs: number;
+  readonly overlays: readonly HideablePanelWindow[];
+  readonly card?: HideablePanelWindow;
+  readonly deps?: ScreenCropDeps;
+  readonly isAborted?: () => boolean;
+  readonly restoreAfter?: boolean;
+}): Promise<CroppedScreenshot | null> {
+  const activeOverlays = options.overlays.filter((w) => !w.isDestroyed());
+  if (options.card && !options.card.isDestroyed()) options.card.hide?.();
+  for (const overlay of activeOverlays) {
+    overlay.setOpacity?.(0);
+    overlay.hide?.();
+  }
+  if (options.hideDelayMs > 0) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, options.hideDelayMs);
+      timer.unref?.();
+    });
+  }
+  let shot: CroppedScreenshot | null;
+  try {
+    shot = await captureScreenRegion(options.bounds, options.deps);
+  } catch {
+    shot = null;
+  }
+  if (options.restoreAfter && !options.isAborted?.()) {
+    for (const overlay of activeOverlays) {
+      if (!overlay.isDestroyed()) {
+        overlay.setOpacity?.(1);
+        if (typeof overlay.showInactive === "function") overlay.showInactive();
+        else overlay.show?.();
+      }
+    }
+    if (options.card && !options.card.isDestroyed()) {
+      options.card.show?.();
+      options.card.focus?.();
+    }
+  }
+  return shot;
+}
+
 export interface AppIconImage {
   resize(options: {
     width?: number;
@@ -286,7 +356,9 @@ export class AppIconCache {
     this.#cache.clear();
   }
 
-  async getIconDataUrl(appPath: string | undefined): Promise<string | undefined> {
+  async getIconDataUrl(
+    appPath: string | undefined,
+  ): Promise<string | undefined> {
     const key = appPath?.trim();
     if (!key) return undefined;
     if (this.#cache.has(key)) {

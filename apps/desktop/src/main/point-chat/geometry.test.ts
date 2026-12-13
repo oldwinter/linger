@@ -30,7 +30,9 @@ describe("point-chat geometry", () => {
     expect(res.placement).toBe("below");
     expect(res.visibleBounds.y).toBe(200 + 60 + POINT_CHAT_ANCHOR_GAP);
     expect(res.visibleBounds.width).toBe(POINT_CHAT_CARD_COMPACT_WIDTH);
-    expect(res.visibleBounds.height).toBe(POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT);
+    expect(res.visibleBounds.height).toBe(
+      POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
+    );
     expect(res.visibleBounds.x).toBe(
       Math.round(500 + (200 - POINT_CHAT_CARD_COMPACT_WIDTH) / 2),
     );
@@ -133,7 +135,8 @@ describe("point-chat geometry", () => {
       stage: "composer",
     });
     expect(initial.placement).toBe("above");
-    const initialBottom = initial.visibleBounds.y + initial.visibleBounds.height;
+    const initialBottom =
+      initial.visibleBounds.y + initial.visibleBounds.height;
 
     const expanded = computeMorphedCardBounds({
       currentBounds: initial.bounds,
@@ -165,7 +168,9 @@ describe("point-chat geometry", () => {
       stage: "composer",
       shadowInset: inset,
     });
-    expect(anchored.bounds.width).toBe(anchored.visibleBounds.width + inset * 2);
+    expect(anchored.bounds.width).toBe(
+      anchored.visibleBounds.width + inset * 2,
+    );
     expect(anchored.bounds.height).toBe(
       anchored.visibleBounds.height + inset * 2,
     );
