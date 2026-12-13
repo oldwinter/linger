@@ -2,10 +2,10 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubActor,
+  TeamHubAgentReasoningEffort,
   TeamHubAgentVisibilityScope,
   TeamHubCreatableAgentType,
   TeamHubLocalRuntimeType,
-  TeamHubTenantAgentCreateInput,
 } from "@/features/teamhub/teamhub-types";
 
 export interface TenantAgentCreation {
@@ -14,7 +14,7 @@ export interface TenantAgentCreation {
   description?: string;
   instructions: string;
   model: string;
-  reasoningEffort?: TeamHubTenantAgentCreateInput["runtime"]["reasoning_effort"];
+  reasoningEffort?: TeamHubAgentReasoningEffort;
   name: string;
   placement?: {
     computerId: string;

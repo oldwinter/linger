@@ -720,8 +720,11 @@ components:
     AgentCreateAgentRequest:
       type: object
       description: >-
-        A new General Agent for the calling Agent's Sponsor. Sponsor, Runtime,
-        and Room are derived by TeamHub, never accepted from the caller.
+        A new General Agent for the calling Agent's Sponsor. Sponsor and Room
+        are derived by TeamHub, never accepted from the caller. Runtime, model,
+        and reasoning_effort are optional; when omitted they inherit from the
+        initiating Agent, falling back to the Sponsor's Another Me (Linger) and
+        then the Computer default.
       additionalProperties: false
       required:
         - invocation_id
@@ -746,6 +749,17 @@ components:
           minLength: 1
           maxLength: 80
           pattern: "^[a-z0-9][a-z0-9-]{0,79}$"
+        runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+          description: Optional explicit local runtime harness override.
+        model:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Optional explicit model identifier override.
+        reasoning_effort:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
+          description: Optional explicit thinking effort override.
     AgentTemplateListRequest:
       type: object
       additionalProperties: false
@@ -779,6 +793,22 @@ components:
           type: string
           minLength: 1
           maxLength: 50000
+    AgentCreatedRuntimeSummary:
+      type: object
+      description: Effective runtime, model, and reasoning effort bound to a newly created Agent.
+      additionalProperties: false
+      required:
+        - runtime_type
+        - model
+      properties:
+        runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        model:
+          type: string
+          minLength: 1
+          maxLength: 120
+        reasoning_effort:
+          $ref: "./domain.yaml#/components/schemas/AgentReasoningEffort"
     AgentAgentChangeResponse:
       type: object
       description: >-
@@ -807,6 +837,9 @@ components:
         interaction_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: The confirmation card's decision, when pending.
+        runtime:
+          $ref: "#/components/schemas/AgentCreatedRuntimeSummary"
+          description: Effective runtime, model, and reasoning effort bound to a newly created Agent.
     AgentAddRoomMemberRequest:
       type: object
       description: >-

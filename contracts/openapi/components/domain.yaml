@@ -162,6 +162,36 @@ components:
           $ref: "#/components/schemas/LocalRuntimeType"
         workspace_grant_id:
           $ref: "./common.yaml#/components/schemas/Id"
+    AgentRuntimeCreatePlacement:
+      type: object
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [local]
+          x-enum-varnames: [AgentRuntimeCreatePlacementTypeLocal]
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        runtime_type:
+          $ref: "#/components/schemas/LocalRuntimeType"
+        workspace_grant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    AgentRuntimeCreateConfig:
+      type: object
+      additionalProperties: false
+      description: >-
+        Optional runtime configuration for Agent creation. Any omitted fields
+        inherit from the Sponsor's Another Me (Linger), falling back to an
+        owned Local Computer default when Another Me has no active placement.
+      properties:
+        model:
+          type: string
+          minLength: 1
+          maxLength: 120
+        reasoning_effort:
+          $ref: "#/components/schemas/AgentReasoningEffort"
+        placement:
+          $ref: "#/components/schemas/AgentRuntimeCreatePlacement"
     AgentRuntimeConfig:
       type: object
       additionalProperties: false
@@ -432,7 +462,7 @@ components:
     TenantAgentCreateRequest:
       type: object
       additionalProperties: false
-      required: [name, instructions, runtime]
+      required: [name, instructions]
       properties:
         name:
           type: string
@@ -453,7 +483,7 @@ components:
           minLength: 1
           maxLength: 50000
         runtime:
-          $ref: "#/components/schemas/AgentRuntimeConfig"
+          $ref: "#/components/schemas/AgentRuntimeCreateConfig"
         agent_type:
           $ref: "#/components/schemas/CreatableAgentType"
           description: Defaults to general for compatibility with existing clients.

@@ -51,7 +51,7 @@ func (s *Service) createGeneralAgentForImport(
 		Instructions:    parsed.SoulMarkdown,
 		AgentType:       &agentType,
 		VisibilityScope: &visibility,
-		Runtime:         runtimeCfg,
+		Runtime:         agentregistry.AgentRuntimeCreateConfig(runtimeCfg),
 	}
 	if ak, ok := validPackageAvatarKey(parsed); ok {
 		createReq.AvatarKey = &ak
@@ -1158,33 +1158,60 @@ func (s *Service) lookupSponsorFallbackPlacement(
 	tenantID, sponsorActorID, fallbackActorID string,
 ) (fallbackPlacement, bool, error) {
 	if strings.TrimSpace(fallbackActorID) != "" {
-		reg, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
-			ActorID:  fallbackActorID,
+		reg, err := queries.GetAgentRuntimeInheritanceSource(ctx, store.GetAgentRuntimeInheritanceSourceParams{
+			ActorID:  strings.TrimSpace(fallbackActorID),
 			TenantID: tenantID,
 		})
-		if err == nil && reg.Status == "active" && reg.CreatedByActorID == sponsorActorID &&
-			reg.ComputerID.Valid && reg.WorkspaceGrantID.Valid && reg.LocalRuntimeType.Valid && reg.RuntimeModel != "" {
-			return fallbackPlacement{
-				computerID:       reg.ComputerID.String,
-				workspaceGrantID: reg.WorkspaceGrantID.String,
-				runtimeType:      reg.LocalRuntimeType.String,
-				model:            reg.RuntimeModel,
-				reasoningEffort:  reg.RuntimeReasoningEffort.String,
-			}, true, nil
+		if err == nil && reg.Status == "active" && reg.TenantID == tenantID && reg.CreatedByActorID == sponsorActorID {
+			// When the initiating Agent has an independent override (or IS Another Me),
+			// inherit it directly; when it follows Another Me, check Sponsor's live
+			// Another Me first and fall back to the initiating Agent if absent.
+			if reg.AgentType == "anotherme" || (reg.AgentType == "general" && !reg.FollowsAnotherMeRuntime) {
+				if cfg, ok := agentregistry.EffectiveRuntimeFromSourceRow(reg); ok {
+					return fallbackPlacementFromConfig(cfg), true, nil
+				}
+			} else if anotherMe, amErr := queries.GetSponsorAnotherMeRuntimeSource(ctx, store.GetSponsorAnotherMeRuntimeSourceParams{
+				TenantID:       tenantID,
+				SponsorActorID: sponsorActorID,
+			}); amErr == nil {
+				if cfg, ok := agentregistry.EffectiveRuntimeFromSourceRow(store.GetAgentRuntimeInheritanceSourceRow(anotherMe)); ok {
+					return fallbackPlacementFromConfig(cfg), true, nil
+				}
+			}
+			if cfg, ok := agentregistry.EffectiveRuntimeFromSourceRow(reg); ok {
+				return fallbackPlacementFromConfig(cfg), true, nil
+			}
 		}
+	}
+	if anotherMe, err := queries.GetSponsorAnotherMeRuntimeSource(ctx, store.GetSponsorAnotherMeRuntimeSourceParams{
+		TenantID:       tenantID,
+		SponsorActorID: sponsorActorID,
+	}); err == nil {
+		if cfg, ok := agentregistry.EffectiveRuntimeFromSourceRow(store.GetAgentRuntimeInheritanceSourceRow(anotherMe)); ok {
+			return fallbackPlacementFromConfig(cfg), true, nil
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return fallbackPlacement{}, false, err
 	}
 	var fp fallbackPlacement
 	var eff pgtype.Text
 	err := s.pool.QueryRow(ctx, `
-		SELECT computer_id, workspace_grant_id, local_runtime_type, runtime_model, runtime_reasoning_effort
+		SELECT computer_id, workspace_grant_id,
+		       COALESCE(NULLIF(pending_runtime_type, ''), local_runtime_type),
+		       COALESCE(NULLIF(pending_runtime_model, ''), runtime_model),
+		       CASE
+		           WHEN NULLIF(pending_runtime_type, '') IS NOT NULL AND NULLIF(pending_runtime_model, '') IS NOT NULL
+		               THEN pending_runtime_reasoning_effort
+		           ELSE runtime_reasoning_effort
+		       END
 		FROM agent_registrations
 		WHERE tenant_id = $1
 		  AND created_by_actor_id = $2
 		  AND status = 'active'
 		  AND computer_id IS NOT NULL
 		  AND workspace_grant_id IS NOT NULL
-		  AND local_runtime_type IS NOT NULL
-		  AND runtime_model <> ''
+		  AND COALESCE(NULLIF(pending_runtime_type, ''), local_runtime_type) IS NOT NULL
+		  AND COALESCE(NULLIF(pending_runtime_model, ''), runtime_model) <> ''
 		ORDER BY CASE WHEN agent_type = 'anotherme' THEN 0 ELSE 1 END, updated_at DESC
 		LIMIT 1
 	`, tenantID, sponsorActorID).Scan(&fp.computerID, &fp.workspaceGrantID, &fp.runtimeType, &fp.model, &eff)
@@ -1196,6 +1223,27 @@ func (s *Service) lookupSponsorFallbackPlacement(
 	}
 	fp.reasoningEffort = eff.String
 	return fp, true, nil
+}
+
+func fallbackPlacementFromConfig(cfg httpapi.AgentRuntimeConfig) fallbackPlacement {
+	fp := fallbackPlacement{
+		model: cfg.Model,
+	}
+	if cfg.Placement != nil {
+		if cfg.Placement.ComputerId != nil {
+			fp.computerID = *cfg.Placement.ComputerId
+		}
+		if cfg.Placement.WorkspaceGrantId != nil {
+			fp.workspaceGrantID = *cfg.Placement.WorkspaceGrantId
+		}
+		if cfg.Placement.RuntimeType != nil {
+			fp.runtimeType = string(*cfg.Placement.RuntimeType)
+		}
+	}
+	if cfg.ReasoningEffort != nil {
+		fp.reasoningEffort = *cfg.ReasoningEffort
+	}
+	return fp
 }
 
 func normalizeWeekdays(days []string) []string {

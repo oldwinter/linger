@@ -550,6 +550,69 @@ func TestResolveDefaultHelperRuntimeFromComputers(t *testing.T) {
 	}
 }
 
+func TestResolveDefaultHelperRuntimePrefersAnotherMeOverModelSource(t *testing.T) {
+	isDef := true
+	compLinger := "comp_linger"
+	grantLinger := "grant_linger"
+	effort := "xhigh"
+	snap := state.Snapshot{
+		ModelSource: &api.ModelSourceView{
+			ComputerID: "comp_pi",
+			Status: &api.ModelSourceStatus{
+				Runtime:      "pi",
+				RuntimeModel: "Spark-X2.6-4B",
+			},
+		},
+		Computers: []api.LocalComputer{
+			{
+				ComputerID: "comp_pi",
+				Status:     "online",
+				Runtimes: []api.LocalComputerRuntime{
+					{
+						Type:   "pi",
+						Status: "ready",
+						Models: []api.AgentModel{
+							{ID: "Spark-X2.6-4B", IsDefault: &isDef},
+						},
+					},
+				},
+				WorkspaceGrants: []api.LocalComputerWorkspaceGrant{
+					{GrantID: "grant_pi", Mode: "workspace-write"},
+				},
+			},
+		},
+		Agents: []api.TenantAgent{
+			{
+				Actor:     api.Actor{ID: "actor_linger"},
+				AgentType: "anotherme",
+				Runtime: api.AgentRuntimeConfig{
+					Model:           "gemini-4-neon",
+					ReasoningEffort: &effort,
+					Placement: &api.AgentRuntimePlacement{
+						Type:             "local",
+						ComputerID:       &compLinger,
+						RuntimeType:      "antigravity",
+						WorkspaceGrantID: &grantLinger,
+					},
+				},
+			},
+		},
+	}
+
+	inherited := resolveDefaultHelperRuntime(t.Context(), nil, "ten_1", snap, "", "")
+	if inherited == nil || inherited.Placement == nil || inherited.Placement.ComputerID == nil || inherited.Placement.WorkspaceGrantID == nil {
+		t.Fatalf("expected inherited Another Me runtime, got %+v", inherited)
+	}
+	if inherited.Placement.RuntimeType != "antigravity" || inherited.Model != "gemini-4-neon" || inherited.ReasoningEffort == nil || *inherited.ReasoningEffort != "xhigh" || *inherited.Placement.ComputerID != "comp_linger" || *inherited.Placement.WorkspaceGrantID != "grant_linger" {
+		t.Fatalf("unexpected inherited runtime: %+v placement=%+v", inherited, inherited.Placement)
+	}
+
+	explicitComputer := resolveDefaultHelperRuntime(t.Context(), nil, "ten_1", snap, "comp_pi", "")
+	if explicitComputer == nil || explicitComputer.Placement == nil || explicitComputer.Placement.RuntimeType != "pi" || explicitComputer.Model != "Spark-X2.6-4B" {
+		t.Fatalf("expected explicit computer preference to override Another Me, got %+v", explicitComputer)
+	}
+}
+
 func TestFilterGlobalRoutinesExcludesArchivedHelpers(t *testing.T) {
 	now := time.Now().UTC()
 	archivedAgent := "agt_arch"

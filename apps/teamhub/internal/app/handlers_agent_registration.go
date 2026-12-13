@@ -112,15 +112,15 @@ func (a *App) createTenantAgent(c *gin.Context) {
 	var request httpapi.TenantAgentCreateRequest
 	if err := decodeJSON(c, &request); err != nil ||
 		!validAgentText(request.Name, request.Instructions) ||
-		!agentregistry.ValidAgentRuntimeConfig(request.Runtime) {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent name, instructions, and runtime model are required")
+		agentregistry.ValidateTenantAgentCreateRuntime(request.Runtime) != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent name, instructions, and any provided runtime settings must be valid")
 		return
 	}
 	request.Name = strings.TrimSpace(request.Name)
 	if request.Description != nil {
 		description, valid := agentregistry.NormalizeAgentDescription(*request.Description)
 		if !valid {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent name, instructions, and runtime model are required")
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent name, instructions, and any provided runtime settings must be valid")
 			return
 		}
 		request.Description = &description
@@ -142,7 +142,14 @@ func (a *App) createTenantAgent(c *gin.Context) {
 		request.HelperRule = &rule
 	}
 	request.Instructions = strings.TrimSpace(request.Instructions)
-	request.Runtime.Model = strings.TrimSpace(request.Runtime.Model)
+	if request.Runtime != nil && request.Runtime.Model != nil {
+		trimmed := strings.TrimSpace(*request.Runtime.Model)
+		request.Runtime.Model = &trimmed
+	}
+	if request.Runtime != nil && request.Runtime.ReasoningEffort != nil {
+		trimmed := strings.TrimSpace(*request.Runtime.ReasoningEffort)
+		request.Runtime.ReasoningEffort = &trimmed
+	}
 	agentType := httpapi.CreatableAgentTypeGeneral
 	if request.AgentType != nil {
 		agentType = *request.AgentType
@@ -172,6 +179,8 @@ func (a *App) createTenantAgent(c *gin.Context) {
 		a.writeError(c, http.StatusNotFound, "TENANT_NOT_FOUND", "tenant was not found")
 	case errors.Is(err, agentregistry.ErrAgentLimitReached):
 		a.writeAgentLimitReachedError(c)
+	case errors.Is(err, agentregistry.ErrInvalidRuntimeOverride):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent runtime settings are invalid")
 	case errors.Is(err, agentregistry.ErrAgentPlacementTargetUnavailable):
 		a.writeAgentPlacementUnavailableError(c)
 	case errors.Is(err, agentregistry.ErrAgentTemplateNotFound):
@@ -282,6 +291,8 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 		a.writeError(c, http.StatusConflict, "AGENT_CONFIGURATION_CONFLICT", "Agent configuration changed; refresh and try again")
 	case errors.Is(err, agentregistry.ErrAgentUpdateUnavailable):
 		a.writeError(c, http.StatusConflict, "AGENT_UPDATE_UNAVAILABLE", "Agent cannot be edited from its current state")
+	case errors.Is(err, agentregistry.ErrInvalidRuntimeOverride):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent runtime settings are invalid")
 	case errors.Is(err, agentregistry.ErrAgentPlacementTargetUnavailable):
 		a.writeAgentPlacementUnavailableError(c)
 	case err != nil:

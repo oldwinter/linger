@@ -52,6 +52,10 @@ import {
   QuickCreateGeneralAgent,
   type LocalAgentTarget,
 } from "./quick-create-general-agent-page";
+import {
+  anotherMeQueryOptions,
+  tenantAgentsQueryOptions,
+} from "./room-queries";
 import { AgentCreationProgress } from "./agent-creation-progress";
 import { createAgentMessages } from "./create-agent.messages";
 import { formatRuntimeModel } from "./members/runtime-model-label";
@@ -100,6 +104,26 @@ export function QuickCreateLocalAgentDialog({
   const templatesQuery = useQuery(
     tenantAgentTemplatesQueryOptions(client, tenantId),
   );
+  const anotherMeQuery = useQuery({
+    ...anotherMeQueryOptions(client, tenantId),
+    retry: false,
+  });
+  const tenantAgentsQuery = useQuery({
+    ...tenantAgentsQueryOptions(client, tenantId),
+    retry: false,
+  });
+  const anotherMeAgentId = anotherMeQuery.data?.agent_actor_id;
+  const anotherMeAgent = anotherMeAgentId
+    ? tenantAgentsQuery.data?.items.find(
+        (agent) => agent.actor.id === anotherMeAgentId,
+      )
+    : undefined;
+  const anotherMePlacement = anotherMeAgent?.runtime?.placement;
+  const inheritedComputerId = anotherMePlacement?.computer_id;
+  const inheritedRuntimeType = anotherMePlacement?.runtime_type;
+  const inheritedGrantId = anotherMePlacement?.workspace_grant_id;
+  const inheritedModelId = anotherMeAgent?.runtime?.model;
+  const inheritedEffort = anotherMeAgent?.runtime?.reasoning_effort;
   const templates = Array.isArray(templatesQuery.data?.items)
     ? templatesQuery.data.items
     : [];
@@ -132,14 +156,15 @@ export function QuickCreateLocalAgentDialog({
       (!connection &&
         hasReadyLocalModel(
           query.state.data,
-          computerId || desktopComputerId || "",
-          runtimeType,
+          computerId || inheritedComputerId || desktopComputerId || "",
+          runtimeType ?? inheritedRuntimeType,
         ))
         ? false
         : 2_000,
   });
   // A Computer is always chosen, as in the desktop app, so the Agent's
-  // settings show at once; the one the desktop app runs on comes first.
+  // settings show at once; the Sponsor's Another Me (Linger) placement and
+  // runtime defaults come first, falling back to the desktop app's computer.
   const computerItems = (
     Array.isArray(computers.data?.items) ? computers.data.items : []
   ).map((computer) => ({
@@ -154,14 +179,22 @@ export function QuickCreateLocalAgentDialog({
       }),
     ),
   }));
+  const preferredComputerId =
+    inheritedComputerId &&
+    computerItems.some((item) => item.computer_id === inheritedComputerId)
+      ? inheritedComputerId
+      : desktopComputerId;
   const placement = chooseLocalAgentPlacement(
     computers.isFetchedAfterMount && !computers.error ? computerItems : [],
     {
       computerId,
-      preferredComputerId: desktopComputerId,
+      preferredComputerId,
       runtimeType,
+      preferredRuntimeType: inheritedRuntimeType,
       modelId,
+      preferredModelId: inheritedModelId,
       effort,
+      preferredEffort: inheritedEffort,
     },
   );
   const selectableComputers = placement.computers;
@@ -333,17 +366,24 @@ export function QuickCreateLocalAgentDialog({
                     !selectedGrants[0]
                   }
                   onClick={() => {
-                    const firstGrant = selectedGrants[0];
+                    const inheritedGrant =
+                      inheritedGrantId &&
+                      inheritedComputerId === selectedComputer?.computer_id
+                        ? selectedGrants.find(
+                            (grant) => grant.grant_id === inheritedGrantId,
+                          )
+                        : undefined;
+                    const chosenGrant = inheritedGrant ?? selectedGrants[0];
                     if (
                       !selectedComputer ||
                       !selectedRuntime ||
                       !selectedModel ||
-                      !firstGrant
+                      !chosenGrant
                     )
                       return;
                     setTarget({
                       computerId: selectedComputer.computer_id,
-                      workspaceGrantId: firstGrant.grant_id,
+                      workspaceGrantId: chosenGrant.grant_id,
                       runtimeType: selectedRuntime.type,
                       model: selectedModel.id,
                       reasoningEffort: selectedEffort,

@@ -1163,7 +1163,7 @@ func (s *Service) importSystemModelRoutes(
 					Model:           r.RuntimeModel,
 					ReasoningEffort: r.RuntimeReasoningEffort,
 				}
-				rtType, modelID, effort, matchKind, _, ok := matchSuggestedRuntimeOnComputer(targetComp, suggested)
+				rtType, modelID, effort, matchKind, _, ok := matchSuggestedRuntimeOnComputer(targetComp, suggested, fallbackPlacement{}, false)
 				if !ok {
 					params.Mode = "follow_another_me"
 					checklist = append(checklist, PostImportChecklistItem{

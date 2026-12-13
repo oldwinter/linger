@@ -67,4 +67,63 @@ describe("chooseLocalAgentPlacement", () => {
     expect(placement.models).toEqual([]);
     expect(placement.model).toBeUndefined();
   });
+
+  it("inherits preferred runtime, model, and effort over the first ready runtime", () => {
+    const host = computer("on", "online", {
+      runtimes: [
+        {
+          type: "pi",
+          status: "ready",
+          models: [
+            model("Spark-X2.6-4B", {
+              is_default: true,
+              allowed_reasoning_effort: ["low", "medium"],
+            }),
+          ],
+        },
+        {
+          type: "antigravity",
+          status: "ready",
+          models: [
+            model("gemini-3-flash", {
+              is_default: true,
+              allowed_reasoning_effort: ["low", "medium", "high"],
+            }),
+            model("gemini-4-neon", {
+              allowed_reasoning_effort: ["low", "medium", "high", "xhigh"],
+            }),
+          ],
+        },
+      ],
+    });
+
+    const inherited = chooseLocalAgentPlacement([host], {
+      preferredRuntimeType: "antigravity",
+      preferredModelId: "gemini-4-neon",
+      preferredEffort: "xhigh",
+    });
+    expect(inherited.runtime?.type).toBe("antigravity");
+    expect(inherited.model?.id).toBe("gemini-4-neon");
+    expect(inherited.effort).toBe("xhigh");
+
+    const explicitOverride = chooseLocalAgentPlacement([host], {
+      preferredRuntimeType: "antigravity",
+      preferredModelId: "gemini-4-neon",
+      preferredEffort: "xhigh",
+      runtimeType: "pi",
+    });
+    expect(explicitOverride.runtime?.type).toBe("pi");
+    expect(explicitOverride.model?.id).toBe("Spark-X2.6-4B");
+    expect(explicitOverride.effort).toBe("low");
+
+    const modelOverride = chooseLocalAgentPlacement([host], {
+      preferredRuntimeType: "antigravity",
+      preferredModelId: "gemini-4-neon",
+      preferredEffort: "xhigh",
+      modelId: "gemini-3-flash",
+    });
+    expect(modelOverride.runtime?.type).toBe("antigravity");
+    expect(modelOverride.model?.id).toBe("gemini-3-flash");
+    expect(modelOverride.effort).toBe("low");
+  });
 });

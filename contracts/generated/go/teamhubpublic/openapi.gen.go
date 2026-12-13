@@ -713,6 +713,21 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeCreatePlacementType.
+const (
+	AgentRuntimeCreatePlacementTypeLocal AgentRuntimeCreatePlacementType = "local"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeCreatePlacementType enum.
+func (e AgentRuntimeCreatePlacementType) Valid() bool {
+	switch e {
+	case AgentRuntimeCreatePlacementTypeLocal:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
 const (
 	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
@@ -14892,6 +14907,27 @@ type AgentRuntimeConfig struct {
 	ReasoningEffort *AgentReasoningEffort  `json:"reasoning_effort,omitempty"`
 }
 
+// AgentRuntimeCreateConfig Optional runtime configuration for Agent creation. Any omitted fields inherit from the Sponsor's Another Me (Linger), falling back to an owned Local Computer default when Another Me has no active placement.
+type AgentRuntimeCreateConfig struct {
+	Model           *string                      `json:"model,omitempty"`
+	Placement       *AgentRuntimeCreatePlacement `json:"placement,omitempty"`
+	ReasoningEffort *AgentReasoningEffort        `json:"reasoning_effort,omitempty"`
+}
+
+// AgentRuntimeCreatePlacement defines model for AgentRuntimeCreatePlacement.
+type AgentRuntimeCreatePlacement struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId  *Id                              `json:"computer_id,omitempty"`
+	RuntimeType *LocalRuntimeType                `json:"runtime_type,omitempty"`
+	Type        *AgentRuntimeCreatePlacementType `json:"type,omitempty"`
+
+	// WorkspaceGrantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkspaceGrantId *Id `json:"workspace_grant_id,omitempty"`
+}
+
+// AgentRuntimeCreatePlacementType defines model for AgentRuntimeCreatePlacement.Type.
+type AgentRuntimeCreatePlacementType string
+
 // AgentRuntimeEstimatedContextBreakdown defines model for AgentRuntimeEstimatedContextBreakdown.
 type AgentRuntimeEstimatedContextBreakdown struct {
 	Estimated                bool                                        `json:"estimated"`
@@ -28478,8 +28514,8 @@ type TenantAgentCreateRequest struct {
 	// OpenDirectRoom When true, opens or creates the Sponsor's Direct Room with the newly created Agent and returns direct_room_id on TenantAgent.
 	OpenDirectRoom *bool `json:"open_direct_room,omitempty"`
 
-	// Runtime The local Runtime an Agent runs is placement.runtime_type.
-	Runtime AgentRuntimeConfig `json:"runtime"`
+	// Runtime Optional runtime configuration for Agent creation. Any omitted fields inherit from the Sponsor's Another Me (Linger), falling back to an owned Local Computer default when Another Me has no active placement.
+	Runtime *AgentRuntimeCreateConfig `json:"runtime,omitempty"`
 
 	// SkillBindings Initial enabled Agent Skill bindings; skill_id values must be unique. Configuration defaults to an empty object and must satisfy each selected Manifest.
 	SkillBindings *[]AgentSkillRegistration `json:"skill_bindings,omitempty"`

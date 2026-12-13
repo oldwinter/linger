@@ -292,6 +292,15 @@ const agentCreate = definition(
     "--template": flag(
       "Optional built-in Agent template ID from teamhub agent templates.",
     ),
+    "--runtime": flag(
+      "Optional explicit local runtime harness (e.g. antigravity, claude, codex, pi); omit to inherit.",
+    ),
+    "--model": flag(
+      "Optional explicit model ID; omit to inherit from the initiating Agent or Linger.",
+    ),
+    "--reasoning-effort": flag(
+      "Optional explicit thinking effort (e.g. low, medium, high, xhigh); omit to inherit.",
+    ),
     ...promptOptions,
   },
   async (args, reader) => {
@@ -302,6 +311,9 @@ const agentCreate = definition(
         prompt: await markdownBodySource(args, reader, true, promptFlags),
         ...optional("description", option(args, "--description")),
         ...optional("template_id", option(args, "--template")),
+        ...optional("runtime_type", option(args, "--runtime")),
+        ...optional("model", option(args, "--model")),
+        ...optional("reasoning_effort", option(args, "--reasoning-effort")),
       }),
     };
   },

@@ -860,7 +860,7 @@ func buildGeneralHelperCreateRequest(
 		AvatarKey:       avatarKey,
 		AgentType:       &agentType,
 		VisibilityScope: &vis,
-		Runtime:         runtime,
+		Runtime:         AgentRuntimeCreateConfig(runtime),
 		HelperPurpose:   purpose,
 		HelperRule:      rule,
 	}

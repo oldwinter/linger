@@ -3098,6 +3098,42 @@ func (e JuryVoteStance) Valid() bool {
 	}
 }
 
+// Defines values for LocalRuntimeType.
+const (
+	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
+	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
+	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
+	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
+	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
+	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
+	LocalRuntimeTypePi          LocalRuntimeType = "pi"
+)
+
+// Valid indicates whether the value is a known member of the LocalRuntimeType enum.
+func (e LocalRuntimeType) Valid() bool {
+	switch e {
+	case LocalRuntimeTypeAntigravity:
+		return true
+	case LocalRuntimeTypeClaude:
+		return true
+	case LocalRuntimeTypeCodex:
+		return true
+	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeGemini:
+		return true
+	case LocalRuntimeTypeHermes:
+		return true
+	case LocalRuntimeTypeOpencode:
+		return true
+	case LocalRuntimeTypePi:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LookAroundCadencePreset.
 const (
 	LookAroundCadencePresetCustomHours LookAroundCadencePreset = "custom_hours"
@@ -4391,8 +4427,11 @@ type AgentAgentChangeResponse struct {
 	MessageId *Id `json:"message_id,omitempty"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	RoomId *Id                            `json:"room_id,omitempty"`
-	Status AgentAgentChangeResponseStatus `json:"status"`
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// Runtime Effective runtime, model, and reasoning effort bound to a newly created Agent.
+	Runtime *AgentCreatedRuntimeSummary    `json:"runtime,omitempty"`
+	Status  AgentAgentChangeResponseStatus `json:"status"`
 }
 
 // AgentAgentChangeResponseStatus defines model for AgentAgentChangeResponse.Status.
@@ -4771,15 +4810,20 @@ type AgentContextMemberAgentType string
 // AgentContextMemberKind defines model for AgentContextMember.Kind.
 type AgentContextMemberKind string
 
-// AgentCreateAgentRequest A new General Agent for the calling Agent's Sponsor. Sponsor, Runtime, and Room are derived by TeamHub, never accepted from the caller.
+// AgentCreateAgentRequest A new General Agent for the calling Agent's Sponsor. Sponsor and Room are derived by TeamHub, never accepted from the caller. Runtime, model, and reasoning_effort are optional; when omitted they inherit from the initiating Agent, falling back to the Sponsor's Another Me (Linger) and then the Computer default.
 type AgentCreateAgentRequest struct {
 	Description *string `json:"description,omitempty"`
 
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
-	Name         string            `json:"name"`
-	Prompt       string            `json:"prompt"`
-	TemplateId   *string           `json:"template_id,omitempty"`
+
+	// Model Optional explicit model identifier override.
+	Model           *string               `json:"model,omitempty"`
+	Name            string                `json:"name"`
+	Prompt          string                `json:"prompt"`
+	ReasoningEffort *AgentReasoningEffort `json:"reasoning_effort,omitempty"`
+	RuntimeType     *LocalRuntimeType     `json:"runtime_type,omitempty"`
+	TemplateId      *string               `json:"template_id,omitempty"`
 }
 
 // AgentCreateRoutineRequest defines model for AgentCreateRoutineRequest.
@@ -4912,6 +4956,13 @@ type AgentCreateWikiProposalRequest struct {
 // AgentCreateWikiProposalResponse defines model for AgentCreateWikiProposalResponse.
 type AgentCreateWikiProposalResponse struct {
 	Proposal AgentWikiProposal `json:"proposal"`
+}
+
+// AgentCreatedRuntimeSummary Effective runtime, model, and reasoning effort bound to a newly created Agent.
+type AgentCreatedRuntimeSummary struct {
+	Model           string                `json:"model"`
+	ReasoningEffort *AgentReasoningEffort `json:"reasoning_effort,omitempty"`
+	RuntimeType     LocalRuntimeType      `json:"runtime_type"`
 }
 
 // AgentCreationActorIds Duplicate-free TeamHub Actor identifiers in caller-supplied order.
@@ -6737,6 +6788,9 @@ type AgentReadMessageAuthorKind string
 
 // AgentReadMessageMessageKind defines model for AgentReadMessage.MessageKind.
 type AgentReadMessageMessageKind string
+
+// AgentReasoningEffort defines model for AgentReasoningEffort.
+type AgentReasoningEffort = string
 
 // AgentReferenceMessageSegment Actor-reference segment. Include type: reference, content, target, and target_type.
 type AgentReferenceMessageSegment struct {
@@ -9016,6 +9070,9 @@ type JuryVoteLight string
 
 // JuryVoteStance Structured stance cast by one juror during synthesis.
 type JuryVoteStance string
+
+// LocalRuntimeType defines model for LocalRuntimeType.
+type LocalRuntimeType string
 
 // LookAroundCadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
 type LookAroundCadencePreset string

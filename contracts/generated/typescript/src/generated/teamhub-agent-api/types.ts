@@ -4706,13 +4706,36 @@ export interface components {
     AgentTemplateListResponse: {
       items: components["schemas"]["AgentTemplatePackage"][];
     };
-    /** @description A new General Agent for the calling Agent's Sponsor. Sponsor, Runtime, and Room are derived by TeamHub, never accepted from the caller. */
+    /** @enum {string} */
+    LocalRuntimeType:
+      | "codex"
+      | "claude"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes";
+    AgentReasoningEffort: string;
+    /** @description A new General Agent for the calling Agent's Sponsor. Sponsor and Room are derived by TeamHub, never accepted from the caller. Runtime, model, and reasoning_effort are optional; when omitted they inherit from the initiating Agent, falling back to the Sponsor's Another Me (Linger) and then the Computer default. */
     AgentCreateAgentRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
       name: string;
       description?: string;
       prompt: string;
       template_id?: string;
+      /** @description Optional explicit local runtime harness override. */
+      runtime_type?: components["schemas"]["LocalRuntimeType"];
+      /** @description Optional explicit model identifier override. */
+      model?: string;
+      /** @description Optional explicit thinking effort override. */
+      reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
+    };
+    /** @description Effective runtime, model, and reasoning effort bound to a newly created Agent. */
+    AgentCreatedRuntimeSummary: {
+      runtime_type: components["schemas"]["LocalRuntimeType"];
+      model: string;
+      reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
     };
     /** @description applied means TeamHub made the change now. confirmation_pending means it waits for the Sponsor's card; TeamHub runs it after approval and tells the caller the result. */
     AgentAgentChangeResponse: {
@@ -4726,6 +4749,8 @@ export interface components {
       message_id?: components["schemas"]["Id"];
       /** @description The confirmation card's decision, when pending. */
       interaction_id?: components["schemas"]["Id"];
+      /** @description Effective runtime, model, and reasoning effort bound to a newly created Agent. */
+      runtime?: components["schemas"]["AgentCreatedRuntimeSummary"];
     };
     /** @description Dispatch work immediately to an active General Agent owned by the calling Agent's Sponsor, either by waking it in its own Direct Room with the Sponsor (mode=direct) or by starting a background Task under its specialist identity (mode=task). */
     AgentDispatchRequest: {

@@ -136,7 +136,7 @@ export function acceptTenantAgentCreation(runtime: TestTeamHubRuntime) {
         created_by: actorRef(seed.identity.actors[0]!),
         description: input.description ?? "",
         instructions: input.instructions,
-        runtime: input.runtime,
+        runtime: input.runtime as TestTenantAgent["runtime"],
         skill_bindings: input.skill_bindings ?? [],
         updated_at: now,
         visibility_scope: input.visibility_scope ?? "sponsor",

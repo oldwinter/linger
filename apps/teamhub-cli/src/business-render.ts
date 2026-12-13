@@ -255,9 +255,18 @@ export function renderBusinessResult(command: string, result: Json): string {
       ].join("\n");
     if (command === "agent update")
       return `Applied the change to Agent ${singleLine(result.actor_id)}.`;
-    return result.room_id === undefined
-      ? `Created Agent ${singleLine(result.actor_id)}.`
-      : `Created Agent ${singleLine(result.actor_id)} in Room ${singleLine(result.room_id)}. Wake it with an Agent reference in that Room.`;
+    const headline =
+      result.room_id === undefined
+        ? `Created Agent ${singleLine(result.actor_id)}.`
+        : `Created Agent ${singleLine(result.actor_id)} in Room ${singleLine(result.room_id)}. Wake it with an Agent reference in that Room.`;
+    const runtime = result.runtime as Json | undefined;
+    if (!runtime || typeof runtime !== "object") return headline;
+    const effort =
+      typeof runtime.reasoning_effort === "string" &&
+      runtime.reasoning_effort.trim() !== ""
+        ? ` (reasoning effort: ${singleLine(runtime.reasoning_effort)})`
+        : "";
+    return `${headline}\nRuntime: ${singleLine(runtime.runtime_type)} / ${singleLine(runtime.model)}${effort}`;
   }
   if (command === "agent dispatch") {
     if (result.mode === "task")
