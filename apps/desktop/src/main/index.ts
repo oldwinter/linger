@@ -87,7 +87,7 @@ import { offlineMessages } from "../shell/offline.messages.js";
 import { buildV2HealthProbes } from "./v2-runtime-helpers.js";
 import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
-import { LocalModelsStorage } from "./local-models-storage.js";
+import { storageHosts } from "./vault-mirror-storage.js";
 import {
   LocalServerModule,
   signInWithLocalIdentity,
@@ -1204,12 +1204,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       tailscaleMesh,
       pinnedCards,
       optionalPacks: optionalPacks.manager,
-      localModelsStorage: new LocalModelsStorage({
-        resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
-        openPath: (directoryPath) => shell.openPath(directoryPath),
-        openWithXdg,
-        showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
-      }),
+      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
       artifactFiles: new ArtifactFiles({
         cacheRoot: path.join(userData, "artifact-files"),
         downloadsDir: app.getPath("downloads"),

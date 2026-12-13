@@ -233,6 +233,7 @@ type App struct {
 	mobileRelaySync            sync.Mutex
 	agents                     *agentregistry.Service
 	agentPackages              agentPackageService
+	vaultMirror                vaultMirrorService
 	pinnedWidgets              pinnedWidgetService
 	agentPackagePreview        agentPackagePreviewService
 	lifeAlchemy                lifeAlchemyService
@@ -677,6 +678,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerIMChannels(cfg); err != nil {
 		return err
 	}
+	a.registerVaultMirror()
 	return nil
 }
 
@@ -1266,6 +1268,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			}
 			if a.interruptReconnectTrigger != nil {
 				a.interruptReconnectTrigger.Close()
+			}
+			if a.vaultMirror != nil {
+				a.vaultMirror.Close()
 			}
 			a.activeStreamsWG.Wait()
 			a.workerWG.Wait()

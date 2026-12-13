@@ -1,0 +1,560 @@
+import {
+  Alert02Icon,
+  CheckmarkCircle01Icon,
+  File01Icon,
+  FolderOpenIcon,
+  LockIcon,
+  Search01Icon,
+  Shield01Icon,
+} from "@hugeicons/core-free-icons";
+import { useMemo, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import type {
+  VaultMirrorClient,
+  VaultMirrorFileSyncStatus,
+  VaultMirrorPolicy,
+  VaultMirrorRedactionFinding,
+  VaultMirrorSettingsPatchRequest,
+  VaultMirrorTreeEntry,
+} from "@/features/teamhub/teamhub-vault-mirror-client";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { DiffViewer } from "./diff-viewer";
+import { RecoveryEmptyPane, RecoverySplitPane } from "./split-pane";
+import { vaultRecoveryMessages as m } from "./vault-recovery.messages";
+import { useVaultMirrorFile } from "./vault-recovery-queries";
+
+export interface VaultMirrorBrowserProps {
+  readonly client: VaultMirrorClient;
+  readonly tenantId: string;
+  readonly entries: readonly VaultMirrorTreeEntry[];
+  readonly localMirrorPath?: string;
+  readonly canRevealOnDesktop: boolean;
+  readonly isExpert: boolean;
+  readonly policy: VaultMirrorPolicy;
+  readonly selectedPath: string | undefined;
+  readonly onSelectPath: (relativePath: string) => void;
+  readonly onRevealFile?: (relativePath: string) => void;
+  readonly onApply: (relativePath: string, force: boolean) => Promise<void>;
+  readonly onDiscard: (relativePath: string) => Promise<void>;
+  readonly onSavePolicy: (
+    patch: VaultMirrorSettingsPatchRequest,
+  ) => Promise<void>;
+  readonly applyPending: boolean;
+  readonly discardPending: boolean;
+  readonly policySaving: boolean;
+  readonly blockedSecrets: readonly VaultMirrorRedactionFinding[];
+}
+
+function statusPillProps(
+  status: VaultMirrorFileSyncStatus,
+  t: ReturnType<typeof useT>,
+): {
+  label: string;
+  tone: "danger" | "info" | "neutral" | "success" | "warning";
+} {
+  switch (status) {
+    case "synced":
+      return { label: t(m.statusSynced), tone: "success" };
+    case "local_modified":
+      return { label: t(m.statusLocalModified), tone: "warning" };
+    case "conflict":
+      return { label: t(m.statusConflict), tone: "danger" };
+    case "read_only_modified":
+      return { label: t(m.statusReadOnlyModified), tone: "warning" };
+    case "redacted_readonly":
+      return { label: t(m.statusRedactedReadonly), tone: "info" };
+    case "orphaned_local_edit":
+      return { label: t(m.statusOrphaned), tone: "warning" };
+    case "missing_on_disk":
+      return { label: t(m.statusMissing), tone: "neutral" };
+  }
+}
+
+export function VaultMirrorBrowser({
+  applyPending,
+  blockedSecrets,
+  canRevealOnDesktop,
+  client,
+  discardPending,
+  entries,
+  isExpert,
+  onApply,
+  onDiscard,
+  onRevealFile,
+  onSavePolicy,
+  onSelectPath,
+  policy,
+  policySaving,
+  selectedPath,
+  tenantId,
+}: VaultMirrorBrowserProps) {
+  const t = useT();
+  const [search, setSearch] = useState("");
+  const [autoSyncDraft, setAutoSyncDraft] = useState(policy.auto_sync);
+  const [debounceDraft, setDebounceDraft] = useState(
+    String(policy.debounce_ms),
+  );
+  const [retentionDraft, setRetentionDraft] = useState(
+    String(policy.retention_days),
+  );
+  const [maxSnapshotsDraft, setMaxSnapshotsDraft] = useState(
+    String(policy.max_snapshots),
+  );
+  const [maxMiBDraft, setMaxMiBDraft] = useState(
+    String(Math.round(policy.max_total_bytes / (1024 * 1024))),
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (entry.asset_kind === "readme" && !isExpert) return false;
+      if (!q) return true;
+      return (
+        entry.relative_path.toLowerCase().includes(q) ||
+        (entry.agent_name?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [entries, isExpert, search]);
+
+  const profileEntries = useMemo(
+    () =>
+      filtered.filter(
+        (e) =>
+          e.asset_kind === "user_profile" ||
+          e.asset_kind === "rules" ||
+          e.asset_kind === "readme",
+      ),
+    [filtered],
+  );
+  const agentEntries = useMemo(
+    () =>
+      filtered.filter(
+        (e) =>
+          e.asset_kind !== "user_profile" &&
+          e.asset_kind !== "rules" &&
+          e.asset_kind !== "readme",
+      ),
+    [filtered],
+  );
+
+  const effectivePath =
+    selectedPath && entries.some((e) => e.relative_path === selectedPath)
+      ? selectedPath
+      : (filtered.find(
+          (e) =>
+            e.sync_status === "local_modified" || e.sync_status === "conflict",
+        )?.relative_path ?? filtered[0]?.relative_path);
+
+  const fileQuery = useVaultMirrorFile(client, tenantId, effectivePath);
+  const detail = fileQuery.data;
+
+  async function handlePolicySubmit(event: React.FormEvent) {
+    event.preventDefault();
+    const debounceMs = Number.parseInt(debounceDraft, 10);
+    const retentionDays = Number.parseInt(retentionDraft, 10);
+    const maxSnapshots = Number.parseInt(maxSnapshotsDraft, 10);
+    const maxMiB = Number.parseInt(maxMiBDraft, 10);
+    await onSavePolicy({
+      auto_sync: autoSyncDraft,
+      ...(Number.isFinite(debounceMs) ? { debounce_ms: debounceMs } : {}),
+      ...(Number.isFinite(retentionDays)
+        ? { retention_days: retentionDays }
+        : {}),
+      ...(Number.isFinite(maxSnapshots) ? { max_snapshots: maxSnapshots } : {}),
+      ...(Number.isFinite(maxMiB)
+        ? { max_total_bytes: maxMiB * 1024 * 1024 }
+        : {}),
+    });
+  }
+
+  return (
+    <div className="space-y-4">
+      <RecoverySplitPane
+        left={
+          <>
+            <div className="border-b border-app-border p-3">
+              <label className="relative flex items-center">
+                <Icon
+                  className="pointer-events-none absolute left-2.5 text-app-muted"
+                  icon={Search01Icon}
+                  size={14}
+                />
+                <input
+                  aria-label={t(m.mirrorSearchPlaceholder)}
+                  className="h-8 w-full rounded-lg border border-border bg-app-surface-soft pr-3 pl-8 text-xs text-app-ink placeholder:text-app-placeholder focus:border-app-field-focus focus:outline-none"
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t(m.mirrorSearchPlaceholder)}
+                  type="search"
+                  value={search}
+                />
+              </label>
+            </div>
+
+            <div className="max-h-140 flex-1 overflow-y-auto p-2">
+              {filtered.length === 0 ? (
+                <p className="px-2.5 py-6 text-center text-xs text-app-muted">
+                  {t(m.mirrorEmpty)}
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {profileEntries.length > 0 ? (
+                    <div>
+                      <div className="px-2 pb-1 text-[11px] font-medium text-app-muted">
+                        {t(m.mirrorGroupProfile)}
+                      </div>
+                      <div className="space-y-0.5">
+                        {profileEntries.map((entry) => (
+                          <FileTreeRow
+                            entry={entry}
+                            key={entry.relative_path}
+                            onSelect={onSelectPath}
+                            selected={entry.relative_path === effectivePath}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {agentEntries.length > 0 ? (
+                    <div>
+                      <div className="px-2 pb-1 text-[11px] font-medium text-app-muted">
+                        {t(m.mirrorGroupAgents)}
+                      </div>
+                      <div className="space-y-0.5">
+                        {agentEntries.map((entry) => (
+                          <FileTreeRow
+                            entry={entry}
+                            key={entry.relative_path}
+                            onSelect={onSelectPath}
+                            selected={entry.relative_path === effectivePath}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          </>
+        }
+        right={
+          !effectivePath ? (
+            <RecoveryEmptyPane message={t(m.mirrorSelectPrompt)} />
+          ) : fileQuery.isPending ? (
+            <div className="space-y-3 p-4">
+              <Skeleton className="h-5 w-1/2" />
+              <Skeleton className="h-32 w-full" />
+            </div>
+          ) : detail ? (
+            <div className="flex min-w-0 flex-col">
+              {/* File Header */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-border px-4 py-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate font-mono text-xs font-medium text-app-ink">
+                      {detail.entry.relative_path}
+                    </span>
+                    <StatusPill
+                      tone={statusPillProps(detail.entry.sync_status, t).tone}
+                    >
+                      {statusPillProps(detail.entry.sync_status, t).label}
+                    </StatusPill>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-app-muted">
+                    <span>
+                      {detail.entry.editable
+                        ? t(m.editableBadge)
+                        : t(m.readOnlyBadge)}
+                    </span>
+                    {detail.entry.agent_name ? (
+                      <span>· {detail.entry.agent_name}</span>
+                    ) : null}
+                    {isExpert && detail.entry.base_revision ? (
+                      <span className="font-mono">
+                        · {t(m.expertMetadataRevision)}:{" "}
+                        {detail.entry.base_revision}
+                      </span>
+                    ) : null}
+                    {isExpert && detail.entry.authority_sha256 ? (
+                      <span className="font-mono">
+                        · {t(m.expertMetadataDigest)}:{" "}
+                        {detail.entry.authority_sha256.slice(0, 12)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                {canRevealOnDesktop && onRevealFile ? (
+                  <Button
+                    onClick={() => onRevealFile(detail.entry.relative_path)}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={FolderOpenIcon} size={14} />
+                    {t(m.revealInFolder)}
+                  </Button>
+                ) : null}
+              </div>
+
+              <div className="min-w-0 space-y-3 p-4">
+                {/* Redacted Notice */}
+                {detail.entry.apply_back_blocked ||
+                detail.redactions.length > 0 ? (
+                  <div className="flex items-start gap-2.5 rounded-lg border border-app-border bg-app-surface-soft px-3.5 py-2.5 text-xs text-app-ink">
+                    <Icon
+                      className="mt-0.5 shrink-0 text-app-info"
+                      icon={Shield01Icon}
+                      size={16}
+                    />
+                    <div className="min-w-0 space-y-1">
+                      <p>{t(m.redactedNotice)}</p>
+                      {isExpert && detail.redactions.length > 0 ? (
+                        <ul className="space-y-0.5 font-mono text-[11px] text-app-muted">
+                          {detail.redactions.map((finding, idx) => (
+                            <li key={`${finding.masked_location}-${idx}`}>
+                              {finding.masked_location} ({finding.rule})
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Secret-Blocked Apply Notice */}
+                {blockedSecrets.length > 0 ? (
+                  <div className="flex items-start gap-2.5 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-3.5 py-2.5 text-xs text-app-danger">
+                    <Icon
+                      className="mt-0.5 shrink-0"
+                      icon={Alert02Icon}
+                      size={16}
+                    />
+                    <div className="min-w-0 space-y-1">
+                      <p className="font-medium">{t(m.secretBlockedTitle)}</p>
+                      <p>{t(m.secretBlockedBody)}</p>
+                      <ul className="font-mono text-[11px]">
+                        {blockedSecrets.map((finding, idx) => (
+                          <li key={`${finding.masked_location}-${idx}`}>
+                            {finding.masked_location} ({finding.rule})
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* External Edit / Conflict Review Bar */}
+                {detail.entry.sync_status === "local_modified" ||
+                detail.entry.sync_status === "conflict" ||
+                detail.entry.sync_status === "read_only_modified" ? (
+                  <div className="space-y-3">
+                    <div
+                      className={cn(
+                        "flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-3 text-xs",
+                        detail.entry.sync_status === "conflict"
+                          ? "border-app-danger-border bg-app-status-danger-surface"
+                          : "border-app-border-strong bg-app-surface-soft",
+                      )}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="font-medium text-app-ink">
+                          {detail.entry.sync_status === "conflict"
+                            ? t(m.conflictBannerTitle)
+                            : t(m.externalEditBannerTitle)}
+                        </p>
+                        <p className="text-app-muted">
+                          {detail.entry.sync_status === "conflict"
+                            ? t(m.conflictBannerBody)
+                            : t(m.externalEditBannerBody)}
+                        </p>
+                      </div>
+
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        {detail.entry.editable &&
+                        !detail.entry.apply_back_blocked ? (
+                          <Button
+                            loading={applyPending}
+                            onClick={() =>
+                              void onApply(
+                                detail.entry.relative_path,
+                                detail.entry.sync_status === "conflict",
+                              )
+                            }
+                            size="compact"
+                            tone="primary"
+                          >
+                            <Icon icon={CheckmarkCircle01Icon} size={14} />
+                            {detail.entry.sync_status === "conflict"
+                              ? t(m.applyForceChanges)
+                              : t(m.applyLocalChanges)}
+                          </Button>
+                        ) : null}
+                        <Button
+                          loading={discardPending}
+                          onClick={() =>
+                            void onDiscard(detail.entry.relative_path)
+                          }
+                          size="compact"
+                          tone="secondary"
+                        >
+                          {t(m.discardLocalChanges)}
+                        </Button>
+                      </div>
+                    </div>
+
+                    <DiffViewer
+                      addedLines={detail.added_lines}
+                      afterLabel={t(m.diffLabelLocalDisk)}
+                      beforeLabel={t(m.diffLabelAuthority)}
+                      hunks={detail.diff_hunks}
+                      removedLines={detail.removed_lines}
+                      title={detail.entry.relative_path}
+                    />
+                  </div>
+                ) : (
+                  <div className="overflow-hidden rounded-lg border border-app-border bg-app-surface-soft">
+                    <pre className="max-h-104 overflow-auto p-3.5 font-mono text-xs leading-5 whitespace-pre-wrap break-words text-app-ink">
+                      {detail.authority_content}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null
+        }
+      />
+
+      {/* Expert Mode: Retention & Sync Policy Card */}
+      {isExpert ? (
+        <section className="rounded-xl border border-app-border bg-app-surface p-4">
+          <h3 className="text-xs font-medium text-app-ink">
+            {t(m.expertPolicyTitle)}
+          </h3>
+          <form
+            className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5"
+            onSubmit={(e) => void handlePolicySubmit(e)}
+          >
+            <label className="flex items-center gap-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-app-ink">
+              <input
+                checked={autoSyncDraft}
+                onChange={(e) => setAutoSyncDraft(e.target.checked)}
+                type="checkbox"
+              />
+              <span>{t(m.expertAutoSync)}</span>
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-app-muted">
+              <span>{t(m.expertDebounceLabel)}</span>
+              <input
+                className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
+                max={15000}
+                min={250}
+                onChange={(e) => setDebounceDraft(e.target.value)}
+                type="number"
+                value={debounceDraft}
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-app-muted">
+              <span>{t(m.expertRetentionDaysLabel)}</span>
+              <input
+                className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
+                max={365}
+                min={7}
+                onChange={(e) => setRetentionDraft(e.target.value)}
+                type="number"
+                value={retentionDraft}
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-app-muted">
+              <span>{t(m.expertMaxSnapshotsLabel)}</span>
+              <input
+                className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
+                max={2000}
+                min={20}
+                onChange={(e) => setMaxSnapshotsDraft(e.target.value)}
+                type="number"
+                value={maxSnapshotsDraft}
+              />
+            </label>
+
+            <div className="flex items-end gap-2">
+              <label className="flex flex-1 flex-col gap-1 text-[11px] text-app-muted">
+                <span>{t(m.expertMaxSizeLabel)}</span>
+                <input
+                  className="h-8 rounded-lg border border-border bg-app-surface-soft px-2.5 font-mono text-xs text-app-ink"
+                  max={1024}
+                  min={10}
+                  onChange={(e) => setMaxMiBDraft(e.target.value)}
+                  type="number"
+                  value={maxMiBDraft}
+                />
+              </label>
+              <Button
+                loading={policySaving}
+                size="compact"
+                tone="secondary"
+                type="submit"
+              >
+                {t(m.expertSavePolicy)}
+              </Button>
+            </div>
+          </form>
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
+function FileTreeRow({
+  entry,
+  onSelect,
+  selected,
+}: {
+  readonly entry: VaultMirrorTreeEntry;
+  readonly selected: boolean;
+  readonly onSelect: (path: string) => void;
+}) {
+  const isChanged =
+    entry.sync_status === "local_modified" || entry.sync_status === "conflict";
+  return (
+    <button
+      className={cn(
+        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+        selected
+          ? "bg-app-selected font-medium text-app-ink"
+          : "text-app-ink hover:bg-app-hover",
+      )}
+      onClick={() => onSelect(entry.relative_path)}
+      type="button"
+    >
+      <span className="flex min-w-0 flex-1 items-center gap-2">
+        <Icon
+          className="shrink-0 text-app-muted"
+          icon={entry.editable ? File01Icon : LockIcon}
+          size={14}
+        />
+        <span className="truncate font-mono text-[11.5px]">
+          {entry.relative_path}
+        </span>
+      </span>
+      {isChanged ? (
+        <span
+          className={cn(
+            "h-2 w-2 shrink-0 rounded-full",
+            entry.sync_status === "conflict"
+              ? "bg-app-danger"
+              : "bg-app-warning",
+          )}
+        />
+      ) : null}
+    </button>
+  );
+}

@@ -4023,3 +4023,108 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human consent-gated conversion of conversation excerpts into a new or reused Helper.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/status
+    operation_id: getVaultMirrorStatus
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Vault Mirror status overview in Web and Desktop settings.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/vault-mirror/settings
+    operation_id: updateVaultMirrorSettings
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Vault Mirror sync and retention policy settings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/sync
+    operation_id: syncVaultMirror
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor on-demand Local Vault Mirror sync trigger.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/tree
+    operation_id: getVaultMirrorTree
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive Local Vault Mirror file browser tree.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/file
+    operation_id: getVaultMirrorFile
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive Local Vault Mirror file and external-edit diff viewer.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/apply
+    operation_id: applyVaultMirrorEdits
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor explicit diff review and confirmation to apply external mirror edits back to authority.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/discard
+    operation_id: discardVaultMirrorEdits
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor explicit confirmation to discard unapplied external mirror edits.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/archive
+    operation_id: downloadVaultMirrorArchive
+    domain: recovery
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Streaming redacted ZIP download of the Local Vault Mirror for browser-only sessions.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots
+    operation_id: listRecoverySnapshots
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot timeline list.
+  - method: POST
+    path: /v0/tenants/{tenantId}/recovery/snapshots
+    operation_id: createRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor manual Local Time Machine backup snapshot creation.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: getRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot metadata and asset manifest inspection.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: updateRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot pin and note management.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: deleteRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor confirmed deletion of an unpinned Local Time Machine snapshot.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/diff
+    operation_id: diffRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive line-level diff comparing a snapshot against current authority.
+  - method: POST
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore
+    operation_id: restoreRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor confirmed reversible rollback with automatic pre-rollback safety snapshot.

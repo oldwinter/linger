@@ -1,0 +1,1213 @@
+package vaultmirror
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/personalprofile"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+)
+
+// Config configures the Vault Mirror and Local Recovery domain service.
+type Config struct {
+	Pool                *pgxpool.Pool
+	Artifacts           artifact.ObjectStore
+	AgentRegistry       *agentregistry.Service
+	AgentRuntimeState   *agentruntimestate.Service
+	PersonalProfile     *personalprofile.Service
+	Proactive           *proactive.Service
+	MCPServers          *mcpserver.Service
+	LookAround          *lookaround.Service
+	Reminders           *reminder.Service
+	Logger              *slog.Logger
+	IsLocalInstallation bool
+	MirrorRoot          string
+	RecoveryRoot        string
+	Now                 func() time.Time
+}
+
+// Service owns the readable Agent Vault Mirror and Local Recovery time machine.
+type Service struct {
+	backend             authorityBackend
+	logger              *slog.Logger
+	isLocalInstallation bool
+	mirrorRoot          string
+	recoveryRoot        string
+	now                 func() time.Time
+	coordinator         *syncCoordinator
+}
+
+// New constructs a Service from TeamHub dependencies and storage roots.
+func New(cfg Config) *Service {
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	backend := &pgAuthorityBackend{
+		pool:              cfg.Pool,
+		artifacts:         cfg.Artifacts,
+		agentRegistry:     cfg.AgentRegistry,
+		agentRuntimeState: cfg.AgentRuntimeState,
+		personalProfile:   cfg.PersonalProfile,
+		proactive:         cfg.Proactive,
+		mcpServers:        cfg.MCPServers,
+		lookAround:        cfg.LookAround,
+		reminders:         cfg.Reminders,
+		logger:            logger,
+	}
+	return newWithBackend(backend, logger, cfg.IsLocalInstallation, cfg.MirrorRoot, cfg.RecoveryRoot, nowFn)
+}
+
+func newWithBackend(
+	backend authorityBackend,
+	logger *slog.Logger,
+	isLocalInstallation bool,
+	mirrorRoot, recoveryRoot string,
+	nowFn func() time.Time,
+) *Service {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	svc := &Service{
+		backend:             backend,
+		logger:              logger,
+		isLocalInstallation: isLocalInstallation,
+		mirrorRoot:          strings.TrimSpace(mirrorRoot),
+		recoveryRoot:        strings.TrimSpace(recoveryRoot),
+		now:                 nowFn,
+	}
+	svc.coordinator = newSyncCoordinator(nowFn, svc.flushScheduledSync)
+	return svc
+}
+
+// Close drains debounced sync timers without leaking goroutines.
+func (s *Service) Close() {
+	if s == nil || s.coordinator == nil {
+		return
+	}
+	s.coordinator.Close()
+}
+
+// MirrorDirForOwner returns the isolated on-disk mirror root for one (tenant, owner).
+func (s *Service) MirrorDirForOwner(tenantID, ownerActorID string) string {
+	return filepath.Join(s.mirrorRoot, sanitizeDirSegment(tenantID), sanitizeDirSegment(ownerActorID))
+}
+
+// RecoveryDirForOwner returns the strictly separate Local Recovery root for one (tenant, owner).
+func (s *Service) RecoveryDirForOwner(tenantID, ownerActorID string) string {
+	return filepath.Join(s.recoveryRoot, sanitizeDirSegment(tenantID), sanitizeDirSegment(ownerActorID))
+}
+
+// GetStatus returns mirror sync status, pending external edits, and recovery metrics.
+func (s *Service) GetStatus(ctx context.Context, accountID, tenantID string) (MirrorStatus, error) {
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return MirrorStatus{}, err
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.statusLocked(ctx, owner, nil, nil)
+}
+
+// UpdateSettings updates mirror auto-sync, debounce, and retention caps, pruning immediately.
+func (s *Service) UpdateSettings(ctx context.Context, accountID, tenantID string, patch PolicyPatch) (MirrorStatus, error) {
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return MirrorStatus{}, err
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
+	policy, err := LoadPolicy(recoveryDir)
+	if err != nil {
+		return MirrorStatus{}, err
+	}
+	if patch.AutoSync != nil {
+		policy.AutoSync = *patch.AutoSync
+	}
+	if patch.DebounceMS != nil {
+		policy.DebounceMS = *patch.DebounceMS
+	}
+	if patch.RetentionDays != nil {
+		policy.RetentionDays = *patch.RetentionDays
+	}
+	if patch.MaxSnapshots != nil {
+		policy.MaxSnapshots = *patch.MaxSnapshots
+	}
+	if patch.MaxTotalBytes != nil {
+		policy.MaxTotalBytes = *patch.MaxTotalBytes
+	}
+	saved, err := SavePolicy(recoveryDir, policy)
+	if err != nil {
+		return MirrorStatus{}, err
+	}
+	_, _ = PruneSnapshots(recoveryDir, saved, s.now().UTC())
+	return s.statusLocked(ctx, owner, nil, nil)
+}
+
+// SyncNow executes an immediate incremental mirror projection (never overwriting external edits).
+func (s *Service) SyncNow(ctx context.Context, accountID, tenantID string) (SyncResult, error) {
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.syncLocked(ctx, owner, nil)
+}
+
+// GetTree returns the live mirror file tree and per-file external edit / conflict state.
+func (s *Service) GetTree(ctx context.Context, accountID, tenantID, agentActorID string) (MirrorStatus, []TreeEntry, error) {
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return MirrorStatus{}, nil, err
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return MirrorStatus{}, nil, err
+	}
+	rendered, _, redactions, err := s.renderWorkspace(ws)
+	if err != nil {
+		return MirrorStatus{}, nil, err
+	}
+	s.detectOutOfBandDreamingLocked(owner, ws, rendered, redactions)
+
+	mirrorDir := s.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+	_, _, entries, err := InspectDisk(mirrorDir, rendered)
+	if err != nil {
+		return MirrorStatus{}, nil, err
+	}
+	status, err := s.statusLocked(ctx, owner, rendered, entries)
+	if err != nil {
+		return MirrorStatus{}, nil, err
+	}
+	if agentActorID != "" {
+		filtered := make([]TreeEntry, 0, len(entries))
+		for _, e := range entries {
+			if e.AgentActorID == agentActorID {
+				filtered = append(filtered, e)
+			}
+		}
+		entries = filtered
+	}
+	return status, entries, nil
+}
+
+// GetFileDetail returns authoritative text, optional on-disk text, and unified line diff.
+func (s *Service) GetFileDetail(ctx context.Context, accountID, tenantID, relativePath string) (FileDetail, error) {
+	cleanRel, err := ValidateRelativePath(relativePath)
+	if err != nil {
+		return FileDetail{}, err
+	}
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return FileDetail{}, err
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return FileDetail{}, err
+	}
+	rendered, _, _, err := s.renderWorkspace(ws)
+	if err != nil {
+		return FileDetail{}, err
+	}
+	mirrorDir := s.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+	_, _, entries, err := InspectDisk(mirrorDir, rendered)
+	if err != nil {
+		return FileDetail{}, err
+	}
+	var matched *TreeEntry
+	for i := range entries {
+		if entries[i].RelativePath == cleanRel {
+			matched = &entries[i]
+			break
+		}
+	}
+	if matched == nil {
+		return FileDetail{}, ErrNotFound
+	}
+	authContent := ""
+	var redactions []RedactionFinding
+	if file, ok := rendered[cleanRel]; ok {
+		authContent = string(file.Content)
+		redactions = file.Redactions
+	}
+	if redactions == nil {
+		redactions = []RedactionFinding{}
+	}
+
+	var diskContent *string
+	var diffHunks []DiffHunk
+	var added, removed int
+	if rawDisk, readErr := readContainedFile(mirrorDir, cleanRel, MaxMirrorFileReadBytes); readErr == nil {
+		str := string(rawDisk)
+		diskContent = &str
+		if str != authContent {
+			diffHunks, added, removed, _ = ComputeLineDiff(authContent, str, 3)
+		}
+	}
+	if diffHunks == nil {
+		diffHunks = []DiffHunk{}
+	}
+	return FileDetail{
+		Entry:            *matched,
+		AuthorityContent: authContent,
+		DiskContent:      diskContent,
+		DiffHunks:        diffHunks,
+		AddedLines:       added,
+		RemovedLines:     removed,
+		Redactions:       redactions,
+	}, nil
+}
+
+// ApplyExternalEdits explicitly validates, scans for secrets, captures a
+// pre_mirror_apply snapshot, and applies external disk edits back to TeamHub authority.
+func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID string, paths []string, force bool) (ApplyResult, error) {
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	rendered, _, redactions, err := s.renderWorkspace(ws)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	mirrorDir := s.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+	_, _, entries, err := InspectDisk(mirrorDir, rendered)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	entryByPath := make(map[string]TreeEntry, len(entries))
+	for _, e := range entries {
+		entryByPath[e.RelativePath] = e
+	}
+
+	targetPaths := make([]string, 0, len(paths))
+	if len(paths) == 0 {
+		for _, e := range entries {
+			if e.SyncStatus == SyncStatusLocalModified || (force && e.SyncStatus == SyncStatusConflict) {
+				targetPaths = append(targetPaths, e.RelativePath)
+			}
+		}
+	} else {
+		for _, p := range paths {
+			clean, valErr := ValidateRelativePath(p)
+			if valErr != nil {
+				return ApplyResult{}, valErr
+			}
+			targetPaths = append(targetPaths, clean)
+		}
+	}
+	slices.Sort(targetPaths)
+	targetPaths = slices.Compact(targetPaths)
+
+	if len(targetPaths) == 0 {
+		status, stErr := s.statusLocked(ctx, owner, rendered, entries)
+		if stErr != nil {
+			return ApplyResult{}, stErr
+		}
+		return ApplyResult{
+			AppliedPaths:   []string{},
+			Conflicts:      []ApplyConflict{},
+			BlockedSecrets: []RedactionFinding{},
+			Status:         status,
+		}, nil
+	}
+
+	type parsedEdit struct {
+		path      string
+		file      RenderedFile
+		rawText   string
+		soul      *ParsedAgentSoul
+		memory    *ParsedAgentMemory
+		profileMD string
+		rules     []proactive.Rule
+	}
+
+	edits := make([]parsedEdit, 0, len(targetPaths))
+	var conflicts []ApplyConflict
+	var blockedSecrets []RedactionFinding
+
+	for _, rel := range targetPaths {
+		file, inDesired := rendered[rel]
+		entry, inEntries := entryByPath[rel]
+		if !inDesired || !inEntries {
+			return ApplyResult{}, fmt.Errorf("%w: %s", ErrNotFound, rel)
+		}
+		if file.ApplyBackBlocked || !file.Editable {
+			return ApplyResult{}, fmt.Errorf("%w: %s (%s)", ErrReadOnly, rel, file.ReadOnlyReason)
+		}
+		diskBytes, readErr := readContainedFile(mirrorDir, rel, MaxMirrorFileReadBytes)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return ApplyResult{}, fmt.Errorf("%w: %s is missing on disk", ErrNotFound, rel)
+			}
+			return ApplyResult{}, readErr
+		}
+		rawText := string(diskBytes)
+
+		// Layer 4: refuse secrets OR redaction placeholders before writing back.
+		if findings := ScanLocalEdit(rel, rawText); len(findings) > 0 {
+			blockedSecrets = append(blockedSecrets, findings...)
+			continue
+		}
+		if entry.SyncStatus == SyncStatusConflict && !force {
+			conflicts = append(conflicts, ApplyConflict{
+				RelativePath: rel,
+				Reason:       "authority_changed_since_last_sync",
+			})
+			continue
+		}
+
+		pe := parsedEdit{path: rel, file: file, rawText: rawText}
+		switch file.AssetKind {
+		case AssetKindAgentSoul:
+			parsed, parseErr := ParseAgentSoul(rawText)
+			if parseErr != nil {
+				return ApplyResult{}, parseErr
+			}
+			pe.soul = &parsed
+		case AssetKindAgentMemory:
+			parsed, parseErr := ParseAgentMemory(rawText)
+			if parseErr != nil {
+				return ApplyResult{}, parseErr
+			}
+			pe.memory = &parsed
+		case AssetKindUserProfile:
+			md, parseErr := ParseUserProfile(rawText)
+			if parseErr != nil {
+				return ApplyResult{}, parseErr
+			}
+			pe.profileMD = md
+		case AssetKindRules:
+			rules, parseErr := ParseRulesMarkdown(rawText, ws.Rules)
+			if parseErr != nil {
+				return ApplyResult{}, parseErr
+			}
+			pe.rules = rules
+		default:
+			return ApplyResult{}, fmt.Errorf("%w: %s", ErrReadOnly, rel)
+		}
+		edits = append(edits, pe)
+	}
+
+	if len(blockedSecrets) > 0 {
+		status, _ := s.statusLocked(ctx, owner, rendered, entries)
+		return ApplyResult{
+			AppliedPaths:   []string{},
+			Conflicts:      conflicts,
+			BlockedSecrets: blockedSecrets,
+			Status:         status,
+		}, ErrSecretBlocked
+	}
+	if len(conflicts) > 0 {
+		status, _ := s.statusLocked(ctx, owner, rendered, entries)
+		return ApplyResult{
+			AppliedPaths:   []string{},
+			Conflicts:      conflicts,
+			BlockedSecrets: []RedactionFinding{},
+			Status:         status,
+		}, ErrConflict
+	}
+
+	// Fail-Closed pre_mirror_apply snapshot before mutating TeamHub authority.
+	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
+	policy, err := LoadPolicy(recoveryDir)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	safetySnap, _, err := WriteSnapshot(recoveryDir, WriteSnapshotInput{
+		TenantID:     owner.TenantID,
+		OwnerActorID: owner.OwnerActorID,
+		Trigger:      TriggerPreMirrorApply,
+		Scope:        ScopeWorkspace,
+		Note:         fmt.Sprintf("Before applying %d external local edit(s)", len(edits)),
+		Files:        mapValuesSorted(rendered),
+		Redactions:   redactions,
+		Now:          s.now().UTC(),
+	}, policy)
+	if err != nil {
+		return ApplyResult{}, fmt.Errorf("create pre-apply safety snapshot: %w", err)
+	}
+
+	agentByActorID := make(map[string]AgentWorkspaceData, len(ws.Agents))
+	for _, a := range ws.Agents {
+		agentByActorID[a.Agent.ActorID] = a
+	}
+
+	appliedPaths := make([]string, 0, len(edits))
+	forceSync := make(map[string]bool, len(edits))
+	notifyMgmtIDs := make([]string, 0)
+
+	for _, pe := range edits {
+		switch pe.file.AssetKind {
+		case AssetKindAgentSoul:
+			ag, ok := agentByActorID[pe.file.AgentActorID]
+			if !ok {
+				return ApplyResult{}, ErrNotFound
+			}
+			if err := s.backend.UpdateAgentSoul(ctx, owner, ag.Agent, *pe.soul); err != nil {
+				return ApplyResult{}, err
+			}
+			if ag.Agent.AgentManagementID != "" {
+				notifyMgmtIDs = append(notifyMgmtIDs, ag.Agent.AgentManagementID)
+			}
+		case AssetKindAgentMemory:
+			ag, ok := agentByActorID[pe.file.AgentActorID]
+			if !ok {
+				return ApplyResult{}, ErrNotFound
+			}
+			var summaryPtr *string
+			if pe.memory.HasSummary {
+				sVal := pe.memory.Summary
+				summaryPtr = &sVal
+			}
+			if err := s.backend.UpdateAgentMemory(ctx, owner, ag.Agent, ag.Memory.Revision, pe.memory.Memory, summaryPtr, "Applied local edit from Vault Mirror"); err != nil {
+				return ApplyResult{}, err
+			}
+			if ag.Agent.AgentManagementID != "" {
+				notifyMgmtIDs = append(notifyMgmtIDs, ag.Agent.AgentManagementID)
+			}
+		case AssetKindUserProfile:
+			if !ws.HasProfile || ws.ProfileRevisionID == "" {
+				return ApplyResult{}, ErrNotFound
+			}
+			if err := s.backend.UpdateUserProfile(ctx, owner, ws.ProfileRevisionID, pe.profileMD); err != nil {
+				return ApplyResult{}, err
+			}
+		case AssetKindRules:
+			if err := s.backend.UpdateRules(ctx, owner, pe.rules, ws.DeletedRules, "Applied local edit from Vault Mirror"); err != nil {
+				return ApplyResult{}, err
+			}
+		}
+		appliedPaths = append(appliedPaths, pe.path)
+		forceSync[pe.path] = true
+	}
+
+	if len(notifyMgmtIDs) > 0 {
+		slices.Sort(notifyMgmtIDs)
+		notifyMgmtIDs = slices.Compact(notifyMgmtIDs)
+		s.backend.NotifyAgentsChanged(ctx, notifyMgmtIDs)
+	}
+
+	syncRes, err := s.syncLocked(ctx, owner, forceSync)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	return ApplyResult{
+		SafetySnapshotID: safetySnap.ID,
+		AppliedPaths:     appliedPaths,
+		Conflicts:        []ApplyConflict{},
+		BlockedSecrets:   []RedactionFinding{},
+		Status:           syncRes.Status,
+	}, nil
+}
+
+// DiscardLocalEdits overwrites specified local mirror files (or all modified ones)
+// with the current authoritative TeamHub state.
+func (s *Service) DiscardLocalEdits(ctx context.Context, accountID, tenantID string, paths []string) (DiscardResult, error) {
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return DiscardResult{}, err
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return DiscardResult{}, err
+	}
+	rendered, _, _, err := s.renderWorkspace(ws)
+	if err != nil {
+		return DiscardResult{}, err
+	}
+	mirrorDir := s.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+	_, _, entries, err := InspectDisk(mirrorDir, rendered)
+	if err != nil {
+		return DiscardResult{}, err
+	}
+
+	forceMap := make(map[string]bool)
+	restoredPaths := make([]string, 0)
+	if len(paths) == 0 {
+		for _, e := range entries {
+			if e.SyncStatus != SyncStatusSynced && e.SyncStatus != SyncStatusRedactedReadOnly {
+				forceMap[e.RelativePath] = true
+				restoredPaths = append(restoredPaths, e.RelativePath)
+			}
+		}
+	} else {
+		for _, raw := range paths {
+			clean, valErr := ValidateRelativePath(raw)
+			if valErr != nil {
+				return DiscardResult{}, valErr
+			}
+			forceMap[clean] = true
+			restoredPaths = append(restoredPaths, clean)
+		}
+	}
+	slices.Sort(restoredPaths)
+	restoredPaths = slices.Compact(restoredPaths)
+
+	syncRes, err := s.syncLocked(ctx, owner, forceMap)
+	if err != nil {
+		return DiscardResult{}, err
+	}
+	return DiscardResult{
+		RestoredPaths: restoredPaths,
+		Status:        syncRes.Status,
+	}, nil
+}
+
+// ExportArchiveZIP builds a strictly redacted deterministic ZIP snapshot of the
+// current mirror for Web-only browser download.
+func (s *Service) ExportArchiveZIP(ctx context.Context, accountID, tenantID string) ([]byte, string, error) {
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return nil, "", err
+	}
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return nil, "", err
+	}
+	rendered, agentDirs, redactions, err := s.renderWorkspace(ws)
+	if err != nil {
+		return nil, "", err
+	}
+	entries := make(map[string]ManifestEntry, len(rendered))
+	for rel, f := range rendered {
+		entries[rel] = ManifestEntry{
+			RelativePath:     rel,
+			AssetKind:        f.AssetKind,
+			AgentActorID:     f.AgentActorID,
+			AgentName:        f.AgentName,
+			Editable:         f.Editable && !f.ApplyBackBlocked,
+			ReadOnlyReason:   f.ReadOnlyReason,
+			BaseRevision:     f.BaseRevision,
+			SyncedSHA256:     f.SHA256,
+			SizeBytes:        int64(len(f.Content)),
+			RedactionCount:   len(f.Redactions),
+			ApplyBackBlocked: f.ApplyBackBlocked,
+			UpdatedAt:        f.UpdatedAt.UTC(),
+		}
+	}
+	manifest := Manifest{
+		SchemaVersion: ManifestSchemaVersion,
+		TenantID:      owner.TenantID,
+		OwnerActorID:  owner.OwnerActorID,
+		SyncedAt:      s.now().UTC(),
+		AgentDirs:     agentDirs,
+		Entries:       entries,
+		Redactions:    redactions,
+	}
+	data, _, err := BuildMirrorZIP(rendered, manifest)
+	if err != nil {
+		return nil, "", err
+	}
+	filename := fmt.Sprintf("linger-vault-mirror-%s.zip", s.now().UTC().Format("20060102-150405"))
+	return data, filename, nil
+}
+
+// CapturePreMutationSnapshot records an automatic pre-change snapshot for a Human
+// owner before an authoritative mutation runs. Failures are logged and never block
+// regular TeamHub writes (except explicit pre_rollback / pre_mirror_apply which are fail-closed).
+func (s *Service) CapturePreMutationSnapshot(ctx context.Context, accountID, tenantID string, trigger SnapshotTrigger, targetAgentActorID, note string) {
+	if s == nil || s.recoveryRoot == "" {
+		return
+	}
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return
+	}
+	s.capturePreMutationForOwner(ctx, owner, trigger, targetAgentActorID, note)
+}
+
+// CapturePreMutationForAgentManagementID captures a throttled pre-change snapshot
+// before an autonomous runtime memory consolidation commits.
+func (s *Service) CapturePreMutationForAgentManagementID(ctx context.Context, agentManagementID string, trigger SnapshotTrigger, note string) {
+	if s == nil || s.recoveryRoot == "" || strings.TrimSpace(agentManagementID) == "" {
+		return
+	}
+	owner, agentActorID, err := s.backend.ResolveOwnerByAgentManagementID(ctx, agentManagementID)
+	if err != nil {
+		return
+	}
+	if !s.coordinator.ShouldCaptureRuntimeCommit(agentActorID, s.now().UTC()) {
+		return
+	}
+	s.capturePreMutationForOwner(ctx, owner, trigger, agentActorID, note)
+}
+
+// ScheduleSync queues a coalesced debounced mirror sync for a Human owner.
+func (s *Service) ScheduleSync(ctx context.Context, accountID, tenantID string) {
+	if s == nil || s.mirrorRoot == "" {
+		return
+	}
+	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	if err != nil {
+		return
+	}
+	s.scheduleSyncForOwner(owner)
+}
+
+// ScheduleSyncForAgentManagementID queues a coalesced debounced mirror sync for
+// the owner of an Agent after runtime memory consolidation.
+func (s *Service) ScheduleSyncForAgentManagementID(ctx context.Context, agentManagementID string) {
+	if s == nil || s.mirrorRoot == "" || strings.TrimSpace(agentManagementID) == "" {
+		return
+	}
+	owner, _, err := s.backend.ResolveOwnerByAgentManagementID(ctx, agentManagementID)
+	if err != nil {
+		return
+	}
+	s.scheduleSyncForOwner(owner)
+}
+
+func (s *Service) scheduleSyncForOwner(owner OwnerIdentity) {
+	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
+	policy, err := LoadPolicy(recoveryDir)
+	if err != nil {
+		policy = DefaultPolicy()
+	}
+	if !policy.AutoSync {
+		return
+	}
+	s.coordinator.Schedule(owner.TenantID, owner.OwnerActorID, time.Duration(policy.DebounceMS)*time.Millisecond)
+}
+
+func (s *Service) flushScheduledSync(ctx context.Context, tenantID, ownerActorID string) {
+	owner, err := s.backend.ResolveOwnerByActorID(ctx, tenantID, ownerActorID)
+	if err != nil {
+		return
+	}
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := s.syncLocked(ctx, owner, nil); err != nil && s.logger != nil {
+		s.logger.Warn("vaultmirror.scheduled_sync_failed", "tenant_id", tenantID, "owner_actor_id", ownerActorID, "error", err)
+	}
+}
+
+func (s *Service) capturePreMutationForOwner(ctx context.Context, owner OwnerIdentity, trigger SnapshotTrigger, targetAgentActorID, note string) {
+	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return
+	}
+	rendered, _, redactions, err := s.renderWorkspace(ws)
+	if err != nil {
+		return
+	}
+	files := mapValuesSorted(rendered)
+	scope := ScopeWorkspace
+	targetName := ""
+	if strings.TrimSpace(targetAgentActorID) != "" {
+		scope = ScopeAsset
+		filtered := make([]RenderedFile, 0)
+		for _, f := range files {
+			if f.AgentActorID == targetAgentActorID {
+				filtered = append(filtered, f)
+				if targetName == "" {
+					targetName = f.AgentName
+				}
+			}
+		}
+		if len(filtered) > 0 {
+			files = filtered
+		} else {
+			scope = ScopeWorkspace
+		}
+	}
+	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
+	policy, err := LoadPolicy(recoveryDir)
+	if err != nil {
+		policy = DefaultPolicy()
+	}
+	if _, _, err := WriteSnapshot(recoveryDir, WriteSnapshotInput{
+		TenantID:           owner.TenantID,
+		OwnerActorID:       owner.OwnerActorID,
+		Trigger:            trigger,
+		Scope:              scope,
+		TargetAgentActorID: targetAgentActorID,
+		TargetAgentName:    targetName,
+		Note:               note,
+		Files:              files,
+		Redactions:         redactions,
+		Now:                s.now().UTC(),
+	}, policy); err != nil && s.logger != nil {
+		s.logger.Warn("vaultmirror.capture_pre_mutation_failed", "trigger", trigger, "error", err)
+	}
+}
+
+func (s *Service) syncLocked(ctx context.Context, owner OwnerIdentity, forceOverwrite map[string]bool) (SyncResult, error) {
+	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	rendered, agentDirs, redactions, err := s.renderWorkspace(ws)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	s.detectOutOfBandDreamingLocked(owner, ws, rendered, redactions)
+
+	mirrorDir := s.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+	outcome, err := SyncToDisk(mirrorDir, owner.TenantID, owner.OwnerActorID, rendered, agentDirs, redactions, forceOverwrite, s.now().UTC())
+	if err != nil {
+		return SyncResult{}, err
+	}
+	_, _, entries, err := InspectDisk(mirrorDir, rendered)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	status, err := s.statusLocked(ctx, owner, rendered, entries)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	return SyncResult{
+		Status:                 status,
+		WrittenFiles:           outcome.WrittenFiles,
+		UnchangedFiles:         outcome.UnchangedFiles,
+		RemovedFiles:           outcome.RemovedFiles,
+		PreservedExternalEdits: outcome.PreservedExternalEdits,
+		Redactions:             redactions,
+	}, nil
+}
+
+func (s *Service) statusLocked(ctx context.Context, owner OwnerIdentity, rendered map[string]RenderedFile, entries []TreeEntry) (MirrorStatus, error) {
+	mirrorDir := s.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
+	policy, err := LoadPolicy(recoveryDir)
+	if err != nil {
+		policy = DefaultPolicy()
+	}
+
+	if rendered == nil {
+		ws, wsErr := s.backend.CollectWorkspace(ctx, owner)
+		if wsErr != nil {
+			return MirrorStatus{}, wsErr
+		}
+		var redactions []RedactionFinding
+		rendered, _, redactions, err = s.renderWorkspace(ws)
+		if err != nil {
+			return MirrorStatus{}, err
+		}
+		s.detectOutOfBandDreamingLocked(owner, ws, rendered, redactions)
+	}
+	manifest, hasManifest, inspected, err := InspectDisk(mirrorDir, rendered)
+	if err != nil {
+		return MirrorStatus{}, err
+	}
+	if entries == nil {
+		entries = inspected
+	}
+
+	var totalMirrorBytes int64
+	var pendingEdits, conflicts, redactionCount int
+	for _, e := range entries {
+		totalMirrorBytes += e.SizeBytes
+		redactionCount += e.RedactionCount
+		switch e.SyncStatus {
+		case SyncStatusLocalModified:
+			pendingEdits++
+		case SyncStatusConflict:
+			pendingEdits++
+			conflicts++
+		}
+	}
+
+	snapCount, recoveryBytes, _ := StorageStats(recoveryDir)
+	status := MirrorStatus{
+		TenantID:             owner.TenantID,
+		OwnerActorID:         owner.OwnerActorID,
+		IsLocalInstallation:  s.isLocalInstallation,
+		AutoSync:             policy.AutoSync,
+		FileCount:            len(entries),
+		TotalMirrorBytes:     totalMirrorBytes,
+		PendingExternalEdits: pendingEdits,
+		ConflictCount:        conflicts,
+		RedactionCount:       redactionCount,
+		SnapshotCount:        snapCount,
+		RecoveryTotalBytes:   recoveryBytes,
+		Policy:               policy,
+	}
+	if s.isLocalInstallation {
+		status.LocalMirrorPath = mirrorDir
+		status.LocalRecoveryPath = recoveryDir
+	}
+	if hasManifest && !manifest.SyncedAt.IsZero() {
+		ts := manifest.SyncedAt.UTC()
+		status.LastSyncedAt = &ts
+	}
+	return status, nil
+}
+
+// detectOutOfBandDreamingLocked records a nightly_dreaming snapshot on-demand
+// when proactive_guidelines.version moved directly in PG outside TeamHub HTTP handlers.
+func (s *Service) detectOutOfBandDreamingLocked(owner OwnerIdentity, ws WorkspaceSnapshotData, rendered map[string]RenderedFile, redactions []RedactionFinding) {
+	if ws.RulesVersion <= 0 {
+		return
+	}
+	mirrorDir := s.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+	manifest, hasManifest, err := ReadManifest(mirrorDir)
+	if err != nil || !hasManifest {
+		return
+	}
+	prevEntry, ok := manifest.Entries["profile/RULES.md"]
+	if !ok || prevEntry.BaseRevision == "" {
+		return
+	}
+	prevVersion, convErr := strconv.Atoi(prevEntry.BaseRevision)
+	if convErr != nil || ws.RulesVersion <= prevVersion {
+		return
+	}
+	rulesFile, ok := rendered["profile/RULES.md"]
+	if !ok {
+		return
+	}
+	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
+	policy, _ := LoadPolicy(recoveryDir)
+	_, _, _ = WriteSnapshot(recoveryDir, WriteSnapshotInput{
+		TenantID:     owner.TenantID,
+		OwnerActorID: owner.OwnerActorID,
+		Trigger:      TriggerNightlyDreaming,
+		Scope:        ScopeAsset,
+		Note:         fmt.Sprintf("Detected out-of-band rules update v%d -> v%d", prevVersion, ws.RulesVersion),
+		Files:        []RenderedFile{rulesFile},
+		Redactions:   redactions,
+		Now:          s.now().UTC(),
+	}, policy)
+}
+
+func (s *Service) renderWorkspace(ws WorkspaceSnapshotData) (map[string]RenderedFile, map[string]string, []RedactionFinding, error) {
+	desired := make(map[string]RenderedFile)
+	agentDirs := make(map[string]string, len(ws.Agents))
+	allRedactions := make([]RedactionFinding, 0)
+	now := s.now().UTC()
+
+	addFile := func(f RenderedFile) {
+		redactedText, findings := RedactContent(f.RelativePath, string(f.Content))
+		f.Content = []byte(redactedText)
+		f.SHA256 = sha256Hex(f.Content)
+		if len(f.StructuredJSON) > 0 {
+			redactedJSON, jsonFindings := RedactContent(f.RelativePath, string(f.StructuredJSON))
+			f.StructuredJSON = []byte(redactedJSON)
+			f.StructuredSHA256 = sha256Hex(f.StructuredJSON)
+			findings = append(findings, jsonFindings...)
+		}
+		if len(findings) > 0 {
+			f.Redactions = findings
+			f.ApplyBackBlocked = true
+			f.Editable = false
+			f.ReadOnlyReason = "redacted_secret"
+			allRedactions = append(allRedactions, findings...)
+		}
+		if f.UpdatedAt.IsZero() {
+			f.UpdatedAt = now
+		}
+		desired[f.RelativePath] = f
+	}
+
+	// README.md
+	addFile(RenderedFile{
+		RelativePath:   ReadmeFilename,
+		AssetKind:      AssetKindReadme,
+		Editable:       false,
+		ReadOnlyReason: "generated_guide",
+		Content:        []byte(RenderReadmeMarkdown()),
+		UpdatedAt:      now,
+	})
+
+	// profile/USER_PROFILE.md
+	if ws.HasProfile {
+		profileDoc, err := RenderUserProfile(ws.Owner.OwnerActorID, ws.ProfileRevisionID, ws.ProfileMarkdown, ws.ProfileUpdatedAt)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		addFile(RenderedFile{
+			RelativePath: "profile/USER_PROFILE.md",
+			AssetKind:    AssetKindUserProfile,
+			Editable:     true,
+			BaseRevision: ws.ProfileRevisionID,
+			Content:      []byte(profileDoc),
+			UpdatedAt:    ws.ProfileUpdatedAt,
+		})
+	}
+
+	// profile/RULES.md
+	rulesDoc, err := RenderRulesMarkdown(ws.Owner.OwnerActorID, ws.RulesVersion, ws.Rules)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	rulesPayloadBytes, err := json.Marshal(RulesSnapshotPayload{
+		Version:      ws.RulesVersion,
+		Rules:        ws.Rules,
+		DeletedRules: ws.DeletedRules,
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	addFile(RenderedFile{
+		RelativePath:   "profile/RULES.md",
+		AssetKind:      AssetKindRules,
+		Editable:       true,
+		BaseRevision:   strconv.Itoa(ws.RulesVersion),
+		Content:        []byte(rulesDoc),
+		StructuredJSON: rulesPayloadBytes,
+		UpdatedAt:      now,
+	})
+
+	// agents/<dir>/*
+	for _, ag := range ws.Agents {
+		dirName := SafeAgentDirName(ag.Agent.DisplayName, ag.Agent.ActorID)
+		agentDirs[ag.Agent.ActorID] = dirName
+		prefix := "agents/" + dirName
+
+		// SOUL.md
+		soulDoc, soulEditable, soulReadOnly, err := RenderAgentSoul(ag.Agent)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		addFile(RenderedFile{
+			RelativePath:   prefix + "/SOUL.md",
+			AssetKind:      AssetKindAgentSoul,
+			AgentActorID:   ag.Agent.ActorID,
+			AgentName:      ag.Agent.DisplayName,
+			Editable:       soulEditable,
+			ReadOnlyReason: soulReadOnly,
+			BaseRevision:   strconv.FormatInt(ag.Agent.ConfigurationRevision, 10),
+			Content:        []byte(soulDoc),
+			UpdatedAt:      ag.Agent.UpdatedAt,
+		})
+
+		// MEMORY.md & journal/YYYY-MM.md
+		if ag.HasMemory {
+			memDoc, memEditable, memReadOnly, err := RenderAgentMemory(ag.Agent, ag.Memory)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			memUpdated := ag.Agent.UpdatedAt
+			if ag.Memory.UpdatedAt != nil && !ag.Memory.UpdatedAt.IsZero() {
+				memUpdated = ag.Memory.UpdatedAt.UTC()
+			}
+			addFile(RenderedFile{
+				RelativePath:   prefix + "/MEMORY.md",
+				AssetKind:      AssetKindAgentMemory,
+				AgentActorID:   ag.Agent.ActorID,
+				AgentName:      ag.Agent.DisplayName,
+				Editable:       memEditable,
+				ReadOnlyReason: memReadOnly,
+				BaseRevision:   strconv.Itoa(ag.Memory.Revision),
+				Content:        []byte(memDoc),
+				UpdatedAt:      memUpdated,
+			})
+			for _, jm := range ag.Memory.JournalMonths {
+				if strings.TrimSpace(jm.Month) == "" || strings.TrimSpace(jm.Markdown) == "" {
+					continue
+				}
+				jPath := prefix + "/journal/" + strings.TrimSpace(jm.Month) + ".md"
+				if _, valErr := ValidateRelativePath(jPath); valErr != nil {
+					continue
+				}
+				addFile(RenderedFile{
+					RelativePath:   jPath,
+					AssetKind:      AssetKindJournal,
+					AgentActorID:   ag.Agent.ActorID,
+					AgentName:      ag.Agent.DisplayName,
+					Editable:       false,
+					ReadOnlyReason: "derived_work_journal",
+					Content:        []byte(jm.Markdown),
+					UpdatedAt:      memUpdated,
+				})
+			}
+		}
+
+		// routines.yaml
+		if len(ag.Routines) > 0 {
+			rYAML, rJSON, err := RenderRoutinesYAML(ag.Routines)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			addFile(RenderedFile{
+				RelativePath:   prefix + "/routines.yaml",
+				AssetKind:      AssetKindRoutines,
+				AgentActorID:   ag.Agent.ActorID,
+				AgentName:      ag.Agent.DisplayName,
+				Editable:       false,
+				ReadOnlyReason: "managed_in_linger_ui",
+				Content:        []byte(rYAML),
+				StructuredJSON: rJSON,
+				UpdatedAt:      ag.Agent.UpdatedAt,
+			})
+		}
+
+		// look_around.yaml
+		if ag.HasLookAround {
+			laYAML, laJSON, err := RenderLookAroundYAML(ag.LookAround)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			addFile(RenderedFile{
+				RelativePath:   prefix + "/look_around.yaml",
+				AssetKind:      AssetKindLookAround,
+				AgentActorID:   ag.Agent.ActorID,
+				AgentName:      ag.Agent.DisplayName,
+				Editable:       false,
+				ReadOnlyReason: "managed_in_linger_ui",
+				Content:        []byte(laYAML),
+				StructuredJSON: laJSON,
+				UpdatedAt:      ag.Agent.UpdatedAt,
+			})
+		}
+
+		// mcps.yaml
+		if len(ag.MCPServers) > 0 || len(ag.SharedMCPServers) > 0 || !ag.InheritSharedMCPs {
+			mYAML, mJSON, err := RenderMCPsYAML(ag.InheritSharedMCPs, ag.MCPServers, ag.SharedMCPServers)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			addFile(RenderedFile{
+				RelativePath:   prefix + "/mcps.yaml",
+				AssetKind:      AssetKindMCPs,
+				AgentActorID:   ag.Agent.ActorID,
+				AgentName:      ag.Agent.DisplayName,
+				Editable:       false,
+				ReadOnlyReason: "redacted_mcp_declarations",
+				Content:        []byte(mYAML),
+				StructuredJSON: mJSON,
+				UpdatedAt:      ag.Agent.UpdatedAt,
+			})
+		}
+
+		// connectors.yaml
+		if len(ag.ConnectedApps) > 0 || len(ag.Webhooks) > 0 {
+			cYAML, err := RenderConnectorsYAML(ag.ConnectedApps, ag.Webhooks)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			addFile(RenderedFile{
+				RelativePath:   prefix + "/connectors.yaml",
+				AssetKind:      AssetKindConnectors,
+				AgentActorID:   ag.Agent.ActorID,
+				AgentName:      ag.Agent.DisplayName,
+				Editable:       false,
+				ReadOnlyReason: "redacted_connector_names",
+				Content:        []byte(cYAML),
+				UpdatedAt:      ag.Agent.UpdatedAt,
+			})
+		}
+
+		// skills/<slug>/*
+		for _, sk := range ag.Skills {
+			if !safeSkillDirPattern.MatchString(sk.Name) {
+				continue
+			}
+			fileNames := make([]string, 0, len(sk.Files))
+			for rel := range sk.Files {
+				fileNames = append(fileNames, rel)
+			}
+			slices.Sort(fileNames)
+			for _, rel := range fileNames {
+				if IsSensitiveFilename(rel) {
+					continue
+				}
+				fullRel := prefix + "/skills/" + sk.Name + "/" + rel
+				cleanRel, valErr := ValidateRelativePath(fullRel)
+				if valErr != nil {
+					continue
+				}
+				addFile(RenderedFile{
+					RelativePath:   cleanRel,
+					AssetKind:      AssetKindSkillFile,
+					AgentActorID:   ag.Agent.ActorID,
+					AgentName:      ag.Agent.DisplayName,
+					Editable:       false,
+					ReadOnlyReason: "sealed_skill_package",
+					BaseRevision:   sk.ManifestVersion,
+					Content:        sk.Files[rel],
+					UpdatedAt:      ag.Agent.UpdatedAt,
+				})
+			}
+		}
+	}
+
+	return desired, agentDirs, allRedactions, nil
+}
+
+func mapValuesSorted(m map[string]RenderedFile) []RenderedFile {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]RenderedFile, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, m[k])
+	}
+	return out
+}
+
+func sanitizeDirSegment(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return "unknown"
+	}
+	var b strings.Builder
+	for _, r := range clean {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	res := b.String()
+	if res == "" || res == "." || res == ".." {
+		return "unknown"
+	}
+	return res
+}

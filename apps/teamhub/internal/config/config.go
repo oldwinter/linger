@@ -65,10 +65,18 @@ type Config struct {
 	RunnerGatewayURL string
 	// RunnerSigningKey signs the Runner Gateway credential that enrollment
 	// issues; Agent Service derives the same key to verify it.
-	RunnerSigningKey            string
-	TrustedProxies              []string
-	CORSAllowedOrigins          []string
-	ArtifactStorageRoot         string
+	RunnerSigningKey    string
+	TrustedProxies      []string
+	CORSAllowedOrigins  []string
+	ArtifactStorageRoot string
+	// VaultMirrorRoot optionally overrides the root directory where TeamHub
+	// maintains readable Agent Vault Mirror folders. When empty, TeamHub
+	// derives <parent(ArtifactStorageRoot)>/vault-mirror.
+	VaultMirrorRoot string
+	// LocalRecoveryRoot optionally overrides the root directory where TeamHub
+	// stores content-deduplicated Local Recovery snapshots. When empty, TeamHub
+	// derives <parent(ArtifactStorageRoot)>/local-recovery.
+	LocalRecoveryRoot           string
 	ArtifactMaxBytes            int64
 	DocumentPreviewPublicOrigin string
 	// SigningKey signs the short-lived capabilities TeamHub hands to browsers:

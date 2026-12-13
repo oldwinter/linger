@@ -1,0 +1,347 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { describe, expect, it, vi } from "vitest";
+
+import type { DesktopVaultMirrorBridge } from "@/app/desktop-shell";
+import type {
+  RecoverySnapshotDiffResponse,
+  RecoverySnapshotListResponse,
+  RecoverySnapshotRestoreResponse,
+  VaultMirrorClient,
+  VaultMirrorFileDetail,
+  VaultMirrorStatus,
+  VaultMirrorTreeResponse,
+} from "@/features/teamhub/teamhub-vault-mirror-client";
+
+import { VaultRecoveryPage } from "./vault-recovery-page";
+
+function makeStatus(overrides?: Partial<VaultMirrorStatus>): VaultMirrorStatus {
+  return {
+    tenant_id: "ten_demo",
+    owner_actor_id: "act_owner",
+    is_local_installation: true,
+    local_mirror_path:
+      "/Users/alex/.lingerx/instances/desktop/data/vault-mirror/ten_demo/act_owner",
+    local_recovery_path:
+      "/Users/alex/.lingerx/instances/desktop/data/local-recovery/ten_demo/act_owner",
+    auto_sync: true,
+    last_synced_at: "2026-12-13T10:00:00Z",
+    file_count: 3,
+    total_mirror_bytes: 4096,
+    pending_external_edits: 1,
+    conflict_count: 0,
+    redaction_count: 0,
+    snapshot_count: 2,
+    recovery_total_bytes: 8192,
+    policy: {
+      auto_sync: true,
+      debounce_ms: 1500,
+      retention_days: 30,
+      max_snapshots: 200,
+      max_total_bytes: 100 * 1024 * 1024,
+    },
+    ...overrides,
+  };
+}
+
+function makeFakeClient(statusOverride?: Partial<VaultMirrorStatus>) {
+  const status = makeStatus(statusOverride);
+  const tree: VaultMirrorTreeResponse = {
+    status,
+    entries: [
+      {
+        relative_path: "agents/release-writer--123456/SOUL.md",
+        asset_kind: "agent_soul",
+        agent_actor_id: "act_writer",
+        agent_name: "Release Writer",
+        editable: true,
+        sync_status: "local_modified",
+        size_bytes: 512,
+        base_revision: "3",
+        authority_sha256:
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        disk_sha256:
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        redaction_count: 0,
+        apply_back_blocked: false,
+        updated_at: "2026-12-13T10:00:00Z",
+      },
+      {
+        relative_path: "profile/RULES.md",
+        asset_kind: "rules",
+        editable: true,
+        sync_status: "synced",
+        size_bytes: 256,
+        base_revision: "2",
+        authority_sha256:
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        disk_sha256:
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        redaction_count: 0,
+        apply_back_blocked: false,
+        updated_at: "2026-12-13T10:00:00Z",
+      },
+    ],
+  };
+
+  const fileDetail: VaultMirrorFileDetail = {
+    entry: tree.entries[0]!,
+    authority_content: "You draft concise release notes.",
+    disk_content: "You draft crisp release notes with migration notes.",
+    added_lines: 1,
+    removed_lines: 1,
+    redactions: [],
+    diff_hunks: [
+      {
+        old_start: 1,
+        old_count: 1,
+        new_start: 1,
+        new_count: 1,
+        lines: [
+          {
+            kind: "removed",
+            old_line: 1,
+            text: "You draft concise release notes.",
+          },
+          {
+            kind: "added",
+            new_line: 1,
+            text: "You draft crisp release notes with migration notes.",
+          },
+        ],
+      },
+    ],
+  };
+
+  const snapshots: RecoverySnapshotListResponse = {
+    items: [
+      {
+        id: "snap_v1",
+        created_at: "2026-12-13T09:30:00Z",
+        trigger: "pre_soul_edit",
+        scope: "workspace",
+        note: "Before editing Release Writer",
+        pinned: false,
+        composite_sha256:
+          "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        asset_count: 2,
+        total_bytes: 1024,
+        assets_summary: ["agents/release-writer--123456/SOUL.md"],
+        redaction_count: 0,
+      },
+    ],
+    has_more: false,
+    total_count: 1,
+    total_bytes: 4096,
+  };
+
+  const diffResponse: RecoverySnapshotDiffResponse = {
+    snapshot_id: "snap_v1",
+    compare_to: "current",
+    added_total: 1,
+    removed_total: 1,
+    files: [
+      {
+        relative_path: "agents/release-writer--123456/SOUL.md",
+        asset_kind: "agent_soul",
+        agent_actor_id: "act_writer",
+        agent_name: "Release Writer",
+        status: "modified",
+        added_lines: 1,
+        removed_lines: 1,
+        truncated: false,
+        hunks: fileDetail.diff_hunks,
+      },
+    ],
+  };
+
+  const restoreResponse: RecoverySnapshotRestoreResponse = {
+    safety_snapshot_id: "snap_safety_pre_rollback",
+    restored_from_snapshot_id: "snap_v1",
+    applied_paths: ["agents/release-writer--123456/SOUL.md"],
+    skipped_items: [],
+    mirror_synced_at: "2026-12-13T10:05:00Z",
+    status,
+  };
+
+  const client: VaultMirrorClient = {
+    getStatus: vi.fn(async () => status),
+    updateSettings: vi.fn(async () => status),
+    syncNow: vi.fn(async () => ({
+      status,
+      written_files: ["agents/release-writer--123456/SOUL.md"],
+      unchanged_files: 1,
+      removed_files: [],
+      preserved_external_edits: [],
+      redactions: [],
+    })),
+    getTree: vi.fn(async () => tree),
+    getFile: vi.fn(async () => fileDetail),
+    applyEdits: vi.fn(async () => ({
+      kind: "applied" as const,
+      response: {
+        safety_snapshot_id: "snap_pre_apply",
+        applied_paths: ["agents/release-writer--123456/SOUL.md"],
+        conflicts: [],
+        blocked_secrets: [],
+        status,
+      },
+    })),
+    discardEdits: vi.fn(async () => ({
+      restored_paths: ["agents/release-writer--123456/SOUL.md"],
+      status,
+    })),
+    downloadArchive: vi.fn(async () => ({
+      blob: new Blob(["zip"], { type: "application/zip" }),
+      filename: "linger-vault-mirror.zip",
+    })),
+    listSnapshots: vi.fn(async () => snapshots),
+    createSnapshot: vi.fn(async () => ({
+      summary: snapshots.items[0]!,
+      entries: [],
+    })),
+    getSnapshot: vi.fn(async () => ({
+      summary: snapshots.items[0]!,
+      entries: [],
+    })),
+    updateSnapshot: vi.fn(async () => ({
+      summary: { ...snapshots.items[0]!, pinned: true },
+      entries: [],
+    })),
+    deleteSnapshot: vi.fn(async () => undefined),
+    diffSnapshot: vi.fn(async () => diffResponse),
+    restoreSnapshot: vi.fn(async () => restoreResponse),
+  };
+
+  return client;
+}
+
+function renderPage(options?: {
+  client?: VaultMirrorClient;
+  desktopBridge?: DesktopVaultMirrorBridge;
+  initialEntry?: string;
+  isExpertOverride?: boolean;
+}) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const client = options?.client ?? makeFakeClient();
+  return {
+    client,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter
+          initialEntries={[
+            options?.initialEntry ?? "/t/ten_demo/settings/recovery",
+          ]}
+        >
+          <Routes>
+            <Route
+              element={
+                <VaultRecoveryPage
+                  client={client}
+                  desktopBridge={options?.desktopBridge}
+                  isExpertOverride={options?.isExpertOverride}
+                  tenantId="ten_demo"
+                />
+              }
+              path="/t/:tenantId/settings/recovery"
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  };
+}
+
+describe("VaultRecoveryPage", () => {
+  it("renders external edit diff and applies local changes back to authority", async () => {
+    const desktopBridge: DesktopVaultMirrorBridge = {
+      openFolder: vi.fn(async () => ({ ok: true })),
+      revealPath: vi.fn(async () => ({ ok: true })),
+      openInObsidian: vi.fn(async () => ({ ok: true })),
+    };
+    const { client } = renderPage({ desktopBridge, isExpertOverride: true });
+
+    await screen.findByText("External edits detected on disk");
+    expect(
+      screen.getByText("You draft crisp release notes with migration notes."),
+    ).toBeInTheDocument();
+
+    // Desktop actions invoke scoped bridge.
+    fireEvent.click(screen.getByRole("button", { name: "Open in Obsidian" }));
+    await waitFor(() =>
+      expect(desktopBridge.openInObsidian).toHaveBeenCalledOnce(),
+    );
+
+    // Apply local changes calls applyEdits.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Apply Local Changes" }),
+    );
+    await waitFor(() =>
+      expect(client.applyEdits).toHaveBeenCalledWith("ten_demo", {
+        force: false,
+        paths: ["agents/release-writer--123456/SOUL.md"],
+      }),
+    );
+    await screen.findByText("Local edits applied. Safety snapshot saved.");
+  });
+
+  it("shows Web-only ZIP download fallback when desktop bridge is absent", async () => {
+    const client = makeFakeClient({
+      is_local_installation: false,
+      local_mirror_path: undefined,
+      local_recovery_path: undefined,
+    });
+    renderPage({ client, isExpertOverride: false });
+
+    await screen.findByRole("button", { name: "Download Mirror (.zip)" });
+    expect(
+      screen.queryByRole("button", { name: "Open in Obsidian" }),
+    ).not.toBeInTheDocument();
+    // Simple Mode hides Expert retention policy form.
+    expect(
+      screen.queryByText("Sync & Retention Policy"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("restores a Time Machine snapshot and surfaces one-click Undo Rollback", async () => {
+    const { client } = renderPage({
+      initialEntry: "/t/ten_demo/settings/recovery?tab=snapshots",
+      isExpertOverride: true,
+    });
+
+    const matches = await screen.findAllByText("Before editing Release Writer");
+    expect(matches.length).toBeGreaterThan(0);
+    await screen.findByText("1 file(s) differ from current state");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Restore This Snapshot" }),
+    );
+    await screen.findByText("Restore workspace to this snapshot?");
+    fireEvent.click(screen.getByRole("button", { name: "Restore Now" }));
+
+    await waitFor(() =>
+      expect(client.restoreSnapshot).toHaveBeenCalledWith(
+        "ten_demo",
+        "snap_v1",
+        undefined,
+      ),
+    );
+
+    // One-click Undo Rollback banner appears with safety_snapshot_id!
+    const undoBtn = await screen.findByRole("button", {
+      name: "Undo This Rollback",
+    });
+    fireEvent.click(undoBtn);
+
+    await waitFor(() =>
+      expect(client.restoreSnapshot).toHaveBeenCalledWith(
+        "ten_demo",
+        "snap_safety_pre_rollback",
+        undefined,
+      ),
+    );
+  });
+});

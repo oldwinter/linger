@@ -296,6 +296,14 @@ const api: LingerDesktopApi = {
     revealPath: (targetPath) =>
       ipcRenderer.invoke(IPC.localModelsStorageRevealPath, targetPath),
   },
+  vaultMirror: {
+    openFolder: (targetDir) =>
+      ipcRenderer.invoke(IPC.vaultMirrorOpenFolder, targetDir),
+    revealPath: (targetPath) =>
+      ipcRenderer.invoke(IPC.vaultMirrorRevealPath, targetPath),
+    openInObsidian: (targetDir) =>
+      ipcRenderer.invoke(IPC.vaultMirrorOpenInObsidian, targetDir),
+  },
   artifactFolders: {
     openFolder: (request) =>
       ipcRenderer.invoke(IPC.artifactFoldersOpen, request),

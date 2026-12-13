@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -184,11 +185,13 @@ func (a *App) createTenantAgent(c *gin.Context) {
 	case err != nil:
 		a.internalError(c, "register Agent", err)
 	default:
+		a.scheduleVaultMirrorSync(c)
 		writeResultResponse(c, result)
 	}
 }
 
 func (a *App) deleteTenantAgent(c *gin.Context) {
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreAgentDelete, c.Param("agentId"), "Before deleting Agent")
 	result, err := a.agents.ExecuteTenantAgentDeletion(
 		c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("tenantId"), c.Param("agentId"),
@@ -205,6 +208,7 @@ func (a *App) deleteTenantAgent(c *gin.Context) {
 	case err != nil:
 		a.internalError(c, "delete Agent", err)
 	default:
+		a.scheduleVaultMirrorSync(c)
 		writeResultResponse(c, result)
 	}
 }
@@ -262,6 +266,7 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 		// A profile-only change keeps running work and every Session.
 		execute = a.agents.ExecuteTenantAgentProfileUpdate
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreSoulEdit, c.Param("agentId"), "Before updating Agent SOUL")
 	agent, err := execute(
 		c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("tenantId"), c.Param("agentId"), request,
@@ -282,6 +287,7 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 	case err != nil:
 		a.internalError(c, "update Agent", err)
 	default:
+		a.scheduleVaultMirrorSync(c)
 		c.JSON(http.StatusOK, agent)
 	}
 }

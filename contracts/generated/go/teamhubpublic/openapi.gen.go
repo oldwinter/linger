@@ -8051,6 +8051,105 @@ func (e QuickAskStatus) Valid() bool {
 	}
 }
 
+// Defines values for RecoveryFileDiffStatus.
+const (
+	RecoveryFileDiffStatusAdded     RecoveryFileDiffStatus = "added"
+	RecoveryFileDiffStatusModified  RecoveryFileDiffStatus = "modified"
+	RecoveryFileDiffStatusRemoved   RecoveryFileDiffStatus = "removed"
+	RecoveryFileDiffStatusUnchanged RecoveryFileDiffStatus = "unchanged"
+)
+
+// Valid indicates whether the value is a known member of the RecoveryFileDiffStatus enum.
+func (e RecoveryFileDiffStatus) Valid() bool {
+	switch e {
+	case RecoveryFileDiffStatusAdded:
+		return true
+	case RecoveryFileDiffStatusModified:
+		return true
+	case RecoveryFileDiffStatusRemoved:
+		return true
+	case RecoveryFileDiffStatusUnchanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RecoverySnapshotScope.
+const (
+	RecoverySnapshotScopeAsset     RecoverySnapshotScope = "asset"
+	RecoverySnapshotScopeWorkspace RecoverySnapshotScope = "workspace"
+)
+
+// Valid indicates whether the value is a known member of the RecoverySnapshotScope enum.
+func (e RecoverySnapshotScope) Valid() bool {
+	switch e {
+	case RecoverySnapshotScopeAsset:
+		return true
+	case RecoverySnapshotScopeWorkspace:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RecoverySnapshotTrigger.
+const (
+	RecoverySnapshotTriggerManual            RecoverySnapshotTrigger = "manual"
+	RecoverySnapshotTriggerNightlyDreaming   RecoverySnapshotTrigger = "nightly_dreaming"
+	RecoverySnapshotTriggerPreAgentArchive   RecoverySnapshotTrigger = "pre_agent_archive"
+	RecoverySnapshotTriggerPreAgentDelete    RecoverySnapshotTrigger = "pre_agent_delete"
+	RecoverySnapshotTriggerPreAgentImport    RecoverySnapshotTrigger = "pre_agent_import"
+	RecoverySnapshotTriggerPreLookAroundEdit RecoverySnapshotTrigger = "pre_look_around_edit"
+	RecoverySnapshotTriggerPreMcpEdit        RecoverySnapshotTrigger = "pre_mcp_edit"
+	RecoverySnapshotTriggerPreMemoryEdit     RecoverySnapshotTrigger = "pre_memory_edit"
+	RecoverySnapshotTriggerPreMirrorApply    RecoverySnapshotTrigger = "pre_mirror_apply"
+	RecoverySnapshotTriggerPreProfileEdit    RecoverySnapshotTrigger = "pre_profile_edit"
+	RecoverySnapshotTriggerPreRollback       RecoverySnapshotTrigger = "pre_rollback"
+	RecoverySnapshotTriggerPreRoutinesEdit   RecoverySnapshotTrigger = "pre_routines_edit"
+	RecoverySnapshotTriggerPreRulesEdit      RecoverySnapshotTrigger = "pre_rules_edit"
+	RecoverySnapshotTriggerPreSkillChange    RecoverySnapshotTrigger = "pre_skill_change"
+	RecoverySnapshotTriggerPreSoulEdit       RecoverySnapshotTrigger = "pre_soul_edit"
+)
+
+// Valid indicates whether the value is a known member of the RecoverySnapshotTrigger enum.
+func (e RecoverySnapshotTrigger) Valid() bool {
+	switch e {
+	case RecoverySnapshotTriggerManual:
+		return true
+	case RecoverySnapshotTriggerNightlyDreaming:
+		return true
+	case RecoverySnapshotTriggerPreAgentArchive:
+		return true
+	case RecoverySnapshotTriggerPreAgentDelete:
+		return true
+	case RecoverySnapshotTriggerPreAgentImport:
+		return true
+	case RecoverySnapshotTriggerPreLookAroundEdit:
+		return true
+	case RecoverySnapshotTriggerPreMcpEdit:
+		return true
+	case RecoverySnapshotTriggerPreMemoryEdit:
+		return true
+	case RecoverySnapshotTriggerPreMirrorApply:
+		return true
+	case RecoverySnapshotTriggerPreProfileEdit:
+		return true
+	case RecoverySnapshotTriggerPreRollback:
+		return true
+	case RecoverySnapshotTriggerPreRoutinesEdit:
+		return true
+	case RecoverySnapshotTriggerPreRulesEdit:
+		return true
+	case RecoverySnapshotTriggerPreSkillChange:
+		return true
+	case RecoverySnapshotTriggerPreSoulEdit:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ReferenceSegmentTargetType.
 const (
 	ReferenceSegmentTargetTypeAgent ReferenceSegmentTargetType = "agent"
@@ -10043,6 +10142,114 @@ func (e UrlPreviewFramingFraming) Valid() bool {
 	case UrlPreviewFramingFramingRefused:
 		return true
 	case UrlPreviewFramingFramingUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VaultMirrorAssetKind.
+const (
+	VaultMirrorAssetKindAgentConnectors VaultMirrorAssetKind = "agent_connectors"
+	VaultMirrorAssetKindAgentJournal    VaultMirrorAssetKind = "agent_journal"
+	VaultMirrorAssetKindAgentLookAround VaultMirrorAssetKind = "agent_look_around"
+	VaultMirrorAssetKindAgentMcps       VaultMirrorAssetKind = "agent_mcps"
+	VaultMirrorAssetKindAgentMemory     VaultMirrorAssetKind = "agent_memory"
+	VaultMirrorAssetKindAgentRoutines   VaultMirrorAssetKind = "agent_routines"
+	VaultMirrorAssetKindAgentSession    VaultMirrorAssetKind = "agent_session"
+	VaultMirrorAssetKindAgentSkillFile  VaultMirrorAssetKind = "agent_skill_file"
+	VaultMirrorAssetKindAgentSoul       VaultMirrorAssetKind = "agent_soul"
+	VaultMirrorAssetKindAgentSummary    VaultMirrorAssetKind = "agent_summary"
+	VaultMirrorAssetKindManifest        VaultMirrorAssetKind = "manifest"
+	VaultMirrorAssetKindReadme          VaultMirrorAssetKind = "readme"
+	VaultMirrorAssetKindRules           VaultMirrorAssetKind = "rules"
+	VaultMirrorAssetKindUserProfile     VaultMirrorAssetKind = "user_profile"
+)
+
+// Valid indicates whether the value is a known member of the VaultMirrorAssetKind enum.
+func (e VaultMirrorAssetKind) Valid() bool {
+	switch e {
+	case VaultMirrorAssetKindAgentConnectors:
+		return true
+	case VaultMirrorAssetKindAgentJournal:
+		return true
+	case VaultMirrorAssetKindAgentLookAround:
+		return true
+	case VaultMirrorAssetKindAgentMcps:
+		return true
+	case VaultMirrorAssetKindAgentMemory:
+		return true
+	case VaultMirrorAssetKindAgentRoutines:
+		return true
+	case VaultMirrorAssetKindAgentSession:
+		return true
+	case VaultMirrorAssetKindAgentSkillFile:
+		return true
+	case VaultMirrorAssetKindAgentSoul:
+		return true
+	case VaultMirrorAssetKindAgentSummary:
+		return true
+	case VaultMirrorAssetKindManifest:
+		return true
+	case VaultMirrorAssetKindReadme:
+		return true
+	case VaultMirrorAssetKindRules:
+		return true
+	case VaultMirrorAssetKindUserProfile:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VaultMirrorDiffLineKind.
+const (
+	VaultMirrorDiffLineKindAdded   VaultMirrorDiffLineKind = "added"
+	VaultMirrorDiffLineKindContext VaultMirrorDiffLineKind = "context"
+	VaultMirrorDiffLineKindRemoved VaultMirrorDiffLineKind = "removed"
+)
+
+// Valid indicates whether the value is a known member of the VaultMirrorDiffLineKind enum.
+func (e VaultMirrorDiffLineKind) Valid() bool {
+	switch e {
+	case VaultMirrorDiffLineKindAdded:
+		return true
+	case VaultMirrorDiffLineKindContext:
+		return true
+	case VaultMirrorDiffLineKindRemoved:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for VaultMirrorFileSyncStatus.
+const (
+	VaultMirrorFileSyncStatusConflict          VaultMirrorFileSyncStatus = "conflict"
+	VaultMirrorFileSyncStatusLocalModified     VaultMirrorFileSyncStatus = "local_modified"
+	VaultMirrorFileSyncStatusMissingOnDisk     VaultMirrorFileSyncStatus = "missing_on_disk"
+	VaultMirrorFileSyncStatusOrphanedLocalEdit VaultMirrorFileSyncStatus = "orphaned_local_edit"
+	VaultMirrorFileSyncStatusReadOnlyModified  VaultMirrorFileSyncStatus = "read_only_modified"
+	VaultMirrorFileSyncStatusRedactedReadonly  VaultMirrorFileSyncStatus = "redacted_readonly"
+	VaultMirrorFileSyncStatusSynced            VaultMirrorFileSyncStatus = "synced"
+)
+
+// Valid indicates whether the value is a known member of the VaultMirrorFileSyncStatus enum.
+func (e VaultMirrorFileSyncStatus) Valid() bool {
+	switch e {
+	case VaultMirrorFileSyncStatusConflict:
+		return true
+	case VaultMirrorFileSyncStatusLocalModified:
+		return true
+	case VaultMirrorFileSyncStatusMissingOnDisk:
+		return true
+	case VaultMirrorFileSyncStatusOrphanedLocalEdit:
+		return true
+	case VaultMirrorFileSyncStatusReadOnlyModified:
+		return true
+	case VaultMirrorFileSyncStatusRedactedReadonly:
+		return true
+	case VaultMirrorFileSyncStatusSynced:
 		return true
 	default:
 		return false
@@ -21323,6 +21530,139 @@ type ReadSharedWikiGardenResponse struct {
 	Snapshot   SharedWikiGardenSnapshotMeta  `json:"snapshot"`
 }
 
+// RecoveryFileDiff defines model for RecoveryFileDiff.
+type RecoveryFileDiff struct {
+	AddedLines int `json:"added_lines"`
+
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id     `json:"agent_actor_id,omitempty"`
+	AgentName    *string `json:"agent_name,omitempty"`
+
+	// AssetKind Classification of a mirrored or snapshotted asset file.
+	AssetKind    VaultMirrorAssetKind   `json:"asset_kind"`
+	Hunks        []VaultMirrorDiffHunk  `json:"hunks"`
+	RelativePath string                 `json:"relative_path"`
+	RemovedLines int                    `json:"removed_lines"`
+	Status       RecoveryFileDiffStatus `json:"status"`
+	Truncated    bool                   `json:"truncated"`
+}
+
+// RecoveryFileDiffStatus defines model for RecoveryFileDiffStatus.
+type RecoveryFileDiffStatus string
+
+// RecoveryRestoreSkippedItem defines model for RecoveryRestoreSkippedItem.
+type RecoveryRestoreSkippedItem struct {
+	Reason       string `json:"reason"`
+	RelativePath string `json:"relative_path"`
+}
+
+// RecoverySnapshotCreateRequest defines model for RecoverySnapshotCreateRequest.
+type RecoverySnapshotCreateRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id     `json:"agent_id,omitempty"`
+	Note    *string `json:"note,omitempty"`
+}
+
+// RecoverySnapshotDetail defines model for RecoverySnapshotDetail.
+type RecoverySnapshotDetail struct {
+	Entries []RecoverySnapshotEntry `json:"entries"`
+	Summary RecoverySnapshotSummary `json:"summary"`
+}
+
+// RecoverySnapshotDiffResponse defines model for RecoverySnapshotDiffResponse.
+type RecoverySnapshotDiffResponse struct {
+	AddedTotal   int                `json:"added_total"`
+	CompareTo    string             `json:"compare_to"`
+	Files        []RecoveryFileDiff `json:"files"`
+	RemovedTotal int                `json:"removed_total"`
+	SnapshotId   string             `json:"snapshot_id"`
+}
+
+// RecoverySnapshotEntry defines model for RecoverySnapshotEntry.
+type RecoverySnapshotEntry struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id     `json:"agent_actor_id,omitempty"`
+	AgentName    *string `json:"agent_name,omitempty"`
+
+	// AssetKind Classification of a mirrored or snapshotted asset file.
+	AssetKind        VaultMirrorAssetKind `json:"asset_kind"`
+	BaseRevision     *string              `json:"base_revision,omitempty"`
+	ContentSha256    string               `json:"content_sha256"`
+	ReadonlyReason   *string              `json:"readonly_reason,omitempty"`
+	RelativePath     string               `json:"relative_path"`
+	Restorable       bool                 `json:"restorable"`
+	SizeBytes        int64                `json:"size_bytes"`
+	StructuredSha256 *string              `json:"structured_sha256,omitempty"`
+}
+
+// RecoverySnapshotListResponse defines model for RecoverySnapshotListResponse.
+type RecoverySnapshotListResponse struct {
+	HasMore bool                      `json:"has_more"`
+	Items   []RecoverySnapshotSummary `json:"items"`
+
+	// NextCursor Opaque pagination cursor. Clients must not parse or modify it.
+	NextCursor *Cursor `json:"next_cursor,omitempty"`
+	TotalBytes int64   `json:"total_bytes"`
+	TotalCount int     `json:"total_count"`
+}
+
+// RecoverySnapshotRestoreRequest defines model for RecoverySnapshotRestoreRequest.
+type RecoverySnapshotRestoreRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id       `json:"agent_id,omitempty"`
+	Paths   *[]string `json:"paths,omitempty"`
+}
+
+// RecoverySnapshotRestoreResponse defines model for RecoverySnapshotRestoreResponse.
+type RecoverySnapshotRestoreResponse struct {
+	AppliedPaths []string `json:"applied_paths"`
+
+	// MirrorSyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	MirrorSyncedAt         Timestamp                    `json:"mirror_synced_at"`
+	RestoredFromSnapshotId string                       `json:"restored_from_snapshot_id"`
+	SafetySnapshotId       string                       `json:"safety_snapshot_id"`
+	SkippedItems           []RecoveryRestoreSkippedItem `json:"skipped_items"`
+	Status                 VaultMirrorStatus            `json:"status"`
+}
+
+// RecoverySnapshotScope Whether a snapshot covers the owner's full workspace or a single Agent/asset scope.
+type RecoverySnapshotScope string
+
+// RecoverySnapshotSummary defines model for RecoverySnapshotSummary.
+type RecoverySnapshotSummary struct {
+	AssetCount      int      `json:"asset_count"`
+	AssetsSummary   []string `json:"assets_summary"`
+	CompositeSha256 string   `json:"composite_sha256"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt              Timestamp `json:"created_at"`
+	Id                     string    `json:"id"`
+	Note                   string    `json:"note"`
+	Pinned                 bool      `json:"pinned"`
+	RedactionCount         int       `json:"redaction_count"`
+	RestoredFromSnapshotId *string   `json:"restored_from_snapshot_id,omitempty"`
+
+	// Scope Whether a snapshot covers the owner's full workspace or a single Agent/asset scope.
+	Scope RecoverySnapshotScope `json:"scope"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id     `json:"target_agent_actor_id,omitempty"`
+	TargetAgentName    *string `json:"target_agent_name,omitempty"`
+	TotalBytes         int64   `json:"total_bytes"`
+
+	// Trigger Event or user action that created a Local Recovery snapshot.
+	Trigger RecoverySnapshotTrigger `json:"trigger"`
+}
+
+// RecoverySnapshotTrigger Event or user action that created a Local Recovery snapshot.
+type RecoverySnapshotTrigger string
+
+// RecoverySnapshotUpdateRequest defines model for RecoverySnapshotUpdateRequest.
+type RecoverySnapshotUpdateRequest struct {
+	Note   *string `json:"note,omitempty"`
+	Pinned *bool   `json:"pinned,omitempty"`
+}
+
 // ReferenceSegment defines model for ReferenceSegment.
 type ReferenceSegment struct {
 	Content string `json:"content"`
@@ -24269,6 +24609,170 @@ type UrlPreviewFraming struct {
 // UrlPreviewFramingFraming refused: the final response forbids framing by another site (X-Frame-Options DENY or SAMEORIGIN, or a CSP frame-ancestors that allows no page of the Linger page's scheme), so the panel offers a new tab instead of a frame. allowed: it does not. unknown: TeamHub did not read the page, because it was unreachable, slow or redirected too often, TeamHub was busy with other probes, or it is on a non-public address or a port other than 80 and 443, which TeamHub never requests; the panel frames it and lets the browser decide.
 type UrlPreviewFramingFraming string
 
+// VaultMirrorApplyConflict defines model for VaultMirrorApplyConflict.
+type VaultMirrorApplyConflict struct {
+	Reason       string `json:"reason"`
+	RelativePath string `json:"relative_path"`
+}
+
+// VaultMirrorApplyRequest defines model for VaultMirrorApplyRequest.
+type VaultMirrorApplyRequest struct {
+	Force *bool     `json:"force,omitempty"`
+	Paths *[]string `json:"paths,omitempty"`
+}
+
+// VaultMirrorApplyResponse defines model for VaultMirrorApplyResponse.
+type VaultMirrorApplyResponse struct {
+	AppliedPaths     []string                      `json:"applied_paths"`
+	BlockedSecrets   []VaultMirrorRedactionFinding `json:"blocked_secrets"`
+	Conflicts        []VaultMirrorApplyConflict    `json:"conflicts"`
+	SafetySnapshotId *string                       `json:"safety_snapshot_id,omitempty"`
+	Status           VaultMirrorStatus             `json:"status"`
+}
+
+// VaultMirrorAssetKind Classification of a mirrored or snapshotted asset file.
+type VaultMirrorAssetKind string
+
+// VaultMirrorDiffHunk defines model for VaultMirrorDiffHunk.
+type VaultMirrorDiffHunk struct {
+	Lines    []VaultMirrorDiffLine `json:"lines"`
+	NewCount int                   `json:"new_count"`
+	NewStart int                   `json:"new_start"`
+	OldCount int                   `json:"old_count"`
+	OldStart int                   `json:"old_start"`
+}
+
+// VaultMirrorDiffLine defines model for VaultMirrorDiffLine.
+type VaultMirrorDiffLine struct {
+	Kind    VaultMirrorDiffLineKind `json:"kind"`
+	NewLine *int                    `json:"new_line,omitempty"`
+	OldLine *int                    `json:"old_line,omitempty"`
+	Text    string                  `json:"text"`
+}
+
+// VaultMirrorDiffLineKind defines model for VaultMirrorDiffLineKind.
+type VaultMirrorDiffLineKind string
+
+// VaultMirrorDiscardRequest defines model for VaultMirrorDiscardRequest.
+type VaultMirrorDiscardRequest struct {
+	Paths *[]string `json:"paths,omitempty"`
+}
+
+// VaultMirrorDiscardResponse defines model for VaultMirrorDiscardResponse.
+type VaultMirrorDiscardResponse struct {
+	RestoredPaths []string          `json:"restored_paths"`
+	Status        VaultMirrorStatus `json:"status"`
+}
+
+// VaultMirrorFileDetail defines model for VaultMirrorFileDetail.
+type VaultMirrorFileDetail struct {
+	AddedLines       int                           `json:"added_lines"`
+	AuthorityContent string                        `json:"authority_content"`
+	DiffHunks        []VaultMirrorDiffHunk         `json:"diff_hunks"`
+	DiskContent      *string                       `json:"disk_content,omitempty"`
+	Entry            VaultMirrorTreeEntry          `json:"entry"`
+	Redactions       []VaultMirrorRedactionFinding `json:"redactions"`
+	RemovedLines     int                           `json:"removed_lines"`
+}
+
+// VaultMirrorFileSyncStatus Synchronization status comparing authoritative state, last-synced manifest baseline, and local disk bytes.
+type VaultMirrorFileSyncStatus string
+
+// VaultMirrorPolicy defines model for VaultMirrorPolicy.
+type VaultMirrorPolicy struct {
+	AutoSync      bool  `json:"auto_sync"`
+	DebounceMs    int   `json:"debounce_ms"`
+	MaxSnapshots  int   `json:"max_snapshots"`
+	MaxTotalBytes int64 `json:"max_total_bytes"`
+	RetentionDays int   `json:"retention_days"`
+}
+
+// VaultMirrorRedactionFinding Sanitized credential redaction finding without any secret bytes.
+type VaultMirrorRedactionFinding struct {
+	Column         int    `json:"column"`
+	File           string `json:"file"`
+	Line           int    `json:"line"`
+	MaskedLocation string `json:"masked_location"`
+	Rule           string `json:"rule"`
+	Severity       string `json:"severity"`
+}
+
+// VaultMirrorSettingsPatchRequest defines model for VaultMirrorSettingsPatchRequest.
+type VaultMirrorSettingsPatchRequest struct {
+	AutoSync      *bool  `json:"auto_sync,omitempty"`
+	DebounceMs    *int   `json:"debounce_ms,omitempty"`
+	MaxSnapshots  *int   `json:"max_snapshots,omitempty"`
+	MaxTotalBytes *int64 `json:"max_total_bytes,omitempty"`
+	RetentionDays *int   `json:"retention_days,omitempty"`
+}
+
+// VaultMirrorStatus defines model for VaultMirrorStatus.
+type VaultMirrorStatus struct {
+	AutoSync            bool `json:"auto_sync"`
+	ConflictCount       int  `json:"conflict_count"`
+	FileCount           int  `json:"file_count"`
+	IsLocalInstallation bool `json:"is_local_installation"`
+
+	// LastSyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSyncedAt      *Timestamp `json:"last_synced_at,omitempty"`
+	LocalMirrorPath   *string    `json:"local_mirror_path,omitempty"`
+	LocalRecoveryPath *string    `json:"local_recovery_path,omitempty"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId         Id                `json:"owner_actor_id"`
+	PendingExternalEdits int               `json:"pending_external_edits"`
+	Policy               VaultMirrorPolicy `json:"policy"`
+	RecoveryTotalBytes   int64             `json:"recovery_total_bytes"`
+	RedactionCount       int               `json:"redaction_count"`
+	SnapshotCount        int               `json:"snapshot_count"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId         Id    `json:"tenant_id"`
+	TotalMirrorBytes int64 `json:"total_mirror_bytes"`
+}
+
+// VaultMirrorSyncResponse defines model for VaultMirrorSyncResponse.
+type VaultMirrorSyncResponse struct {
+	PreservedExternalEdits []string                      `json:"preserved_external_edits"`
+	Redactions             []VaultMirrorRedactionFinding `json:"redactions"`
+	RemovedFiles           []string                      `json:"removed_files"`
+	Status                 VaultMirrorStatus             `json:"status"`
+	UnchangedFiles         int                           `json:"unchanged_files"`
+	WrittenFiles           []string                      `json:"written_files"`
+}
+
+// VaultMirrorTreeEntry defines model for VaultMirrorTreeEntry.
+type VaultMirrorTreeEntry struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId     *Id     `json:"agent_actor_id,omitempty"`
+	AgentName        *string `json:"agent_name,omitempty"`
+	ApplyBackBlocked bool    `json:"apply_back_blocked"`
+
+	// AssetKind Classification of a mirrored or snapshotted asset file.
+	AssetKind       VaultMirrorAssetKind `json:"asset_kind"`
+	AuthoritySha256 *string              `json:"authority_sha256,omitempty"`
+	BaseRevision    *string              `json:"base_revision,omitempty"`
+	DiskSha256      *string              `json:"disk_sha256,omitempty"`
+	Editable        bool                 `json:"editable"`
+	ReadonlyReason  *string              `json:"readonly_reason,omitempty"`
+	RedactionCount  int                  `json:"redaction_count"`
+	RelativePath    string               `json:"relative_path"`
+	SizeBytes       int64                `json:"size_bytes"`
+
+	// SyncStatus Synchronization status comparing authoritative state, last-synced manifest baseline, and local disk bytes.
+	SyncStatus   VaultMirrorFileSyncStatus `json:"sync_status"`
+	SyncedSha256 *string                   `json:"synced_sha256,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// VaultMirrorTreeResponse defines model for VaultMirrorTreeResponse.
+type VaultMirrorTreeResponse struct {
+	Entries []VaultMirrorTreeEntry `json:"entries"`
+	Status  VaultMirrorStatus      `json:"status"`
+}
+
 // VoiceCapture defines model for VoiceCapture.
 type VoiceCapture struct {
 	ArchivedThroughMs *int64 `json:"archived_through_ms,omitempty"`
@@ -26583,6 +27087,20 @@ type DeletePinnedWidgetParams struct {
 	ExpectedUpdatedAt *time.Time `form:"expected_updated_at,omitempty" json:"expected_updated_at,omitempty"`
 }
 
+// ListRecoverySnapshotsParams defines parameters for ListRecoverySnapshots.
+type ListRecoverySnapshotsParams struct {
+	AgentId *Id                      `form:"agent_id,omitempty" json:"agent_id,omitempty"`
+	Trigger *RecoverySnapshotTrigger `form:"trigger,omitempty" json:"trigger,omitempty"`
+	Cursor  *Cursor                  `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit   *int                     `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// DiffRecoverySnapshotParams defines parameters for DiffRecoverySnapshot.
+type DiffRecoverySnapshotParams struct {
+	CompareTo *string `form:"compare_to,omitempty" json:"compare_to,omitempty"`
+	Path      *string `form:"path,omitempty" json:"path,omitempty"`
+}
+
 // ListRoomsParams defines parameters for ListRooms.
 type ListRoomsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -26635,6 +27153,16 @@ type GetTenantUsageSummaryParams struct {
 
 	// RoomId Optional Room ID filter.
 	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
+}
+
+// GetVaultMirrorFileParams defines parameters for GetVaultMirrorFile.
+type GetVaultMirrorFileParams struct {
+	Path string `form:"path" json:"path"`
+}
+
+// GetVaultMirrorTreeParams defines parameters for GetVaultMirrorTree.
+type GetVaultMirrorTreeParams struct {
+	AgentId *Id `form:"agent_id,omitempty" json:"agent_id,omitempty"`
 }
 
 // ListTenantWebhooksParams defines parameters for ListTenantWebhooks.
@@ -27361,6 +27889,15 @@ type RenderPinnedBriefingJSONRequestBody = PinnedBriefingRequest
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest
 
+// CreateRecoverySnapshotJSONRequestBody defines body for CreateRecoverySnapshot for application/json ContentType.
+type CreateRecoverySnapshotJSONRequestBody = RecoverySnapshotCreateRequest
+
+// UpdateRecoverySnapshotJSONRequestBody defines body for UpdateRecoverySnapshot for application/json ContentType.
+type UpdateRecoverySnapshotJSONRequestBody = RecoverySnapshotUpdateRequest
+
+// RestoreRecoverySnapshotJSONRequestBody defines body for RestoreRecoverySnapshot for application/json ContentType.
+type RestoreRecoverySnapshotJSONRequestBody = RecoverySnapshotRestoreRequest
+
 // CreateRoomJSONRequestBody defines body for CreateRoom for application/json ContentType.
 type CreateRoomJSONRequestBody = HumanRoomCreateRequest
 
@@ -27372,6 +27909,15 @@ type ApplySystemModelRoutePresetJSONRequestBody = ApplySystemModelRoutePresetReq
 
 // PutSystemModelRouteJSONRequestBody defines body for PutSystemModelRoute for application/json ContentType.
 type PutSystemModelRouteJSONRequestBody = UpdateSystemModelRouteRequest
+
+// ApplyVaultMirrorEditsJSONRequestBody defines body for ApplyVaultMirrorEdits for application/json ContentType.
+type ApplyVaultMirrorEditsJSONRequestBody = VaultMirrorApplyRequest
+
+// DiscardVaultMirrorEditsJSONRequestBody defines body for DiscardVaultMirrorEdits for application/json ContentType.
+type DiscardVaultMirrorEditsJSONRequestBody = VaultMirrorDiscardRequest
+
+// UpdateVaultMirrorSettingsJSONRequestBody defines body for UpdateVaultMirrorSettings for application/json ContentType.
+type UpdateVaultMirrorSettingsJSONRequestBody = VaultMirrorSettingsPatchRequest
 
 // SubmitVoiceCompanionBargeInJSONRequestBody defines body for SubmitVoiceCompanionBargeIn for application/json ContentType.
 type SubmitVoiceCompanionBargeInJSONRequestBody = VoiceCompanionBargeInRequest

@@ -8,6 +8,7 @@ export type SettingsRouteKey =
   | "my-rules"
   | "skills"
   | "shortcuts"
+  | "recovery"
   | "rule-changes"
   | "computer-can-do"
   | "computers"
@@ -60,6 +61,12 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/settings/shortcuts-settings-page"))
           .ShortcutsSettingsPage,
+      };
+    case "recovery":
+      return {
+        Component: (
+          await import("@/features/vault-recovery/vault-recovery-page")
+        ).VaultRecoveryPage,
       };
     case "rule-changes":
       return {

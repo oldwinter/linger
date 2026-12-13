@@ -79,6 +79,7 @@ func (a *App) createRoomRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "create Reminder", err) {
 		return
 	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
 	writeReminderResult(c, result)
 }
 
@@ -102,6 +103,7 @@ func (a *App) updateRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "update Reminder", err) {
 		return
 	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
 	writeReminderResult(c, result)
 }
 
@@ -112,10 +114,11 @@ func (a *App) deleteRoutine(c *gin.Context) {
 		return
 	}
 	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
-	_, err := a.reminders.Delete(c, caller, c.Param("routineId"), "", nil, params.ExpectedRevision)
+	deleted, err := a.reminders.Delete(c, caller, c.Param("routineId"), "", nil, params.ExpectedRevision)
 	if a.writeReminderError(c, "delete Reminder", err) {
 		return
 	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, deleted.Value.TenantID)
 	c.Status(http.StatusNoContent)
 }
 
