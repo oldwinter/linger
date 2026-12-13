@@ -258,6 +258,7 @@
         max-width: min(500px, calc(100vw - 16px));
         height: 28px;
         padding: 0 10px;
+        overflow: hidden;
         border-radius: 9px;
         background: var(--pc-pill-bg);
         border: 1px solid var(--pc-pill-border);
@@ -284,7 +285,11 @@
         font-weight: 600;
         color: var(--pc-ink);
         white-space: nowrap;
-        flex: none;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+        max-width: 160px;
+        flex: 0 1 auto;
       }
 
       .context-pill-sep {
@@ -301,6 +306,7 @@
         overflow: hidden;
         text-overflow: ellipsis;
         min-width: 0;
+        flex: 0 1 auto;
       }
 
       .context-pill-depth {
@@ -653,6 +659,7 @@
       let pointerClientX = 0;
       let pointerClientY = 0;
       let pointerDown = false;
+      let activePointerId = null;
       let dragStartX = 0;
       let dragStartY = 0;
       let isDragging = false;
@@ -989,12 +996,17 @@
       const scheduleHover = (clientX, clientY) => {
         queuedHoverPoint = { x: clientX, y: clientY };
         if (hoverRaf) return;
+        let flushedSync = false;
         const flush = () => {
+          flushedSync = true;
           hoverRaf = 0;
           void runHoverQuery();
         };
         if (typeof requestAnimationFrame === "function") {
-          hoverRaf = requestAnimationFrame(flush);
+          const rafId = requestAnimationFrame(flush);
+          if (!flushedSync) {
+            hoverRaf = rafId;
+          }
         } else {
           flush();
         }
@@ -1043,17 +1055,45 @@
         api()?.openPermission?.("accessibility");
       });
 
+      const resetDragState = (shouldRender = true) => {
+        const wasActive = pointerDown || isDragging || !marqueeBox.hidden;
+        if (activePointerId !== null) {
+          try {
+            stageEl.releasePointerCapture?.(activePointerId);
+          } catch {
+            // Ignore if pointer capture was already released.
+          }
+          activePointerId = null;
+        }
+        pointerDown = false;
+        isDragging = false;
+        dragStartX = 0;
+        dragStartY = 0;
+        marqueeBox.hidden = true;
+        if (shouldRender && wasActive) {
+          renderStage();
+        }
+      };
+
       stageEl.addEventListener("pointerdown", (event) => {
         if (overlayState.stage !== "picking" || event.button !== 0) return;
         if (a11yBanner.contains(event.target)) return;
         pointerDown = true;
+        activePointerId =
+          typeof event.pointerId === "number" ? event.pointerId : null;
         isDragging = false;
         dragStartX = event.clientX;
         dragStartY = event.clientY;
         pointerClientX = event.clientX;
         pointerClientY = event.clientY;
         pointerActive = true;
-        stageEl.setPointerCapture?.(event.pointerId);
+        if (activePointerId !== null) {
+          try {
+            stageEl.setPointerCapture?.(activePointerId);
+          } catch {
+            // Ignore synthetic pointer events without an active pointer.
+          }
+        }
       });
 
       stageEl.addEventListener("pointermove", (event) => {
@@ -1085,9 +1125,22 @@
       });
 
       stageEl.addEventListener("pointerup", (event) => {
-        if (!pointerDown || overlayState.stage !== "picking") return;
+        if (!pointerDown) return;
+        if (overlayState.stage !== "picking") {
+          resetDragState(false);
+          return;
+        }
         pointerDown = false;
-        stageEl.releasePointerCapture?.(event.pointerId);
+        const releaseId =
+          activePointerId !== null ? activePointerId : event.pointerId;
+        activePointerId = null;
+        if (typeof releaseId === "number") {
+          try {
+            stageEl.releasePointerCapture?.(releaseId);
+          } catch {
+            // Ignore if pointer capture was already released.
+          }
+        }
 
         if (isDragging) {
           isDragging = false;
@@ -1133,6 +1186,27 @@
         api()?.commitElement?.(commitPayload);
       });
 
+      stageEl.addEventListener("pointercancel", () => {
+        resetDragState();
+      });
+
+      window.addEventListener("pointercancel", () => {
+        resetDragState();
+      });
+
+      window.addEventListener("blur", () => {
+        pointerActive = false;
+        resetDragState();
+        positionCursorVisuals(pointerClientX, pointerClientY);
+      });
+
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) return;
+        pointerActive = false;
+        resetDragState();
+        positionCursorVisuals(pointerClientX, pointerClientY);
+      });
+
       stageEl.addEventListener("pointerleave", () => {
         pointerActive = false;
         positionCursorVisuals(pointerClientX, pointerClientY);
@@ -1157,6 +1231,9 @@
         if (event.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape") {
           event.preventDefault();
+          if (pointerDown || isDragging) {
+            resetDragState();
+          }
           api()?.cancel?.();
           return;
         }
@@ -1191,8 +1268,7 @@
         overlayState = { ...overlayState, ...next };
         if (overlayState.stage !== prevStage) {
           hasShownHighlight = false;
-          isDragging = false;
-          pointerDown = false;
+          resetDragState(false);
           if (overlayState.stage !== "picking") {
             hoveredPayload = null;
             activeHoverToken = null;
