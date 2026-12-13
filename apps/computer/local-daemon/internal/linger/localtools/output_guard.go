@@ -1,9 +1,11 @@
 package localtools
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -34,6 +36,7 @@ type toolOutputGuard struct {
 	cumulativeBytes int
 	spillSeq        int
 	maskedCount     int
+	marshalFn       func(any) ([]byte, error)
 }
 
 func newToolOutputGuard(spec provider.OperationSpec, fallbackDir string) *toolOutputGuard {
@@ -99,7 +102,14 @@ func (g *toolOutputGuard) MaskResult(toolName string, raw json.RawMessage) json.
 	if g.cumulativeBytes >= g.cumulativeLimit {
 		effectiveLimit = g.tightMaxBytes
 	}
+	marshal := g.marshalFn
 	g.mu.Unlock()
+	if effectiveLimit < 0 {
+		effectiveLimit = 0
+	}
+	if marshal == nil {
+		marshal = json.Marshal
+	}
 
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
@@ -120,9 +130,10 @@ func (g *toolOutputGuard) MaskResult(toolName string, raw json.RawMessage) json.
 		return raw
 	}
 
-	fullText := collectFullOutputText(contentItems, structured)
+	fullText := collectFullOutputText(contentItems, structured, contentTextBytes, structuredTextBytes)
 	spillPath := g.writeSpillFile(toolName, fullText)
 	modified := false
+	spillReferenced := false
 
 	if hasContent && contentTextBytes > effectiveLimit {
 		maskedItems, keptBytes, changed := maskContentItems(contentItems, effectiveLimit, contentTextBytes, spillPath)
@@ -130,6 +141,9 @@ func (g *toolOutputGuard) MaskResult(toolName string, raw json.RawMessage) json.
 			payload["content"] = maskedItems
 			modified = true
 			contentTextBytes = keptBytes
+			if spillPath != "" {
+				spillReferenced = true
+			}
 		}
 	}
 	if hasStructured && structuredTextBytes > effectiveLimit {
@@ -138,25 +152,42 @@ func (g *toolOutputGuard) MaskResult(toolName string, raw json.RawMessage) json.
 			payload["structuredContent"] = maskedStructured
 			modified = true
 			structuredTextBytes = keptBytes
+			if spillPath != "" {
+				spillReferenced = true
+			}
 		}
 	}
 
 	if !modified {
+		discardSpillFile(spillPath)
 		g.mu.Lock()
 		g.cumulativeBytes += peakBytes
 		g.mu.Unlock()
 		return raw
 	}
 
-	encoded, err := json.Marshal(payload)
+	encoded, err := marshal(payload)
 	if err != nil {
+		discardSpillFile(spillPath)
+		g.mu.Lock()
+		g.cumulativeBytes += peakBytes
+		g.mu.Unlock()
 		return raw
+	}
+	if spillPath != "" && !spillReferenced {
+		discardSpillFile(spillPath)
 	}
 	g.mu.Lock()
 	g.cumulativeBytes += max(contentTextBytes, structuredTextBytes)
 	g.maskedCount++
 	g.mu.Unlock()
 	return encoded
+}
+
+func discardSpillFile(spillPath string) {
+	if spillPath != "" {
+		_ = os.Remove(spillPath)
+	}
 }
 
 func (g *toolOutputGuard) writeSpillFile(toolName, content string) string {
@@ -196,18 +227,18 @@ func measureContentTextBytes(items []any) int {
 	return total
 }
 
-var structuredTextKeys = map[string]bool{
-	"text":     true,
-	"output":   true,
-	"stdout":   true,
-	"stderr":   true,
-	"snapshot": true,
-	"tree":     true,
-	"html":     true,
-	"dom":      true,
-	"body":     true,
-	"content":  true,
-	"result":   true,
+var structuredTextKeyOrder = []string{
+	"output",
+	"text",
+	"stdout",
+	"stderr",
+	"snapshot",
+	"tree",
+	"html",
+	"dom",
+	"body",
+	"content",
+	"result",
 }
 
 func measureStructuredTextBytes(obj map[string]any) int {
@@ -215,19 +246,16 @@ func measureStructuredTextBytes(obj map[string]any) int {
 		return 0
 	}
 	total := 0
-	for key, value := range obj {
-		if !structuredTextKeys[key] {
-			continue
-		}
-		if text, ok := value.(string); ok {
+	for _, key := range structuredTextKeyOrder {
+		if text, ok := obj[key].(string); ok {
 			total += len(text)
 		}
 	}
 	return total
 }
 
-func collectFullOutputText(items []any, structured map[string]any) string {
-	var parts []string
+func collectFullOutputText(items []any, structured map[string]any, contentTextBytes, structuredTextBytes int) string {
+	var contentParts []string
 	for _, item := range items {
 		obj, ok := item.(map[string]any)
 		if !ok {
@@ -237,40 +265,90 @@ func collectFullOutputText(items []any, structured map[string]any) string {
 			continue
 		}
 		if text, ok := obj["text"].(string); ok && text != "" {
-			parts = append(parts, text)
+			contentParts = append(contentParts, text)
 		}
 	}
-	if len(parts) > 0 {
-		return strings.Join(parts, "\n\n")
-	}
-	for _, key := range []string{"output", "text", "stdout", "snapshot", "tree", "html", "dom", "body", "content", "result"} {
+	var structuredParts []string
+	for _, key := range structuredTextKeyOrder {
 		if text, ok := structured[key].(string); ok && text != "" {
-			parts = append(parts, text)
+			structuredParts = append(structuredParts, text)
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	if len(contentParts) > 0 && (contentTextBytes >= structuredTextBytes || len(structuredParts) == 0) {
+		return strings.Join(contentParts, "\n\n")
+	}
+	if len(structuredParts) > 0 {
+		return strings.Join(structuredParts, "\n\n")
+	}
+	return strings.Join(contentParts, "\n\n")
+}
+
+// allocateTextBudgets distributes limitBytes across text segments using
+// deterministic water-filling so short segments remain intact while oversized
+// segments share the remaining budget fairly and sum(budgets) <= limitBytes.
+func allocateTextBudgets(lengths []int, limitBytes int) []int {
+	n := len(lengths)
+	budgets := make([]int, n)
+	if n == 0 || limitBytes <= 0 {
+		return budgets
+	}
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(lengths[a], lengths[b])
+	})
+	remaining := limitBytes
+	for pos, idx := range order {
+		remCount := n - pos
+		share := remaining / remCount
+		if lengths[idx] <= share {
+			budgets[idx] = lengths[idx]
+			remaining -= lengths[idx]
+			continue
+		}
+		extra := remaining % remCount
+		for j := pos; j < n; j++ {
+			alloc := share
+			if j-pos < extra {
+				alloc++
+			}
+			budgets[order[j]] = alloc
+		}
+		break
+	}
+	return budgets
 }
 
 func maskContentItems(items []any, limitBytes, originalTotal int, spillPath string) ([]any, int, bool) {
 	textIndices := make([]int, 0, len(items))
+	lengths := make([]int, 0, len(items))
+	measuredTotal := 0
 	for i, item := range items {
 		obj, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
 		if kind, _ := obj["type"].(string); kind == "text" {
-			if _, hasText := obj["text"].(string); hasText {
+			if text, hasText := obj["text"].(string); hasText {
 				textIndices = append(textIndices, i)
+				lengths = append(lengths, len(text))
+				measuredTotal += len(text)
 			}
 		}
 	}
-	if len(textIndices) == 0 {
-		return items, originalTotal, false
+	if len(textIndices) == 0 || measuredTotal <= limitBytes {
+		return items, measuredTotal, false
 	}
+	if originalTotal < measuredTotal {
+		originalTotal = measuredTotal
+	}
+	budgets := allocateTextBudgets(lengths, limitBytes)
 	out := make([]any, len(items))
 	copy(out, items)
-	remaining := limitBytes
 	keptTotal := 0
+	changed := false
 	lastTextIdx := textIndices[len(textIndices)-1]
 
 	for idxPos, itemIdx := range textIndices {
@@ -280,58 +358,69 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 			cloned[k] = v
 		}
 		text := origObj["text"].(string)
-		remainingItems := len(textIndices) - idxPos
-		share := remaining / remainingItems
-		if share < 256 && remaining > 0 {
-			share = remaining
-		}
-		var kept string
-		if len(text) <= share {
-			kept = text
-		} else {
-			kept = guardHeadTailExcerpt(text, share)
-		}
-		remaining -= len(kept)
-		if remaining < 0 {
-			remaining = 0
+		budget := budgets[idxPos]
+		kept := text
+		if len(text) > budget {
+			kept = guardHeadTailExcerpt(text, budget)
+			changed = true
 		}
 		keptTotal += len(kept)
-		if itemIdx == lastTextIdx {
-			kept += guardFormatMaskedNotice(keptTotal, originalTotal, spillPath, "Narrow your query or snapshot selector.")
-		}
 		cloned["text"] = kept
 		out[itemIdx] = cloned
 	}
+	if !changed {
+		return items, keptTotal, false
+	}
+	lastCloned := out[lastTextIdx].(map[string]any)
+	lastText := lastCloned["text"].(string)
+	lastCloned["text"] = lastText + guardFormatMaskedNotice(keptTotal, originalTotal, spillPath, "Narrow your query or snapshot selector.")
 	return out, keptTotal, true
 }
 
 func maskStructuredContent(obj map[string]any, limitBytes int, spillPath string) (map[string]any, int, bool) {
-	cloned := make(map[string]any, len(obj))
+	presentKeys := make([]string, 0, len(structuredTextKeyOrder))
+	lengths := make([]int, 0, len(structuredTextKeyOrder))
+	originalTotal := 0
+	for _, key := range structuredTextKeyOrder {
+		text, ok := obj[key].(string)
+		if !ok {
+			continue
+		}
+		presentKeys = append(presentKeys, key)
+		lengths = append(lengths, len(text))
+		originalTotal += len(text)
+	}
+	if len(presentKeys) == 0 || originalTotal <= limitBytes {
+		return obj, originalTotal, false
+	}
+	budgets := allocateTextBudgets(lengths, limitBytes)
+	cloned := make(map[string]any, len(obj)+2)
 	for k, v := range obj {
 		cloned[k] = v
 	}
 	changed := false
 	keptTotal := 0
-	for key, value := range obj {
-		if !structuredTextKeys[key] {
-			continue
-		}
-		text, ok := value.(string)
-		if !ok {
-			continue
-		}
-		if len(text) <= limitBytes {
+	lastTruncatedKey := ""
+	for i, key := range presentKeys {
+		text := obj[key].(string)
+		budget := budgets[i]
+		if len(text) <= budget {
 			keptTotal += len(text)
 			continue
 		}
-		excerpt := guardHeadTailExcerpt(text, limitBytes)
+		excerpt := guardHeadTailExcerpt(text, budget)
+		cloned[key] = excerpt
 		keptTotal += len(excerpt)
-		cloned[key] = excerpt + guardFormatMaskedNotice(len(excerpt), len(text), spillPath, "Narrow your query or snapshot selector.")
 		changed = true
+		lastTruncatedKey = key
 	}
-	if changed && spillPath != "" {
-		cloned["output_masked"] = true
+	if !changed {
+		return obj, keptTotal, false
+	}
+	cloned[lastTruncatedKey] = cloned[lastTruncatedKey].(string) + guardFormatMaskedNotice(keptTotal, originalTotal, spillPath, "Narrow your query or snapshot selector.")
+	cloned["output_masked"] = true
+	if spillPath != "" {
 		cloned["full_output_path"] = spillPath
 	}
-	return cloned, keptTotal, changed
+	return cloned, keptTotal, true
 }

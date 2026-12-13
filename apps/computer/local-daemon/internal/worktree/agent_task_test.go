@@ -251,3 +251,182 @@ func TestReleaseForAgentTaskPreservesChangesAndCleansEmpty(t *testing.T) {
 		t.Fatalf("expected forced release to remove worktree, got %#v", relForced)
 	}
 }
+
+func TestFilterDiffStatLinesBlocksSensitiveRenamesAndPreservesSafeRenames(t *testing.T) {
+	raw := strings.Join([]string{
+		" foo.txt => .env                                       | 5 +++++",
+		" .env => public.txt                                    | 2 +-",
+		" a/{old => .env.prod}                                  | 3 +++",
+		" a/{old => .env.prod}/cfg                              | 1 +",
+		" { => .env}                                            | 4 ++++",
+		" {.env => }                                            | 4 ----",
+		" a/{.env => clean}/b                                   | 1 +",
+		" a/{foo => .git}/config                                | 2 ++",
+		" .../{old => .env}                                     | 1 +",
+		" ...{old => .env}                                      | 1 +",
+		` "dir\"q/old.txt" => "dir\"q/.env"                     | 1 +`,
+		` brace{1}.txt => "a/q\"dir/.env"                       | 1 +`,
+		" has => arrow.txt => .env.local                        | 1 +",
+		" foo|bar => .env                                       | 1 +",
+		" * Unmerged path .env.secret",
+		" a/{old.go => new.go}                                  | 4 ++--",
+		" src/old.go => pkg/new.go                              | 2 +-",
+		" a/{sub => }/keep.txt                                  | 0",
+		" a/{old => .env.example}                               | 1 +",
+		" README.md                                             | 2 +-",
+		" 19 files changed, 30 insertions(+), 8 deletions(-)",
+	}, "\n")
+
+	filtered := filterDiffStatLines(raw)
+
+	for _, forbidden := range []string{
+		"foo.txt => .env",
+		".env => public.txt",
+		".env.prod",
+		"{ => .env}",
+		"{.env => }",
+		"a/{.env => clean}/b",
+		".git",
+		".../{old => .env}",
+		"...{old => .env}",
+		`dir\"q/.env`,
+		".env.local",
+		"foo|bar => .env",
+		".env.secret",
+		"19 files changed",
+	} {
+		if strings.Contains(filtered, forbidden) {
+			t.Fatalf("filterDiffStatLines leaked forbidden entry %q:\n%s", forbidden, filtered)
+		}
+	}
+
+	for _, want := range []string{
+		"a/{old.go => new.go}",
+		"src/old.go => pkg/new.go",
+		"a/{sub => }/keep.txt",
+		"a/{old => .env.example}",
+		"README.md",
+	} {
+		if !strings.Contains(filtered, want) {
+			t.Fatalf("filterDiffStatLines dropped safe entry %q:\n%s", want, filtered)
+		}
+	}
+
+	// Purely sensitive diff stat drops all file lines and summary line completely.
+	onlySensitive := " foo.txt => .env | 12 ++++++++++++\n 1 file changed, 12 insertions(+)\n"
+	if got := filterDiffStatLines(onlySensitive); got != "" {
+		t.Fatalf("expected empty diff stat when all files are sensitive, got %q", got)
+	}
+
+	// Safe-only diff stat preserves its summary line intact.
+	onlySafe := " a/{old.go => new.go} | 2 +-\n README.md | 1 +\n 2 files changed, 2 insertions(+), 1 deletion(-)\n"
+	gotSafe := filterDiffStatLines(onlySafe)
+	if !strings.Contains(gotSafe, "2 files changed, 2 insertions(+), 1 deletion(-)") {
+		t.Fatalf("expected safe-only diff stat to preserve summary line, got %q", gotSafe)
+	}
+
+	// Malformed C-quoted path fails closed.
+	malformed := " \"unterminated => safe.txt | 1 +\n README.md | 1 +\n 2 files changed, 2 insertions(+)\n"
+	gotMalformed := filterDiffStatLines(malformed)
+	if strings.Contains(gotMalformed, "unterminated") || strings.Contains(gotMalformed, "2 files changed") {
+		t.Fatalf("expected malformed quoted diff stat line to fail closed, got %q", gotMalformed)
+	}
+	if !strings.Contains(gotMalformed, "README.md") {
+		t.Fatalf("expected safe sibling line preserved alongside malformed line, got %q", gotMalformed)
+	}
+}
+
+func TestSummarizeTaskWorktreeScrubsRenamedSensitiveFilesEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, "a"), 0o750); err != nil {
+		t.Fatalf("mkdir a: %v", err)
+	}
+	for rel, body := range map[string]string{
+		"foo.txt": "alpha\nbeta\ngamma\ndelta\n",
+		"a/old":   "one\ntwo\nthree\nfour\n",
+		".env":    "SECRET_OLD=1\nLINE2=2\nLINE3=3\nLINE4=4\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo, rel), []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	if _, stderr, err := runGit(ctx, repo, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v (%s)", err, stderr)
+	}
+	if _, stderr, err := runGit(ctx, repo, "commit", "-m", "seed rename targets"); err != nil {
+		t.Fatalf("git commit: %v (%s)", err, stderr)
+	}
+
+	mgr := NewManager(filepath.Join(t.TempDir(), "state", "worktrees"))
+	info, err := mgr.ProvisionForAgentTask(ctx, AgentTaskWorktreeOptions{
+		RepoPath:   repo,
+		TaskID:     "task_rename_scrub",
+		BaseBranch: "main",
+	})
+	if err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+
+	// Rename sensitive files both into and out of sensitive paths (using distinct
+	// source/destination paths so git detects renames), plus one safe edit.
+	if _, stderr, err := runGit(ctx, info.Path, "mv", ".env", "from_env_clean.txt"); err != nil {
+		t.Fatalf("git mv .env: %v (%s)", err, stderr)
+	}
+	if _, stderr, err := runGit(ctx, info.Path, "mv", "foo.txt", ".env.local"); err != nil {
+		t.Fatalf("git mv foo.txt -> .env.local: %v (%s)", err, stderr)
+	}
+	if _, stderr, err := runGit(ctx, info.Path, "mv", "a/old", "a/.env.prod"); err != nil {
+		t.Fatalf("git mv a/old -> a/.env.prod: %v (%s)", err, stderr)
+	}
+	if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("# Updated Safely\n"), 0o600); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	if _, stderr, err := runGit(ctx, info.Path, "add", "README.md"); err != nil {
+		t.Fatalf("git add README.md: %v (%s)", err, stderr)
+	}
+
+	summary, err := mgr.SummarizeTaskWorktree(ctx, info.Path)
+	if err != nil {
+		t.Fatalf("SummarizeTaskWorktree failed: %v", err)
+	}
+	if summary.ChangedFilesCount != 1 {
+		t.Fatalf("ChangedFilesCount = %d, want 1 (only README.md; sensitive renames excluded); diff_stat=%q", summary.ChangedFilesCount, summary.DiffStat)
+	}
+	if !strings.Contains(summary.DiffStat, "README.md") {
+		t.Fatalf("DiffStat missing safe README.md: %q", summary.DiffStat)
+	}
+	for _, leaked := range []string{".env", ".env.local", ".env.prod", "foo.txt", "a/old", "from_env_clean.txt", "files changed"} {
+		if strings.Contains(summary.DiffStat, leaked) {
+			t.Fatalf("DiffStat leaked %q:\n%s", leaked, summary.DiffStat)
+		}
+	}
+
+	// Commit the renames and verify committed base_sha..HEAD summary also scrubs
+	// sensitive renames, including a long truncated destination path.
+	longDir := filepath.Join("deep", "very", "long", "directory", "path", "segment", "one", "two", "three", "four", "five")
+	if err := os.MkdirAll(filepath.Join(info.Path, longDir), 0o750); err != nil {
+		t.Fatalf("mkdir longDir: %v", err)
+	}
+	if _, stderr, err := runGit(ctx, info.Path, "mv", "from_env_clean.txt", filepath.Join(longDir, "renamed_from_env.txt")); err != nil {
+		t.Fatalf("git mv to longDir: %v (%s)", err, stderr)
+	}
+	if _, stderr, err := runGit(ctx, info.Path, "commit", "-m", "commit sensitive renames"); err != nil {
+		t.Fatalf("git commit: %v (%s)", err, stderr)
+	}
+	committedSummary, err := mgr.SummarizeTaskWorktree(ctx, info.Path)
+	if err != nil {
+		t.Fatalf("SummarizeTaskWorktree after commit failed: %v", err)
+	}
+	if committedSummary.ChangedFilesCount != 1 {
+		t.Fatalf("committed ChangedFilesCount = %d, want 1; diff_stat=%q", committedSummary.ChangedFilesCount, committedSummary.DiffStat)
+	}
+	if !strings.Contains(committedSummary.DiffStat, "README.md") {
+		t.Fatalf("committed DiffStat missing README.md: %q", committedSummary.DiffStat)
+	}
+	for _, leaked := range []string{".env", ".env.local", ".env.prod", "renamed_from_env.txt", "files changed"} {
+		if strings.Contains(committedSummary.DiffStat, leaked) {
+			t.Fatalf("committed DiffStat leaked %q:\n%s", leaked, committedSummary.DiffStat)
+		}
+	}
+}

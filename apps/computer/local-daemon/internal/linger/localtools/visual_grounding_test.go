@@ -27,7 +27,14 @@ func solidBoardPNG(t *testing.T, w, h int, paint func(img *image.RGBA)) []byte {
 		paint(img)
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	// Use BestCompression for <=1280px flat boards so synthetic PNG fixtures stay
+	// genuinely smaller than JPEG across Go toolchains (Go 1.27's default flate
+	// compressor inflates 800x600 solid RGBA PNGs past JPEG Q72 size).
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
+	if max(w, h) <= optimalScreenshotMaxEdge {
+		enc.CompressionLevel = png.BestCompression
+	}
+	if err := enc.Encode(&buf, img); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
@@ -50,6 +57,27 @@ func TestOptimalScreenshotScalingPreservesAspectAndKeepsFullResSource(t *testing
 	}
 	if !bytes.Contains(delivered, []byte(`"image/png"`)) {
 		t.Fatalf("expected small flat PNG to stay image/png, got %s", delivered[:min(len(delivered), 120)])
+	}
+
+	// 1b. High-entropy <=1280px PNG where JPEG is smaller compacts to image/jpeg
+	// while staying unscaled and retaining the full raw PNG source bytes.
+	noisyImg := noisyRGBAImage(320, 200)
+	var noisyPNGBuf bytes.Buffer
+	if err := png.Encode(&noisyPNGBuf, noisyImg); err != nil {
+		t.Fatal(err)
+	}
+	rawNoisy := noisyPNGBuf.Bytes()
+	partNoisy, _ := json.Marshal(map[string]string{
+		"type":     "image",
+		"mimeType": "image/png",
+		"data":     base64.StdEncoding.EncodeToString(rawNoisy),
+	})
+	delivNoisy, noisyInfo, noisySrc, noisyNote, noisyOK, noisyErr := prepareOptimalImagePart(partNoisy, optimalScreenshotMaxEdge, "browser", true)
+	if noisyErr != nil || !noisyOK || noisyInfo.Scaled || noisyInfo.LogicalWidth != 320 || noisyInfo.LogicalHeight != 200 || noisyNote != "" || len(noisySrc) != len(rawNoisy) {
+		t.Fatalf("noisy small image unexpectedly changed scale/meta: ok=%v err=%v info=%+v note=%q", noisyOK, noisyErr, noisyInfo, noisyNote)
+	}
+	if !bytes.Contains(delivNoisy, []byte(`"image/jpeg"`)) {
+		t.Fatalf("expected high-entropy PNG to compact to image/jpeg, got %s", delivNoisy[:min(len(delivNoisy), 120)])
 	}
 
 	// 2. High-DPI / wide captures scale strictly to <=1280px long edge preserving exact aspect ratio.

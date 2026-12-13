@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -180,4 +181,218 @@ func TestToolOutputGuardCumulativeBudgetTighteningAndServerWiring(t *testing.T) 
 	if len(rpcResp.Result.Content) != 1 || !strings.Contains(rpcResp.Result.Content[0].Text, "[Output masked by Linger guard:") {
 		t.Fatalf("expected toolServer response to be masked, got %#v", rpcResp.Result)
 	}
+}
+
+func TestToolOutputGuardMultiKeyStructuredBudgetAndDeterministicSpill(t *testing.T) {
+	workspace := t.TempDir()
+	spec := provider.OperationSpec{
+		Provider:         "claude",
+		WorkingDirectory: workspace,
+		ExecutionRunRef:  "run_multikey_structured",
+	}
+	guard := newToolOutputGuard(spec, t.TempDir())
+	defer guard.Close()
+
+	// Eight structured keys each 15 KiB (< 16 KiB single limit, but 120 KiB total > 16 KiB).
+	keys := []string{"output", "text", "stdout", "stderr", "snapshot", "tree", "html", "dom"}
+	structured := map[string]any{"ok": true}
+	for _, key := range keys {
+		structured[key] = "HEAD_" + key + "_" + strings.Repeat("x", 15*1024) + "_TAIL_" + key
+	}
+	rawPayload, err := json.Marshal(map[string]any{
+		"content":           []any{map[string]any{"type": "text", "text": "short summary"}},
+		"structuredContent": structured,
+		"isError":           false,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	masked := guard.MaskResult("ui_exec", rawPayload)
+	if bytes.Equal(masked, rawPayload) {
+		t.Fatalf("expected multi-key 120 KiB structuredContent to be masked, got unchanged payload")
+	}
+
+	var decoded struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		StructuredContent map[string]any `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(masked, &decoded); err != nil {
+		t.Fatalf("unmarshal masked payload: %v", err)
+	}
+	if decoded.StructuredContent["output_masked"] != true {
+		t.Fatalf("expected structuredContent.output_masked=true, got %#v", decoded.StructuredContent["output_masked"])
+	}
+	spillPath, _ := decoded.StructuredContent["full_output_path"].(string)
+	if spillPath == "" {
+		t.Fatalf("expected non-empty full_output_path in structuredContent")
+	}
+	spilledBytes, err := os.ReadFile(spillPath)
+	if err != nil {
+		t.Fatalf("read spill file %q: %v", spillPath, err)
+	}
+	for _, key := range keys {
+		if !strings.Contains(string(spilledBytes), "HEAD_"+key+"_") || !strings.Contains(string(spilledBytes), "_TAIL_"+key) {
+			t.Fatalf("spill file missing untruncated structured key %q", key)
+		}
+	}
+
+	// Verify kept structured text converges to total budget (16 KiB + one deterministic notice).
+	totalMaskedBytes := measureStructuredTextBytes(decoded.StructuredContent)
+	if totalMaskedBytes > defaultToolOutputMaxBytes+512 {
+		t.Fatalf("masked structuredContent bytes = %d, exceeds budget %d + notice allowance", totalMaskedBytes, defaultToolOutputMaxBytes)
+	}
+	noticeCount := 0
+	for _, key := range keys {
+		val, _ := decoded.StructuredContent[key].(string)
+		if !utf8.ValidString(val) {
+			t.Fatalf("masked structured key %q is not valid UTF-8", key)
+		}
+		if len(val) >= len(structured[key].(string)) {
+			t.Fatalf("structured key %q was not truncated (%d >= %d)", key, len(val), len(structured[key].(string)))
+		}
+		if strings.Contains(val, "[Output masked by Linger guard:") {
+			noticeCount++
+		}
+	}
+	if noticeCount != 1 {
+		t.Fatalf("expected exactly one deterministic mask notice on structuredContent, got %d", noticeCount)
+	}
+	// Deterministic key ordering ensures "dom" (last in structuredTextKeyOrder among the 8 keys) receives the notice.
+	if domVal, _ := decoded.StructuredContent["dom"].(string); !strings.Contains(domVal, spillPath) {
+		t.Fatalf("expected last deterministic key 'dom' to carry spill path %q, got %q", spillPath, domVal)
+	}
+}
+
+func TestToolOutputGuardMultiContentItemsBudgetAndShortItemPreservation(t *testing.T) {
+	workspace := t.TempDir()
+	spec := provider.OperationSpec{
+		Provider:         "codex",
+		WorkingDirectory: workspace,
+		ExecutionRunRef:  "run_multi_content",
+	}
+	guard := newToolOutputGuard(spec, t.TempDir())
+	defer guard.Close()
+
+	// Eight text content items each 15 KiB plus one short item (total > 120 KiB > 16 KiB).
+	items := make([]any, 0, 9)
+	items = append(items, map[string]any{"type": "text", "text": "SHORT_KEEP"})
+	for i := range 8 {
+		items = append(items, map[string]any{
+			"type": "text",
+			"text": "BLOCK_" + strings.Repeat(string(rune('a'+i)), 15*1024),
+		})
+	}
+	rawPayload, err := json.Marshal(map[string]any{
+		"content": items,
+		"isError": false,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	masked := guard.MaskResult("browser_snapshot", rawPayload)
+	var decoded struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(masked, &decoded); err != nil {
+		t.Fatalf("unmarshal masked: %v", err)
+	}
+	if len(decoded.Content) != 9 {
+		t.Fatalf("content length = %d, want 9", len(decoded.Content))
+	}
+	if decoded.Content[0].Text != "SHORT_KEEP" {
+		t.Fatalf("short content item should stay intact, got %q", decoded.Content[0].Text)
+	}
+	totalKept := 0
+	for i, item := range decoded.Content {
+		if !utf8.ValidString(item.Text) {
+			t.Fatalf("content[%d] is not valid UTF-8", i)
+		}
+		totalKept += len(item.Text)
+	}
+	if totalKept > defaultToolOutputMaxBytes+512 {
+		t.Fatalf("masked multi-item content bytes = %d, exceeds budget %d + notice allowance", totalKept, defaultToolOutputMaxBytes)
+	}
+	lastText := decoded.Content[len(decoded.Content)-1].Text
+	if !strings.Contains(lastText, "[Output masked by Linger guard:") || !strings.Contains(lastText, "Full output saved to:") {
+		t.Fatalf("expected final text block to carry mask notice and spill path, got %q", lastText)
+	}
+}
+
+func TestToolOutputGuardCleansUpOrphanSpillOnFallbackPaths(t *testing.T) {
+	t.Run("marshal_error_removes_spill_file", func(t *testing.T) {
+		workspace := t.TempDir()
+		spec := provider.OperationSpec{
+			Provider:         "claude",
+			WorkingDirectory: workspace,
+			ExecutionRunRef:  "run_marshal_fail",
+		}
+		guard := newToolOutputGuard(spec, t.TempDir())
+		defer guard.Close()
+		guard.marshalFn = func(any) ([]byte, error) {
+			return nil, errors.New("simulated marshal failure")
+		}
+
+		rawPayload, _ := json.Marshal(map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": strings.Repeat("m", 24*1024)}},
+		})
+		got := guard.MaskResult("ui_exec", rawPayload)
+		if !bytes.Equal(got, rawPayload) {
+			t.Fatalf("expected original payload returned on marshal failure")
+		}
+		entries, err := os.ReadDir(guard.spillDir)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("readdir spillDir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero orphan spill files after marshal failure, found %d", len(entries))
+		}
+	})
+
+	t.Run("unmodified_fallback_removes_spill_file", func(t *testing.T) {
+		workspace := t.TempDir()
+		spec := provider.OperationSpec{
+			Provider:         "codex",
+			WorkingDirectory: workspace,
+			ExecutionRunRef:  "run_unmodified_spill",
+		}
+		guard := newToolOutputGuard(spec, t.TempDir())
+		defer guard.Close()
+
+		// Directly verify discardSpillFile removes a newly created spill file when unused.
+		spillPath := guard.writeSpillFile("ui_exec", "unused spill body")
+		if spillPath == "" {
+			t.Fatalf("expected spill file to be created")
+		}
+		if _, err := os.Stat(spillPath); err != nil {
+			t.Fatalf("expected spill file to exist before cleanup: %v", err)
+		}
+		discardSpillFile(spillPath)
+		if _, err := os.Stat(spillPath); !os.IsNotExist(err) {
+			t.Fatalf("expected discardSpillFile to remove orphan file %q, stat err=%v", spillPath, err)
+		}
+
+		// Also confirm structuredContent with only non-string values never creates spill files.
+		nonStringPayload, _ := json.Marshal(map[string]any{
+			"structuredContent": map[string]any{"result": map[string]any{"blob": strings.Repeat("x", 32*1024)}},
+		})
+		got := guard.MaskResult("ui_exec", nonStringPayload)
+		if !bytes.Equal(got, nonStringPayload) {
+			t.Fatalf("expected non-string structuredContent to pass unchanged")
+		}
+		entries, err := os.ReadDir(guard.spillDir)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("readdir spillDir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero spill files, found %d", len(entries))
+		}
+	})
 }

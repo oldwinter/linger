@@ -312,16 +312,16 @@ func (m *Manager) SummarizeTaskWorktree(ctx context.Context, targetPath string) 
 	}
 
 	dirtySet := map[string]struct{}{}
-	untrackedFiles := []string{}
+	untrackedSet := map[string]struct{}{}
 	if statusOut, _, statusErr := runGit(ctx, rootReal, "status", "--porcelain=v1", "-z"); statusErr == nil {
 		for _, entry := range parsePorcelainZStatus(statusOut) {
 			relPath := entry.path
-			if relPath == "" || HasGitInternalSegment(relPath) || IsSensitiveFilePath(relPath) {
+			if relPath == "" || isSensitiveOrGitPath(relPath) || isSensitiveOrGitPath(entry.origPath) {
 				continue
 			}
 			dirtySet[relPath] = struct{}{}
 			if entry.untracked {
-				untrackedFiles = append(untrackedFiles, relPath)
+				untrackedSet[relPath] = struct{}{}
 			}
 		}
 	}
@@ -337,22 +337,40 @@ func (m *Manager) SummarizeTaskWorktree(ctx context.Context, targetPath string) 
 	for path := range dirtySet {
 		changedSet[path] = struct{}{}
 	}
-	if namesOut, _, namesErr := runGit(ctx, rootReal, "diff", "--name-only", diffTarget); namesErr == nil {
-		for _, rawLine := range strings.Split(namesOut, "\n") {
-			relPath := strings.TrimSpace(rawLine)
-			if relPath == "" || HasGitInternalSegment(relPath) || IsSensitiveFilePath(relPath) {
+	blockedDiffPaths := map[string]struct{}{}
+	if namesOut, _, namesErr := runGit(ctx, rootReal, "diff", "--name-status", "-z", diffTarget); namesErr == nil {
+		for _, entry := range parseDiffNameStatusZ(namesOut) {
+			if isSensitiveOrGitPath(entry.oldPath) || isSensitiveOrGitPath(entry.newPath) {
+				if entry.oldPath != "" {
+					blockedDiffPaths[entry.oldPath] = struct{}{}
+					delete(changedSet, entry.oldPath)
+					delete(dirtySet, entry.oldPath)
+					delete(untrackedSet, entry.oldPath)
+				}
+				if entry.newPath != "" {
+					blockedDiffPaths[entry.newPath] = struct{}{}
+					delete(changedSet, entry.newPath)
+					delete(dirtySet, entry.newPath)
+					delete(untrackedSet, entry.newPath)
+				}
 				continue
 			}
-			changedSet[relPath] = struct{}{}
+			if entry.newPath != "" {
+				changedSet[entry.newPath] = struct{}{}
+			}
 		}
 	}
 
 	var statParts []string
 	if statOut, _, statErr := runGit(ctx, rootReal, "diff", "--stat=80,60", "--no-color", diffTarget); statErr == nil {
-		filtered := filterDiffStatLines(statOut)
+		filtered := filterDiffStatLinesWithBlocked(statOut, blockedDiffPaths)
 		if filtered != "" {
 			statParts = append(statParts, filtered)
 		}
+	}
+	untrackedFiles := make([]string, 0, len(untrackedSet))
+	for relPath := range untrackedSet {
+		untrackedFiles = append(untrackedFiles, relPath)
 	}
 	if len(untrackedFiles) > 0 {
 		slices.Sort(untrackedFiles)
@@ -451,6 +469,7 @@ func (m *Manager) agentTaskPreserveReason(ctx context.Context, info Info) string
 
 type porcelainStatusEntry struct {
 	path      string
+	origPath  string
 	untracked bool
 }
 
@@ -467,34 +486,16 @@ func parsePorcelainZStatus(raw string) []porcelainStatusEntry {
 		}
 		code := tok[:2]
 		filePath := tok[3:]
+		origPath := ""
 		if (code[0] == 'R' || code[0] == 'C' || code[1] == 'R' || code[1] == 'C') && i+1 < len(tokens) {
+			origPath = filepath.ToSlash(strings.TrimSpace(tokens[i+1]))
 			i++
 		}
 		entries = append(entries, porcelainStatusEntry{
 			path:      filepath.ToSlash(strings.TrimSpace(filePath)),
+			origPath:  origPath,
 			untracked: code == "??",
 		})
 	}
 	return entries
-}
-
-func filterDiffStatLines(raw string) string {
-	if strings.TrimSpace(raw) == "" {
-		return ""
-	}
-	var kept []string
-	for _, line := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimRight(line, "\r")
-		if strings.TrimSpace(trimmed) == "" {
-			continue
-		}
-		if pipeIdx := strings.Index(trimmed, "|"); pipeIdx > 0 {
-			candidatePath := strings.TrimSpace(trimmed[:pipeIdx])
-			if HasGitInternalSegment(candidatePath) || IsSensitiveFilePath(candidatePath) {
-				continue
-			}
-		}
-		kept = append(kept, trimmed)
-	}
-	return strings.Join(kept, "\n")
 }
