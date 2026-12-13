@@ -2,20 +2,28 @@ package voicemedia
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/livekit/protocol/livekit"
-	"github.com/twitchtv/twirp"
-	spb "google.golang.org/genproto/googleapis/rpc/status"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 )
+
+// encodeGRPCStatusProto encodes a minimal protobuf google.rpc.Status message
+// with field 1 (code varint) and field 2 (message string) for testing Twirp
+// error_details decoding without importing protobuf/grpc.
+func encodeGRPCStatusProto(code uint64, msg string) []byte {
+	var out []byte
+	out = append(out, 0x08) // field 1, wire type 0 (varint)
+	out = binary.AppendUvarint(out, code)
+	if msg != "" {
+		out = append(out, 0x12) // field 2, wire type 2 (bytes)
+		out = binary.AppendUvarint(out, uint64(len(msg)))
+		out = append(out, msg...)
+	}
+	return out
+}
 
 // liveKitErrorServer answers every Room Service call with a Twirp error in
 // LiveKit's wire format.
@@ -57,9 +65,9 @@ func TestLiveKitTwirpNotFoundReachesTwirpError(t *testing.T) {
 	provider := liveKitErrorServer(t, http.StatusNotFound, map[string]any{
 		"code": "not_found", "msg": "requested room does not exist",
 	})
-	_, err := provider.rooms.ListParticipants(t.Context(), &livekit.ListParticipantsRequest{Room: "voice-room"})
-	var twirpErr twirp.Error
-	if !errors.As(err, &twirpErr) || twirpErr.Code() != twirp.NotFound {
+	_, err := provider.client.ListParticipants(t.Context(), &liveKitListParticipantsRequest{Room: "voice-room"})
+	var twirpErr *liveKitTwirpError
+	if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeNotFound {
 		t.Fatalf("raw LiveKit client error = %#v", err)
 	}
 	if !isLiveKitNotFound(err) {
@@ -68,26 +76,19 @@ func TestLiveKitTwirpNotFoundReachesTwirpError(t *testing.T) {
 	assertLiveKitNotFoundBehavior(t, provider)
 }
 
-func TestLiveKitErrorDetailsNotFoundReachesGRPCStatus(t *testing.T) {
-	detail, err := anypb.New(&livekit.Room{Name: "voice-room"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	encoded, err := proto.Marshal(&spb.Status{Code: int32(codes.NotFound), Message: "gone", Details: []*anypb.Any{detail}})
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestLiveKitErrorDetailsNotFoundIsDecoded(t *testing.T) {
+	encoded := encodeGRPCStatusProto(5, "gone") // gRPC codes.NotFound = 5
 	provider := liveKitErrorServer(t, http.StatusNotFound, map[string]any{
-		"code": "not_found", "msg": "gone",
+		"code": "unknown", "msg": "gone",
 		"meta": map[string]string{"error_details": base64.StdEncoding.EncodeToString(encoded)},
 	})
-	_, err = provider.rooms.ListParticipants(t.Context(), &livekit.ListParticipantsRequest{Room: "voice-room"})
-	var twirpErr twirp.Error
-	if errors.As(err, &twirpErr) || status.Code(err) != codes.NotFound {
+	_, err := provider.client.ListParticipants(t.Context(), &liveKitListParticipantsRequest{Room: "voice-room"})
+	var twirpErr *liveKitTwirpError
+	if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeNotFound {
 		t.Fatalf("raw LiveKit client error = %#v", err)
 	}
 	if !isLiveKitNotFound(err) {
-		t.Fatalf("gRPC NotFound was not recognized: %v", err)
+		t.Fatalf("gRPC NotFound error_details was not recognized: %v", err)
 	}
 	assertLiveKitNotFoundBehavior(t, provider)
 }
@@ -96,7 +97,7 @@ func TestLiveKitNotFoundIgnoresMessageText(t *testing.T) {
 	provider := liveKitErrorServer(t, http.StatusInternalServerError, map[string]any{
 		"code": "internal", "msg": "upstream not found",
 	})
-	_, err := provider.rooms.ListParticipants(t.Context(), &livekit.ListParticipantsRequest{Room: "voice-room"})
+	_, err := provider.client.ListParticipants(t.Context(), &liveKitListParticipantsRequest{Room: "voice-room"})
 	if err == nil || isLiveKitNotFound(err) {
 		t.Fatalf("Internal error with not-found wording was treated as not found: %v", err)
 	}

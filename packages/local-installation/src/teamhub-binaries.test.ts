@@ -576,3 +576,63 @@ test("checkTeamhubBinaries honors AbortSignal without removing binaries or repor
   expect(existsSync(dir)).toBe(true);
   expect(existsSync(stampFile)).toBe(true);
 });
+
+test("installs and verifies a single-binary multicall manifest with one file copy and hash", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "teamhub-multicall-"));
+  roots.push(root);
+  const from = path.join(root, "native/teamhub-win32-x64");
+  const repo = path.join(root, "source");
+  await mkdir(from, { recursive: true });
+  await mkdir(repo);
+  const body = "multicall teamhub binary for windows";
+  const entry = {
+    file: "teamhub.exe",
+    sha256: createHash("sha256").update(body).digest("hex"),
+    bytes: body.length,
+  };
+  await writeFile(path.join(from, "teamhub.exe"), body);
+  const manifest = {
+    target,
+    sourceCommit: "d".repeat(40),
+    sourceArchiveSha256,
+    goVersion: "1.26.5",
+    binaries: {
+      teamhub: { ...entry },
+      migrate: { ...entry },
+      account: { ...entry },
+    },
+  };
+  await writeFile(path.join(from, "manifest.json"), JSON.stringify(manifest));
+
+  const writeTargets: string[] = [];
+  fsHooks.onCreateWriteStream = (file) => {
+    writeTargets.push(path.basename(file));
+  };
+
+  expect(
+    await installTeamhubBinaries(from, repo, {
+      target,
+      sourceArchiveSha256,
+    }),
+  ).toBe("installed");
+  expect(writeTargets).toEqual(["teamhub.exe"]);
+  const dir = path.join(repo, TEAMHUB_BINARY_DIRECTORY);
+  expect(await readFile(path.join(dir, "teamhub.exe"), "utf8")).toBe(body);
+  expect(existsSync(path.join(dir, "migrate.exe"))).toBe(false);
+  expect(existsSync(path.join(dir, "account.exe"))).toBe(false);
+  expect(await checkTeamhubBinaries(repo, target)).toBe("verified");
+  expect(
+    await installTeamhubBinaries(from, repo, { target, sourceArchiveSha256 }),
+  ).toBe("current");
+
+  // Reject a manifest whose shared file entries disagree on digest or size.
+  expect(() =>
+    parseTeamhubBinaries({
+      ...manifest,
+      binaries: {
+        ...manifest.binaries,
+        migrate: { ...entry, sha256: "0".repeat(64) },
+      },
+    }),
+  ).toThrow("Invalid TeamHub binary manifest.");
+});

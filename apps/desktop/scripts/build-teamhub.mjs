@@ -1,8 +1,9 @@
-// Compiles the TeamHub commands Native runs (teamhub, migrate, account) from
-// the source package the app ships, for the targets in TEAMHUB_TARGETS, into
-// dist/installer/native/teamhub-<target>/ with a manifest of their sha256
-// and the source they came from. The desktop copies them into the unpacked
-// source, so Native there needs no Go toolchain, module download or compile.
+// Compiles the TeamHub multicall binary (which serves teamhub, migrate, and
+// account) from the source package the app ships, for the targets in
+// TEAMHUB_TARGETS, into dist/installer/native/teamhub-<target>/ with a
+// manifest of its sha256 and the source it came from. The desktop copies it
+// into the unpacked source, so Native there needs no Go toolchain, module
+// download or compile.
 //
 //   node scripts/build-teamhub.mjs --target win32-x64 --source linger-<label>.tar.gz [--shipped-source ARCHIVE]
 import { spawn } from "node:child_process";
@@ -107,14 +108,23 @@ export async function verifyTeamhub(directory, target, sourceArchiveSha256) {
     throw new Error(
       `${directory} holds TeamHub binaries for another target or source package`,
     );
+  const verifiedFiles = new Map();
   for (const command of COMMANDS) {
     const binary = manifest.binaries?.[command];
     const file = path.join(directory, binary?.file ?? command);
-    const bytes = await stat(file).then(
-      (info) => info.size,
-      () => -1,
-    );
-    if (bytes !== binary?.bytes || (await sha256File(file)) !== binary.sha256)
+    let actual = verifiedFiles.get(file);
+    if (!actual) {
+      const bytes = await stat(file).then(
+        (info) => info.size,
+        () => -1,
+      );
+      actual = {
+        bytes,
+        sha256: bytes >= 0 ? await sha256File(file) : "",
+      };
+      verifiedFiles.set(file, actual);
+    }
+    if (actual.bytes !== binary?.bytes || actual.sha256 !== binary.sha256)
       throw new Error(`${file} does not match ${directory}/manifest.json`);
   }
   return manifest;
@@ -162,39 +172,35 @@ export async function buildTeamhub(
     }).catch(() => {
       throw new Error("go env GOVERSION failed");
     });
-    const buildCommand = async (command) => {
-      const file = go.goos === "windows" ? `${command}.exe` : command;
-      await run(
-        "go",
-        [
-          "build",
-          "-trimpath",
-          "-ldflags",
-          "-s -w",
-          "-o",
-          path.join(output, file),
-          `./cmd/${command}`,
-        ],
-        { cwd: teamhub, env },
-      ).catch((error) => {
-        if (error?.code === "ENOENT") throw error;
-        throw new Error(`Go build of ${command} for ${target} failed`);
-      });
-      return [
-        command,
-        {
-          file,
-          sha256: await sha256File(path.join(output, file)),
-          bytes: (await stat(path.join(output, file))).size,
-        },
-      ];
+    const file = go.goos === "windows" ? "teamhub.exe" : "teamhub";
+    const outputFile = path.join(output, file);
+    await run(
+      "go",
+      [
+        "build",
+        "-trimpath",
+        "-ldflags",
+        "-s -w",
+        "-o",
+        outputFile,
+        "./cmd/teamhub",
+      ],
+      { cwd: teamhub, env },
+    ).catch((error) => {
+      if (error?.code === "ENOENT") throw error;
+      throw new Error(`Go build of teamhub for ${target} failed`);
+    });
+    const entry = {
+      file,
+      sha256: await sha256File(outputFile),
+      bytes: (await stat(outputFile)).size,
     };
-    // Build the primary binary first so shared packages populate GOCACHE once,
-    // then link the companion commands concurrently.
-    const [first, ...rest] = COMMANDS;
-    const firstEntry = await buildCommand(first);
-    const restEntries = await Promise.all(rest.map(buildCommand));
-    const binaries = Object.fromEntries([firstEntry, ...restEntries]);
+    // The single multicall binary implements teamhub, migrate, and account;
+    // keep all three manifest keys pointing to it for packaging and installer
+    // compatibility.
+    const binaries = Object.fromEntries(
+      COMMANDS.map((command) => [command, { ...entry }]),
+    );
     await writeFile(
       path.join(output, "manifest.json"),
       JSON.stringify(

@@ -11,11 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/livekit/protocol/livekit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
-	"google.golang.org/protobuf/proto"
 )
 
 // Keep product workers off while exercising the real database-backed media
@@ -32,7 +30,7 @@ func TestVoiceChatDictationKeepsCommandsAsSpeechAndFinalizesAuthorizedTurns(t *t
 	var readinessUnavailable atomic.Bool
 	media := &dictationTestMedia{}
 	providerAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/protobuf")
+		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/ListParticipants") && readinessUnavailable.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -42,12 +40,16 @@ func TestVoiceChatDictationKeepsCommandsAsSpeechAndFinalizesAuthorizedTurns(t *t
 			if err != nil {
 				t.Error(err)
 			}
-			var input livekit.SendDataRequest
-			if err := proto.Unmarshal(body, &input); err != nil {
+			var input struct {
+				Topic string `json:"topic"`
+				Kind  string `json:"kind"`
+				Data  []byte `json:"data"`
+			}
+			if err := json.Unmarshal(body, &input); err != nil {
 				t.Error(err)
 			}
-			if input.GetTopic() != "linger.voice.dictation.commit" || input.Kind != livekit.DataPacket_RELIABLE || string(input.Data) != `{"request_id":"manual-turn-1"}` {
-				t.Errorf("unexpected dictation commit packet")
+			if input.Topic != "linger.voice.dictation.commit" || input.Kind != "RELIABLE" || string(input.Data) != `{"request_id":"manual-turn-1"}` {
+				t.Errorf("unexpected dictation commit packet: %+v", input)
 			}
 			commits.Add(1)
 		} else if !strings.HasSuffix(r.URL.Path, "/CreateRoom") && !strings.HasSuffix(r.URL.Path, "/ListParticipants") && !strings.HasSuffix(r.URL.Path, "/ListDispatch") && !strings.HasSuffix(r.URL.Path, "/CreateDispatch") && !strings.HasSuffix(r.URL.Path, "/DeleteRoom") {

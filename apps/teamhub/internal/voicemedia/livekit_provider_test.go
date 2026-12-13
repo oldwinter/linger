@@ -14,27 +14,28 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/livekit/protocol/auth"
-	"github.com/livekit/protocol/livekit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestLiveKitDictationCommitUsesReliableServerData(t *testing.T) {
-	var sent livekit.SendDataRequest
+	var sent liveKitSendDataRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/SendData") {
 			t.Errorf("unexpected media API method %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", got)
 		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Error(err)
 		}
-		if err := proto.Unmarshal(body, &sent); err != nil {
+		if err := json.Unmarshal(body, &sent); err != nil {
 			t.Error(err)
 		}
-		w.Header().Set("Content-Type", "application/protobuf")
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer server.Close()
 	provider, err := NewLiveKitProvider(LiveKitConfig{APIURL: server.URL, PublicURL: server.URL, APIKey: "test", APISecret: "test"}, nil)
@@ -47,7 +48,7 @@ func TestLiveKitDictationCommitUsesReliableServerData(t *testing.T) {
 	if err := provider.CommitDictationTurn(t.Context(), providerSession{RoomName: "voice-chat", Purpose: PurposeChatDictation}, "commit-1"); err != nil {
 		t.Fatal(err)
 	}
-	if sent.Room != "voice-chat" || sent.Kind != livekit.DataPacket_RELIABLE || sent.GetTopic() != "linger.voice.dictation.commit" || string(sent.Data) != `{"request_id":"commit-1"}` {
+	if sent.Room != "voice-chat" || sent.Kind != liveKitDataPacketReliable || sent.Topic == nil || *sent.Topic != "linger.voice.dictation.commit" || string(sent.Data) != `{"request_id":"commit-1"}` || len(sent.Nonce) != 16 {
 		t.Fatalf("unexpected dictation control packet: %+v", &sent)
 	}
 	var metadata map[string]string
@@ -81,7 +82,8 @@ func TestLiveKitPublisherGrantIsShortLivedAndScopedByPurpose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
+	fixedNow := time.Unix(1_800_000_000, 0)
+	provider.now = func() time.Time { return fixedNow }
 	// Recording (hardware_control) remains strictly publish-only.
 	recordingGrant, err := provider.IssuePublisherGrant(context.Background(), providerSession{
 		RoomName: "voice-room", ParticipantIdentity: "voice-publisher", Purpose: PurposeHardwareControl,
@@ -89,16 +91,12 @@ func TestLiveKitPublisherGrantIsShortLivedAndScopedByPurpose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recordingVerifier, err := auth.ParseAPIToken(recordingGrant.Credential)
+	recordingClaims, err := verifyLiveKitJWT(recordingGrant.Credential, "test-key", "test-secret-at-least-thirty-two-bytes", fixedNow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, recordingClaims, err := recordingVerifier.Verify("test-secret-at-least-thirty-two-bytes")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if recordingClaims.Video == nil || !recordingClaims.Video.GetCanPublish() ||
-		recordingClaims.Video.GetCanSubscribe() || recordingClaims.Video.GetCanPublishData() {
+	if recordingClaims.Video == nil || !recordingClaims.Video.getCanPublish() ||
+		recordingClaims.Video.getCanSubscribe() || recordingClaims.Video.getCanPublishData() {
 		t.Fatalf("hardware_control grant must be publish-only: %+v", recordingClaims)
 	}
 
@@ -111,20 +109,16 @@ func TestLiveKitPublisherGrantIsShortLivedAndScopedByPurpose(t *testing.T) {
 		t.Fatal(err)
 	}
 	if grant.Endpoint != "ws://127.0.0.1:7880" || grant.Generation != 7 ||
-		!grant.ExpiresAt.Equal(time.Unix(1_800_000_000, 0).Add(5*time.Minute)) {
+		!grant.ExpiresAt.Equal(fixedNow.Add(5*time.Minute)) {
 		t.Fatalf("unexpected grant metadata: %+v", grant)
 	}
-	verifier, err := auth.ParseAPIToken(grant.Credential)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, claims, err := verifier.Verify("test-secret-at-least-thirty-two-bytes")
+	claims, err := verifyLiveKitJWT(grant.Credential, "test-key", "test-secret-at-least-thirty-two-bytes", fixedNow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if claims.Identity != "voice-publisher" || claims.Video == nil || !claims.Video.RoomJoin ||
-		claims.Video.Room != "voice-room" || !claims.Video.GetCanPublish() ||
-		!claims.Video.GetCanSubscribe() || !claims.Video.GetCanPublishData() {
+		claims.Video.Room != "voice-room" || !claims.Video.getCanPublish() ||
+		!claims.Video.getCanSubscribe() || !claims.Video.getCanPublishData() {
 		t.Fatalf("dictation publisher grant is over- or under-privileged: %+v", claims)
 	}
 	if claims.Attributes["linger.voice_generation"] != "7" {
@@ -141,38 +135,38 @@ func TestLiveKitPublisherGrantIsShortLivedAndScopedByPurpose(t *testing.T) {
 func TestInputReadinessRequiresCurrentTrustedAgentAndPublisher(t *testing.T) {
 	for _, test := range []struct {
 		name                string
-		kind                livekit.ParticipantInfo_Kind
+		kind                liveKitParticipantKind
 		generation          string
 		publisher           bool
 		track               string
 		publisherGeneration string
 		want                int64
 	}{
-		{"publisher cannot acknowledge itself", livekit.ParticipantInfo_STANDARD, "2", true, "current-track", "2", 0},
-		{"stale agent", livekit.ParticipantInfo_AGENT, "1", true, "current-track", "2", 0},
-		{"current agent", livekit.ParticipantInfo_AGENT, "2", true, "current-track", "2", 2},
-		{"publisher absent", livekit.ParticipantInfo_AGENT, "2", false, "current-track", "2", 0},
-		{"old track after reconnect", livekit.ParticipantInfo_AGENT, "2", true, "old-track", "2", 0},
-		{"track not yet acknowledged", livekit.ParticipantInfo_AGENT, "2", true, "", "2", 0},
-		{"stale publisher", livekit.ParticipantInfo_AGENT, "2", true, "current-track", "1", 0},
+		{"publisher cannot acknowledge itself", liveKitParticipantKindStandard, "2", true, "current-track", "2", 0},
+		{"stale agent", liveKitParticipantKindAgent, "1", true, "current-track", "2", 0},
+		{"current agent", liveKitParticipantKindAgent, "2", true, "current-track", "2", 2},
+		{"publisher absent", liveKitParticipantKindAgent, "2", false, "current-track", "2", 0},
+		{"old track after reconnect", liveKitParticipantKindAgent, "2", true, "old-track", "2", 0},
+		{"track not yet acknowledged", liveKitParticipantKindAgent, "2", true, "", "2", 0},
+		{"stale publisher", liveKitParticipantKindAgent, "2", true, "current-track", "1", 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				items := []*livekit.ParticipantInfo{{Identity: "consumer", Kind: test.kind, State: livekit.ParticipantInfo_ACTIVE, Attributes: map[string]string{
+				items := []*liveKitParticipantInfo{{Identity: "consumer", Kind: test.kind, State: liveKitParticipantStateActive, Attributes: map[string]string{
 					"linger.voice_ready_generation": test.generation,
 					"linger.voice_ready_track":      test.track,
 					"linger.voice_ready_at":         strconv.FormatInt(time.Now().UnixMilli(), 10),
 				}}}
 				if test.publisher {
-					items = append(items, &livekit.ParticipantInfo{
+					items = append(items, &liveKitParticipantInfo{
 						Identity:   "publisher",
-						State:      livekit.ParticipantInfo_ACTIVE,
+						State:      liveKitParticipantStateActive,
 						Attributes: map[string]string{"linger.voice_generation": test.publisherGeneration},
-						Tracks:     []*livekit.TrackInfo{{Sid: "current-track", Source: livekit.TrackSource_MICROPHONE}},
+						Tracks:     []*liveKitTrackInfo{{Sid: "current-track", Source: liveKitTrackSourceMicrophone}},
 					})
 				}
-				body, _ := proto.Marshal(&livekit.ListParticipantsResponse{Participants: items})
-				w.Header().Set("Content-Type", "application/protobuf")
+				body, _ := json.Marshal(&liveKitListParticipantsResponse{Participants: items})
+				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(body)
 			}))
 			defer server.Close()
@@ -193,28 +187,28 @@ func TestVoiceReadinessRejectsExpiredAndDisconnectedAgent(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		age   time.Duration
-		state livekit.ParticipantInfo_State
+		state liveKitParticipantState
 		want  int64
 	}{
-		{"fresh", time.Second, livekit.ParticipantInfo_ACTIVE, 2},
-		{"expired", 6 * time.Second, livekit.ParticipantInfo_ACTIVE, 0},
-		{"future", -10 * time.Second, livekit.ParticipantInfo_ACTIVE, 0},
-		{"disconnected", time.Second, livekit.ParticipantInfo_DISCONNECTED, 0},
+		{"fresh", time.Second, liveKitParticipantStateActive, 2},
+		{"expired", 6 * time.Second, liveKitParticipantStateActive, 0},
+		{"future", -10 * time.Second, liveKitParticipantStateActive, 0},
+		{"disconnected", time.Second, liveKitParticipantStateDisconnected, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, _ := proto.Marshal(&livekit.ListParticipantsResponse{Participants: []*livekit.ParticipantInfo{
-					{Identity: "publisher", State: livekit.ParticipantInfo_ACTIVE,
+				body, _ := json.Marshal(&liveKitListParticipantsResponse{Participants: []*liveKitParticipantInfo{
+					{Identity: "publisher", State: liveKitParticipantStateActive,
 						Attributes: map[string]string{"linger.voice_generation": "2"},
-						Tracks:     []*livekit.TrackInfo{{Sid: "microphone", Source: livekit.TrackSource_MICROPHONE}}},
-					{Identity: "consumer", State: test.state, Kind: livekit.ParticipantInfo_AGENT,
+						Tracks:     []*liveKitTrackInfo{{Sid: "microphone", Source: liveKitTrackSourceMicrophone}}},
+					{Identity: "consumer", State: test.state, Kind: liveKitParticipantKindAgent,
 						Attributes: map[string]string{
 							"linger.voice_ready_generation": "2",
 							"linger.voice_ready_track":      "microphone",
 							"linger.voice_ready_at":         strconv.FormatInt(now.Add(-test.age).UnixMilli(), 10),
 						}},
 				}})
-				w.Header().Set("Content-Type", "application/protobuf")
+				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(body)
 			}))
 			defer server.Close()
@@ -236,22 +230,22 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 	longCode := strings.Repeat("a", 160)
 	for _, test := range []struct {
 		name         string
-		participants []*livekit.ParticipantInfo
+		participants []*liveKitParticipantInfo
 		want         RuntimeInputStatus
 	}{
 		{
 			name: "terminal cloud failure from active agent",
-			participants: []*livekit.ParticipantInfo{
+			participants: []*liveKitParticipantInfo{
 				{
 					Identity:   "publisher",
-					State:      livekit.ParticipantInfo_ACTIVE,
+					State:      liveKitParticipantStateActive,
 					Attributes: map[string]string{"linger.voice_generation": "2"},
-					Tracks:     []*livekit.TrackInfo{{Sid: "mic", Source: livekit.TrackSource_MICROPHONE}},
+					Tracks:     []*liveKitTrackInfo{{Sid: "mic", Source: liveKitTrackSourceMicrophone}},
 				},
 				{
 					Identity: "asr-agent",
-					Kind:     livekit.ParticipantInfo_AGENT,
-					State:    livekit.ParticipantInfo_ACTIVE,
+					Kind:     liveKitParticipantKindAgent,
+					State:    liveKitParticipantStateActive,
 					Attributes: map[string]string{
 						"linger.voice_asr_failure_code":       "asr_balance_exhausted",
 						"linger.voice_asr_failure_terminal":   "true",
@@ -266,11 +260,11 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 		},
 		{
 			name: "non-terminal network failure from active agent",
-			participants: []*livekit.ParticipantInfo{
+			participants: []*liveKitParticipantInfo{
 				{
 					Identity: "asr-agent",
-					Kind:     livekit.ParticipantInfo_AGENT,
-					State:    livekit.ParticipantInfo_ACTIVE,
+					Kind:     liveKitParticipantKindAgent,
+					State:    liveKitParticipantStateActive,
 					Attributes: map[string]string{
 						"linger.voice_asr_failure_code":       "network_timeout",
 						"linger.voice_asr_failure_terminal":   "false",
@@ -285,11 +279,11 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 		},
 		{
 			name: "legacy dictation failure attribute stays terminal",
-			participants: []*livekit.ParticipantInfo{
+			participants: []*liveKitParticipantInfo{
 				{
 					Identity: "asr-agent",
-					Kind:     livekit.ParticipantInfo_AGENT,
-					State:    livekit.ParticipantInfo_ACTIVE,
+					Kind:     liveKitParticipantKindAgent,
+					State:    liveKitParticipantStateActive,
 					Attributes: map[string]string{
 						"linger.voice_dictation_failure_code":       "asr_auth_rejected",
 						"linger.voice_dictation_failure_generation": "2",
@@ -303,11 +297,11 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 		},
 		{
 			name: "stale generation and non-agent participant are ignored",
-			participants: []*livekit.ParticipantInfo{
+			participants: []*liveKitParticipantInfo{
 				{
 					Identity: "publisher",
-					Kind:     livekit.ParticipantInfo_STANDARD,
-					State:    livekit.ParticipantInfo_ACTIVE,
+					Kind:     liveKitParticipantKindStandard,
+					State:    liveKitParticipantStateActive,
 					Attributes: map[string]string{
 						"linger.voice_asr_failure_code":       "asr_balance_exhausted",
 						"linger.voice_asr_failure_terminal":   "true",
@@ -316,8 +310,8 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 				},
 				{
 					Identity: "stale-agent",
-					Kind:     livekit.ParticipantInfo_AGENT,
-					State:    livekit.ParticipantInfo_ACTIVE,
+					Kind:     liveKitParticipantKindAgent,
+					State:    liveKitParticipantStateActive,
 					Attributes: map[string]string{
 						"linger.voice_asr_failure_code":       "asr_balance_exhausted",
 						"linger.voice_asr_failure_terminal":   "true",
@@ -329,17 +323,17 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 		},
 		{
 			name: "fresh readiness clears failure status",
-			participants: []*livekit.ParticipantInfo{
+			participants: []*liveKitParticipantInfo{
 				{
 					Identity:   "publisher",
-					State:      livekit.ParticipantInfo_ACTIVE,
+					State:      liveKitParticipantStateActive,
 					Attributes: map[string]string{"linger.voice_generation": "2"},
-					Tracks:     []*livekit.TrackInfo{{Sid: "mic", Source: livekit.TrackSource_MICROPHONE}},
+					Tracks:     []*liveKitTrackInfo{{Sid: "mic", Source: liveKitTrackSourceMicrophone}},
 				},
 				{
 					Identity: "asr-agent",
-					Kind:     livekit.ParticipantInfo_AGENT,
-					State:    livekit.ParticipantInfo_ACTIVE,
+					Kind:     liveKitParticipantKindAgent,
+					State:    liveKitParticipantStateActive,
 					Attributes: map[string]string{
 						"linger.voice_ready_generation":       "2",
 						"linger.voice_ready_track":            "mic",
@@ -354,11 +348,11 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 		},
 		{
 			name: "clamps overly long failure codes to contract limit",
-			participants: []*livekit.ParticipantInfo{
+			participants: []*liveKitParticipantInfo{
 				{
 					Identity: "asr-agent",
-					Kind:     livekit.ParticipantInfo_AGENT,
-					State:    livekit.ParticipantInfo_ACTIVE,
+					Kind:     liveKitParticipantKindAgent,
+					State:    liveKitParticipantStateActive,
 					Attributes: map[string]string{
 						"linger.voice_asr_failure_code":       longCode,
 						"linger.voice_asr_failure_terminal":   "true",
@@ -374,8 +368,8 @@ func TestRuntimeInputStatusReportsAgentAsrFailure(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, _ := proto.Marshal(&livekit.ListParticipantsResponse{Participants: test.participants})
-				w.Header().Set("Content-Type", "application/protobuf")
+				body, _ := json.Marshal(&liveKitListParticipantsResponse{Participants: test.participants})
+				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(body)
 			}))
 			defer server.Close()
@@ -467,26 +461,26 @@ func recordingRoomServer(t *testing.T, metadata string, updates chan<- string) *
 		if err != nil {
 			t.Error(err)
 		}
-		var result proto.Message
+		var result any
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/ListRooms"):
-			result = &livekit.ListRoomsResponse{Rooms: []*livekit.Room{{Name: "voice-room", Metadata: metadata}}}
+			result = &liveKitListRoomsResponse{Rooms: []*liveKitRoom{{Name: "voice-room", Metadata: metadata}}}
 		case strings.HasSuffix(r.URL.Path, "/UpdateRoomMetadata"):
-			var request livekit.UpdateRoomMetadataRequest
-			if err := proto.Unmarshal(body, &request); err != nil {
+			var request liveKitUpdateRoomMetadataRequest
+			if err := json.Unmarshal(body, &request); err != nil {
 				t.Error(err)
 			}
 			updates <- request.Metadata
-			result = &livekit.Room{Name: request.Room, Metadata: request.Metadata}
+			result = &liveKitRoom{Name: request.Room, Metadata: request.Metadata}
 		default:
 			t.Errorf("unexpected provider request %s", r.URL.Path)
 			return
 		}
-		encoded, err := proto.Marshal(result)
+		encoded, err := json.Marshal(result)
 		if err != nil {
 			t.Error(err)
 		}
-		w.Header().Set("Content-Type", "application/protobuf")
+		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(encoded)
 	}))
 }
@@ -572,13 +566,13 @@ func TestLiveKitConfigRejectsIncompleteProvider(t *testing.T) {
 func TestVoiceRuntimeDispatchDetectionIsIdempotent(t *testing.T) {
 	createdAt := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
 	metadata := voiceRuntimeDispatchMetadata(createdAt, PurposeHardwareControl, nil)
-	dispatches := []*livekit.AgentDispatch{
+	dispatches := []*liveKitAgentDispatch{
 		{AgentName: "another-agent"},
 		{
 			AgentName: voiceRuntimeAgentName, Metadata: metadata,
-			State: &livekit.AgentDispatchState{Jobs: []*livekit.Job{{
-				State: &livekit.JobState{
-					Status:              livekit.JobStatus_JS_RUNNING,
+			State: &liveKitAgentDispatchState{Jobs: []*liveKitJob{{
+				State: &liveKitJobState{
+					Status:              liveKitJobStatusRunning,
 					ParticipantIdentity: "agent-job-1",
 				},
 			}}},
@@ -594,62 +588,62 @@ func TestVoiceRuntimeDispatchDetectionIsIdempotent(t *testing.T) {
 
 func TestRunningVoiceRuntimeDispatchRequiresItsAgentParticipant(t *testing.T) {
 	metadata := voiceRuntimeDispatchMetadata(time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC), PurposeHardwareControl, nil)
-	dispatch := &livekit.AgentDispatch{
-		Id: "dispatch-1", AgentName: voiceRuntimeAgentName, Metadata: metadata,
-		State: &livekit.AgentDispatchState{Jobs: []*livekit.Job{{
-			State: &livekit.JobState{
-				Status:              livekit.JobStatus_JS_RUNNING,
+	dispatch := &liveKitAgentDispatch{
+		ID: "dispatch-1", AgentName: voiceRuntimeAgentName, Metadata: metadata,
+		State: &liveKitAgentDispatchState{Jobs: []*liveKitJob{{
+			State: &liveKitJobState{
+				Status:              liveKitJobStatusRunning,
 				ParticipantIdentity: "agent-job-1",
 			},
 		}}},
 	}
-	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 		t.Fatal("stranded running job without its agent participant was treated as active")
 	}
 	participants := map[string]struct{}{"agent-job-1": {}}
-	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, participants, time.Time{}) {
+	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, participants, time.Time{}) {
 		t.Fatal("running job with its agent participant was treated as stale")
 	}
-	if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "dispatch-1" {
+	if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "dispatch-1" {
 		t.Fatalf("stale dispatches=%v want=[dispatch-1]", got)
 	}
 }
 
 func TestStartingVoiceRuntimeDispatchIsNotReplacedBeforeItJoins(t *testing.T) {
 	metadata := voiceRuntimeDispatchMetadata(time.Now(), PurposeHardwareControl, nil)
-	dispatch := &livekit.AgentDispatch{AgentName: voiceRuntimeAgentName, Metadata: metadata,
-		State: &livekit.AgentDispatchState{Jobs: []*livekit.Job{{State: &livekit.JobState{
-			Status: livekit.JobStatus_JS_RUNNING, ParticipantIdentity: "joining-agent", StartedAt: time.Now().Add(-10 * time.Second).UnixNano(),
+	dispatch := &liveKitAgentDispatch{AgentName: voiceRuntimeAgentName, Metadata: metadata,
+		State: &liveKitAgentDispatchState{Jobs: []*liveKitJob{{State: &liveKitJobState{
+			Status: liveKitJobStatusRunning, ParticipantIdentity: "joining-agent", StartedAt: time.Now().Add(-10 * time.Second).UnixNano(),
 		}}}},
 	}
-	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 		t.Fatal("starting job was treated as an orphan before its join grace elapsed")
 	}
-	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Now().Add(-9*time.Second)) {
+	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Now().Add(-9*time.Second)) {
 		t.Fatal("crashed job that already consumed input retained initial join grace")
 	}
-	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Now().Add(-20*time.Second)) {
+	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Now().Add(-20*time.Second)) {
 		t.Fatal("a newer job inherited its predecessor's completed join")
 	}
 	dispatch.State.Jobs[0].State.StartedAt = time.Now().Add(-2 * time.Minute).UnixNano()
-	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 		t.Fatal("expired join grace retained an orphan job")
 	}
 }
 
 func TestUnassignedVoiceRuntimeDispatchExpiresAfterWorkerOutage(t *testing.T) {
 	metadata := voiceRuntimeDispatchMetadata(time.Now(), PurposeHardwareControl, nil)
-	for _, jobs := range [][]*livekit.Job{nil, {{State: &livekit.JobState{Status: livekit.JobStatus_JS_PENDING}}}, {{State: &livekit.JobState{Status: livekit.JobStatus_JS_RUNNING}}}} {
-		dispatch := &livekit.AgentDispatch{Id: "unassigned", AgentName: voiceRuntimeAgentName, Metadata: metadata,
-			State: &livekit.AgentDispatchState{CreatedAt: time.Now().Add(-10 * time.Second).UnixNano(), Jobs: jobs}}
-		if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+	for _, jobs := range [][]*liveKitJob{nil, {{State: &liveKitJobState{Status: liveKitJobStatusPending}}}, {{State: &liveKitJobState{Status: liveKitJobStatusRunning}}}} {
+		dispatch := &liveKitAgentDispatch{ID: "unassigned", AgentName: voiceRuntimeAgentName, Metadata: metadata,
+			State: &liveKitAgentDispatchState{CreatedAt: time.Now().Add(-10 * time.Second).UnixNano(), Jobs: jobs}}
+		if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 			t.Fatal("a fresh dispatch lost its assignment grace")
 		}
 		dispatch.State.CreatedAt = time.Now().Add(-2 * time.Minute).UnixNano()
-		if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+		if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 			t.Fatal("an unassigned dispatch permanently blocked a replacement worker")
 		}
-		if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "unassigned" {
+		if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "unassigned" {
 			t.Fatal("expired dispatch was not scheduled for replacement")
 		}
 	}
@@ -657,17 +651,17 @@ func TestUnassignedVoiceRuntimeDispatchExpiresAfterWorkerOutage(t *testing.T) {
 
 func TestJobLessVoiceRuntimeDispatchIsReplacedSoonAfterAssignmentTimeout(t *testing.T) {
 	metadata := voiceRuntimeDispatchMetadata(time.Now(), PurposeHardwareControl, nil)
-	dispatch := &livekit.AgentDispatch{Id: "dropped", AgentName: voiceRuntimeAgentName, Metadata: metadata,
-		State: &livekit.AgentDispatchState{CreatedAt: time.Now().Add(-12 * time.Second).UnixNano()}}
-	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+	dispatch := &liveKitAgentDispatch{ID: "dropped", AgentName: voiceRuntimeAgentName, Metadata: metadata,
+		State: &liveKitAgentDispatchState{CreatedAt: time.Now().Add(-12 * time.Second).UnixNano()}}
+	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 		t.Fatal("a dispatch still within the worker assignment timeout was replaced")
 	}
 	dispatch.State.CreatedAt = time.Now().Add(-20 * time.Second).UnixNano()
-	if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "dropped" {
+	if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "dropped" {
 		t.Fatalf("stale dispatches=%v want=[dropped]", got)
 	}
-	dispatch.State.Jobs = []*livekit.Job{{State: &livekit.JobState{Status: livekit.JobStatus_JS_PENDING}}}
-	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+	dispatch.State.Jobs = []*liveKitJob{{State: &liveKitJobState{Status: liveKitJobStatusPending}}}
+	if !hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 		t.Fatal("a dispatch with a pending job lost its minute of assignment grace")
 	}
 }
@@ -676,7 +670,7 @@ func TestClosingVoiceSessionRemovesTheWholeProviderRoom(t *testing.T) {
 	methods := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		methods <- r.URL.Path
-		w.Header().Set("Content-Type", "application/protobuf")
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -696,7 +690,7 @@ func TestBackgroundDispatchDoesNotAllocateAnIdleRoom(t *testing.T) {
 	methods := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		methods <- r.URL.Path
-		w.Header().Set("Content-Type", "application/protobuf")
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -730,25 +724,25 @@ func TestHardwareSessionDispatchesASRAndRecorderSeparately(t *testing.T) {
 				if err != nil {
 					t.Error(err)
 				}
-				var result proto.Message = &livekit.ListParticipantsResponse{}
+				var result any = &liveKitListParticipantsResponse{}
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/CreateRoom"):
-					result = &livekit.Room{Name: "voice-room"}
+					result = &liveKitRoom{Name: "voice-room"}
 				case strings.HasSuffix(r.URL.Path, "/ListDispatch"):
-					result = &livekit.ListAgentDispatchResponse{}
+					result = &liveKitListAgentDispatchResponse{}
 				case strings.HasSuffix(r.URL.Path, "/CreateDispatch"):
-					var request livekit.CreateAgentDispatchRequest
-					if err := proto.Unmarshal(body, &request); err != nil {
+					var request liveKitCreateAgentDispatchRequest
+					if err := json.Unmarshal(body, &request); err != nil {
 						t.Error(err)
 					}
 					created <- request.AgentName
-					result = &livekit.AgentDispatch{Id: "dispatch-" + request.AgentName, AgentName: request.AgentName}
+					result = &liveKitAgentDispatch{ID: "dispatch-" + request.AgentName, AgentName: request.AgentName}
 				}
-				encoded, err := proto.Marshal(result)
+				encoded, err := json.Marshal(result)
 				if err != nil {
 					t.Error(err)
 				}
-				w.Header().Set("Content-Type", "application/protobuf")
+				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(encoded)
 			}))
 			defer server.Close()
@@ -773,34 +767,34 @@ func TestHardwareSessionDispatchesASRAndRecorderSeparately(t *testing.T) {
 
 func TestTerminalVoiceRuntimeDispatchMustBeReplaced(t *testing.T) {
 	metadata := voiceRuntimeDispatchMetadata(time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC), PurposeHardwareControl, nil)
-	for _, status := range []livekit.JobStatus{
-		livekit.JobStatus_JS_SUCCESS,
-		livekit.JobStatus_JS_FAILED,
+	for _, status := range []liveKitJobStatus{
+		liveKitJobStatusSuccess,
+		liveKitJobStatusFailed,
 	} {
-		dispatch := &livekit.AgentDispatch{
-			Id: "dispatch-1", AgentName: voiceRuntimeAgentName, Metadata: metadata,
-			State: &livekit.AgentDispatchState{Jobs: []*livekit.Job{{
-				State: &livekit.JobState{Status: status},
+		dispatch := &liveKitAgentDispatch{
+			ID: "dispatch-1", AgentName: voiceRuntimeAgentName, Metadata: metadata,
+			State: &liveKitAgentDispatchState{Jobs: []*liveKitJob{{
+				State: &liveKitJobState{Status: status},
 			}}},
 		}
-		if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}) {
+		if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}) {
 			t.Fatalf("terminal %s dispatch was treated as active", status)
 		}
-		if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "dispatch-1" {
+		if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, metadata, nil, time.Time{}); len(got) != 1 || got[0] != "dispatch-1" {
 			t.Fatalf("stale dispatches=%v want=[dispatch-1]", got)
 		}
 	}
 }
 
 func TestVoiceRuntimeDispatchWithWrongSessionEpochMustBeReplaced(t *testing.T) {
-	dispatch := &livekit.AgentDispatch{
-		Id: "dispatch-1", AgentName: voiceRuntimeAgentName, Metadata: `{}`,
+	dispatch := &liveKitAgentDispatch{
+		ID: "dispatch-1", AgentName: voiceRuntimeAgentName, Metadata: `{}`,
 	}
 	expected := voiceRuntimeDispatchMetadata(time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC), PurposeHardwareControl, nil)
-	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, expected, nil, time.Time{}) {
+	if hasVoiceRuntimeDispatch(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, expected, nil, time.Time{}) {
 		t.Fatal("dispatch with stale epoch metadata was treated as active")
 	}
-	if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*livekit.AgentDispatch{dispatch}, expected, nil, time.Time{}); len(got) != 1 {
+	if got := staleVoiceRuntimeDispatches(voiceRuntimeAgentName, []*liveKitAgentDispatch{dispatch}, expected, nil, time.Time{}); len(got) != 1 {
 		t.Fatalf("stale dispatches=%v want one", got)
 	}
 }
