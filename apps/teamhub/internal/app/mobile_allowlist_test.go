@@ -46,6 +46,7 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 		"/privacy-router/routing/",
 		"/privacy-router/savings/",
 		"/export-package",
+		"/export-bundle",
 		"/import-package",
 		"/collaboration-credentials",
 		"/local-computer-enrollments",
@@ -107,6 +108,7 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 	excludedDesktopOrWebRoutes := []string{
 		"POST /v0/me/desktop/handoff-state",
 		"POST /v0/tenants/:/agents/:/export-package",
+		"POST /v0/tenants/:/agent-packages/export-bundle",
 		"POST /v0/tenants/:/agents/import-package",
 		"PUT /v0/tenants/:/local-computers/:/privacy-router/glossary",
 		"DELETE /v0/tenants/:/local-computers/:/privacy-router/sessions/:/vault",

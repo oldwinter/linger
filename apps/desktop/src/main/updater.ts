@@ -5,11 +5,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import {
-  constants as fsConstants,
-  createReadStream,
-  type Stats,
-} from "node:fs";
+import { constants as fsConstants, createReadStream } from "node:fs";
 import {
   access,
   chmod,
@@ -20,8 +16,6 @@ import {
   mkdir,
   open,
   readdir,
-  readlink,
-  realpath,
   rename,
   rm,
   stat,
@@ -42,6 +36,7 @@ import type {
   DesktopRollbackResult,
   DesktopRollbackUnavailableReason,
   DesktopSigningInfo,
+  DesktopUpdateWaitingReason,
   UpdateScope,
 } from "../shared/api.js";
 import type { BundleStoreModule } from "./bundle-store.js";
@@ -56,6 +51,18 @@ import {
   isAutoDownloadUpdatesEnabled,
   isAutoInstallUpdatesWhenIdle,
 } from "./config.js";
+import {
+  MAX_SYMLINK_HOPS,
+  SHA256_HEX_RE,
+  computeBundleTreeManifest,
+  manifestsMatch,
+  readOnlyNoFollowFlags,
+  readStagedBundleMetadata,
+  sha256RegularFileNoFollow,
+  verifyPosixOwnerAndMode,
+  writeStagedBundleMetadataAtomically,
+  type StagedBundleMetadata,
+} from "./updater-staged-bundle.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
 import type { HealthWatchdogModule } from "./health-watchdog.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
@@ -77,16 +84,18 @@ import {
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 import { evaluateRollbackEligibility } from "./update-guard-report.js";
 import {
+  extractMacUpdateArchive,
+  selectUpdatePackage,
+} from "./archive-extract.js";
+import {
   DEFAULT_FEED_URL,
   ManifestError,
   UPDATE_PUBLIC_KEY,
   applyUpdateMirrorUrl,
-  archivePackageFor,
   compareVersions,
   desktopFeedUrls,
   isAllowedUpdateFeedUrl,
   isValidVersion,
-  packageFor,
   packageUrl,
   releasePageUrl,
   resolveDesktopReleaseChannel,
@@ -111,7 +120,11 @@ export type UpdateState =
     }
   | { readonly kind: "ready"; readonly version: string }
   // Restart was chosen while tasks ran; it happens once they finish.
-  | { readonly kind: "waiting"; readonly version: string }
+  | {
+      readonly kind: "waiting";
+      readonly version: string;
+      readonly waitingReason?: DesktopUpdateWaitingReason;
+    }
   | { readonly kind: "installing"; readonly version: string }
   // A newer release that is either waiting for manual download
   // (`downloadPending: true`, when auto-download is off) or must be downloaded
@@ -184,6 +197,23 @@ export interface UpdateRollbackHooks {
   }) => Promise<void> | void;
 }
 
+export interface ShellRestartSurvivalRequest {
+  readonly targetVersion: string;
+  readonly requiresCleanRestart?: boolean;
+  readonly minCompatibleBridgeProtocol?: number;
+  readonly minCompatibleBackendVersion?: string;
+}
+
+export type ShellRestartSurvivalAssessment =
+  | { readonly eligible: true }
+  | {
+      readonly eligible: false;
+      readonly reason: Exclude<
+        DesktopUpdateWaitingReason,
+        "active_tasks" | "voice_active"
+      >;
+    };
+
 export interface UpdaterOptions {
   readonly version: string;
   readonly platform: string;
@@ -199,7 +229,9 @@ export interface UpdaterOptions {
   // the app bundle, which by then holds the new version and its daemon.
   // On macOS, callers cold-launch the bundle through LaunchServices after this
   // process exits so macOS assigns a fresh TCC context to the new binary.
-  readonly restart: () => Promise<void>;
+  readonly restart: (options?: {
+    readonly cleanRestart?: boolean;
+  }) => Promise<void>;
   // Stops modules and quits without relaunching: the setup program, already
   // running, replaces the files and starts the new version.
   readonly quit: () => Promise<void>;
@@ -219,6 +251,20 @@ export interface UpdaterOptions {
   // Maximum time an automatic "waiting" update stays busy before arming the
   // admission drain fence so continuous background tasks cannot livelock it.
   readonly drainFenceAfterMs?: number;
+  // Evaluates whether this Shell update can restart Electron immediately while
+  // keeping detached background services and active Agent harnesses running.
+  // Omitted defaults to fail-closed (waits for active tasks to finish).
+  readonly canSurviveShellRestart?: (
+    request: ShellRestartSurvivalRequest,
+  ) => ShellRestartSurvivalAssessment | Promise<ShellRestartSurvivalAssessment>;
+  // Returns false while an attached older daemon/backend still leases replaced
+  // `.LingerX-old-*` bundles so startup cleanup defers removing them until
+  // deferred background rotation finishes.
+  readonly canCleanupReplacedBundles?: () => boolean;
+  // Invoked when replaced-bundle cleanup is permitted so stale content-addressed
+  // staged runtimes under `<home>/store/runtime/` are pruned even after ordinary
+  // idle Shell updates.
+  readonly onCleanupReplacedBundlesAllowed?: () => Promise<void> | void;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -287,14 +333,20 @@ export type SpawnSetup = (
 // a locked file, then closes; /relaunch starts Linger after.
 export const SETUP_ARGS = ["/update", "/relaunch"] as const;
 
+interface StagedCompatMetadata {
+  readonly requiresCleanRestart?: boolean;
+  readonly minCompatibleBridgeProtocol?: number;
+  readonly minCompatibleBackendVersion?: string;
+}
+
 type StagedUpdate =
-  | {
+  | ({
       readonly mode: "app-bundle";
       readonly path: string;
       readonly version: string;
       readonly pkg: UpdatePackage;
-    }
-  | {
+    } & StagedCompatMetadata)
+  | ({
       readonly mode: "windows-archive";
       readonly path: string;
       readonly installDir: string;
@@ -302,13 +354,13 @@ type StagedUpdate =
       readonly pkg: UpdatePackage;
       readonly helperSha256: string;
       readonly exeSha256: string;
-    }
-  | {
+    } & StagedCompatMetadata)
+  | ({
       readonly mode: "windows-setup";
       readonly path: string;
       readonly version: string;
       readonly pkg: UpdatePackage;
-    };
+    } & StagedCompatMetadata);
 
 const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
@@ -333,20 +385,10 @@ const STAGED_PREFIX = ".LingerX-update-";
 const OLD_PREFIX = ".LingerX-old-";
 const LEGACY_STAGED_PREFIX = ".Linger-update-";
 const LEGACY_OLD_PREFIX = ".Linger-old-";
-const STAGED_METADATA_FILE = ".lingerx-staged.json";
 const WINDOWS_APPLY_COMMAND = "apply-windows-update";
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const MAX_STAGED_METADATA_BYTES = 32 * 1024 * 1024;
 const MAX_INFO_PLIST_BYTES = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
-const HASH_CONCURRENCY = 8;
-const MAX_SYMLINK_HOPS = 40;
-const FORBIDDEN_MANIFEST_KEYS = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-]);
 
 class DownloadCanceledError extends Error {
   constructor() {
@@ -708,20 +750,6 @@ export type CodesignRunner = (
   args: readonly string[],
 ) => Promise<{ readonly stdout: string; readonly stderr: string }>;
 
-interface StagedBundleTreeManifest {
-  readonly algorithm: "sha256";
-  readonly treeDigest: string;
-  readonly entries: Record<string, string>;
-}
-
-interface StagedBundleMetadata {
-  readonly version: string;
-  readonly sha256: string;
-  readonly size: number;
-  readonly file: string;
-  readonly treeManifest: StagedBundleTreeManifest;
-}
-
 const WINDOWS_RM_RETRY = { maxRetries: 10, retryDelay: 200 } as const;
 const SPAWN_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 const SPAWN_MAX_ATTEMPTS = 10;
@@ -857,38 +885,6 @@ export async function inspectMacAppSigning(
   } catch {
     return { mode: "unknown", stableIdentity: false };
   }
-}
-
-function readOnlyNoFollowFlags(): number {
-  const noFollow =
-    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
-  return fsConstants.O_RDONLY | noFollow;
-}
-
-function verifyPosixOwnerAndMode(
-  info: Stats,
-  expectedUid: number | undefined,
-  forbiddenModeMask: number,
-  label: string,
-): void {
-  if (process.platform === "win32") return;
-  if (expectedUid !== undefined && info.uid !== expectedUid) {
-    throw new UpdateError(`${label} is not owned by the current user`);
-  }
-  if ((info.mode & forbiddenModeMask) !== 0) {
-    throw new UpdateError(`${label} has unsafe permissions`);
-  }
-}
-
-function computeTreeDigest(entries: Record<string, string>): string {
-  const hash = createHash("sha256");
-  for (const key of Object.keys(entries).sort()) {
-    hash.update(key);
-    hash.update("\0");
-    hash.update(entries[key]!);
-    hash.update("\n");
-  }
-  return hash.digest("hex");
 }
 
 function decodeXmlEntities(value: string): string {
@@ -1040,372 +1036,6 @@ async function verifyMacAppStructure(
   if (process.platform !== "win32" && (execInfo.mode & 0o111) === 0) {
     throw new UpdateError("Update package main executable is not executable");
   }
-}
-
-async function sha256RegularFileNoFollow(
-  filePath: string,
-  expectedUid: number | undefined,
-): Promise<{ readonly sha256: string; readonly size: number }> {
-  const handle = await open(filePath, readOnlyNoFollowFlags());
-  try {
-    const fdInfo = await handle.stat();
-    if (!fdInfo.isFile()) {
-      throw new UpdateError("Staged app bundle entry is not a regular file");
-    }
-    if (process.platform !== "win32") {
-      if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
-        throw new UpdateError(
-          "Staged app bundle contains an entry owned by another user",
-        );
-      }
-      if ((fdInfo.mode & 0o6000) !== 0) {
-        throw new UpdateError(
-          "Staged app bundle contains an entry with unsafe permissions",
-        );
-      }
-    }
-    const hash = createHash("sha256");
-    let size = 0;
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      size += bytesRead;
-      hash.update(buffer.subarray(0, bytesRead));
-    }
-    return { sha256: hash.digest("hex"), size };
-  } finally {
-    await handle.close();
-  }
-}
-
-async function verifyDanglingSymlinkTargetInside(
-  dir: string,
-  rawTarget: string,
-  realAppRoot: string,
-  isInside: (candidate: string, root: string) => boolean,
-): Promise<void> {
-  let currentReal = await realpath(dir);
-  if (!isInside(currentReal, realAppRoot)) {
-    throw new UpdateError(
-      "Staged app bundle contains a symlink escaping the app bundle",
-    );
-  }
-  const remaining = rawTarget.split("/");
-  let hops = 0;
-  while (remaining.length > 0) {
-    const segment = remaining.shift()!;
-    if (!segment || segment === ".") continue;
-    if (segment === "..") {
-      currentReal = path.dirname(currentReal);
-      if (!isInside(currentReal, realAppRoot)) {
-        throw new UpdateError(
-          "Staged app bundle contains a symlink escaping the app bundle",
-        );
-      }
-      continue;
-    }
-    const nextPath = path.join(currentReal, segment);
-    if (!isInside(nextPath, realAppRoot)) {
-      throw new UpdateError(
-        "Staged app bundle contains a symlink escaping the app bundle",
-      );
-    }
-    const nextInfo = await lstat(nextPath).catch(() => undefined);
-    if (nextInfo?.isSymbolicLink()) {
-      hops += 1;
-      if (hops > MAX_SYMLINK_HOPS) {
-        throw new UpdateError("Staged app bundle contains a symlink loop");
-      }
-      const nextTarget = await readlink(nextPath);
-      if (!nextTarget || path.isAbsolute(nextTarget)) {
-        throw new UpdateError(
-          "Staged app bundle contains a symlink escaping the app bundle",
-        );
-      }
-      remaining.unshift(...nextTarget.split("/"));
-    } else {
-      currentReal = nextPath;
-    }
-  }
-  if (!isInside(currentReal, realAppRoot)) {
-    throw new UpdateError(
-      "Staged app bundle contains a symlink escaping the app bundle",
-    );
-  }
-}
-
-async function computeBundleTreeManifest(
-  appDir: string,
-  expectedUid: number | undefined,
-): Promise<StagedBundleTreeManifest> {
-  const appRoot = path.resolve(appDir);
-  const realAppRoot = await realpath(appRoot);
-  const entries = Object.create(null) as Record<string, string>;
-  const regularFiles: {
-    readonly relPosix: string;
-    readonly fullPath: string;
-  }[] = [];
-
-  const isInside = (candidate: string, root: string): boolean =>
-    candidate === root || candidate.startsWith(`${root}${path.sep}`);
-
-  const walk = async (dir: string, relPrefix: string): Promise<void> => {
-    const names = (await readdir(dir)).sort();
-    for (const name of names) {
-      const fullPath = path.join(dir, name);
-      const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
-      const info = await lstat(fullPath);
-      if (process.platform !== "win32") {
-        if (expectedUid !== undefined && info.uid !== expectedUid) {
-          throw new UpdateError(
-            "Staged app bundle contains an entry owned by another user",
-          );
-        }
-        if (!info.isSymbolicLink() && (info.mode & 0o6000) !== 0) {
-          throw new UpdateError(
-            "Staged app bundle contains an entry with unsafe permissions",
-          );
-        }
-      }
-      if (info.isSymbolicLink()) {
-        const rawTarget = await readlink(fullPath);
-        if (!rawTarget || path.isAbsolute(rawTarget)) {
-          throw new UpdateError(
-            "Staged app bundle contains a symlink escaping the app bundle",
-          );
-        }
-        const lexicalTarget = path.resolve(dir, rawTarget);
-        if (!isInside(lexicalTarget, appRoot)) {
-          throw new UpdateError(
-            "Staged app bundle contains a symlink escaping the app bundle",
-          );
-        }
-        try {
-          const resolvedReal = await realpath(fullPath);
-          if (!isInside(resolvedReal, realAppRoot)) {
-            throw new UpdateError(
-              "Staged app bundle contains a symlink escaping the app bundle",
-            );
-          }
-        } catch (error) {
-          if (error instanceof UpdateError) throw error;
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            throw new UpdateError(
-              "Staged app bundle contains an invalid symlink",
-            );
-          }
-          await verifyDanglingSymlinkTargetInside(
-            dir,
-            rawTarget,
-            realAppRoot,
-            isInside,
-          );
-        }
-        entries[relPosix] = `symlink:${rawTarget}`;
-      } else if (info.isDirectory()) {
-        entries[relPosix] = "dir";
-        await walk(fullPath, relPosix);
-      } else if (info.isFile()) {
-        regularFiles.push({ relPosix, fullPath });
-      } else {
-        throw new UpdateError(
-          "Staged app bundle contains an unsupported file type",
-        );
-      }
-    }
-  };
-
-  await walk(appRoot, "");
-
-  let nextIndex = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const index = nextIndex;
-      nextIndex += 1;
-      if (index >= regularFiles.length) return;
-      const item = regularFiles[index]!;
-      const hashed = await sha256RegularFileNoFollow(
-        item.fullPath,
-        expectedUid,
-      );
-      entries[item.relPosix] = `file:${hashed.size}:${hashed.sha256}`;
-    }
-  };
-  await Promise.all(
-    Array.from(
-      { length: Math.min(HASH_CONCURRENCY, Math.max(1, regularFiles.length)) },
-      () => worker(),
-    ),
-  );
-
-  const sortedEntries = Object.create(null) as Record<string, string>;
-  for (const key of Object.keys(entries).sort()) {
-    sortedEntries[key] = entries[key]!;
-  }
-  return {
-    algorithm: "sha256",
-    treeDigest: computeTreeDigest(sortedEntries),
-    entries: sortedEntries,
-  };
-}
-
-function parseTreeManifest(
-  value: unknown,
-): StagedBundleTreeManifest | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const candidate = value as {
-    readonly algorithm?: unknown;
-    readonly treeDigest?: unknown;
-    readonly entries?: unknown;
-  };
-  if (
-    candidate.algorithm !== "sha256" ||
-    typeof candidate.treeDigest !== "string" ||
-    !SHA256_HEX_RE.test(candidate.treeDigest) ||
-    !candidate.entries ||
-    typeof candidate.entries !== "object" ||
-    Array.isArray(candidate.entries)
-  ) {
-    return undefined;
-  }
-  const rawEntries = candidate.entries as Record<string, unknown>;
-  const keys = Object.keys(rawEntries);
-  if (keys.length === 0) return undefined;
-  const validated = Object.create(null) as Record<string, string>;
-  for (const key of keys.sort()) {
-    if (
-      !key ||
-      FORBIDDEN_MANIFEST_KEYS.has(key) ||
-      key.startsWith("/") ||
-      key.includes("\0") ||
-      key.split("/").includes("..")
-    ) {
-      return undefined;
-    }
-    const entryVal = rawEntries[key];
-    if (typeof entryVal !== "string") return undefined;
-    validated[key] = entryVal;
-  }
-  if (computeTreeDigest(validated) !== candidate.treeDigest) {
-    return undefined;
-  }
-  return {
-    algorithm: "sha256",
-    treeDigest: candidate.treeDigest,
-    entries: validated,
-  };
-}
-
-function manifestsMatch(
-  expected: StagedBundleTreeManifest,
-  actual: StagedBundleTreeManifest,
-): boolean {
-  if (expected.treeDigest !== actual.treeDigest) return false;
-  const expectedKeys = Object.keys(expected.entries);
-  const actualKeys = Object.keys(actual.entries);
-  if (expectedKeys.length !== actualKeys.length) return false;
-  for (const key of expectedKeys) {
-    if (
-      !Object.hasOwn(actual.entries, key) ||
-      expected.entries[key] !== actual.entries[key]
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function writeStagedBundleMetadataAtomically(
-  stagedDir: string,
-  metadata: StagedBundleMetadata,
-): Promise<void> {
-  const target = path.join(stagedDir, STAGED_METADATA_FILE);
-  const tmp = path.join(
-    stagedDir,
-    `${STAGED_METADATA_FILE}.${randomUUID()}.tmp`,
-  );
-  try {
-    await writeFile(tmp, JSON.stringify(metadata), { mode: 0o600 });
-    if (process.platform !== "win32") {
-      await chmod(tmp, 0o600);
-    }
-    await rename(tmp, target);
-  } catch (error) {
-    await rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
-  }
-}
-
-async function readStagedBundleMetadata(
-  stagedDir: string,
-  expectedUid: number | undefined,
-): Promise<StagedBundleMetadata> {
-  const file = path.join(stagedDir, STAGED_METADATA_FILE);
-  const info = await lstat(file).catch(() => undefined);
-  if (!info || info.isSymbolicLink() || !info.isFile()) {
-    throw new UpdateError("Staged update metadata is missing or invalid");
-  }
-  verifyPosixOwnerAndMode(info, expectedUid, 0o077, "Staged update metadata");
-  if (info.size <= 0 || info.size > MAX_STAGED_METADATA_BYTES) {
-    throw new UpdateError("Staged update metadata has invalid size");
-  }
-  const handle = await open(file, readOnlyNoFollowFlags());
-  let text: string;
-  try {
-    const fdInfo = await handle.stat();
-    if (
-      !fdInfo.isFile() ||
-      fdInfo.size <= 0 ||
-      fdInfo.size > MAX_STAGED_METADATA_BYTES
-    ) {
-      throw new UpdateError("Staged update metadata is invalid");
-    }
-    verifyPosixOwnerAndMode(
-      fdInfo,
-      expectedUid,
-      0o077,
-      "Staged update metadata",
-    );
-    text = await handle.readFile("utf8");
-  } finally {
-    await handle.close();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new UpdateError("Staged update metadata is not valid JSON");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new UpdateError("Staged update metadata has invalid shape");
-  }
-  const record = parsed as Partial<StagedBundleMetadata>;
-  const treeManifest = parseTreeManifest(record.treeManifest);
-  if (
-    typeof record.version !== "string" ||
-    !isValidVersion(record.version) ||
-    typeof record.sha256 !== "string" ||
-    !SHA256_HEX_RE.test(record.sha256) ||
-    typeof record.size !== "number" ||
-    !Number.isSafeInteger(record.size) ||
-    record.size <= 0 ||
-    typeof record.file !== "string" ||
-    record.file.length === 0 ||
-    !treeManifest
-  ) {
-    throw new UpdateError("Staged update metadata is incomplete or corrupt");
-  }
-  return {
-    version: record.version,
-    sha256: record.sha256,
-    size: record.size,
-    file: record.file,
-    treeManifest,
-  };
 }
 
 async function readBoundedResponseBytes(
@@ -1628,26 +1258,11 @@ export function validateTarListing(
 }
 
 // /usr/bin/tar keeps the symlinks and code signatures inside the bundle.
-const untar = async (archive: string, directory: string): Promise<void> => {
-  const resolvedArchive = path.resolve(archive);
-  const resolvedDirectory = path.resolve(directory);
-  const archiveInfo = await lstat(resolvedArchive).catch(() => undefined);
-  if (!archiveInfo || archiveInfo.isSymbolicLink() || !archiveInfo.isFile()) {
-    throw new UpdateError("Update archive is missing or not a regular file");
-  }
-  const { stdout } = await run("/usr/bin/tar", ["-tvzf", resolvedArchive], {
-    maxBuffer: 32 * 1024 * 1024,
+const untar = (archive: string, directory: string): Promise<void> =>
+  extractMacUpdateArchive(archive, directory, {
+    validateListing: validateTarListing,
+    createError: (message) => new UpdateError(message),
   });
-  validateTarListing(String(stdout ?? ""), resolvedDirectory);
-  await run("/usr/bin/tar", [
-    "--no-same-owner",
-    "--no-same-permissions",
-    "-xzf",
-    resolvedArchive,
-    "-C",
-    resolvedDirectory,
-  ]);
-};
 
 // The portable zip holds one top-level Linger folder; unpackArchive strips
 // it and falls back to the built-in extractor where tar.exe cannot read it.
@@ -1726,6 +1341,7 @@ export class UpdaterModule implements Module {
   #cleanupTimer: NodeJS.Timeout | undefined;
   #cleanupOnce: Promise<void> | undefined;
   #cleanupRunning = false;
+  #deferredReplacedCleanup = false;
   #checking: Promise<void> | undefined;
   #checkAbort: AbortController | undefined;
   #activeCheckAbort: AbortController | undefined;
@@ -1759,6 +1375,7 @@ export class UpdaterModule implements Module {
   #drainFenceTimer: NodeJS.Timeout | undefined;
   #drainFenceArmed = false;
   #waitingSource: "auto" | "manual" | undefined;
+  #waitingSurvivesActiveWork = false;
   #cooldownTimer: NodeJS.Timeout | undefined;
   #rollingBack: Promise<DesktopRollbackResult> | undefined;
 
@@ -2017,12 +1634,62 @@ export class UpdaterModule implements Module {
       this.#releaseDrainFence();
     }
     this.#waitingSource = undefined;
+    this.#waitingSurvivesActiveWork = false;
   }
 
-  #scheduleIdleInstall(version: string, delayOverrideMs?: number): void {
+  async #assessShellRestartSurvival(
+    version: string,
+  ): Promise<ShellRestartSurvivalAssessment> {
+    if (!this.#options.canSurviveShellRestart) {
+      return { eligible: false, reason: "platform_unsupported" };
+    }
+    const staged = this.#staged;
+    if (staged && staged.version === version && staged.requiresCleanRestart) {
+      return { eligible: false, reason: "breaking_update" };
+    }
+    const compat =
+      staged && staged.version === version
+        ? {
+            ...(staged.requiresCleanRestart !== undefined
+              ? { requiresCleanRestart: staged.requiresCleanRestart }
+              : {}),
+            ...(staged.minCompatibleBridgeProtocol !== undefined
+              ? {
+                  minCompatibleBridgeProtocol:
+                    staged.minCompatibleBridgeProtocol,
+                }
+              : {}),
+            ...(staged.minCompatibleBackendVersion !== undefined
+              ? {
+                  minCompatibleBackendVersion:
+                    staged.minCompatibleBackendVersion,
+                }
+              : {}),
+          }
+        : {};
+    try {
+      return await Promise.resolve(
+        this.#options.canSurviveShellRestart({
+          targetVersion: version,
+          ...compat,
+        }),
+      );
+    } catch {
+      return { eligible: false, reason: "incompatible_protocol" };
+    }
+  }
+
+  #scheduleIdleInstall(
+    version: string,
+    delayOverrideMs?: number,
+    options?: { readonly surviveActiveWork?: boolean },
+  ): void {
     this.#clearIdleDebounceTimer();
     if (this.#stopped || !this.#ctx) return;
+    const surviveActiveWork =
+      options?.surviveActiveWork ?? this.#waitingSurvivesActiveWork;
     if (
+      !surviveActiveWork &&
       delayOverrideMs === undefined &&
       (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0)
     ) {
@@ -2032,12 +1699,16 @@ export class UpdaterModule implements Module {
     const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
     this.#idleDebounceTimer = setTimeout(() => {
       this.#idleDebounceTimer = undefined;
-      void this.#tryFinishIdleWait(generation, version);
+      void this.#tryFinishIdleWait(generation, version, surviveActiveWork);
     }, delayMs);
     this.#idleDebounceTimer.unref?.();
   }
 
-  async #tryFinishIdleWait(generation: number, version: string): Promise<void> {
+  async #tryFinishIdleWait(
+    generation: number,
+    version: string,
+    surviveActiveWork = false,
+  ): Promise<void> {
     if (
       this.#stopped ||
       !this.#ctx ||
@@ -2053,7 +1724,32 @@ export class UpdaterModule implements Module {
       return;
     }
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (this.#activeWorkCount(runtime) > 0) return;
+    const activeWork = this.#activeWorkCount(runtime);
+    let canSurvive = false;
+    if (activeWork > 0) {
+      if (!surviveActiveWork) return;
+      const assessment = await this.#assessShellRestartSurvival(version);
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (!assessment.eligible) {
+        this.#waitingSurvivesActiveWork = false;
+        this.#setState({
+          kind: "waiting",
+          version,
+          waitingReason: assessment.reason,
+        });
+        this.#scheduleDrainFence(version);
+        return;
+      }
+      canSurvive = true;
+    }
     if (this.#options.isVoiceIdle) {
       const voiceIdle = await Promise.resolve(this.#options.isVoiceIdle())
         .then(Boolean)
@@ -2072,11 +1768,12 @@ export class UpdaterModule implements Module {
         this.#setState({ kind: "ready", version });
         return;
       }
-      if (this.#activeWorkCount(runtime) > 0) return;
+      if (!canSurvive && this.#activeWorkCount(runtime) > 0) return;
       if (!voiceIdle) {
         this.#scheduleIdleInstall(
           version,
           Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+          { surviveActiveWork: canSurvive },
         );
         return;
       }
@@ -2093,21 +1790,46 @@ export class UpdaterModule implements Module {
           running: runtime.running(),
           forced: false,
         });
-        this.#scheduleIdleInstall(version, remainingCooldownMs);
+        this.#scheduleIdleInstall(version, remainingCooldownMs, {
+          surviveActiveWork: canSurvive,
+        });
         return;
       }
     }
-    await this.#executeInstall(version, false);
+    await this.#executeInstall(version, false, {
+      surviveActiveWork: canSurvive && this.#activeWorkCount(runtime) > 0,
+    });
   }
 
-  #enterWaiting(version: string, source: "auto" | "manual"): void {
+  #enterWaiting(
+    version: string,
+    source: "auto" | "manual",
+    waitingReason?: DesktopUpdateWaitingReason,
+    options?: { readonly surviveActiveWork?: boolean },
+  ): void {
     if (this.#stopped || !this.#ctx) return;
     this.#prepareAbort?.abort();
     this.#clearWaitListener();
     this.#clearIdleDebounceTimer();
     this.#waitingSource = source;
-    if (this.#state.kind !== "waiting" || this.#state.version !== version) {
-      this.#setState({ kind: "waiting", version });
+    const surviveActiveWork = options?.surviveActiveWork === true;
+    this.#waitingSurvivesActiveWork = surviveActiveWork;
+    const effectiveWaitingReason =
+      waitingReason && waitingReason !== "active_tasks"
+        ? waitingReason
+        : undefined;
+    if (
+      this.#state.kind !== "waiting" ||
+      this.#state.version !== version ||
+      this.#state.waitingReason !== effectiveWaitingReason
+    ) {
+      this.#setState({
+        kind: "waiting",
+        version,
+        ...(effectiveWaitingReason
+          ? { waitingReason: effectiveWaitingReason }
+          : {}),
+      });
     }
     const onActivity = (): void => {
       if (
@@ -2119,11 +1841,16 @@ export class UpdaterModule implements Module {
         return;
       }
       const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-      if (this.#activeWorkCount(runtime) > 0) {
+      if (
+        !this.#waitingSurvivesActiveWork &&
+        this.#activeWorkCount(runtime) > 0
+      ) {
         this.#clearIdleDebounceTimer();
         return;
       }
-      this.#scheduleIdleInstall(version);
+      this.#scheduleIdleInstall(version, undefined, {
+        surviveActiveWork: this.#waitingSurvivesActiveWork,
+      });
     };
     const offActivity = this.#ctx.bus.on("runtime.activity", onActivity);
     const offModelActivity = this.#ctx.bus.on(
@@ -2133,10 +1860,12 @@ export class UpdaterModule implements Module {
     this.#waitOffs.push(offActivity, offModelActivity);
     this.#unsubscribe.push(offActivity, offModelActivity);
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (this.#activeWorkCount(runtime) === 0) {
-      this.#scheduleIdleInstall(version);
+    if (surviveActiveWork || this.#activeWorkCount(runtime) === 0) {
+      this.#scheduleIdleInstall(version, undefined, { surviveActiveWork });
     }
-    this.#scheduleDrainFence(version);
+    if (!surviveActiveWork) {
+      this.#scheduleDrainFence(version);
+    }
   }
 
   // Cancels a deferred "waiting for tasks" update and returns to "ready" so
@@ -2155,18 +1884,10 @@ export class UpdaterModule implements Module {
     if (enabled) {
       this.#autoInstallDismissedVersions.clear();
       if (this.#state.kind === "ready") {
-        const version = this.#state.version;
-        const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-        this.#ctx.log.info("update.auto_install_waiting", {
-          version,
-          running: runtime.running(),
-          model_invokes:
-            typeof runtime.modelInvokes === "function"
-              ? runtime.modelInvokes()
-              : 0,
-          debounce_ms: this.#idleDebounceMs(),
-        });
-        this.#enterWaiting(version, "auto");
+        void this.#enterAutoInstallWaiting(
+          this.#state.version,
+          this.#generation,
+        );
       }
       return;
     }
@@ -2175,6 +1896,58 @@ export class UpdaterModule implements Module {
       this.#clearWaitState();
       this.#setState({ kind: "ready", version });
     }
+  }
+
+  async #enterAutoInstallWaiting(
+    version: string,
+    generation: number,
+  ): Promise<void> {
+    if (
+      this.#stopped ||
+      !this.#ctx ||
+      this.#generation !== generation ||
+      this.#state.kind !== "ready" ||
+      this.#state.version !== version
+    ) {
+      return;
+    }
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    const activeWork = this.#activeWorkCount(runtime);
+    const survival =
+      activeWork > 0 && this.#options.canSurviveShellRestart
+        ? await this.#assessShellRestartSurvival(version)
+        : {
+            eligible: false as const,
+            reason: "platform_unsupported" as const,
+          };
+    if (
+      this.#stopped ||
+      !this.#ctx ||
+      this.#generation !== generation ||
+      this.#state.kind !== "ready" ||
+      this.#state.version !== version
+    ) {
+      return;
+    }
+    const surviveAuto = activeWork > 0 && survival.eligible;
+    const waitingReason: DesktopUpdateWaitingReason | undefined =
+      activeWork > 0 &&
+      !survival.eligible &&
+      this.#options.canSurviveShellRestart
+        ? survival.reason
+        : undefined;
+    this.#ctx.log.info("update.auto_install_waiting", {
+      version,
+      running: runtime.running(),
+      model_invokes:
+        typeof runtime.modelInvokes === "function" ? runtime.modelInvokes() : 0,
+      debounce_ms: this.#idleDebounceMs(),
+      ...(surviveAuto ? { survive_active_work: true } : {}),
+      ...(waitingReason ? { waiting_reason: waitingReason } : {}),
+    });
+    this.#enterWaiting(version, "auto", waitingReason, {
+      surviveActiveWork: surviveAuto,
+    });
   }
 
   // Cancels an active update check or download, deletes its partial download
@@ -2413,11 +2186,15 @@ export class UpdaterModule implements Module {
         return;
       }
       const activeWork = this.#activeWorkCount(runtime);
-      if (activeWork > 0 || voiceBusy) {
+      if (voiceBusy) {
         if (this.#state.kind === "waiting") {
           this.#waitingSource = "manual";
-          this.#scheduleDrainFence(version);
-          if (activeWork === 0 && voiceBusy && !this.#idleDebounceTimer) {
+          this.#setState({
+            kind: "waiting",
+            version,
+            waitingReason: "voice_active",
+          });
+          if (activeWork === 0 && !this.#idleDebounceTimer) {
             this.#scheduleIdleInstall(
               version,
               Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
@@ -2425,13 +2202,55 @@ export class UpdaterModule implements Module {
           }
           return;
         }
-        this.#enterWaiting(version, "manual");
-        if (activeWork === 0 && voiceBusy && !this.#idleDebounceTimer) {
+        this.#enterWaiting(version, "manual", "voice_active");
+        if (activeWork === 0 && !this.#idleDebounceTimer) {
           this.#scheduleIdleInstall(
             version,
             Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
           );
         }
+        return;
+      }
+      if (activeWork > 0) {
+        const survival = await this.#assessShellRestartSurvival(version);
+        if (
+          this.#stopped ||
+          !this.#ctx ||
+          (this.#state.kind !== "ready" && this.#state.kind !== "waiting")
+        ) {
+          return;
+        }
+        if (survival.eligible) {
+          this.#ctx.log.info("update.installing_with_live_background_tasks", {
+            version,
+            running: runtime.running(),
+            model_invokes:
+              typeof runtime.modelInvokes === "function"
+                ? runtime.modelInvokes()
+                : 0,
+            user_initiated: userInitiated,
+          });
+          await this.#executeInstall(version, false, {
+            surviveActiveWork: true,
+          });
+          return;
+        }
+        const waitingReason: DesktopUpdateWaitingReason | undefined = this
+          .#options.canSurviveShellRestart
+          ? survival.reason
+          : undefined;
+        if (this.#state.kind === "waiting") {
+          this.#waitingSource = "manual";
+          this.#waitingSurvivesActiveWork = false;
+          this.#setState({
+            kind: "waiting",
+            version,
+            ...(waitingReason ? { waitingReason } : {}),
+          });
+          this.#scheduleDrainFence(version);
+          return;
+        }
+        this.#enterWaiting(version, "manual", waitingReason);
         return;
       }
     }
@@ -2631,7 +2450,11 @@ export class UpdaterModule implements Module {
     }
   }
 
-  async #executeInstall(version: string, force: boolean): Promise<void> {
+  async #executeInstall(
+    version: string,
+    force: boolean,
+    options?: { readonly surviveActiveWork?: boolean },
+  ): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
     if (this.#rollingBack) {
       this.#ctx.log.warn("update.install_blocked_by_rollback", {
@@ -2641,19 +2464,22 @@ export class UpdaterModule implements Module {
       return;
     }
     if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
+    const surviveActiveWork = options?.surviveActiveWork === true;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
     this.#activeCheckAbort?.abort();
     this.#prepareAbort?.abort();
-    this.#clearWaitState({ keepDrainFence: true });
+    this.#clearWaitState({ keepDrainFence: !surviveActiveWork });
     this.#setState({ kind: "installing", version });
     this.#ctx.log.info("update.installing", {
       version,
       reason: "update_install",
       ...(force ? { forced: true } : {}),
+      ...(surviveActiveWork ? { survive_active_work: true } : {}),
     });
     let interruptedRuns = 0;
     if (
       force &&
+      !surviveActiveWork &&
       this.#activeWorkCount(runtime) > 0 &&
       this.#options.stopTasksBeforeUpdate
     ) {
@@ -2690,9 +2516,22 @@ export class UpdaterModule implements Module {
         this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.quit();
       } else {
+        let cleanRestart = false;
+        if (!surviveActiveWork) {
+          if (force || this.#staged?.requiresCleanRestart) {
+            cleanRestart = true;
+          } else if (this.#options.canSurviveShellRestart) {
+            const assessment = await this.#assessShellRestartSurvival(version);
+            if (!assessment.eligible) cleanRestart = true;
+          }
+        }
         await this.#swap();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
-        await this.#options.restart();
+        if (cleanRestart) {
+          await this.#options.restart({ cleanRestart: true });
+        } else {
+          await this.#options.restart();
+        }
       }
     } catch (error) {
       this.#releaseDrainFence();
@@ -2793,20 +2632,13 @@ export class UpdaterModule implements Module {
         signature.toString("utf8"),
         this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
       );
-      const pkg = packageFor(
+      const { selectedPkg, archivePkg } = selectUpdatePackage(
         manifest,
+        install.kind,
         this.#options.platform,
         this.#options.arch,
+        install.kind === "windows-setup" && Boolean(install.installDir),
       );
-      const archivePkg =
-        install.kind === "windows-setup" && install.installDir
-          ? archivePackageFor(
-              manifest,
-              this.#options.platform,
-              this.#options.arch,
-            )
-          : undefined;
-      const selectedPkg = archivePkg ?? pkg;
       if (priorStaged) {
         const stillPresent = await this.#stagedExists(priorStaged);
         if (!isCurrent() || installTookOver()) return;
@@ -2873,6 +2705,23 @@ export class UpdaterModule implements Module {
       let replaced: StagedUpdate | undefined;
       let committed = false;
       try {
+        const manifestCompat: StagedCompatMetadata = {
+          ...(manifest.requiresCleanRestart !== undefined
+            ? { requiresCleanRestart: manifest.requiresCleanRestart }
+            : {}),
+          ...(manifest.minCompatibleBridgeProtocol !== undefined
+            ? {
+                minCompatibleBridgeProtocol:
+                  manifest.minCompatibleBridgeProtocol,
+              }
+            : {}),
+          ...(manifest.minCompatibleBackendVersion !== undefined
+            ? {
+                minCompatibleBackendVersion:
+                  manifest.minCompatibleBackendVersion,
+              }
+            : {}),
+        };
         if (install.kind === "app-bundle") {
           const reusedPath = await this.#findReusableStagedAppBundle(
             install.appBundle,
@@ -2890,6 +2739,7 @@ export class UpdaterModule implements Module {
               path: reusedPath,
               version,
               pkg: selectedPkg,
+              ...manifestCompat,
             };
           }
         }
@@ -2995,6 +2845,7 @@ export class UpdaterModule implements Module {
               path: stagedPath,
               version,
               pkg: selectedPkg,
+              ...manifestCompat,
             };
           } else if (archivePkg && install.installDir) {
             let extractedWin: {
@@ -3022,6 +2873,7 @@ export class UpdaterModule implements Module {
               pkg: selectedPkg,
               helperSha256: extractedWin.helperSha256,
               exeSha256: extractedWin.exeSha256,
+              ...manifestCompat,
             };
           } else {
             staged = {
@@ -3029,6 +2881,7 @@ export class UpdaterModule implements Module {
               path: file,
               version,
               pkg: selectedPkg,
+              ...manifestCompat,
             };
           }
         }
@@ -3084,17 +2937,7 @@ export class UpdaterModule implements Module {
         this.#isAutoInstallEnabled() &&
         !this.#autoInstallDismissedVersions.has(version)
       ) {
-        const runtime = ctx.get<ComputerDaemonModule>("ComputerDaemon");
-        ctx.log.info("update.auto_install_waiting", {
-          version,
-          running: runtime.running(),
-          model_invokes:
-            typeof runtime.modelInvokes === "function"
-              ? runtime.modelInvokes()
-              : 0,
-          debounce_ms: this.#idleDebounceMs(),
-        });
-        this.#enterWaiting(version, "auto");
+        await this.#enterAutoInstallWaiting(version, generation);
       }
     } catch (error) {
       if (installTookOver()) return;
@@ -4494,6 +4337,24 @@ export class UpdaterModule implements Module {
     return false;
   }
 
+  /**
+   * Releases a startup hold on `.LingerX-old-*` / `.Linger-old-*` bundle
+   * cleanup once deferred background daemon/backend rotation completes.
+   */
+  requestDeferredCleanup(): void {
+    if (this.#stopped || !this.#deferredReplacedCleanup) return;
+    if (
+      this.#options.canCleanupReplacedBundles &&
+      !this.#options.canCleanupReplacedBundles()
+    ) {
+      return;
+    }
+    this.#deferredReplacedCleanup = false;
+    void this.#cleanup({
+      preserveVerifiedNewer: this.#allowPreserveStaged,
+    });
+  }
+
   #scheduleCleanup(generation: number, delayMs: number): void {
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
@@ -4603,6 +4464,9 @@ export class UpdaterModule implements Module {
       isWindows ? value.toLowerCase() : value;
     const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
     const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
+    const allowReplacedBundleCleanup = this.#options.canCleanupReplacedBundles
+      ? this.#options.canCleanupReplacedBundles()
+      : true;
     try {
       const downloadInfo = await lstat(this.#options.downloadDirectory);
       if (downloadInfo.isSymbolicLink() || !downloadInfo.isDirectory()) {
@@ -4612,6 +4476,12 @@ export class UpdaterModule implements Module {
       } else {
         for (const name of await readdir(this.#options.downloadDirectory)) {
           const normalized = normalize(name);
+          if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
+            if (!allowReplacedBundleCleanup) {
+              this.#deferredReplacedCleanup = true;
+              continue;
+            }
+          }
           if (
             preserveVerifiedNewer &&
             install &&
@@ -4653,6 +4523,10 @@ export class UpdaterModule implements Module {
         for (const name of await readdir(swapParent)) {
           const normalized = normalize(name);
           if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
+            if (!allowReplacedBundleCleanup) {
+              this.#deferredReplacedCleanup = true;
+              continue;
+            }
             collect(path.join(swapParent, name));
           } else if (
             stagedPrefixes.some((prefix) => normalized.startsWith(prefix))
@@ -4685,6 +4559,19 @@ export class UpdaterModule implements Module {
       } catch (error) {
         this.#ctx?.log.warn("update.cleanup_failed", {
           error: String(error),
+        });
+      }
+    }
+    if (this.#options.onCleanupReplacedBundlesAllowed) {
+      if (!allowReplacedBundleCleanup) {
+        this.#deferredReplacedCleanup = true;
+      } else {
+        await Promise.resolve(
+          this.#options.onCleanupReplacedBundlesAllowed(),
+        ).catch((error) => {
+          this.#ctx?.log.warn("update.staged_runtime_cleanup_failed", {
+            error: String(error),
+          });
         });
       }
     }

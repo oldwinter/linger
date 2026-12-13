@@ -28,7 +28,6 @@ import { createInterface } from "node:readline";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { createZstdDecompress } from "node:zlib";
 
 import { asError } from "@linger/service-kit";
 import {
@@ -71,9 +70,11 @@ import {
 import {
   localmodelsToolEnvironment,
   localmodelsToolFromEnvironment,
+  type LocalmodelsComputerTool,
 } from "@linger/local-installation/localmodels-computer";
 import {
   bundledToolArchivePath,
+  configuredDevTool,
   ensureLocalmodelsTool,
   localmodelsBaseDirectory,
   localmodelsStateDirectory,
@@ -129,6 +130,10 @@ import {
   type IsolatedSpawnSpec,
 } from "./isolated-spawn.js";
 import {
+  createDesktopZstdDecompress,
+  nativeSourceAvailable,
+} from "./archive-extract.js";
+import {
   pruneStaleToolArtifacts,
   readDistributionArtifactKeys,
 } from "./tool-prune.js";
@@ -168,6 +173,15 @@ import {
   sameOrigin,
 } from "./navigation.js";
 import { humanTenant, type EnrollmentModule } from "./enrollment.js";
+import {
+  executeDeferredSourceUpgrade,
+  prepareUpdateSharedNode,
+  prestageBundledToolAndRuntime,
+  resolveStagedInstallerDirectory,
+  resolveUpdateSourceArchive,
+  tryDeferSourceUpdateOnActiveWork,
+  type DeferredSourceUpgradeOptions,
+} from "./local-server-deferred-upgrade.js";
 import { compareVersions, isRestrictedNetworkHost } from "./update-manifest.js";
 import { systemProxy } from "./system-proxy.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -330,19 +344,8 @@ export function hasNativePostgres(
   target: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  // A bundled archive (Windows) must also be there; it is named relative to
-  // the installer, or absolute in the environment.
   const covers = (sources: unknown) =>
-    Array.isArray(sources) &&
-    sources.some((source) => {
-      const value = source as { target?: unknown; file?: unknown } | null;
-      return (
-        value?.target === target &&
-        (value.file === undefined ||
-          (typeof value.file === "string" &&
-            existsSync(path.resolve(installerDirectory, value.file))))
-      );
-    });
+    nativeSourceAvailable(sources, target, installerDirectory);
   try {
     const raw = environment.LINGER_NATIVE_DEPENDENCIES_JSON;
     if (raw) return covers(JSON.parse(raw));
@@ -516,7 +519,7 @@ export interface LocalModelsDegradedStatus {
   readonly reasons?: readonly string[];
 }
 
-export interface LocalServerOptions {
+export interface LocalServerOptions extends DeferredSourceUpgradeOptions {
   // The default LINGER_HOME of the installer.
   // The desktop keeps its Node runtime and its record here wherever the
   // installation goes.
@@ -812,9 +815,13 @@ interface PrestageTask {
 export class LocalServerModule implements Module {
   readonly name = "LocalServer";
   readonly dependsOn = ["WindowManager", "Enrollment"];
-  // Wait for ReleaseOrchestrator when hosted together so `beforeResume()`
-  // crash recovery always observes an initialized orchestrator context.
-  readonly startAfter = ["ReleaseOrchestrator"];
+  // Wait for ReleaseOrchestrator, ComputerDaemon, and DeferredBackgroundUpgrade
+  // so startup crash recovery and active-task detection complete before resume.
+  readonly startAfter = [
+    "ReleaseOrchestrator",
+    "ComputerDaemon",
+    "DeferredBackgroundUpgrade",
+  ];
   readonly #options: LocalServerOptions;
   #ctx: ModuleContext | undefined;
   #phase: LocalServerPhase = "idle";
@@ -827,8 +834,10 @@ export class LocalServerModule implements Module {
   #attempt = 0;
   #origin: string | undefined;
   #resuming = false;
+  #deferredSourceUpgradePending = false;
   #activeResume: Promise<void> | undefined;
   #activeReconcile: Promise<void> | undefined;
+  readonly #activeBackgroundTools = new Set<Promise<void>>();
   #busyCount = 0;
   #started = false;
   #running: Promise<void> | undefined;
@@ -868,6 +877,7 @@ export class LocalServerModule implements Module {
   #backgroundTool:
     | { home: string; controller: AbortController; promise: Promise<void> }
     | undefined;
+  #runtimeToolVerifiedByInstaller = false;
   #abortedStaging = new WeakSet<Promise<void>>();
   #prestage: PrestageTask | undefined;
   readonly #prestageSettling = new Map<string, Promise<unknown>>();
@@ -1394,9 +1404,11 @@ export class LocalServerModule implements Module {
   }
 
   async #waitForInFlightResume(waitMs = RESUME_ABORT_WAIT_MS): Promise<void> {
-    const active = [this.#activeResume, this.#activeReconcile].filter(
-      (task): task is Promise<void> => task !== undefined,
-    );
+    const active = [
+      this.#activeResume,
+      this.#activeReconcile,
+      ...this.#activeBackgroundTools,
+    ].filter((task): task is Promise<void> => task !== undefined);
     if (active.length === 0) return;
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -1621,134 +1633,63 @@ export class LocalServerModule implements Module {
       !config.computerId
     )
       return;
-    const isWindows = (this.#options.platform ?? process.platform) === "win32";
-    const installerDirectory = isWindows
-      ? path.join(stagedBundle, "resources", "app", "dist", "installer")
-      : path.join(
-          stagedBundle,
-          "Contents",
-          "Resources",
-          "app",
-          "dist",
-          "installer",
-        );
-    const prepareTool = async (): Promise<void> => {
-      const distributionFile = path.join(
-        installerDirectory,
-        "distribution.json",
-      );
-      const stagedKeys = await readDistributionArtifactKeys(distributionFile);
-      if (stagedKeys) {
-        for (const key of stagedKeys.localmodelsKeys) {
-          this.#preStagedLocalmodelsKeys.add(key);
-        }
-        for (const key of stagedKeys.nativeComponentKeys) {
-          this.#preStagedNativeComponentKeys.add(key);
-        }
-      }
-      const source = await readPublishedTool(distributionFile);
-      if (!source) return;
-      const startedAt = Date.now();
-      await ensureLocalmodelsTool(
-        record.home,
-        { signal: effectiveSignal },
-        {
-          source,
-          origin: "bundled",
-          bundledArchivePath: bundledToolArchivePath(distributionFile),
-          fetcher: followHttps(this.#options.fetch ?? fetch),
-        },
-      );
-      this.#ctx?.log.info("local_server.update_tool_prepared", {
-        sha256: source.sha256.slice(0, 12),
-        ms: Date.now() - startedAt,
-      });
-    };
-    const results = await Promise.allSettled([
-      prepareTool(),
-      this.#prepareUpdateSource(
-        record.home,
-        record.repo,
-        installerDirectory,
-        effectiveSignal,
-      ),
-      this.#prepareUpdateNode(installerDirectory, effectiveSignal),
-    ]);
-    effectiveSignal.throwIfAborted();
-    const rejected = results.find((result) => result.status === "rejected");
-    if (rejected) throw rejected.reason;
+    const platform = this.#options.platform ?? process.platform;
+    const installerDirectory = resolveStagedInstallerDirectory(
+      stagedBundle,
+      platform,
+    );
+    await prestageBundledToolAndRuntime({
+      home: record.home,
+      installerDirectory,
+      stagedBundle,
+      platform,
+      signal: effectiveSignal,
+      ctx: this.#ctx,
+      preStagedLocalmodelsKeys: this.#preStagedLocalmodelsKeys,
+      preStagedNativeComponentKeys: this.#preStagedNativeComponentKeys,
+      readDistributionArtifactKeys,
+      readPublishedTool,
+      ensureTool: (home, source, distributionFile, toolSignal) =>
+        ensureLocalmodelsTool(
+          home,
+          { signal: toolSignal },
+          {
+            source,
+            origin: "bundled",
+            bundledArchivePath: bundledToolArchivePath(distributionFile),
+            fetcher: followHttps(this.#options.fetch ?? fetch),
+          },
+        ).then(() => undefined),
+      prepareTasks: [
+        this.#prepareUpdateSource(
+          record.home,
+          record.repo,
+          installerDirectory,
+          effectiveSignal,
+        ),
+        this.#prepareUpdateNode(installerDirectory, effectiveSignal),
+      ],
+    });
   }
 
-  async #prepareUpdateNode(
+  #prepareUpdateNode(
     installerDirectory: string,
     signal: AbortSignal,
   ): Promise<void> {
-    signal.throwIfAborted();
-    const bundle = await this.#bundledRuntime(installerDirectory);
-    signal.throwIfAborted();
-    const isWindows = (this.#options.platform ?? process.platform) === "win32";
-    const spec = this.#sharedNodeSpec(bundle, isWindows);
-    if (!spec) return;
-    const source = this.#sharedBundledNodePath(isWindows, installerDirectory);
-    if (!source) return;
-    const directory = this.#desktopDirectory("node", `v${spec.version}`);
-    const relativeBinary = isWindows ? "node.exe" : path.join("bin", "node");
-    if (existsSync(path.join(directory, relativeBinary))) return;
-    const startedAt = Date.now();
-    const copied = await this.#copySharedNode(
-      source,
-      directory,
-      relativeBinary,
-      spec.sha256,
-      isWindows,
+    return prepareUpdateSharedNode({
+      installerDirectory,
+      isWindows: (this.#options.platform ?? process.platform) === "win32",
       signal,
-    );
-    if (copied) {
-      this.#ctx?.log.info("local_server.update_node_prepared", {
-        version: spec.version,
-        ms: Date.now() - startedAt,
-      });
-    }
-  }
-
-  async #resolveUpdateSource(
-    installerDirectory: string,
-  ): Promise<{ archiveFile: string; sha256: string } | undefined> {
-    const entries = await readdir(path.join(installerDirectory, "source"), {
-      withFileTypes: true,
-    }).catch(() => undefined);
-    const archives = entries?.filter(
-      (entry) =>
-        entry.isFile() &&
-        !entry.name.startsWith(".") &&
-        !entry.name.endsWith(".partial") &&
-        entry.name.endsWith(".tar.gz"),
-    );
-    if (archives?.length !== 1) return undefined;
-    const target = this.#target();
-    const [teamhubManifest, runtimeManifest] = await Promise.all([
-      readTeamhubBinaries(
-        path.join(installerDirectory, "native", `teamhub-${target}`),
-      ).catch(() => undefined),
-      this.#bundledRuntime(installerDirectory),
-    ]);
-    const teamhubDigest =
-      teamhubManifest?.target === target
-        ? teamhubManifest.sourceArchiveSha256
-        : undefined;
-    const runtimeDigest =
-      runtimeManifest?.target === target &&
-      typeof runtimeManifest.sourceArchiveSha256 === "string" &&
-      /^[0-9a-f]{64}$/.test(runtimeManifest.sourceArchiveSha256)
-        ? runtimeManifest.sourceArchiveSha256
-        : undefined;
-    if (!teamhubDigest && !runtimeDigest) return undefined;
-    if (teamhubDigest && runtimeDigest && teamhubDigest !== runtimeDigest)
-      return undefined;
-    return {
-      archiveFile: archives[0]!.name,
-      sha256: (teamhubDigest ?? runtimeDigest)!,
-    };
+      ctx: this.#ctx,
+      readBundledRuntime: (dir) => this.#bundledRuntime(dir),
+      resolveSharedNodeSpec: (bundle, isWin) =>
+        this.#sharedNodeSpec(bundle, isWin),
+      resolveBundledNodePath: (isWin, dir) =>
+        this.#sharedBundledNodePath(isWin, dir),
+      desktopNodeDirectory: (version) =>
+        this.#desktopDirectory("node", `v${version}`),
+      copySharedNode: (...args) => this.#copySharedNode(...args),
+    });
   }
 
   async #prepareUpdateSource(
@@ -1759,7 +1700,12 @@ export class LocalServerModule implements Module {
   ): Promise<void> {
     if (this.#options.checkout) return;
     signal.throwIfAborted();
-    const resolvedSource = await this.#resolveUpdateSource(installerDirectory);
+    const resolvedSource = await resolveUpdateSourceArchive({
+      installerDirectory,
+      target: this.#target(),
+      readTeamhubBinaries,
+      readBundledRuntime: (dir) => this.#bundledRuntime(dir),
+    });
     signal.throwIfAborted();
     if (!resolvedSource) return;
     const { archiveFile, sha256 } = resolvedSource;
@@ -3322,6 +3268,9 @@ export class LocalServerModule implements Module {
             : this.#runtimeOf(installer, lookupSignal),
         );
         const preferredRuntime = setupRuntime(runtime.setupChoice);
+        this.#runtimeToolVerifiedByInstaller = Boolean(
+          localmodelsToolFromEnvironment(runtime.environment),
+        );
         this.#ctx?.config.update({
           runtimeEnvironment: runtime.environment,
           ...(preferredRuntime ? { preferredRuntime } : {}),
@@ -3789,20 +3738,29 @@ export class LocalServerModule implements Module {
     if (this.#recoverySuspendCount === 1) {
       this.#recoveryGraceAbort?.abort();
       this.#cancelBackgroundReconcile();
+      void this.#cancelBackgroundLocalmodelsTool();
       this.#ctx?.log.info("local_server.recovery_suspended", { reason });
     }
     if (this.#recoveryPromise) {
       await this.#recoveryPromise.catch(() => undefined);
       // An already-in-flight resume could finish via fast-ready and spawn a
-      // background reconcile right before settling; cancel it before yielding.
+      // background reconcile or kit staging right before settling; cancel both
+      // before yielding.
       this.#cancelBackgroundReconcile();
+      void this.#cancelBackgroundLocalmodelsTool();
     }
-    // Also wait boundedly for any in-flight startup/retry resume or aborted
-    // background reconcile child process to exit and release `operation.sqlite`
-    // before the V2 transition invokes installer commands.
+    // Also wait boundedly for any in-flight startup/retry resume, aborted
+    // background reconcile child process, or aborted background localmodels
+    // staging task to unwind and release locks before the V2 transition
+    // invokes installer commands.
     await this.#waitForInFlightResume(SUSPEND_RESUME_WAIT_MS);
-    if (this.#activeReconcile) {
+    if (
+      this.#activeReconcile ||
+      this.#backgroundTool ||
+      this.#activeBackgroundTools.size > 0
+    ) {
       this.#cancelBackgroundReconcile();
+      void this.#cancelBackgroundLocalmodelsTool();
       await this.#waitForInFlightResume(RESUME_ABORT_WAIT_MS);
     }
     let released = false;
@@ -3828,6 +3786,7 @@ export class LocalServerModule implements Module {
     this.#beforeResumeBlocked = true;
     this.#recoveryGraceAbort?.abort();
     this.#cancelBackgroundReconcile();
+    void this.#cancelBackgroundLocalmodelsTool();
     this.#set("failed", reason);
     this.#ctx
       ?.get<WindowManagerModule>("WindowManager")
@@ -6225,20 +6184,50 @@ export class LocalServerModule implements Module {
     }
   }
 
-  // Runs the installer headless against the saved instance; it starts only
-  // the services that are not running and asks for nothing. When this app
-  // brings a newer source package (it was installed over an older one), the
-  // services move to it first: the window and the Computer already are this
-  // version, and the older services would serve the older interface.
-  #resume(record: LocalRecord, signal: AbortSignal): Promise<void> {
-    const task = this.#resumeInner(record, signal).finally(() => {
+  hasDeferredSourceUpgrade(): boolean {
+    return this.#deferredSourceUpgradePending;
+  }
+
+  applyDeferredSourceUpgrade(): Promise<void> {
+    return executeDeferredSourceUpgrade({
+      suspendRecovery: (reason) => this.suspendRecovery(reason),
+      readRecord: () => this.#readRecord(),
+      hasSourceUpdate: (rec) => this.#sourceUpdate(rec),
+      getPhase: () => this.#phase,
+      setPending: (pending) => {
+        this.#deferredSourceUpgradePending = pending;
+      },
+      runResume: (rec) =>
+        this.#resume(rec, this.#abort.signal, {
+          allowDeferSourceUpdate: false,
+          rethrowOnError: true,
+        }),
+    });
+  }
+
+  #resume(
+    record: LocalRecord,
+    signal: AbortSignal,
+    options?: {
+      readonly allowDeferSourceUpdate?: boolean;
+      readonly rethrowOnError?: boolean;
+    },
+  ): Promise<void> {
+    const task = this.#resumeInner(record, signal, options).finally(() => {
       if (this.#activeResume === task) this.#activeResume = undefined;
     });
     this.#activeResume = task;
     return task;
   }
 
-  async #resumeInner(record: LocalRecord, signal: AbortSignal): Promise<void> {
+  async #resumeInner(
+    record: LocalRecord,
+    signal: AbortSignal,
+    options?: {
+      readonly allowDeferSourceUpdate?: boolean;
+      readonly rethrowOnError?: boolean;
+    },
+  ): Promise<void> {
     const retryingFromFailed = this.#phase === "failed";
     this.#cancelBackgroundReconcile();
     let currentRecord = record;
@@ -6257,6 +6246,29 @@ export class LocalServerModule implements Module {
       let repoValid: boolean | undefined;
       let keysAlreadyAdopted = false;
       if (update) {
+        if (
+          await tryDeferSourceUpdateOnActiveWork({
+            allowDeferSourceUpdate: options?.allowDeferSourceUpdate,
+            waitForActiveDetachedWork: this.#options.waitForActiveDetachedWork,
+            onDeferredSourceUpgrade: this.#options.onDeferredSourceUpgrade,
+            origin: currentRecord.origin,
+            home: currentRecord.home,
+            recordVersion: currentRecord.version,
+            targetVersion: this.#options.version,
+            startedAt,
+            signal,
+            ctx: this.#ctx,
+            isReachable: (origin) => this.#reachable(origin),
+            onDeferredReady: async (origin, home) => {
+              this.#deferredSourceUpgradePending = true;
+              this.#ready(origin, origin, "resume_ready");
+              await this.#syncLocalGateway(home, origin, origin);
+              this.#set("ready", "LingerX is running on this computer.");
+            },
+          })
+        ) {
+          return;
+        }
         // The services restart even if they still answer. A same-version
         // bundle refresh shows Starting instead of claiming a new version.
         if (versionChanged) {
@@ -6464,6 +6476,7 @@ export class LocalServerModule implements Module {
       });
       this.#set("failed", message);
       windows?.showStartFailed(message);
+      if (options?.rethrowOnError) throw error;
     } finally {
       this.#releaseBusy();
       this.#resuming = false;
@@ -6947,7 +6960,7 @@ export class LocalServerModule implements Module {
     } else {
       this.#localModelsDegraded = undefined;
     }
-    this.#adoptRuntime(outcome.runtime);
+    await this.#adoptRuntime(outcome.runtime);
     const { source, origin } = outcome.details ?? {};
     return {
       ...(typeof source === "string" ? { source } : {}),
@@ -6968,8 +6981,12 @@ export class LocalServerModule implements Module {
 
   // Every resume reports the runtime and localmodels tool paths, so an
   // install from before the Computer knew one gains it. A change restarts
-  // the Computer once its running tasks end.
-  #adoptRuntime(runtime: InstanceRuntime | undefined): boolean {
+  // the Computer once its running tasks end. When --resume skips staging a
+  // newly pinned kit (installIfMissing: false on BYOK/Subscription), preserve
+  // existing verified LINGER_LOCALMODELS_* paths instead of wiping them so
+  // offline upgrades never lose a working kit and online upgrades avoid an
+  // intermediate disabled daemon boot.
+  async #adoptRuntime(runtime: InstanceRuntime | undefined): Promise<boolean> {
     const ctx = this.#ctx;
     if (
       !ctx ||
@@ -6980,17 +6997,34 @@ export class LocalServerModule implements Module {
       )
     )
       return false;
-    if (
-      isDeepStrictEqual(
-        ctx.config.get().runtimeEnvironment ?? {},
-        runtime.environment,
-      )
-    )
+    const previousEnv = ctx.config.get().runtimeEnvironment ?? {};
+    let nextEnv: Record<string, string> = { ...runtime.environment };
+    const adoptedTool = Boolean(localmodelsToolFromEnvironment(nextEnv));
+    this.#runtimeToolVerifiedByInstaller = adoptedTool;
+    let preservedTool = false;
+    if (!adoptedTool) {
+      const previousTool = localmodelsToolFromEnvironment(previousEnv);
+      if (previousTool && (await isExistingLocalmodelsTool(previousTool))) {
+        nextEnv = {
+          ...nextEnv,
+          ...localmodelsToolEnvironment(previousTool),
+        };
+        preservedTool = true;
+      }
+    }
+    if (isDeepStrictEqual(previousEnv, nextEnv)) {
+      if (preservedTool) {
+        ctx.log.info("local_server.runtime_tool_preserved", {
+          module_dir: nextEnv.LINGER_LOCALMODELS_MODULE_DIR,
+        });
+      }
       return false;
-    ctx.config.update({ runtimeEnvironment: runtime.environment });
+    }
+    ctx.config.update({ runtimeEnvironment: nextEnv });
     ctx.log.info("local_server.runtime", {
       runtime: runtime.setupChoice,
-      keys: Object.keys(runtime.environment),
+      keys: Object.keys(nextEnv),
+      ...(preservedTool ? { preservedTool: true } : {}),
     });
     ctx.bus.emit("computer.runtime");
     return true;
@@ -7008,12 +7042,25 @@ export class LocalServerModule implements Module {
   // kit during setup and resume so Ready never stalls on the network. Stage the
   // pinned kit asynchronously afterward and hand its paths to ComputerDaemon
   // when idle so local models, speech, TTS, and decoupled kit updates still
-  // become available once online.
+  // become available once online. When an older working kit was preserved
+  // across an upgrade, still run so online upgrades stage and switch atomically
+  // to the newly pinned kit.
   #scheduleBackgroundLocalmodelsTool(home: string): void {
     const ctx = this.#ctx;
-    if (!ctx || this.#abort.signal.aborted) return;
-    if (localmodelsToolFromEnvironment(ctx.config.get().runtimeEnvironment))
+    if (
+      !ctx ||
+      this.#abort.signal.aborted ||
+      this.#recoverySuspendCount > 0 ||
+      this.#beforeResumeBlocked
+    ) {
       return;
+    }
+    if (
+      this.#runtimeToolVerifiedByInstaller &&
+      localmodelsToolFromEnvironment(ctx.config.get().runtimeEnvironment)
+    ) {
+      return;
+    }
     const normalizedHome = path.resolve(home);
     if (
       this.#backgroundTool &&
@@ -7033,10 +7080,12 @@ export class LocalServerModule implements Module {
         });
       })
       .finally(() => {
+        this.#activeBackgroundTools.delete(promise);
         if (this.#backgroundTool?.controller === controller) {
           this.#backgroundTool = undefined;
         }
       });
+    this.#activeBackgroundTools.add(promise);
     this.#backgroundTool = { home: normalizedHome, controller, promise };
   }
 
@@ -7044,6 +7093,14 @@ export class LocalServerModule implements Module {
     home: string,
     signal: AbortSignal,
   ): Promise<void> {
+    if (
+      signal.aborted ||
+      this.#recoverySuspendCount > 0 ||
+      this.#beforeResumeBlocked
+    ) {
+      return;
+    }
+    if (configuredDevTool()) return;
     const distributionFile = path.join(
       this.#options.installerDirectory,
       "distribution.json",
@@ -7077,7 +7134,13 @@ export class LocalServerModule implements Module {
     await privateDirectory(baseDirectory);
     if (signal.aborted) return;
     const record = await this.#readRecord();
-    if (signal.aborted) return;
+    if (
+      signal.aborted ||
+      this.#recoverySuspendCount > 0 ||
+      this.#beforeResumeBlocked
+    ) {
+      return;
+    }
     const currentConfig = this.#ctx?.config.get();
     if (
       !this.#ctx ||
@@ -7085,8 +7148,7 @@ export class LocalServerModule implements Module {
       record?.home !== home ||
       currentConfig.serverUrl === undefined ||
       !sameOrigin(currentConfig.serverUrl, record.origin) ||
-      !currentConfig.computerId ||
-      localmodelsToolFromEnvironment(currentConfig.runtimeEnvironment)
+      !currentConfig.computerId
     ) {
       return;
     }
@@ -7099,10 +7161,27 @@ export class LocalServerModule implements Module {
         baseDirectory,
       }),
     };
-    this.#ctx.config.update({ runtimeEnvironment: nextEnvironment });
+    const sameEnvironment = isDeepStrictEqual(
+      currentConfig.runtimeEnvironment ?? {},
+      nextEnvironment,
+    );
+    const repairedInPlace = sameEnvironment && tool.changed === true;
+    this.#runtimeToolVerifiedByInstaller = true;
+    if (sameEnvironment && !repairedInPlace) {
+      return;
+    }
+    const version =
+      effective.active?.manifest.version ?? effective.source.version;
+    if (!sameEnvironment) {
+      this.#ctx.config.update({ runtimeEnvironment: nextEnvironment });
+    }
     this.#ctx.log.info("local_server.background_tool_ready", {
       sha256: effective.source.sha256.slice(0, 12),
       origin: effective.origin,
+      ...(version ? { version } : {}),
+      reason: effective.reason,
+      retiredStale: effective.retiredStale,
+      ...(repairedInPlace ? { repaired: true } : {}),
       ms: Date.now() - startedAt,
     });
     this.#ctx.bus.emit("computer.runtime");
@@ -9526,7 +9605,7 @@ export async function unpackArchive(
     if (file.endsWith(".zst")) {
       if (!shouldVerify) {
         const source = createReadStream(file, { signal });
-        const decompressor = createZstdDecompress();
+        const decompressor = createDesktopZstdDecompress();
         source.on("error", (err) => {
           if (!decompressor.destroyed) decompressor.destroy(err);
         });
@@ -9562,7 +9641,7 @@ export async function unpackArchive(
           callback();
         },
       });
-      const decompressor = createZstdDecompress();
+      const decompressor = createDesktopZstdDecompress();
       source.on("error", (err) => {
         if (!meter.destroyed) meter.destroy(err);
         if (!decompressor.destroyed) decompressor.destroy(err);
@@ -9751,6 +9830,45 @@ function normalizeRequestedAt(
     requestedAt >= 0
     ? Math.trunc(requestedAt)
     : undefined;
+}
+
+const KIT_SHA256_DIR_PATTERN = /^[a-f0-9]{64}$/;
+
+function kitDirForModuleDirectory(moduleDirectory: string): string | undefined {
+  let current = path.resolve(moduleDirectory);
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (KIT_SHA256_DIR_PATTERN.test(path.basename(current))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
+async function isExistingLocalmodelsTool(
+  tool: LocalmodelsComputerTool,
+): Promise<boolean> {
+  const [pyInfo, modInfo] = await Promise.all([
+    stat(tool.python).catch(() => undefined),
+    stat(tool.moduleDirectory).catch(() => undefined),
+  ]);
+  if (!pyInfo?.isFile() || !modInfo?.isDirectory()) return false;
+  const kitDir = kitDirForModuleDirectory(tool.moduleDirectory);
+  if (kitDir) {
+    const manifestInfo = await lstat(path.join(kitDir, "tool.json")).catch(
+      () => undefined,
+    );
+    if (
+      !manifestInfo ||
+      manifestInfo.isSymbolicLink() ||
+      !manifestInfo.isFile()
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {

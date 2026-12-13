@@ -458,17 +458,19 @@ internal fun computeTokenRefreshDelayMs(
  *   `voice.refreshToken`, and tear down Room + AudioManager cleanly on disconnect.
  */
 class LiveKitVoiceMediaController(
-    private val appContext: Context,
+    private val appContext: Context?,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val demoTurnsProvider: () -> List<Pair<String, String>> = { VoiceLiveState.DEFAULT_DEMO_CAPTION_TURNS },
     private val hasMicPermission: () -> Boolean = {
-        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+        val ctx = appContext
+        ctx != null && ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
     },
     private val tokenRefresher: suspend (sessionId: String) -> VoiceConnectionCredentialDto? = { sessionId ->
         dispatchRefreshVoiceToken(sessionId)
     },
     private val tlsFingerprintProvider: () -> String? = { null },
+    private val isVoicePackReady: () -> Boolean = { true },
     private val onRemoteEndCall: () -> Unit = {},
 ) : VoiceMediaController {
 
@@ -764,6 +766,11 @@ class LiveKitVoiceMediaController(
         cancelRealJobsOnly()
         releaseActiveRoom()
 
+        if (!isVoicePackReady()) {
+            failRealSession(gen, "VOICE_PACK_MISSING", null)
+            return
+        }
+
         usingDemo = false
         captionBuffer = VoiceCaptionBuffer()
         runtimeIdentity = null
@@ -820,9 +827,10 @@ class LiveKitVoiceMediaController(
                 tlsFingerprint = tlsFingerprintProvider(),
             )
             val room = try {
+                val ctx = appContext ?: error("Android application context is required for LiveKit")
                 withContext(Dispatchers.Main) {
                     LiveKit.create(
-                        appContext = appContext,
+                        appContext = ctx,
                         options = RoomOptions(
                             adaptiveStream = false,
                             dynacast = false,
@@ -842,7 +850,9 @@ class LiveKitVoiceMediaController(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                failRealSession(gen, "LIVEKIT_CONNECT_FAILED", err.message)
+                val isMissingNative = err is UnsatisfiedLinkError || err.cause is UnsatisfiedLinkError
+                val errCode = if (isMissingNative) "VOICE_PACK_MISSING" else "LIVEKIT_CONNECT_FAILED"
+                failRealSession(gen, errCode, err.message)
                 return
             }
 
@@ -1389,7 +1399,7 @@ class LiveKitVoiceMediaController(
 
     private fun captureAudioManagerState() {
         if (savedAudioMode != null) return
-        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         savedAudioMode = runCatching { audioManager.mode }.getOrNull()
         @Suppress("DEPRECATION")
         savedSpeakerphoneOn = runCatching { audioManager.isSpeakerphoneOn }.getOrNull()
@@ -1413,7 +1423,7 @@ class LiveKitVoiceMediaController(
             }
         }
 
-        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val devices = audioManager.availableCommunicationDevices
@@ -1440,7 +1450,7 @@ class LiveKitVoiceMediaController(
         val speaker = savedSpeakerphoneOn
         savedAudioMode = null
         savedSpeakerphoneOn = null
-        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()

@@ -24,7 +24,10 @@ export interface BundledPi {
 
 export interface ResolveBundledPiOptions {
   readonly scriptPath?: string;
+  readonly computerToolsDir?: string;
+  readonly toolsNodePath?: string;
   readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<NodeJS.ProcessEnv>;
 }
 
 export interface WithBundledPiPathOptions {
@@ -134,7 +137,21 @@ export function semverAtLeast(
   return compareSemver(extracted, baseline) >= 0;
 }
 
-async function candidateToolsRoots(scriptPath?: string): Promise<string[]> {
+async function candidateToolsRoots(
+  options: ResolveBundledPiOptions,
+): Promise<string[]> {
+  const roots: string[] = [];
+  const addRoot = (candidate: string | undefined) => {
+    const trimmed = candidate?.trim();
+    if (!trimmed || !path.isAbsolute(trimmed)) return;
+    const resolved = path.resolve(trimmed);
+    if (!roots.includes(resolved)) roots.push(resolved);
+  };
+  addRoot(options.computerToolsDir);
+  if (!options.scriptPath) {
+    const env = options.env ?? process.env;
+    addRoot(env.LINGER_COMPUTER_TOOLS_DIR);
+  }
   const scriptDirs: string[] = [];
   const addDir = async (file: string) => {
     const resolvedDir = path.dirname(path.resolve(file));
@@ -145,8 +162,8 @@ async function candidateToolsRoots(scriptPath?: string): Promise<string[]> {
       if (!scriptDirs.includes(realDir)) scriptDirs.push(realDir);
     }
   };
-  if (scriptPath) {
-    await addDir(scriptPath);
+  if (options.scriptPath) {
+    await addDir(options.scriptPath);
   } else {
     await addDir(fileURLToPath(import.meta.url));
     const entry = process.argv[1];
@@ -154,7 +171,6 @@ async function candidateToolsRoots(scriptPath?: string): Promise<string[]> {
       await addDir(entry);
     }
   }
-  const roots: string[] = [];
   for (const dir of scriptDirs) {
     for (const candidate of [
       path.resolve(dir, "../../../cli/computer-tools"),
@@ -205,6 +221,7 @@ interface ComputerToolsManifest {
 async function validateBundledPiRoot(
   root: string,
   platform: NodeJS.Platform,
+  toolsNodePath?: string,
 ): Promise<BundledPi | undefined> {
   const realRoot = await realpath(root).catch(() => undefined);
   if (!realRoot) return undefined;
@@ -248,11 +265,40 @@ async function validateBundledPiRoot(
   );
   if (!(await isRegularNonSymlinkFile(cliEntry))) return undefined;
   const nodeName = platform === "win32" ? "node.exe" : "node";
-  const nodeCandidates = [
+  const nodeCandidates: string[] = [];
+  const trimmedToolsNode = toolsNodePath?.trim();
+  if (trimmedToolsNode && path.isAbsolute(trimmedToolsNode)) {
+    nodeCandidates.push(path.resolve(trimmedToolsNode));
+  }
+  nodeCandidates.push(
     path.resolve(root, "../../runtime/bin", nodeName),
     path.resolve(realRoot, "../../runtime/bin", nodeName),
     path.resolve(realRoot, "../runtime/bin", nodeName),
-  ];
+  );
+  // Support staged `<home>/store/runtime/computer-tools/<hash>` layouts that
+  // resolve Node from `<home>/desktop/node` or `<home>/store/runtime/node`.
+  const parentName = path.basename(path.dirname(realRoot));
+  const grandParent = path.dirname(path.dirname(realRoot));
+  const greatGrandParent = path.dirname(grandParent);
+  if (
+    parentName === "computer-tools" &&
+    path.basename(grandParent) === "runtime" &&
+    path.basename(greatGrandParent) === "store"
+  ) {
+    const stagedHome = path.dirname(greatGrandParent);
+    for (const sub of [
+      path.join(stagedHome, "desktop", "node"),
+      path.join(stagedHome, "store", "runtime", "node"),
+    ]) {
+      const entries = await readdir(sub).catch(() => []);
+      for (const name of entries) {
+        nodeCandidates.push(
+          path.join(sub, name, "bin", nodeName),
+          path.join(sub, name, nodeName),
+        );
+      }
+    }
+  }
   let hasNode = false;
   for (const candidate of nodeCandidates) {
     if (await isExistingFile(candidate)) {
@@ -276,8 +322,12 @@ export async function resolveBundledPi(
   options: ResolveBundledPiOptions = {},
 ): Promise<BundledPi | undefined> {
   const platform = options.platform ?? process.platform;
-  for (const root of await candidateToolsRoots(options.scriptPath)) {
-    const resolved = await validateBundledPiRoot(root, platform);
+  const env = options.env ?? process.env;
+  const toolsNodePath =
+    options.toolsNodePath ??
+    (options.scriptPath ? undefined : env.LINGER_TOOLS_NODE_PATH);
+  for (const root of await candidateToolsRoots(options)) {
+    const resolved = await validateBundledPiRoot(root, platform, toolsNodePath);
     if (resolved) return resolved;
   }
   return undefined;

@@ -371,7 +371,7 @@ describe("QuickCreateLocalAgentDialog with templates", () => {
     });
   });
 
-  it("opens directly in .linger-agent.zip import mode and exposes package import when templates are empty", async () => {
+  it("links discreetly to Settings › Data & Migration import without exposing noisy header buttons", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/agent-templates", () => ({
       items: [],
@@ -412,13 +412,13 @@ describe("QuickCreateLocalAgentDialog with templates", () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    const onClose = vi.fn();
     render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
           <MemoryRouter>
             <QuickCreateLocalAgentDialog
-              initialPackageMode="import"
-              onClose={vi.fn()}
+              onClose={onClose}
               tenantId="tenant-northstar"
             />
           </MemoryRouter>
@@ -426,28 +426,21 @@ describe("QuickCreateLocalAgentDialog with templates", () => {
       </QueryClientProvider>,
     );
 
-    expect(
-      await screen.findByTestId("agent-package-import-panel"),
-    ).toBeVisible();
-    await waitFor(() => {
-      expect(
-        screen.getByText(
-          "Confirmed import uses your selected Computer, Runtime, and Model.",
-        ),
-      ).toBeVisible();
-    });
+    const importLink = await screen.findByTestId(
+      "quick-create-import-agent-link",
+    );
+    expect(importLink).toBeVisible();
+    expect(importLink).toHaveTextContent(
+      "Or import an existing Agent from file…",
+    );
+    expect(importLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/data?tab=import",
+    );
+    expect(screen.queryByText(/\.linger-agent\.zip/i)).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Back to templates" }));
-
-    const quickImportBtn = await screen.findByRole("button", {
-      name: "Import Package (.linger-agent.zip)",
-    });
-    expect(quickImportBtn).toBeVisible();
-    fireEvent.click(quickImportBtn);
-
-    expect(
-      await screen.findByTestId("agent-package-import-panel"),
-    ).toBeVisible();
+    fireEvent.click(importLink);
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it("shows localized deployFromTemplate CTA in zh-CN when a template is selected", async () => {

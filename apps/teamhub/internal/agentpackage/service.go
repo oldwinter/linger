@@ -1,15 +1,12 @@
 package agentpackage
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"slices"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,72 +18,178 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
-	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-// ExportOptions controls which optional sections are collected during export.
+var (
+	avatarDataURLPrefixPattern = regexp.MustCompile(`^data:(image/(?:jpeg|png|webp));base64,`)
+	hex64Pattern               = regexp.MustCompile(`^[a-f0-9]{64}$`)
+)
+
+// ExportOptions controls which optional sections and protections apply during single-Agent export.
 type ExportOptions struct {
 	IncludeMemory     bool
 	IncludeSkills     bool
 	IncludeSchedules  bool
+	IncludeLookAround bool
 	IncludeMCPServers bool
 	Tagline           string
 	DemoPrompts       []string
+	RedactSecrets     bool
+	Passphrase        string
 }
 
 // DefaultExportOptions returns export defaults (all portable sections included,
-// with schedules forced disabled and all secrets/stdio/webhooks stripped).
+// with high-risk items forced disabled and all secrets stripped or blocked).
 func DefaultExportOptions() ExportOptions {
 	return ExportOptions{
 		IncludeMemory:     true,
 		IncludeSkills:     true,
 		IncludeSchedules:  true,
+		IncludeLookAround: true,
 		IncludeMCPServers: true,
 	}
 }
 
-// ImportOptions controls dry-run preview and confirmed General Agent import.
-type ImportOptions struct {
-	DryRun               bool
-	NameOverride         string
-	ComputerID           string
-	WorkspaceGrantID     string
-	RuntimeType          string
-	Model                string
-	ReasoningEffort      string
-	VisibilityScope      string
-	ImportMemory         bool
-	ImportMCPServers     bool
-	FallbackAgentActorID string
+// BundleExportOptions controls multi-Agent and workspace-module full-machine migration exports.
+type BundleExportOptions struct {
+	AgentIDs               []string
+	IncludeAllAgents       bool
+	IncludeMemory          bool
+	IncludeSkills          bool
+	IncludeSchedules       bool
+	IncludeLookAround      bool
+	IncludeMCPServers      bool
+	IncludePersonalProfile bool
+	IncludeMyRules         bool
+	IncludeAccountSettings bool
+	ClientPreferences      map[string]any
+	RedactSecrets          bool
+	Passphrase             string
 }
 
-// ImportedAgentSummary reports the created General Agent and imported asset counts.
+// DefaultBundleExportOptions returns full-machine bundle export defaults.
+func DefaultBundleExportOptions() BundleExportOptions {
+	return BundleExportOptions{
+		IncludeAllAgents:       true,
+		IncludeMemory:          true,
+		IncludeSkills:          true,
+		IncludeSchedules:       true,
+		IncludeLookAround:      true,
+		IncludeMCPServers:      true,
+		IncludePersonalProfile: false,
+		IncludeMyRules:         false,
+		IncludeAccountSettings: false,
+	}
+}
+
+// ImportAgentOverride customizes conflict policy, naming, or target placement for one Agent inside a bundle.
+type ImportAgentOverride struct {
+	Slug             string `json:"slug"`
+	Include          *bool  `json:"include,omitempty"`
+	Name             string `json:"name,omitempty"`
+	ConflictPolicy   string `json:"conflict_policy,omitempty"`
+	ComputerID       string `json:"computer_id,omitempty"`
+	WorkspaceGrantID string `json:"workspace_grant_id,omitempty"`
+	RuntimeType      string `json:"runtime_type,omitempty"`
+	Model            string `json:"model,omitempty"`
+	ReasoningEffort  string `json:"reasoning_effort,omitempty"`
+	VisibilityScope  string `json:"visibility_scope,omitempty"`
+}
+
+// ImportOptions controls dry-run preview and confirmed single-Agent or bundle import.
+type ImportOptions struct {
+	DryRun                bool
+	Passphrase            string
+	NameOverride          string
+	ComputerID            string
+	WorkspaceGrantID      string
+	RuntimeType           string
+	Model                 string
+	ReasoningEffort       string
+	VisibilityScope       string
+	ConflictPolicy        string
+	WorkspaceMergePolicy  string
+	ImportMemory          bool
+	ImportSkills          bool
+	ImportSchedules       bool
+	ImportLookAround      bool
+	ImportMCPServers      bool
+	ImportPersonalProfile bool
+	ImportMyRules         bool
+	ImportAccountSettings bool
+	AgentOverrides        []ImportAgentOverride
+	FallbackAgentActorID  string
+}
+
+// DefaultImportOptions returns safe import defaults matching v1/v2 expectations.
+func DefaultImportOptions() ImportOptions {
+	return ImportOptions{
+		ConflictPolicy:        ConflictPolicyRename,
+		WorkspaceMergePolicy:  WorkspaceMergeMerge,
+		ImportMemory:          true,
+		ImportSkills:          true,
+		ImportSchedules:       true,
+		ImportLookAround:      true,
+		ImportMCPServers:      true,
+		ImportPersonalProfile: true,
+		ImportMyRules:         true,
+		ImportAccountSettings: true,
+	}
+}
+
+// ImportedAgentSummary reports one created, merged, overwritten, or skipped Agent and its asset counts.
 type ImportedAgentSummary struct {
 	ActorID            string
 	Name               string
 	Description        string
+	AgentType          string
+	Action             string // "created" | "merged" | "overwritten" | "skipped"
 	AvatarKey          string
+	HasAvatarImage     bool
 	DirectRoomID       string
 	MemoryImported     bool
 	SkillsImported     int
+	SkillsReused       int
 	SchedulesImported  int
+	LookAroundImported bool
 	MCPServersImported int
 }
 
-// ImportOutcome returns the validation result, plan, and optional created Agent.
-type ImportOutcome struct {
-	DryRun        bool
-	Parsed        ParsedPackage
-	ImportedAgent *ImportedAgentSummary
+// ImportAgentOutcome describes the dry-run preview and/or confirmed result for one Agent in an upload.
+type ImportAgentOutcome struct {
+	Slug                    string
+	AgentType               string
+	ConflictDetected        bool
+	ExistingActorID         string
+	ExistingAgentName       string
+	EffectiveConflictPolicy string
+	RuntimeResolution       RuntimeResolution
+	Parsed                  ParsedPackage
+	ImportedAgent           *ImportedAgentSummary
 }
 
-// Service coordinates Agent package export and import against TeamHub's existing
-// storage tables and domain services without adding SQL migrations.
+// ImportOutcome returns the complete validation result, per-Agent outcomes,
+// workspace module summary/result, candidate computers, and Post-import Checklist.
+type ImportOutcome struct {
+	DryRun              bool
+	Encrypted           bool
+	PackageKind         string
+	SchemaVersion       string
+	Parsed              ParsedPackage
+	ImportedAgent       *ImportedAgentSummary
+	Agents              []ImportAgentOutcome
+	AvailableComputers  []TargetComputerSummary
+	WorkspacePreview    *WorkspacePreviewSummary
+	WorkspaceImport     *WorkspaceImportResult
+	PostImportChecklist []PostImportChecklistItem
+	Redactions          []RedactionItem
+}
+
+// Service coordinates Agent package and full-machine bundle export/import
+// against TeamHub's existing storage tables and domain services with zero SQL migrations.
 type Service struct {
 	pool              *pgxpool.Pool
 	artifacts         artifactstore.ObjectStore
@@ -121,9 +224,8 @@ func NewService(
 	}
 }
 
-// ExportForSponsor exports one Sponsor-owned active Agent as a secret-scanned
-// .linger-agent.zip archive. If any secret is found, ExportResult.Blocked is
-// true and Archive is nil.
+// ExportForSponsor exports one Sponsor-owned active Agent as a v2.0 archive
+// (or Argon2id + AES-256-GCM encrypted backup when opts.Passphrase is set).
 func (s *Service) ExportForSponsor(
 	ctx context.Context,
 	accountID, tenantID, agentActorID string,
@@ -141,23 +243,25 @@ func (s *Service) ExportForSponsor(
 		return ExportResult{}, err
 	}
 
-	registration, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
-		ActorID:  agentActorID,
-		TenantID: tenantID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) || registration.Status != "active" {
-		return ExportResult{}, ErrNotFound
-	}
+	source, err := s.loadExportSourceForAgent(ctx, queries, caller.ID, tenantID, agentActorID, opts)
 	if err != nil {
 		return ExportResult{}, err
 	}
-	if registration.CreatedByActorID != caller.ID {
-		return ExportResult{}, ErrForbidden
-	}
+	return BuildArchive(source)
+}
 
-	actor, err := queries.GetActor(ctx, store.GetActorParams{
-		ID:       agentActorID,
-		TenantID: tenantID,
+// ExportBundleForSponsor exports multiple (or all) Sponsor-owned active Agents
+// (including Another Me) plus optional L1 Personal Profile/User Memory, My Rules,
+// Account/Workspace Settings, and Tenant-shared MCP descriptors.
+func (s *Service) ExportBundleForSponsor(
+	ctx context.Context,
+	accountID, tenantID string,
+	opts BundleExportOptions,
+) (ExportResult, error) {
+	queries := store.New(s.pool)
+	caller, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
+		TenantID:  tenantID,
+		AccountID: pgtype.Text{String: accountID, Valid: true},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExportResult{}, ErrNotFound
@@ -166,109 +270,81 @@ func (s *Service) ExportForSponsor(
 		return ExportResult{}, err
 	}
 
-	source := ExportSource{
-		ExportedAt:        time.Now().UTC().Truncate(time.Second),
-		Name:              actor.DisplayName,
-		Description:       registration.Description,
-		Tagline:           opts.Tagline,
-		DemoPrompts:       opts.DemoPrompts,
-		AvatarKey:         registration.AvatarKey.String,
-		SoulMarkdown:      registration.Instructions,
+	targetAgentIDs := sortedUniqueStrings(opts.AgentIDs)
+	if opts.IncludeAllAgents || (len(targetAgentIDs) == 0 && !opts.IncludePersonalProfile && !opts.IncludeMyRules && !opts.IncludeAccountSettings) {
+		ids, err := s.listSponsorOwnedAgentIDs(ctx, tenantID, caller.ID)
+		if err != nil {
+			return ExportResult{}, err
+		}
+		targetAgentIDs = ids
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	agentOpts := ExportOptions{
 		IncludeMemory:     opts.IncludeMemory,
 		IncludeSkills:     opts.IncludeSkills,
 		IncludeSchedules:  opts.IncludeSchedules,
+		IncludeLookAround: opts.IncludeLookAround,
 		IncludeMCPServers: opts.IncludeMCPServers,
 	}
-	if registration.LocalRuntimeType.Valid || registration.RuntimeModel != "" {
-		source.SuggestedRuntime = &ManifestSuggestedRuntime{
-			RuntimeType:     registration.LocalRuntimeType.String,
-			Model:           registration.RuntimeModel,
-			ReasoningEffort: registration.RuntimeReasoningEffort.String,
+
+	agentSources := make([]ExportSource, 0, len(targetAgentIDs))
+	for _, agentID := range targetAgentIDs {
+		src, err := s.loadExportSourceForAgent(ctx, queries, caller.ID, tenantID, agentID, agentOpts)
+		if err != nil {
+			return ExportResult{}, err
 		}
+		src.ExportedAt = now
+		agentSources = append(agentSources, src)
 	}
 
-	// Curated memory from agent_runtime_state (optional).
-	if opts.IncludeMemory && s.agentRuntimeState != nil {
-		memState, memErr := s.agentRuntimeState.GetTenantAgentMemory(ctx, accountID, tenantID, agentActorID)
-		if memErr == nil {
-			source.MemoryMarkdown = memState.Memory
-		} else if !errors.Is(memErr, agentruntimestate.ErrNotFound) {
-			return ExportResult{}, memErr
+	bundleSrc := BundleExportSource{
+		ExportedAt:    now,
+		Agents:        agentSources,
+		RedactSecrets: opts.RedactSecrets,
+		Passphrase:    opts.Passphrase,
+	}
+
+	if opts.IncludeMCPServers {
+		sharedMCPs, err := s.loadTenantSharedRawMCPServers(ctx, tenantID)
+		if err != nil {
+			return ExportResult{}, err
 		}
+		bundleSrc.SharedMCPs = sharedMCPs
 	}
 
-	// Explicitly bound Skills from agent_skill_bindings + sealed artifacts.
-	if opts.IncludeSkills {
-		skills, skillErr := s.loadBoundSkills(ctx, queries, tenantID, agentActorID)
-		if skillErr != nil {
-			return ExportResult{}, skillErr
+	if opts.IncludePersonalProfile {
+		pp, err := s.loadWorkspacePersonalProfile(ctx, tenantID, caller.ID)
+		if err != nil {
+			return ExportResult{}, err
 		}
-		source.Skills = skills
+		bundleSrc.PersonalProfile = pp
 	}
 
-	// Schedules from room_reminders (all forced enabled=false by BuildArchive).
-	if opts.IncludeSchedules {
-		schedules, schedErr := s.loadAgentSchedules(ctx, tenantID, agentActorID)
-		if schedErr != nil {
-			return ExportResult{}, schedErr
+	if opts.IncludeMyRules {
+		mr, err := s.loadWorkspaceMyRules(ctx, queries, tenantID, caller.ID)
+		if err != nil {
+			return ExportResult{}, err
 		}
-		source.Schedules = schedules
+		bundleSrc.MyRules = mr
 	}
 
-	// Redacted Per-Agent MCP servers (never reads plaintext secrets).
-	if opts.IncludeMCPServers && s.mcpServers != nil {
-		mcpList, mcpErr := s.mcpServers.ListAgentServers(ctx, accountID, tenantID, agentActorID)
-		if mcpErr == nil {
-			rawMCPs := make([]RawMCPServer, 0, len(mcpList.Servers))
-			for _, srv := range mcpList.Servers {
-				rawURL := ""
-				if srv.Url != nil {
-					rawURL = *srv.Url
-				}
-				hasSecretHeaders := srv.AuthConfigured
-				hasSecretEnv := false
-				for _, prev := range srv.SecretPreviews {
-					if prev.Kind == "env" {
-						hasSecretEnv = true
-					}
-					if prev.Kind == "header" {
-						hasSecretHeaders = true
-					}
-				}
-				rawMCPs = append(rawMCPs, RawMCPServer{
-					Name:             srv.Name,
-					Transport:        string(srv.Transport),
-					URL:              rawURL,
-					HasSecretHeaders: hasSecretHeaders,
-					HasSecretEnv:     hasSecretEnv,
-				})
-			}
-			source.MCPServers = rawMCPs
-		} else if !errors.Is(mcpErr, mcpserver.ErrNotFound) {
-			return ExportResult{}, mcpErr
+	if opts.IncludeAccountSettings || len(opts.ClientPreferences) > 0 {
+		as, err := s.loadWorkspaceAccountSettings(ctx, queries, accountID, tenantID, caller.ID, opts.ClientPreferences)
+		if err != nil {
+			return ExportResult{}, err
 		}
+		bundleSrc.AccountSettings = as
 	}
 
-	// Collect stripped webhook names and OAuth connector slugs without reading secrets.
-	webhooks, err := s.loadAgentWebhookNames(ctx, tenantID, agentActorID)
-	if err != nil {
-		return ExportResult{}, err
-	}
-	source.StrippedWebhooks = webhooks
-
-	connectors, err := s.loadAgentConnectorKeys(ctx, tenantID, agentActorID)
-	if err != nil {
-		return ExportResult{}, err
-	}
-	source.StrippedOAuthConnectors = connectors
-	source.RequiredConnectors = connectors
-
-	return BuildArchive(source)
+	return BuildBundleArchive(bundleSrc)
 }
 
-// ImportForSponsor validates a .linger-agent.zip archive and either returns a
-// structured dry-run preview plan or creates a new General Agent with schedules
-// disabled by default.
+// ImportForSponsor validates a v1.0/v1.1/v2.0 single-Agent archive, v2.0
+// multi-Agent bundle, or encrypted backup envelope and either returns a rich
+// dry-run preview (including smart runtime mapping, conflict detection, and
+// candidate computers) or executes confirmed import with Direct Room creation,
+// Another Me merge, memory summary synthesis, skill dedup, and Post-import Checklist.
 func (s *Service) ImportForSponsor(
 	ctx context.Context,
 	accountID, tenantID string,
@@ -287,144 +363,252 @@ func (s *Service) ImportForSponsor(
 		return ImportOutcome{}, err
 	}
 
-	parsed, err := ParseAndValidateArchive(archiveBytes, DefaultLimits())
+	// Normalize default booleans when caller zero-initialized new v2 options
+	// (e.g., existing callers setting only ImportMemory / ImportMCPServers).
+	if opts.ConflictPolicy == "" {
+		opts.ConflictPolicy = ConflictPolicyRename
+	}
+	if !isValidConflictPolicy(opts.ConflictPolicy) {
+		return ImportOutcome{}, fmt.Errorf("%w: invalid conflict_policy %q", ErrInvalidArchive, opts.ConflictPolicy)
+	}
+	if opts.WorkspaceMergePolicy == "" {
+		opts.WorkspaceMergePolicy = WorkspaceMergeMerge
+	}
+	if normalizeWorkspaceMergePolicy(opts.WorkspaceMergePolicy) == "" {
+		return ImportOutcome{}, fmt.Errorf("%w: invalid workspace_merge_policy %q", ErrInvalidArchive, opts.WorkspaceMergePolicy)
+	}
+
+	upload, err := ParseAndValidateUpload(archiveBytes, opts.Passphrase, DefaultBundleLimits())
 	if err != nil {
 		return ImportOutcome{}, err
 	}
-	if parsed.Blocked {
-		return ImportOutcome{DryRun: opts.DryRun, Parsed: parsed}, nil
-	}
-	if opts.DryRun {
-		return ImportOutcome{DryRun: true, Parsed: parsed}, nil
-	}
-
-	runtimeCfg, err := s.resolveImportRuntime(ctx, queries, tenantID, caller.ID, opts)
-	if err != nil {
-		return ImportOutcome{}, err
-	}
-
-	agentName := strings.TrimSpace(opts.NameOverride)
-	if agentName == "" {
-		agentName = parsed.Manifest.Agent.Name
-	} else if !utf8.ValidString(agentName) || utf8.RuneCountInString(agentName) > MaxAgentNameRunes {
-		return ImportOutcome{}, fmt.Errorf("%w: agent name override must be 1 to %d valid UTF-8 characters", ErrInvalidArchive, MaxAgentNameRunes)
-	}
-	description := parsed.Manifest.Agent.Description
-	agentType := httpapi.CreatableAgentTypeGeneral
-	visibility := httpapi.AgentVisibilityScopeSponsor
-	if strings.TrimSpace(opts.VisibilityScope) != "" {
-		parsedScope := httpapi.AgentVisibilityScope(strings.TrimSpace(opts.VisibilityScope))
-		if !parsedScope.Valid() {
-			return ImportOutcome{}, fmt.Errorf("%w: invalid visibility_scope", ErrInvalidArchive)
+	if upload.Blocked {
+		blockedPkg := ParsedPackage{Blocked: true, Encrypted: upload.Encrypted, Findings: upload.Findings}
+		if upload.Single != nil {
+			blockedPkg = *upload.Single
 		}
-		visibility = parsedScope
+		return ImportOutcome{
+			DryRun:      opts.DryRun,
+			Encrypted:   upload.Encrypted,
+			PackageKind: upload.PackageKind,
+			Parsed:      blockedPkg,
+		}, nil
 	}
 
-	createReq := httpapi.TenantAgentCreateRequest{
-		Name:            agentName,
-		Description:     &description,
-		Instructions:    parsed.SoulMarkdown,
-		AgentType:       &agentType,
-		VisibilityScope: &visibility,
-		Runtime:         runtimeCfg,
-	}
-	if parsed.Manifest.Agent.AvatarKey != "" && agentregistry.ValidAgentAvatarKey(parsed.Manifest.Agent.AvatarKey) {
-		avatarKey := parsed.Manifest.Agent.AvatarKey
-		createReq.AvatarKey = &avatarKey
-	}
-
-	regResult, err := s.agents.ExecuteTenantAgentRegistration(ctx, accountID, tenantID, createReq, "")
+	computers, err := s.listTargetComputers(ctx, tenantID, caller.ID)
 	if err != nil {
 		return ImportOutcome{}, err
 	}
-	var created httpapi.TenantAgent
-	if err := json.Unmarshal(regResult.Body, &created); err != nil {
-		return ImportOutcome{}, fmt.Errorf("decode created agent: %w", err)
+	existingAgents, err := s.listSponsorExistingAgents(ctx, tenantID, caller.ID)
+	if err != nil {
+		return ImportOutcome{}, err
 	}
 
-	summary := &ImportedAgentSummary{
-		ActorID:     created.Actor.Id,
-		Name:        created.Actor.DisplayName,
-		Description: created.Description,
-	}
-	if created.AvatarKey != nil {
-		summary.AvatarKey = *created.AvatarKey
+	overridesBySlug := make(map[string]ImportAgentOverride, len(opts.AgentOverrides))
+	for _, ov := range opts.AgentOverrides {
+		if slug := strings.TrimSpace(ov.Slug); slug != "" {
+			overridesBySlug[slug] = ov
+		}
 	}
 
-	// 1. Seed curated memory if requested and present.
-	if opts.ImportMemory && s.agentRuntimeState != nil {
-		combinedMemory := composeImportedMemory(parsed.MemoryMarkdown, parsed.MemoryFiles)
-		if combinedMemory != "" {
-			if err := s.seedImportedMemory(ctx, accountID, tenantID, created.Actor.Id, combinedMemory); err != nil {
-				parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Memory import skipped: %v", err))
+	var packages []ParsedPackage
+	var bundle *ParsedBundle
+	schemaVersion := SchemaVersionV2
+	var redactions []RedactionItem
+	if upload.Single != nil {
+		packages = []ParsedPackage{*upload.Single}
+		schemaVersion = upload.Single.Manifest.SchemaVersion
+		redactions = upload.Single.Manifest.Redactions
+	} else if upload.Bundle != nil {
+		bundle = upload.Bundle
+		packages = bundle.Agents
+		schemaVersion = bundle.Manifest.SchemaVersion
+		redactions = bundle.Manifest.Redactions
+	}
+
+	outcome := ImportOutcome{
+		DryRun:              opts.DryRun,
+		Encrypted:           upload.Encrypted,
+		PackageKind:         upload.PackageKind,
+		SchemaVersion:       schemaVersion,
+		AvailableComputers:  projectTargetComputers(computers),
+		WorkspacePreview:    buildWorkspacePreviewSummary(bundle),
+		Agents:              make([]ImportAgentOutcome, 0, len(packages)),
+		PostImportChecklist: make([]PostImportChecklistItem, 0),
+		Redactions:          redactions,
+	}
+
+	// Build per-Agent resolution plans first (used for both dry-run and confirmed import).
+	notifiedManagementIDs := make([]string, 0, len(packages))
+	usedNames := make(map[string]bool, len(existingAgents))
+	for _, ea := range existingAgents {
+		usedNames[strings.ToLower(strings.TrimSpace(ea.displayName))] = true
+	}
+
+	for idx, pkg := range packages {
+		ov, hasOv := overridesBySlug[pkg.Slug]
+		if hasOv && ov.Include != nil && !*ov.Include {
+			continue
+		}
+		targetName := strings.TrimSpace(ov.Name)
+		if targetName == "" && len(packages) == 1 && strings.TrimSpace(opts.NameOverride) != "" {
+			targetName = strings.TrimSpace(opts.NameOverride)
+		}
+		if targetName == "" {
+			targetName = pkg.Manifest.Agent.Name
+		}
+		if !utf8.ValidString(targetName) || utf8.RuneCountInString(targetName) > MaxAgentNameRunes {
+			return ImportOutcome{}, fmt.Errorf("%w: agent name override must be 1 to %d valid UTF-8 characters", ErrInvalidArchive, MaxAgentNameRunes)
+		}
+
+		effPolicy := strings.TrimSpace(ov.ConflictPolicy)
+		if effPolicy == "" {
+			if pkg.Manifest.Agent.AgentType == "anotherme" {
+				effPolicy = ConflictPolicyMergeIntoAnotherMe
 			} else {
-				summary.MemoryImported = true
+				effPolicy = opts.ConflictPolicy
 			}
 		}
-	}
+		if !isValidConflictPolicy(effPolicy) {
+			return ImportOutcome{}, fmt.Errorf("%w: invalid conflict_policy %q for agent %q", ErrInvalidArchive, effPolicy, pkg.Slug)
+		}
 
-	// 2. Upload and bind packaged Skills (best-effort; conflicts reported in warnings).
-	for _, sk := range parsed.Skills {
-		skillZip, zipErr := packSkillEntryZIP(sk)
-		if zipErr != nil {
-			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Skill %q skipped: %v", sk.Name, zipErr))
+		conflictDetected, existingMatch := detectAgentConflict(existingAgents, pkg.Manifest.Agent.AgentType, targetName)
+
+		compOverride := nonEmptyOrDefault(ov.ComputerID, opts.ComputerID)
+		grantOverride := nonEmptyOrDefault(ov.WorkspaceGrantID, opts.WorkspaceGrantID)
+		rtOverride := nonEmptyOrDefault(ov.RuntimeType, opts.RuntimeType)
+		modelOverride := nonEmptyOrDefault(ov.Model, opts.Model)
+		effortOverride := nonEmptyOrDefault(ov.ReasoningEffort, opts.ReasoningEffort)
+
+		runtimeCfg, runtimeRes, rtErr := s.resolveImportRuntimePlan(
+			ctx, queries, tenantID, caller.ID,
+			pkg.Manifest.Agent.SuggestedRuntime,
+			compOverride, grantOverride, rtOverride, modelOverride, effortOverride,
+			opts.FallbackAgentActorID, computers,
+		)
+
+		agentOut := ImportAgentOutcome{
+			Slug:                    pkg.Slug,
+			AgentType:               pkg.Manifest.Agent.AgentType,
+			ConflictDetected:        conflictDetected,
+			EffectiveConflictPolicy: effPolicy,
+			RuntimeResolution:       runtimeRes,
+			Parsed:                  pkg,
+		}
+		if conflictDetected {
+			agentOut.ExistingActorID = existingMatch.actorID
+			agentOut.ExistingAgentName = existingMatch.displayName
+		}
+
+		if opts.DryRun {
+			checklist := buildAgentPostImportChecklist(pkg, existingMatch.actorID, targetName, runtimeRes)
+			outcome.PostImportChecklist = append(outcome.PostImportChecklist, checklist...)
+			outcome.Agents = append(outcome.Agents, agentOut)
+			if idx == 0 {
+				outcome.Parsed = pkg
+			}
 			continue
 		}
-		skillPkg, parseErr := skill.ParseUploadedPackage(skillZip, sk.Name+".zip", skill.PackageLimits{
-			MaxFiles:            config.SkillPackageMaxFiles,
-			MaxFileBytes:        config.SkillPackageMaxFileBytes,
-			MaxTotalBytes:       config.SkillPackageMaxTotalBytes,
-			MaxCompressionRatio: 200,
+
+		// Confirmed import execution for this Agent.
+		if conflictDetected && effPolicy == ConflictPolicySkip {
+			directRoomID := ""
+			if s.collaboration != nil {
+				if dr, drErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, existingMatch.actorID); drErr == nil {
+					directRoomID = dr.Room.Id
+				}
+			}
+			agentOut.ImportedAgent = &ImportedAgentSummary{
+				ActorID:      existingMatch.actorID,
+				Name:         existingMatch.displayName,
+				Description:  existingMatch.description,
+				AgentType:    existingMatch.agentType,
+				Action:       "skipped",
+				AvatarKey:    existingMatch.avatarKey,
+				DirectRoomID: directRoomID,
+			}
+			outcome.Agents = append(outcome.Agents, agentOut)
+			if idx == 0 {
+				outcome.Parsed = agentOut.Parsed
+				outcome.ImportedAgent = agentOut.ImportedAgent
+			}
+			continue
+		}
+
+		if rtErr != nil && !(conflictDetected && (effPolicy == ConflictPolicyMergeIntoAnotherMe || effPolicy == ConflictPolicyOverwrite)) {
+			return ImportOutcome{}, rtErr
+		}
+
+		visibilityOverride := nonEmptyOrDefault(ov.VisibilityScope, opts.VisibilityScope)
+		impSummary, mgmtID, updatedPkg, impErr := s.importSingleAgentConfirmed(
+			ctx, queries, accountID, tenantID, caller.ID,
+			pkg, targetName, effPolicy, conflictDetected, existingMatch,
+			runtimeCfg, runtimeRes, visibilityOverride, opts, usedNames,
+		)
+		if impErr != nil {
+			return ImportOutcome{}, impErr
+		}
+		agentOut.Parsed = updatedPkg
+		agentOut.ImportedAgent = impSummary
+		if mgmtID != "" {
+			notifiedManagementIDs = append(notifiedManagementIDs, mgmtID)
+		}
+		usedNames[strings.ToLower(strings.TrimSpace(impSummary.Name))] = true
+		existingAgents = append(existingAgents, existingSponsorAgent{
+			actorID:           impSummary.ActorID,
+			agentManagementID: mgmtID,
+			displayName:       impSummary.Name,
+			description:       impSummary.Description,
+			agentType:         impSummary.AgentType,
+			avatarKey:         impSummary.AvatarKey,
 		})
-		if parseErr != nil {
-			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Skill %q skipped: %v", sk.Name, parseErr))
-			continue
-		}
-		uploadKey := idgen.New("pkgskill")
-		if _, upErr := s.agents.UploadSkillPackage(ctx, agentregistry.SponsorSkillUploadCaller(accountID), tenantID, created.Actor.Id, uploadKey, skillPkg); upErr != nil {
-			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Skill %q could not be bound automatically: %v", sk.Name, upErr))
-			continue
-		}
-		summary.SkillsImported++
-	}
 
-	// 3. Register non-secret HTTP/SSE MCP server descriptors if enabled.
-	if opts.ImportMCPServers && s.mcpServers != nil {
-		for _, srv := range parsed.MCPServers {
-			urlCopy := srv.URL
-			enabled := !srv.AuthRequired
-			_, mcpErr := s.mcpServers.CreateAgentServer(ctx, accountID, tenantID, created.Actor.Id, httpapi.AgentMcpServerCreateRequest{
-				Name:      srv.Name,
-				Transport: httpapi.AgentMcpTransport(srv.Transport),
-				Url:       &urlCopy,
-				Enabled:   &enabled,
-			})
-			if mcpErr != nil {
-				parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("MCP server %q skipped: %v", srv.Name, mcpErr))
-				continue
-			}
-			summary.MCPServersImported++
+		checklist := buildAgentPostImportChecklist(updatedPkg, impSummary.ActorID, impSummary.Name, runtimeRes)
+		outcome.PostImportChecklist = append(outcome.PostImportChecklist, checklist...)
+		outcome.Agents = append(outcome.Agents, agentOut)
+
+		if idx == 0 {
+			outcome.Parsed = updatedPkg
+			outcome.ImportedAgent = impSummary
 		}
 	}
 
-	// 4. Open Direct Room and import schedules strictly DISABLED (enabled=false, next_run_at=NULL).
-	if len(parsed.Schedules) > 0 && s.collaboration != nil {
-		directRoom, roomErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, created.Actor.Id)
-		if roomErr != nil {
-			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Direct Room could not be opened for disabled schedules: %v", roomErr))
-		} else {
-			summary.DirectRoomID = directRoom.Room.Id
-			importedCount, schedWarnings := s.insertDisabledSchedules(ctx, queries, tenantID, directRoom.Room.Id, caller.ID, created.Actor.Id, parsed.Schedules)
-			summary.SchedulesImported = importedCount
-			parsed.Plan.Warnings = append(parsed.Plan.Warnings, schedWarnings...)
+	// If bundle has 0 agents (workspace-only bundle), synthesize a minimal ParsedPackage manifest summary.
+	if len(outcome.Agents) == 0 && bundle != nil {
+		outcome.Parsed = ParsedPackage{
+			Encrypted: upload.Encrypted,
+			Manifest: Manifest{
+				SchemaVersion: bundle.Manifest.SchemaVersion,
+				PackageKind:   bundle.Manifest.PackageKind,
+				ExportedAt:    bundle.Manifest.ExportedAt,
+				Agent: ManifestAgent{
+					Name:        "Workspace Backup",
+					Description: "Linger workspace settings and personal profile bundle",
+				},
+			},
+			Plan: ImportPlan{
+				Comes:              []PlanItem{},
+				Stripped:           bundle.Manifest.Stripped,
+				Warnings:           []string{},
+				RequiredConnectors: []string{},
+			},
 		}
 	}
 
-	return ImportOutcome{
-		DryRun:        false,
-		Parsed:        parsed,
-		ImportedAgent: summary,
-	}, nil
+	// Confirmed workspace module import (L1 Personal Profile, User Memory, My Rules, Account Settings, Shared MCPs).
+	if !opts.DryRun && bundle != nil {
+		wsResult, wsChecklist := s.importWorkspaceModules(ctx, queries, accountID, tenantID, caller.ID, bundle, opts, computers)
+		outcome.WorkspaceImport = wsResult
+		outcome.PostImportChecklist = append(outcome.PostImportChecklist, wsChecklist...)
+	}
+
+	// Notify subscribers and connected daemons about all created/updated Agents.
+	if !opts.DryRun && len(notifiedManagementIDs) > 0 && s.agents != nil {
+		s.agents.NotifyAgentRegistrationsChanged(ctx, sortedUniqueStrings(notifiedManagementIDs))
+	}
+
+	return outcome, nil
 }
 
 // SponsorAccountForActor resolves the owning Human Account ID of an active
@@ -446,473 +630,503 @@ func (s *Service) SponsorAccountForActor(ctx context.Context, tenantID, sponsorA
 	return actor.AccountID.String, nil
 }
 
-func (s *Service) resolveImportRuntime(
-	ctx context.Context,
-	queries *store.Queries,
-	tenantID, sponsorActorID string,
-	opts ImportOptions,
-) (httpapi.AgentRuntimeConfig, error) {
-	computerID := strings.TrimSpace(opts.ComputerID)
-	workspaceGrantID := strings.TrimSpace(opts.WorkspaceGrantID)
-	runtimeType := strings.TrimSpace(opts.RuntimeType)
-	model := strings.TrimSpace(opts.Model)
-	reasoningEffort := strings.TrimSpace(opts.ReasoningEffort)
-
-	// Fill omitted placement values from fallback calling Agent or Sponsor's active Agent.
-	if computerID == "" || workspaceGrantID == "" || runtimeType == "" || model == "" {
-		fallback, found, err := s.lookupSponsorFallbackPlacement(ctx, queries, tenantID, sponsorActorID, opts.FallbackAgentActorID)
-		if err != nil {
-			return httpapi.AgentRuntimeConfig{}, err
-		}
-		if found {
-			if computerID == "" {
-				computerID = fallback.computerID
-			}
-			if workspaceGrantID == "" {
-				workspaceGrantID = fallback.workspaceGrantID
-			}
-			if runtimeType == "" {
-				runtimeType = fallback.runtimeType
-			}
-			if model == "" {
-				model = fallback.model
-			}
-			if reasoningEffort == "" {
-				reasoningEffort = fallback.reasoningEffort
-			}
-		}
-	}
-
-	if computerID == "" || workspaceGrantID == "" || runtimeType == "" || model == "" {
-		return httpapi.AgentRuntimeConfig{}, ErrRuntimeRequired
-	}
-	rt := httpapi.LocalRuntimeType(runtimeType)
-	cfg := httpapi.AgentRuntimeConfig{
-		Model: model,
-		Placement: &httpapi.AgentRuntimePlacement{
-			Type:             httpapi.Local,
-			ComputerId:       &computerID,
-			WorkspaceGrantId: &workspaceGrantID,
-			RuntimeType:      &rt,
-		},
-	}
-	if reasoningEffort != "" {
-		eff := reasoningEffort
-		cfg.ReasoningEffort = &eff
-	}
-	if !agentregistry.ValidAgentRuntimeConfig(cfg) {
-		return httpapi.AgentRuntimeConfig{}, ErrRuntimeRequired
-	}
-	return cfg, nil
+type existingSponsorAgent struct {
+	actorID           string
+	agentManagementID string
+	displayName       string
+	description       string
+	agentType         string
+	avatarKey         string
 }
 
-type fallbackPlacement struct {
-	computerID       string
-	workspaceGrantID string
-	runtimeType      string
-	model            string
-	reasoningEffort  string
-}
-
-func (s *Service) lookupSponsorFallbackPlacement(
-	ctx context.Context,
-	queries *store.Queries,
-	tenantID, sponsorActorID, fallbackActorID string,
-) (fallbackPlacement, bool, error) {
-	if strings.TrimSpace(fallbackActorID) != "" {
-		reg, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
-			ActorID:  fallbackActorID,
-			TenantID: tenantID,
-		})
-		if err == nil && reg.Status == "active" && reg.CreatedByActorID == sponsorActorID &&
-			reg.ComputerID.Valid && reg.WorkspaceGrantID.Valid && reg.LocalRuntimeType.Valid && reg.RuntimeModel != "" {
-			return fallbackPlacement{
-				computerID:       reg.ComputerID.String,
-				workspaceGrantID: reg.WorkspaceGrantID.String,
-				runtimeType:      reg.LocalRuntimeType.String,
-				model:            reg.RuntimeModel,
-				reasoningEffort:  reg.RuntimeReasoningEffort.String,
-			}, true, nil
-		}
-	}
-	var fp fallbackPlacement
-	var eff pgtype.Text
-	err := s.pool.QueryRow(ctx, `
-		SELECT computer_id, workspace_grant_id, local_runtime_type, runtime_model, runtime_reasoning_effort
-		FROM agent_registrations
-		WHERE tenant_id = $1
-		  AND created_by_actor_id = $2
-		  AND status = 'active'
-		  AND computer_id IS NOT NULL
-		  AND workspace_grant_id IS NOT NULL
-		  AND local_runtime_type IS NOT NULL
-		  AND runtime_model <> ''
-		ORDER BY CASE WHEN agent_type = 'anotherme' THEN 0 ELSE 1 END, updated_at DESC
-		LIMIT 1
-	`, tenantID, sponsorActorID).Scan(&fp.computerID, &fp.workspaceGrantID, &fp.runtimeType, &fp.model, &eff)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fallbackPlacement{}, false, nil
-	}
-	if err != nil {
-		return fallbackPlacement{}, false, err
-	}
-	fp.reasoningEffort = eff.String
-	return fp, true, nil
-}
-
-func (s *Service) loadBoundSkills(ctx context.Context, queries *store.Queries, tenantID, agentActorID string) ([]SkillEntry, error) {
-	if s.artifacts == nil {
-		return nil, nil
-	}
-	bindings, err := queries.ListAgentSkillBindings(ctx, store.ListAgentSkillBindingsParams{
-		AgentActorID: agentActorID,
-		TenantID:     tenantID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	limits := DefaultLimits()
-	var totalSkillBytes int64
-	out := make([]SkillEntry, 0, len(bindings))
-	for _, binding := range bindings {
-		if !binding.Enabled {
-			continue
-		}
-		var manifestID, skillName string
-		err := s.pool.QueryRow(ctx, `
-			SELECT m.manifest_id, sk.name
-			FROM skill_manifests m
-			JOIN skills sk ON sk.skill_id = m.skill_id
-			WHERE m.skill_id = $1
-			  AND m.manifest_version = $2
-			  AND m.package_state = 'sealed'
-			  AND m.state = 'active'
-			LIMIT 1
-		`, binding.SkillID, binding.ManifestVersion).Scan(&manifestID, &skillName)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if !safeSkillDirPattern.MatchString(skillName) {
-			continue
-		}
-		fileRows, err := queries.ListAgentSkillPackageFiles(ctx, manifestID)
-		if err != nil {
-			return nil, err
-		}
-		files := make(map[string][]byte, len(fileRows))
-		for _, row := range fileRows {
-			if row.SizeBytes < 0 || row.SizeBytes > limits.MaxFileBytes || row.SizeBytes > limits.MaxUncompressedBytes-totalSkillBytes {
-				s.logger.Warn("agentpackage.export_skill_object_too_large", "skill", skillName, "path", row.Path, "size_bytes", row.SizeBytes)
-				continue
-			}
-			obj, openErr := s.artifacts.Open(ctx, row.ObjectKey)
-			if openErr != nil {
-				s.logger.Warn("agentpackage.export_skill_object_skipped", "skill", skillName, "path", row.Path, "error", openErr)
-				continue
-			}
-			data, readErr := io.ReadAll(io.LimitReader(obj, row.SizeBytes+1))
-			_ = obj.Close()
-			if readErr != nil || int64(len(data)) != row.SizeBytes {
-				continue
-			}
-			totalSkillBytes += int64(len(data))
-			files[row.Path] = data
-		}
-		if _, ok := files["SKILL.md"]; ok {
-			out = append(out, SkillEntry{Name: skillName, Files: files})
-		}
-	}
-	return out, nil
-}
-
-func (s *Service) loadAgentSchedules(ctx context.Context, tenantID, agentActorID string) ([]RawScheduleInput, error) {
+func (s *Service) listSponsorOwnedAgentIDs(ctx context.Context, tenantID, sponsorActorID string) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, COALESCE(cadence_kind, ''), timezone, COALESCE(cron_expression, ''),
-		       hour, minute, weekdays, interval_minutes, instruction,
-		       COALESCE(model_override, ''), enabled,
-		       (precheck_command IS NOT NULL AND precheck_command <> '') AS has_precheck
-		FROM room_reminders
-		WHERE tenant_id = $1
-		  AND (mention_actor_id = $2 OR template_agent_actor_id = $2)
-		  AND cadence_kind IN ('daily', 'weekly', 'every_n_minutes', 'cron')
-		ORDER BY created_at ASC, id ASC
-	`, tenantID, agentActorID)
+		SELECT r.actor_id
+		FROM agent_registrations r
+		JOIN actors a ON a.id = r.actor_id AND a.tenant_id = r.tenant_id
+		WHERE r.tenant_id = $1
+		  AND r.status = 'active'
+		  AND (r.created_by_actor_id = $2 OR (r.agent_type = 'anotherme' AND r.represented_human_actor_id = $2))
+		ORDER BY CASE WHEN r.agent_type = 'anotherme' THEN 0 ELSE 1 END, lower(a.display_name), r.actor_id
+	`, tenantID, sponsorActorID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	out := make([]RawScheduleInput, 0)
+	ids := make([]string, 0)
 	for rows.Next() {
-		var item RawScheduleInput
-		var hour, minute, intervalMinutes pgtype.Int4
-		if scanErr := rows.Scan(
-			&item.ID,
-			&item.Name,
-			&item.CadenceKind,
-			&item.Timezone,
-			&item.CronExpression,
-			&hour,
-			&minute,
-			&item.Weekdays,
-			&intervalMinutes,
-			&item.Instruction,
-			&item.ModelOverride,
-			&item.Enabled,
-			&item.HasPrecheck,
-		); scanErr != nil {
-			return nil, scanErr
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
-		if hour.Valid {
-			v := hour.Int32
-			item.Hour = &v
-		}
-		if minute.Valid {
-			v := minute.Int32
-			item.Minute = &v
-		}
-		if intervalMinutes.Valid {
-			v := intervalMinutes.Int32
-			item.IntervalMinutes = &v
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Service) listSponsorExistingAgents(ctx context.Context, tenantID, sponsorActorID string) ([]existingSponsorAgent, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.actor_id, COALESCE(r.agent_management_id, ''), a.display_name, r.description, r.agent_type, COALESCE(r.avatar_key, '')
+		FROM agent_registrations r
+		JOIN actors a ON a.id = r.actor_id AND a.tenant_id = r.tenant_id
+		WHERE r.tenant_id = $1
+		  AND r.status = 'active'
+		  AND (r.created_by_actor_id = $2 OR (r.agent_type = 'anotherme' AND r.represented_human_actor_id = $2))
+		ORDER BY CASE WHEN r.agent_type = 'anotherme' THEN 0 ELSE 1 END, r.created_at ASC
+	`, tenantID, sponsorActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]existingSponsorAgent, 0)
+	for rows.Next() {
+		var item existingSponsorAgent
+		if err := rows.Scan(&item.actorID, &item.agentManagementID, &item.displayName, &item.description, &item.agentType, &item.avatarKey); err != nil {
+			return nil, err
 		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
 }
 
-func (s *Service) loadAgentWebhookNames(ctx context.Context, tenantID, agentActorID string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT name FROM webhook_endpoints
-		WHERE tenant_id = $1 AND target_agent_id = $2
-		ORDER BY name ASC
-	`, tenantID, agentActorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	names := make([]string, 0)
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	return names, rows.Err()
-}
-
-func (s *Service) loadAgentConnectorKeys(ctx context.Context, tenantID, agentActorID string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT COALESCE(NULLIF(conn.toolkit_slug, ''), conn.provider)
-		FROM external_connection_agent_grants g
-		JOIN external_connections conn ON conn.id = g.connection_id
-		WHERE g.tenant_id = $1
-		  AND g.agent_actor_id = $2
-		  AND g.status = 'active'
-		  AND conn.status = 'active'
-		ORDER BY 1 ASC
-	`, tenantID, agentActorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	keys := make([]string, 0)
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(key) != "" {
-			keys = append(keys, strings.TrimSpace(key))
+func detectAgentConflict(existing []existingSponsorAgent, incomingType, targetName string) (bool, existingSponsorAgent) {
+	if incomingType == "anotherme" {
+		for _, ea := range existing {
+			if ea.agentType == "anotherme" {
+				return true, ea
+			}
 		}
 	}
-	return keys, rows.Err()
-}
-
-func (s *Service) seedImportedMemory(ctx context.Context, accountID, tenantID, agentActorID, memory string) error {
-	state, err := s.agentRuntimeState.GetTenantAgentMemory(ctx, accountID, tenantID, agentActorID)
-	expectedRev := 0
-	if err == nil {
-		expectedRev = state.Revision
-	} else if !errors.Is(err, agentruntimestate.ErrNotFound) {
-		return err
+	lowerName := strings.ToLower(strings.TrimSpace(targetName))
+	for _, ea := range existing {
+		if ea.agentType != "anotherme" && strings.ToLower(strings.TrimSpace(ea.displayName)) == lowerName {
+			return true, ea
+		}
 	}
-	note := "Imported from .linger-agent.zip package"
-	_, err = s.agentRuntimeState.UpdateTenantAgentMemory(ctx, accountID, tenantID, agentActorID, httpapi.AgentMemoryUpdateRequest{
-		ExpectedRevision: expectedRev,
-		Memory:           memory,
-		Note:             &note,
-	})
-	return err
+	return false, existingSponsorAgent{}
 }
 
-func (s *Service) insertDisabledSchedules(
+func isValidConflictPolicy(p string) bool {
+	switch p {
+	case ConflictPolicyRename, ConflictPolicySkip, ConflictPolicyOverwrite, ConflictPolicyMergeIntoAnotherMe:
+		return true
+	default:
+		return false
+	}
+}
+
+func pickUniqueRenamedAgentName(base string, usedNames map[string]bool) string {
+	trimmed := strings.TrimSpace(base)
+	if !usedNames[strings.ToLower(trimmed)] {
+		return trimmed
+	}
+	for n := 2; n <= 999; n++ {
+		suffix := fmt.Sprintf(" (%d)", n)
+		candidate := trimmed
+		if utf8.RuneCountInString(candidate)+utf8.RuneCountInString(suffix) > MaxAgentNameRunes {
+			runes := []rune(candidate)
+			candidate = string(runes[:MaxAgentNameRunes-utf8.RuneCountInString(suffix)])
+		}
+		candidate = strings.TrimSpace(candidate) + suffix
+		if !usedNames[strings.ToLower(candidate)] {
+			return candidate
+		}
+	}
+	return trimmed
+}
+
+func (s *Service) loadExportSourceForAgent(
 	ctx context.Context,
 	queries *store.Queries,
-	tenantID, roomID, sponsorActorID, agentActorID string,
-	schedules []ScheduleEntry,
-) (int, []string) {
-	imported := 0
-	warnings := make([]string, 0)
-	for _, entry := range schedules {
-		params, ok := buildDisabledReminderParams(tenantID, roomID, sponsorActorID, agentActorID, entry)
-		if !ok {
-			warnings = append(warnings, fmt.Sprintf("Schedule %q has unsupported cadence %q and was skipped.", entry.Name, entry.CadenceKind))
-			continue
-		}
-		if _, err := queries.CreateRoomReminder(ctx, params); err != nil {
-			warnings = append(warnings, fmt.Sprintf("Schedule %q could not be created: %v", entry.Name, err))
-			continue
-		}
-		imported++
+	callerActorID, tenantID, agentActorID string,
+	opts ExportOptions,
+) (ExportSource, error) {
+	var (
+		regActorID, status, instructions, description, runtimeModel, createdBy, agentType, visibilityScope string
+		agentManagementID, avatarKey, avatarImage, localRuntimeType, reasoningEffort, representedHuman     pgtype.Text
+		inheritSharedMCPs, followsAnotherMe, receivesAllMessages                                           bool
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT actor_id, status, instructions, description, runtime_model,
+		       created_by_actor_id, agent_type, visibility_scope,
+		       agent_management_id, avatar_key, avatar_image,
+		       local_runtime_type, runtime_reasoning_effort, represented_human_actor_id,
+		       inherit_shared_mcps, follows_another_me_runtime, receives_all_messages
+		FROM agent_registrations
+		WHERE actor_id = $1 AND tenant_id = $2
+	`, agentActorID, tenantID).Scan(
+		&regActorID, &status, &instructions, &description, &runtimeModel,
+		&createdBy, &agentType, &visibilityScope,
+		&agentManagementID, &avatarKey, &avatarImage,
+		&localRuntimeType, &reasoningEffort, &representedHuman,
+		&inheritSharedMCPs, &followsAnotherMe, &receivesAllMessages,
+	)
+	if errors.Is(err, pgx.ErrNoRows) || status != "active" {
+		return ExportSource{}, ErrNotFound
 	}
-	return imported, warnings
+	if err != nil {
+		return ExportSource{}, err
+	}
+	isOwner := createdBy == callerActorID || (agentType == "anotherme" && representedHuman.Valid && representedHuman.String == callerActorID)
+	if !isOwner {
+		return ExportSource{}, ErrForbidden
+	}
+
+	actor, err := queries.GetActor(ctx, store.GetActorParams{
+		ID:       agentActorID,
+		TenantID: tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ExportSource{}, ErrNotFound
+	}
+	if err != nil {
+		return ExportSource{}, err
+	}
+
+	source := ExportSource{
+		ExportedAt:              time.Now().UTC().Truncate(time.Second),
+		Name:                    actor.DisplayName,
+		Description:             description,
+		AgentType:               agentType,
+		VisibilityScope:         visibilityScope,
+		InheritSharedMCPs:       inheritSharedMCPs,
+		FollowsAnotherMeRuntime: followsAnotherMe,
+		ReceivesAllMessages:     receivesAllMessages,
+		Tagline:                 opts.Tagline,
+		DemoPrompts:             opts.DemoPrompts,
+		AvatarKey:               avatarKey.String,
+		SoulMarkdown:            instructions,
+		IncludeMemory:           opts.IncludeMemory,
+		IncludeSkills:           opts.IncludeSkills,
+		IncludeSchedules:        opts.IncludeSchedules,
+		IncludeLookAround:       opts.IncludeLookAround,
+		IncludeMCPServers:       opts.IncludeMCPServers,
+		RedactSecrets:           opts.RedactSecrets,
+		Passphrase:              opts.Passphrase,
+	}
+	if localRuntimeType.Valid || runtimeModel != "" {
+		source.SuggestedRuntime = &ManifestSuggestedRuntime{
+			RuntimeType:     localRuntimeType.String,
+			Model:           runtimeModel,
+			ReasoningEffort: reasoningEffort.String,
+		}
+	}
+
+	// Custom uploaded avatar image (data:image/{png,jpeg,webp};base64,... -> assets/avatar.*).
+	if avatarImage.Valid && strings.TrimSpace(avatarImage.String) != "" {
+		if asset, ok := decodeAvatarDataURLToAsset(avatarImage.String); ok {
+			source.AvatarAsset = asset
+		}
+	}
+
+	// Full working memory: memory + summary + sessions + monthly journals + active 14-day retired entries.
+	if opts.IncludeMemory && agentManagementID.Valid && agentManagementID.String != "" {
+		memMD, memState, memErr := s.loadFullAgentMemory(ctx, queries, agentManagementID.String)
+		if memErr != nil {
+			return ExportSource{}, memErr
+		}
+		source.MemoryMarkdown = memMD
+		source.MemoryState = memState
+	}
+
+	// All explicitly bound Skills (enabled + disabled, with binding.config, schema, sha256, and binary assets).
+	if opts.IncludeSkills {
+		skills, skillErr := s.loadBoundSkills(ctx, queries, tenantID, agentActorID)
+		if skillErr != nil {
+			return ExportSource{}, skillErr
+		}
+		source.Skills = skills
+	}
+
+	// All Routines (daily/weekly/every_n_minutes/cron/once/once_wait/event-triggered) with direct vs group room scope.
+	if opts.IncludeSchedules {
+		schedules, schedErr := s.loadAgentSchedules(ctx, tenantID, agentActorID)
+		if schedErr != nil {
+			return ExportSource{}, schedErr
+		}
+		source.Schedules = schedules
+	}
+
+	// Proactive Look Around configuration.
+	if opts.IncludeLookAround {
+		laCfg, laErr := s.loadAgentLookAroundConfig(ctx, queries, tenantID, agentActorID)
+		if laErr != nil {
+			return ExportSource{}, laErr
+		}
+		source.LookAround = laCfg
+	}
+
+	// Per-Agent MCP servers (never reads plaintext secrets; captures allowed_tools, enabled, stdio & local HTTP declarations).
+	if opts.IncludeMCPServers {
+		mcpRows, mcpErr := queries.ListAgentOwnedMCPServers(ctx, store.ListAgentOwnedMCPServersParams{
+			TenantID:     tenantID,
+			AgentActorID: agentActorID,
+		})
+		if mcpErr != nil {
+			return ExportSource{}, mcpErr
+		}
+		source.MCPServers = rawMCPServersFromStoreRows(mcpRows)
+	}
+
+	// Non-secret integration templates: webhooks, external channel bindings, external askers, OAuth connectors.
+	webhooks, err := s.loadAgentWebhookSpecs(ctx, tenantID, agentActorID)
+	if err != nil {
+		return ExportSource{}, err
+	}
+	source.Webhooks = webhooks
+
+	chBindings, err := s.loadAgentExternalChannelBindings(ctx, tenantID, agentActorID)
+	if err != nil {
+		return ExportSource{}, err
+	}
+	source.ExternalChannelBindings = chBindings
+
+	askers, err := s.loadAgentExternalAskers(ctx, tenantID, agentActorID)
+	if err != nil {
+		return ExportSource{}, err
+	}
+	source.ExternalAskers = askers
+
+	connectors, err := s.loadAgentConnectorKeys(ctx, tenantID, agentActorID)
+	if err != nil {
+		return ExportSource{}, err
+	}
+	source.StrippedOAuthConnectors = connectors
+	source.RequiredConnectors = connectors
+
+	return source, nil
 }
 
-func buildDisabledReminderParams(
-	tenantID, roomID, sponsorActorID, agentActorID string,
-	entry ScheduleEntry,
-) (store.CreateRoomReminderParams, bool) {
-	tz := strings.TrimSpace(entry.Timezone)
-	if tz == "" {
-		tz = "UTC"
+func (s *Service) importSingleAgentConfirmed(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID, callerActorID string,
+	parsed ParsedPackage,
+	targetName, effPolicy string,
+	conflictDetected bool,
+	existingMatch existingSponsorAgent,
+	runtimeCfg httpapi.AgentRuntimeConfig,
+	runtimeRes RuntimeResolution,
+	visibilityOverride string,
+	opts ImportOptions,
+	usedNames map[string]bool,
+) (*ImportedAgentSummary, string, ParsedPackage, error) {
+	visibility := httpapi.AgentVisibilityScope(parsed.Manifest.Agent.VisibilityScope)
+	if !visibility.Valid() {
+		visibility = httpapi.AgentVisibilityScopeSponsor
 	}
-	params := store.CreateRoomReminderParams{
-		ID:               idgen.New("rem"),
-		TenantID:         tenantID,
-		RoomID:           roomID,
-		CreatedByActorID: sponsorActorID,
-		Name:             entry.Name,
-		Instruction:      entry.Instruction,
-		MentionActorID:   pgtype.Text{String: agentActorID, Valid: true},
-		Timezone:         tz,
-		Enabled:          false, // Always disabled on import so imported Agents never double-fire.
-		NextRunAt:        pgtype.Timestamptz{Valid: false},
-	}
-	if strings.TrimSpace(entry.ModelOverride) != "" && len(entry.ModelOverride) <= 128 {
-		params.ModelOverride = pgtype.Text{String: strings.TrimSpace(entry.ModelOverride), Valid: true}
+	if strings.TrimSpace(visibilityOverride) != "" {
+		parsedScope := httpapi.AgentVisibilityScope(strings.TrimSpace(visibilityOverride))
+		if !parsedScope.Valid() {
+			return nil, "", parsed, fmt.Errorf("%w: invalid visibility_scope %q", ErrInvalidArchive, visibilityOverride)
+		}
+		visibility = parsedScope
 	}
 
-	switch entry.CadenceKind {
-	case "daily":
-		if entry.Hour == nil || entry.Minute == nil || *entry.Hour < 0 || *entry.Hour > 23 || *entry.Minute < 0 || *entry.Minute > 59 {
-			return store.CreateRoomReminderParams{}, false
+	var (
+		actorID           string
+		agentManagementID string
+		finalName         string
+		finalDescription  string
+		finalAgentType    string
+		finalAvatarKey    string
+		action            string
+	)
+
+	switch {
+	case effPolicy == ConflictPolicyMergeIntoAnotherMe && parsed.Manifest.Agent.AgentType == "anotherme":
+		targetAnotherMe := existingMatch
+		if !conflictDetected {
+			// Fresh 0-Agent tenant: materialize the canonical Another Me via EnsureAnotherMe
+			// when a target computer is available so we merge cleanly without creating a duplicate General Agent.
+			ensured, ensuredOK, ensureErr := s.ensureTargetAnotherMe(ctx, tenantID, callerActorID, runtimeRes.ComputerID)
+			if ensureErr != nil {
+				return nil, "", parsed, ensureErr
+			}
+			if ensuredOK {
+				targetAnotherMe = ensured
+				conflictDetected = true
+			}
 		}
-		params.CadenceKind = pgtype.Text{String: "daily", Valid: true}
-		params.Hour = pgtype.Int4{Int32: *entry.Hour, Valid: true}
-		params.Minute = pgtype.Int4{Int32: *entry.Minute, Valid: true}
-		return params, true
-	case "weekly":
-		if entry.Hour == nil || entry.Minute == nil || *entry.Hour < 0 || *entry.Hour > 23 || *entry.Minute < 0 || *entry.Minute > 59 || len(entry.Weekdays) == 0 || len(entry.Weekdays) > 7 {
-			return store.CreateRoomReminderParams{}, false
+		if conflictDetected && targetAnotherMe.actorID != "" {
+			actorID = targetAnotherMe.actorID
+			agentManagementID = targetAnotherMe.agentManagementID
+			finalAgentType = "anotherme"
+			finalName = targetAnotherMe.displayName
+			finalDescription = targetAnotherMe.description
+			action = "merged"
+
+			// Update Another Me instructions, avatar key, and inherit_shared_mcps in place.
+			if _, err := s.pool.Exec(ctx, `
+				UPDATE agent_registrations
+				SET instructions = $3,
+				    inherit_shared_mcps = $4,
+				    configuration_revision = configuration_revision + 1,
+				    updated_at = clock_timestamp()
+				WHERE actor_id = $1 AND tenant_id = $2 AND status = 'active'
+			`, actorID, tenantID, parsed.SoulMarkdown, parsed.Manifest.Agent.InheritSharedMCPs); err != nil {
+				return nil, "", parsed, err
+			}
+			if ak, ok := validPackageAvatarKey(parsed); ok {
+				finalAvatarKey = ak
+				_ = queries.UpdateAgentRegistrationAvatarKey(ctx, store.UpdateAgentRegistrationAvatarKeyParams{
+					AvatarKey: finalAvatarKey, ActorID: actorID, TenantID: tenantID,
+				})
+			} else {
+				finalAvatarKey = targetAnotherMe.avatarKey
+			}
+		} else {
+			// Fallback when no computer could instantiate Another Me: create General Agent.
+			var err error
+			actorID, agentManagementID, finalName, finalDescription, finalAvatarKey, err = s.createGeneralAgentForImport(
+				ctx, accountID, tenantID, pickUniqueRenamedAgentName(targetName, usedNames),
+				parsed, visibility, runtimeCfg,
+			)
+			if err != nil {
+				return nil, "", parsed, err
+			}
+			finalAgentType = "general"
+			action = "created"
+			parsed.Plan.Warnings = append(parsed.Plan.Warnings, "Target tenant has no Another Me yet; imported as a General Agent.")
 		}
-		days := normalizeWeekdays(entry.Weekdays)
-		if len(days) == 0 {
-			return store.CreateRoomReminderParams{}, false
+
+	case effPolicy == ConflictPolicyOverwrite && conflictDetected && existingMatch.agentType != "anotherme":
+		actorID = existingMatch.actorID
+		agentManagementID = existingMatch.agentManagementID
+		finalName = existingMatch.displayName
+		finalDescription = parsed.Manifest.Agent.Description
+		finalAgentType = existingMatch.agentType
+		action = "overwritten"
+
+		if _, err := s.pool.Exec(ctx, `
+			UPDATE agent_registrations
+			SET description = $3,
+			    instructions = $4,
+			    visibility_scope = $5,
+			    inherit_shared_mcps = $6,
+			    configuration_revision = configuration_revision + 1,
+			    updated_at = clock_timestamp()
+			WHERE actor_id = $1 AND tenant_id = $2 AND status = 'active'
+		`, actorID, tenantID, finalDescription, parsed.SoulMarkdown, string(visibility), parsed.Manifest.Agent.InheritSharedMCPs); err != nil {
+			return nil, "", parsed, err
 		}
-		params.CadenceKind = pgtype.Text{String: "weekly", Valid: true}
-		params.Hour = pgtype.Int4{Int32: *entry.Hour, Valid: true}
-		params.Minute = pgtype.Int4{Int32: *entry.Minute, Valid: true}
-		params.Weekdays = days
-		return params, true
-	case "every_n_minutes":
-		if entry.IntervalMinutes == nil || *entry.IntervalMinutes < 1 || *entry.IntervalMinutes > 10080 {
-			return store.CreateRoomReminderParams{}, false
+		if ak, ok := validPackageAvatarKey(parsed); ok {
+			finalAvatarKey = ak
+			_ = queries.UpdateAgentRegistrationAvatarKey(ctx, store.UpdateAgentRegistrationAvatarKeyParams{
+				AvatarKey: finalAvatarKey, ActorID: actorID, TenantID: tenantID,
+			})
+		} else {
+			finalAvatarKey = existingMatch.avatarKey
 		}
-		params.CadenceKind = pgtype.Text{String: "every_n_minutes", Valid: true}
-		params.IntervalMinutes = pgtype.Int4{Int32: *entry.IntervalMinutes, Valid: true}
-		return params, true
-	case "cron":
-		cronExpr := strings.TrimSpace(entry.CronExpression)
-		if len(cronExpr) < 9 || len(cronExpr) > 120 {
-			return store.CreateRoomReminderParams{}, false
-		}
-		params.CadenceKind = pgtype.Text{String: "cron", Valid: true}
-		params.CronExpression = pgtype.Text{String: cronExpr, Valid: true}
-		return params, true
+
 	default:
-		return store.CreateRoomReminderParams{}, false
-	}
-}
-
-func normalizeWeekdays(days []string) []string {
-	valid := map[string]bool{
-		"monday": true, "tuesday": true, "wednesday": true, "thursday": true,
-		"friday": true, "saturday": true, "sunday": true,
-	}
-	out := make([]string, 0, len(days))
-	seen := make(map[string]bool, len(days))
-	for _, day := range days {
-		lower := strings.ToLower(strings.TrimSpace(day))
-		if !valid[lower] {
-			return nil
+		createName := targetName
+		if effPolicy == ConflictPolicyRename {
+			createName = pickUniqueRenamedAgentName(targetName, usedNames)
 		}
-		if !seen[lower] {
-			seen[lower] = true
-			out = append(out, lower)
-		}
-	}
-	return out
-}
-
-func composeImportedMemory(primary string, extras []MemoryFile) string {
-	parts := make([]string, 0, 1+len(extras))
-	if trimmed := strings.TrimSpace(primary); trimmed != "" {
-		parts = append(parts, trimmed)
-	}
-	for _, mf := range extras {
-		if trimmed := strings.TrimSpace(mf.Content); trimmed != "" {
-			parts = append(parts, fmt.Sprintf("## %s\n\n%s", mf.Path, trimmed))
-		}
-	}
-	combined := strings.Join(parts, "\n\n")
-	if len(combined) > MaxMemoryBytes {
-		return truncateUTF8Bytes(combined, MaxMemoryBytes)
-	}
-	return combined
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	end := maxBytes
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end]
-}
-
-func packSkillEntryZIP(entry SkillEntry) ([]byte, error) {
-	paths := make([]string, 0, len(entry.Files))
-	for p := range entry.Files {
-		paths = append(paths, p)
-	}
-	slices.Sort(paths)
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, p := range paths {
-		hdr := &zip.FileHeader{
-			Name:     entry.Name + "/" + p,
-			Method:   zip.Deflate,
-			Modified: fixedZipModTime,
-		}
-		hdr.SetMode(0o644)
-		w, err := zw.CreateHeader(hdr)
+		var err error
+		actorID, agentManagementID, finalName, finalDescription, finalAvatarKey, err = s.createGeneralAgentForImport(
+			ctx, accountID, tenantID, createName, parsed, visibility, runtimeCfg,
+		)
 		if err != nil {
-			_ = zw.Close()
-			return nil, err
+			return nil, "", parsed, err
 		}
-		if _, err := w.Write(entry.Files[p]); err != nil {
-			_ = zw.Close()
-			return nil, err
+		finalAgentType = "general"
+		action = "created"
+	}
+
+	summary := &ImportedAgentSummary{
+		ActorID:     actorID,
+		Name:        finalName,
+		Description: finalDescription,
+		AgentType:   finalAgentType,
+		Action:      action,
+		AvatarKey:   finalAvatarKey,
+	}
+
+	// 1. Restore custom avatar image (strictly validated and normalized).
+	if parsed.AvatarAsset != nil && len(parsed.AvatarAsset.Data) > 0 {
+		rawDataURL := "data:" + parsed.AvatarAsset.MediaType + ";base64," + base64.StdEncoding.EncodeToString(parsed.AvatarAsset.Data)
+		normalized, _, normErr := agentregistry.NormalizeUploadedAgentAvatarImage(rawDataURL)
+		if normErr != nil {
+			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Custom avatar image skipped: %v", normErr))
+		} else if normalized != "" {
+			avatarParams := store.UpsertAgentAvatarImageParams{
+				ActorID:     actorID,
+				TenantID:    tenantID,
+				AvatarImage: normalized,
+			}
+			if err := queries.UpsertAgentAvatarImage(ctx, avatarParams); err != nil {
+				parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Custom avatar image could not be saved: %v", err))
+			} else {
+				summary.HasAvatarImage = true
+			}
 		}
 	}
-	if err := zw.Close(); err != nil {
-		return nil, err
+
+	// 2. Restore inherit_shared_mcps setting via mcpServers service or DB.
+	if parsed.Manifest.Agent.InheritSharedMCPs && s.mcpServers != nil {
+		if _, err := s.mcpServers.SetAgentInheritShared(ctx, accountID, tenantID, actorID, true); err != nil {
+			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Shared MCP inheritance setting skipped: %v", err))
+		}
 	}
-	return buf.Bytes(), nil
+
+	// 3. Seed full working memory (MEMORY.md + deterministic summary + sessions + monthly journals + retired ledger, revision source='import').
+	if opts.ImportMemory && agentManagementID != "" {
+		importedMem, memErr := s.restoreImportedMemory(ctx, queries, callerActorID, agentManagementID, parsed)
+		if memErr != nil {
+			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Memory import skipped: %v", memErr))
+		} else {
+			summary.MemoryImported = importedMem
+		}
+	}
+
+	// 4. Bind packaged Skills with SHA-256 deduplication, preserving binding.config, config_schema, and disabled state.
+	if opts.ImportSkills && s.agents != nil {
+		for _, sk := range parsed.Skills {
+			reused, err := s.importOrReuseSkill(ctx, queries, accountID, tenantID, callerActorID, actorID, sk)
+			if err != nil {
+				parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Skill %q skipped: %v", sk.Name, err))
+				continue
+			}
+			summary.SkillsImported++
+			if reused {
+				summary.SkillsReused++
+			}
+		}
+	}
+
+	// 5. Register MCP server descriptors (preserving allowed_tools; disabling auth/stdio; local HTTP left in checklist).
+	if opts.ImportMCPServers && s.mcpServers != nil {
+		count, mcpWarnings := s.importAgentMCPServers(ctx, accountID, tenantID, actorID, parsed.MCPServers)
+		summary.MCPServersImported = count
+		parsed.Plan.Warnings = append(parsed.Plan.Warnings, mcpWarnings...)
+	}
+
+	// 6. ALWAYS open Direct Room so the imported Agent is immediately visible and clickable in the sidebar.
+	if s.collaboration != nil {
+		directRoom, roomErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, actorID)
+		if roomErr != nil {
+			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Direct Room could not be opened: %v", roomErr))
+		} else {
+			summary.DirectRoomID = directRoom.Room.Id
+			// Import direct-room Routines strictly disabled (group-room Routines stay in Post-import Checklist).
+			if opts.ImportSchedules && len(parsed.Schedules) > 0 {
+				importedCount, schedWarnings := s.insertDisabledRoutines(ctx, queries, tenantID, directRoom.Room.Id, callerActorID, actorID, parsed.Schedules)
+				summary.SchedulesImported = importedCount
+				parsed.Plan.Warnings = append(parsed.Plan.Warnings, schedWarnings...)
+			}
+		}
+	}
+
+	// 7. Restore Look Around proactive sweep config strictly disabled.
+	if opts.ImportLookAround && parsed.LookAround != nil {
+		if err := s.importDisabledLookAround(ctx, queries, tenantID, callerActorID, actorID, *parsed.LookAround); err != nil {
+			parsed.Plan.Warnings = append(parsed.Plan.Warnings, fmt.Sprintf("Look Around import skipped: %v", err))
+		} else {
+			summary.LookAroundImported = true
+		}
+	}
+
+	return summary, agentManagementID, parsed, nil
 }

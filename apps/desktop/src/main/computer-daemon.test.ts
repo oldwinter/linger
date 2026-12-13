@@ -2404,6 +2404,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       expect(receivedFrames[0]).toEqual({
         type: "hello",
         auth_token: validToken,
+        bridge_protocol_version: 1,
         features: ["permissions.v1"],
       });
 
@@ -2642,16 +2643,13 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       await vi.waitFor(() => expect(received).toHaveLength(2), {
         timeout: 3_000,
       });
-      expect(hellos[0]).toEqual({
+      const expectedHello = {
         type: "hello",
         auth_token: validToken,
+        bridge_protocol_version: 1,
         features: ["permissions.v1"],
-      });
-      expect(hellos[1]).toEqual({
-        type: "hello",
-        auth_token: validToken,
-        features: ["permissions.v1"],
-      });
+      };
+      expect(hellos).toEqual([expectedHello, expectedHello]);
 
       await handle.detach!();
       await new Promise<void>((resolve) => server.close(() => resolve()));

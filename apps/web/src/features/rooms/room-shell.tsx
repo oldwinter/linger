@@ -767,6 +767,10 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/about`);
           return;
         }
+        if (path === "/evolution") {
+          void navigate(`/t/${encodeURIComponent(tenantId)}/evolution`);
+          return;
+        }
         if (path === "/settings/network") {
           void navigate(
             `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`,
@@ -1044,6 +1048,9 @@ function RoomShellContent({
                       onLogout={logout.mutate}
                       onNavigate={() => setMobileNavigationOpen(false)}
                       onOpenChange={setAccountMenuOpen}
+                      onOpenEvolutionAtlas={() =>
+                        void navigate(`/t/${tenantId}/evolution`)
+                      }
                       onOpenSettings={() =>
                         void navigate(`/t/${tenantId}/settings/general`)
                       }

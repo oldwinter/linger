@@ -13,14 +13,18 @@ exportAgentPackage:
   post:
     tags: [Agents]
     operationId: exportTenantAgentPackage
-    summary: Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip package.
+    summary: Export a Sponsor-owned Agent as a Schema v2.0 secret-scanned .linger-agent.zip or encrypted backup.
     description: >-
-      Builds a declarative .linger-agent.zip archive containing manifest.json, SOUL.md, optional
-      curated MEMORY.md, bound Skill files, schedules.json (all schedules forced enabled=false),
-      and non-secret HTTP/SSE MCP server descriptors (stripping all local stdio MCPs, secrets,
-      webhooks, OAuth tokens, and import notes). Runs a strict secret scanner across every file
-      before emitting any archive bytes; if any secret is detected, returns 422 with blocked=true
-      and sanitized location findings without producing an archive.
+      Builds a declarative Schema v2.0 .linger-agent.zip archive containing manifest.json,
+      SOUL.md, optional custom avatar image, full curated working memory (MEMORY.md, summary,
+      monthly journals, retired ledger), bound Skill packages (including allowed static binary
+      assets and binding configs), routines.json (all routines forced enabled=false),
+      look_around.json (forced enabled=false), non-secret MCP server descriptors (preserving
+      allowed_tools plus stdio/local HTTP templates while stripping all secrets), and
+      integrations_checklist.json. Runs a strict secret scanner across every text file before
+      emitting any bytes; if secrets are detected and redact_secrets is false, returns 422 with
+      blocked=true and sanitized redacted_snippet findings. Supports redact_secrets=true for
+      in-memory redaction and optional Argon2id + AES-256-GCM passphrase encryption.
     requestBody:
       required: false
       content:
@@ -29,7 +33,7 @@ exportAgentPackage:
             $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageExportRequest"
     responses:
       "200":
-        description: Verified declarative .linger-agent.zip archive.
+        description: Verified declarative .linger-agent.zip or encrypted .linger-backup.enc archive.
         headers:
           Content-Disposition:
             schema:
@@ -37,8 +41,18 @@ exportAgentPackage:
           X-Linger-Package-Sha256:
             schema:
               type: string
+          X-Linger-Package-Encrypted:
+            schema:
+              type: string
+          X-Linger-Package-Redactions-Count:
+            schema:
+              type: string
         content:
           application/zip:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
             schema:
               type: string
               format: binary
@@ -57,6 +71,71 @@ exportAgentPackage:
             schema:
               $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
 
+exportAgentBundle:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: exportTenantAgentBundle
+    summary: Export multiple Sponsor-owned Agents (including Another Me) and optional workspace modules as a v2.0 migration bundle.
+    description: >-
+      Builds a Schema v2.0 linger-agent-bundle migration archive containing bundle.json, each
+      selected Agent under agents/<slug>/, tenant-shared non-secret MCP declarations, and optional
+      workspace/personal_profile.json (L1 Personal Profile & User Memory), workspace/my_rules.json
+      (My Rules), and workspace/account_settings.json (non-secret account profile, voice settings,
+      system model routes, privacy router policy/glossary, and optional client_preferences). Never
+      exports passwords, API keys, OAuth tokens, or device private keys. Supports redact_secrets=true
+      and optional Argon2id + AES-256-GCM passphrase encryption.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBundleExportRequest"
+    responses:
+      "200":
+        description: Verified v2.0 migration bundle (.linger-agent.zip or encrypted .linger-backup.enc).
+        headers:
+          Content-Disposition:
+            schema:
+              type: string
+          X-Linger-Package-Sha256:
+            schema:
+              type: string
+          X-Linger-Package-Encrypted:
+            schema:
+              type: string
+          X-Linger-Package-Redactions-Count:
+            schema:
+              type: string
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "422":
+        description: Bundle export refused because the secret scanner detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+
 importAgentPackage:
   parameters:
     - name: tenantId
@@ -67,20 +146,23 @@ importAgentPackage:
   post:
     tags: [Agents]
     operationId: importTenantAgentPackage
-    summary: Preview or import a declarative .linger-agent.zip package as a General Agent.
+    summary: Preview or import a v1.0/v1.1/v2.0 single-Agent archive, v2.0 migration bundle, or encrypted backup.
     description: >-
-      Safely validates a .linger-agent.zip upload against zip-slip, symlinks, zip bombs, unknown
-      schema versions, secret-bearing fields, and embedded credentials. When dry_run=true, returns
-      a structured import plan (comes, stripped, warnings, required_connectors). When confirmed
-      (dry_run=false), creates the General Agent with schedules disabled by default and optional
-      runtime overrides.
+      Automatically detects plaintext single-Agent archives (v1.0/v1.1/v2.0), v2.0 multi-Agent
+      migration bundles, and Argon2id + AES-256-GCM encrypted backups. Validates zip-slip,
+      symlinks, zip bombs, binary asset magic bytes, schema version, secret-bearing fields, and
+      embedded credentials. When dry_run=true, returns smart target runtime mapping, candidate
+      computers, per-Agent conflict detection, workspace module preview, and projected Post-import
+      Checklist. When dry_run=false, creates/merges/overwrites Agents (merging Another Me without
+      duplication), opens Direct Rooms, restores memory/skills/MCPs/disabled Routines/disabled
+      Look Around, restores selected workspace modules, and returns the Post-import Checklist.
     parameters:
       - name: dry_run
         in: query
         required: false
         schema:
           type: boolean
-        description: Validate and preview the import plan without creating an Agent.
+        description: Validate and preview the import plan without creating or mutating state.
     requestBody:
       required: true
       content:
@@ -95,7 +177,7 @@ importAgentPackage:
             schema:
               $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageImportResponse"
       "201":
-        description: General Agent imported from the verified package.
+        description: Agent(s) and optional workspace settings imported from the verified archive.
         content:
           application/json:
             schema:
@@ -113,11 +195,15 @@ importAgentPackage:
       "413":
         $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
       "422":
-        description: Import refused because the archive contains detected credentials.
+        description: >-
+          Import refused because credentials were detected (blocked=true) or a passphrase is
+          missing/invalid (error code PASSPHRASE_REQUIRED or INVALID_PASSPHRASE).
         content:
           application/json:
             schema:
-              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+              oneOf:
+                - $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+                - $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
 
 previewChatAgentPackage:
   parameters:
@@ -129,13 +215,14 @@ previewChatAgentPackage:
   post:
     tags: [Agents]
     operationId: previewChatTenantAgentPackage
-    summary: Run one stateless, zero-permission sandbox trial turn against a .linger-agent.zip package.
+    summary: Run one stateless, zero-permission sandbox trial turn against a plaintext single-Agent package.
     description: >-
-      Validates and secret-scans a v1.0 or v1.1 .linger-agent.zip archive in memory,
-      enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED
-      when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback
-      inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence,
-      zero tools, zero MCP servers, and zero personal memory or knowledge access.
+      Validates and secret-scans a plaintext v1.0, v1.1, or v2.0 single-Agent .linger-agent.zip
+      archive in memory (strictly rejecting encrypted backups and multi-Agent bundles), enforces
+      a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when
+      exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference
+      with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero
+      MCP servers, and zero personal memory or knowledge access.
     requestBody:
       required: true
       content:

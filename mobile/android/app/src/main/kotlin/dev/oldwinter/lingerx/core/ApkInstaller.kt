@@ -117,7 +117,7 @@ object ApkInstaller {
             PackageManager.GET_SIGNATURES
         }
 
-    private fun installedInfo(context: Context): PackageInfo? {
+    internal fun installedInfo(context: Context): PackageInfo? {
         val pm = context.packageManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(signingFlags.toLong()))
@@ -127,7 +127,7 @@ object ApkInstaller {
         }
     }
 
-    private fun archiveInfo(pm: PackageManager, path: String): PackageInfo? =
+    internal fun archiveInfo(pm: PackageManager, path: String): PackageInfo? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(signingFlags.toLong()))
         } else {
@@ -135,7 +135,7 @@ object ApkInstaller {
             pm.getPackageArchiveInfo(path, signingFlags)
         }
 
-    private fun signingDigests(info: PackageInfo?): Set<String> {
+    internal fun signingDigests(info: PackageInfo?): Set<String> {
         if (info == null) return emptySet()
         val sigs: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             info.signingInfo?.let { si ->

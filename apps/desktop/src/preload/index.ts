@@ -5,6 +5,7 @@ import {
   framelessVoiceIslandInset,
   supportsFramelessVoiceIsland,
   type ComputerStatus,
+  type DeferredBackgroundUpgradeState,
   type DesktopDriverInstallState,
   type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
@@ -102,6 +103,14 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localAccountSyncPassword, password),
   },
   networkActivity: (clear) => ipcRenderer.invoke(IPC.networkActivity, clear),
+  optionalPacks: {
+    getSnapshot: () => ipcRenderer.invoke(IPC.optionalPacksSnapshot),
+    previewInstall: (packId) =>
+      ipcRenderer.invoke(IPC.optionalPacksPreview, packId),
+    install: (packId, confirmed) =>
+      ipcRenderer.invoke(IPC.optionalPacksInstall, { packId, confirmed }),
+    cancel: (packId) => ipcRenderer.invoke(IPC.optionalPacksCancel, packId),
+  },
   localServer: {
     owned: () => ipcRenderer.invoke(IPC.localServerOwned),
   },
@@ -134,6 +143,24 @@ const api: LingerDesktopApi = {
     getGuardReport: () => ipcRenderer.invoke(IPC.updateGetGuardReport),
     rollbackToPreviousVersion: () =>
       ipcRenderer.invoke(IPC.updateRollbackToVersion),
+    getDeferredBackgroundUpgrade: () =>
+      ipcRenderer.invoke(IPC.updateDeferredState),
+    onDeferredBackgroundUpgrade: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DeferredBackgroundUpgradeState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.updateDeferredStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.updateDeferredStateEvent, listener);
+      };
+    },
+    drainAndSwitchBackgroundEngine: () =>
+      ipcRenderer.invoke(IPC.updateDeferredDrain),
+    cancelBackgroundEngineDrain: () =>
+      ipcRenderer.invoke(IPC.updateDeferredCancelDrain),
+    forceSwitchBackgroundEngine: () =>
+      ipcRenderer.invoke(IPC.updateDeferredForceSwitch),
   },
   about: {
     getInfo: () => ipcRenderer.invoke(IPC.aboutInfo),
@@ -284,6 +311,11 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.artifactFilesDownload, request),
     revealInFolder: (request) =>
       ipcRenderer.invoke(IPC.artifactFilesReveal, request),
+  },
+  agentPackages: {
+    savePackage: (request) => ipcRenderer.invoke(IPC.agentPackageSave, request),
+    revealSavedPackage: (savedPath) =>
+      ipcRenderer.invoke(IPC.agentPackageReveal, savedPath),
   },
   piRuntime: {
     prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),

@@ -37,7 +37,8 @@ export type SecondaryRouteKey =
   | "studio"
   | "moments"
   | "ideas"
-  | "goals";
+  | "goals"
+  | "evolution-atlas";
 
 export async function loadSecondaryRoute(
   key: SecondaryRouteKey,
@@ -193,6 +194,12 @@ export async function loadSecondaryRoute(
       return {
         Component: (await import("@/features/personal-pulse/goals-page"))
           .GoalsPage,
+      };
+    case "evolution-atlas":
+      return {
+        Component: (
+          await import("@/features/evolution-atlas/evolution-atlas-page")
+        ).EvolutionAtlasPage,
       };
   }
 }

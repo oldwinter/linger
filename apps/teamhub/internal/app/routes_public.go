@@ -219,6 +219,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/tenants/:tenantId/agents/:agentId/skill-bindings/:skillId", nil, session, a.putAgentSkillBinding),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/skill-packages", httpapi.UploadAgentSkillPackageParams{}, session, a.uploadAgentSkillPackage),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/export-package", nil, session, a.exportTenantAgentPackage),
+		route(http.MethodPost, "/v0/tenants/:tenantId/agent-packages/export-bundle", nil, session, a.exportTenantAgentBundle),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/import-package", httpapi.ImportTenantAgentPackageParams{}, session, a.importTenantAgentPackage),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/package-preview-chat", nil, session, a.previewChatTenantAgentPackage),
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/mcp-servers", nil, session, a.listAgentMcpServers),

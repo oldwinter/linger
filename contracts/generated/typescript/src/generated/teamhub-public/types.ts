@@ -7427,10 +7427,32 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip package.
-     * @description Builds a declarative .linger-agent.zip archive containing manifest.json, SOUL.md, optional curated MEMORY.md, bound Skill files, schedules.json (all schedules forced enabled=false), and non-secret HTTP/SSE MCP server descriptors (stripping all local stdio MCPs, secrets, webhooks, OAuth tokens, and import notes). Runs a strict secret scanner across every file before emitting any archive bytes; if any secret is detected, returns 422 with blocked=true and sanitized location findings without producing an archive.
+     * Export a Sponsor-owned Agent as a Schema v2.0 secret-scanned .linger-agent.zip or encrypted backup.
+     * @description Builds a declarative Schema v2.0 .linger-agent.zip archive containing manifest.json, SOUL.md, optional custom avatar image, full curated working memory (MEMORY.md, summary, monthly journals, retired ledger), bound Skill packages (including allowed static binary assets and binding configs), routines.json (all routines forced enabled=false), look_around.json (forced enabled=false), non-secret MCP server descriptors (preserving allowed_tools plus stdio/local HTTP templates while stripping all secrets), and integrations_checklist.json. Runs a strict secret scanner across every text file before emitting any bytes; if secrets are detected and redact_secrets is false, returns 422 with blocked=true and sanitized redacted_snippet findings. Supports redact_secrets=true for in-memory redaction and optional Argon2id + AES-256-GCM passphrase encryption.
      */
     post: operations["exportTenantAgentPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agent-packages/export-bundle": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export multiple Sponsor-owned Agents (including Another Me) and optional workspace modules as a v2.0 migration bundle.
+     * @description Builds a Schema v2.0 linger-agent-bundle migration archive containing bundle.json, each selected Agent under agents/<slug>/, tenant-shared non-secret MCP declarations, and optional workspace/personal_profile.json (L1 Personal Profile & User Memory), workspace/my_rules.json (My Rules), and workspace/account_settings.json (non-secret account profile, voice settings, system model routes, privacy router policy/glossary, and optional client_preferences). Never exports passwords, API keys, OAuth tokens, or device private keys. Supports redact_secrets=true and optional Argon2id + AES-256-GCM passphrase encryption.
+     */
+    post: operations["exportTenantAgentBundle"];
     delete?: never;
     options?: never;
     head?: never;
@@ -7449,8 +7471,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Preview or import a declarative .linger-agent.zip package as a General Agent.
-     * @description Safely validates a .linger-agent.zip upload against zip-slip, symlinks, zip bombs, unknown schema versions, secret-bearing fields, and embedded credentials. When dry_run=true, returns a structured import plan (comes, stripped, warnings, required_connectors). When confirmed (dry_run=false), creates the General Agent with schedules disabled by default and optional runtime overrides.
+     * Preview or import a v1.0/v1.1/v2.0 single-Agent archive, v2.0 migration bundle, or encrypted backup.
+     * @description Automatically detects plaintext single-Agent archives (v1.0/v1.1/v2.0), v2.0 multi-Agent migration bundles, and Argon2id + AES-256-GCM encrypted backups. Validates zip-slip, symlinks, zip bombs, binary asset magic bytes, schema version, secret-bearing fields, and embedded credentials. When dry_run=true, returns smart target runtime mapping, candidate computers, per-Agent conflict detection, workspace module preview, and projected Post-import Checklist. When dry_run=false, creates/merges/overwrites Agents (merging Another Me without duplication), opens Direct Rooms, restores memory/skills/MCPs/disabled Routines/disabled Look Around, restores selected workspace modules, and returns the Post-import Checklist.
      */
     post: operations["importTenantAgentPackage"];
     delete?: never;
@@ -7471,8 +7493,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Run one stateless, zero-permission sandbox trial turn against a .linger-agent.zip package.
-     * @description Validates and secret-scans a v1.0 or v1.1 .linger-agent.zip archive in memory, enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
+     * Run one stateless, zero-permission sandbox trial turn against a plaintext single-Agent package.
+     * @description Validates and secret-scans a plaintext v1.0, v1.1, or v2.0 single-Agent .linger-agent.zip archive in memory (strictly rejecting encrypted backups and multi-Agent bundles), enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
      */
     post: operations["previewChatTenantAgentPackage"];
     delete?: never;
@@ -16125,6 +16147,8 @@ export interface components {
       rule: string;
       severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
       masked_location: string;
+      /** @description Safe surrounding line excerpt with the matched secret replaced by [REDACTED]. */
+      redacted_snippet?: string;
     };
     WikiGardenBlockedResponse: {
       /** @description Always true when secret scanning blocks public Knowledge Garden export. */
@@ -19215,18 +19239,24 @@ export interface components {
       enabled?: boolean;
     };
     AgentPackageExportRequest: {
-      /** @description Include curated working memory (MEMORY.md) in the exported archive. Defaults to true. */
+      /** @description Include curated working memory (MEMORY.md, summary, journals, and retired ledger). Defaults to true. */
       include_memory?: boolean;
-      /** @description Include Agent schedules in schedules.json with every schedule forced enabled=false. Defaults to true. */
+      /** @description Include Agent routines in routines.json with every routine forced enabled=false. Defaults to true. */
       include_schedules?: boolean;
-      /** @description Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true. */
+      /** @description Include Look Around proactive sweep settings forced enabled=false. Defaults to true. */
+      include_look_around?: boolean;
+      /** @description Include non-secret MCP server descriptors (public HTTP/SSE, stdio templates, local HTTP templates, and allowed_tools). Credentials are always stripped. Defaults to true. */
       include_mcp_servers?: boolean;
-      /** @description Include explicitly bound Skill packages under skills/<name>/. Defaults to true. */
+      /** @description Include explicitly bound Skill packages (including allowed static binary assets and binding configs) under skills/<name>/. Defaults to true. */
       include_skills?: boolean;
-      /** @description Optional v1.1 concise tagline displayed on blind-box preview cards. */
+      /** @description Optional concise tagline displayed on preview cards. */
       tagline?: string;
-      /** @description Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials. */
+      /** @description Optional starter prompts (at most 3) shown during 3-turn sandbox trials. */
       demo_prompts?: string[];
+      /** @description When true, automatically replace detected secret values in the in-memory export copy with [REDACTED:<rule>] placeholders instead of blocking with 422, without mutating the live Agent. */
+      redact_secrets?: boolean;
+      /** @description Optional personal backup passphrase. When provided, encrypts the exported archive with Argon2id + AES-256-GCM. Encrypted backups cannot enter the 3-turn sandbox preview chat. */
+      passphrase?: string;
     };
     AgentPackageStrippedItem: {
       kind: string;
@@ -19241,15 +19271,65 @@ export interface components {
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       stripped: components["schemas"]["AgentPackageStrippedItem"][];
     };
+    AgentPackageBundleExportRequest: {
+      /** @description Specific Sponsor-owned Agent Actor IDs to include in the migration bundle. Ignored when include_all_agents is true. */
+      agent_ids?: components["schemas"]["Id"][];
+      /** @description Export every active Sponsor-owned Agent (including Another Me). Defaults to true when agent_ids is empty. */
+      include_all_agents?: boolean;
+      /** @description Include full Agent working memory, summaries, and monthly journals. Defaults to true. */
+      include_memory?: boolean;
+      /** @description Include bound Skill packages and metadata. Defaults to true. */
+      include_skills?: boolean;
+      /** @description Include scheduled and event-triggered Routines (forced enabled=false). Defaults to true. */
+      include_schedules?: boolean;
+      /** @description Include Look Around configs (forced enabled=false). Defaults to true. */
+      include_look_around?: boolean;
+      /** @description Include per-Agent and tenant-shared MCP server descriptors (credentials stripped). Defaults to true. */
+      include_mcp_servers?: boolean;
+      /** @description Include L1 Personal Profile and L1 User Memory in workspace/personal_profile.json. Defaults to false. */
+      include_personal_profile?: boolean;
+      /** @description Include My Rules (proactive guidelines) in workspace/my_rules.json. Defaults to false. */
+      include_my_rules?: boolean;
+      /** @description Include non-secret Account profile, Voice/TTS settings, System Model Routes, Privacy Router policy/glossary, and optional client_preferences in workspace/account_settings.json. Defaults to false. */
+      include_account_settings?: boolean;
+      /** @description Optional client/desktop-local UI preferences JSON (theme, language, interface mode, navigation) packaged verbatim for cross-device restore (max 64 KiB). */
+      client_preferences?: {
+        [key: string]: unknown;
+      };
+      /** @description Automatically redact detected secrets in the exported copy with [REDACTED:<rule>] instead of blocking. */
+      redact_secrets?: boolean;
+      /** @description Optional passphrase to encrypt the migration bundle with Argon2id + AES-256-GCM. */
+      passphrase?: string;
+    };
+    /** @enum {string} */
+    AgentPackageVisibilityScope: "sponsor" | "workspace";
+    /**
+     * @description Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned Agent name or Another Me identity.
+     * @enum {string}
+     */
+    AgentPackageConflictPolicy:
+      | "rename"
+      | "skip"
+      | "overwrite"
+      | "merge_into_another_me";
+    /**
+     * @description Merge strategy for workspace-level personal profile, user memory, My Rules, and global settings when the target device already has data.
+     * @enum {string}
+     */
+    AgentPackageWorkspaceMergePolicy: "keep_existing" | "merge" | "replace";
+    /** @enum {string} */
+    AgentPackageMultipartBool: "true" | "false";
     AgentPackagePublicImportMultipart: {
       /**
        * Format: binary
-       * @description Declarative .linger-agent.zip archive to preview or import.
+       * @description Declarative .linger-agent.zip archive, v2.0 migration bundle, or encrypted .linger-backup.enc archive.
        */
       package: string;
-      /** @description Optional Agent display name override. */
+      /** @description Optional decryption passphrase for an Argon2id + AES-256-GCM encrypted backup package. */
+      passphrase?: string;
+      /** @description Optional Agent display name override for single-Agent imports. */
       name?: string;
-      /** @description Optional target Computer ID override for the imported General Agent. */
+      /** @description Optional target Computer ID override for imported Agents. */
       computer_id?: string;
       /** @description Optional target workspace grant ID override. */
       workspace_grant_id?: string;
@@ -19259,35 +19339,57 @@ export interface components {
       model?: string;
       /** @description Optional reasoning effort override. */
       reasoning_effort?: string;
-      /**
-       * @description Optional Agent visibility scope override. Defaults to sponsor.
-       * @enum {string}
-       */
-      visibility_scope?: "sponsor" | "tenant";
-      /**
-       * @description Whether to seed imported working memory when present in the archive. Defaults to true.
-       * @enum {string}
-       */
-      import_memory?: "true" | "false";
-      /**
-       * @description Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
-       * @enum {string}
-       */
-      import_mcp_servers?: "true" | "false";
+      /** @description Optional Agent visibility scope override. Defaults to sponsor. */
+      visibility_scope?: components["schemas"]["AgentPackageVisibilityScope"];
+      conflict_policy?: components["schemas"]["AgentPackageConflictPolicy"];
+      workspace_merge_policy?: components["schemas"]["AgentPackageWorkspaceMergePolicy"];
+      /** @description Whether to restore Agent working memory, summary, and monthly journals. Defaults to true. */
+      import_memory?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import/reuse packaged Skills. Defaults to true. */
+      import_skills?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import direct-room Routines (always disabled by default). Defaults to true. */
+      import_schedules?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import Look Around config (always disabled by default). Defaults to true. */
+      import_look_around?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to register MCP servers from the archive. Defaults to true. */
+      import_mcp_servers?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore L1 Personal Profile and User Memory from a migration bundle. Defaults to true. */
+      import_personal_profile?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore My Rules from a migration bundle. Defaults to true. */
+      import_my_rules?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore non-secret Account global settings and return client_preferences from a migration bundle. Defaults to true. */
+      import_account_settings?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Optional JSON array of per-Agent overrides (slug, include, name, conflict_policy, computer_id, workspace_grant_id, runtime_type, model, reasoning_effort, visibility_scope). */
+      agent_overrides_json?: string;
+    };
+    /** @enum {string} */
+    AgentPackageAgentType: "general" | "anotherme";
+    AgentPackageSuggestedRuntime: {
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
     };
     AgentPackageManifestSummary: {
       schema_version: string;
       package_kind: string;
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      visibility_scope?: components["schemas"]["AgentPackageVisibilityScope"];
+      inherit_shared_mcps?: boolean;
       tagline?: string;
       demo_prompts?: string[];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       has_memory: boolean;
+      has_memory_summary?: boolean;
+      journal_months?: string[];
       memory_files: string[];
       skills: string[];
       schedules_count: number;
+      has_look_around?: boolean;
       mcp_servers_count: number;
+      suggested_runtime?: components["schemas"]["AgentPackageSuggestedRuntime"];
     };
     /** @enum {string} */
     AgentPackagePlanItemKind:
@@ -19308,24 +19410,154 @@ export interface components {
       warnings: string[];
       required_connectors: string[];
     };
+    /** @enum {string} */
+    AgentPackageImportAction: "created" | "merged" | "overwritten" | "skipped";
     AgentPackageImportedAgent: {
       actor_id: components["schemas"]["Id"];
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      action?: components["schemas"]["AgentPackageImportAction"];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       direct_room_id?: components["schemas"]["Id"];
       memory_imported: boolean;
       skills_imported: number;
+      skills_reused?: number;
       schedules_imported: number;
+      look_around_imported?: boolean;
       mcp_servers_imported: number;
+    };
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionStatus: "resolved" | "needs_setup";
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionMatchKind:
+      | "explicit"
+      | "exact"
+      | "same_harness_fallback"
+      | "cross_harness_fallback"
+      | "default_available"
+      | "needs_setup";
+    AgentPackageRuntimeResolution: {
+      status: components["schemas"]["AgentPackageRuntimeResolutionStatus"];
+      match_kind: components["schemas"]["AgentPackageRuntimeResolutionMatchKind"];
+      suggested?: components["schemas"]["AgentPackageSuggestedRuntime"];
+      computer_id?: string;
+      computer_display_name?: string;
+      workspace_grant_id?: string;
+      workspace_grant_label?: string;
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
+      reason?: string;
+    };
+    AgentPackageImportAgentItem: {
+      slug: string;
+      agent_type: components["schemas"]["AgentPackageAgentType"];
+      conflict_detected: boolean;
+      existing_actor_id?: components["schemas"]["Id"];
+      existing_agent_name?: string;
+      effective_conflict_policy: components["schemas"]["AgentPackageConflictPolicy"];
+      runtime_resolution: components["schemas"]["AgentPackageRuntimeResolution"];
+      manifest: components["schemas"]["AgentPackageManifestSummary"];
+      plan: components["schemas"]["AgentPackageImportPlan"];
+      imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    AgentPackageTargetWorkspaceGrant: {
+      grant_id: string;
+      label: string;
+      mode: string;
+    };
+    AgentPackageTargetRuntime: {
+      type: string;
+      status: string;
+      default_model?: string;
+      models: string[];
+    };
+    AgentPackageTargetComputer: {
+      computer_id: string;
+      display_name: string;
+      status: string;
+      workspace_grants: components["schemas"]["AgentPackageTargetWorkspaceGrant"][];
+      runtimes: components["schemas"]["AgentPackageTargetRuntime"][];
+    };
+    AgentPackageWorkspacePreview: {
+      has_personal_profile: boolean;
+      has_user_memory: boolean;
+      has_my_rules: boolean;
+      my_rules_count: number;
+      has_account_profile: boolean;
+      has_voice_settings: boolean;
+      system_model_routes_count: number;
+      has_privacy_router: boolean;
+      has_client_preferences: boolean;
+      shared_mcps_count: number;
+    };
+    AgentPackageWorkspaceImportResult: {
+      personal_profile_action?: string;
+      user_memory_action?: string;
+      my_rules_action?: string;
+      account_profile_action?: string;
+      voice_settings_action?: string;
+      system_model_routes_action?: string;
+      privacy_router_action?: string;
+      shared_mcps_imported: number;
+      client_preferences?: {
+        [key: string]: unknown;
+      };
+      warnings?: string[];
+    };
+    /** @enum {string} */
+    AgentPackageChecklistCategory:
+      | "runtime_mapping"
+      | "oauth_connector"
+      | "mcp_credentials"
+      | "mcp_stdio_review"
+      | "mcp_local_http"
+      | "routine_enable"
+      | "group_routine"
+      | "look_around_enable"
+      | "webhook_recreate"
+      | "external_channel_reconnect"
+      | "workspace_settings_review";
+    /** @enum {string} */
+    AgentPackageChecklistSeverity: "action_required" | "review" | "info";
+    AgentPackageChecklistItem: {
+      category: components["schemas"]["AgentPackageChecklistCategory"];
+      severity: components["schemas"]["AgentPackageChecklistSeverity"];
+      agent_slug?: string;
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      title: string;
+      detail: string;
+      target_name?: string;
+      metadata?: {
+        [key: string]: unknown;
+      };
+    };
+    /** @description Summary of automatic in-memory secret redactions applied during export. */
+    AgentPackageRedactionItem: {
+      file: string;
+      line: number;
+      rule: string;
+      count: number;
     };
     AgentPackageImportResponse: {
       dry_run: boolean;
       blocked: boolean;
+      encrypted?: boolean;
+      package_kind?: string;
+      schema_version?: string;
       manifest: components["schemas"]["AgentPackageManifestSummary"];
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+      agents?: components["schemas"]["AgentPackageImportAgentItem"][];
+      available_computers?: components["schemas"]["AgentPackageTargetComputer"][];
+      workspace_preview?: components["schemas"]["AgentPackageWorkspacePreview"];
+      workspace_import?: components["schemas"]["AgentPackageWorkspaceImportResult"];
+      post_import_checklist?: components["schemas"]["AgentPackageChecklistItem"][];
+      redactions?: components["schemas"]["AgentPackageRedactionItem"][];
     };
     /**
      * @description Allowed transcript roles in a stateless 3-turn sandbox preview.
@@ -19337,7 +19569,7 @@ export interface components {
       content: string;
     };
     AgentPackagePreviewChatRequest: {
-      /** @description Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1). */
+      /** @description Base64-encoded plaintext single-Agent .linger-agent.zip archive bytes (v1.0, v1.1, or v2.0). Encrypted archives and bundles are strictly rejected. */
       archive_base64: string;
       /** @description Alternating user/assistant preview messages ending with a user turn. Server strictly enforces at most 3 user turns. */
       messages: components["schemas"]["AgentPackagePreviewMessage"][];
@@ -33950,15 +34182,18 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Verified declarative .linger-agent.zip archive. */
+      /** @description Verified declarative .linger-agent.zip or encrypted .linger-backup.enc archive. */
       200: {
         headers: {
           "Content-Disposition"?: string;
           "X-Linger-Package-Sha256"?: string;
+          "X-Linger-Package-Encrypted"?: string;
+          "X-Linger-Package-Redactions-Count"?: string;
           [name: string]: unknown;
         };
         content: {
           "application/zip": string;
+          "application/octet-stream": string;
         };
       };
       400: components["responses"]["BadRequest"];
@@ -33976,10 +34211,54 @@ export interface operations {
       };
     };
   };
+  exportTenantAgentBundle: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentPackageBundleExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified v2.0 migration bundle (.linger-agent.zip or encrypted .linger-backup.enc). */
+      200: {
+        headers: {
+          "Content-Disposition"?: string;
+          "X-Linger-Package-Sha256"?: string;
+          "X-Linger-Package-Encrypted"?: string;
+          "X-Linger-Package-Redactions-Count"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/zip": string;
+          "application/octet-stream": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Bundle export refused because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+    };
+  };
   importTenantAgentPackage: {
     parameters: {
       query?: {
-        /** @description Validate and preview the import plan without creating an Agent. */
+        /** @description Validate and preview the import plan without creating or mutating state. */
         dry_run?: boolean;
       };
       header?: never;
@@ -34003,7 +34282,7 @@ export interface operations {
           "application/json": components["schemas"]["AgentPackageImportResponse"];
         };
       };
-      /** @description General Agent imported from the verified package. */
+      /** @description Agent(s) and optional workspace settings imported from the verified archive. */
       201: {
         headers: {
           [name: string]: unknown;
@@ -34018,13 +34297,15 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
-      /** @description Import refused because the archive contains detected credentials. */
+      /** @description Import refused because credentials were detected (blocked=true) or a passphrase is missing/invalid (error code PASSPHRASE_REQUIRED or INVALID_PASSPHRASE). */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+          "application/json":
+            | components["schemas"]["AgentPackageBlockedResponse"]
+            | components["schemas"]["ErrorResponse"];
         };
       };
     };

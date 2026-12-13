@@ -22,6 +22,11 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   subAvailableShell: "A new installer is available to download",
   subDownloading: "Downloading in the background",
   subWaiting: "Ready once your active task finishes",
+  subWaitingVoice: "Waiting for your active voice session to finish",
+  subWaitingBreaking:
+    "Includes a runtime change; will restart automatically once active tasks finish",
+  subWaitingCleanRestart:
+    "Will restart automatically once active tasks finish on this installation",
   subInstalling: "Applying update…",
   subRollback: "Previous update rolled back safely to {version}",
   subFailed: "Could not complete update; staying on {version}",
@@ -69,6 +74,7 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   giftForYou: "For you",
   giftTryIt: "Try it",
   giftGotIt: "Got it",
+  giftEvolutionAtlas: "Full Evolution Atlas",
   giftMoreCount: "+{count} more",
   giftLoadError: "Could not load release notes right now. Try again later.",
   giftFallbackFixes: "This release focuses on reliability and stability fixes.",
@@ -84,4 +90,23 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
     "Guard report: background daemon stayed connected during upgrade.",
   giftGuardCleanUpgrade:
     "Guard report: background upgrade completed with local data intact.",
+
+  // Deferred background engine switch strip (after zero-interrupt shell restart)
+  deferredPendingWithTasks: {
+    one: "Updated to {version} · Background engine will switch after {count} active task finishes",
+    other:
+      "Updated to {version} · Background engine will switch after {count} active tasks finish",
+  },
+  deferredPendingIdle:
+    "Updated to {version} · Switching background engine once idle",
+  deferredDraining: "Draining tasks to switch background engine to {version}…",
+  deferredSwitching: "Switching background engine to {version}…",
+  deferredFailed: "Background engine switch failed",
+  deferredDrainAction: "Switch after current tasks",
+  deferredCancelDrainAction: "Allow new tasks",
+  deferredForceAction: "Switch now",
+  deferredForceConfirmPrompt: "Stop active tasks and switch engine now?",
+  deferredForceConfirmOk: "Confirm switch",
+  deferredForceConfirmCancel: "Cancel",
+  deferredRetryAction: "Retry switch",
 });

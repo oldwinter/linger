@@ -4625,6 +4625,14 @@
       "apps/computer/local-daemon/internal/localmodels/speech.go",
       "apps/computer/local-daemon/internal/localmodels/tts.go"
     ],
+    "merged := mergeSpeechDownloadProgressWithTracker(tracker, model.ID, model.Download, &wire.LocalSpeechDownloadProgress{": [
+      "apps/computer/local-daemon/internal/localmodels/speech.go",
+      "apps/computer/local-daemon/internal/localmodels/tts.go"
+    ],
+    "merged := mergeSpeechDownloadProgressWithTracker(tracker, model.ID, prevDownload, buildSidecarDownloadProgress(dlStep, ev), now)": [
+      "apps/computer/local-daemon/internal/localmodels/speech.go",
+      "apps/computer/local-daemon/internal/localmodels/tts.go"
+    ],
     "Message: \"Privacy Airlock is active and requires the local multi-protocol gateway proxy before forwarding to Magpie.\",": [
       "apps/computer/local-daemon/internal/daemon/external_gateway.go",
       "apps/computer/local-daemon/internal/localmodels/external_gateway_proxy.go"
@@ -5728,6 +5736,10 @@
     "versions, err := queries.GetMessageAttachmentDocumentVersions(ctx, store.GetMessageAttachmentDocumentVersionsParams{": [
       "apps/teamhub/internal/collaboration/message_attachments.go",
       "apps/teamhub/internal/messagecreation/core.go"
+    ],
+    "viewModel.showToast(message = msg, actionLabel = actionLabel, onAction = onAction)": [
+      "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/MainActivity.kt",
+      "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/ui/screens/HelpersRouteHost.kt"
     ],
     "WHERE excluded.document_id=document.id AND excluded.tenant_id=document.tenant_id": [
       "apps/teamhub/internal/document/wiki_incremental.go",

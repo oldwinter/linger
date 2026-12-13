@@ -248,8 +248,28 @@ export function DesktopUpdateSheet({
         return t(m.subAvailableShell);
       case "downloading":
         return t(m.subDownloading);
-      case "waiting":
+      case "waiting": {
+        const reason =
+          state?.kind === "waiting" ? state.waitingReason : undefined;
+        if (reason === "voice_active") {
+          return t(m.subWaitingVoice);
+        }
+        if (
+          reason === "breaking_update" ||
+          reason === "incompatible_protocol" ||
+          reason === "incompatible_backend"
+        ) {
+          return t(m.subWaitingBreaking);
+        }
+        if (
+          reason === "unsafe_runtime_path" ||
+          reason === "platform_unsupported" ||
+          reason === "daemon_not_detachable"
+        ) {
+          return t(m.subWaitingCleanRestart);
+        }
         return t(m.subWaiting);
+      }
       case "installing":
         return t(m.subInstalling);
       case "rollback":

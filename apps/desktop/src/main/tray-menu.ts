@@ -1,5 +1,9 @@
 import type { Translate } from "../i18n/language.js";
-import type { DesktopInterfaceMode, UpdateScope } from "../shared/api.js";
+import type {
+  DeferredBackgroundUpgradeState,
+  DesktopInterfaceMode,
+  UpdateScope,
+} from "../shared/api.js";
 import type { ComputerUseApp } from "./computer-daemon.js";
 import {
   sanitizeTrayText,
@@ -23,6 +27,7 @@ export const LOCAL_MODEL_CHECKUP_NAVIGATE_PATH = "/settings/models/checkup";
 export const PINNED_CARDS_NAVIGATE_PATH = "/library/pinned-cards";
 export const SETTINGS_NAVIGATE_PATH = "/settings";
 export const ABOUT_NAVIGATE_PATH = "/settings/about";
+export const EVOLUTION_ATLAS_NAVIGATE_PATH = "/evolution";
 
 const MAX_SUBMENU_LABEL_CHARS = 40;
 const MAX_TERMINALS_SUBMENU_ITEMS = 8;
@@ -49,6 +54,7 @@ export type TrayMenuIconName =
   | "reconnect"
   | "mobile-companion"
   | "about"
+  | "evolution-atlas"
   | "update"
   | "settings"
   | "logs"
@@ -89,11 +95,15 @@ export type TrayAction =
   | "stop-computer-use-app"
   | "stop-all-computer-use"
   | "open-about"
+  | "open-evolution-atlas"
   | "open-settings"
   | "install-update"
   | "install-update-now"
   | "cancel-update-wait"
   | "check-update"
+  | "drain-background-engine"
+  | "cancel-background-engine-drain"
+  | "force-switch-background-engine"
   | "show-logs"
   | "copy-recent-logs"
   | "save-diagnostics"
@@ -154,6 +164,8 @@ export interface TrayMenuState {
   readonly hudIslandCustomPosition?: boolean;
   // Whether downloaded updates automatically install once tasks stay idle.
   readonly autoInstallUpdatesWhenIdle?: boolean;
+  // Deferred background engine switch state after a zero-interrupt shell restart.
+  readonly deferredUpgrade?: DeferredBackgroundUpgradeState;
   // Currently configured global shortcuts (null when disabled).
   readonly quickPanelAccelerator?: string | null;
   readonly quickNoteAccelerator?: string | null;
@@ -820,6 +832,7 @@ export const trayMenu = (
   }
 
   group1.push(...computerUseItems(state.computerUseApps, t));
+  group1.push(...deferredUpgradeItems(state.deferredUpgrade, t));
 
   // Group 2: Primary launch & quick capture.
   const group2: TrayMenuItem[] = [
@@ -869,6 +882,12 @@ export const trayMenu = (
       icon: "about",
       label: t(m.about),
       ...(state.appVersion ? { sublabel: `v${state.appVersion}` } : {}),
+    },
+    {
+      kind: "action",
+      action: "open-evolution-atlas",
+      icon: "evolution-atlas",
+      label: t(m.evolutionAtlas),
     },
     ...updateItems(state.update, state.autoInstallUpdatesWhenIdle, t),
     {
@@ -967,6 +986,66 @@ function computerUseItems(
       label: t(m.computerUse),
       icon: "computer-use",
       items: entries,
+    },
+  ];
+}
+
+function deferredUpgradeItems(
+  deferred: TrayMenuState["deferredUpgrade"],
+  t: Translate,
+): TrayMenuItem[] {
+  if (!deferred || deferred.phase === "idle") return [];
+  const version = deferred.targetVersion ?? "";
+  const activeCount = deferred.activeOperations + deferred.activeModelInvokes;
+  if (deferred.phase === "switching") {
+    return [
+      {
+        kind: "label",
+        label: t(m.deferredEngineSwitching, { version }),
+      },
+    ];
+  }
+  if (deferred.phase === "failed") {
+    return [
+      {
+        kind: "label",
+        label: t(m.deferredEngineFailed),
+      },
+      {
+        kind: "action",
+        action: "drain-background-engine",
+        label: t(m.deferredEngineDrainAction),
+      },
+      {
+        kind: "action",
+        action: "force-switch-background-engine",
+        label: t(m.deferredEngineForceAction),
+      },
+    ];
+  }
+  const statusLabel =
+    deferred.mode === "draining"
+      ? t(m.deferredEngineDraining, { version })
+      : activeCount > 0
+        ? t(m.deferredEnginePending, { version, count: activeCount })
+        : t(m.deferredEngineIdlePending, { version });
+  return [
+    { kind: "label", label: statusLabel },
+    deferred.mode === "draining"
+      ? {
+          kind: "action",
+          action: "cancel-background-engine-drain",
+          label: t(m.deferredEngineCancelDrainAction),
+        }
+      : {
+          kind: "action",
+          action: "drain-background-engine",
+          label: t(m.deferredEngineDrainAction),
+        },
+    {
+      kind: "action",
+      action: "force-switch-background-engine",
+      label: t(m.deferredEngineForceAction),
     },
   ];
 }

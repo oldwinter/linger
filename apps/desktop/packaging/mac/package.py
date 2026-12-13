@@ -66,9 +66,15 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 DESKTOP = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.dirname(HERE))
-from archive import sha256, tar_gz  # noqa: E402
+from archive import sha256, tar_gz, tar_zst  # noqa: E402
 import computer_tools  # noqa: E402
-from native_bundle import check_runtime, check_seed_manifest, check_teamhub, refresh  # noqa: E402
+from native_bundle import (  # noqa: E402
+    check_runtime,
+    check_seed_manifest,
+    check_teamhub,
+    flatten_staged_native,
+    refresh,
+)
 APP_NAME = "LingerX"
 BUNDLE_ID = "dev.oldwinter.lingerx.desktop"
 # Prompt text for the privacy permissions tasks and voice need. Without
@@ -226,7 +232,15 @@ def stage_app(arch, version, electron_version, workdir, cache):
     target = f"darwin-{arch}"
 
     def ignore(directory, names):
-        ignored = set(shutil.ignore_patterns("*.map", "computer", "computer-tools")(directory, names))
+        ignored = set(
+            shutil.ignore_patterns(
+                "*.map",
+                "computer",
+                "computer-tools",
+                "optional-packs",
+                "optional-packs-staging",
+            )(directory, names)
+        )
         # The other arch's Native services.
         if os.path.basename(directory) == "native":
             ignored |= {name for name in names if name.startswith(("runtime-", "teamhub-"))
@@ -234,6 +248,7 @@ def stage_app(arch, version, electron_version, workdir, cache):
         return ignored
 
     shutil.copytree(dist, os.path.join(app_dir, "dist"), ignore=ignore, symlinks=True)
+    flatten_staged_native(os.path.join(app_dir, "dist", "installer"), target)
     with open(os.path.join(app_dir, "package.json"), "w") as out:
         json.dump({"name": "lingerx-desktop", "productName": APP_NAME, "version": version,
                    "type": "module", "main": "dist/main/index.mjs"}, out, indent=2)
@@ -439,6 +454,33 @@ def check_bundled_archives(app):
                          "in a notarized app")
 
 
+def check_flattened_native_signed(app):
+    """Exits unless every Mach-O file inside flattened native/ folders carries
+    a Developer ID signature with the hardened runtime before notarization."""
+    native = os.path.join(app, NATIVE)
+    if not os.path.isdir(native):
+        return
+    unsigned = []
+    for root, dirnames, files in os.walk(native):
+        dirnames.sort()
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                continue
+            with open(path, "rb") as source:
+                magic = source.read(4)
+                if magic not in MACHO_MAGIC:
+                    continue
+                data = magic + source.read()
+            if not developer_id_signed(data):
+                unsigned.append(os.path.relpath(path, app).replace(os.sep, "/"))
+    if unsigned:
+        sys.exit(
+            f"flattened native/ holds {len(unsigned)} Mach-O files without a Developer ID "
+            f"signature (first: {unsigned[0]})"
+        )
+
+
 def signing_scopes(app, path):
     """rcodesign scopes that select every architecture of the Mach-O at path.
 
@@ -536,10 +578,14 @@ class Signing:
             refresh(native, target, shared_node=os.path.join(app, TOOLS_NODE))
         resources = os.path.join(app, RESOURCES)
         staged = os.path.join(computer_tools.STAGED, target, computer_tools.TOOLS)
+        kept = []
         for relative in CUA_VENDOR_SIGNED:
-            shutil.copy2(os.path.join(staged, relative),
-                         os.path.join(resources, computer_tools.TOOLS, relative))
-        computer_tools.refresh_signed(resources, kept=CUA_VENDOR_SIGNED)
+            source = os.path.join(staged, relative)
+            destination = os.path.join(resources, computer_tools.TOOLS, relative)
+            if os.path.isfile(source) and os.path.isfile(destination):
+                shutil.copy2(source, destination)
+                kept.append(relative)
+        computer_tools.refresh_signed(resources, kept=kept)
         run(*self.app_args(app, shallow=True))
         computer_tools.check(resources, target)
 
@@ -753,8 +799,11 @@ def build_dmg(stage, workdir, output, volume_name, dmg_format="auto"):
 
 
 def update_archive(app, output):
-    """The signed bundle as Linger.app/ in a tar.gz; tar keeps its symlinks."""
-    tar_gz(os.path.dirname(app), os.path.basename(app), output)
+    """Packs the signed bundle as LingerX.app/ in .tar.zst (solid) or .tar.gz."""
+    if output.lower().endswith((".tar.zst", ".tzst")):
+        tar_zst(os.path.dirname(app), os.path.basename(app), output)
+    else:
+        tar_gz(os.path.dirname(app), os.path.basename(app), output)
     print(f"{output} {os.path.getsize(output)} sha256={sha256(output)}", flush=True)
 
 
@@ -769,6 +818,7 @@ def emit_outputs(
     include_update_archive,
     dmg_format="auto",
     skip_dmg_signing=False,
+    update_archive_format="both",
 ):
     """Produces the signed/notarized DMG and optional update archive.
 
@@ -814,15 +864,25 @@ def emit_outputs(
         print(f"{output} {os.path.getsize(output)} sha256={sha256(output)}", flush=True)
 
     if include_update_archive:
-        def make_update():
-            archive = os.path.join(out_dir, f"{APP_NAME}-{version}-{arch}.app.tar.gz")
+        extensions = []
+        if update_archive_format in ("both", "zst"):
+            extensions.append("app.tar.zst")
+        if update_archive_format in ("both", "gz"):
+            extensions.append("app.tar.gz")
+        if not extensions:
+            sys.exit(f"Unsupported --update-archive-format: {update_archive_format}")
+
+        def make_update(extension):
+            archive = os.path.join(out_dir, f"{APP_NAME}-{version}-{arch}.{extension}")
             update_archive(app, archive)
             computer_tools.check_archive(archive, f"{APP_NAME}.app/Contents/Resources/", f"darwin-{arch}")
 
-        # Both threads only read the already-signed, stapled bundle and write
+        # All workers only read the already-signed, stapled bundle and write
         # separate outputs.
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(make_dmg), pool.submit(make_update)]
+        with ThreadPoolExecutor(max_workers=1 + len(extensions)) as pool:
+            futures = [pool.submit(make_dmg)] + [
+                pool.submit(make_update, ext) for ext in extensions
+            ]
             for future in futures:
                 future.result()
     else:
@@ -837,6 +897,8 @@ def main():
     parser.add_argument("--cache", default=os.path.expanduser("~/.cache/linger-desktop"))
     parser.add_argument("--update-archive", action="store_true",
                         help="also write the app archive installed apps update from")
+    parser.add_argument("--update-archive-format", choices=["both", "zst", "gz"], default="both",
+                        help="format for --update-archive (default: both .app.tar.zst and legacy .app.tar.gz)")
     parser.add_argument("--developer-id", help="Developer ID Application certificate and key (.p12)")
     parser.add_argument("--developer-id-password", help="file holding the .p12 password")
     parser.add_argument("--notary-key", help="App Store Connect API key (JSON) for notarization")
@@ -844,6 +906,9 @@ def main():
     parser.add_argument("--self-signed-password", help="file holding the self-signed .p12 password")
     parser.add_argument("--dmg-format", choices=["auto", "ulmo", "udbz"], default="auto",
                         help="DMG compression format (auto uses hdiutil ULMO on macOS, dmgtool UDBZ on Linux)")
+    parser.add_argument("--profile", choices=["slim", "offline-full"],
+                        default=(os.environ.get("LINGER_PACKAGE_PROFILE", "").strip() or "offline-full"),
+                        help="Wave 2B package profile (slim or offline-full)")
     parser.add_argument("--convert-dmg-ulmo", metavar="INPUT_DMG",
                         help="recompress an existing DMG to LZMA ULMO via macOS hdiutil, then sign/notarize it")
     parser.add_argument("--output-dmg", metavar="OUTPUT_DMG",
@@ -894,6 +959,8 @@ def main():
             if args.notary_key:
                 check_bundled_archives(app)
             signing.sign_app(app, f"darwin-{arch}")
+            if args.notary_key:
+                check_flattened_native_signed(app)
             computer_tools.check(os.path.join(app, RESOURCES), f"darwin-{arch}")
             emit_outputs(
                 stage,
@@ -906,6 +973,7 @@ def main():
                 args.update_archive,
                 dmg_format=args.dmg_format,
                 skip_dmg_signing=skip_dmg_signing,
+                update_archive_format=args.update_archive_format,
             )
         finally:
             shutil.rmtree(workdir, ignore_errors=True)

@@ -23,6 +23,7 @@ import { lingerHome } from "@linger/local-installation/home";
 import { isValidSemver } from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
+import { createWindowAgentPackages } from "./agent-packages.js";
 import { AppMenuModule } from "./app-menu.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
@@ -44,6 +45,18 @@ import {
   openConfig,
   type UnreadableConfig,
 } from "./config.js";
+import type * as DeferredUpgradeModule from "./deferred-background-upgrade.js";
+import {
+  createCanSurviveShellRestart,
+  createDeferredSeedGuard,
+  createDesktopDeferredUpgradeCoordinator,
+  createDetachedWorkCallbacks,
+  createPruneStagedRuntimesCallback,
+  prepareStagedShellRuntime,
+  reloadDaemonBinaryForRelease,
+  reloadDaemonBinaryWithRuntime,
+  resolveStartupDaemonContext,
+} from "./deferred-upgrade-wiring.js";
 import { DesktopIpcModule } from "./desktop-ipc.js";
 import { readDevLocalmodelsOverride } from "./dev-localmodels.js";
 import { dialogMessages } from "./dialogs.messages.js";
@@ -56,7 +69,6 @@ import {
   runWindowsDriverInstaller,
   verifyWindowsAuthenticode,
 } from "./windows-driver-platform.js";
-import { EmbeddedComputerUse } from "./embedded-computer-use.js";
 import { EnrollmentModule } from "./enrollment.js";
 import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
@@ -72,11 +84,7 @@ import { IMsgRpc } from "./imsg-rpc.js";
 import { IMsgRuntime } from "./imsg-runtime.js";
 import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
-import {
-  buildV2HealthProbes,
-  resolveColdStartDaemonLaunch,
-  resolveToolsNodePath,
-} from "./v2-runtime-helpers.js";
+import { buildV2HealthProbes } from "./v2-runtime-helpers.js";
 import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
 import { LocalModelsStorage } from "./local-models-storage.js";
@@ -100,6 +108,7 @@ import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
+import { createDesktopOptionalPacks } from "./optional-packs/index.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
@@ -321,12 +330,19 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   } = {};
   const shellVersion =
     (!app.isPackaged && process.env.LINGER_SHELL_VERSION) || VERSION;
+  const daemonRef: { current?: ComputerDaemonModule } = {};
+  const deferredUpgradeRef: {
+    current?: DeferredUpgradeModule.DeferredBackgroundUpgradeCoordinator;
+  } = {};
+  const effectiveShellDaemonPathRef: { current: string } = {
+    current: shellDaemonPath,
+  };
   const activeDaemonExecutable = async (): Promise<string> => {
     if (process.env.LINGER_COMPUTER_DAEMON) {
       return path.resolve(process.env.LINGER_COMPUTER_DAEMON);
     }
     const bundled = await bundleStoreRef.current?.currentDaemonExecutable();
-    return bundled ?? shellDaemonPath;
+    return bundled ?? effectiveShellDaemonPathRef.current;
   };
   const activeAppVersion = async (): Promise<string> => {
     const release = await bundleStoreRef.current
@@ -373,6 +389,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     // The system proxy (fixed or PAC) the voice services reach Soniox with.
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     loginShellEnv: loginShell,
+    ...createDetachedWorkCallbacks({
+      getDaemon: () => daemonRef.current,
+      getDeferredUpgrade: () => deferredUpgradeRef.current,
+    }),
   });
   // Start resolving the active local home in parallel with module construction
   // so cold-start daemon lookup avoids an extra serial disk wait.
@@ -436,8 +456,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }
       : {}),
   });
+  const effectiveComputerToolsDirRef = { current: computerToolsDirectory() };
+  const effectiveToolsNodePathRef: { current?: string } = {};
   const piPrewarmer = new BundledPiPrewarmer({
-    computerToolsDir: computerToolsDirectory(),
+    computerToolsDir: () => effectiveComputerToolsDirRef.current,
+    toolsNodePath: () => effectiveToolsNodePathRef.current,
     log,
   });
   const macPermissions =
@@ -476,17 +499,53 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     : undefined;
   const macAppBundle =
     updateInstall?.kind === "app-bundle" ? updateInstall.appBundle : undefined;
+  const activeLocalHome = await activeLocalHomePromise;
+  const stagedRuntime = await prepareStagedShellRuntime({
+    isPackaged: app.isPackaged,
+    activeLocalHome,
+    shellDaemonPath,
+    rawComputerToolsDir: computerToolsDirectory(),
+    rawTeamhubCliDir: path.join(here, "../teamhub-cli"),
+    updateInstall,
+    resourcesPath: process.resourcesPath,
+    execPath: process.execPath,
+    log,
+  });
+  const effectiveShellDaemonPath = stagedRuntime.daemonPath;
+  const effectiveComputerToolsDir = stagedRuntime.computerToolsDir;
+  const effectiveShellTeamhubCliDirectory = stagedRuntime.teamhubCliDir;
+  effectiveShellDaemonPathRef.current = effectiveShellDaemonPath;
+  effectiveComputerToolsDirRef.current = effectiveComputerToolsDir;
+
   const updater = new UpdaterModule({
     version: VERSION,
     platform: process.platform,
     arch: process.arch,
-    daemonExecutable: shellDaemonPath,
+    daemonExecutable: effectiveShellDaemonPath,
     install: updateInstall,
     downloadDirectory: path.join(userData, "updates"),
     logDirectory: path.join(userData, "logs"),
     fetch: observeDesktop(outboundFetch),
     prepareUpdate: (stagedPath, signal) =>
       localServer.prepareUpdateTool(stagedPath, signal),
+    canSurviveShellRestart: createCanSurviveShellRestart({
+      platform: process.platform,
+      shellVersion,
+      installBundleRoots: stagedRuntime.installBundleRoots,
+      effectiveComputerToolsDir,
+      effectiveTeamhubCliDir: effectiveShellTeamhubCliDirectory,
+      getDaemon: () => daemonRef.current,
+      getBundleStore: () => bundleStoreRef.current,
+    }),
+    canCleanupReplacedBundles: () =>
+      (daemonRef.current?.initialAttachSettled() ?? true) &&
+      !(deferredUpgradeRef.current?.hasPendingUpgrade() ?? false) &&
+      !(daemonRef.current?.pendingBinaryRotation() ?? false),
+    onCleanupReplacedBundlesAllowed: createPruneStagedRuntimesCallback({
+      getHome: () => localServer.home,
+      stagedRuntime,
+      getDaemon: () => daemonRef.current,
+    }),
     announce: (state) => {
       if (!Notification.isSupported()) return;
       const notice = new Notification(updateNotice(state, language.t));
@@ -499,8 +558,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       });
       notice.show();
     },
-    restart: async () => {
-      lifecycle.requestRestart();
+    restart: async (opts) => {
+      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart });
     },
     quit: async () => {
       lifecycle.requestUpdateQuit();
@@ -570,34 +629,30 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             return cachedSigningInfoPromise;
           },
           openExternal: (url: string) => shell.openExternal(url),
-          // The same quit and relaunch path an installed update takes.
-          relaunch: () => {
-            lifecycle.requestRestart();
-          },
+          relaunch: () => lifecycle.requestRestart({ detachDaemon: false }),
         }
       : undefined;
-  const activeLocalHome = await activeLocalHomePromise;
-  const initialDaemon = await resolveColdStartDaemonLaunch({
-    home: activeLocalHome,
-    shellDaemonPath,
-    shellTeamhubCliDirectory: path.join(here, "../teamhub-cli"),
-    shellVersion,
-    resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
-    isPackaged: app.isPackaged,
-  });
-  if (initialDaemon.source === "store") {
-    log.info("computer_daemon.cold_start_store", {
-      appVersion: initialDaemon.appVersion,
-      daemonPath: initialDaemon.daemonPath,
-      teamhubCliDirectory: initialDaemon.teamhubCliDirectory,
-      hasToolsNodePath: Boolean(initialDaemon.toolsNodePath),
+  const { initialDaemon, initialCliNodePath } =
+    await resolveStartupDaemonContext({
+      home: activeLocalHome,
+      stagedRuntime,
+      shellVersion,
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      execPath: process.execPath,
+      log,
     });
-  }
+  effectiveToolsNodePathRef.current = initialDaemon.toolsNodePath;
+  const optionalPacks = createDesktopOptionalPacks(
+    app.isPackaged,
+    outboundFetch,
+  );
   const daemon = new ComputerDaemonModule({
-    createEmbeddedDriver:
-      process.platform === "darwin" && app.isPackaged
-        ? (selected) => new EmbeddedComputerUse(process.resourcesPath, selected)
-        : undefined,
+    // On macOS packaged builds, the detached Go daemon hosts the signed
+    // embedded `cua-driver` process directly from staged `computer-tools`
+    // so Computer Use stays attributed to Linger AND survives Shell restarts.
+    cuaDaemonHosted: process.platform === "darwin" && app.isPackaged,
+    deferBinaryRotationToCoordinator: true,
     spawn: spawnDaemon(
       initialDaemon.daemonPath,
       path.join(userData, "logs", "computer-daemon.log"),
@@ -607,14 +662,16 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     expectedAppVersion: initialDaemon.appVersion || shellVersion,
     credentials,
     directory: daemonDirectory,
-    // The bundled teamhub CLI (or committed V2 store copy), run by the app's
-    // own Node, so runtimes reply with a matching version and the computer needs no Node.
+    // The staged/store teamhub CLI, run by isolated Node so runtimes reply with
+    // a matching version without depending on LingerX.app / LingerX.exe.
     teamhubCliDirectory: initialDaemon.teamhubCliDirectory,
     defaultDisplayName,
     env: daemonEnv(
       loginShell,
       initialDaemon.toolsNodePath,
       initialDaemon.appVersion || shellVersion,
+      effectiveComputerToolsDir,
+      initialCliNodePath,
     ),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     ...(devLocalmodels ? { devLocalmodels } : {}),
@@ -623,6 +680,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       : {}),
     ...desktopPermissions,
   });
+  daemonRef.current = daemon;
   const power = new PowerGuardModule(electronPower());
   const herdrCoreBridge = new HerdrCoreBridgeModule({
     stateDir: path.join(userData, "worktrees"),
@@ -669,8 +727,21 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     seedDirectory,
     target: bundleTarget,
     shouldImportSeed: isLocalServerMode,
+    shouldDeferSeedCommit: createDeferredSeedGuard({
+      daemon,
+      getDeferredUpgrade: () => deferredUpgradeRef.current,
+    }),
   });
   bundleStoreRef.current = bundleStore;
+  const deferredUpgrade = createDesktopDeferredUpgradeCoordinator({
+    windows,
+    localServer,
+    daemon,
+    bundleStore,
+    updater,
+    stagedRuntime,
+  });
+  deferredUpgradeRef.current = deferredUpgrade;
   const bundleUpdater = new BundleUpdaterModule({
     shellVersion,
     target: bundleTarget,
@@ -722,84 +793,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       await localServer.switchRelease(release.appVersion, { services });
     }
     if (changed.includes("backend")) {
-      const currentStoreHome = bundleStore.home;
-      const toolsDir = computerToolsDirectory();
-      if (release.modules.backend.source === "shell") {
-        const toolsNode = resolveToolsNodePath({
-          home: currentStoreHome,
-          resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
-          isPackaged: app.isPackaged,
-        });
-        daemon.reloadBinary({
-          spawn: spawnDaemon(
-            shellDaemonPath,
-            path.join(userData, "logs", "computer-daemon.log"),
-          ),
-          executablePath: shellDaemonPath,
-          appVersion: isValidSemver(release.appVersion)
-            ? release.appVersion
-            : shellVersion,
-          teamhubCliDirectory: path.join(here, "../teamhub-cli"),
-          extraEnv: {
-            ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
-            LINGER_CLI_NODE_PATH: process.execPath,
-            ...(isValidSemver(release.appVersion)
-              ? { LINGER_APP_VERSION: release.appVersion }
-              : {}),
-            ...(existsSync(toolsDir)
-              ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir }
-              : {}),
-          },
-          whenIdle: false,
-          shutdownReason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
-        });
-      } else {
-        const daemonDir = path.join(
-          currentStoreHome,
-          release.modules.backend.path,
-          "computer-daemon",
-        );
-        const daemonExe = path.join(
-          daemonDir,
-          process.platform === "win32"
-            ? "linger-computer-daemon.exe"
-            : "linger-computer-daemon",
-        );
-        if (existsSync(daemonExe)) {
-          const toolsNode = resolveToolsNodePath({
-            home: currentStoreHome,
-            releaseInfraNode: release.infra.node,
-            resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
-            isPackaged: app.isPackaged,
-          });
-          daemon.reloadBinary({
-            spawn: spawnDaemon(
-              daemonExe,
-              path.join(userData, "logs", "computer-daemon.log"),
-            ),
-            executablePath: daemonExe,
-            appVersion: isValidSemver(release.appVersion)
-              ? release.appVersion
-              : shellVersion,
-            teamhubCliDirectory: path.join(daemonDir, "teamhub-cli"),
-            extraEnv: {
-              ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
-              // Allow externalized teamhub-cli wrappers to locate the Electron shell binary.
-              LINGER_CLI_NODE_PATH: process.execPath,
-              ...(isValidSemver(release.appVersion)
-                ? { LINGER_APP_VERSION: release.appVersion }
-                : {}),
-              // Keep Shell-bundled computer-tools (Playwright, CuaDriver.app, QuickJS)
-              // reachable after daemon binary moves into `<home>/store/backend/<id>/`.
-              ...(existsSync(toolsDir)
-                ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir }
-                : {}),
-            },
-            whenIdle: false,
-            shutdownReason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
-          });
-        }
-      }
+      reloadDaemonBinaryForRelease({
+        release,
+        daemon,
+        stagedRuntime,
+        storeHome: bundleStore.home,
+        userData,
+        shellVersion,
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        execPath: process.execPath,
+        isValidSemver,
+      });
     }
     log.info("release_orchestrator.services_restarted", {
       appVersion: release.appVersion,
@@ -810,6 +815,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
 
   const releaseOrchestrator = new ReleaseOrchestratorModule({
     deferStartupRecovery: true,
+    naturalIdleMode: true,
     isRollbackInProgress: () => updater.isRollingBack(),
     activeOperations: () =>
       daemon.running() +
@@ -820,12 +826,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         ? 1
         : 0),
     isVoiceIdle: () => !windows.hasVoiceWindow(),
-    enterUpdateDrain: (reason) => {
-      daemon.enterUpdateDrain(reason);
-    },
-    exitUpdateDrain: () => {
-      daemon.exitUpdateDrain();
-    },
+    enterUpdateDrain: (reason) => daemon.enterUpdateDrain(reason),
+    enterUpdateDrainConfirmed: (reason) =>
+      daemon.enterUpdateDrainConfirmed(reason),
+    exitUpdateDrain: () => daemon.exitUpdateDrain(),
     stopActiveOperations: async () => {
       // Interrupt active Daemon work with structured `update_install` while
       // keeping the Daemon process alive and fenced so delegated Tasks enter
@@ -904,32 +908,22 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         });
       }
       if (changed.includes("backend")) {
-        const toolsNode = resolveToolsNodePath({
-          home: bundleStore.home,
-          resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
-          isPackaged: app.isPackaged,
-        });
-        const toolsDir = computerToolsDirectory();
-        daemon.reloadBinary({
-          spawn: spawnDaemon(
-            shellDaemonPath,
-            path.join(userData, "logs", "computer-daemon.log"),
-          ),
-          executablePath: shellDaemonPath,
+        reloadDaemonBinaryWithRuntime({
+          daemon,
+          daemonPath: effectiveShellDaemonPath,
+          teamhubCliDirectory: effectiveShellTeamhubCliDirectory,
+          toolsDir: effectiveComputerToolsDir,
+          ...(stagedRuntime.stagedNodePath
+            ? { stagedNodePath: stagedRuntime.stagedNodePath }
+            : {}),
+          storeHome: bundleStore.home,
+          userData,
           appVersion: shellVersion,
-          teamhubCliDirectory: path.join(here, "../teamhub-cli"),
-          extraEnv: {
-            ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
-            LINGER_CLI_NODE_PATH: process.execPath,
-            ...(isValidSemver(shellVersion)
-              ? { LINGER_APP_VERSION: shellVersion }
-              : {}),
-            ...(existsSync(toolsDir)
-              ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir }
-              : {}),
-          },
-          whenIdle: false,
-          shutdownReason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+          shellVersion,
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          execPath: process.execPath,
+          isValidSemver,
         });
       }
       log.info("release_orchestrator.baseline_services_restored", {
@@ -1122,6 +1116,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             }),
         })
       : undefined;
+  const fetchWithSession = (url: string, signal?: AbortSignal) =>
+    (windows.webContents()?.session ?? session.defaultSession).fetch(url, {
+      credentials: "include",
+      signal,
+    });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1152,6 +1151,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       defaultDirectory: path.join(app.getPath("home"), "LingerX"),
     }),
     daemon,
+    deferredUpgrade,
     status,
     power,
     windows,
@@ -1208,6 +1208,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       mobileCompanion,
       tailscaleMesh,
       pinnedCards,
+      optionalPacks: optionalPacks.manager,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
         openPath: (directoryPath) => shell.openPath(directoryPath),
@@ -1218,24 +1219,22 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         cacheRoot: path.join(userData, "artifact-files"),
         downloadsDir: app.getPath("downloads"),
         resolveServerUrl: () => config.get().serverUrl,
-        fetchFile: (url, signal) =>
-          (windows.webContents()?.session ?? session.defaultSession).fetch(
-            url,
-            { credentials: "include", signal },
-          ),
+        fetchFile: fetchWithSession,
         openPath: (filePath) => shell.openPath(filePath),
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
+      agentPackages: createWindowAgentPackages(
+        app.getPath("downloads"),
+        dialog,
+        (targetPath) => shell.showItemInFolder(targetPath),
+        () => windows.window(),
+      ),
       artifactFolders: new ArtifactFolders({
         cacheRoot: path.join(userData, "artifact-folders"),
         downloadsDir: app.getPath("downloads"),
         resolveServerUrl: () => config.get().serverUrl,
-        fetchArchive: (url, signal) =>
-          (windows.webContents()?.session ?? session.defaultSession).fetch(
-            url,
-            { credentials: "include", signal },
-          ),
+        fetchArchive: fetchWithSession,
         openPath: (directoryPath) => shell.openPath(directoryPath),
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
@@ -1268,17 +1267,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           process.platform === "linux"
             ? openWithXdg(url)
             : shell.openExternal(url),
-        restartApp: async () => {
-          lifecycle.requestRestart();
-        },
+        restartApp: async () =>
+          lifecycle.requestRestart({ detachDaemon: false }),
       },
       imessage: imessage !== undefined,
     }),
   ];
   const host = new ModuleHost(modules, { config, log, bus });
 
-  // Closing the main window hides to the tray when available; quitting is
-  // triggered explicitly from Setup/main close handlers or the tray menu.
+  // Closing the main window hides to tray; explicit quit tears down services.
   app.on("window-all-closed", () => {});
   const relaunchArgs = (): string[] =>
     process.argv.slice(1).filter((arg) => arg !== "--background");
@@ -1362,9 +1359,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
     ...(process.platform !== "win32"
       ? {
-          detachDaemonForUpdate: async () => {
-            await daemon.detachForUpdate();
-          },
+          detachDaemonForUpdate: async () =>
+            lifecycle.shouldDetachDaemonOnUpdate()
+              ? daemon.detachForUpdate()
+              : daemon.prepareHostRestartTermination(),
         }
       : {}),
     // Stop local models through the live Go Computer Daemon in parallel with
@@ -1590,6 +1588,8 @@ async function daemonEnv(
   loginShell: Promise<Record<string, string> | undefined>,
   toolsNodePath?: string,
   appVersion?: string,
+  toolsDirOverride?: string,
+  cliNodePath?: string,
 ): Promise<Record<string, string>> {
   const login = await loginShell;
   const env: Record<string, string> = {};
@@ -1603,7 +1603,7 @@ async function daemonEnv(
     const value = process.env[name];
     if (value) env[name] = value;
   }
-  env.LINGER_CLI_NODE_PATH = process.execPath;
+  env.LINGER_CLI_NODE_PATH = cliNodePath || process.execPath;
   if (appVersion && isValidSemver(appVersion)) {
     env.LINGER_APP_VERSION = appVersion;
   }
@@ -1612,7 +1612,7 @@ async function daemonEnv(
     env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
   }
   if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
-  const toolsDir = computerToolsDirectory();
+  const toolsDir = toolsDirOverride ?? computerToolsDirectory();
   if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;
   return env;
 }

@@ -1,6 +1,20 @@
 export const RUNTIME_ARCHIVE: string;
 export const RUNTIME_FILES: string;
 export const RUNTIME_SCHEMA: number;
+export const PACKAGE_PROFILES: readonly ["slim", "offline-full"];
+export function resolvePackageProfile(
+  raw?: string,
+  fallback?: "slim" | "offline-full",
+): "slim" | "offline-full";
+export function isVoiceOptionalPackPackage(name: string): boolean;
+export function copyVoicePackExternals(
+  deployed: string,
+  output: string,
+  roots: string[],
+): Promise<{
+  packages: { package: string; version: string }[];
+  excluded: Record<string, string>;
+}>;
 
 export interface RuntimeArtifact {
   file: string;
@@ -18,6 +32,8 @@ export interface RuntimeNodeArtifact {
 export interface RuntimeManifest {
   schema: number;
   target: string;
+  profile?: "slim" | "offline-full";
+  optionalPacks?: string[];
   sourceCommit: string;
   sourceArchiveSha256: string;
   layout: "archive" | "directory";
@@ -27,6 +43,8 @@ export interface RuntimeManifest {
 }
 export interface BuildRuntimeOptions {
   shippedArchive?: string;
+  profile?: "slim" | "offline-full";
+  voicePackOutput?: string;
 }
 export function copyExternals(
   deployed: string,

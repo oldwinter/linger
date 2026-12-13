@@ -58,7 +58,7 @@ func TestSanitizeForGardenBlocksRealSecrets(t *testing.T) {
 		},
 		{
 			name:     "aws access key",
-			markdown: "# Cloud\n\nAWS_ACCESS_KEY_ID=" + "AKIA" + "IOSFODNN7EXAMPLE\n",
+			markdown: "# Cloud\n\nAWS_ACCESS_KEY_ID=" + "AK" + "IA" + "9X8Y7Z6W5V4U3T2S\n",
 			wantRule: "aws_access_key",
 		},
 		{

@@ -217,6 +217,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "Terminal Workspace",
       "Devices & Tools",
       "About LingerX",
+      "Evolution Atlas",
       "Check for Updates…",
       "Settings…",
       "Show Logs",
@@ -594,13 +595,13 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
 
   it("preserves all 7 update states and autoInstallUpdatesWhenIdle copy in Group 4", () => {
     const findUpdateSlice = (items: readonly TrayMenuItem[]) => {
-      const aboutIdx = items.findIndex(
-        (i) => i.kind === "action" && i.action === "open-about",
+      const atlasIdx = items.findIndex(
+        (i) => i.kind === "action" && i.action === "open-evolution-atlas",
       );
       const settingsIdx = items.findIndex(
         (i) => i.kind === "action" && i.action === "open-settings",
       );
-      return items.slice(aboutIdx + 1, settingsIdx);
+      return items.slice(atlasIdx + 1, settingsIdx);
     };
 
     expect(
@@ -1209,6 +1210,112 @@ describe("the tray in Chinese", () => {
       computerId: "cmp-crit",
       regressedCount: 0,
       severity: "critical",
+    });
+  });
+
+  it("shows deferred background engine status and drain/cancel/force actions across phases", () => {
+    const pendingItems = menu({
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      preventSleep: false,
+      enrolled: true,
+      deferredUpgrade: {
+        phase: "pending",
+        mode: "natural_idle",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+        activeOperations: 2,
+        activeModelInvokes: 0,
+        pendingComponents: ["backend", "daemon"],
+      },
+    });
+    expect(pendingItems).toContainEqual({
+      kind: "label",
+      label: "Engine 0.16.20 Ready (2 Active Tasks)",
+    });
+    expect(pendingItems).toContainEqual({
+      kind: "action",
+      action: "drain-background-engine",
+      label: "Drain & Switch Engine After Current Tasks",
+    });
+    expect(pendingItems).toContainEqual({
+      kind: "action",
+      action: "force-switch-background-engine",
+      label: "Stop Tasks & Switch Engine Now…",
+    });
+
+    const drainingItems = menu({
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
+      preventSleep: false,
+      enrolled: true,
+      deferredUpgrade: {
+        phase: "pending",
+        mode: "draining",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+        activeOperations: 1,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      },
+    });
+    expect(drainingItems).toContainEqual({
+      kind: "label",
+      label: "Draining to Switch Engine (0.16.20)…",
+    });
+    expect(drainingItems).toContainEqual({
+      kind: "action",
+      action: "cancel-background-engine-drain",
+      label: "Keep Allowing New Tasks Until Idle",
+    });
+
+    const switchingItems = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      deferredUpgrade: {
+        phase: "switching",
+        mode: "natural_idle",
+        targetVersion: "0.16.20",
+        activeOperations: 0,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      },
+    });
+    expect(switchingItems).toContainEqual({
+      kind: "label",
+      label: "Switching Background Engine (0.16.20)…",
+    });
+    expect(
+      switchingItems.some(
+        (i) =>
+          i.kind === "action" && i.action === "force-switch-background-engine",
+      ),
+    ).toBe(false);
+
+    const failedItems = trayMenu(
+      {
+        status: { tone: "online", label: zhCN.status.idle, running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        deferredUpgrade: {
+          phase: "failed",
+          mode: "natural_idle",
+          targetVersion: "0.16.20",
+          activeOperations: 0,
+          activeModelInvokes: 0,
+          pendingComponents: ["daemon"],
+          error: "switch failed",
+        },
+      },
+      zh,
+    );
+    expect(failedItems).toContainEqual({
+      kind: "label",
+      label: zhCN.tray.deferredEngineFailed,
+    });
+    expect(failedItems).toContainEqual({
+      kind: "action",
+      action: "drain-background-engine",
+      label: zhCN.tray.deferredEngineDrainAction,
     });
   });
 });

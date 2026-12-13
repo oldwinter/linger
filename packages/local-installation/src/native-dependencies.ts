@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { constants as zlibConstants, createZstdDecompress } from "node:zlib";
 import {
   chmod,
   lstat,
@@ -15,6 +16,17 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { x as extract, type ReadEntry } from "tar";
 import { orderByRegion } from "@linger/service-kit";
+import {
+  copyVerifiedBundledDirectory,
+  directorySourcePresent,
+  isSafeRelativeBundlePath as safePath,
+  resolveArtifactSource,
+  validateBundledArchiveFileSource,
+  validateBundledNativeDirectorySource,
+  verifyBundledVoiceToolsSource,
+  type BundledNativeDirectoryFields,
+  type BundledOrRemoteSource,
+} from "./bundled-native-dir.js";
 import { downloadVerified } from "./download.js";
 import {
   configuredNpmRegistry,
@@ -59,14 +71,14 @@ export const nativeTargets = [
   "win32-x64",
 ] as const;
 export type NativeTarget = (typeof nativeTargets)[number];
-export interface NativeDependencySource {
+export interface NativeDependencySource extends BundledNativeDirectoryFields {
   target: NativeTarget;
-  /** Published HTTPS download; a source has either `url` or `file`. */
+  /** Published HTTPS download; a source has `directory`, `file`, or `url`. */
   url?: string;
   /** Other hosts serving the same archive, tried in order after `url`. */
   mirrors?: string[];
   /**
-   * An archive shipped with the app (the Windows desktop bundles PostgreSQL).
+   * An archive shipped with the app (legacy nested layout).
    * distribution.json names it relative to itself; once read it is absolute.
    */
   file?: string;
@@ -75,38 +87,19 @@ export interface NativeDependencySource {
   postgresVersion: string;
   pgvectorVersion: string;
 }
-// A bundled `file` is relative to `directory` when given (distribution.json),
-// else absolute (LINGER_NATIVE_DEPENDENCIES_JSON, which holds resolved paths).
+// A bundled `directory` or `file` is relative to `directory` when given
+// (distribution.json), else absolute (LINGER_NATIVE_DEPENDENCIES_JSON).
 function validateArchive(
   value: unknown,
   directory: string | undefined,
   what: string,
 ) {
   const extra = value as NativeDependencySource;
-  if (!(extra && typeof extra === "object" && "file" in extra))
-    return validatePublishedServiceSource(value);
-  const file = extra.file;
-  if (
-    "url" in extra ||
-    "mirrors" in extra ||
-    typeof file !== "string" ||
-    !(directory === undefined
-      ? path.isAbsolute(file)
-      : safePath(file) && /\.tar\.gz$/.test(file)) ||
-    typeof extra.sha256 !== "string" ||
-    !/^[a-f0-9]{64}$/.test(extra.sha256) ||
-    !Number.isSafeInteger(extra.bytes) ||
-    extra.bytes <= 0 ||
-    extra.bytes > 5 * 1024 ** 3
-  )
-    throw new Error(
-      `Bundled native ${what} needs a contained .tar.gz file, its sha256 and its size.`,
-    );
-  return {
-    file: directory === undefined ? file : path.join(directory, file),
-    sha256: extra.sha256,
-    bytes: extra.bytes,
-  };
+  if (extra && typeof extra === "object" && "directory" in extra)
+    return validateBundledNativeDirectorySource(value, directory, what);
+  if (extra && typeof extra === "object" && "file" in extra)
+    return validateBundledArchiveFileSource(value, directory, what);
+  return validatePublishedServiceSource(value);
 }
 export function validateNativeSource(
   value: unknown,
@@ -134,7 +127,7 @@ export function validateNativeSource(
  * per target (scripts/prepare-native-voice-tools.mjs), shipped or published
  * like PostgreSQL.
  */
-export interface NativeVoiceTools {
+export interface NativeVoiceTools extends BundledNativeDirectoryFields {
   target: NativeTarget;
   url?: string;
   mirrors?: string[];
@@ -227,23 +220,6 @@ export async function readNativeToolVersions(repo: string) {
       "Native source requires an exact supported Go 1.26 toolchain in apps/teamhub/go.mod.",
     );
   return { go, pnpm };
-}
-function safePath(name: string) {
-  return (
-    !!name &&
-    !name.startsWith("/") &&
-    !name.includes("\\") &&
-    !name.includes(":") &&
-    !name
-      .split("/")
-      .some(
-        (p) =>
-          !p ||
-          p === ".." ||
-          p === "." ||
-          [...p].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127),
-      )
-  );
 }
 function isAppleDoubleFile(relative: string): boolean {
   const name = path.posix.basename(relative);
@@ -417,9 +393,15 @@ async function extractBundledTarVerified(options: {
     transform: createTarFileHashTransform(streamedHashes),
   });
 
+  const isZst = /\.(?:tar\.zst|tzst)$/i.test(options.file);
   try {
     await new Promise<void>((resolve, reject) => {
       const source = createReadStream(options.file);
+      const zstd = isZst
+        ? createZstdDecompress({
+            params: { [zlibConstants.ZSTD_d_windowLogMax]: 27 },
+          })
+        : undefined;
       let settled = false;
       const cleanup = () => {
         options.signal.removeEventListener("abort", onAbort);
@@ -427,6 +409,7 @@ async function extractBundledTarVerified(options: {
       const destroyStreams = (reason?: Error) => {
         if (!source.destroyed) source.destroy();
         if (!meter.destroyed) meter.destroy();
+        if (zstd && !zstd.destroyed) zstd.destroy();
         try {
           if (reason) unpack.abort(reason);
         } catch {
@@ -454,6 +437,7 @@ async function extractBundledTarVerified(options: {
       options.signal.addEventListener("abort", onAbort, { once: true });
       source.on("error", fail);
       meter.on("error", fail);
+      zstd?.on("error", fail);
       unpack.on("error", fail);
       unpack.once("close", () => {
         if (settled) return;
@@ -462,7 +446,8 @@ async function extractBundledTarVerified(options: {
         destroyStreams();
         resolve();
       });
-      source.pipe(meter).pipe(unpack);
+      if (zstd) source.pipe(meter).pipe(zstd).pipe(unpack);
+      else source.pipe(meter).pipe(unpack);
     });
   } catch (error) {
     if (options.signal.aborted || sizeExceeded) throw error;
@@ -623,15 +608,7 @@ async function pruneVerifiedAppleDoubleFiles(
     await rm(tempManifest, { force: true }).catch(() => undefined);
   }
 }
-type Artifact = (
-  | {
-      url: string;
-      /** Other hosts serving the same verified bytes. */
-      mirrors?: readonly string[];
-      file?: undefined;
-    }
-  | { url?: undefined; mirrors?: undefined; file: string }
-) & {
+type Artifact = BundledOrRemoteSource & {
   algorithm: "sha256" | "sha512";
   digest: string;
   maxBytes: number;
@@ -715,6 +692,14 @@ export async function acquireNativeArtifact(
   )
     throw new Error("Invalid trusted checksum.");
   if (
+    artifact.directory !== undefined &&
+    (!path.isAbsolute(artifact.directory) ||
+      !path.isAbsolute(artifact.manifestFile))
+  )
+    throw new Error(
+      "Bundled native dependencies require an absolute local directory.",
+    );
+  if (
     artifact.file !== undefined &&
     (!path.isAbsolute(artifact.file) ||
       !Number.isSafeInteger(artifact.maxBytes) ||
@@ -725,7 +710,7 @@ export async function acquireNativeArtifact(
       "Bundled native dependencies require a bounded local file.",
     );
   let sourceUrl: URL | undefined;
-  if (artifact.file === undefined)
+  if (artifact.file === undefined && artifact.directory === undefined)
     try {
       sourceUrl = new URL(artifact.url);
     } catch {
@@ -814,7 +799,29 @@ export async function acquireNativeArtifact(
             return !archiveError;
           };
           let streamedHashes: Map<string, StreamedFileHash> | undefined;
-          if (artifact.file !== undefined && artifact.format !== "zip") {
+          const useBundledDir =
+            artifact.directory !== undefined &&
+            (await directorySourcePresent(artifact));
+          if (useBundledDir && artifact.directory !== undefined) {
+            streamedHashes = await copyVerifiedBundledDirectory({
+              directory: artifact.directory,
+              manifestFile: artifact.manifestFile,
+              manifestSha256: artifact.manifestSha256,
+              manifestBytes: artifact.manifestBytes,
+              archiveSha256: artifact.digest,
+              stage,
+              label: artifact.label,
+              signal,
+              onProgress,
+            });
+          } else if (
+            artifact.directory !== undefined &&
+            artifact.file === undefined
+          ) {
+            throw new Error(
+              `The bundled ${artifact.label ?? "PostgreSQL"} directory is missing. Install Linger again.`,
+            );
+          } else if (artifact.file !== undefined && artifact.format !== "zip") {
             streamedHashes = await extractBundledTarVerified({
               file: artifact.file,
               stage,
@@ -836,13 +843,13 @@ export async function acquireNativeArtifact(
                 signal,
                 onProgress,
               });
-            else if (home)
+            else if (artifact.url !== undefined && home)
               await downloadInRegion(
                 home,
                 { ...artifact, output: archive, signal, onProgress },
                 fetcher,
               );
-            else
+            else if (artifact.url !== undefined)
               await downloadVerified(
                 { ...artifact, output: archive, signal, onProgress },
                 fetcher,
@@ -1098,14 +1105,17 @@ export async function prepareNativeDependencies(options: {
           message:
             completed === total
               ? `Verifying and extracting private ${name}`
-              : artifact.file !== undefined
+              : artifact.file !== undefined || artifact.directory !== undefined
                 ? `Copying bundled ${name}`
                 : `Downloading private ${name}`,
           progress: {
             completed,
             total,
             unit: "bytes",
-            subject: artifact.file !== undefined ? "bundled" : "dependency",
+            subject:
+              artifact.file !== undefined || artifact.directory !== undefined
+                ? "bundled"
+                : "dependency",
           },
         }),
       options.fetcher,
@@ -1154,9 +1164,7 @@ export async function prepareNativeDependencies(options: {
   const pg = await component(
     `PostgreSQL ${postgres.postgresVersion} / pgvector ${postgres.pgvectorVersion}`,
     {
-      ...(postgres.file !== undefined
-        ? { file: postgres.file }
-        : { url: postgres.url!, mirrors: postgres.mirrors }),
+      ...resolveArtifactSource(postgres),
       algorithm: "sha256",
       digest: postgres.sha256,
       windowsPostgres: windows,
@@ -1397,12 +1405,7 @@ export async function resolveNativeVoiceToolsPlan(
     ),
   );
   const prepared = exists.every(Boolean);
-  if (!prepared && tools.file !== undefined) {
-    const archiveInfo = await stat(tools.file).catch(() => undefined);
-    if (!archiveInfo?.isFile()) {
-      throw new Error("Bundled native voice tools archive is missing.");
-    }
-  }
+  if (!prepared) await verifyBundledVoiceToolsSource(tools);
   return { bin, livekit, prepared, damaged: dirExists && !prepared };
 }
 /**
@@ -1424,12 +1427,11 @@ export async function prepareNativeVoiceTools(options: {
   await privateDirectory(nativeRoot);
   const name = `LiveKit ${tools.livekitVersion} / ffmpeg ${tools.ffmpegVersion}`;
   const startedAt = Date.now();
+  const isBundled = tools.directory !== undefined || tools.file !== undefined;
   const directory = await acquireNativeArtifact(
     path.join(nativeRoot, "components"),
     {
-      ...(tools.file !== undefined
-        ? { file: tools.file }
-        : { url: tools.url!, mirrors: tools.mirrors }),
+      ...resolveArtifactSource(tools),
       algorithm: "sha256",
       digest: tools.sha256,
       maxBytes: tools.bytes,
@@ -1444,14 +1446,14 @@ export async function prepareNativeVoiceTools(options: {
         message:
           completed === total
             ? `Verifying and extracting private ${name}`
-            : tools.file !== undefined
+            : isBundled
               ? `Copying bundled ${name}`
               : `Downloading private ${name}`,
         progress: {
           completed,
           total,
           unit: "bytes",
-          subject: tools.file !== undefined ? "bundled" : "dependency",
+          subject: isBundled ? "bundled" : "dependency",
         },
       }),
     options.fetcher,

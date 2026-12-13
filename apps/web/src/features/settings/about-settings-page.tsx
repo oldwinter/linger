@@ -5,7 +5,6 @@ import {
   CheckmarkCircle02Icon,
   Copy01Icon,
   Download01Icon,
-  Folder01Icon,
   RefreshIcon,
   SparklesIcon,
   Tick02Icon,
@@ -28,10 +27,12 @@ import type {
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
+import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { AboutDirectoriesSection } from "./about-data-migration-row";
 import { aboutSettingsMessages as m } from "./about-settings.messages";
 import { DesktopUpdatesSettings } from "./desktop-updates-settings";
 import { SaveDiagnosticsButton } from "./save-diagnostics-button";
@@ -641,6 +642,7 @@ export function AboutSettingsPage() {
 
           {hasDesktopUpdateBridge ? (
             <div className="flex flex-wrap items-center gap-2">
+              <AboutEvolutionAtlasButton />
               {updateState?.kind === "available" &&
               updateState.downloadPending ? (
                 <Button
@@ -780,7 +782,9 @@ export function AboutSettingsPage() {
                 </Button>
               ) : null}
             </div>
-          ) : null}
+          ) : (
+            <AboutEvolutionAtlasButton />
+          )}
         </div>
 
         {hasDesktopUpdateBridge ? (
@@ -1385,85 +1389,19 @@ export function AboutSettingsPage() {
         </details>
       </section>
 
-      {/* Directories & Data (Desktop only) */}
-      {pathRows.length > 0 ? (
-        <section
-          aria-labelledby={pathsHeadingId}
-          className="rounded-2xl border border-border bg-background p-6"
-        >
-          <h2
-            className="text-sm font-medium text-foreground"
-            id={pathsHeadingId}
-          >
-            {t(m.pathsHeading)}
-          </h2>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            {t(m.pathsDescription)}
-          </p>
-          <div className="mt-4 divide-y divide-border/60">
-            {pathRows.map((row) => (
-              <div
-                className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
-                key={row.key}
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-foreground">
-                    {row.label}
-                  </p>
-                  <p className="text-xs text-muted-foreground">{row.hint}</p>
-                  <code
-                    className="mt-1 block truncate font-mono text-[11px] text-muted-foreground"
-                    title={row.value}
-                  >
-                    {row.value}
-                  </code>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Button
-                    onClick={() => {
-                      void copyText(row.value).then((ok) => {
-                        if (ok) markCopied(`path:${row.key}`);
-                      });
-                    }}
-                    size="compact"
-                    tone="ghost"
-                  >
-                    <Icon
-                      icon={
-                        copiedKey === `path:${row.key}`
-                          ? Tick02Icon
-                          : Copy01Icon
-                      }
-                      size={13}
-                    />
-                    <span>
-                      {copiedKey === `path:${row.key}`
-                        ? t(m.copied)
-                        : t(m.copyPath)}
-                    </span>
-                  </Button>
-                  <Button
-                    onClick={() => void handleRevealPath(row.key)}
-                    size="compact"
-                    tone="secondary"
-                  >
-                    <Icon icon={Folder01Icon} size={13} />
-                    <span>{t(m.openFolder)}</span>
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-          {pathError ? (
-            <p
-              className="mt-3 text-xs text-(--app-status-danger-text)"
-              role="alert"
-            >
-              {pathError}
-            </p>
-          ) : null}
-        </section>
-      ) : null}
+      {/* Directories & Data */}
+      <AboutDirectoriesSection
+        copiedKey={copiedKey}
+        headingId={pathsHeadingId}
+        onCopyPath={(key, value) => {
+          void copyText(value).then((ok) => {
+            if (ok) markCopied(`path:${key}`);
+          });
+        }}
+        onRevealPath={(key) => void handleRevealPath(key)}
+        pathError={pathError}
+        pathRows={pathRows}
+      />
 
       {/* Project & Links */}
       <section

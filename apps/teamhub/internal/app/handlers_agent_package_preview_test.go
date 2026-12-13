@@ -88,7 +88,7 @@ func TestPreviewChatTenantAgentPackageLifecycleAndGuards(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.TurnIndex != 1 || resp.RemainingTurns != 2 || resp.MaxTurns != 3 || resp.ManifestSummary.SchemaVersion != "1.1" {
+	if resp.TurnIndex != 1 || resp.RemainingTurns != 2 || resp.MaxTurns != 3 || resp.ManifestSummary.SchemaVersion != "2.0" {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
 	if resp.ManifestSummary.Tagline == nil || *resp.ManifestSummary.Tagline != "Crisp release notes in seconds" {
@@ -155,6 +155,25 @@ func TestPreviewChatTenantAgentPackageLifecycleAndGuards(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), synthetic) {
 		t.Fatal("blocked preview response leaked secret value")
+	}
+
+	// Encrypted personal backup archive must be strictly rejected with 400 ENCRYPTED_PACKAGE_NOT_ALLOWED.
+	encryptedExport, err := agentpackage.BuildArchive(agentpackage.ExportSource{
+		Name:         "Encrypted Bot",
+		SoulMarkdown: "# Encrypted Bot\n\nPrivate personal agent.",
+		Passphrase:   "correct-horse-battery-staple",
+	})
+	if err != nil || !encryptedExport.Encrypted {
+		t.Fatalf("BuildArchive encrypted: err=%v encrypted=%v", err, encryptedExport.Encrypted)
+	}
+	encPayload, _ := json.Marshal(map[string]any{
+		"archive_base64": base64.StdEncoding.EncodeToString(encryptedExport.Archive),
+		"messages":       []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	c, rec = newPreviewChatTestContext(string(encPayload), "ten_1", "ten_1")
+	app.previewChatTenantAgentPackage(c)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ENCRYPTED_PACKAGE_NOT_ALLOWED") {
+		t.Fatalf("encrypted archive status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// Offline model returns 503 PREVIEW_MODEL_UNAVAILABLE.

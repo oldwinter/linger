@@ -1014,28 +1014,62 @@ func (d *Daemon) DrainingState() (bool, string) {
 	return d.draining, d.shutdownReason
 }
 
+// UpdateDrainSnapshot reports the atomic live workload observed immediately
+// after engaging the reversible admission drain fence under admissionMu.
+type UpdateDrainSnapshot struct {
+	Draining           bool
+	ActiveOperations   int
+	ActiveModelInvokes int
+}
+
 // BeginUpdateDrain engages a reversible admission drain fence without closing
 // the Daemon or cancelling in-flight Operations. New operation starts are
 // rejected with retryable EXECUTION_NOT_ADMITTED and an immediate heartbeat
 // notifies the Runner Gateway so queued Runs pause cleanly until the fence
 // clears or the Daemon restarts.
 func (d *Daemon) BeginUpdateDrain(reason string) bool {
+	return d.BeginUpdateDrainWithSnapshot(reason).Draining
+}
+
+// BeginUpdateDrainWithSnapshot atomically engages the reversible admission
+// drain fence under admissionMu and returns the live active operation and
+// model invocation counts observed while holding the fence lock so callers
+// can eliminate TOCTOU races between status polling and upgrade switches.
+func (d *Daemon) BeginUpdateDrainWithSnapshot(reason string) UpdateDrainSnapshot {
 	if reason == "" {
 		reason = UpdateInstallShutdownReason
 	}
 	d.admissionMu.Lock()
 	if d.closing {
 		d.admissionMu.Unlock()
-		return false
+		return UpdateDrainSnapshot{
+			Draining:           false,
+			ActiveOperations:   d.ActiveOperationCount(),
+			ActiveModelInvokes: d.ActiveModelInvokeCount(),
+		}
 	}
 	changed := !d.draining || d.shutdownReason != reason
 	d.draining = true
 	d.shutdownReason = reason
+	d.activeMu.Lock()
+	activeCount := len(d.activeOperations)
+	d.activeMu.Unlock()
+	d.preparationMu.Lock()
+	preparedCount := len(d.preparedOperations)
+	d.preparationMu.Unlock()
+	d.modelInvokeMu.Lock()
+	modelInvokes := len(d.modelInvokes)
+	d.modelInvokeMu.Unlock()
+	activeOps := activeCount + preparedCount + d.dispatcher.Load().activeCount() + d.ledger.Unacknowledged()
 	d.admissionMu.Unlock()
 	if changed {
 		d.notifyHeartbeat()
 	}
-	return true
+	return UpdateDrainSnapshot{
+		Draining:           true,
+		ActiveOperations:   activeOps,
+		ActiveModelInvokes: modelInvokes,
+	}
 }
 
 // EndUpdateDrain lifts a reversible update drain fence so the Daemon and

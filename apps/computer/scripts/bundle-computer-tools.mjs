@@ -131,49 +131,43 @@ const piAllowedPaths = new Set([
 
 const piExternalRuntimePackages = ["jiti", "@silvia-odwyer/photon-node"];
 
-const piRequiredStagedFiles = [
+export const COMPUTER_USE_OPTIONAL_PACKAGES = Object.freeze([
+  "@playwright/mcp",
+  "playwright-core",
+  "@silvia-odwyer/photon-node",
+  "quickjs-wasi",
+  "jiti",
+]);
+
+export function resolveComputerToolsProfile(
+  raw = process.env.LINGER_PACKAGE_PROFILE,
+  fallback = "offline-full",
+) {
+  const normalized = (raw ?? "").trim().toLowerCase();
+  if (!normalized) return fallback;
+  if (normalized === "slim") return "slim";
+  if (normalized === "offline-full" || normalized === "offline_full") {
+    return "offline-full";
+  }
+  throw new Error(
+    `Invalid computer tools profile "${raw}": expected "slim" or "offline-full"`,
+  );
+}
+
+const piCoreRequiredStagedFiles = [
   "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
   "node_modules/@earendil-works/pi-coding-agent/dist/bundle/index.js",
+];
+
+const piRequiredStagedFiles = [
+  ...piCoreRequiredStagedFiles,
   "node_modules/jiti/package.json",
   "node_modules/@silvia-odwyer/photon-node/package.json",
 ];
 
-// Pi's dist/bundle/ already embeds its JS dependencies; copy only the bundle,
-// its runtime assets, and the two zero-dependency external packages it loads
-// dynamically (jiti for TS extensions and photon-node for WASM image resizing).
-async function stagePiRuntimePackages(destination, installed, versions) {
+async function stagePiExternalPackages(destination, installed, versions) {
   const piName = "@earendil-works/pi-coding-agent";
   const source = await packageRoot(piName, computerRoot);
-  const manifest = JSON.parse(
-    await readFile(path.join(source, "package.json"), "utf8"),
-  );
-  if (manifest.version !== COMPUTER_TOOL_VERSIONS.pi)
-    throw new Error(`Expected ${piName}@${COMPUTER_TOOL_VERSIONS.pi}`);
-  const piTarget = path.join(destination, "node_modules", piName);
-  if (installed.has(piTarget)) {
-    if (installed.get(piTarget) !== source)
-      throw new Error(`Conflicting tool dependency ${piName}`);
-  } else {
-    installed.set(piTarget, source);
-    await cp(source, piTarget, {
-      recursive: true,
-      dereference: false,
-      filter: (entry) => {
-        const relative = path.relative(source, entry).split(path.sep).join("/");
-        if (piAllowedPaths.has(relative)) return true;
-        return (
-          (relative.startsWith("dist/bundle/") ||
-            relative.startsWith("dist/core/export-html/vendor/")) &&
-          !/\.(?:map|d\.[cm]?ts)$/u.test(relative)
-        );
-      },
-    });
-    versions.push({
-      name: piName,
-      version: manifest.version,
-      path: path.relative(destination, piTarget).split(path.sep).join("/"),
-    });
-  }
   for (const depName of piExternalRuntimePackages) {
     const depSource = await packageRoot(depName, source);
     const depManifest = JSON.parse(
@@ -212,7 +206,57 @@ async function stagePiRuntimePackages(destination, installed, versions) {
       path: path.relative(destination, depTarget).split(path.sep).join("/"),
     });
   }
-  for (const relative of piRequiredStagedFiles) {
+}
+
+// Pi's dist/bundle/ already embeds its JS dependencies; copy only the bundle,
+// its runtime assets, and (in offline-full mode) the two zero-dependency
+// external packages it loads dynamically (jiti and photon-node). In slim mode,
+// jiti and photon-node are packaged in the on-demand `computer-use` pack.
+async function stagePiRuntimePackages(
+  destination,
+  installed,
+  versions,
+  { includeExternalRuntimePackages = true } = {},
+) {
+  const piName = "@earendil-works/pi-coding-agent";
+  const source = await packageRoot(piName, computerRoot);
+  const manifest = JSON.parse(
+    await readFile(path.join(source, "package.json"), "utf8"),
+  );
+  if (manifest.version !== COMPUTER_TOOL_VERSIONS.pi)
+    throw new Error(`Expected ${piName}@${COMPUTER_TOOL_VERSIONS.pi}`);
+  const piTarget = path.join(destination, "node_modules", piName);
+  if (installed.has(piTarget)) {
+    if (installed.get(piTarget) !== source)
+      throw new Error(`Conflicting tool dependency ${piName}`);
+  } else {
+    installed.set(piTarget, source);
+    await cp(source, piTarget, {
+      recursive: true,
+      dereference: false,
+      filter: (entry) => {
+        const relative = path.relative(source, entry).split(path.sep).join("/");
+        if (piAllowedPaths.has(relative)) return true;
+        return (
+          (relative.startsWith("dist/bundle/") ||
+            relative.startsWith("dist/core/export-html/vendor/")) &&
+          !/\.(?:map|d\.[cm]?ts)$/u.test(relative)
+        );
+      },
+    });
+    versions.push({
+      name: piName,
+      version: manifest.version,
+      path: path.relative(destination, piTarget).split(path.sep).join("/"),
+    });
+  }
+  if (includeExternalRuntimePackages) {
+    await stagePiExternalPackages(destination, installed, versions);
+  }
+  const requiredFiles = includeExternalRuntimePackages
+    ? piRequiredStagedFiles
+    : piCoreRequiredStagedFiles;
+  for (const relative of requiredFiles) {
     const info = await lstat(path.join(destination, relative)).catch(
       () => null,
     );
@@ -235,7 +279,10 @@ const PRUNED_PACKAGE_SUBPATHS = {
 
 // Preserve upstream modules and dynamic resources. Resolution uses only this
 // worktree's frozen installation; no npx, npm install, or runtime download.
-async function stagePackages(destination) {
+async function stagePackages(
+  destination,
+  { includeComputerUse = true, includePi = true } = {},
+) {
   const installed = new Map();
   const versions = [];
   async function copyPackage(name, from, parent, ancestors = new Map()) {
@@ -317,19 +364,27 @@ async function stagePackages(destination) {
       await copyPackage(dependency, source, target, next);
     }
   }
-  for (const [name, version] of [
-    ["quickjs-wasi", COMPUTER_TOOL_VERSIONS.quickjs],
-    ["@playwright/mcp", COMPUTER_TOOL_VERSIONS.playwright],
-  ]) {
-    const source = await packageRoot(name, computerRoot);
-    const manifest = JSON.parse(
-      await readFile(path.join(source, "package.json"), "utf8"),
-    );
-    if (manifest.version !== version)
-      throw new Error(`Expected ${name}@${version}`);
-    await copyPackage(name, computerRoot, destination);
+  if (includeComputerUse) {
+    for (const [name, version] of [
+      ["quickjs-wasi", COMPUTER_TOOL_VERSIONS.quickjs],
+      ["@playwright/mcp", COMPUTER_TOOL_VERSIONS.playwright],
+    ]) {
+      const source = await packageRoot(name, computerRoot);
+      const manifest = JSON.parse(
+        await readFile(path.join(source, "package.json"), "utf8"),
+      );
+      if (manifest.version !== version)
+        throw new Error(`Expected ${name}@${version}`);
+      await copyPackage(name, computerRoot, destination);
+    }
   }
-  await stagePiRuntimePackages(destination, installed, versions);
+  if (includePi) {
+    await stagePiRuntimePackages(destination, installed, versions, {
+      includeExternalRuntimePackages: includeComputerUse,
+    });
+  } else if (includeComputerUse) {
+    await stagePiExternalPackages(destination, installed, versions);
+  }
   return versions.sort((a, b) => a.path.localeCompare(b.path));
 }
 
@@ -614,19 +669,75 @@ async function stageCuaCursorThemes(cuaRoot) {
   await cp(source, path.join(destinationDir, cuaCursorThemeFilename));
 }
 
+/**
+ * Stages the standalone `computer-use` optional capability pack
+ * (`CuaDriver`, `@playwright/mcp`, `playwright-core`, `photon-node`,
+ * `quickjs-wasi`, and `jiti`) into `outputDir` for on-demand packaging.
+ */
+export async function stageComputerUsePack(
+  outputDir,
+  {
+    target = `${process.platform}-${process.arch}`,
+    cacheDirectory = path.join(os.homedir(), ".cache/linger-computer-tools"),
+    includeCua = true,
+  } = {},
+) {
+  await rm(outputDir, { recursive: true, force: true });
+  await mkdir(outputDir, { recursive: true });
+  const packages = await stagePackages(outputDir, {
+    includeComputerUse: true,
+    includePi: false,
+  });
+  await assertPlaywrightPatched(outputDir, packages);
+  assertPiExtensionLoader(packages);
+  const cua = includeCua ? CUA_ARCHIVES[target] : undefined;
+  if (cua) {
+    const cuaRoot = path.join(outputDir, "cua");
+    await extractCua(cua, await ensureCuaArchive(cua, cacheDirectory), cuaRoot);
+    await stageCuaCursorThemes(cuaRoot);
+  }
+  const assets = await assetFiles(outputDir);
+  const manifest = {
+    schema_version: 1,
+    pack_id: "computer-use",
+    versions: COMPUTER_TOOL_VERSIONS,
+    target,
+    playwright_entry: "node_modules/@playwright/mcp/cli.js",
+    cua_entry: cua?.entry ?? "",
+    packages,
+    assets,
+    artifact_sha256: sha256(JSON.stringify(assets)),
+  };
+  await writeFile(
+    path.join(outputDir, "manifest.json"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+  return manifest;
+}
+
 export async function stageComputerTools(
   bundle,
   {
     target = `${process.platform}-${process.arch}`,
     cacheDirectory = path.join(os.homedir(), ".cache/linger-computer-tools"),
+    profile = resolveComputerToolsProfile(),
+    computerUseOutput,
+    includeCua = true,
   } = {},
 ) {
+  const resolvedProfile = resolveComputerToolsProfile(profile);
+  const isSlim = resolvedProfile === "slim";
   const root = path.join(bundle, "cli/computer-tools");
   await rm(root, { recursive: true, force: true });
   await mkdir(root, { recursive: true });
-  const packages = await stagePackages(root);
-  await assertPlaywrightPatched(root, packages);
-  assertPiExtensionLoader(packages);
+  const packages = await stagePackages(root, {
+    includeComputerUse: !isSlim,
+    includePi: true,
+  });
+  if (!isSlim) {
+    await assertPlaywrightPatched(root, packages);
+    assertPiExtensionLoader(packages);
+  }
   await mkdir(path.join(root, "extensions"), { recursive: true });
   for (const filename of piExtensionFiles) {
     await cp(
@@ -635,18 +746,27 @@ export async function stageComputerTools(
     );
   }
   await stagePiLauncher(root, target);
-  const cua = CUA_ARCHIVES[target];
+  const cua = !isSlim && includeCua ? CUA_ARCHIVES[target] : undefined;
   if (cua) {
     const cuaRoot = path.join(root, "cua");
     await extractCua(cua, await ensureCuaArchive(cua, cacheDirectory), cuaRoot);
     await stageCuaCursorThemes(cuaRoot);
   }
+  if (isSlim && computerUseOutput) {
+    await stageComputerUsePack(computerUseOutput, {
+      target,
+      cacheDirectory,
+      includeCua,
+    });
+  }
   const assets = await assetFiles(root);
   const manifest = {
     schema_version: 1,
+    profile: resolvedProfile,
+    optional_packs: isSlim ? ["computer-use"] : [],
     versions: COMPUTER_TOOL_VERSIONS,
     target,
-    playwright_entry: "node_modules/@playwright/mcp/cli.js",
+    playwright_entry: isSlim ? "" : "node_modules/@playwright/mcp/cli.js",
     pi_extension: "extensions/pi-mcp.mjs",
     pi_entry: piRuntimeEntry(target),
     cua_entry: cua?.entry ?? "",
@@ -666,6 +786,7 @@ export async function validatedComputerToolAssets(bundle, target) {
   const manifest = JSON.parse(
     await readFile(path.join(root, "manifest.json"), "utf8"),
   );
+  const isSlim = manifest.profile === "slim";
   if (
     manifest.schema_version !== 1 ||
     manifest.target !== target ||
@@ -675,11 +796,15 @@ export async function validatedComputerToolAssets(bundle, target) {
     sha256(JSON.stringify(manifest.assets)) !== manifest.artifact_sha256
   )
     throw new Error("Invalid Computer tool manifest");
+  const expectedPlaywright = isSlim
+    ? ""
+    : "node_modules/@playwright/mcp/cli.js";
+  const expectedCua = isSlim ? "" : (CUA_ARCHIVES[target]?.entry ?? "");
   if (
-    manifest.playwright_entry !== "node_modules/@playwright/mcp/cli.js" ||
+    manifest.playwright_entry !== expectedPlaywright ||
     manifest.pi_extension !== "extensions/pi-mcp.mjs" ||
     manifest.pi_entry !== piRuntimeEntry(target) ||
-    manifest.cua_entry !== (CUA_ARCHIVES[target]?.entry ?? "")
+    manifest.cua_entry !== expectedCua
   )
     throw new Error("Invalid Computer tool entrypoints");
   const actual = await assetFiles(root);
@@ -689,14 +814,17 @@ export async function validatedComputerToolAssets(bundle, target) {
   );
   if (JSON.stringify(withoutManifest) !== JSON.stringify(expected))
     throw new Error("Computer tool assets do not match their manifest");
-  for (const required of [
-    manifest.playwright_entry,
-    manifest.pi_extension,
-    ...PI_EXTENSION_ASSETS,
-    manifest.pi_entry,
-    ...QUICKJS_TOOL_ASSETS,
-    ...(CUA_ARCHIVES[target]?.required ?? []),
-  ]) {
+  const requiredAssets = isSlim
+    ? [manifest.pi_extension, ...PI_EXTENSION_ASSETS, manifest.pi_entry]
+    : [
+        manifest.playwright_entry,
+        manifest.pi_extension,
+        ...PI_EXTENSION_ASSETS,
+        manifest.pi_entry,
+        ...QUICKJS_TOOL_ASSETS,
+        ...(CUA_ARCHIVES[target]?.required ?? []),
+      ];
+  for (const required of requiredAssets) {
     if (!required || !expected.some((asset) => asset.path === required))
       throw new Error("Computer tool entrypoint is missing");
   }

@@ -18,10 +18,15 @@ import {
   type WorkspaceGrantView,
 } from "../shared/api.js";
 import { LANGUAGES } from "../i18n/language.js";
+import type { AgentPackagesHost } from "./agent-packages.js";
 import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
+import {
+  registerDeferredUpgradeIpc,
+  runRollbackToPreviousVersion,
+} from "./desktop-ipc-deferred.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
@@ -39,7 +44,6 @@ import {
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
-import { redactDiagnostics } from "./diagnostics-redaction.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
 import {
@@ -64,6 +68,10 @@ import {
   sanitizeErrorForRenderer,
 } from "./desktop-ipc-sanitizers.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
+import {
+  registerOptionalPacksIpc,
+  type OptionalPackManager,
+} from "./optional-packs/index.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { applyShellTheme } from "./shell-theme.js";
@@ -532,6 +540,7 @@ export class DesktopIpcModule implements Module {
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
   readonly #artifactFiles: ArtifactFilesHost | undefined;
+  readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
@@ -539,6 +548,7 @@ export class DesktopIpcModule implements Module {
   readonly #tailscaleMesh: DesktopTailscaleMeshHost | undefined;
   readonly #pinnedCards: DesktopPinnedCardsHost | undefined;
   readonly #aboutHost: DesktopAboutHost | undefined;
+  readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -551,6 +561,7 @@ export class DesktopIpcModule implements Module {
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
     artifactFiles?: ArtifactFilesHost;
+    agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
@@ -558,6 +569,7 @@ export class DesktopIpcModule implements Module {
     tailscaleMesh?: DesktopTailscaleMeshHost;
     pinnedCards?: DesktopPinnedCardsHost;
     aboutHost?: DesktopAboutHost;
+    optionalPacks?: OptionalPackManager;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -580,6 +592,7 @@ export class DesktopIpcModule implements Module {
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
     this.#artifactFiles = options.artifactFiles;
+    this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
@@ -587,6 +600,7 @@ export class DesktopIpcModule implements Module {
     this.#tailscaleMesh = options.tailscaleMesh;
     this.#pinnedCards = options.pinnedCards;
     this.#aboutHost = options.aboutHost;
+    this.#optionalPacks = options.optionalPacks;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -756,6 +770,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.networkActivity, (clear) =>
       daemon.networkActivity.read(clear, owns),
     );
+    registerOptionalPacksIpc(handle, this.#optionalPacks, owns);
     handle(IPC.localAccountSignIn, async (): Promise<LocalAccountSignIn> => {
       if (!localServer) {
         return {
@@ -1129,25 +1144,18 @@ export class DesktopIpcModule implements Module {
         });
         throw new Error("Rollback arguments are not allowed");
       }
-      if (typeof updater.rollbackToPreviousVersion !== "function") {
-        return {
-          ok: false,
-          code: "not_available",
-          message: "Version rollback is not available in this installation.",
-        } as const;
-      }
-      try {
-        return await updater.rollbackToPreviousVersion();
-      } catch (error) {
-        ctx.log.warn("ipc.rollback_failed", {
-          error: redactDiagnostics(String(error)),
-        });
-        return {
-          ok: false,
-          code: "rollback_failed",
-          message: sanitizeErrorForRenderer(error),
-        } as const;
-      }
+      return runRollbackToPreviousVersion(
+        ctx,
+        updater,
+        sanitizeErrorForRenderer,
+      );
+    });
+    const offDeferredUpgrade = registerDeferredUpgradeIpc({
+      ctx,
+      daemon,
+      optionalModule,
+      handle,
+      sendToWindow: (channel, payload) => sendToWindow(channel, payload),
     });
     handle(IPC.aboutInfo, () => aboutInfo());
     handle(IPC.aboutRevealPath, async (rawTarget) => {
@@ -1340,6 +1348,28 @@ export class DesktopIpcModule implements Module {
       });
     }
 
+    const agentPackages = this.#agentPackages;
+    if (agentPackages) {
+      handleMainFrame(IPC.agentPackageSave, (request) => {
+        const req = request as { bytes?: unknown; filename?: unknown } | null;
+        if (
+          !req ||
+          typeof req !== "object" ||
+          typeof req.filename !== "string" ||
+          !(req.bytes instanceof Uint8Array)
+        ) {
+          return { ok: false, code: "INVALID_REQUEST" } as const;
+        }
+        const { bytes, filename } = req;
+        return agentPackages.savePackage({ bytes, filename });
+      });
+      handleMainFrame(IPC.agentPackageReveal, (savedPath) =>
+        typeof savedPath === "string" && savedPath.trim()
+          ? agentPackages.revealSavedPackage(savedPath)
+          : ({ ok: false, code: "NOT_ALLOWED" } as const),
+      );
+    }
+
     const piPrewarmer = this.#piPrewarmer;
     if (piPrewarmer) {
       handleMainFrame(IPC.piRuntimePrewarm, (reason) => {
@@ -1471,6 +1501,7 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("update.changed", pushUpdate),
       ctx.bus.on("update.progress", pushUpdate),
       ctx.bus.on("bundle.update_changed", pushUpdate),
+      offDeferredUpgrade,
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),

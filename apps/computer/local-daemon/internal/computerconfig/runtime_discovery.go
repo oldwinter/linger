@@ -58,6 +58,9 @@ type RuntimeDiscoveryRequest struct {
 	// EnvPassthrough lists explicit non-control-plane environment variables to
 	// retain alongside the minimal base allowlist.
 	EnvPassthrough []string
+	// ToolsNodePath is the daemon-validated isolated Node binary injected into
+	// LINGER_TOOLS_NODE_PATH after allowlist filtering so staged bundled Pi runs.
+	ToolsNodePath string
 }
 
 // RuntimeDiscoveryOptions resolves explicit and LINGER_<TYPE>_PATH overrides,
@@ -94,6 +97,9 @@ func RuntimeDiscoveryOptions(request RuntimeDiscoveryRequest) (provider.Discover
 		filteredEnv = RuntimeEnvironmentForRuntime(request.Environment, "", request.Runtimes[0], request.EnvPassthrough)
 	} else if len(request.EnvPassthrough) > 0 {
 		filteredEnv = RuntimeEnvironmentForRuntime(request.Environment, "", "", request.EnvPassthrough)
+	}
+	if toolsNode := strings.TrimSpace(request.ToolsNodePath); toolsNode != "" && filepath.IsAbs(toolsNode) {
+		filteredEnv["LINGER_TOOLS_NODE_PATH"] = toolsNode
 	}
 	return provider.DiscoveryOptions{
 		ConfiguredPaths:  selected,
