@@ -551,16 +551,19 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 
 func (r *Runtime) handleHelpersReminderConfigure(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
-		HelperID    string   `json:"helper_id"`
-		RoutineID   string   `json:"routine_id,omitempty"`
-		Enabled     bool     `json:"enabled"`
-		Confirmed   bool     `json:"confirmed"`
-		CadenceKind string   `json:"cadence_kind,omitempty"`
-		Hour        int      `json:"hour,omitempty"`
-		Minute      int      `json:"minute,omitempty"`
-		Weekdays    []string `json:"weekdays,omitempty"`
-		Timezone    string   `json:"timezone,omitempty"`
-		Instruction string   `json:"instruction,omitempty"`
+		HelperID        string   `json:"helper_id"`
+		RoutineID       string   `json:"routine_id,omitempty"`
+		Enabled         bool     `json:"enabled"`
+		Confirmed       bool     `json:"confirmed"`
+		CadenceKind     string   `json:"cadence_kind,omitempty"`
+		Hour            int      `json:"hour,omitempty"`
+		Minute          int      `json:"minute,omitempty"`
+		Weekdays        []string `json:"weekdays,omitempty"`
+		IntervalHours   *int     `json:"interval_hours,omitempty"`
+		IntervalMinutes *int     `json:"interval_minutes,omitempty"`
+		RunAt           string   `json:"run_at,omitempty"`
+		Timezone        string   `json:"timezone,omitempty"`
+		Instruction     string   `json:"instruction,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -600,6 +603,32 @@ func (r *Runtime) handleHelpersReminderConfigure(ctx context.Context, payload js
 		}
 	}
 
+	cadenceIn := helperRoutineCadenceInput{
+		Kind:            p.CadenceKind,
+		Hour:            p.Hour,
+		Minute:          p.Minute,
+		Weekdays:        p.Weekdays,
+		IntervalHours:   p.IntervalHours,
+		IntervalMinutes: p.IntervalMinutes,
+		RunAt:           p.RunAt,
+		Timezone:        p.Timezone,
+	}
+	hasCadenceUpdate := strings.TrimSpace(p.CadenceKind) != "" ||
+		len(p.Weekdays) > 0 ||
+		p.IntervalHours != nil ||
+		p.IntervalMinutes != nil ||
+		strings.TrimSpace(p.RunAt) != ""
+
+	// Validate cadence strictly BEFORE any room-open or routine API calls.
+	var validatedCadence *api.RoutineCadence
+	if existing == nil || hasCadenceUpdate {
+		cad, cadErr := buildRoutineCadence(cadenceIn)
+		if cadErr != nil {
+			return nil, "INVALID_PAYLOAD", cadErr
+		}
+		validatedCadence = &cad
+	}
+
 	var saved api.Routine
 	if existing != nil {
 		rev := existing.Revision
@@ -609,13 +638,10 @@ func (r *Runtime) handleHelpersReminderConfigure(ctx context.Context, payload js
 		upd := api.RoutineUpdateInput{
 			ExpectedRevision: rev,
 			Enabled:          &p.Enabled,
+			Cadence:          validatedCadence,
 		}
 		if instr := strings.TrimSpace(p.Instruction); instr != "" {
 			upd.Instruction = &instr
-		}
-		if strings.TrimSpace(p.CadenceKind) != "" {
-			cad := buildRoutineCadence(p.CadenceKind, p.Hour, p.Minute, p.Weekdays, p.Timezone)
-			upd.Cadence = &cad
 		}
 		saved, err = client.UpdateRoutineTyped(ctx, existing.RoutineID, upd)
 		if err != nil {
@@ -640,7 +666,7 @@ func (r *Runtime) handleHelpersReminderConfigure(ctx context.Context, payload js
 		saved, err = client.CreateRoomRoutineTyped(ctx, roomID, api.RoutineCreateInput{
 			Name:           h.Name,
 			Instruction:    instr,
-			Cadence:        buildRoutineCadence(p.CadenceKind, p.Hour, p.Minute, p.Weekdays, p.Timezone),
+			Cadence:        *validatedCadence,
 			Enabled:        &p.Enabled,
 			MentionActorID: &h.AgentID,
 		})

@@ -618,10 +618,38 @@ object HelpersOrganizer {
         return "$datePart $timePart"
     }
 
+    fun buildHelperUpdatePatch(
+        editing: HelperDto,
+        name: String,
+        description: String,
+        rule: String,
+        kind: HelperKind,
+    ): HelperUpdatePatch {
+        val nextName = name.trim()
+        val nextDesc = description.trim()
+        val nextRule = rule.trim()
+        return HelperUpdatePatch(
+            name = if (nextName != editing.name.trim()) nextName else null,
+            description = if (nextDesc != editing.description.trim()) nextDesc else null,
+            rule = if (nextRule != editing.rule.trim()) nextRule else null,
+            kind = if (kind != editing.parsedKind) kind else null,
+        )
+    }
+
     private const val EXCERPT_MAX_DISPLAY_UNITS = 32
     private val LEADING_TRIM_TOKENS = setOf(" ", ",", ".", ";", ":", "\uFF0C", "\u3002", "\uFF1B", "\u3001", "\uFF1A")
     private val WHITESPACE_PATTERN = Regex("""\s+""")
     private val IPV4_OR_IPV6_PATTERN = Regex("""^(\[?[0-9a-fA-F:]+\]?|\d{1,3}(\.\d{1,3}){3})(:\d+)?$""")
     private val HOST_PORT_PATTERN = Regex("""^[^\s/:]+:\d+$""")
     private val DNS_HOSTNAME_PATTERN = Regex("""^[a-z0-9-]+(\.[a-z0-9-]+)+$""")
+}
+
+data class HelperUpdatePatch(
+    val name: String? = null,
+    val description: String? = null,
+    val rule: String? = null,
+    val kind: HelperKind? = null,
+) {
+    val isEmpty: Boolean
+        get() = name == null && description == null && rule == null && kind == null
 }

@@ -590,8 +590,6 @@ func ProjectHelpersFromRaw(
 		ruleText := ""
 		if ag.HelperRule != nil {
 			ruleText = strings.TrimSpace(*ag.HelperRule)
-		} else {
-			ruleText = strings.TrimSpace(ag.Instructions)
 		}
 
 		// Collect collaboration rooms (excluding primary DM).
@@ -708,12 +706,14 @@ func summarizeRoutineCadence(rt api.Routine) string {
 		return strings.TrimSpace(rt.Name)
 	}
 	var cad struct {
-		Kind           string   `json:"kind"`
-		Hour           *int     `json:"hour"`
-		Minute         *int     `json:"minute"`
-		Weekdays       []string `json:"weekdays"`
-		IntervalHours  *int     `json:"interval_hours"`
-		CronExpression string   `json:"cron_expression"`
+		Kind            string     `json:"kind"`
+		Hour            *int       `json:"hour"`
+		Minute          *int       `json:"minute"`
+		Weekdays        []string   `json:"weekdays"`
+		IntervalHours   *int       `json:"interval_hours"`
+		IntervalMinutes *int       `json:"interval_minutes"`
+		RunAt           *time.Time `json:"run_at"`
+		CronExpression  string     `json:"cron_expression"`
 	}
 	if json.Unmarshal(rt.Cadence, &cad) != nil {
 		return strings.TrimSpace(rt.Name)
@@ -736,6 +736,14 @@ func summarizeRoutineCadence(rt api.Routine) string {
 	case "every_n_hours":
 		if cad.IntervalHours != nil && *cad.IntervalHours > 0 {
 			return fmt.Sprintf("Every %dh", *cad.IntervalHours)
+		}
+	case "every_n_minutes":
+		if cad.IntervalMinutes != nil && *cad.IntervalMinutes > 0 {
+			return fmt.Sprintf("Every %dm", *cad.IntervalMinutes)
+		}
+	case "once":
+		if cad.RunAt != nil && !cad.RunAt.IsZero() {
+			return cad.RunAt.UTC().Format("2006-01-02 15:04 UTC")
 		}
 	case "cron":
 		if strings.TrimSpace(cad.CronExpression) != "" {

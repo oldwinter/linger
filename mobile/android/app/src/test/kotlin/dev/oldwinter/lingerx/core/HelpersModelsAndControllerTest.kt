@@ -810,6 +810,146 @@ class HelpersModelsAndControllerTest {
         assertNull(retryController.state.value.completionPreview)
     }
 
+    @Test
+    fun issue996AndroidSerializationDistinguishesOmitVsExplicitClearAndCadenceContracts() = runBlocking {
+        val editing = HelperDto(
+            id = "h_edit",
+            name = "Release Helper",
+            kind = "goal",
+            description = "Release automation specialist",
+            rule = "Coordinate builds and deployments.",
+        )
+
+        // 1. Rename-only produces a minimal patch with description/rule/kind omitted (null).
+        val renamePatch = HelpersOrganizer.buildHelperUpdatePatch(
+            editing = editing,
+            name = "Release Guard",
+            description = "Release automation specialist",
+            rule = "Coordinate builds and deployments.",
+            kind = HelperKind.GOAL,
+        )
+        assertEquals("Release Guard", renamePatch.name)
+        assertNull(renamePatch.description)
+        assertNull(renamePatch.rule)
+        assertNull(renamePatch.kind)
+        assertFalse(renamePatch.isEmpty)
+
+        // 2. Clearing description and rule emits explicit empty strings "" (NOT null).
+        val clearPatch = HelpersOrganizer.buildHelperUpdatePatch(
+            editing = editing,
+            name = "Release Helper",
+            description = "   ",
+            rule = "",
+            kind = HelperKind.GOAL,
+        )
+        assertNull(clearPatch.name)
+        assertEquals("", clearPatch.description)
+        assertEquals("", clearPatch.rule)
+        assertNull(clearPatch.kind)
+
+        // 3. No-op edit is detected cleanly.
+        val noopPatch = HelpersOrganizer.buildHelperUpdatePatch(
+            editing = editing,
+            name = "Release Helper",
+            description = "Release automation specialist",
+            rule = "Coordinate builds and deployments.",
+            kind = HelperKind.GOAL,
+        )
+        assertTrue(noopPatch.isEmpty)
+
+        // 4. Controller JSON serialization checks for updateHelper, configureReminder, and reuse createHelper.
+        val dispatcher = Dispatchers.Unconfined
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val calls = mutableListOf<Pair<String, JsonElement?>>()
+        val controller = HelpersController(
+            scope = testScope,
+            currentState = { LingerUiState(nativeCoreActive = true) },
+            refreshScopes = {},
+            showToast = { _, _ -> },
+            strings = { id -> "str_$id" },
+            dispatch = { type, payload ->
+                calls += (type to payload)
+                ActionResponseDto(ok = true, data = buildJsonObject {})
+            },
+            ioDispatcher = dispatcher,
+            callbackDispatcher = dispatcher,
+        )
+
+        controller.updateHelper(helperId = "h_edit", name = renamePatch.name, description = renamePatch.description, rule = renamePatch.rule, kind = renamePatch.kind)
+        val renameObj = calls.last { it.first == "helpers.update" }.second as JsonObject
+        assertEquals("Release Guard", (renameObj["name"] as JsonPrimitive).content)
+        assertFalse("omitted description must not be serialized", renameObj.containsKey("description"))
+        assertFalse("omitted rule must not be serialized", renameObj.containsKey("rule"))
+        assertFalse("omitted kind must not be serialized", renameObj.containsKey("kind"))
+        assertFalse("update must never emit instructions", renameObj.containsKey("instructions"))
+
+        controller.updateHelper(helperId = "h_edit", name = clearPatch.name, description = clearPatch.description, rule = clearPatch.rule, kind = clearPatch.kind)
+        val clearObj = calls.last { it.first == "helpers.update" }.second as JsonObject
+        assertFalse(clearObj.containsKey("name"))
+        assertEquals("", (clearObj["description"] as JsonPrimitive).content)
+        assertEquals("", (clearObj["rule"] as JsonPrimitive).content)
+        assertFalse(clearObj.containsKey("instructions"))
+
+        // Pausing existing reminder without cadence omits cadence_kind/hour/minute.
+        controller.configureReminder(helperId = "h_edit", routineId = "rt_1", enabled = false, confirmed = false)
+        val pauseObj = calls.last { it.first == "helpers.reminder.configure" }.second as JsonObject
+        assertFalse(pauseObj.containsKey("cadence_kind"))
+        assertFalse(pauseObj.containsKey("hour"))
+        assertFalse(pauseObj.containsKey("minute"))
+
+        // Interval and once reminders serialize required TeamHub fields WITHOUT hour/minute.
+        controller.configureReminder(
+            helperId = "h_edit",
+            enabled = true,
+            confirmed = true,
+            cadenceKind = "every_n_hours",
+            intervalHours = 3,
+            timezone = "Asia/Shanghai",
+        )
+        val hoursObj = calls.last { it.first == "helpers.reminder.configure" }.second as JsonObject
+        assertEquals("every_n_hours", (hoursObj["cadence_kind"] as JsonPrimitive).content)
+        assertEquals("3", (hoursObj["interval_hours"] as JsonPrimitive).content)
+        assertFalse(hoursObj.containsKey("hour"))
+        assertFalse(hoursObj.containsKey("minute"))
+
+        controller.configureReminder(
+            helperId = "h_edit",
+            enabled = true,
+            confirmed = true,
+            cadenceKind = "once",
+            runAt = "2026-12-20T09:30:00Z",
+            timezone = "UTC",
+        )
+        val onceObj = calls.last { it.first == "helpers.reminder.configure" }.second as JsonObject
+        assertEquals("once", (onceObj["cadence_kind"] as JsonPrimitive).content)
+        assertEquals("2026-12-20T09:30:00Z", (onceObj["run_at"] as JsonPrimitive).content)
+        assertFalse(onceObj.containsKey("hour"))
+        assertFalse(onceObj.containsKey("minute"))
+
+        // Reuse create with confirmed reminder + source note serializes all fields cleanly.
+        controller.createHelper(
+            name = "Ops Reuse",
+            kind = HelperKind.ONGOING,
+            description = "Weekly ops",
+            enableReminder = true,
+            reminderConfirmed = true,
+            reminderCadence = "every_n_minutes",
+            reminderIntervalMinutes = 30,
+            sourceNoteTitle = "Runbook",
+            sourceNoteContent = "Check alerts first",
+            sourceHelperId = "h_src",
+            reusedLessons = listOf("Verify staging first"),
+            idempotencyKey = "idem_reuse_android",
+        )
+        val createObj = calls.last { it.first == "helpers.create" }.second as JsonObject
+        assertEquals("h_src", (createObj["source_helper_id"] as JsonPrimitive).content)
+        assertEquals("every_n_minutes", (createObj["reminder_cadence"] as JsonPrimitive).content)
+        assertEquals("30", (createObj["reminder_interval_minutes"] as JsonPrimitive).content)
+        assertEquals("Check alerts first", (createObj["source_note_content"] as JsonPrimitive).content)
+        assertFalse(createObj.containsKey("reminder_hour"))
+        assertFalse(createObj.containsKey("reminder_minute"))
+    }
+
     private fun assertNoUnpairedSurrogates(text: String) {
         var i = 0
         while (i < text.length) {

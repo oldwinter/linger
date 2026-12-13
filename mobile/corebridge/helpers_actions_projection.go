@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
@@ -22,7 +24,17 @@ func mergeOverviewIntoHelper(base helpers.Helper, ov api.HelperOverview) helpers
 			out.Kind = k
 		}
 	}
-	if ov.Agent.HelperRule != nil {
+	if strings.TrimSpace(ov.Agent.Actor.ID) != "" {
+		if dn := strings.TrimSpace(ov.Agent.Actor.DisplayName); dn != "" {
+			out.Name = dn
+		}
+		out.Description = strings.TrimSpace(ov.Agent.Description)
+		if ov.Agent.HelperRule != nil {
+			out.Rule = strings.TrimSpace(*ov.Agent.HelperRule)
+		} else {
+			out.Rule = ""
+		}
+	} else if ov.Agent.HelperRule != nil {
 		out.Rule = strings.TrimSpace(*ov.Agent.HelperRule)
 	}
 	if ov.Agent.ArchivedAt != nil {
@@ -627,39 +639,140 @@ func buildHelperInstructions(kind helpers.Kind, description, rule, followUp stri
 	return strings.Join(parts, "\n\n")
 }
 
-func buildRoutineCadence(kind string, hour, minute int, weekdays []string, timezone string) api.RoutineCadence {
-	k := strings.ToLower(strings.TrimSpace(kind))
-	switch k {
-	case "daily", "weekly", "every_n_hours", "every_n_minutes", "once":
-	default:
-		k = "daily"
-	}
-	tz := strings.TrimSpace(timezone)
+type helperRoutineCadenceInput struct {
+	Kind            string
+	Hour            int
+	Minute          int
+	Weekdays        []string
+	IntervalHours   *int
+	IntervalMinutes *int
+	RunAt           string
+	Timezone        string
+}
+
+var validRoutineWeekdays = map[string]bool{
+	"sunday":    true,
+	"monday":    true,
+	"tuesday":   true,
+	"wednesday": true,
+	"thursday":  true,
+	"friday":    true,
+	"saturday":  true,
+}
+
+func buildRoutineCadence(in helperRoutineCadenceInput) (api.RoutineCadence, error) {
+	tz := strings.TrimSpace(in.Timezone)
 	if tz == "" {
 		tz = "UTC"
 	}
-	if hour < 0 || hour > 23 {
-		hour = 9
-	}
-	if minute < 0 || minute > 59 {
-		minute = 0
-	}
-	hVal := hour
-	mVal := minute
-	cad := api.RoutineCadence{
-		Kind:     k,
-		Timezone: tz,
-		Hour:     &hVal,
-		Minute:   &mVal,
-	}
-	if k == "weekly" {
-		if len(weekdays) == 0 {
-			cad.Weekdays = []string{"monday"}
-		} else {
-			cad.Weekdays = weekdays
+	for _, r := range tz {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return api.RoutineCadence{}, fmt.Errorf("corebridge: invalid reminder timezone %q", in.Timezone)
 		}
 	}
-	return cad
+
+	k := strings.ToLower(strings.TrimSpace(in.Kind))
+	if k == "" {
+		k = "daily"
+	}
+
+	runAtRaw := strings.TrimSpace(in.RunAt)
+	switch k {
+	case "daily":
+		if len(in.Weekdays) > 0 || in.IntervalHours != nil || in.IntervalMinutes != nil || runAtRaw != "" {
+			return api.RoutineCadence{}, errors.New("corebridge: daily cadence does not accept weekdays, interval, or run_at")
+		}
+		if in.Hour < 0 || in.Hour > 23 || in.Minute < 0 || in.Minute > 59 {
+			return api.RoutineCadence{}, errors.New("corebridge: daily cadence requires hour 0-23 and minute 0-59")
+		}
+		hVal, mVal := in.Hour, in.Minute
+		return api.RoutineCadence{
+			Kind:     "daily",
+			Timezone: tz,
+			Hour:     &hVal,
+			Minute:   &mVal,
+		}, nil
+
+	case "weekly":
+		if in.IntervalHours != nil || in.IntervalMinutes != nil || runAtRaw != "" {
+			return api.RoutineCadence{}, errors.New("corebridge: weekly cadence does not accept interval or run_at")
+		}
+		if in.Hour < 0 || in.Hour > 23 || in.Minute < 0 || in.Minute > 59 {
+			return api.RoutineCadence{}, errors.New("corebridge: weekly cadence requires hour 0-23 and minute 0-59")
+		}
+		days := make([]string, 0, len(in.Weekdays))
+		seen := make(map[string]bool, len(in.Weekdays))
+		for _, rawDay := range in.Weekdays {
+			day := strings.ToLower(strings.TrimSpace(rawDay))
+			if !validRoutineWeekdays[day] {
+				return api.RoutineCadence{}, fmt.Errorf("corebridge: invalid reminder weekday %q", rawDay)
+			}
+			if !seen[day] {
+				seen[day] = true
+				days = append(days, day)
+			}
+		}
+		if len(days) == 0 {
+			days = []string{"monday"}
+		}
+		hVal, mVal := in.Hour, in.Minute
+		return api.RoutineCadence{
+			Kind:     "weekly",
+			Timezone: tz,
+			Hour:     &hVal,
+			Minute:   &mVal,
+			Weekdays: days,
+		}, nil
+
+	case "every_n_hours":
+		if len(in.Weekdays) > 0 || in.IntervalMinutes != nil || runAtRaw != "" {
+			return api.RoutineCadence{}, errors.New("corebridge: every_n_hours cadence only accepts interval_hours")
+		}
+		if in.IntervalHours == nil || *in.IntervalHours < 1 || *in.IntervalHours > 168 {
+			return api.RoutineCadence{}, errors.New("corebridge: every_n_hours cadence requires interval_hours between 1 and 168")
+		}
+		hours := *in.IntervalHours
+		return api.RoutineCadence{
+			Kind:          "every_n_hours",
+			Timezone:      tz,
+			IntervalHours: &hours,
+		}, nil
+
+	case "every_n_minutes":
+		if len(in.Weekdays) > 0 || in.IntervalHours != nil || runAtRaw != "" {
+			return api.RoutineCadence{}, errors.New("corebridge: every_n_minutes cadence only accepts interval_minutes")
+		}
+		if in.IntervalMinutes == nil || *in.IntervalMinutes < 10 || *in.IntervalMinutes > 7*24*60 || *in.IntervalMinutes%10 != 0 {
+			return api.RoutineCadence{}, errors.New("corebridge: every_n_minutes cadence requires interval_minutes between 10 and 10080 in 10-minute increments")
+		}
+		mins := *in.IntervalMinutes
+		return api.RoutineCadence{
+			Kind:            "every_n_minutes",
+			Timezone:        tz,
+			IntervalMinutes: &mins,
+		}, nil
+
+	case "once":
+		if len(in.Weekdays) > 0 || in.IntervalHours != nil || in.IntervalMinutes != nil {
+			return api.RoutineCadence{}, errors.New("corebridge: once cadence only accepts run_at")
+		}
+		if runAtRaw == "" {
+			return api.RoutineCadence{}, errors.New("corebridge: once cadence requires an RFC3339 run_at timestamp")
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, runAtRaw)
+		if err != nil {
+			return api.RoutineCadence{}, fmt.Errorf("corebridge: once cadence requires a valid RFC3339 run_at timestamp: %w", err)
+		}
+		runAt := parsed.UTC().Truncate(time.Second)
+		return api.RoutineCadence{
+			Kind:     "once",
+			Timezone: tz,
+			RunAt:    &runAt,
+		}, nil
+
+	default:
+		return api.RoutineCadence{}, fmt.Errorf("corebridge: unsupported reminder cadence kind %q", in.Kind)
+	}
 }
 
 func uploadHelperNoteDocument(ctx context.Context, client *api.Client, tenantID, title, content, citation, idempotencyKey string) (api.Document, error) {

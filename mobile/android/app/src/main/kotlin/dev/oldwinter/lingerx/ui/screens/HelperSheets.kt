@@ -92,10 +92,10 @@ fun HelperEditorSheet(
     ) -> Unit,
     onUpdate: (
         helperId: String,
-        name: String,
-        description: String,
-        rule: String,
-        kind: HelperKind,
+        name: String?,
+        description: String?,
+        rule: String?,
+        kind: HelperKind?,
         confirmKindChange: Boolean,
     ) -> Unit,
     onDismiss: () -> Unit,
@@ -356,14 +356,18 @@ fun HelperEditorSheet(
                     loading = busy,
                     onClick = {
                         if (isEdit) {
-                            onUpdate(
-                                editingHelper.id,
-                                name,
-                                description,
-                                rule,
-                                selectedKind,
-                                confirmPauseReminders,
+                            val patch = HelpersOrganizer.buildHelperUpdatePatch(
+                                editing = editingHelper,
+                                name = name,
+                                description = description,
+                                rule = rule,
+                                kind = selectedKind,
                             )
+                            if (patch.isEmpty) {
+                                onDismiss()
+                            } else {
+                                onUpdate(editingHelper.id, patch.name, patch.description, patch.rule, patch.kind, confirmPauseReminders)
+                            }
                         } else {
                             val descVal = oneSentence.ifBlank { description }.trim()
                             val goalVal = if (selectedKind == HelperKind.GOAL) descVal.ifBlank { name } else ""
