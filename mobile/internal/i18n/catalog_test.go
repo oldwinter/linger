@@ -508,10 +508,10 @@ func TestCatalogLingerXBrandingInvariant(t *testing.T) {
 }
 
 func stripTechnicalGlossaryTokens(v string) string {
-	urlRe := regexp.MustCompile(`https?://[^\s"'` + "`" + `<>()\[\]]+`)
-	multiPathRe := regexp.MustCompile(`(^|[^A-Za-z0-9])/(?:[a-z0-9_.:~-]+|\{\{[^{}\s]+\}\}|\{[^{}\s]+\})(?:/(?:[A-Za-z0-9_.:~-]+|\{\{[^{}\s]+\}\}|\{[^{}\s]+\}))+`)
+	urlRe := regexp.MustCompile(`https?://(?:[A-Za-z0-9._~:/?#@$&*+=%-]|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})+`)
+	multiPathRe := regexp.MustCompile(`(^|[^A-Za-z0-9])/(?:[a-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})(?:/(?:[A-Za-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}))+`)
 	singlePathRe := regexp.MustCompile(`(^|[\s"'` + "`" + `(\[\x{3001}\x{3002}\x{ff08}\x{ff0c}\x{ff1a}\x{ff1b}])/[a-z0-9_.:~-]+`)
-	placeholderRe := regexp.MustCompile(`\{\{[^{}]*\}\}|\{[^{}]*\}`)
+	placeholderRe := regexp.MustCompile(`\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}`)
 	out := urlRe.ReplaceAllString(v, " ")
 	out = multiPathRe.ReplaceAllString(out, "$1 ")
 	out = singlePathRe.ReplaceAllString(out, "$1 ")
@@ -520,10 +520,10 @@ func stripTechnicalGlossaryTokens(v string) string {
 }
 
 func containsLegacyZhLiCheng(v string) bool {
-	// Exclude legitimate Chinese technical words where the two characters span
-	// compound boundaries (e.g. example program, use-case program).
-	allowedCompoundsRe := regexp.MustCompile("\u793a\u4f8b\u7a0b[\u5e8f\u5ea6\u5f0f]?|\u4f8b\u7a0b[\u5e8f\u5ea6\u5f0f]")
-	cleaned := allowedCompoundsRe.ReplaceAllString(v, "")
+	// Exclude only complete legitimate Chinese technical compounds where the two
+	// characters span compound boundaries (e.g. example program, use-case program).
+	allowedCompoundsRe := regexp.MustCompile("[\u793a\u7528\u8303\u5b9e\u6848]\u4f8b\u7a0b[\u5e8f\u5f0f]")
+	cleaned := allowedCompoundsRe.ReplaceAllString(v, " ")
 	return strings.Contains(cleaned, "\u4f8b\u7a0b")
 }
 
@@ -592,8 +592,9 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 	// and legitimate Chinese compounds such as example-program.
 	for _, allowed := range []string{
 		"\u8fd0\u884c\u793a\u4f8b\u7a0b\u5e8f",
-		"\u67e5\u770b\u793a\u4f8b\u7a0b\u6587\u6863",
+		"\u7528\u4f8b\u7a0b\u5e8f\u6d4b\u8bd5\u901a\u8fc7",
 		"/v0/routines/{routineId}",
+		"https://example.com/v0/routines/{routineId}",
 		"\u8c03\u7528 /v0/routines/{routineId} \u63a5\u53e3",
 		"\u67e5\u770b {{routineId}} \u4e0e {routines} \u81ea\u52a8\u5316",
 	} {
@@ -605,8 +606,10 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 		"Edit Routine",
 		"\u65b0\u5efa\u4f8b\u7a0b",
 		"\u7f16\u8f91\u4f8b\u7a0b",
+		"\u663e\u793a\u4f8b\u7a0b\u5217\u8868",
 		"\u6253\u5f00 Routines \u9875\u9762",
 		"\u4efb\u52a1/Routines",
+		"https://example.com/v0/routines/1\uff0c\u7136\u540e\u6253\u5f00\u300cRoutines\u300d",
 	} {
 		if !routineWordRe.MatchString(stripTechnicalGlossaryTokens(bad)) && !containsLegacyZhLiCheng(bad) {
 			t.Errorf("glossary guard failed to catch legacy Routine regression: %q", bad)

@@ -95,11 +95,12 @@ type GlossaryRule = readonly [
 ];
 
 const TECHNICAL_PATH_PATTERN =
-  /(?:https?:\/\/[^\s"'`<>()[\]]+|(?<![A-Za-z0-9])\/(?:[a-z0-9_.:~-]+|\{\{[^{}\s]+\}\}|\{[^{}\s]+\})(?:\/(?:[A-Za-z0-9_.:~-]+|\{\{[^{}\s]+\}\}|\{[^{}\s]+\}))+|(?<=^|[\s"'`([\u3001\u3002\uff08\uff0c\uff1a\uff1b])\/[a-z0-9_.:~-]+(?![A-Za-z0-9_.:~/-]))/gu;
-const TEMPLATE_PLACEHOLDER_PATTERN = /\{\{[^{}]*\}\}|\{[^{}]*\}/gu;
+  /(?:https?:\/\/(?:[A-Za-z0-9._~:/?#@$&*+=%-]|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})+|(?<![A-Za-z0-9])\/(?:[a-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\})(?:\/(?:[A-Za-z0-9_.:~-]+|\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}))+|(?<=^|[\s"'`([\u3001\u3002\uff08\uff0c\uff1a\uff1b])\/[a-z0-9_.:~-]+(?![A-Za-z0-9_.:~/-]))/gu;
+const TEMPLATE_PLACEHOLDER_PATTERN =
+  /\{\{[A-Za-z0-9_.:-]+\}\}|\{[A-Za-z0-9_.:-]+\}/gu;
 const LEGACY_ROUTINE_WORD_PATTERN = /\bRoutines?\b/iu;
 const LEGACY_ZH_LI_CHENG_PATTERN =
-  /(?<!\u793a)\u4f8b\u7a0b(?![\u5e8f\u5ea6\u5f0f])/u;
+  /(?:(?<![\u793a\u7528\u8303\u5b9e\u6848])\u4f8b\u7a0b|\u4f8b\u7a0b(?![\u5e8f\u5f0f]))/u;
 
 const ANDROID_EN_ROUTINE_ADJECTIVE_KEYS = new Set([
   // Ordinary English adjective ("routine answers"), not the Automation feature.
@@ -451,6 +452,7 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
           // Real regressions that must be caught.
           ["zh.create", "\u65b0\u5efa\u4f8b\u7a0b"],
           ["zh.edit", "\u7f16\u8f91\u4f8b\u7a0b"],
+          ["zh.showList", "\u663e\u793a\u4f8b\u7a0b\u5217\u8868"],
           ["zh.scheduled", "\u5b9a\u65f6\u4efb\u52a1"],
           ["zh.englishLeak", "\u6253\u5f00 Routines \u9875\u9762"],
           ["zh.slashLeak", "\u4efb\u52a1/Routines"],
@@ -458,14 +460,18 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
             "zh.mixedPathAndLeak",
             "\u8c03\u7528 /v0/routines/{routineId} \u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5 Routine",
           ],
+          [
+            "zh.urlPunctuationLeak",
+            "https://example.com/v0/routines/1\uff0c\u7136\u540e\u6253\u5f00\u300cRoutines\u300d",
+          ],
           // Legitimate technical words, paths, and placeholders that must be allowed.
           ["ok.exampleProgram", "\u8fd0\u884c\u793a\u4f8b\u7a0b\u5e8f"],
-          ["ok.exampleShort", "\u67e5\u770b\u793a\u4f8b\u7a0b\u6587\u6863"],
           [
             "ok.useCaseProgram",
             "\u7528\u4f8b\u7a0b\u5e8f\u6d4b\u8bd5\u901a\u8fc7",
           ],
           ["ok.apiPath", "/v0/routines/{routineId}"],
+          ["ok.apiUrl", "https://example.com/v0/routines/{routineId}"],
           [
             "ok.apiPathProse",
             "\u8c03\u7528 /v0/routines/{routineId} \u63a5\u53e3",
@@ -481,10 +487,12 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     ).toEqual([
       "zh.create (non-standard Routine translation (li-cheng)): \u65b0\u5efa\u4f8b\u7a0b",
       "zh.edit (non-standard Routine translation (li-cheng)): \u7f16\u8f91\u4f8b\u7a0b",
+      "zh.showList (non-standard Routine translation (li-cheng)): \u663e\u793a\u4f8b\u7a0b\u5217\u8868",
       "zh.scheduled (non-standard Routine translation (ding-shi-ren-wu)): \u5b9a\u65f6\u4efb\u52a1",
       "zh.englishLeak (legacy Routine label in Simplified Chinese copy): \u6253\u5f00 Routines \u9875\u9762",
       "zh.slashLeak (legacy Routine label in Simplified Chinese copy): \u4efb\u52a1/Routines",
       "zh.mixedPathAndLeak (legacy Routine label in Simplified Chinese copy): \u8c03\u7528 /v0/routines/{routineId} \u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5 Routine",
+      "zh.urlPunctuationLeak (legacy Routine label in Simplified Chinese copy): https://example.com/v0/routines/1\uff0c\u7136\u540e\u6253\u5f00\u300cRoutines\u300d",
     ]);
   });
 });
