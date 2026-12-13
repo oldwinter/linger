@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_WORLD_RADIO_STATE,
+  type WorldRadioDesktopState,
+} from "../shared/world-radio.js";
 
 const state = await vi.hoisted(async () => {
   const { EventEmitter } = await import("node:events");
@@ -1283,6 +1287,100 @@ describe("TrayModule availability", () => {
       flatMenu().find((item) => item.label === "Open window to switch mode")
         ?.enabled,
     ).toBe(false);
+
+    await host.stop("quit");
+  });
+
+  it("renders conditional World Radio submenu with dot.radiowaves.left.and.right SF Symbol and dispatches commands", async () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    state.createMenuSymbol.mockClear();
+    const bus = new EventBus();
+    let radioState: WorldRadioDesktopState = { ...DEFAULT_WORLD_RADIO_STATE };
+    const dispatchCommand = vi.fn();
+
+    const tray = new TrayModule({ quit: vi.fn() });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        {
+          ...stubModule("WorldRadio"),
+          state: () => radioState,
+          dispatchCommand,
+        } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    const flatMenu = () =>
+      flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+
+    expect(
+      flatMenu().find((item) => item.label === "World Radio"),
+    ).toBeUndefined();
+    expect(state.createMenuSymbol).not.toHaveBeenCalledWith(
+      "dot.radiowaves.left.and.right",
+    );
+
+    radioState = {
+      ...DEFAULT_WORLD_RADIO_STATE,
+      labEnabled: true,
+      playing: true,
+      stationId: "is-ruv",
+      stationName: "RUV Ras 2",
+      city: "Reykjavik",
+      countryCode: "IS",
+      localTime: "18:40",
+    };
+    bus.emit("world-radio.state-changed", radioState);
+
+    expect(state.createMenuSymbol).toHaveBeenCalledWith(
+      "dot.radiowaves.left.and.right",
+    );
+    const items = flatMenu();
+    expect(items.find((item) => item.label === "World Radio")).toBeDefined();
+    expect(
+      items.find((item) => item.label === "Now Playing · Reykjavik · RUV Ras 2")
+        ?.enabled,
+    ).toBe(false);
+
+    items
+      .find((item) => item.label === "Pause")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    items
+      .find((item) => item.label === "Roam Next Station")
+      ?.click?.(undefined as never, undefined, undefined as never);
+    items
+      .find((item) => item.label === "Open Break Stage")
+      ?.click?.(undefined as never, undefined, undefined as never);
+
+    expect(dispatchCommand).toHaveBeenNthCalledWith(1, { action: "toggle" });
+    expect(dispatchCommand).toHaveBeenNthCalledWith(2, { action: "next" });
+    expect(dispatchCommand).toHaveBeenNthCalledWith(3, {
+      action: "open_stage",
+    });
 
     await host.stop("quit");
   });

@@ -2,6 +2,11 @@ import { EventEmitter } from "node:events";
 
 import type { Language } from "../i18n/language.js";
 import type { IMessageStatus } from "../shared/api.js";
+import type {
+  WorldRadioCommand,
+  WorldRadioDesktopState,
+  WorldRadioPowerEvent,
+} from "../shared/world-radio.js";
 import type { ConfigStore } from "./config.js";
 import type { Logger } from "./log.js";
 
@@ -35,6 +40,7 @@ export interface Module {
 // In-process events between modules. Payloads never carry credentials.
 export interface BusEvents {
   "computer.changed": [computerId: string | undefined];
+  "computer.bridge_connected": [];
   "computer.connection": [state: string];
   // Why the Computer service keeps exiting at start, or undefined once it ran.
   "computer.failed": [reason: string | undefined];
@@ -78,6 +84,8 @@ export interface BusEvents {
     },
   ];
   "power.changed": [];
+  "power.suspend": [];
+  "power.resume": [];
   "runtime.activity": [running: number];
   "runtime.model_activity": [running: number];
   "runtime.state": [state: string];
@@ -110,6 +118,9 @@ export interface BusEvents {
     reason: string,
   ];
   "web.reload_ready": [appVersion: string];
+  "world-radio.state-changed": [state: WorldRadioDesktopState];
+  "world-radio.command": [command: WorldRadioCommand];
+  "world-radio.power": [event: WorldRadioPowerEvent];
 }
 
 export class EventBus {

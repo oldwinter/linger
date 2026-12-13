@@ -182,4 +182,17 @@ describe("PowerGuard module", () => {
     await host.stop("quit");
     expect(power()).toBeUndefined();
   });
+
+  it("emits power.suspend and power.resume on ctx.bus when power events arrive", async () => {
+    const { host, power } = await setup();
+    const events: string[] = [];
+    host.ctx.bus.on("power.suspend", () => events.push("suspend"));
+    host.ctx.bus.on("power.resume", () => events.push("resume"));
+
+    power()!("suspend");
+    power()!("resume");
+
+    expect(events).toEqual(["suspend", "resume"]);
+    await host.stop("quit");
+  });
 });

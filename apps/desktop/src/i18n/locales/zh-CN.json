@@ -120,6 +120,25 @@
     "pageTitle": "LingerX 灵动岛",
     "prevItem": "上一项",
     "quickActionsSection": "快捷操作",
+    "radioBuffering": "调频中…",
+    "radioMute": "静音",
+    "radioNextStation": "下一站",
+    "radioOpenStage": "打开休整舞台",
+    "radioPause": "暂停",
+    "radioPlay": "播放",
+    "radioRecallBannerTitle": "Agent 已就绪 — 返回工位",
+    "radioRecallDismiss": "忽略提醒",
+    "radioRecallReturn": "返回工位",
+    "radioRoamNext": "漫游下一站",
+    "radioShowCommands": "快捷命令",
+    "radioShowPlayer": "世界电台",
+    "radioSourceLocalAmbient": "本地氛围声景",
+    "radioSourceLocalAmbientAirGap": "本地氛围声景 · 离线隔离",
+    "radioSourceWorldRadio": "音频 ↓ · ↑ 0 B",
+    "radioUnmute": "取消静音",
+    "radioWatchingBadge": {
+      "other": "休整中 · 守护 {count} 个 Agent"
+    },
     "resetPosition": "重置到顶部居中",
     "riskHigh": "高风险",
     "riskLow": "低风险",
@@ -881,6 +900,13 @@
       "other": "查看运行中任务（{count}）…"
     },
     "waiting": "任务完成后将更新到 {version}",
-    "waitingApprovalSubtitle": "等待审批"
+    "waitingApprovalSubtitle": "等待审批",
+    "worldRadioLocalAmbient": "本地氛围声景",
+    "worldRadioMenu": "世界电台",
+    "worldRadioNowPlaying": "正在播放 · {station}",
+    "worldRadioOpenStage": "打开休整舞台",
+    "worldRadioPause": "暂停",
+    "worldRadioPlay": "播放",
+    "worldRadioRoamNext": "漫游下一站"
   }
 }

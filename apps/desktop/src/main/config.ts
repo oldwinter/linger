@@ -302,6 +302,22 @@ const desktopConfig = z.object({
       quickPanelEnabled: z.boolean().default(true),
       quickPanelAccelerator: z.string().trim().min(1).max(64).optional(),
       quickAskReasoningEffort: z.string().trim().min(1).max(20).optional(),
+      worldRadioNextEnabled: z.boolean().optional().catch(undefined),
+      worldRadioNextAccelerator: z
+        .string()
+        .trim()
+        .min(1)
+        .max(64)
+        .optional()
+        .catch(undefined),
+      worldRadioToggleEnabled: z.boolean().optional().catch(undefined),
+      worldRadioToggleAccelerator: z
+        .string()
+        .trim()
+        .min(1)
+        .max(64)
+        .optional()
+        .catch(undefined),
     })
     .optional()
     .catch(undefined),

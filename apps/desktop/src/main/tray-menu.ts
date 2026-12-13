@@ -3,6 +3,7 @@ import type {
   DeferredBackgroundUpgradeState,
   DesktopInterfaceMode,
   UpdateScope,
+  WorldRadioDesktopState,
 } from "../shared/api.js";
 import type { ComputerUseApp } from "./computer-daemon.js";
 import {
@@ -51,6 +52,7 @@ export type TrayMenuIconName =
   | "reconnect"
   | "mobile-companion"
   | "pair-phone"
+  | "world-radio"
   | "about"
   | "evolution-atlas"
   | "onboarding"
@@ -87,6 +89,9 @@ export type TrayAction =
   | "quick-note"
   | "mobile-companion"
   | "pair-phone"
+  | "world-radio-toggle"
+  | "world-radio-next"
+  | "world-radio-open-stage"
   | "toggle-hud-island"
   | "reset-hud-island-position"
   | "toggle-prevent-sleep"
@@ -173,6 +178,10 @@ export interface TrayMenuState {
   // Active account interface mode synced from the main window; null when the
   // main window is unloaded or signed out so other accounts are never mutated.
   readonly interfaceMode?: DesktopInterfaceMode | null;
+  // Labs World Radio live playback & feature state (submenu shown only when labEnabled).
+  readonly worldRadio?: WorldRadioDesktopState;
+  readonly worldRadioToggleAccelerator?: string | null;
+  readonly worldRadioNextAccelerator?: string | null;
 }
 
 export interface TrayCounts {
@@ -563,6 +572,65 @@ function terminalsMenuItem(
   };
 }
 
+function worldRadioSubmenu(
+  state: TrayMenuState,
+  t: Translate,
+): TrayMenuItem | undefined {
+  const radio = state.worldRadio;
+  if (!radio?.labEnabled) return undefined;
+
+  const items: TrayMenuItem[] = [];
+  if (radio.playing || radio.buffering) {
+    const stationParts = [
+      sanitizeTrayText(radio.city, 20),
+      sanitizeTrayText(radio.stationName, 28),
+    ].filter(Boolean);
+    const station = stationParts.join(" · ") || t(m.worldRadioLocalAmbient);
+    const sublabel = sanitizeTrayText(radio.icyTitle, 40) || undefined;
+    items.push(
+      {
+        kind: "label",
+        label: t(m.worldRadioNowPlaying, { station }),
+        ...(sublabel ? { sublabel } : {}),
+      },
+      { kind: "separator" },
+    );
+  }
+
+  items.push(
+    {
+      kind: "action",
+      action: "world-radio-toggle",
+      label: radio.playing ? t(m.worldRadioPause) : t(m.worldRadioPlay),
+      ...(state.worldRadioToggleAccelerator
+        ? { accelerator: state.worldRadioToggleAccelerator }
+        : {}),
+    },
+    {
+      kind: "action",
+      action: "world-radio-next",
+      label: t(m.worldRadioRoamNext),
+      ...(state.worldRadioNextAccelerator
+        ? { accelerator: state.worldRadioNextAccelerator }
+        : {}),
+    },
+    { kind: "separator" },
+    {
+      kind: "action",
+      action: "world-radio-open-stage",
+      icon: "world-radio",
+      label: t(m.worldRadioOpenStage),
+    },
+  );
+
+  return {
+    kind: "submenu",
+    icon: "world-radio",
+    label: t(m.worldRadioMenu),
+    items,
+  };
+}
+
 function devicesAndToolsSubmenu(
   state: TrayMenuState,
   anotherMeName: string | undefined,
@@ -570,6 +638,7 @@ function devicesAndToolsSubmenu(
   t: Translate,
 ): TrayMenuItem {
   const pinnedCount = Math.max(0, Math.floor(state.pinnedCardCount ?? 0));
+  const radioSubmenu = worldRadioSubmenu(state, t);
   const items: TrayMenuItem[] = [
     {
       kind: "action",
@@ -594,6 +663,7 @@ function devicesAndToolsSubmenu(
         ? t(m.quickDispatchNamed, { name: anotherMeName })
         : t(m.quickDispatchDefault),
     },
+    ...(radioSubmenu ? [radioSubmenu] : []),
     { kind: "separator" },
     {
       kind: "action",

@@ -31,6 +31,8 @@ import {
   type HudQuickPanelMode,
   type HudSnapshot,
   type HudThemeMode,
+  type HudWorldRadioAction,
+  type HudWorldRadioState,
 } from "../shared/hud-island.js";
 import hudIslandHtml from "../shell/hud-island.html";
 import { hudIslandMessages } from "../shell/hud-island.messages.js";
@@ -78,6 +80,7 @@ import {
   type VoiceWindowSize,
 } from "./voice-window.js";
 import type { WindowManagerModule } from "./window-manager.js";
+import type { WorldRadioModule } from "./world-radio/index.js";
 
 export {
   formatAcceleratorCompact,
@@ -152,6 +155,14 @@ const openTargetInput = z
   .optional();
 
 const openQuickPanelInput = z.enum(["ask", "dispatch", "note"]).optional();
+const worldRadioActionInput = z.enum([
+  "toggle",
+  "next",
+  "mute",
+  "open_stage",
+  "break_recall",
+  "dismiss_recall",
+]);
 
 export function hudWindowOptions(
   platform: VoiceWindowPlatform,
@@ -174,6 +185,7 @@ export interface HudIslandOptions {
   readonly now?: () => number;
   readonly openInMainWindow?: (target?: HudOpenTarget) => void;
   readonly openQuickPanel?: (mode?: HudQuickPanelMode) => void;
+  readonly onWorldRadioAction?: (action: HudWorldRadioAction) => void;
   readonly maxDropFileBytes?: number;
   readonly maxDropTotalBytes?: number;
 }
@@ -186,7 +198,7 @@ export interface HudIslandOptions {
 export class HudIslandModule implements Module {
   readonly name = "HudIsland";
   readonly dependsOn = ["Config", "Language", "Status", "PocketHandoff"];
-  readonly startAfter = ["WindowManager"];
+  readonly startAfter = ["WindowManager", "WorldRadio"];
 
   readonly #options: HudIslandOptions;
   readonly #platform: VoiceWindowPlatform;
@@ -314,6 +326,15 @@ export class HudIslandModule implements Module {
       const parsed = openQuickPanelInput.safeParse(rawMode);
       this.#openQuickPanel(parsed.success ? parsed.data : "ask");
     };
+    const onWorldRadioAction = (
+      event: IpcMainEvent,
+      rawAction: unknown,
+    ): void => {
+      if (!fromHud(event)) return;
+      const parsed = worldRadioActionInput.safeParse(rawAction);
+      if (!parsed.success) return;
+      this.#handleWorldRadioAction(parsed.data);
+    };
 
     ipcMain.on(HUD_ISLAND_IPC.setExpanded, onSetExpanded);
     ipcMain.on(HUD_ISLAND_IPC.setDropActive, onSetDropActive);
@@ -322,6 +343,7 @@ export class HudIslandModule implements Module {
     ipcMain.on(HUD_ISLAND_IPC.resetPosition, onResetPosition);
     ipcMain.on(HUD_ISLAND_IPC.openInLinger, onOpenInLinger);
     ipcMain.on(HUD_ISLAND_IPC.openQuickPanel, onOpenQuickPanel);
+    ipcMain.on(HUD_ISLAND_IPC.worldRadioAction, onWorldRadioAction);
 
     const onDisplayChanged = (): void => {
       if (
@@ -354,6 +376,11 @@ export class HudIslandModule implements Module {
       () => ipcMain.removeListener(HUD_ISLAND_IPC.openInLinger, onOpenInLinger),
       () =>
         ipcMain.removeListener(HUD_ISLAND_IPC.openQuickPanel, onOpenQuickPanel),
+      () =>
+        ipcMain.removeListener(
+          HUD_ISLAND_IPC.worldRadioAction,
+          onWorldRadioAction,
+        ),
       () => pages.protocol.unhandle("app"),
       () => {
         screen?.off?.("display-metrics-changed", onDisplayChanged);
@@ -388,6 +415,9 @@ export class HudIslandModule implements Module {
         this.#pushSnapshot();
       }),
       ctx.bus.on("shortcuts.changed", () => this.#pushSnapshot()),
+      ctx.bus.on("world-radio.state-changed", () =>
+        this.#onWorldRadioStateChanged(),
+      ),
       ctx.bus.on("pocket-handoff.lock-changed", ({ locked }) =>
         this.#onLockChanged(locked),
       ),
@@ -572,6 +602,7 @@ export class HudIslandModule implements Module {
     const waitingWorkItemsCount = handoff.waitingWorkItemsCount ?? 0;
     const blockedTerminalsCount =
       handoff.blockedTerminalsCount ?? handoff.herdrBlockedCount ?? 0;
+    const worldRadio = this.#buildWorldRadioState();
 
     return {
       state,
@@ -595,6 +626,7 @@ export class HudIslandModule implements Module {
       ...(handoff.dropTargets[0]
         ? { selectedDropTargetId: handoff.dropTargets[0].roomId }
         : {}),
+      ...(worldRadio ? { worldRadio } : {}),
     };
   }
 
@@ -767,7 +799,12 @@ export class HudIslandModule implements Module {
         }
       }
     } else if (snap.state === "ambient" || snap.state === "live_pulse") {
-      this.#expanded = this.#userExpandedHub;
+      if (snap.worldRadio?.enabled && snap.worldRadio.breakMode?.recalled) {
+        this.#expanded = true;
+        this.#expandedHeight = Math.max(this.#expandedHeight, 296);
+      } else {
+        this.#expanded = this.#userExpandedHub;
+      }
     } else {
       this.#userExpandedHub = false;
       this.#expanded = false;
@@ -1322,6 +1359,55 @@ export class HudIslandModule implements Module {
       ctx.get<QuickNoteModule>("QuickNote").show(mode);
     } catch {
       // QuickNote module may be absent in isolated test harnesses.
+    }
+  }
+
+  #buildWorldRadioState(): HudWorldRadioState | undefined {
+    if (!this.#ctx) return undefined;
+    try {
+      const radio = this.#ctx.get<WorldRadioModule>("WorldRadio").state();
+      if (!radio.labEnabled) return undefined;
+      return {
+        enabled: radio.labEnabled,
+        playing: radio.playing,
+        buffering: radio.buffering,
+        muted: radio.muted,
+        sourceMode: radio.sourceMode,
+        airGapped: radio.airGapped,
+        stationId: radio.stationId,
+        stationName: radio.stationName,
+        city: radio.city,
+        countryCode: radio.countryCode,
+        localTime: radio.localTime,
+        ...(radio.icyTitle !== undefined ? { icyTitle: radio.icyTitle } : {}),
+        ...(radio.weatherLabel !== undefined
+          ? { weatherLabel: radio.weatherLabel }
+          : {}),
+        ...(radio.breakMode !== undefined
+          ? { breakMode: radio.breakMode }
+          : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  #onWorldRadioStateChanged(): void {
+    if (!this.#ctx || this.#stopping) return;
+    this.#syncVisibilityAndState();
+  }
+
+  #handleWorldRadioAction(action: HudWorldRadioAction): void {
+    if (this.#options.onWorldRadioAction) {
+      this.#options.onWorldRadioAction(action);
+      return;
+    }
+    try {
+      this.#ctx
+        ?.get<WorldRadioModule>("WorldRadio")
+        .dispatchCommand({ action });
+    } catch {
+      // WorldRadio module may be absent in isolated test harnesses.
     }
   }
 

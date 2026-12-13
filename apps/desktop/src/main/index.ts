@@ -145,6 +145,7 @@ import {
 import { applyDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
+import { WorldRadioModule } from "./world-radio/index.js";
 import { leaveInstallDir } from "./working-directory.js";
 
 declare const __DESKTOP_VERSION__: string;
@@ -1040,6 +1041,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
   });
   const pinnedCards = new PinnedCardsModule();
+  const worldRadio = new WorldRadioModule();
   const imessageStateFile = path.join(userData, "imessage", "state.json");
   const imessage =
     process.platform === "darwin"
@@ -1176,6 +1178,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       screenLock: electronScreenLock(),
       sessionCookie: webSessionCookie,
     }),
+    worldRadio,
     new HudIslandModule({
       preload: path.join(here, "../preload/hud-island.cjs"),
       sessionCookie: webSessionCookie,
@@ -1213,6 +1216,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       mobileCompanion,
       tailscaleMesh,
       pinnedCards,
+      worldRadio,
       optionalPacks: optionalPacks.manager,
       ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
       artifactFiles: new ArtifactFiles({

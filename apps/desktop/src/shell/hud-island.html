@@ -79,6 +79,15 @@
         --hud-risk-high-border: rgba(201, 42, 42, 0.26);
         --hud-danger-ink: #ffffff;
 
+        /* World Radio — Braun Instrument × Raycast hairline tokens */
+        --hud-radio-hairline: rgba(26, 26, 22, 0.1);
+        --hud-radio-keycap-bg: rgba(26, 26, 22, 0.045);
+        --hud-radio-wave: #1a1a16;
+        --hud-radio-recall-bg: rgba(184, 106, 0, 0.09);
+        --hud-radio-recall-border: rgba(184, 106, 0, 0.32);
+        --hud-radio-recall-dot: #b86a00;
+        --hud-radio-recall-ink: #7a4700;
+
         --font-sans:
           "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC",
           "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI",
@@ -147,6 +156,14 @@
           --hud-risk-high-ink: #ffa899;
           --hud-risk-high-border: rgba(255, 133, 133, 0.28);
           --hud-danger-ink: #07080a;
+
+          --hud-radio-hairline: rgba(255, 255, 255, 0.08);
+          --hud-radio-keycap-bg: rgba(255, 255, 255, 0.06);
+          --hud-radio-wave: #f5f5f7;
+          --hud-radio-recall-bg: rgba(245, 189, 102, 0.12);
+          --hud-radio-recall-border: rgba(245, 189, 102, 0.34);
+          --hud-radio-recall-dot: #f5bd66;
+          --hud-radio-recall-ink: #ffd479;
           color-scheme: dark;
         }
       }
@@ -206,6 +223,14 @@
         --hud-risk-high-ink: #ffa899;
         --hud-risk-high-border: rgba(255, 133, 133, 0.28);
         --hud-danger-ink: #07080a;
+
+        --hud-radio-hairline: rgba(255, 255, 255, 0.08);
+        --hud-radio-keycap-bg: rgba(255, 255, 255, 0.06);
+        --hud-radio-wave: #f5f5f7;
+        --hud-radio-recall-bg: rgba(245, 189, 102, 0.12);
+        --hud-radio-recall-border: rgba(245, 189, 102, 0.34);
+        --hud-radio-recall-dot: #f5bd66;
+        --hud-radio-recall-ink: #ffd479;
         color-scheme: dark;
       }
 
@@ -280,6 +305,10 @@
         transform: scale(0.94) translateY(-6px);
       }
 
+      .island[data-radio-recalled="true"] {
+        border-color: var(--hud-radio-recall-border);
+      }
+
       /* ── Top Capsule / Header Bar (44px) ── */
       .pill-row {
         display: flex;
@@ -306,10 +335,106 @@
       .leading-indicator {
         position: relative;
         flex: none;
-        width: 20px;
+        min-width: 20px;
         height: 20px;
         display: grid;
         place-items: center;
+      }
+
+      /* 2-letter monospace ISO country keycap (Braun Instrument, zero flag emojis) */
+      .radio-iso-keycap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 24px;
+        height: 20px;
+        padding: 0 5px;
+        border-radius: 5px;
+        background: var(--hud-radio-keycap-bg);
+        border: 1px solid var(--hud-radio-hairline);
+        color: var(--hud-ink);
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Ultra-subtle 4-bar organic waveform; stays flat when paused or muted */
+      .radio-wave {
+        flex: none;
+        display: inline-flex;
+        align-items: flex-end;
+        justify-content: center;
+        gap: 2px;
+        width: 14px;
+        height: 12px;
+        margin-right: 3px;
+      }
+
+      .radio-wave i {
+        display: block;
+        width: 2px;
+        height: 3px;
+        border-radius: 1px;
+        background: var(--hud-radio-wave);
+        opacity: 0.34;
+        transform-origin: center bottom;
+        transition:
+          height 160ms var(--app-ease-spring),
+          opacity 140ms var(--ease);
+      }
+
+      .radio-wave[data-active="true"] i {
+        opacity: 0.85;
+      }
+
+      .radio-wave[data-active="true"] i:nth-child(1) {
+        animation: hud-radio-bar-1 0.82s ease-in-out infinite alternate;
+      }
+
+      .radio-wave[data-active="true"] i:nth-child(2) {
+        animation: hud-radio-bar-2 0.64s ease-in-out 0.12s infinite alternate;
+      }
+
+      .radio-wave[data-active="true"] i:nth-child(3) {
+        animation: hud-radio-bar-3 0.94s ease-in-out 0.06s infinite alternate;
+      }
+
+      .radio-wave[data-active="true"] i:nth-child(4) {
+        animation: hud-radio-bar-4 0.72s ease-in-out 0.18s infinite alternate;
+      }
+
+      .radio-wave[data-buffering="true"] i {
+        opacity: 0.52;
+        animation: hud-radio-buffer 0.9s ease-in-out infinite alternate;
+      }
+
+      .radio-wave[data-buffering="true"] i:nth-child(2) {
+        animation-delay: 0.14s;
+      }
+
+      .radio-wave[data-buffering="true"] i:nth-child(3) {
+        animation-delay: 0.28s;
+      }
+
+      .radio-wave[data-buffering="true"] i:nth-child(4) {
+        animation-delay: 0.42s;
+      }
+
+      .icon-btn-hairline {
+        width: 22px;
+        height: 22px;
+        border: 1px solid var(--hud-radio-hairline);
+        background: var(--hud-radio-keycap-bg);
+        color: var(--hud-body);
+      }
+
+      .icon-btn-hairline:hover:not(:disabled) {
+        border-color: var(--hud-border-strong);
+        background: var(--hud-control-hover);
+        color: var(--hud-ink);
       }
 
       .status-dot {
@@ -433,6 +558,7 @@
         white-space: nowrap;
         font-size: 13px;
         font-weight: 500;
+        font-variant-numeric: tabular-nums;
         color: var(--hud-ink);
       }
 
@@ -1344,6 +1470,310 @@
         white-space: nowrap;
       }
 
+      /* ── View 5: World Radio Mini-Card & Break-Recall Banner ── */
+      .radio-panel {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .radio-body {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 12px 14px 10px;
+      }
+
+      .radio-recall-banner {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: var(--hud-radio-recall-bg);
+        border: 1px solid var(--hud-radio-recall-border);
+      }
+
+      .radio-recall-copy {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .radio-recall-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .radio-recall-dot {
+        flex: none;
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--hud-radio-recall-dot);
+        animation: hud-radio-recall-pulse 1.5s ease-in-out infinite;
+      }
+
+      .radio-recall-title {
+        font-size: 12px;
+        font-weight: 560;
+        line-height: 16px;
+        color: var(--hud-radio-recall-ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .radio-recall-reason {
+        margin: 0;
+        padding-left: 12px;
+        font-size: 11px;
+        line-height: 15px;
+        color: var(--hud-body);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .radio-recall-actions {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .btn-compact {
+        height: 24px;
+        padding: 0 8px;
+        font-size: 11.5px;
+        border-radius: 6px;
+      }
+
+      .radio-editorial-header {
+        flex: none;
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .radio-editorial-left {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .radio-location-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .radio-city {
+        font-size: 12px;
+        font-weight: 540;
+        color: var(--hud-body);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .radio-clock-weather {
+        flex: none;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--hud-muted);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .radio-station-title {
+        flex: none;
+        margin: 0;
+        font-size: 14px;
+        line-height: 19px;
+        font-weight: 580;
+        color: var(--hud-ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .radio-icy-title {
+        flex: none;
+        margin: 0;
+        padding: 6px 9px;
+        border-radius: 7px;
+        background: var(--hud-code-bg);
+        border: 1px solid var(--hud-radio-hairline);
+        color: var(--hud-body);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        line-height: 15px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .radio-meta-row {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .radio-source-badge {
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 5px;
+        background: var(--hud-radio-keycap-bg);
+        border: 1px solid var(--hud-radio-hairline);
+        color: var(--hud-body);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .radio-watching-badge {
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 5px;
+        background: var(--hud-risk-low-bg);
+        border: 1px solid var(--hud-radio-hairline);
+        color: var(--hud-risk-low-ink);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .radio-actions {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding-top: 2px;
+      }
+
+      .radio-actions .btn-secondary {
+        border-color: var(--hud-radio-hairline);
+      }
+
+      .radio-actions .btn-secondary[data-muted="true"] {
+        background: var(--hud-row-selected);
+        border-color: var(--hud-border-strong);
+      }
+
+      .radio-actions .btn-primary {
+        margin-left: auto;
+      }
+
+      .footer-switch-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 22px;
+        padding: 0 7px;
+        border: 1px solid var(--hud-radio-hairline);
+        border-radius: 5px;
+        background: transparent;
+        color: var(--hud-muted);
+        font-family: var(--font-sans);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        transition:
+          background-color 110ms var(--ease),
+          color 110ms var(--ease);
+      }
+
+      .footer-switch-btn:hover {
+        background: var(--hud-control-hover);
+        color: var(--hud-ink);
+      }
+
+      .footer-switch-btn:focus-visible {
+        outline: 1.5px solid var(--hud-focus);
+        outline-offset: 1px;
+      }
+
+      @keyframes hud-radio-bar-1 {
+        0% {
+          height: 3px;
+        }
+        100% {
+          height: 10px;
+        }
+      }
+
+      @keyframes hud-radio-bar-2 {
+        0% {
+          height: 4px;
+        }
+        100% {
+          height: 12px;
+        }
+      }
+
+      @keyframes hud-radio-bar-3 {
+        0% {
+          height: 3px;
+        }
+        100% {
+          height: 8px;
+        }
+      }
+
+      @keyframes hud-radio-bar-4 {
+        0% {
+          height: 4px;
+        }
+        100% {
+          height: 11px;
+        }
+      }
+
+      @keyframes hud-radio-buffer {
+        0% {
+          height: 3px;
+          opacity: 0.34;
+        }
+        100% {
+          height: 5px;
+          opacity: 0.72;
+        }
+      }
+
+      @keyframes hud-radio-recall-pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.4;
+        }
+      }
+
       @keyframes hud-ring-spin {
         from {
           transform: rotate(-90deg);
@@ -1393,7 +1823,9 @@
         .status-dot,
         .progress-ring-arc,
         .progress-ring-check,
-        .confirm-timer-fill {
+        .confirm-timer-fill,
+        .radio-wave i,
+        .radio-recall-dot {
           animation: none !important;
           transition: none !important;
         }
@@ -1438,6 +1870,7 @@
               />
             </svg>
             <span class="agent-badge" id="agent-badge" hidden>A</span>
+            <span class="radio-iso-keycap" id="radio-iso-keycap" hidden></span>
           </div>
           <div class="pill-text">
             <span
@@ -1451,6 +1884,74 @@
           </div>
         </div>
         <div class="pill-controls">
+          <span
+            class="radio-wave"
+            id="radio-wave"
+            data-active="false"
+            aria-hidden="true"
+            hidden
+          >
+            <i></i><i></i><i></i><i></i>
+          </span>
+          <button
+            class="icon-btn icon-btn-hairline"
+            id="radio-next-btn"
+            type="button"
+            hidden
+            data-t-title="radioNextStation"
+            data-t-aria-label="radioNextStation"
+          >
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M3.5 3.8L9.5 8L3.5 12.2V3.8Z" fill="currentColor" />
+              <path
+                d="M11.8 3.8V12.2"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+          <button
+            class="icon-btn icon-btn-hairline"
+            id="radio-toggle-btn"
+            type="button"
+            hidden
+            data-t-title="radioPause"
+            data-t-aria-label="radioPause"
+          >
+            <svg
+              id="radio-pause-icon"
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M5.5 3.5V12.5M10.5 3.5V12.5"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </svg>
+            <svg
+              id="radio-play-icon"
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+              hidden
+            >
+              <path d="M5 3.5L12.5 8L5 12.5V3.5Z" fill="currentColor" />
+            </svg>
+          </button>
           <button
             class="icon-btn"
             id="blocked-terminal-btn"
@@ -1615,6 +2116,13 @@
               <span class="hud-footer-meta" id="hub-footer-meta"></span>
             </div>
             <div class="hud-footer-right">
+              <button
+                class="footer-switch-btn"
+                id="hub-to-radio-btn"
+                type="button"
+                hidden
+                data-t="radioShowPlayer"
+              ></button>
               <span class="footer-hint-pair">
                 <span data-t="footerSelectHint"></span>
                 <kbd class="keycap">↵</kbd>
@@ -1852,6 +2360,137 @@
             </div>
           </footer>
         </div>
+
+        <!-- View 5: World Radio Hover-Expanded Mini-Card -->
+        <div class="radio-panel" id="radio-panel" hidden>
+          <div class="radio-body">
+            <div class="radio-recall-banner" id="radio-recall-banner" hidden>
+              <div class="radio-recall-copy">
+                <div class="radio-recall-head">
+                  <span class="radio-recall-dot" aria-hidden="true"></span>
+                  <span
+                    class="radio-recall-title"
+                    id="radio-recall-title"
+                    data-t="radioRecallBannerTitle"
+                  ></span>
+                </div>
+                <p
+                  class="radio-recall-reason"
+                  id="radio-recall-reason"
+                  hidden
+                ></p>
+              </div>
+              <div class="radio-recall-actions">
+                <button
+                  class="btn btn-primary btn-compact"
+                  id="radio-recall-return-btn"
+                  type="button"
+                  data-t="radioRecallReturn"
+                ></button>
+                <button
+                  class="icon-btn"
+                  id="radio-recall-dismiss-btn"
+                  type="button"
+                  data-t-title="radioRecallDismiss"
+                  data-t-aria-label="radioRecallDismiss"
+                >
+                  <svg
+                    width="11"
+                    height="11"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                    />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="radio-editorial-header">
+              <div class="radio-editorial-left">
+                <div class="radio-location-row">
+                  <span class="radio-iso-keycap" id="radio-card-iso"></span>
+                  <span class="radio-city" id="radio-card-city"></span>
+                  <span
+                    class="radio-clock-weather"
+                    id="radio-card-clock-weather"
+                  ></span>
+                </div>
+                <p class="radio-station-title" id="radio-card-station"></p>
+              </div>
+              <span
+                class="radio-wave"
+                id="radio-card-wave"
+                data-active="false"
+                aria-hidden="true"
+              >
+                <i></i><i></i><i></i><i></i>
+              </span>
+            </div>
+
+            <p class="radio-icy-title" id="radio-card-icy" hidden></p>
+
+            <div class="radio-meta-row">
+              <span class="radio-source-badge" id="radio-source-badge"></span>
+              <span
+                class="radio-watching-badge"
+                id="radio-watching-badge"
+                hidden
+              ></span>
+            </div>
+
+            <div class="radio-actions">
+              <button
+                class="btn btn-secondary"
+                id="radio-card-next-btn"
+                type="button"
+                data-t="radioRoamNext"
+              ></button>
+              <button
+                class="btn btn-secondary"
+                id="radio-card-mute-btn"
+                type="button"
+                data-t="radioMute"
+              ></button>
+              <button
+                class="btn btn-primary"
+                id="radio-card-stage-btn"
+                type="button"
+                data-t="radioOpenStage"
+              ></button>
+            </div>
+          </div>
+
+          <footer class="hud-footer">
+            <div class="hud-footer-left">
+              <button
+                class="footer-switch-btn"
+                id="radio-to-hub-btn"
+                type="button"
+                data-t="radioShowCommands"
+              ></button>
+            </div>
+            <div class="hud-footer-right">
+              <span class="footer-hint-pair">
+                <kbd class="keycap">Space</kbd>
+              </span>
+              <span class="footer-sep" aria-hidden="true"></span>
+              <span class="footer-hint-pair">
+                <kbd class="keycap">N</kbd>
+              </span>
+              <span class="footer-sep" aria-hidden="true"></span>
+              <span class="footer-hint-pair">
+                <kbd class="keycap">Esc</kbd>
+              </span>
+            </div>
+          </footer>
+        </div>
       </div>
     </section>
 
@@ -1859,6 +2498,8 @@
       const DROP_CONFIRM_MS = 1_500;
       const DROP_ERROR_COLLAPSE_MS = 3_000;
       const DECISION_CONFIRM_MS = 1_200;
+      const RADIO_HOVER_OPEN_MS = 180;
+      const RADIO_HOVER_CLOSE_MS = 280;
       const MAX_DROP_TARGET_PILLS = 5;
       const PILL_CLICK_MAX_DELTA_PX = 4;
       const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
@@ -1871,10 +2512,16 @@
       const progressRingArc = document.getElementById("progress-ring-arc");
       const progressRingCheck = document.getElementById("progress-ring-check");
       const agentBadge = document.getElementById("agent-badge");
+      const radioIsoKeycap = document.getElementById("radio-iso-keycap");
       const pillPrimary = document.getElementById("pill-primary");
       const pillSecondary = document.getElementById("pill-secondary");
       const countPill = document.getElementById("count-pill");
       const pillMetaDot = document.getElementById("pill-meta-dot");
+      const radioWave = document.getElementById("radio-wave");
+      const radioNextBtn = document.getElementById("radio-next-btn");
+      const radioToggleBtn = document.getElementById("radio-toggle-btn");
+      const radioPauseIcon = document.getElementById("radio-pause-icon");
+      const radioPlayIcon = document.getElementById("radio-play-icon");
       const blockedTerminalBtn = document.getElementById(
         "blocked-terminal-btn",
       );
@@ -1887,6 +2534,7 @@
       const hubPanel = document.getElementById("hub-panel");
       const hubList = document.getElementById("hub-list");
       const hubFooterMeta = document.getElementById("hub-footer-meta");
+      const hubToRadioBtn = document.getElementById("hub-to-radio-btn");
       const dropPanel = document.getElementById("drop-panel");
       const dropZone = document.getElementById("drop-zone");
       const dropTargetsEl = document.getElementById("drop-targets");
@@ -1918,6 +2566,31 @@
       const nyOpenBtn = document.getElementById("ny-open-btn");
       const nyStatus = document.getElementById("ny-status");
       const shortcutHint = document.getElementById("shortcut-hint");
+      const radioPanel = document.getElementById("radio-panel");
+      const radioRecallBanner = document.getElementById("radio-recall-banner");
+      const radioRecallReason = document.getElementById("radio-recall-reason");
+      const radioRecallReturnBtn = document.getElementById(
+        "radio-recall-return-btn",
+      );
+      const radioRecallDismissBtn = document.getElementById(
+        "radio-recall-dismiss-btn",
+      );
+      const radioCardIso = document.getElementById("radio-card-iso");
+      const radioCardCity = document.getElementById("radio-card-city");
+      const radioCardClockWeather = document.getElementById(
+        "radio-card-clock-weather",
+      );
+      const radioCardStation = document.getElementById("radio-card-station");
+      const radioCardWave = document.getElementById("radio-card-wave");
+      const radioCardIcy = document.getElementById("radio-card-icy");
+      const radioSourceBadge = document.getElementById("radio-source-badge");
+      const radioWatchingBadge = document.getElementById(
+        "radio-watching-badge",
+      );
+      const radioCardNextBtn = document.getElementById("radio-card-next-btn");
+      const radioCardMuteBtn = document.getElementById("radio-card-mute-btn");
+      const radioCardStageBtn = document.getElementById("radio-card-stage-btn");
+      const radioToHubBtn = document.getElementById("radio-to-hub-btn");
 
       let snapshot = {
         state: "ambient",
@@ -1938,10 +2611,15 @@
       let dropConfirmTimer = null;
       let dropErrorTimer = null;
       let decisionFeedbackTimer = null;
+      let radioHoverOpenTimer = null;
+      let radioHoverCloseTimer = null;
       let lastExpandedIpcKey = "";
       let userCollapsedNeedsYou = false;
       let collapsedNeedsYouIds = new Set();
       let userExpandedHub = false;
+      let userExpandedRadio = false;
+      let hoverExpandedRadio = false;
+      let userCollapsedRecall = false;
       let hubSelectedIndex = 0;
       let hubItems = [];
       let selectedTargetRoomId = "";
@@ -2007,12 +2685,166 @@
         }
       };
 
+      const clearRadioHoverTimers = () => {
+        if (radioHoverOpenTimer) {
+          clearTimeout(radioHoverOpenTimer);
+          radioHoverOpenTimer = null;
+        }
+        if (radioHoverCloseTimer) {
+          clearTimeout(radioHoverCloseTimer);
+          radioHoverCloseTimer = null;
+        }
+      };
+
       const clearTimers = () => {
         clearDropTimers();
+        clearRadioHoverTimers();
         if (decisionFeedbackTimer) {
           clearTimeout(decisionFeedbackTimer);
           decisionFeedbackTimer = null;
         }
+      };
+
+      const isWorldRadioActive = (snap) => {
+        const radio = snap && snap.worldRadio;
+        if (!radio || !radio.enabled) return false;
+        return Boolean(
+          radio.playing || radio.buffering || radio.breakMode?.recalled,
+        );
+      };
+
+      const isWorldRadioRecalled = (snap) =>
+        Boolean(
+          snap &&
+          snap.worldRadio &&
+          snap.worldRadio.enabled &&
+          snap.worldRadio.breakMode?.recalled,
+        );
+
+      const sanitizeIsoKeycap = (countryCode, sourceMode) => {
+        const clean = String(countryCode || "")
+          .toUpperCase()
+          .replace(/[^A-Z0-9]/g, "")
+          .slice(0, 2);
+        if (clean.length > 0) return clean;
+        return sourceMode === "local-ambient" ? "LA" : "WR";
+      };
+
+      const formatRadioPillLine = (radio) => {
+        const cityTime = [
+          (radio.city || "").trim(),
+          (radio.localTime || "").trim(),
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const station =
+          (radio.stationName || "").trim() ||
+          (radio.sourceMode === "local-ambient"
+            ? t("radioSourceLocalAmbient")
+            : t("radioBuffering"));
+        if (cityTime && station) return `${cityTime} · ${station}`;
+        return station || cityTime;
+      };
+
+      const applyRadioWaveState = (waveEl, radio) => {
+        if (!waveEl || !radio) return;
+        const active = Boolean(radio.playing && !radio.muted);
+        const buffering = Boolean(radio.buffering && !radio.playing);
+        waveEl.dataset.active = active ? "true" : "false";
+        if (buffering) waveEl.dataset.buffering = "true";
+        else delete waveEl.dataset.buffering;
+      };
+
+      const computeRadioHeight = (radio) => {
+        if (!radio) return 228;
+        const hasRecall = Boolean(radio.breakMode?.recalled);
+        const hasRecallReason = Boolean(
+          hasRecall &&
+          typeof radio.breakMode?.recallReason === "string" &&
+          radio.breakMode.recallReason.trim(),
+        );
+        const hasIcy = Boolean(
+          typeof radio.icyTitle === "string" && radio.icyTitle.trim(),
+        );
+        let height = 228;
+        if (hasIcy) height += 34;
+        if (hasRecall) height += hasRecallReason ? 66 : 52;
+        return Math.min(396, height);
+      };
+
+      const renderWorldRadioCard = (radio) => {
+        const recalled = Boolean(radio.breakMode?.recalled);
+        radioRecallBanner.hidden = !recalled;
+        if (recalled) {
+          const reason =
+            typeof radio.breakMode?.recallReason === "string"
+              ? radio.breakMode.recallReason.trim()
+              : "";
+          radioRecallReason.hidden = !reason;
+          radioRecallReason.textContent = reason;
+        } else {
+          radioRecallReason.hidden = true;
+          radioRecallReason.textContent = "";
+        }
+
+        radioCardIso.textContent = sanitizeIsoKeycap(
+          radio.countryCode,
+          radio.sourceMode,
+        );
+        const cityText =
+          (radio.city || "").trim() ||
+          (radio.sourceMode === "local-ambient"
+            ? t("radioSourceLocalAmbient")
+            : "");
+        radioCardCity.textContent = cityText;
+        radioCardCity.hidden = !cityText;
+
+        const clockWeather = [
+          (radio.localTime || "").trim(),
+          (radio.weatherLabel || "").trim(),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        radioCardClockWeather.textContent = clockWeather;
+        radioCardClockWeather.hidden = !clockWeather;
+
+        radioCardStation.textContent =
+          (radio.stationName || "").trim() ||
+          (radio.buffering
+            ? t("radioBuffering")
+            : t("radioSourceLocalAmbient"));
+        applyRadioWaveState(radioCardWave, radio);
+
+        const icy =
+          typeof radio.icyTitle === "string" ? radio.icyTitle.trim() : "";
+        radioCardIcy.hidden = !icy;
+        radioCardIcy.textContent = icy;
+
+        if (radio.sourceMode === "local-ambient") {
+          radioSourceBadge.textContent = radio.airGapped
+            ? t("radioSourceLocalAmbientAirGap")
+            : t("radioSourceLocalAmbient");
+        } else {
+          radioSourceBadge.textContent = t("radioSourceWorldRadio");
+        }
+
+        const watchingCount =
+          radio.breakMode?.active && !recalled
+            ? Math.max(0, Math.floor(radio.breakMode.watchingCount || 0))
+            : 0;
+        if (watchingCount > 0) {
+          radioWatchingBadge.hidden = false;
+          radioWatchingBadge.textContent = t("radioWatchingBadge", {
+            count: watchingCount,
+          });
+        } else {
+          radioWatchingBadge.hidden = true;
+        }
+
+        const muted = Boolean(radio.muted);
+        radioCardMuteBtn.textContent = t(muted ? "radioUnmute" : "radioMute");
+        radioCardMuteBtn.dataset.muted = muted ? "true" : "false";
+        radioCardMuteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
       };
 
       const setDropFeedback = (text, tone) => {
@@ -2536,34 +3368,55 @@
         const showDecisionConfirm = decisionFeedback !== null;
         const showDropDrawer = state === "drop_hungry";
         const canExpandHub = state === "ambient" || state === "live_pulse";
+        const radioActive = canExpandHub && isWorldRadioActive(snapshot);
+        const radioRecalled = canExpandHub && isWorldRadioRecalled(snapshot);
+        const radioPillMode = state === "ambient" && radioActive;
+        const showRadioDrawer =
+          radioActive &&
+          !userExpandedHub &&
+          ((radioRecalled && !userCollapsedRecall) ||
+            userExpandedRadio ||
+            hoverExpandedRadio);
         const showHubDrawer = canExpandHub && userExpandedHub;
         const expanded =
           showDropDrawer ||
           showNeedsYouDrawer ||
           showDecisionConfirm ||
+          showRadioDrawer ||
           showHubDrawer;
 
         island.dataset.state = state;
         island.dataset.expanded = expanded ? "true" : "false";
+        if (radioRecalled) island.dataset.radioRecalled = "true";
+        else delete island.dataset.radioRecalled;
         drawer.hidden = !expanded;
         hubPanel.hidden = !showHubDrawer;
         dropPanel.hidden = !showDropDrawer;
         decisionConfirmPanel.hidden = !showDecisionConfirm;
         needsYouPanel.hidden = !showNeedsYouDrawer;
+        radioPanel.hidden = !showRadioDrawer;
 
         delete statusDot.dataset.risk;
         statusDot.hidden = false;
         setSvgHidden(progressRing, true);
         agentBadge.hidden = true;
+        radioIsoKeycap.hidden = true;
+        radioWave.hidden = true;
+        radioNextBtn.hidden = true;
+        radioToggleBtn.hidden = true;
         pillSecondary.hidden = true;
         countPill.hidden = true;
         pillMetaDot.hidden = true;
+        if (hubToRadioBtn) hubToRadioBtn.hidden = !radioActive;
 
         const blocked = snapshot.activeAgents?.find(
           (agent) => agent.status === "blocked" && agent.terminal,
         );
         blockedTerminalBtn.hidden =
-          !blocked || state === "handoff_ghost" || showDropDrawer;
+          !blocked ||
+          state === "handoff_ghost" ||
+          showDropDrawer ||
+          radioPillMode;
         if (blocked) {
           const label = [
             blocked.label,
@@ -2583,8 +3436,9 @@
         const showExpandToggle =
           canExpandHub || (state === "needs_you" && item !== null);
         toggleExpandBtn.hidden = !showExpandToggle;
-        openDropBtn.hidden = !canExpandHub || showHubDrawer;
-        resetPosBtn.hidden = !snapshot.hasCustomPosition;
+        openDropBtn.hidden =
+          !canExpandHub || showHubDrawer || showRadioDrawer || radioPillMode;
+        resetPosBtn.hidden = !snapshot.hasCustomPosition || radioPillMode;
         dropCloseBtn.hidden = !showDropDrawer;
         hideBtn.hidden = showDropDrawer;
 
@@ -2593,7 +3447,9 @@
         toggleExpandBtn.setAttribute("aria-label", expandLabel);
 
         if (pillText) {
-          if (state === "ambient" || state === "live_pulse") {
+          if (radioPillMode) {
+            pillText.setAttribute("title", t("radioOpenStage"));
+          } else if (state === "ambient" || state === "live_pulse") {
             pillText.setAttribute("title", t("openInLinger"));
           } else {
             pillText.removeAttribute("title");
@@ -2662,6 +3518,32 @@
               count: pulse.extraCount,
             });
           }
+          if (radioActive && snapshot.worldRadio) {
+            radioWave.hidden = false;
+            applyRadioWaveState(radioWave, snapshot.worldRadio);
+            if (showRadioDrawer) renderWorldRadioCard(snapshot.worldRadio);
+          }
+          if (showHubDrawer) renderHub();
+        } else if (radioPillMode && snapshot.worldRadio) {
+          const radio = snapshot.worldRadio;
+          statusDot.hidden = true;
+          radioIsoKeycap.hidden = false;
+          radioIsoKeycap.textContent = sanitizeIsoKeycap(
+            radio.countryCode,
+            radio.sourceMode,
+          );
+          pillPrimary.textContent = formatRadioPillLine(radio);
+          radioWave.hidden = false;
+          applyRadioWaveState(radioWave, radio);
+          radioNextBtn.hidden = false;
+          radioToggleBtn.hidden = false;
+          const isActivePlay = Boolean(radio.playing || radio.buffering);
+          setSvgHidden(radioPauseIcon, !isActivePlay);
+          setSvgHidden(radioPlayIcon, isActivePlay);
+          const toggleLabel = t(isActivePlay ? "radioPause" : "radioPlay");
+          radioToggleBtn.setAttribute("title", toggleLabel);
+          radioToggleBtn.setAttribute("aria-label", toggleLabel);
+          if (showRadioDrawer) renderWorldRadioCard(radio);
           if (showHubDrawer) renderHub();
         } else {
           const tone =
@@ -2710,6 +3592,8 @@
           );
           const dropHeight = targetsCount > 2 ? 280 : 244;
           syncExpandedIpc(true, dropHeight);
+        } else if (showRadioDrawer) {
+          syncExpandedIpc(true, computeRadioHeight(snapshot.worldRadio));
         } else if (showHubDrawer) {
           syncExpandedIpc(true, computeHubHeight());
         } else {
@@ -2929,7 +3813,18 @@
         if (Math.max(clientDelta, screenDelta) >= PILL_CLICK_MAX_DELTA_PX) {
           return;
         }
-        if (snapshot.state === "ambient" || snapshot.state === "live_pulse") {
+        if (snapshot.state === "ambient" && isWorldRadioActive(snapshot)) {
+          userExpandedRadio = !userExpandedRadio;
+          userExpandedHub = false;
+          if (!userExpandedRadio) {
+            hoverExpandedRadio = false;
+            if (isWorldRadioRecalled(snapshot)) userCollapsedRecall = true;
+          }
+          render();
+        } else if (
+          snapshot.state === "ambient" ||
+          snapshot.state === "live_pulse"
+        ) {
           window.lingerHudIsland?.openInLinger?.();
         } else if (
           snapshot.state === "needs_you" &&
@@ -2939,6 +3834,43 @@
           expandNeedsYou();
         }
       };
+
+      // Hover-expand World Radio mini-card smoothly without stealing focus.
+      island.addEventListener("mouseenter", () => {
+        if (radioHoverCloseTimer) {
+          clearTimeout(radioHoverCloseTimer);
+          radioHoverCloseTimer = null;
+        }
+        const canHoverRadio =
+          (snapshot.state === "ambient" || snapshot.state === "live_pulse") &&
+          isWorldRadioActive(snapshot) &&
+          !userExpandedHub;
+        if (!canHoverRadio || hoverExpandedRadio) return;
+        radioHoverOpenTimer = setTimeout(() => {
+          radioHoverOpenTimer = null;
+          if (
+            (snapshot.state === "ambient" || snapshot.state === "live_pulse") &&
+            isWorldRadioActive(snapshot) &&
+            !userExpandedHub
+          ) {
+            hoverExpandedRadio = true;
+            render();
+          }
+        }, RADIO_HOVER_OPEN_MS);
+      });
+
+      island.addEventListener("mouseleave", () => {
+        if (radioHoverOpenTimer) {
+          clearTimeout(radioHoverOpenTimer);
+          radioHoverOpenTimer = null;
+        }
+        if (!hoverExpandedRadio) return;
+        radioHoverCloseTimer = setTimeout(() => {
+          radioHoverCloseTimer = null;
+          hoverExpandedRadio = false;
+          render();
+        }, RADIO_HOVER_CLOSE_MS);
+      });
 
       pillRow.addEventListener("pointerdown", beginPillPress);
       pillRow.addEventListener("mousedown", (event) => {
@@ -2955,11 +3887,80 @@
           if (userCollapsedNeedsYou) expandNeedsYou();
           else collapseNeedsYou();
         } else if (
+          snapshot.state === "ambient" &&
+          isWorldRadioActive(snapshot) &&
+          !userExpandedHub
+        ) {
+          const currentlyOpen = !radioPanel.hidden;
+          userExpandedRadio = !currentlyOpen;
+          hoverExpandedRadio = false;
+          if (!userExpandedRadio && isWorldRadioRecalled(snapshot)) {
+            userCollapsedRecall = true;
+          } else if (userExpandedRadio) {
+            userCollapsedRecall = false;
+          }
+          render();
+        } else if (
           snapshot.state === "ambient" ||
           snapshot.state === "live_pulse"
         ) {
+          userExpandedRadio = false;
+          hoverExpandedRadio = false;
           toggleHubDrawer();
         }
+      });
+
+      radioNextBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        window.lingerHudIsland?.worldRadioAction?.("next");
+      });
+
+      radioToggleBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        window.lingerHudIsland?.worldRadioAction?.("toggle");
+      });
+
+      radioCardNextBtn.addEventListener("click", () => {
+        window.lingerHudIsland?.worldRadioAction?.("next");
+      });
+
+      radioCardMuteBtn.addEventListener("click", () => {
+        window.lingerHudIsland?.worldRadioAction?.("mute");
+      });
+
+      radioCardStageBtn.addEventListener("click", () => {
+        userExpandedRadio = false;
+        hoverExpandedRadio = false;
+        window.lingerHudIsland?.worldRadioAction?.("open_stage");
+        render();
+      });
+
+      radioRecallReturnBtn.addEventListener("click", () => {
+        userExpandedRadio = false;
+        hoverExpandedRadio = false;
+        userCollapsedRecall = false;
+        window.lingerHudIsland?.worldRadioAction?.("break_recall");
+        render();
+      });
+
+      radioRecallDismissBtn.addEventListener("click", () => {
+        userCollapsedRecall = true;
+        window.lingerHudIsland?.worldRadioAction?.("dismiss_recall");
+        render();
+      });
+
+      radioToHubBtn.addEventListener("click", () => {
+        userExpandedRadio = false;
+        hoverExpandedRadio = false;
+        userExpandedHub = true;
+        hubSelectedIndex = 0;
+        render();
+      });
+
+      hubToRadioBtn.addEventListener("click", () => {
+        userExpandedHub = false;
+        userExpandedRadio = true;
+        render();
       });
 
       openDropBtn.addEventListener("click", () => {
@@ -2978,6 +3979,8 @@
       hideBtn.addEventListener("click", () => {
         clearTimers();
         userExpandedHub = false;
+        userExpandedRadio = false;
+        hoverExpandedRadio = false;
         window.lingerHudIsland?.hide?.();
       });
 
@@ -3010,6 +4013,9 @@
         dragDepth += 1;
         if (dragDepth === 1) {
           userExpandedHub = false;
+          userExpandedRadio = false;
+          hoverExpandedRadio = false;
+          clearRadioHoverTimers();
           clearDropTimers();
           setDropFeedback("", "");
           window.lingerHudIsland?.setDropActive?.(true);
@@ -3071,6 +4077,13 @@
             collapseNeedsYou();
             return;
           }
+          if (!radioPanel.hidden) {
+            userExpandedRadio = false;
+            hoverExpandedRadio = false;
+            if (isWorldRadioRecalled(snapshot)) userCollapsedRecall = true;
+            render();
+            return;
+          }
           if (userExpandedHub) {
             userExpandedHub = false;
             render();
@@ -3092,6 +4105,23 @@
         }
 
         if (snapshot.state === "ambient" || snapshot.state === "live_pulse") {
+          if (!radioPanel.hidden && isWorldRadioActive(snapshot)) {
+            if (event.key === " " || event.code === "Space") {
+              event.preventDefault();
+              window.lingerHudIsland?.worldRadioAction?.("toggle");
+              return;
+            }
+            if (event.key.toLowerCase() === "n") {
+              event.preventDefault();
+              window.lingerHudIsland?.worldRadioAction?.("next");
+              return;
+            }
+            if (event.key.toLowerCase() === "m") {
+              event.preventDefault();
+              window.lingerHudIsland?.worldRadioAction?.("mute");
+              return;
+            }
+          }
           if (
             !userExpandedHub &&
             (event.key === "ArrowDown" ||
@@ -3099,6 +4129,8 @@
                 (event.metaKey || event.ctrlKey)))
           ) {
             event.preventDefault();
+            userExpandedRadio = false;
+            hoverExpandedRadio = false;
             userExpandedHub = true;
             hubSelectedIndex = 0;
             render();
@@ -3179,6 +4211,19 @@
         }
         if (next.state !== "ambient" && next.state !== "live_pulse") {
           userExpandedHub = false;
+          userExpandedRadio = false;
+          hoverExpandedRadio = false;
+          clearRadioHoverTimers();
+        }
+        if (!isWorldRadioActive(next)) {
+          userExpandedRadio = false;
+          hoverExpandedRadio = false;
+          clearRadioHoverTimers();
+        }
+        if (!isWorldRadioRecalled(next)) {
+          userCollapsedRecall = false;
+        } else if (!isWorldRadioRecalled(snapshot)) {
+          userCollapsedRecall = false;
         }
         snapshot = next;
         render();

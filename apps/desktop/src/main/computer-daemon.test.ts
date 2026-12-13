@@ -938,6 +938,31 @@ describe("ComputerDaemonModule", () => {
     await daemon.stop();
   });
 
+  it("emits computer.bridge_connected and forwards world_radio.set_air_gapped NDJSON when connected", async () => {
+    const { daemon, ctx, bus, children } = setup();
+    const connected = vi.fn();
+    bus.on("computer.bridge_connected", connected);
+
+    expect(daemon.isBridgeConnected()).toBe(false);
+    expect(daemon.setWorldRadioAirGapped(true)).toBe(false);
+
+    await daemon.start(ctx);
+    expect(connected).toHaveBeenCalledTimes(1);
+    expect(daemon.isBridgeConnected()).toBe(true);
+
+    expect(daemon.setWorldRadioAirGapped(true)).toBe(true);
+    expect(daemon.setWorldRadioAirGapped(false)).toBe(true);
+    expect(children[0]!.written).toContainEqual({
+      type: "world_radio.set_air_gapped",
+      enabled: true,
+    });
+    expect(children[0]!.written).toContainEqual({
+      type: "world_radio.set_air_gapped",
+      enabled: false,
+    });
+    await daemon.stop();
+  });
+
   it("recovers from a hung daemon whose onExit never fires after SIGKILL via the hard kill fallback timeout and keeps #restart() unblocked", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {

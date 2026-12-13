@@ -165,4 +165,11 @@ export const trayMessages = defineMessages("tray", {
     one: "Local task ({count} active)",
     other: "Local tasks ({count} active)",
   },
+  worldRadioMenu: "World Radio",
+  worldRadioNowPlaying: "Now Playing · {station}",
+  worldRadioLocalAmbient: "Local Ambient",
+  worldRadioPlay: "Play",
+  worldRadioPause: "Pause",
+  worldRadioRoamNext: "Roam Next Station",
+  worldRadioOpenStage: "Open Break Stage",
 });

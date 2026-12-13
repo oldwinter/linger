@@ -63,6 +63,7 @@ export class PowerGuardModule implements Module {
       }),
       this.#power.onPowerEvent((kind) => {
         ctx.log.info("power.event", { kind });
+        ctx.bus.emit(kind === "suspend" ? "power.suspend" : "power.resume");
       }),
     );
     this.#apply();

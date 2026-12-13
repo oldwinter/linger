@@ -4,6 +4,8 @@ import {
   DEFAULT_QUICK_ASK_REASONING_EFFORT,
   DEFAULT_QUICK_NOTE_ACCELERATOR,
   DEFAULT_QUICK_PANEL_ACCELERATOR,
+  DEFAULT_WORLD_RADIO_NEXT_ACCELERATOR,
+  DEFAULT_WORLD_RADIO_TOGGLE_ACCELERATOR,
   isValidReasoningEffortPreference,
   type DesktopGlobalShortcutBindingState,
   type DesktopQuickNoteShortcutPatch,
@@ -13,6 +15,7 @@ export { isValidReasoningEffortPreference };
 import { headlessDisplay } from "./headless.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { QuickNoteModule } from "./quick-note.js";
+import type { WorldRadioModule } from "./world-radio/index.js";
 
 /** Default global accelerator that opens Quick Note without conflicting with
  * standard OS/browser shortcuts (Finder new folder, Chrome incognito, VS Code
@@ -22,6 +25,16 @@ export const QUICK_NOTE_ACCELERATOR = DEFAULT_QUICK_NOTE_ACCELERATOR;
 /** Default global accelerator that opens the unified Quick Panel in Ask mode
  * without conflicting with macOS Spotlight (Cmd+Space) or IME (Ctrl+Space). */
 export const QUICK_PANEL_ACCELERATOR = DEFAULT_QUICK_PANEL_ACCELERATOR;
+
+/** Default global accelerator for roaming to the next World Radio station
+ * (registered only while Labs World Radio is enabled). */
+export const WORLD_RADIO_NEXT_ACCELERATOR =
+  DEFAULT_WORLD_RADIO_NEXT_ACCELERATOR;
+
+/** Default global accelerator for toggling World Radio playback
+ * (registered only while Labs World Radio is enabled). */
+export const WORLD_RADIO_TOGGLE_ACCELERATOR =
+  DEFAULT_WORLD_RADIO_TOGGLE_ACCELERATOR;
 
 const MODIFIER_TOKENS = new Set([
   "command",
@@ -80,10 +93,12 @@ interface ShortcutSlot {
 }
 
 // Registers the Desktop's configurable global shortcuts: Quick Panel (unified
-// Ask / Dispatch / Note) and direct Quick Note capture.
+// Ask / Dispatch / Note), direct Quick Note capture, and conditional World Radio
+// controls (registered strictly while Labs World Radio is enabled).
 export class GlobalShortcutModule implements Module {
   readonly name = "GlobalShortcut";
   readonly dependsOn = ["QuickNote"];
+  readonly startAfter = ["WorldRadio"];
   #ctx: ModuleContext | undefined;
   readonly #quickNote: ShortcutSlot = {
     enabled: true,
@@ -99,7 +114,24 @@ export class GlobalShortcutModule implements Module {
     registeredAccelerator: undefined,
     conflict: false,
   };
+  readonly #worldRadioNext: ShortcutSlot = {
+    enabled: true,
+    accelerator: WORLD_RADIO_NEXT_ACCELERATOR,
+    defaultAccelerator: WORLD_RADIO_NEXT_ACCELERATOR,
+    registeredAccelerator: undefined,
+    conflict: false,
+  };
+  readonly #worldRadioToggle: ShortcutSlot = {
+    enabled: true,
+    accelerator: WORLD_RADIO_TOGGLE_ACCELERATOR,
+    defaultAccelerator: WORLD_RADIO_TOGGLE_ACCELERATOR,
+    registeredAccelerator: undefined,
+    conflict: false,
+  };
+  #worldRadioLabEnabled = false;
+  #worldRadioCustomized = false;
   #quickAskReasoningEffort = DEFAULT_QUICK_ASK_REASONING_EFFORT;
+  readonly #unsubscribe: (() => void)[] = [];
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
@@ -118,17 +150,59 @@ export class GlobalShortcutModule implements Module {
         ? panelCandidate
         : QUICK_PANEL_ACCELERATOR;
 
+    this.#worldRadioNext.enabled = saved?.worldRadioNextEnabled ?? true;
+    const radioNextCandidate = saved?.worldRadioNextAccelerator;
+    this.#worldRadioNext.accelerator =
+      radioNextCandidate && isValidGlobalAccelerator(radioNextCandidate)
+        ? radioNextCandidate
+        : WORLD_RADIO_NEXT_ACCELERATOR;
+
+    this.#worldRadioToggle.enabled = saved?.worldRadioToggleEnabled ?? true;
+    const radioToggleCandidate = saved?.worldRadioToggleAccelerator;
+    this.#worldRadioToggle.accelerator =
+      radioToggleCandidate && isValidGlobalAccelerator(radioToggleCandidate)
+        ? radioToggleCandidate
+        : WORLD_RADIO_TOGGLE_ACCELERATOR;
+
+    this.#worldRadioCustomized =
+      saved?.worldRadioNextEnabled !== undefined ||
+      saved?.worldRadioNextAccelerator !== undefined ||
+      saved?.worldRadioToggleEnabled !== undefined ||
+      saved?.worldRadioToggleAccelerator !== undefined;
+
     const effortCandidate = saved?.quickAskReasoningEffort;
     this.#quickAskReasoningEffort =
       effortCandidate && isValidReasoningEffortPreference(effortCandidate)
         ? effortCandidate.trim()
         : DEFAULT_QUICK_ASK_REASONING_EFFORT;
 
+    this.#worldRadioLabEnabled = this.#readWorldRadioLabEnabled();
+    this.#unsubscribe.push(
+      ctx.bus.on("world-radio.state-changed", (nextState) => {
+        if (this.#worldRadioLabEnabled === nextState.labEnabled) return;
+        this.#worldRadioLabEnabled = nextState.labEnabled;
+        this.#applyRegistrations();
+        this.#ctx?.bus.emit("shortcuts.changed");
+      }),
+    );
+
     this.#applyRegistrations();
   }
 
   async stop(): Promise<void> {
+    for (const off of this.#unsubscribe.splice(0)) off();
+    this.#worldRadioLabEnabled = false;
     this.#unregisterAll();
+  }
+
+  worldRadioShortcutsState(): {
+    readonly next: DesktopGlobalShortcutBindingState;
+    readonly toggle: DesktopGlobalShortcutBindingState;
+  } {
+    return {
+      next: this.#slotState(this.#worldRadioNext),
+      toggle: this.#slotState(this.#worldRadioToggle),
+    };
   }
 
   state(): DesktopQuickNoteShortcutState {
@@ -136,6 +210,12 @@ export class GlobalShortcutModule implements Module {
       ...this.#slotState(this.#quickNote),
       quickPanel: this.#slotState(this.#quickPanel),
       quickAskReasoningEffort: this.#quickAskReasoningEffort,
+      ...(this.#worldRadioLabEnabled || this.#worldRadioCustomized
+        ? {
+            worldRadioNext: this.#slotState(this.#worldRadioNext),
+            worldRadioToggle: this.#slotState(this.#worldRadioToggle),
+          }
+        : {}),
     };
   }
 
@@ -150,6 +230,18 @@ export class GlobalShortcutModule implements Module {
     const nextPanelAccelerator = this.#resolvePatchedAccelerator(
       this.#quickPanel,
       patch.quickPanel?.accelerator,
+    );
+    const nextRadioNextEnabled =
+      patch.worldRadioNext?.enabled ?? this.#worldRadioNext.enabled;
+    const nextRadioNextAccelerator = this.#resolvePatchedAccelerator(
+      this.#worldRadioNext,
+      patch.worldRadioNext?.accelerator,
+    );
+    const nextRadioToggleEnabled =
+      patch.worldRadioToggle?.enabled ?? this.#worldRadioToggle.enabled;
+    const nextRadioToggleAccelerator = this.#resolvePatchedAccelerator(
+      this.#worldRadioToggle,
+      patch.worldRadioToggle?.accelerator,
     );
     let nextEffort = this.#quickAskReasoningEffort;
     if (patch.quickAskReasoningEffort === null) {
@@ -166,6 +258,16 @@ export class GlobalShortcutModule implements Module {
     this.#quickNote.accelerator = nextNoteAccelerator;
     this.#quickPanel.enabled = nextPanelEnabled;
     this.#quickPanel.accelerator = nextPanelAccelerator;
+    this.#worldRadioNext.enabled = nextRadioNextEnabled;
+    this.#worldRadioNext.accelerator = nextRadioNextAccelerator;
+    this.#worldRadioToggle.enabled = nextRadioToggleEnabled;
+    this.#worldRadioToggle.accelerator = nextRadioToggleAccelerator;
+    if (
+      patch.worldRadioNext !== undefined ||
+      patch.worldRadioToggle !== undefined
+    ) {
+      this.#worldRadioCustomized = true;
+    }
     this.#quickAskReasoningEffort = nextEffort;
 
     this.#ctx?.config.update({
@@ -175,11 +277,37 @@ export class GlobalShortcutModule implements Module {
         quickPanelEnabled: this.#quickPanel.enabled,
         quickPanelAccelerator: this.#quickPanel.accelerator,
         quickAskReasoningEffort: this.#quickAskReasoningEffort,
+        ...(this.#worldRadioCustomized
+          ? {
+              worldRadioNextEnabled: this.#worldRadioNext.enabled,
+              worldRadioNextAccelerator: this.#worldRadioNext.accelerator,
+              worldRadioToggleEnabled: this.#worldRadioToggle.enabled,
+              worldRadioToggleAccelerator: this.#worldRadioToggle.accelerator,
+            }
+          : {}),
       },
     });
     this.#applyRegistrations();
     this.#ctx?.bus.emit("shortcuts.changed");
     return this.state();
+  }
+
+  #readWorldRadioLabEnabled(): boolean {
+    if (!this.#ctx) return false;
+    try {
+      return this.#ctx.get<WorldRadioModule>("WorldRadio").state().labEnabled;
+    } catch {
+      return false;
+    }
+  }
+
+  #dispatchWorldRadio(action: "next" | "toggle"): void {
+    if (!this.#ctx || !this.#worldRadioLabEnabled) return;
+    try {
+      this.#ctx.get<WorldRadioModule>("WorldRadio").dispatchCommand({ action });
+    } catch {
+      // WorldRadio module may be absent in isolated test harnesses.
+    }
   }
 
   #resolvePatchedAccelerator(
@@ -212,6 +340,8 @@ export class GlobalShortcutModule implements Module {
   }
 
   #unregisterAll(): void {
+    this.#unregisterSlot(this.#worldRadioToggle);
+    this.#unregisterSlot(this.#worldRadioNext);
     this.#unregisterSlot(this.#quickPanel);
     this.#unregisterSlot(this.#quickNote);
   }
@@ -220,31 +350,37 @@ export class GlobalShortcutModule implements Module {
     this.#unregisterAll();
     this.#quickNote.conflict = false;
     this.#quickPanel.conflict = false;
+    this.#worldRadioNext.conflict = false;
+    this.#worldRadioToggle.conflict = false;
     if (headlessDisplay() || !this.#ctx) return;
 
+    const claimed = new Set<string>();
+    const claimSlot = (slot: ShortcutSlot, handler: () => void): void => {
+      if (!slot.enabled || !this.#ctx) return;
+      const key = normalizeAcceleratorKey(slot.accelerator);
+      if (claimed.has(key)) {
+        slot.conflict = true;
+        this.#ctx.log.warn("global_shortcut.unavailable", {
+          accelerator: slot.accelerator,
+          reason: "duplicate_shortcut",
+        });
+        return;
+      }
+      this.#registerSlot(slot, handler);
+      if (slot.registeredAccelerator) {
+        claimed.add(normalizeAcceleratorKey(slot.registeredAccelerator));
+      }
+    };
+
     // Register Quick Note first when enabled so legacy tests and existing
-    // Quick Note behavior remain deterministic; if Quick Panel uses the same
+    // Quick Note behavior remain deterministic; if a later slot uses the same
     // accelerator, surface a conflict on the colliding slot rather than
     // silently overwriting it.
-    this.#registerSlot(this.#quickNote, () =>
+    claimSlot(this.#quickNote, () =>
       this.#ctx?.get<QuickNoteModule>("QuickNote").show("note"),
     );
 
-    const collidesWithNote =
-      this.#quickPanel.enabled &&
-      this.#quickNote.registeredAccelerator !== undefined &&
-      normalizeAcceleratorKey(this.#quickPanel.accelerator) ===
-        normalizeAcceleratorKey(this.#quickNote.registeredAccelerator);
-    if (collidesWithNote) {
-      this.#quickPanel.conflict = true;
-      this.#ctx.log.warn("global_shortcut.unavailable", {
-        accelerator: this.#quickPanel.accelerator,
-        reason: "duplicate_shortcut",
-      });
-      return;
-    }
-
-    this.#registerSlot(this.#quickPanel, () => {
+    claimSlot(this.#quickPanel, () => {
       const quickNote = this.#ctx?.get<QuickNoteModule>("QuickNote");
       if (typeof quickNote?.toggle === "function") {
         quickNote.toggle("ask");
@@ -252,6 +388,12 @@ export class GlobalShortcutModule implements Module {
         quickNote?.show("ask");
       }
     });
+
+    // Zero global key grabs when Labs World Radio is OFF.
+    if (!this.#worldRadioLabEnabled) return;
+
+    claimSlot(this.#worldRadioNext, () => this.#dispatchWorldRadio("next"));
+    claimSlot(this.#worldRadioToggle, () => this.#dispatchWorldRadio("toggle"));
   }
 
   #registerSlot(slot: ShortcutSlot, handler: () => void): void {

@@ -75,6 +75,38 @@ export interface HudDecisionFeedback {
   readonly requesterName: string;
 }
 
+export type HudWorldRadioAction =
+  | "toggle"
+  | "next"
+  | "mute"
+  | "open_stage"
+  | "break_recall"
+  | "dismiss_recall";
+
+export interface HudWorldRadioBreakMode {
+  readonly active: boolean;
+  readonly watchingCount: number;
+  readonly recalled: boolean;
+  readonly recallReason?: string;
+}
+
+export interface HudWorldRadioState {
+  readonly enabled: boolean;
+  readonly playing: boolean;
+  readonly buffering: boolean;
+  readonly muted: boolean;
+  readonly sourceMode: "world-radio" | "local-ambient";
+  readonly airGapped: boolean;
+  readonly stationId: string;
+  readonly stationName: string;
+  readonly city: string;
+  readonly countryCode: string;
+  readonly localTime: string;
+  readonly icyTitle?: string;
+  readonly weatherLabel?: string;
+  readonly breakMode?: HudWorldRadioBreakMode;
+}
+
 export interface HudSnapshot {
   readonly state: HudIslandVisualState;
   readonly theme: HudThemeMode;
@@ -93,6 +125,7 @@ export interface HudSnapshot {
   readonly decisionFeedback?: HudDecisionFeedback;
   readonly dropTargets: readonly HudDropTarget[];
   readonly selectedDropTargetId?: string;
+  readonly worldRadio?: HudWorldRadioState;
 }
 
 export interface HudSetExpandedOptions {
@@ -158,6 +191,7 @@ export interface LingerHudIslandApi {
   decide(request: HudDecisionRequest): Promise<HudDecisionResult>;
   handoffFiles(request: HudDropHandoffRequest): Promise<HudDropHandoffResult>;
   resolveFilePaths(files: readonly File[]): readonly string[];
+  worldRadioAction(action: HudWorldRadioAction): void;
 }
 
 export const HUD_ISLAND_IPC = {
@@ -173,4 +207,5 @@ export const HUD_ISLAND_IPC = {
   openQuickPanel: "hud-island.open-quick-panel",
   decide: "hud-island.decide",
   handoffFiles: "hud-island.handoff-files",
+  worldRadioAction: "hud-island.world-radio-action",
 } as const;

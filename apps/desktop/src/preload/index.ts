@@ -22,6 +22,10 @@ import type {
   OnboardingLxOpenRequest,
 } from "../shared/onboarding-lx.js";
 import type { TailscaleMeshState } from "../shared/tailscale-mesh.js";
+import type {
+  WorldRadioCommand,
+  WorldRadioPowerEvent,
+} from "../shared/world-radio.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -430,6 +434,28 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStop),
     getQuickPhonePairingState: () =>
       ipcRenderer.invoke(IPC.onboardingLxQuickPhoneState),
+  },
+  worldRadio: {
+    getBridge: () => ipcRenderer.invoke(IPC.worldRadioGetBridge),
+    syncState: (state) => ipcRenderer.invoke(IPC.worldRadioSyncState, state),
+    notifyBreakRecall: (payload) =>
+      ipcRenderer.invoke(IPC.worldRadioNotifyRecall, payload),
+    onCommand: (callback) => {
+      const listener = (_event: unknown, command: WorldRadioCommand): void =>
+        callback(command);
+      ipcRenderer.on(IPC.worldRadioCommandEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.worldRadioCommandEvent, listener);
+      };
+    },
+    onPowerEvent: (callback) => {
+      const listener = (_event: unknown, event: WorldRadioPowerEvent): void =>
+        callback(event);
+      ipcRenderer.on(IPC.worldRadioPowerEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.worldRadioPowerEvent, listener);
+      };
+    },
   },
 };
 
