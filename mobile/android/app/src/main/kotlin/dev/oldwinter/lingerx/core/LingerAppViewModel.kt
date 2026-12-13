@@ -182,12 +182,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val dirtyScopes: SharedFlow<List<String>> = _dirtyScopes.asSharedFlow()
 
+    val voicePack: VoicePackManager = VoicePackManager(application.applicationContext, viewModelScope)
     val voiceController: VoiceMediaController = LiveKitVoiceMediaController(
-        appContext = application.applicationContext,
-        scope = viewModelScope,
+        appContext = application.applicationContext, scope = viewModelScope,
         demoTurnsProvider = { localizedDemoVoiceTurns() },
         tlsFingerprintProvider = { _uiState.value.core.activeHost?.tlsFingerprint },
-        onRemoteEndCall = { endVoice() },
+        isVoicePackReady = voicePack::isReady, onRemoteEndCall = { endVoice() },
     )
 
     private var bootStarted = false
@@ -366,7 +366,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             ?: defaultAgentLabel()
     }
 
-    private fun localizedAppContext(): Context {
+    internal fun localizedAppContext(): Context {
         val app = getApplication<Application>()
         val langPref = _uiState.value.core.prefs.language
         val activeTag = _uiState.value.core.activeLocale
@@ -468,6 +468,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     offerDeepLink(queued)
                 } else if (booted.core.pendingDeepLink.isNotBlank()) {
                     consumeCorePendingDeepLink()
+                } else {
+                    handleVoicePackResume()
                 }
             } else if (startInDemo) {
                 // Keep interactive offline demo preview active when demo mode was explicitly requested.
@@ -523,6 +525,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     .onSuccess { terminals.handleAttachEvent(it) }
             }
 
+            "route.changed" -> handleRouteChangedEvent(event)
+
             "nav.replace" -> {
                 val obj = event.data as? JsonObject ?: return
                 val path = (obj["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -536,7 +540,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun refreshScopes(scopes: List<String>) {
+    internal fun refreshScopes(scopes: List<String>) {
         val resp = CoreBridge.snapshot(scopes = scopes)
         if (!resp.ok || resp.unchanged) return
 
@@ -822,16 +826,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (!state.nativeCoreActive) {
             localVoiceSeq += 1
             val session = VoicePreparedSessionDto(
-                allowed = true,
-                sessionId = "vs_preview_$localVoiceSeq",
-                roomId = roomId,
-                purpose = "live",
-                endpoint = "wss://demo.livekit.invalid",
-                demo = true,
+                allowed = true, sessionId = "vs_preview_$localVoiceSeq", roomId = roomId,
+                purpose = "live", endpoint = "wss://demo.livekit.invalid", demo = true,
             )
             _uiState.update { it.copy(activeVoiceSession = session) }
             voiceController.connect(session)
             return
+        }
+        if (!state.core.demoMode && !voicePack.isReady()) {
+            voicePack.refreshStatus(); voiceController.disconnect(); return
         }
 
         voiceController.beginPreparing()
@@ -2224,14 +2227,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun handleVoicePackResume(roomId: String? = null) {
+        voicePack.resolveAutoResumeRoom(roomId, _uiState.value.let { it.nativeCoreActive && it.core.isConnected })?.let(::openVoice)
+    }
     override fun onCleared() {
-        toastDismissJob?.cancel()
-        refreshJob?.cancel()
-        terminals.reset()
-        companion.reset()
-        voiceController.disconnect()
-        CoreBridge.stop()
-        super.onCleared()
+        toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); voiceController.disconnect(); CoreBridge.stop(); super.onCleared()
     }
 
     companion object {

@@ -33,6 +33,10 @@ type principal struct {
 	Session store.GetActiveSessionRow
 	// Token holds the digest of the session token so established SSE connections can revalidate the session; the server never persists the raw token.
 	Token []byte
+	// OrgID, OrgRole, and MemberStatus are populated in enterprise mode only.
+	OrgID        string
+	OrgRole      string
+	MemberStatus string
 }
 
 // inSpace reports whether tenantID names the signed-in Human's Space. A valid
@@ -187,9 +191,48 @@ func (a *App) requireSession() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		if a.cfg.Enterprise.Mode && a.enterprise != nil {
+			pm, err := a.enterprise.ResolvePrincipalMembership(c.Request.Context(), resolved.Session.HumanTenantID, resolved.Session.AccountID)
+			if err != nil {
+				a.writeEnterpriseError(c, "resolve enterprise membership", err)
+				c.Abort()
+				return
+			}
+			resolved.OrgID = pm.OrgID
+			resolved.OrgRole = pm.Role
+			resolved.MemberStatus = pm.Status
+		}
 		c.Set(principalKey, resolved)
+		if a.cfg.Enterprise.Mode && a.enterprise != nil {
+			if !a.enforceEnterprisePublicRouteAccess(c, resolved) {
+				return
+			}
+		}
 		c.Request = c.Request.WithContext(a.activity.context(c.Request.Context(), networkactivity.Scope{Owner: resolved.Session.AccountID}))
 		c.Next()
+	}
+}
+
+// requireLocalControlOrSession guards loopback-only local control endpoints
+// (/v0/local/airgap, /v0/local/runtime-modules). It refuses non-loopback or
+// forwarded traffic with 403, then accepts either Desktop's derived
+// TeamHubInternalToken bearer credential or an active browser session cookie.
+func (a *App) requireLocalControlOrSession() gin.HandlerFunc {
+	sessionCheck := a.requireSession()
+	return func(c *gin.Context) {
+		if !localDisplay(c.Request) {
+			a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Local runtime controls are available on this computer only")
+			c.Abort()
+			return
+		}
+		if a.cfg.TeamHubInternalToken != "" {
+			if token, ok := strictAgentBearer(c); ok &&
+				subtle.ConstantTimeCompare([]byte(token), []byte(a.cfg.TeamHubInternalToken)) == 1 {
+				c.Next()
+				return
+			}
+		}
+		sessionCheck(c)
 	}
 }
 
@@ -221,6 +264,19 @@ func (a *App) optionalPrincipal(c *gin.Context) (principal, bool, error) {
 // cookie's digest, or a Paired Phone's device Session the Mobile Gateway
 // attached in process.
 func (a *App) principalForDigest(c *gin.Context, digest []byte) (principal, bool, error) {
+	if a.sessionLoaderOverride != nil {
+		session, err := a.sessionLoaderOverride(c.Request.Context(), digest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return principal{}, false, nil
+		}
+		if err != nil {
+			return principal{}, false, err
+		}
+		return principal{Session: session, Token: digest}, true, nil
+	}
+	if a.sessions == nil {
+		return principal{}, false, nil
+	}
 	session, err := a.sessions.Active(c.Request.Context(), digest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return principal{}, false, nil

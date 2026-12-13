@@ -225,6 +225,52 @@ describe("desktop-release.sh manifest", () => {
     expect(sums).toContain("  manifest.json.sig\n");
   });
 
+  it("includes darwin-arm64-zst and linux-x64-zst alongside legacy .tar.gz entries when .tar.zst files are present", () => {
+    const dir = release();
+    const macZst = `LingerX-${version}-macos-arm64.app.tar.zst`;
+    const linuxZst = `LingerX-${version}-linux-x64.tar.zst`;
+    writeFileSync(join(dir, macZst), "macos-zst-payload");
+    writeFileSync(join(dir, linuxZst), "linux-zst-payload");
+    const repo = checkout();
+
+    const result = run(
+      ["manifest", dir, version],
+      { DESKTOP_UPDATE_KEY: repo.key },
+      repo.script,
+    );
+
+    expect(result.status).toBe(0);
+    const bytes = readFileSync(join(dir, "manifest.json"));
+    const signature = readFileSync(join(dir, "manifest.json.sig"), "utf8");
+    expect(
+      verify(null, bytes, repo.publicKey, Buffer.from(signature, "base64")),
+    ).toBe(true);
+    const parsed = JSON.parse(bytes.toString()) as {
+      packages: Record<string, { file: string; sha256: string; size: number }>;
+    };
+    expect(parsed.packages["darwin-arm64"]?.file).toBe(
+      `LingerX-${version}-macos-arm64.app.tar.gz`,
+    );
+    expect(parsed.packages["darwin-arm64-zst"]).toEqual({
+      file: macZst,
+      sha256: createHash("sha256").update("macos-zst-payload").digest("hex"),
+      size: "macos-zst-payload".length,
+    });
+    expect(parsed.packages["linux-x64"]?.file).toBe(
+      `LingerX-${version}-linux-x64.tar.gz`,
+    );
+    expect(parsed.packages["linux-x64-zst"]).toEqual({
+      file: linuxZst,
+      sha256: createHash("sha256").update("linux-zst-payload").digest("hex"),
+      size: "linux-zst-payload".length,
+    });
+
+    run(["checksums", dir, version]);
+    const sums = readFileSync(join(dir, "SHA256SUMS.txt"), "utf8");
+    expect(sums).toContain(`  ${macZst}\n`);
+    expect(sums).toContain(`  ${linuxZst}\n`);
+  });
+
   it("includes win32-x64-archive alongside win32-x64 when windows-x64-portable.zip is present", () => {
     const dir = release();
     const portableZip = `LingerX-${version}-windows-x64-portable.zip`;
@@ -1207,6 +1253,9 @@ describe("desktop-release.sh package Docker images", () => {
         'mkdir -p "$out"',
         `: >"$out/LingerX-${version}-arm64.dmg"`,
         `: >"$out/LingerX-${version}-arm64.app.tar.gz"`,
+        `: >"$out/LingerX-${version}-arm64.app.tar.zst"`,
+        `: >"$out/LingerX-${version}-linux-x64.tar.gz"`,
+        `: >"$out/LingerX-${version}-linux-x64.tar.zst"`,
         "",
       ].join("\n"),
     );
@@ -1237,9 +1286,30 @@ describe("desktop-release.sh package Docker images", () => {
 
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("reusing cached Docker image dmgtool");
+    expect(result.stdout).toContain(
+      `LingerX-${version}-macos-arm64.app.tar.zst`,
+    );
+    expect(result.stdout).toContain(
+      `LingerX-${version}-macos-arm64.app.tar.gz`,
+    );
     const calls = readFileSync(fixture.log, "utf8");
     expect(calls).not.toContain("pull ");
     expect(calls).not.toContain("build ");
+
+    const linuxResult = run(
+      ["package", "linux-x64"],
+      {
+        PATH: `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`,
+        DESKTOP_VERSION: version,
+        RELEASE_OUT: fixture.out,
+      },
+      fixture.script,
+    );
+    expect(linuxResult.status).toBe(0);
+    expect(linuxResult.stdout).toContain(
+      `LingerX-${version}-linux-x64.tar.zst`,
+    );
+    expect(linuxResult.stdout).toContain(`LingerX-${version}-linux-x64.tar.gz`);
   });
 
   it("pulls and tags the prebuilt GHCR image before building locally", () => {

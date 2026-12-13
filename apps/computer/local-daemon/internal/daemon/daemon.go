@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	lhealth "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -148,6 +149,8 @@ type Options struct {
 	// RuntimeSetup installs or updates managed local runtimes and drives their
 	// browser OAuth and API key flows.
 	RuntimeSetup RuntimeSetupManager
+	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
+	LocalVaults *localVaultService
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -192,6 +195,7 @@ type computerUseController interface {
 	ActiveComputerUseApps() []localtools.ComputerUseApp
 	StopComputerUseApp(bundleID string, pid int)
 	StopAllComputerUse()
+	SetComputerAutomationEnabled(enabled bool)
 }
 
 type Daemon struct {
@@ -208,6 +212,7 @@ type Daemon struct {
 	contextViews          *lingercontext.ViewStore
 	localSkills           LocalSkillCatalog
 	localTools            LocalToolBinder
+	localVaults           *localVaultService
 	herdrPanes            HerdrPanes
 	herdrCore             HerdrCoreClient
 	herdrCoreStreamTarget HerdrCoreStreamTarget
@@ -300,12 +305,21 @@ type Daemon struct {
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool
-	welcomeSeen         bool
-	prewarmOnce         sync.Once
-	welcomedAt          time.Time
-	daemonID            string
-	activeMu            sync.Mutex
-	admissionMu         sync.Mutex
+	// modelInvokeFailureCode holds whether the current Agent Service declared
+	// serviceFeatureModelInvokeFailureCode in its welcome.
+	modelInvokeFailureCode atomic.Bool
+	// localHealthTuning holds whether the current Agent Service declared
+	// serviceFeatureLocalHealthTuning in its welcome.
+	localHealthTuning atomic.Bool
+	healthMu          sync.RWMutex
+	healthService     *lhealth.Service
+	healthCollector   *telemetry.Collector
+	welcomeSeen       bool
+	prewarmOnce       sync.Once
+	welcomedAt        time.Time
+	daemonID          string
+	activeMu          sync.Mutex
+	admissionMu       sync.Mutex
 	// localModelUnavailable holds whether the current Agent Service declared
 	// serviceFeatureLocalModelUnavailable in its welcome.
 	localModelUnavailable atomic.Bool
@@ -521,6 +535,7 @@ type activeOperation struct {
 	mcpProxies        *mcpproxy.Set
 	releaseLocalModel func()
 	terminalCommitted bool
+	queueWaitMs       *uint64
 	inputMu           sync.Mutex
 	finishing         bool
 	pendingInputs     map[string]*pendingOperationInput
@@ -620,6 +635,7 @@ func New(options Options) (*Daemon, error) {
 		contextViews:             options.ContextViews,
 		localSkills:              options.LocalSkills,
 		localTools:               options.LocalTools,
+		localVaults:              options.LocalVaults,
 		feishuMail:               localtools.NewFeishuMail(),
 		browserConnections:       options.BrowserConnections,
 		computerPermissions:      options.ComputerPermissions,
@@ -644,6 +660,9 @@ func New(options Options) (*Daemon, error) {
 	}
 	if d.localAiControl != nil {
 		d.localAiControl.SetDisplayName(d.displayName)
+		if d.localVaults != nil {
+			d.localAiControl.SetLocalVaults(d.localVaults)
+		}
 		if d.systemTelemetry != nil {
 			d.localAiControl.SetSystemTelemetry(d.systemTelemetry)
 			if rollup, ok := d.systemTelemetry.(PerfRollupProvider); ok {
@@ -952,6 +971,14 @@ func (d *Daemon) StopComputerUseApp(bundleID string, pid int) {
 func (d *Daemon) StopAllComputerUse() {
 	if controller, ok := d.localTools.(computerUseController); ok {
 		controller.StopAllComputerUse()
+	}
+}
+
+// SetComputerAutomationEnabled gates future Computer Use tool registration and
+// stops active sessions and embedded cua-driver when disabled.
+func (d *Daemon) SetComputerAutomationEnabled(enabled bool) {
+	if controller, ok := d.localTools.(computerUseController); ok {
+		controller.SetComputerAutomationEnabled(enabled)
 	}
 }
 

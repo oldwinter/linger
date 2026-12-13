@@ -27,6 +27,7 @@ import type { VoiceEventTransport } from "@/features/teamhub/voice-event-transpo
 import { VoiceRequestScope } from "@/features/teamhub/voice-request-scope";
 import { voicePollRetryDelay } from "@/features/rooms/voice-control/voice-poll-retry";
 
+import { installLocalVaultSeedRoutes } from "./local-vault-test-routes";
 import {
   actorRef,
   createTeamHubTestSeed,
@@ -1403,9 +1404,6 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         };
       },
     )
-    .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
-      items: seed.localComputers,
-    }))
     .on(
       "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
@@ -2772,6 +2770,7 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       room_id: params.roomId,
       updated_at: new Date().toISOString(),
     }));
+  installLocalVaultSeedRoutes(server, seed);
 }
 
 function externalConnection(seed: TeamHubTestSeed, connectionId: string) {

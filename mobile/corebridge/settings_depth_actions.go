@@ -329,6 +329,11 @@ func (r *Runtime) dispatchSettingsDepthAction(
 		data, code, err := r.handlePushConfigure(ctx, payload)
 		return data, code, true, err
 
+	// 7. Companion Sync, Entitlement & Transparent Relay Diagnostics (read-only)
+	case "settings.companion.status":
+		data, code, err := r.handleSettingsCompanionStatus(ctx)
+		return data, code, true, err
+
 	default:
 		return nil, "", false, nil
 	}

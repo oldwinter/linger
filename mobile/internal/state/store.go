@@ -15,6 +15,7 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/companion"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
@@ -63,6 +64,8 @@ type Snapshot struct {
 	ActiveEndpoint             string
 	RelayEncrypted             bool
 	RelayPendingCode           string
+	RouteDiagnostics           relaytransport.RouteDiagnostics
+	CompanionCloudStatus       *companion.ReadOnlySummary
 	PushStatus                 pushbridge.Status
 	NeedsYouAvailable          bool
 	NeedsYouCounts             api.NeedsYouInboxCounts
@@ -140,6 +143,7 @@ type Options struct {
 	OnHTTPClientReady       func(client *http.Client)
 	OnPocketSync            func(context.Context)
 	OnHapticsChanged        func(enabled bool)
+	OnRouteEvent            func(relaytransport.RouteEvent)
 	CacheOpener             cache.Opener
 	ThemeOverride           *config.ThemePreference
 	LanguageOverride        *config.LanguagePreference
@@ -162,61 +166,64 @@ type AppStore struct {
 	onHTTPClientReady func(client *http.Client)
 	onPocketSync      func(context.Context)
 	onHapticsChanged  func(enabled bool)
+	onRouteEvent      func(relaytransport.RouteEvent)
 	cacheOpener       cache.Opener
 	onThemeChanged    func(config.ThemePreference)
 	onLanguageChanged func(config.LanguagePreference)
 
 	platformFields
 
-	mu                 sync.RWMutex
-	sessionTheme       *config.ThemePreference
-	sessionLang        *config.LanguagePreference
-	connGen            uint64
-	connectCancel      context.CancelFunc
-	connSessionCtx     context.Context
-	connSessionCancel  context.CancelFunc
-	refreshRunning     bool
-	refreshPending     bool
-	refreshSeq         uint64
-	appliedRefreshSeq  uint64
-	pendingRoutines    routineRooms
-	routineSession     *routineSession
-	streamSeen         bool
-	uiPending          []func()
-	activeTab          int
-	phase              ConnectionPhase
-	sseState           realtime.StreamState
-	online             bool
-	suspended          bool
-	biometricLocked    bool
-	rttMs              int
-	rttPinned          bool
-	activeVia          string
-	activeRouteTier    string
-	activeEndpoint     string
-	relayEncrypted     bool
-	relayPendingCode   string
-	pushStatus         pushbridge.Status
-	needsYouAvailable  bool
-	needsYouCounts     api.NeedsYouInboxCounts
-	blockedTerminals   []api.NeedsYouInboxHerdrTerminalItem
-	waitingWorkItems   []api.NeedsYouInboxWorkItemEntry
-	needsYouDecisions  []PendingDecisionItem
-	snoozedDecisions   []PendingDecisionItem
-	snoozedWorkItems   []api.NeedsYouInboxWorkItemEntry
-	snoozedTerminals   []api.NeedsYouInboxHerdrTerminalItem
-	lastHB             time.Time
-	statusMessage      string
-	transientError     string
-	pendingPairURI     string
-	pendingDeepLink    string
-	liveHandoff        *pushbridge.LiveHandoffState
-	pendingQuickAsks   int
-	memQuickAsks       []quickAskMemJob
-	onQuickAskFlushed  func(count int)
-	messageDrainMu     sync.Mutex
-	edgeHandoffDrainMu sync.Mutex
-	quickAskDrainMu    sync.Mutex
+	mu                   sync.RWMutex
+	sessionTheme         *config.ThemePreference
+	sessionLang          *config.LanguagePreference
+	connGen              uint64
+	connectCancel        context.CancelFunc
+	connSessionCtx       context.Context
+	connSessionCancel    context.CancelFunc
+	refreshRunning       bool
+	refreshPending       bool
+	refreshSeq           uint64
+	appliedRefreshSeq    uint64
+	pendingRoutines      routineRooms
+	routineSession       *routineSession
+	streamSeen           bool
+	uiPending            []func()
+	activeTab            int
+	phase                ConnectionPhase
+	sseState             realtime.StreamState
+	online               bool
+	suspended            bool
+	biometricLocked      bool
+	rttMs                int
+	rttPinned            bool
+	activeVia            string
+	activeRouteTier      string
+	activeEndpoint       string
+	relayEncrypted       bool
+	relayPendingCode     string
+	routeDiag            relaytransport.RouteDiagnostics
+	companionCloudStatus *companion.ReadOnlySummary
+	pushStatus           pushbridge.Status
+	needsYouAvailable    bool
+	needsYouCounts       api.NeedsYouInboxCounts
+	blockedTerminals     []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems     []api.NeedsYouInboxWorkItemEntry
+	needsYouDecisions    []PendingDecisionItem
+	snoozedDecisions     []PendingDecisionItem
+	snoozedWorkItems     []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals     []api.NeedsYouInboxHerdrTerminalItem
+	lastHB               time.Time
+	statusMessage        string
+	transientError       string
+	pendingPairURI       string
+	pendingDeepLink      string
+	liveHandoff          *pushbridge.LiveHandoffState
+	pendingQuickAsks     int
+	memQuickAsks         []quickAskMemJob
+	onQuickAskFlushed    func(count int)
+	messageDrainMu       sync.Mutex
+	edgeHandoffDrainMu   sync.Mutex
+	quickAskDrainMu      sync.Mutex
 
 	client              *api.Client
 	stream              *realtime.StreamManager
@@ -346,6 +353,7 @@ func NewAppStore(opts Options) *AppStore {
 		onHTTPClientReady:     opts.OnHTTPClientReady,
 		onPocketSync:          opts.OnPocketSync,
 		onHapticsChanged:      opts.OnHapticsChanged,
+		onRouteEvent:          opts.OnRouteEvent,
 		cacheOpener:           opts.CacheOpener,
 		sessionTheme:          sessTheme,
 		sessionLang:           sessLang,
@@ -506,11 +514,13 @@ func (s *AppStore) Snapshot() Snapshot {
 
 	s.mu.RLock()
 	upd := s.updaterMgr
+	clientRef := s.client
 	s.mu.RUnlock()
 	var updateSnap updater.Snapshot
 	if upd != nil {
 		updateSnap = upd.Snapshot()
 	}
+	liveDiag := snapshotClientRouteDiagnostics(clientRef)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -572,6 +582,7 @@ func (s *AppStore) Snapshot() Snapshot {
 		liveHandoffCopy = &lh
 	}
 
+	routeDiagCopy, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveDiag)
 	return Snapshot{
 		ActiveTab:                  s.activeTab,
 		Hosts:                      hosts,
@@ -582,12 +593,14 @@ func (s *AppStore) Snapshot() Snapshot {
 		Online:                     s.online,
 		Suspended:                  s.suspended,
 		BiometricLocked:            s.biometricLocked,
-		RTTMs:                      s.rttMs,
+		RTTMs:                      rttMs,
 		ActiveVia:                  s.activeVia,
 		ActiveRouteTier:            s.activeRouteTier,
 		ActiveEndpoint:             s.activeEndpoint,
 		RelayEncrypted:             s.relayEncrypted,
 		RelayPendingCode:           s.relayPendingCode,
+		RouteDiagnostics:           routeDiagCopy,
+		CompanionCloudStatus:       cloudStatusCopy,
 		PushStatus:                 s.pushStatus,
 		NeedsYouAvailable:          s.needsYouAvailable,
 		NeedsYouCounts:             s.needsYouCounts,
@@ -1090,6 +1103,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.transientError = ""
 	s.companionHealth = nil
 	s.companionDevices = nil
+	s.companionCloudStatus = nil
+	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.mu.Unlock()
 
 	invokeCancelFuncs(orgCancels)
@@ -1141,24 +1156,31 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		mode = api.AuthModeRelay
 	}
 	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:         profile.PrimaryURL,
-		FallbackURL:     profile.TailscaleURL,
-		RelayURL:        profile.RelayURL,
-		RelayURLs:       profile.RelayURLs,
-		RelaySPKIPins:   profile.RelaySPKIPins,
-		LANNoiseURLs:    profile.LANNoiseURLs,
-		HostPublicKey:   profile.HostPublicKey,
-		PhonePrivateKey: noisePriv,
-		PreferredRoute:  profile.EffectivePreferredRoute(),
-		Mode:            mode,
-		Token:           token,
-		TLSFingerprint:  profile.TLSFingerprint,
-		AllowPlainHTTP:  profile.AllowPlainHTTP,
+		BaseURL:               profile.PrimaryURL,
+		FallbackURL:           profile.TailscaleURL,
+		RelayURL:              profile.RelayURL,
+		RelayURLs:             profile.RelayURLs,
+		RelaySPKIPins:         profile.RelaySPKIPins,
+		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
+		LANNoiseURLs:          profile.LANNoiseURLs,
+		HostPublicKey:         profile.HostPublicKey,
+		PhonePrivateKey:       noisePriv,
+		PreferredRoute:        profile.EffectivePreferredRoute(),
+		Mode:                  mode,
+		Token:                 token,
+		TLSFingerprint:        profile.TLSFingerprint,
+		AllowPlainHTTP:        profile.AllowPlainHTTP,
 		OnTokenChanged: func(newToken string) {
 			_ = s.cfg.SaveSecret(hostID, newToken)
 		},
 		OnRouteChanged: func(via, ep string) {
 			s.handleRouteChanged(myGen, via, ep)
+		},
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			s.handleRouteEvent(myGen, ev)
+		},
+		OnRTTUpdated: func(rtt time.Duration) {
+			s.handleRTTUpdated(myGen, rtt)
 		},
 		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
 			s.mergeRelayWelcome(hostID, w)
@@ -1187,10 +1209,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		if res, probeErr := client.ProbeAndSelectEndpoint(connCtx, discovery.DefaultLANProbeTimeout); probeErr == nil {
 			s.mu.Lock()
 			if s.connGen == myGen {
-				s.activeVia = client.ActiveVia()
-				s.activeRouteTier = client.ActiveRouteTier()
-				s.activeEndpoint = client.ActiveEndpoint()
-				s.relayEncrypted = client.IsRelayEncrypted()
+				s.syncClientRouteLocked(client)
 				if !s.rttPinned {
 					s.rttMs = int(res.RTT.Milliseconds())
 				}
@@ -1207,10 +1226,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		return context.Canceled
 	}
 	s.client = client
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
+	s.syncClientRouteLocked(client)
 	s.mu.Unlock()
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
@@ -1229,10 +1245,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		if !s.rttPinned {
 			s.rttMs = profile.LastRTTMs
 		}
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
+		s.syncClientRouteLocked(client)
 		s.transientError = ""
 		s.mu.Unlock()
 		s.notify()
@@ -1337,10 +1350,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	if !s.rttPinned {
 		s.rttMs = profile.LastRTTMs
 	}
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
+	s.syncClientRouteLocked(client)
 	s.transientError = ""
 	s.mu.Unlock()
 	s.notify()
@@ -1418,6 +1428,8 @@ func (s *AppStore) Disconnect() {
 	s.workingRoomIDs = map[string]bool{}
 	s.companionHealth = nil
 	s.companionDevices = nil
+	s.companionCloudStatus = nil
+	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
 	s.needsYouAvailable = false
@@ -1458,23 +1470,11 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	return s.refreshActiveHost(ctx, nil)
 }
 
-func (s *AppStore) isRefreshSuperseded(connGen uint64, client *api.Client, seq uint64) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.connGen != connGen || s.client != client || seq < s.appliedRefreshSeq
-}
-
 func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) error {
-	s.mu.Lock()
-	client := s.client
-	connGen := s.connGen
+	client, connGen, myRefreshSeq := s.beginRefreshAttempt()
 	if client == nil {
-		s.mu.Unlock()
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
-	s.refreshSeq++
-	myRefreshSeq := s.refreshSeq
-	s.mu.Unlock()
 
 	me, err := client.GetMe(ctx)
 	if err != nil {
@@ -1724,13 +1724,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	if !roomsLoaded && tenantID == s.tenantID {
 		rooms = append([]api.RoomListItem(nil), s.rooms...)
 	}
-	if !agentsLoaded && tenantID == s.tenantID {
-		agents = append([]api.TenantAgent(nil), s.agents...)
-		allAgents = append([]api.TenantAgent(nil), s.allHelperAgents...)
-	}
-	if !workItemsLoaded && tenantID == s.tenantID {
-		workItems = append([]api.WorkItem(nil), s.workItems...)
-	}
+	s.preserveUnloadedHelperSlicesLocked(tenantID, agentsLoaded, workItemsLoaded, &agents, &allAgents, &workItems)
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
 	// Clone slices so post-unlock cache upserts cannot race with store mutations.
@@ -1934,6 +1928,7 @@ func (s *AppStore) DiagnosticsText() string {
 			"via":   snap.ActiveVia,
 			"rtt":   snap.RTTMs,
 		}) + "\n")
+		appendRouteTransparencyDiagnostics(&b, snap.RouteDiagnostics)
 	} else {
 		b.WriteString(i18n.T("state.diag.active_host_none") + "\n")
 	}

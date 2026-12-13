@@ -3,6 +3,8 @@
 
 import { isIP } from "node:net";
 
+import { isDesktopBrowserUrlBlocked } from "./airgap-guard.js";
+
 import {
   isIpv6LinkLocal,
   isIpv6Loopback,
@@ -372,6 +374,9 @@ export const allowDefaultSessionRequest = (
     return false;
   }
   const trimmedUrl = details.url.trim();
+  if (isDesktopBrowserUrlBlocked(trimmedUrl)) {
+    return false;
+  }
   if (/^app:/i.test(trimmedUrl)) {
     return allowAppSchemeRequest(details);
   }

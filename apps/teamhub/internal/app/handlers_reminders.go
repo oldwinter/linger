@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -79,6 +80,7 @@ func (a *App) createRoomRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "create Reminder", err) {
 		return
 	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
 	writeReminderResult(c, result)
 }
 
@@ -98,10 +100,12 @@ func (a *App) updateRoutine(c *gin.Context) {
 		return
 	}
 	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
+	a.captureVaultPreMutationByRoutineID(c, c.Param("routineId"), vaultmirror.TriggerPreRoutinesEdit, "")
 	result, err := a.reminders.Update(c, caller, c.Param("routineId"), "", nil, input)
 	if a.writeReminderError(c, "update Reminder", err) {
 		return
 	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, result.Value.TenantID)
 	writeReminderResult(c, result)
 }
 
@@ -112,10 +116,12 @@ func (a *App) deleteRoutine(c *gin.Context) {
 		return
 	}
 	caller := reminder.HumanCaller(currentPrincipal(c).Session.AccountID)
-	_, err := a.reminders.Delete(c, caller, c.Param("routineId"), "", nil, params.ExpectedRevision)
+	a.captureVaultPreMutationByRoutineID(c, c.Param("routineId"), vaultmirror.TriggerPreRoutinesEdit, "")
+	deleted, err := a.reminders.Delete(c, caller, c.Param("routineId"), "", nil, params.ExpectedRevision)
 	if a.writeReminderError(c, "delete Reminder", err) {
 		return
 	}
+	a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), currentPrincipal(c).Session.AccountID, deleted.Value.TenantID)
 	c.Status(http.StatusNoContent)
 }
 

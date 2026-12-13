@@ -3,10 +3,13 @@ import type { ComponentType } from "react";
 export type SettingsRouteKey =
   | "layout"
   | "general"
+  | "data"
+  | "companion"
   | "my-rules-review"
   | "my-rules"
   | "skills"
   | "shortcuts"
+  | "recovery"
   | "rule-changes"
   | "computer-can-do"
   | "computers"
@@ -17,6 +20,9 @@ export type SettingsRouteKey =
   | "services"
   | "system"
   | "privacy-router"
+  | "enterprise"
+  | "modules"
+  | "knowledge-vaults"
   | "labs"
   | "about";
 
@@ -33,6 +39,18 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/settings/account-settings-page"))
           .AccountSettingsPage,
+      };
+    case "data":
+      return {
+        Component: (
+          await import("@/features/settings/data-migration-settings-page")
+        ).DataMigrationSettingsPage,
+      };
+    case "companion":
+      return {
+        Component: (
+          await import("@/features/companion/companion-settings-page")
+        ).CompanionSettingsPage,
       };
     case "my-rules-review":
       return {
@@ -53,6 +71,12 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/settings/shortcuts-settings-page"))
           .ShortcutsSettingsPage,
+      };
+    case "recovery":
+      return {
+        Component: (
+          await import("@/features/vault-recovery/vault-recovery-page")
+        ).VaultRecoveryPage,
       };
     case "rule-changes":
       return {
@@ -107,6 +131,24 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/privacy-router/privacy-router-page")
         ).PrivacyRouterPage,
+      };
+    case "enterprise":
+      return {
+        Component: (
+          await import("@/features/enterprise/enterprise-settings-page")
+        ).EnterpriseSettingsPage,
+      };
+    case "modules":
+      return {
+        Component: (
+          await import("@/features/core-modules/core-modules-settings-page")
+        ).CoreModulesSettingsPage,
+      };
+    case "knowledge-vaults":
+      return {
+        Component: (
+          await import("@/features/local-vaults/local-vaults-settings-page")
+        ).LocalVaultsSettingsPage,
       };
     case "labs":
       return {

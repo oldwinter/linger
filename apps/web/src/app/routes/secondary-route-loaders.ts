@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ComponentType } from "react";
 
+import { createCoreModuleRouteComponent } from "@/features/core-modules/route";
 import { createExperimentalRouteComponent } from "@/features/labs/route";
 
 import {
@@ -12,6 +13,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 export type SecondaryRouteKey =
   | "shared-room-history"
   | "shared-wiki-garden"
+  | "remote-relay"
   | "oauth-complete"
   | "connect-computer"
   | "catch-up"
@@ -37,7 +39,8 @@ export type SecondaryRouteKey =
   | "studio"
   | "moments"
   | "ideas"
-  | "goals";
+  | "goals"
+  | "evolution-atlas";
 
 export async function loadSecondaryRoute(
   key: SecondaryRouteKey,
@@ -55,6 +58,11 @@ export async function loadSecondaryRoute(
           await import("@/features/wiki-garden-share/shared-wiki-garden-page")
         ).SharedWikiGardenPage,
       };
+    case "remote-relay":
+      return {
+        Component: (await import("@/features/remote-relay/remote-connect-page"))
+          .RemoteConnectPage,
+      };
     case "oauth-complete":
       return {
         Component: (await import("@/features/apps/oauth-complete-page"))
@@ -68,7 +76,10 @@ export async function loadSecondaryRoute(
       };
     case "catch-up":
       return {
-        Component: (await import("@/features/rooms/catch-up-page")).CatchUpPage,
+        Component: createCoreModuleRouteComponent("room-deck", async () => ({
+          Component: (await import("@/features/rooms/catch-up-page"))
+            .CatchUpPage,
+        })),
       };
     case "step-out":
       return {
@@ -105,8 +116,13 @@ export async function loadSecondaryRoute(
       };
     case "work-items":
       return {
-        Component: (await import("@/features/work-items/work-items-page"))
-          .WorkItemsPage,
+        Component: createCoreModuleRouteComponent(
+          "work-dashboard",
+          async () => ({
+            Component: (await import("@/features/work-items/work-items-page"))
+              .WorkItemsPage,
+          }),
+        ),
       };
     case "work-item-pair":
       return {
@@ -135,13 +151,17 @@ export async function loadSecondaryRoute(
       };
     case "who-is-awake":
       return {
-        Component: (await import("@/features/rooms/who-is-awake-page"))
-          .WhoIsAwakePage,
+        Component: createCoreModuleRouteComponent("room-deck", async () => ({
+          Component: (await import("@/features/rooms/who-is-awake-page"))
+            .WhoIsAwakePage,
+        })),
       };
     case "surprise-room":
       return {
-        Component: (await import("@/features/rooms/surprise-room-page"))
-          .SurpriseRoomPage,
+        Component: createCoreModuleRouteComponent("room-deck", async () => ({
+          Component: (await import("@/features/rooms/surprise-room-page"))
+            .SurpriseRoomPage,
+        })),
       };
     case "agent-can-do":
       return {
@@ -150,13 +170,23 @@ export async function loadSecondaryRoute(
       };
     case "connected-apps":
       return {
-        Component: (await import("@/features/apps/connected-apps-page"))
-          .ConnectedAppsPage,
+        Component: createCoreModuleRouteComponent(
+          "external-connectors",
+          async () => ({
+            Component: (await import("@/features/apps/connected-apps-page"))
+              .ConnectedAppsPage,
+          }),
+        ),
       };
     case "routines":
       return {
-        Component: (await import("@/features/routines/routines-page"))
-          .RoutinesPage,
+        Component: createCoreModuleRouteComponent(
+          "routines-proactive",
+          async () => ({
+            Component: (await import("@/features/routines/routines-page"))
+              .RoutinesPage,
+          }),
+        ),
       };
     case "briefing":
       return {
@@ -181,18 +211,39 @@ export async function loadSecondaryRoute(
       };
     case "moments":
       return {
-        Component: (await import("@/features/personal-pulse/moments-page"))
-          .MomentsPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-pulse",
+          async () => ({
+            Component: (await import("@/features/personal-pulse/moments-page"))
+              .MomentsPage,
+          }),
+        ),
       };
     case "ideas":
       return {
-        Component: (await import("@/features/personal-pulse/ideas-page"))
-          .IdeasPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-pulse",
+          async () => ({
+            Component: (await import("@/features/personal-pulse/ideas-page"))
+              .IdeasPage,
+          }),
+        ),
       };
     case "goals":
       return {
-        Component: (await import("@/features/personal-pulse/goals-page"))
-          .GoalsPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-pulse",
+          async () => ({
+            Component: (await import("@/features/personal-pulse/goals-page"))
+              .GoalsPage,
+          }),
+        ),
+      };
+    case "evolution-atlas":
+      return {
+        Component: (
+          await import("@/features/evolution-atlas/evolution-atlas-page")
+        ).EvolutionAtlasPage,
       };
   }
 }

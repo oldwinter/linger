@@ -11,6 +11,7 @@ import {
   Cancel01Icon,
   CpuIcon,
   Delete02Icon,
+  Download01Icon,
   ServerStack01Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -70,6 +71,11 @@ import {
 } from "./use-agent-model-selection";
 const EditAgentRuntimeDialog = lazy(async () => ({
   default: (await import("./edit-agent-runtime-dialog")).EditAgentRuntimeDialog,
+}));
+const SingleAgentExportDialog = lazy(async () => ({
+  default: (
+    await import("@/features/agents/package/agent-package-export-dialog")
+  ).SingleAgentExportDialog,
 }));
 
 /** A Human's profile. Agents open their Agent Info panel tab instead. */
@@ -147,9 +153,11 @@ function AgentProfileDialogGroup({
   canEditAvatar,
   deleteAgent,
   deleteOpen,
+  exportOpen,
   profileOpen,
   runtimeOpen,
   setDeleteOpen,
+  setExportOpen,
   setProfileOpen,
   setRuntimeOpen,
   tenantId,
@@ -167,9 +175,11 @@ function AgentProfileDialogGroup({
     mutate: () => void;
   };
   deleteOpen: boolean;
+  exportOpen: boolean;
   profileOpen: false | "profile" | "instructions";
   runtimeOpen: false | AgentRuntimeField;
   setDeleteOpen: (open: boolean) => void;
+  setExportOpen: (open: boolean) => void;
   setProfileOpen: (open: false | "profile" | "instructions") => void;
   setRuntimeOpen: (open: false | AgentRuntimeField) => void;
   tenantId: string;
@@ -186,40 +196,53 @@ function AgentProfileDialogGroup({
   };
 }) {
   const t = useT();
+  const displayName = actorDisplayName(actor, t);
   return (
-    <AgentProfileDialogs
-      actor={actor}
-      client={client}
-      agentName={actorDisplayName(actor, t)}
-      busy={(agentAvailability?.active_task_count ?? 0) > 0}
-      canEditAvatar={canEditAvatar}
-      canEditName={false}
-      canEditProfile={canEditAgent}
-      deleteError={deleteAgent.error?.message}
-      deleteOpen={deleteOpen}
-      deletePending={deleteAgent.isPending}
-      instructions={agentRegistration?.instructions ?? ""}
-      onCloseDelete={() => setDeleteOpen(false)}
-      onCloseProfile={() => {
-        setProfileOpen(false);
-        updateAgent.reset();
-      }}
-      onCloseRuntime={() => {
-        setRuntimeOpen(false);
-        updateAgent.reset();
-      }}
-      onDelete={() => deleteAgent.mutate()}
-      onSaveProfile={(input) => updateAgent.mutate(input)}
-      onSaveRuntime={(input) => updateAgent.mutate(input)}
-      profileError={updateAgent.error?.message}
-      profileOpen={profileOpen}
-      profilePending={updateAgent.isPending}
-      registration={agentRegistration}
-      runtimeError={updateAgent.error?.message}
-      runtimeOpen={runtimeOpen}
-      runtimePending={updateAgent.isPending}
-      tenantId={tenantId}
-    />
+    <>
+      <AgentProfileDialogs
+        actor={actor}
+        client={client}
+        agentName={displayName}
+        busy={(agentAvailability?.active_task_count ?? 0) > 0}
+        canEditAvatar={canEditAvatar}
+        canEditName={false}
+        canEditProfile={canEditAgent}
+        deleteError={deleteAgent.error?.message}
+        deleteOpen={deleteOpen}
+        deletePending={deleteAgent.isPending}
+        instructions={agentRegistration?.instructions ?? ""}
+        onCloseDelete={() => setDeleteOpen(false)}
+        onCloseProfile={() => {
+          setProfileOpen(false);
+          updateAgent.reset();
+        }}
+        onCloseRuntime={() => {
+          setRuntimeOpen(false);
+          updateAgent.reset();
+        }}
+        onDelete={() => deleteAgent.mutate()}
+        onSaveProfile={(input) => updateAgent.mutate(input)}
+        onSaveRuntime={(input) => updateAgent.mutate(input)}
+        profileError={updateAgent.error?.message}
+        profileOpen={profileOpen}
+        profilePending={updateAgent.isPending}
+        registration={agentRegistration}
+        runtimeError={updateAgent.error?.message}
+        runtimeOpen={runtimeOpen}
+        runtimePending={updateAgent.isPending}
+        tenantId={tenantId}
+      />
+      {exportOpen ? (
+        <Suspense fallback={null}>
+          <SingleAgentExportDialog
+            agentId={actor.id}
+            agentName={displayName}
+            onClose={() => setExportOpen(false)}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
+    </>
   );
 }
 
@@ -254,6 +277,7 @@ export function AgentProfileContent({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [runtimeDialogOpen, setRuntimeDialogOpen] = useState<
     false | AgentRuntimeField
   >(false);
@@ -296,6 +320,7 @@ export function AgentProfileContent({
     canEditAvatar,
     canEditName,
     canEditRuntime,
+    canExportAgent,
   } = resolveAgentProfilePermissions(agentRegistration, currentActorId);
   const agentBusy = (agentAvailability?.active_task_count ?? 0) > 0;
   const editRuntime = (field: AgentRuntimeField = "runtime") => {
@@ -359,10 +384,12 @@ export function AgentProfileContent({
         />
       }
       detailsActions={
-        canDeleteAgent ? (
+        canExportAgent || canDeleteAgent ? (
           <PanelAgentInfoActions
             canDelete={canDeleteAgent}
+            canExport={canExportAgent}
             onDelete={() => setDeleteDialogOpen(true)}
+            onExport={() => setExportDialogOpen(true)}
           />
         ) : undefined
       }
@@ -376,9 +403,11 @@ export function AgentProfileContent({
           canEditAvatar={canEditAvatar}
           deleteAgent={deleteAgent}
           deleteOpen={deleteDialogOpen}
+          exportOpen={exportDialogOpen}
           profileOpen={profileDialogOpen}
           runtimeOpen={runtimeDialogOpen}
           setDeleteOpen={setDeleteDialogOpen}
+          setExportOpen={setExportDialogOpen}
           setProfileOpen={setProfileDialogOpen}
           setRuntimeOpen={setRuntimeDialogOpen}
           tenantId={tenantId}
@@ -585,6 +614,7 @@ function resolveAgentProfilePermissions(
       canEditAvatar: false,
       canEditName: false,
       canEditRuntime: false,
+      canExportAgent: false,
     };
   }
   return {
@@ -595,6 +625,7 @@ function resolveAgentProfilePermissions(
     // Another Me may be renamed; its description and instructions stay fixed.
     canEditName: true,
     canEditRuntime: true,
+    canExportAgent: true,
   };
 }
 
@@ -791,19 +822,34 @@ function PanelAgentInfoDetails({
 
 function PanelAgentInfoActions({
   canDelete,
+  canExport,
   onDelete,
+  onExport,
 }: {
   canDelete: boolean;
+  canExport: boolean;
   onDelete: () => void;
+  onExport: () => void;
 }) {
   const t = useT();
-  if (!canDelete) return null;
+  if (!canExport && !canDelete) return null;
   return (
     <PanelFooterActions label={t(agentInfoMessages.agentActions)}>
-      <PanelFooterAction danger data-voice-risk="never" onClick={onDelete}>
-        <Icon icon={Delete02Icon} size={14} />
-        {t(roomDialogMessages.removeAgent)}
-      </PanelFooterAction>
+      {canExport ? (
+        <PanelFooterAction data-voice-risk="never" onClick={onExport}>
+          <Icon icon={Download01Icon} size={14} />
+          {t(agentInfoMessages.exportAgent)}
+        </PanelFooterAction>
+      ) : null}
+      {canExport && canDelete ? (
+        <span aria-hidden="true" className="h-3.5 w-px bg-foreground/10" />
+      ) : null}
+      {canDelete ? (
+        <PanelFooterAction danger data-voice-risk="never" onClick={onDelete}>
+          <Icon icon={Delete02Icon} size={14} />
+          {t(roomDialogMessages.removeAgent)}
+        </PanelFooterAction>
+      ) : null}
     </PanelFooterActions>
   );
 }

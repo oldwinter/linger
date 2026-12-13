@@ -9,6 +9,19 @@ export interface PackedTarZst {
   readonly signed?: "developer-id" | "authenticode" | "none";
 }
 
+export declare const SOLID_ZSTD_COMPRESSION_LEVEL: number;
+export declare const SOLID_ZSTD_WINDOW_LOG: number;
+
+export interface ZstdCompressOptions {
+  readonly level?: number;
+  readonly windowLog?: number;
+  readonly workers?: number;
+}
+
+export declare function buildZstdCompressParams(
+  options?: ZstdCompressOptions,
+): ReadonlyArray<Record<number, number>>;
+
 export declare function sha256File(filePath: string): Promise<string>;
 
 export declare function packDeterministicTarZst(
@@ -16,6 +29,7 @@ export declare function packDeterministicTarZst(
   outDir: string,
   bundleId: string,
   suffix?: string,
+  options?: ZstdCompressOptions,
 ): Promise<PackedTarZst>;
 
 export declare function packageWebBundle(options: {

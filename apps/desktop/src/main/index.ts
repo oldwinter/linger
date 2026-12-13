@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +23,13 @@ import { lingerHome } from "@linger/local-installation/home";
 import { isValidSemver } from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
+import { createWindowAgentPackages } from "./agent-packages.js";
+import {
+  bootstrapDesktopAirgapColdBoot,
+  createAirgapGuardedFetches,
+  createDesktopAirgapControllers,
+  createWebSessionCookieReader,
+} from "./airgap-bootstrap.js";
 import { AppMenuModule } from "./app-menu.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
@@ -46,6 +53,7 @@ import {
 } from "./config.js";
 import type * as DeferredUpgradeModule from "./deferred-background-upgrade.js";
 import {
+  buildStagedRuntimeEnv,
   createCanSurviveShellRestart,
   createDeferredSeedGuard,
   createDesktopDeferredUpgradeCoordinator,
@@ -55,6 +63,7 @@ import {
   reloadDaemonBinaryForRelease,
   reloadDaemonBinaryWithRuntime,
   resolveStartupDaemonContext,
+  type StagedRuntimeEnvRefs,
 } from "./deferred-upgrade-wiring.js";
 import { DesktopIpcModule } from "./desktop-ipc.js";
 import { readDevLocalmodelsOverride } from "./dev-localmodels.js";
@@ -86,7 +95,8 @@ import { offlineMessages } from "../shell/offline.messages.js";
 import { buildV2HealthProbes } from "./v2-runtime-helpers.js";
 import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
-import { LocalModelsStorage } from "./local-models-storage.js";
+import { storageHosts } from "./vault-mirror-storage.js";
+import * as localVaultsWiring from "./local-vaults-wiring.js";
 import {
   LocalServerModule,
   signInWithLocalIdentity,
@@ -107,6 +117,7 @@ import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
+import { createDesktopOptionalPacks } from "./optional-packs/index.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
@@ -114,6 +125,7 @@ import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { SetupWindowModule } from "./setup-window.js";
+import * as lx from "./onboarding-lx/wire.js";
 import { loginShellEnvironment, withLoginShell } from "./shell-env.js";
 import { applyShellTheme } from "./shell-theme.js";
 import { markStartMenuShortcut } from "./start-menu-shortcut.js";
@@ -123,11 +135,9 @@ import {
   screenCaptureRegistrationOptions,
   SystemPermissions,
 } from "./system-permissions.js";
-import { createProxiedFetch } from "./system-proxy.js";
 import { TrayModule } from "./tray.js";
 import { updateNotice } from "./tray-menu.js";
 import { observeDesktop } from "./network-activity.js";
-import { createUpdateTransportFetch } from "./update-fetch.js";
 import type {
   BundleModuleId,
   LocalReleaseDescriptor,
@@ -137,6 +147,7 @@ import {
   UpdaterModule,
   updateInstallFor,
 } from "./updater.js";
+import { applyDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
 import { leaveInstallDir } from "./working-directory.js";
@@ -168,9 +179,7 @@ if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
   app.quit();
 } else {
   const lifecycle = new AppLifecycle({ quit: () => app.quit() });
-  app.on("second-instance", (_event, argv) => {
-    lifecycle.handleSecondInstance(argv);
-  });
+  localVaultsWiring.initEarlyDeepLinks(app, lifecycle, process.argv);
   app.on("activate", () => {
     lifecycle.handleActivate();
   });
@@ -180,6 +189,7 @@ if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
 
 async function main(lifecycle: AppLifecycle): Promise<void> {
   if (lifecycle.shouldAbortStart()) return;
+  applyDesktopAboutPanelOptions(app, VERSION);
   if (process.platform === "darwin" && process.env.LINGER_NO_FOCUS === "1") {
     app.dock?.hide();
   }
@@ -264,6 +274,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
 
   // The default LINGER_HOME of the installer.
   const home = lingerHome();
+  bootstrapDesktopAirgapColdBoot(home, process.env, config.get().airgap, app);
   let devLocalmodels: ReturnType<typeof readDevLocalmodelsOverride>;
   try {
     devLocalmodels = readDevLocalmodelsOverride(process.env, home);
@@ -283,37 +294,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       module_dir: devLocalmodels.moduleDirectory,
       home,
     });
-  // The cookie header of the window's session for a server.
-  const webSessionCookie = async (
-    serverUrl: string,
-  ): Promise<string | undefined> => {
-    const cookies = await session.defaultSession.cookies.get({
-      url: serverUrl,
-    });
-    return cookies.length > 0
-      ? cookies.map((c) => `${c.name}=${c.value}`).join("; ")
-      : undefined;
-  };
+  const webSessionCookie = createWebSessionCookieReader(session.defaultSession);
   const loginShell = resolveLoginShell(log);
-  const outboundFetch = createProxiedFetch({
-    env: process.env,
-    loginShellEnv: loginShell,
-    defaultFetch: (input, init) => net.fetch(input, init),
-    createProxySession: () =>
-      session.fromPartition("linger-outbound-proxy", { cache: false }),
-    onResolved: ({ source, ms }) =>
-      log.info("desktop.outbound_proxy", { source, ms }),
-    onError: (error) =>
-      log.warn("desktop.outbound_proxy_failed", { error: String(error) }),
-  });
-  // BundleUpdater performs hop-by-hop redirect validation and must not use
-  // Electron's net.fetch with redirect:"manual" (which rejects/cancels 3xx).
-  // Keep Node updateFetch proxy resolution and redirect guards on each hop.
-  const bundleUpdateFetch = createUpdateTransportFetch({
-    env: process.env,
-    loginShellEnv: loginShell,
-    resolveProxy: (url) => session.defaultSession.resolveProxy(url),
-  });
+  const { outboundFetch, bundleUpdateFetch } = createAirgapGuardedFetches(
+    loginShell,
+    log,
+    {
+      netFetch: (input, init) => net.fetch(input, init),
+      fromPartition: (part, opts) => session.fromPartition(part, opts),
+      resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    },
+  );
   const shellDaemonPath = daemonExecutable();
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
   const bundleStoreRef: { current?: BundleStoreModule } = {};
@@ -348,8 +339,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       .catch(() => undefined);
     return release?.appVersion ?? shellVersion;
   };
+  const effectiveRuntimeRefs: StagedRuntimeEnvRefs = {
+    computerToolsDir: computerToolsDirectory(),
+  };
   const localServer = new LocalServerModule({
     home,
+    fetch: outboundFetch,
     daemonDirectory,
     daemonExecutable: activeDaemonExecutable,
     effectiveAppVersion: activeAppVersion,
@@ -390,6 +385,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     ...createDetachedWorkCallbacks({
       getDaemon: () => daemonRef.current,
       getDeferredUpgrade: () => deferredUpgradeRef.current,
+      getStagedRuntimeEnv: () => buildStagedRuntimeEnv(effectiveRuntimeRefs),
     }),
   });
   // Start resolving the active local home in parallel with module construction
@@ -441,6 +437,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     ...(process.platform === "win32" && process.arch === "x64"
       ? {
           directInstall: {
+            fetch: outboundFetch,
             downloadDirectory: path.join(userData, "driver-updates"),
             detectGpuName: detectWindowsNvidiaGpuName,
             verifyAuthenticode: verifyWindowsAuthenticode,
@@ -454,11 +451,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }
       : {}),
   });
-  const effectiveComputerToolsDirRef = { current: computerToolsDirectory() };
-  const effectiveToolsNodePathRef: { current?: string } = {};
   const piPrewarmer = new BundledPiPrewarmer({
-    computerToolsDir: () => effectiveComputerToolsDirRef.current,
-    toolsNodePath: () => effectiveToolsNodePathRef.current,
+    computerToolsDir: () => effectiveRuntimeRefs.computerToolsDir,
+    toolsNodePath: () => effectiveRuntimeRefs.toolsNodePath,
     log,
   });
   const macPermissions =
@@ -488,6 +483,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     onClosedWithoutApp: () => app.quit(),
     ...(macPermissions ? { permissions: macPermissions } : {}),
   });
+  const onboardingLx = lx.create(here, VERSION, activeDaemonExecutable);
   const language = new LanguageModule({
     systemLanguages: () => app.getPreferredSystemLanguages(),
   });
@@ -511,9 +507,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   const effectiveShellDaemonPath = stagedRuntime.daemonPath;
   const effectiveComputerToolsDir = stagedRuntime.computerToolsDir;
-  const effectiveShellTeamhubCliDirectory = stagedRuntime.teamhubCliDir;
   effectiveShellDaemonPathRef.current = effectiveShellDaemonPath;
-  effectiveComputerToolsDirRef.current = effectiveComputerToolsDir;
+  effectiveRuntimeRefs.computerToolsDir = effectiveComputerToolsDir;
+  effectiveRuntimeRefs.windowsRuntimeDir = stagedRuntime.windowsRuntimeDir;
 
   const updater = new UpdaterModule({
     version: VERSION,
@@ -529,9 +525,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     canSurviveShellRestart: createCanSurviveShellRestart({
       platform: process.platform,
       shellVersion,
-      installBundleRoots: stagedRuntime.installBundleRoots,
-      effectiveComputerToolsDir,
-      effectiveTeamhubCliDir: effectiveShellTeamhubCliDirectory,
+      stagedRuntime,
       getDaemon: () => daemonRef.current,
       getBundleStore: () => bundleStoreRef.current,
     }),
@@ -556,12 +550,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       });
       notice.show();
     },
-    restart: async (opts) => {
-      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart });
-    },
-    quit: async () => {
-      lifecycle.requestUpdateQuit();
-    },
+    restart: async (opts) =>
+      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart }),
+    prepareQuit: (opts) =>
+      opts.reset
+        ? lifecycle.cancelPreparedUpdateQuit()
+        : lifecycle.prepareUpdateQuit({ detachDaemon: !opts.cleanRestart }),
+    quit: async (opts) =>
+      lifecycle.requestUpdateQuit({ detachDaemon: !opts?.cleanRestart }),
     enterUpdateDrain: (reason) => {
       daemon.enterUpdateDrain(reason);
     },
@@ -640,7 +636,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       execPath: process.execPath,
       log,
     });
-  effectiveToolsNodePathRef.current = initialDaemon.toolsNodePath;
+  effectiveRuntimeRefs.toolsNodePath = initialDaemon.toolsNodePath;
+  const optionalPacks = createDesktopOptionalPacks(
+    app.isPackaged,
+    outboundFetch,
+  );
   const daemon = new ComputerDaemonModule({
     // On macOS packaged builds, the detached Go daemon hosts the signed
     // embedded `cua-driver` process directly from staged `computer-tools`
@@ -651,7 +651,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       initialDaemon.daemonPath,
       path.join(userData, "logs", "computer-daemon.log"),
     ),
-    detachedSocket: process.platform !== "win32",
+    detachedSocket: true,
     expectedDaemonExecutable: initialDaemon.daemonPath,
     expectedAppVersion: initialDaemon.appVersion || shellVersion,
     credentials,
@@ -666,6 +666,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       initialDaemon.appVersion || shellVersion,
       effectiveComputerToolsDir,
       initialCliNodePath,
+      stagedRuntime.windowsRuntimeDir,
     ),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     ...(devLocalmodels ? { devLocalmodels } : {}),
@@ -904,12 +905,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       if (changed.includes("backend")) {
         reloadDaemonBinaryWithRuntime({
           daemon,
-          daemonPath: effectiveShellDaemonPath,
-          teamhubCliDirectory: effectiveShellTeamhubCliDirectory,
-          toolsDir: effectiveComputerToolsDir,
-          ...(stagedRuntime.stagedNodePath
-            ? { stagedNodePath: stagedRuntime.stagedNodePath }
-            : {}),
+          stagedRuntime,
           storeHome: bundleStore.home,
           userData,
           appVersion: shellVersion,
@@ -1110,6 +1106,31 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             }),
         })
       : undefined;
+  const fetchWithSession = (url: string, signal?: AbortSignal) =>
+    (windows.webContents()?.session ?? session.defaultSession).fetch(url, {
+      credentials: "include",
+      signal,
+    });
+  const { airgapController, coreModulesController } =
+    createDesktopAirgapControllers({
+      homeDir: home,
+      env: process.env,
+      resolveSessionCookie: webSessionCookie,
+      dialogApi: dialog,
+      getTranslator: () => translator(config.get().language ?? "en"),
+      onStopHostDriver: () => void daemon.stopHostDriver(),
+    });
+  const localVaultsHost = localVaultsWiring.createDesktopLocalVaultsHost({
+    electron: { app, dialog, shell },
+    daemonDirectory,
+    daemonExecutable: activeDaemonExecutable,
+    resolveEnv: () => inspectEnv(loginShell),
+    config,
+    userData,
+    home,
+    lifecycle,
+    log,
+  });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1147,10 +1168,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     localServer,
     mobileCompanion,
     tailscaleMesh,
+    airgapController,
+    coreModulesController,
     bundleUpdater,
     releaseOrchestrator,
     diagnostics,
     setup,
+    onboardingLx,
     new QuickNoteModule({
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
@@ -1197,34 +1221,28 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       mobileCompanion,
       tailscaleMesh,
       pinnedCards,
-      localModelsStorage: new LocalModelsStorage({
-        resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
-        openPath: (directoryPath) => shell.openPath(directoryPath),
-        openWithXdg,
-        showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
-      }),
+      optionalPacks: optionalPacks.manager,
+      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
       artifactFiles: new ArtifactFiles({
         cacheRoot: path.join(userData, "artifact-files"),
         downloadsDir: app.getPath("downloads"),
         resolveServerUrl: () => config.get().serverUrl,
-        fetchFile: (url, signal) =>
-          (windows.webContents()?.session ?? session.defaultSession).fetch(
-            url,
-            { credentials: "include", signal },
-          ),
+        fetchFile: fetchWithSession,
         openPath: (filePath) => shell.openPath(filePath),
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
+      agentPackages: createWindowAgentPackages(
+        app.getPath("downloads"),
+        dialog,
+        (targetPath) => shell.showItemInFolder(targetPath),
+        () => windows.window(),
+      ),
       artifactFolders: new ArtifactFolders({
         cacheRoot: path.join(userData, "artifact-folders"),
         downloadsDir: app.getPath("downloads"),
         resolveServerUrl: () => config.get().serverUrl,
-        fetchArchive: (url, signal) =>
-          (windows.webContents()?.session ?? session.defaultSession).fetch(
-            url,
-            { credentials: "include", signal },
-          ),
+        fetchArchive: fetchWithSession,
         openPath: (directoryPath) => shell.openPath(directoryPath),
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
@@ -1238,35 +1256,22 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         fetch: observeDesktop(bundleUpdateFetch, "update"),
         log,
       }),
-      aboutHost: {
-        userDataDir: userData,
-        logsDir: path.join(userData, "logs"),
-        updatesDir: path.join(userData, "updates"),
-        localHomeDir: () => localServer.home,
+      aboutHost: localVaultsWiring.createDesktopAboutHost({
+        userData,
         isPackaged: app.isPackaged,
-        revealPath: async (targetPath) => {
-          mkdirSync(targetPath, { recursive: true });
-          if (process.platform === "linux") {
-            await openWithXdg(targetPath);
-            return;
-          }
-          const err = await shell.openPath(targetPath);
-          if (err) throw new Error(err);
-        },
-        openExternal: (url) =>
-          process.platform === "linux"
-            ? openWithXdg(url)
-            : shell.openExternal(url),
+        localHomeDir: () => localServer.home,
+        openWithXdg,
+        shell,
         restartApp: async () =>
           lifecycle.requestRestart({ detachDaemon: false }),
-      },
+      }),
+      localVaultsHost,
       imessage: imessage !== undefined,
     }),
   ];
   const host = new ModuleHost(modules, { config, log, bus });
 
-  // Closing the main window hides to the tray when available; quitting is
-  // triggered explicitly from Setup/main close handlers or the tray menu.
+  // Closing the main window hides to tray; explicit quit tears down services.
   app.on("window-all-closed", () => {});
   const relaunchArgs = (): string[] =>
     process.argv.slice(1).filter((arg) => arg !== "--background");
@@ -1348,14 +1353,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         });
       });
     },
-    ...(process.platform !== "win32"
-      ? {
-          detachDaemonForUpdate: async () =>
-            lifecycle.shouldDetachDaemonOnUpdate()
-              ? daemon.detachForUpdate()
-              : daemon.prepareHostRestartTermination(),
-        }
-      : {}),
+    detachDaemonForUpdate: async () =>
+      lifecycle.shouldDetachDaemonOnUpdate()
+        ? daemon.detachForUpdate()
+        : daemon.prepareHostRestartTermination(),
     // Stop local models through the live Go Computer Daemon in parallel with
     // `prepareShutdown` and `stopTasksBeforeQuit` before `ModuleHost.stop()`
     // terminates the Daemon, falling back to stateless CLI or `--stop` if
@@ -1408,6 +1409,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   try {
     await host.start();
     if (lifecycle.shouldAbortStart()) return;
+    localVaultsHost.markDaemonReady?.();
     // Uptime since process start, to see where launch time goes.
     log.info("desktop.started", {
       version: VERSION,
@@ -1581,6 +1583,7 @@ async function daemonEnv(
   appVersion?: string,
   toolsDirOverride?: string,
   cliNodePath?: string,
+  windowsRuntimeDir?: string,
 ): Promise<Record<string, string>> {
   const login = await loginShell;
   const env: Record<string, string> = {};
@@ -1590,21 +1593,21 @@ async function daemonEnv(
     if (value === undefined || /^(ELECTRON_|LINGER_)/i.test(name)) continue;
     env[name] = value;
   }
+  env.LINGER_HOME = lingerHome(process.env);
   for (const name of Object.values(RUNTIME_PATHS)) {
     const value = process.env[name];
     if (value) env[name] = value;
   }
   env.LINGER_CLI_NODE_PATH = cliNodePath || process.execPath;
-  if (appVersion && isValidSemver(appVersion)) {
+  if (appVersion && isValidSemver(appVersion))
     env.LINGER_APP_VERSION = appVersion;
-  }
   const kitFeedUrl = process.env.LINGER_LOCALMODELS_KIT_FEED_URL?.trim();
-  if (kitFeedUrl) {
-    env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
-  }
+  if (kitFeedUrl) env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
   if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
   const toolsDir = toolsDirOverride ?? computerToolsDirectory();
   if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;
+  if (windowsRuntimeDir && existsSync(windowsRuntimeDir))
+    env.LINGER_WINDOWS_RUNTIME_DIR = windowsRuntimeDir;
   return env;
 }
 

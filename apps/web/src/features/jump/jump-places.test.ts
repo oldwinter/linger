@@ -106,8 +106,10 @@ describe("jump places", () => {
       "Connectors",
       "Messages",
       "Settings",
+      "Data & Migration",
       "Computers",
       "Models",
+      "Local Mirror & Recovery",
     ]);
     expect(places.some((place) => place.title === "A thread")).toBe(false);
     expect(places.find((place) => place.title === "Tasks")?.path).toBe(

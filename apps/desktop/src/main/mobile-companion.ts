@@ -18,6 +18,10 @@ import { localizePage } from "../i18n/page.js";
 import messagesHtml from "../shell/messages.html";
 import mobileCompanionHtml from "../shell/mobile-companion.html";
 import { mobileCompanionMessages } from "../shell/mobile-companion.messages.js";
+import {
+  attachAirgapSessionGuard,
+  isDesktopAirgapEnabled,
+} from "./airgap-guard.js";
 import type { LanguageModule } from "./language.js";
 import {
   MOBILE_COMPANION_IPC,
@@ -169,7 +173,10 @@ export class MobileCompanionModule implements Module {
   #cleanupWindowTheme: (() => void) | undefined;
   #started = false;
   #pendingShow = false;
+  #temporaryEnabled = false;
   #stopping = false;
+  #airgapSuspended = false;
+  #moduleSuspended = false;
   #stopAbort = new AbortController();
   #reconciling = false;
   #reconcileChain: Promise<void> = Promise.resolve();
@@ -184,6 +191,10 @@ export class MobileCompanionModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#airgapSuspended = isDesktopAirgapEnabled();
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
+    );
     this.#stopAbort = new AbortController();
     this.#hostId = ensureHostId(this.#companionDir);
 
@@ -296,6 +307,7 @@ export class MobileCompanionModule implements Module {
     this.#stopping = true;
     this.#started = false;
     this.#pendingShow = false;
+    this.#temporaryEnabled = false;
     this.#stopAbort.abort();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#clearPairingTimer();
@@ -405,6 +417,46 @@ export class MobileCompanionModule implements Module {
     return this.state();
   }
 
+  /**
+   * Thin on-demand pairing seam for unified onboarding: activates or releases
+   * the local companion gateway strictly in memory without writing `enabled` to
+   * config.json so an unpaired close, timeout, or crash never leaves a listener.
+   */
+  async setTemporaryPairingEnabled(
+    enabled: boolean,
+  ): Promise<MobileCompanionState> {
+    if (this.#stopping || !this.#started) return this.state();
+    const prevEffective = this.#effectivelyEnabled();
+    this.#temporaryEnabled = enabled;
+    const nextEffective = this.#effectivelyEnabled();
+    if (
+      nextEffective !== prevEffective ||
+      (enabled && !this.#gateway?.running())
+    ) {
+      void this.#reconcileGateway();
+      await this.#waitForReconcileOrStop();
+    }
+    if (!this.#stopping) this.#pushState();
+    return this.state();
+  }
+
+  /**
+   * Smoothly promotes a live temporary pairing channel into persistent enabled
+   * config after a phone pairs, without restarting the active gateway.
+   */
+  persistEnabledWithoutRestart(): MobileCompanionState {
+    if (this.#stopping || !this.#started) return this.state();
+    const current = this.#config();
+    this.#temporaryEnabled = false;
+    if (!current.enabled) {
+      this.#ctx?.config.update({
+        mobileCompanion: { ...current, enabled: true },
+      });
+    }
+    this.#pushState();
+    return this.state();
+  }
+
   state(): MobileCompanionState {
     const cfg = this.#config();
     const addresses = this.#discoverAddresses();
@@ -500,6 +552,9 @@ export class MobileCompanionModule implements Module {
           tls: command.patch.tls ?? current.tls,
           ...(customHost ? { customHost } : {}),
         };
+        if (command.patch.enabled !== undefined) {
+          this.#temporaryEnabled = false;
+        }
         this.#ctx?.config.update({ mobileCompanion: next });
         void this.#reconcileGateway();
         await this.#waitForReconcileOrStop();
@@ -512,7 +567,7 @@ export class MobileCompanionModule implements Module {
       case "pairing.open": {
         if (
           this.#reconciling &&
-          this.#config().enabled &&
+          this.#effectivelyEnabled() &&
           !this.#gateway?.running()
         ) {
           await this.#waitForReconcileOrStop();
@@ -592,7 +647,7 @@ export class MobileCompanionModule implements Module {
     if (this.#stopping) return;
     await this.#refreshLocalEndpoints();
     if (this.#stopping) return;
-    if (!this.#config().enabled) return;
+    if (!this.#effectivelyEnabled()) return;
     await this.#startGateway();
     if (!this.#stopping) {
       this.#pushState();
@@ -637,10 +692,37 @@ export class MobileCompanionModule implements Module {
     }
   }
 
+  #effectivelyEnabled(): boolean {
+    return (
+      (this.#config().enabled || this.#temporaryEnabled) &&
+      !this.#airgapSuspended &&
+      !this.#moduleSuspended
+    );
+  }
+
+  setAirgapSuspended(suspended: boolean): Promise<void> {
+    if (this.#airgapSuspended === suspended) return Promise.resolve();
+    this.#airgapSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#pushState();
+    });
+  }
+
+  setModuleSuspended(suspended: boolean): Promise<void> {
+    if (this.#moduleSuspended === suspended) return Promise.resolve();
+    this.#moduleSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#pushState();
+    });
+  }
+
+  isRunning(): boolean {
+    return this.#gateway !== undefined;
+  }
+
   #reconcileGateway(): Promise<void> {
     return this.#enqueueReconcile(async () => {
-      const cfg = this.#config();
-      if (!cfg.enabled) {
+      if (!this.#effectivelyEnabled()) {
         this.#pairing?.closePairingWindow();
         await this.#stopGateway();
         this.#lastError = undefined;
@@ -1102,7 +1184,7 @@ export class MobileCompanionModule implements Module {
   }
 
   #session(): Session {
-    return session.fromPartition(PARTITION);
+    return attachAirgapSessionGuard(session.fromPartition(PARTITION));
   }
 
   #serve(request: Request): Response {

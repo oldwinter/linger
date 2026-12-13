@@ -34,8 +34,11 @@ export const jumpMessages = defineMessages("jump", {
   placeMessagesDetail: "Chats",
   placeSettingsTitle: "Settings",
   placeSettingsDetail: "Account & preferences",
+  placeDataMigrationTitle: "Data & Migration",
   placeComputersTitle: "Computers",
   placeModelsTitle: "Models",
+  placeRecoveryTitle: "Local Mirror & Recovery",
+  placeRecoveryDetail: "Readable files & Time Machine snapshots",
   placeAnotherMeDetail: "Your other self",
   placeRoomDetail: "Room",
 });

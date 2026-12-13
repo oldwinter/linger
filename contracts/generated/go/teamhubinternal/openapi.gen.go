@@ -370,6 +370,7 @@ func (e AgentRuntimeEstimatedContextBreakdownMethod) Valid() bool {
 
 // Defines values for AgentRuntimeExecutionFailureCode.
 const (
+	AgentRuntimeExecutionFailureCodeAirgapCloudModelBlocked  AgentRuntimeExecutionFailureCode = "airgap_cloud_model_blocked"
 	AgentRuntimeExecutionFailureCodeAuthenticationRequired   AgentRuntimeExecutionFailureCode = "authentication_required"
 	AgentRuntimeExecutionFailureCodeByokAuthenticationFailed AgentRuntimeExecutionFailureCode = "byok_authentication_failed"
 	AgentRuntimeExecutionFailureCodeCleanupUnconfirmed       AgentRuntimeExecutionFailureCode = "cleanup_unconfirmed"
@@ -397,6 +398,8 @@ const (
 // Valid indicates whether the value is a known member of the AgentRuntimeExecutionFailureCode enum.
 func (e AgentRuntimeExecutionFailureCode) Valid() bool {
 	switch e {
+	case AgentRuntimeExecutionFailureCodeAirgapCloudModelBlocked:
+		return true
 	case AgentRuntimeExecutionFailureCodeAuthenticationRequired:
 		return true
 	case AgentRuntimeExecutionFailureCodeByokAuthenticationFailed:
@@ -919,9 +922,10 @@ func (e FinishAgentLocalRunRequestTerminalType) Valid() bool {
 
 // Defines values for HelperKnowledgeSourceKind.
 const (
-	HelperKnowledgeSourceKindDocument HelperKnowledgeSourceKind = "document"
-	HelperKnowledgeSourceKindNote     HelperKnowledgeSourceKind = "note"
-	HelperKnowledgeSourceKindWikiPage HelperKnowledgeSourceKind = "wiki_page"
+	HelperKnowledgeSourceKindDocument   HelperKnowledgeSourceKind = "document"
+	HelperKnowledgeSourceKindLocalVault HelperKnowledgeSourceKind = "local_vault"
+	HelperKnowledgeSourceKindNote       HelperKnowledgeSourceKind = "note"
+	HelperKnowledgeSourceKindWikiPage   HelperKnowledgeSourceKind = "wiki_page"
 )
 
 // Valid indicates whether the value is a known member of the HelperKnowledgeSourceKind enum.
@@ -929,9 +933,29 @@ func (e HelperKnowledgeSourceKind) Valid() bool {
 	switch e {
 	case HelperKnowledgeSourceKindDocument:
 		return true
+	case HelperKnowledgeSourceKindLocalVault:
+		return true
 	case HelperKnowledgeSourceKindNote:
 		return true
 	case HelperKnowledgeSourceKindWikiPage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperLocalVaultAccessMode.
+const (
+	HelperLocalVaultAccessModeAppendInbox HelperLocalVaultAccessMode = "append_inbox"
+	HelperLocalVaultAccessModeReadOnly    HelperLocalVaultAccessMode = "read_only"
+)
+
+// Valid indicates whether the value is a known member of the HelperLocalVaultAccessMode enum.
+func (e HelperLocalVaultAccessMode) Valid() bool {
+	switch e {
+	case HelperLocalVaultAccessModeAppendInbox:
+		return true
+	case HelperLocalVaultAccessModeReadOnly:
 		return true
 	default:
 		return false
@@ -1784,6 +1808,27 @@ func (e LocalModelRecommendationReason) Valid() bool {
 	case LocalModelRecommendationReasonPrefixCache:
 		return true
 	case LocalModelRecommendationReasonSmallerFootprint:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalModelStandbyPolicy.
+const (
+	LocalModelStandbyPolicyFallbackRoute   LocalModelStandbyPolicy = "fallback_route"
+	LocalModelStandbyPolicySkipWhenStandby LocalModelStandbyPolicy = "skip_when_standby"
+	LocalModelStandbyPolicyWakeOnDemand    LocalModelStandbyPolicy = "wake_on_demand"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelStandbyPolicy enum.
+func (e LocalModelStandbyPolicy) Valid() bool {
+	switch e {
+	case LocalModelStandbyPolicyFallbackRoute:
+		return true
+	case LocalModelStandbyPolicySkipWhenStandby:
+		return true
+	case LocalModelStandbyPolicyWakeOnDemand:
 		return true
 	default:
 		return false
@@ -3716,7 +3761,14 @@ type AgentIdentityKnowledgeSource struct {
 	Excerpt    *string `json:"excerpt,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id              Id                        `json:"id"`
+	Id Id `json:"id"`
+
+	// LocalComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LocalComputerId *Id     `json:"local_computer_id,omitempty"`
+	LocalVaultId    *string `json:"local_vault_id,omitempty"`
+
+	// LocalVaultMeta Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub.
+	LocalVaultMeta  *HelperLocalVaultMeta     `json:"local_vault_meta,omitempty"`
 	ProvenanceLabel *string                   `json:"provenance_label,omitempty"`
 	SourceKind      HelperKnowledgeSourceKind `json:"source_kind"`
 	Title           string                    `json:"title"`
@@ -4043,7 +4095,7 @@ type AgentRuntimeEstimatedContextBreakdown struct {
 // AgentRuntimeEstimatedContextBreakdownMethod defines model for AgentRuntimeEstimatedContextBreakdown.Method.
 type AgentRuntimeEstimatedContextBreakdownMethod string
 
-// AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
+// AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 type AgentRuntimeExecutionFailure struct {
 	Code AgentRuntimeExecutionFailureCode `json:"code"`
 
@@ -4869,7 +4921,7 @@ type FinishAgentLocalRunRequestTerminalType string
 
 // FinishAgentLocalRunRequest_Terminal defines model for FinishAgentLocalRunRequest.Terminal.
 type FinishAgentLocalRunRequest_Terminal struct {
-	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
+	// Failure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 	Failure              *AgentRuntimeExecutionFailure          `json:"failure,omitempty"`
 	Type                 FinishAgentLocalRunRequestTerminalType `json:"type"`
 	AdditionalProperties map[string]interface{}                 `json:"-"`
@@ -4889,6 +4941,19 @@ type GetAgentRuntimeSessionResult struct {
 
 // HelperKnowledgeSourceKind defines model for HelperKnowledgeSourceKind.
 type HelperKnowledgeSourceKind string
+
+// HelperLocalVaultAccessMode defines model for HelperLocalVaultAccessMode.
+type HelperLocalVaultAccessMode string
+
+// HelperLocalVaultMeta Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub.
+type HelperLocalVaultMeta struct {
+	AccessMode      *HelperLocalVaultAccessMode `json:"access_mode,omitempty"`
+	IndexedAt       *string                     `json:"indexed_at,omitempty"`
+	IsObsidianVault *bool                       `json:"is_obsidian_vault,omitempty"`
+	NoteCount       *int                        `json:"note_count,omitempty"`
+	VaultName       *string                     `json:"vault_name,omitempty"`
+	WritableSubpath *string                     `json:"writable_subpath,omitempty"`
+}
 
 // HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
 type HelperPurpose string
@@ -5579,6 +5644,9 @@ type LocalModelQuantMethod string
 // LocalModelRecommendationReason One structured reason explaining a row's fit and strengths on this host.
 type LocalModelRecommendationReason string
 
+// LocalModelStandbyPolicy Policy governing background model calls when the target local model is unloaded on standby.
+type LocalModelStandbyPolicy string
+
 // LocalModelState absent: not on disk. idle: on disk, holding no memory. loading reserves its memory before it finishes; loaded is registered with the local gateway and Pi.
 type LocalModelState string
 
@@ -5681,15 +5749,21 @@ type LocalModelsSnapshot struct {
 	// Debug Present only when localmodels debug mode (tiny or simulate) is active on the Computer. config_path is shown only to the Computer owner.
 	Debug *LocalModelsDebugInfo `json:"debug,omitempty"`
 
+	// ForegroundQuietMs Optional quiet window in milliseconds after foreground activity before background inference may resume on constrained local hardware.
+	ForegroundQuietMs *int64 `json:"foreground_quiet_ms,omitempty"`
+
 	// Host Hardware and software of the Computer as localmodels reports it.
 	Host   *LocalModelHost `json:"host,omitempty"`
 	Models []LocalModel    `json:"models"`
 
 	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ObservedAt  Timestamp                     `json:"observed_at"`
-	Pools       []LocalModelPool              `json:"pools"`
-	Reason      *LocalModelsUnavailableReason `json:"reason,omitempty"`
-	ToolVersion *string                       `json:"tool_version,omitempty"`
+	ObservedAt Timestamp                     `json:"observed_at"`
+	Pools      []LocalModelPool              `json:"pools"`
+	Reason     *LocalModelsUnavailableReason `json:"reason,omitempty"`
+
+	// StandbyPolicy Policy governing background model calls when the target local model is unloaded on standby.
+	StandbyPolicy *LocalModelStandbyPolicy `json:"standby_policy,omitempty"`
+	ToolVersion   *string                  `json:"tool_version,omitempty"`
 }
 
 // LocalModelsUnavailableCode Why a Computer reports no model library. TOOL_NOT_INSTALLED: its Computer config names no localmodels tool. TOOL_FAILED: the tool did not answer library status.

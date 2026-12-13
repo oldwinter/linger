@@ -3,7 +3,12 @@ import {
   AiBrain01Icon,
   AiChipIcon,
   BeakerIcon,
+  BookOpen01Icon,
   BubbleChatIcon,
+  Building03Icon,
+  Clock01Icon,
+  CloudIcon,
+  DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
   KeyboardIcon,
@@ -14,6 +19,7 @@ import {
   SparklesIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
+import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import { useQuery } from "@tanstack/react-query";
 import {
   Suspense,
@@ -31,6 +37,17 @@ import {
   useSecondaryNavigationWidth,
   useSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
+import { useCoreModuleEnabled } from "@/features/core-modules";
+import {
+  canViewEnterpriseConsole,
+  enterpriseStatusQueryOptions,
+} from "@/features/enterprise/enterprise-discovery";
+import { useWorkspaceMode } from "@/features/onboarding-lx/context";
+import {
+  SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS,
+  SimpleSettingsEssentialsNav,
+  SimpleSettingsReturnBar,
+} from "@/features/onboarding-lx/simple-settings-guard";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -39,6 +56,8 @@ import { cn } from "@/lib/cn";
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
 import { settingsMessages } from "./settings.messages";
+import { tenantLocalHealthSummaryQueryOptions } from "@/features/local-models/health-checkup/checkup-queries";
+import { getAmbientStatusDotTone } from "@/features/local-models/health-checkup/checkup-rules";
 
 type NavScrollFade = "none" | "left" | "right" | "both";
 
@@ -63,12 +82,16 @@ function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
 
 const ROUTES_WITH_OWN_MAIN = new Set([
   "general",
+  "data",
+  "companion",
   "computers",
   "phones",
   "channels",
   "models",
   "voice",
   "services",
+  "recovery",
+  "modules",
   "labs",
 ]);
 
@@ -166,157 +189,242 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
+  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
+    enabled: companionMeshEnabled,
+    retry: false,
+  });
+  const localHealthSummary = useQuery({
+    ...tenantLocalHealthSummaryQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+  });
+
+  const mode = useWorkspaceMode();
+  const isSimpleMode = Boolean(mode?.simple);
+  const [expertSettingsExpanded, setExpertSettingsExpanded] = useState(false);
+  const onNonEssentialSegment =
+    sectionSegment !== undefined &&
+    !SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(sectionSegment);
+  const showCompactSimpleNav =
+    isSimpleMode && !expertSettingsExpanded && !onNonEssentialSegment;
+
+  const enterpriseStatus = useQuery({
+    ...enterpriseStatusQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
     retry: false,
   });
 
   const phoneCount = phones.data?.items.length;
+  const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
+  const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-      <aside
-        aria-label={t(settingsMessages.navigation)}
-        className={cn(
-          "flex shrink-0 flex-row items-center gap-2 border-b border-border bg-app-surface px-3 py-2 md:min-h-0 md:w-(--sidebar-width) md:flex-col md:items-stretch md:gap-0 md:border-r md:border-b-0 md:py-4",
-          sidebarCollapsed && "md:hidden",
-        )}
-        ref={navigationWidth.styleRef}
-        style={navigationWidth.style}
-      >
-        <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:px-2 md:pt-0.5 md:pb-3.5">
-          <p className="whitespace-nowrap text-sm font-medium text-foreground md:text-lg">
-            {t(settingsMessages.title)}
-          </p>
-        </div>
-        <nav
-          aria-label={t(settingsMessages.sections)}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <SimpleSettingsReturnBar tenantId={tenantId} />
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <aside
+          aria-label={t(settingsMessages.navigation)}
           className={cn(
-            "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-3.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:scroll-pb-6 md:pb-4",
-            NAV_SCROLL_FADE_CLASS[navScrollFade],
+            "flex shrink-0 flex-row items-center gap-2 border-b border-border bg-app-surface px-3 py-2 md:min-h-0 md:w-(--sidebar-width) md:flex-col md:items-stretch md:gap-0 md:border-r md:border-b-0 md:py-4",
+            sidebarCollapsed && "md:hidden",
           )}
-          data-scroll-fade={navScrollFade}
-          onScroll={syncNavScrollFade}
-          ref={navRef}
+          ref={navigationWidth.styleRef}
+          style={navigationWidth.style}
         >
-          <div className="contents md:flex md:flex-col md:gap-0.5">
-            <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-              {t(settingsMessages.groupAccountWorkspace)}
-            </div>
-            <SettingsLink
-              icon={<Icon icon={UserIcon} size={14} />}
-              label={t(settingsMessages.general)}
-              to="general"
-            />
-            <SettingsLink
-              icon={<Icon icon={Idea01Icon} size={14} />}
-              label={t(settingsMessages.myRules)}
-              to="my-rules"
-            />
-            <SettingsLink
-              icon={<Icon icon={SparklesIcon} size={14} />}
-              label={t(settingsMessages.skills)}
-              to="skills"
-            />
-            <SettingsLink
-              icon={<Icon icon={KeyboardIcon} size={14} />}
-              label={t(settingsMessages.shortcuts)}
-              to="shortcuts"
-            />
+          <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:px-2 md:pt-0.5 md:pb-3.5">
+            <p className="whitespace-nowrap text-sm font-medium text-foreground md:text-lg">
+              {t(settingsMessages.title)}
+            </p>
           </div>
-
-          <div className="contents md:flex md:flex-col md:gap-0.5">
-            <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-              {t(settingsMessages.groupDevices)}
-            </div>
-            <SettingsLink
-              icon={<Icon icon={LaptopIcon} size={14} />}
-              label={t(settingsMessages.computers)}
-              to="computers"
-            />
-            <SettingsLink
-              count={phoneCount}
-              icon={<Icon icon={SmartPhone01Icon} size={14} />}
-              label={t(settingsMessages.phones)}
-              to="phones"
-            />
-            <SettingsLink
-              icon={<Icon icon={BubbleChatIcon} size={14} />}
-              label={t(settingsMessages.channels)}
-              to="channels"
-            />
-            <SettingsLink
-              icon={<Icon icon={Activity01Icon} size={14} />}
-              label={t(settingsMessages.system)}
-              to="system"
-            />
-          </div>
-
-          <div className="contents md:flex md:flex-col md:gap-0.5">
-            <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-              {t(settingsMessages.groupAiAndVoice)}
-            </div>
-            <SettingsLink
-              icon={<Icon icon={AiChipIcon} size={14} />}
-              label={t(settingsMessages.models)}
-              to="models"
-            />
-            <SettingsLink
-              icon={<Icon icon={AiBrain01Icon} size={14} />}
-              label={t(settingsMessages.systemModels)}
-              to="system-models"
-            />
-            <SettingsLink
-              icon={<Icon icon={Mic01Icon} size={14} />}
-              label={t(settingsMessages.voice)}
-              to="voice"
-            />
-            <SettingsLink
-              icon={<Icon icon={Shield01Icon} size={14} />}
-              label={t(settingsMessages.privacyRouter)}
-              to="privacy-router"
-            />
-          </div>
-
-          <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
-            <SettingsLink
-              icon={<Icon icon={BeakerIcon} size={14} />}
-              label={t(settingsMessages.labs)}
-              to="labs"
-            />
-            <SettingsLink
-              icon={<Icon icon={InformationCircleIcon} size={14} />}
-              label={t(settingsMessages.about)}
-              to="about"
-            />
-          </div>
-        </nav>
-      </aside>
-      {!sidebarCollapsed ? (
-        <div className="relative hidden w-0 shrink-0 md:block">
-          <div
-            {...navigationWidth.handleProps}
-            aria-label={t(settingsMessages.resizeNavigation)}
+          <nav
+            aria-label={t(settingsMessages.sections)}
             className={cn(
-              navigationWidth.handleProps.className,
-              "hidden md:block",
+              "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-3.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:scroll-pb-6 md:pb-4",
+              NAV_SCROLL_FADE_CLASS[navScrollFade],
             )}
-          />
-        </div>
-      ) : null}
-      {/* Positioned so absolute descendants (screen-reader text) clip here instead of
-          stretching the window and letting the whole app scroll. */}
-      <ViewportTag className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
-        <Suspense
-          fallback={
-            <SettingsSectionLoading
-              computers={pathname.endsWith("/settings/computers")}
+            data-scroll-fade={navScrollFade}
+            onScroll={syncNavScrollFade}
+            ref={navRef}
+          >
+            {showCompactSimpleNav ? (
+              <SimpleSettingsEssentialsNav
+                expanded={false}
+                onToggleExpanded={() => setExpertSettingsExpanded(true)}
+                phoneCount={phoneCount}
+              />
+            ) : (
+              <>
+                {isSimpleMode ? (
+                  <SimpleSettingsEssentialsNav
+                    expanded
+                    onToggleExpanded={() => setExpertSettingsExpanded(false)}
+                    phoneCount={phoneCount}
+                  />
+                ) : null}
+                <div className="contents md:flex md:flex-col md:gap-0.5">
+                  <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                    {t(settingsMessages.groupAccountWorkspace)}
+                  </div>
+                  <SettingsLink
+                    icon={<Icon icon={UserIcon} size={14} />}
+                    label={t(settingsMessages.general)}
+                    to="general"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Idea01Icon} size={14} />}
+                    label={t(settingsMessages.myRules)}
+                    to="my-rules"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={SparklesIcon} size={14} />}
+                    label={t(settingsMessages.skills)}
+                    to="skills"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={KeyboardIcon} size={14} />}
+                    label={t(settingsMessages.shortcuts)}
+                    to="shortcuts"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={DatabaseSync01Icon} size={14} />}
+                    label={t(settingsMessages.dataMigration)}
+                    to="data"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Clock01Icon} size={14} />}
+                    label={t(settingsMessages.recovery)}
+                    to="recovery"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Layers01Icon} size={14} />}
+                    label={t(settingsMessages.modules)}
+                    to="modules"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={CloudIcon} size={14} />}
+                    label={t(settingsMessages.companion)}
+                    to="companion"
+                  />
+                </div>
+
+                <div className="contents md:flex md:flex-col md:gap-0.5">
+                  <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                    {t(settingsMessages.groupDevices)}
+                  </div>
+                  <SettingsLink
+                    icon={<Icon icon={LaptopIcon} size={14} />}
+                    label={t(settingsMessages.computers)}
+                    to="computers"
+                  />
+                  <SettingsLink
+                    count={phoneCount}
+                    icon={<Icon icon={SmartPhone01Icon} size={14} />}
+                    label={t(settingsMessages.phones)}
+                    to="phones"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={BubbleChatIcon} size={14} />}
+                    label={t(settingsMessages.channels)}
+                    to="channels"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Activity01Icon} size={14} />}
+                    label={t(settingsMessages.system)}
+                    to="system"
+                  />
+                </div>
+
+                <div className="contents md:flex md:flex-col md:gap-0.5">
+                  <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                    {t(settingsMessages.groupAiAndVoice)}
+                  </div>
+                  <SettingsLink
+                    icon={<Icon icon={AiChipIcon} size={14} />}
+                    label={t(settingsMessages.models)}
+                    statusDot={modelsStatusDot}
+                    to="models"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={AiBrain01Icon} size={14} />}
+                    label={t(settingsMessages.systemModels)}
+                    to="system-models"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Mic01Icon} size={14} />}
+                    label={t(settingsMessages.voice)}
+                    to="voice"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Shield01Icon} size={14} />}
+                    label={t(settingsMessages.privacyRouter)}
+                    to="privacy-router"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={BookOpen01Icon} size={14} />}
+                    label={t(settingsMessages.knowledgeVaults)}
+                    to="knowledge-vaults"
+                  />
+                </div>
+
+                {showEnterpriseNav ? (
+                  <div
+                    className="contents md:flex md:flex-col md:gap-0.5"
+                    data-settings-enterprise-group="true"
+                  >
+                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                      {t(settingsMessages.groupEnterprise)}
+                    </div>
+                    <SettingsLink
+                      icon={<Icon icon={Building03Icon} size={14} />}
+                      label={t(settingsMessages.enterprise)}
+                      to="enterprise"
+                    />
+                  </div>
+                ) : null}
+
+                <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
+                  <SettingsLink
+                    icon={<Icon icon={BeakerIcon} size={14} />}
+                    label={t(settingsMessages.labs)}
+                    to="labs"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={InformationCircleIcon} size={14} />}
+                    label={t(settingsMessages.about)}
+                    to="about"
+                  />
+                </div>
+              </>
+            )}
+          </nav>
+        </aside>
+        {!sidebarCollapsed ? (
+          <div className="relative hidden w-0 shrink-0 md:block">
+            <div
+              {...navigationWidth.handleProps}
+              aria-label={t(settingsMessages.resizeNavigation)}
+              className={cn(
+                navigationWidth.handleProps.className,
+                "hidden md:block",
+              )}
             />
-          }
-        >
-          <Outlet />
-        </Suspense>
-      </ViewportTag>
+          </div>
+        ) : null}
+        {/* Positioned so absolute descendants (screen-reader text) clip here instead of
+          stretching the window and letting the whole app scroll. */}
+        <ViewportTag className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
+          <Suspense
+            fallback={
+              <SettingsSectionLoading
+                computers={pathname.endsWith("/settings/computers")}
+              />
+            }
+          >
+            <Outlet />
+          </Suspense>
+        </ViewportTag>
+      </div>
     </div>
   );
 }
@@ -346,11 +454,13 @@ function SettingsLink({
   count,
   icon,
   label,
+  statusDot,
   to,
 }: {
   count?: number;
   icon: ReactNode;
   label: string;
+  statusDot?: "danger" | "warning";
   to: string;
 }) {
   return (
@@ -373,6 +483,16 @@ function SettingsLink({
     >
       {icon}
       <span className="truncate">{label}</span>
+      {statusDot ? (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "ml-auto size-1.5 shrink-0 rounded-full",
+            statusDot === "danger" ? "bg-telemetry-bad" : "bg-telemetry-warn",
+          )}
+          data-settings-status-dot={statusDot}
+        />
+      ) : null}
       {count !== undefined && count > 0 ? (
         <span
           aria-hidden="true"

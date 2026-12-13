@@ -25,6 +25,7 @@ export type { AgentComputerIdentity };
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
+import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { settingsMessages } from "@/features/settings/settings.messages";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
@@ -140,6 +141,7 @@ export type SearchCommandAction =
   | "cycle-theme"
   | "new-room"
   | "open-action-center"
+  | "toggle-airgap"
   | "toggle-sidebar";
 
 export interface SearchCommand {
@@ -365,6 +367,31 @@ export function buildSearchPlaces(
       path: `/t/${encodedTenant}/settings/about`,
       title: t(settingsMessages.about),
     },
+    {
+      detail: t(settingsMessages.about),
+      id: "evolution-atlas",
+      keywords: [
+        "evolution",
+        "atlas",
+        "evolution atlas",
+        "changelog",
+        "whats new",
+        "what's new",
+        "features",
+        "roadmap",
+        "history",
+        "milestones",
+        "fork",
+        "\u8fdb\u5316\u5730\u56fe",
+        "\u8fdb\u5316\u661f\u56fe",
+        "\u66f4\u65b0\u5730\u56fe",
+        "\u65b0\u7279\u6027",
+        "\u6f14\u8fdb",
+        "\u7248\u672c\u5386\u7a0b",
+      ],
+      path: `/t/${encodedTenant}/evolution`,
+      title: t(m.placeEvolutionAtlasTitle),
+    },
   ];
   const quickNavigationExtras: JumpPlace[] = [
     {
@@ -482,12 +509,20 @@ export function buildSearchPlaces(
   ];
 }
 
+export interface SearchCommandOptions {
+  readonly airgapAvailable?: boolean;
+  readonly airgapEnabled?: boolean;
+}
+
 /** Executable command-palette actions matched during search. */
 export function buildSearchCommands(
   tenantId: string,
   t: Translate = translate,
+  options?: SearchCommandOptions,
 ): SearchCommand[] {
   const encodedTenant = encodeURIComponent(tenantId);
+  const airgapAvailable = options?.airgapAvailable ?? true;
+  const airgapEnabled = options?.airgapEnabled ?? false;
   return [
     {
       action: "new-room",
@@ -619,6 +654,54 @@ export function buildSearchCommands(
         "\u5207\u6362\u5916\u89c2",
       ],
       title: t(m.actionToggleAppearance),
+    },
+    ...(airgapAvailable
+      ? [
+          {
+            action: "toggle-airgap" as const,
+            detail: t(
+              airgapEnabled
+                ? airgapCapsuleMessages.commandToggleOffDetail
+                : airgapCapsuleMessages.commandToggleOnDetail,
+            ),
+            id: "toggle-airgap",
+            keywords: [
+              "airgap",
+              "air-gap",
+              "airgapped",
+              "airplane",
+              "flight",
+              "offline",
+              "local",
+              "lock",
+              "privacy",
+              "\u98de\u884c\u6a21\u5f0f",
+              "\u7eaf\u672c\u5730",
+              "\u79bb\u7ebf",
+              "\u65ad\u7f51",
+            ],
+            title: t(airgapCapsuleMessages.commandToggleTitle),
+          },
+        ]
+      : []),
+    {
+      detail: `${t(settingsMessages.title)} · ${t(settingsMessages.modules)}`,
+      id: "core-modules",
+      keywords: [
+        "modules",
+        "core modules",
+        "plugins",
+        "features",
+        "capabilities",
+        "disable",
+        "enable",
+        "\u6a21\u5757",
+        "\u6838\u5fc3\u6a21\u5757",
+        "\u80fd\u529b\u6a21\u5757",
+        "\u63d2\u4ef6",
+      ],
+      path: `/t/${encodedTenant}/settings/modules`,
+      title: t(settingsMessages.modules),
     },
   ];
 }

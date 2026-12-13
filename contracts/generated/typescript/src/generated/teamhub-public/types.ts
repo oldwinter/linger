@@ -1612,6 +1612,87 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /** List mounted Obsidian Vaults and local Markdown folders on an owned Local Computer. */
+    get: operations["listLocalComputerLocalVaults"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Execute a live FTS5 test search across locally mounted Obsidian Vaults on an owned Local Computer. */
+    post: operations["searchLocalComputerLocalVaults"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/reindex": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Trigger an incremental or full FTS5 reindex for one or all mounted vaults on an owned Local Computer. */
+    post: operations["reindexLocalComputerLocalVaults"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        vaultId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update the access mode (read_only or controlled append_inbox subpath) for one mounted local vault. */
+    patch: operations["updateLocalComputerLocalVaultAccess"];
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry": {
     parameters: {
       query?: never;
@@ -1650,6 +1731,145 @@ export interface paths {
     options?: never;
     head?: never;
     patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-health/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read lightweight tenant-wide local model health summaries across owned Local Computers. */
+    get: operations["getTenantLocalHealthSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read full local model health overview, latest report, tuning snapshots, verification state, and policy for one Local Computer. */
+    get: operations["getLocalHealthOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an on-demand local deterministic model health checkup on an owned Local Computer. */
+    post: operations["runLocalHealthCheckup"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/apply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Apply selected local health tuning findings atomically with a rollback snapshot and post-tuning verification window. */
+    post: operations["applyLocalHealthTuning"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Roll back a previously applied local health tuning snapshot with manual drift protection. */
+    post: operations["rollbackLocalHealthTuning"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Snooze, dismiss, or mark viewed a local model health report or finding. */
+    post: operations["dismissLocalHealthFinding"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update local model health checkup cadence, verification window, and future auto-apply policy on one Local Computer. */
+    patch: operations["updateLocalHealthPolicy"];
     trace?: never;
   };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/perf-rollup": {
@@ -4447,6 +4667,42 @@ export interface paths {
     put?: never;
     /** Clear this account's records, opt into search confirmation or decide a single pending request. */
     post: operations["controlLocalNetworkActivity"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local/airgap": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read local Air-Gapped Mode state, blocked count, and honest enforcement boundary from a loopback-only TeamHub. */
+    get: operations["getLocalAirgapStatus"];
+    /** Atomically enable or disable local Air-Gapped Mode without restarting services. */
+    put: operations["setLocalAirgapStatus"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local/runtime-modules": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read which Core Modules have paused local TeamHub background execution. */
+    get: operations["getLocalRuntimeModules"];
+    /** Update which Core Modules pause local TeamHub background scheduling without deleting user data. */
+    put: operations["setLocalRuntimeModules"];
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -7288,10 +7544,32 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip package.
-     * @description Builds a declarative .linger-agent.zip archive containing manifest.json, SOUL.md, optional curated MEMORY.md, bound Skill files, schedules.json (all schedules forced enabled=false), and non-secret HTTP/SSE MCP server descriptors (stripping all local stdio MCPs, secrets, webhooks, OAuth tokens, and import notes). Runs a strict secret scanner across every file before emitting any archive bytes; if any secret is detected, returns 422 with blocked=true and sanitized location findings without producing an archive.
+     * Export a Sponsor-owned Agent as a Schema v2.0 secret-scanned .linger-agent.zip or encrypted backup.
+     * @description Builds a declarative Schema v2.0 .linger-agent.zip archive containing manifest.json, SOUL.md, optional custom avatar image, full curated working memory (MEMORY.md, summary, monthly journals, retired ledger), bound Skill packages (including allowed static binary assets and binding configs), routines.json (all routines forced enabled=false), look_around.json (forced enabled=false), non-secret MCP server descriptors (preserving allowed_tools plus stdio/local HTTP templates while stripping all secrets), and integrations_checklist.json. Runs a strict secret scanner across every text file before emitting any bytes; if secrets are detected and redact_secrets is false, returns 422 with blocked=true and sanitized redacted_snippet findings. Supports redact_secrets=true for in-memory redaction and optional Argon2id + AES-256-GCM passphrase encryption.
      */
     post: operations["exportTenantAgentPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agent-packages/export-bundle": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export multiple Sponsor-owned Agents (including Another Me) and optional workspace modules as a v2.0 migration bundle.
+     * @description Builds a Schema v2.0 linger-agent-bundle migration archive containing bundle.json, each selected Agent under agents/<slug>/, tenant-shared non-secret MCP declarations, and optional workspace/personal_profile.json (L1 Personal Profile & User Memory), workspace/my_rules.json (My Rules), and workspace/account_settings.json (non-secret account profile, voice settings, system model routes, privacy router policy/glossary, and optional client_preferences). Never exports passwords, API keys, OAuth tokens, or device private keys. Supports redact_secrets=true and optional Argon2id + AES-256-GCM passphrase encryption.
+     */
+    post: operations["exportTenantAgentBundle"];
     delete?: never;
     options?: never;
     head?: never;
@@ -7310,8 +7588,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Preview or import a declarative .linger-agent.zip package as a General Agent.
-     * @description Safely validates a .linger-agent.zip upload against zip-slip, symlinks, zip bombs, unknown schema versions, secret-bearing fields, and embedded credentials. When dry_run=true, returns a structured import plan (comes, stripped, warnings, required_connectors). When confirmed (dry_run=false), creates the General Agent with schedules disabled by default and optional runtime overrides.
+     * Preview or import a v1.0/v1.1/v2.0 single-Agent archive, v2.0 migration bundle, or encrypted backup.
+     * @description Automatically detects plaintext single-Agent archives (v1.0/v1.1/v2.0), v2.0 multi-Agent migration bundles, and Argon2id + AES-256-GCM encrypted backups. Validates zip-slip, symlinks, zip bombs, binary asset magic bytes, schema version, secret-bearing fields, and embedded credentials. When dry_run=true, returns smart target runtime mapping, candidate computers, per-Agent conflict detection, workspace module preview, and projected Post-import Checklist. When dry_run=false, creates/merges/overwrites Agents (merging Another Me without duplication), opens Direct Rooms, restores memory/skills/MCPs/disabled Routines/disabled Look Around, restores selected workspace modules, and returns the Post-import Checklist.
      */
     post: operations["importTenantAgentPackage"];
     delete?: never;
@@ -7332,8 +7610,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Run one stateless, zero-permission sandbox trial turn against a .linger-agent.zip package.
-     * @description Validates and secret-scans a v1.0 or v1.1 .linger-agent.zip archive in memory, enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
+     * Run one stateless, zero-permission sandbox trial turn against a plaintext single-Agent package.
+     * @description Validates and secret-scans a plaintext v1.0, v1.1, or v2.0 single-Agent .linger-agent.zip archive in memory (strictly rejecting encrypted backups and multi-Agent bundles), enforces a hard server-side cap of 3 user turns (returning 400 TRIAL_TURN_LIMIT_REACHED when exceeded), isolates SOUL.md inside a sandbox prompt boundary, and invokes loopback inference with X-oMLX-Cache-Store: off, max_tokens <= 512, zero database persistence, zero tools, zero MCP servers, and zero personal memory or knowledge access.
      */
     post: operations["previewChatTenantAgentPackage"];
     delete?: never;
@@ -8239,6 +8517,548 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/vault-mirror/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read local Agent Vault Mirror health, external edit counts, and recovery storage metrics. */
+    get: operations["getVaultMirrorStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update Vault Mirror auto-sync debounce and Local Recovery retention caps. */
+    patch: operations["updateVaultMirrorSettings"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/sync": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an immediate incremental local mirror projection without overwriting external edits. */
+    post: operations["syncVaultMirror"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/tree": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect mirrored Markdown/YAML files and external-edit or conflict state. */
+    get: operations["getVaultMirrorTree"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/file": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read authoritative content, local disk content, and unified line diff for one mirrored file. */
+    get: operations["getVaultMirrorFile"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/apply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Explicitly apply verified local disk edits back to authoritative TeamHub state after capturing a pre_mirror_apply snapshot. */
+    post: operations["applyVaultMirrorEdits"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/discard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Discard unapplied external edits on local disk and overwrite them with authoritative state. */
+    post: operations["discardVaultMirrorEdits"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Download a strictly redacted ZIP archive of the readable Agent Vault Mirror. */
+    get: operations["downloadVaultMirrorArchive"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List Local Recovery time-machine snapshots newest first with cursor pagination. */
+    get: operations["listRecoverySnapshots"];
+    put?: never;
+    /** Capture a manual Local Recovery snapshot with an optional note. */
+    post: operations["createRecoverySnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect metadata and captured asset entries of one Local Recovery snapshot. */
+    get: operations["getRecoverySnapshot"];
+    put?: never;
+    post?: never;
+    /** Delete one recovery snapshot and garbage-collect unreferenced content blobs. */
+    delete: operations["deleteRecoverySnapshot"];
+    options?: never;
+    head?: never;
+    /** Update a snapshot note or pin/unpin it from retention pruning. */
+    patch: operations["updateRecoverySnapshot"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/diff": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Compute unified line-level diffs comparing a recovery snapshot against live authority or another snapshot. */
+    get: operations["diffRecoverySnapshot"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Perform a reversible one-click rollback to a snapshot after automatically creating a mandatory pre_rollback safety snapshot. */
+    post: operations["restoreRecoverySnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read the signed-in Human's LingerX Companion configuration, E2EE vault state, sync cursor, Relay status, entitlement, and hosted Public Gardens. */
+    get: operations["getCompanionStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/config": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update Companion Cloud endpoint, mode, sync/relay toggles, Air-Gapped hard-block flag, or self-hosted entitlement public key. */
+    patch: operations["updateCompanionConfig"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/auth": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Register or sign into the configured Companion Cloud server and seal the returned session credential locally with AAD. */
+    post: operations["authenticateCompanionCloud"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/recovery-phrase": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Generate a 24-word BIP-39 recovery phrase and initialize the two-layer E2EE vault envelope, or unlock an existing vault from a 24-word phrase. */
+    post: operations["initializeCompanionRecoveryPhrase"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/sync": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an incremental E2EE sync pass with mandatory secret scanning, 256 KiB chunk deduplication, CAS commit, and lossless conflict materialization. */
+    post: operations["triggerCompanionSync"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/conflicts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List lossless sync conflict copies created by concurrent multi-device edits. */
+    get: operations["listCompanionSyncConflicts"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/conflicts/{conflictId}/resolve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        conflictId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Resolve one lossless sync conflict by keeping local, remote, or merged content. */
+    post: operations["resolveCompanionSyncConflict"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/snapshots": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List Cloud Time Machine snapshots and local pre-rollback protection snapshots. */
+    get: operations["listCompanionSnapshots"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        snapshotId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Roll back to a Cloud Time Machine or local snapshot after automatically creating a local pre_rollback protection snapshot. */
+    post: operations["rollbackCompanionSnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List hosted Public Garden deployments for the signed-in Human. */
+    get: operations["listCompanionGardens"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens/publish": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Build a fail-closed, secret-scanned, strict-CSP zero-CDN static Public Garden and either return it locally (free) or publish to Companion Cloud. */
+    post: operations["publishCompanionGarden"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens/{slug}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Unpublish a hosted Public Garden from Companion Cloud. */
+    delete: operations["unpublishCompanionGarden"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Bind or verify a custom domain for a hosted Public Garden. */
+    post: operations["bindCompanionGardenCustomDomain"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/relay": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read Companion Relay node configuration, connectivity, LAN/Tailscale addresses, and optionally refresh /v1/relay/info from Companion Cloud. */
+    get: operations["getCompanionRelayStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/entitlement": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Evaluate the signed-in Human's offline Ed25519 LGRENT1 entitlement state (or refresh it from Companion Cloud). */
+    get: operations["getCompanionEntitlement"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/companion/entitlement/redeem": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Redeem a Companion license voucher code via Companion Cloud or install an offline Ed25519 LGRENT1 token directly. */
+    post: operations["redeemCompanionEntitlementCode"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/channels": {
     parameters: {
       query?: never;
@@ -8333,10 +9153,486 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/enterprise/sso/providers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List enabled SSO providers for the enterprise login screen.
+     * @description Unauthenticated discovery endpoint used by login screens to display configured enterprise OIDC/SAML/LDAP sign-in options. Returns an empty provider list with enterprise_mode=false on personal installations.
+     */
+    get: operations["listPublicEnterpriseSSOProviders"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/enterprise/sso/{providerSlug}/start": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Initiate an enterprise OIDC PKCE sign-in flow. */
+    post: operations["startEnterpriseSSOLogin"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/enterprise/sso/{providerSlug}/callback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    /** Complete an enterprise OIDC callback and establish a TeamHub session. */
+    get: operations["completeEnterpriseSSOCallback"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read enterprise mode status, organization identity, seat usage, and effective license decision. */
+    get: operations["getEnterpriseStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/organization": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update enterprise organization display name, slug, or deployment fingerprint. */
+    patch: operations["updateEnterpriseOrganization"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/license": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the active offline Ed25519 enterprise license state and clock watermark. */
+    get: operations["getEnterpriseLicense"];
+    /**
+     * Offline-verify and install a signed lingerx.license/v1 envelope.
+     * @description Verifies the Ed25519 signature, payload schema, and optional deployment fingerprint completely offline without outbound network access. Always remains accessible in unlicensed, grace, and expired_readonly states so administrators can install renewed licenses.
+     */
+    put: operations["installEnterpriseLicense"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List organization RBAC memberships and occupied seat count. */
+    get: operations["listEnterpriseMembers"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/{memberId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update an enterprise member's RBAC role, department, or status. */
+    patch: operations["updateEnterpriseMember"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/{memberId}/offboard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Offboard a member, reclaim their seat, and revoke all active sessions and inference tokens. */
+    post: operations["offboardEnterpriseMember"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/invitations": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List organization member invitations. */
+    get: operations["listEnterpriseMemberInvitations"];
+    put?: never;
+    /** Create an organization member invitation subject to licensed seat cap. */
+    post: operations["createEnterpriseMemberInvitation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/members/invitations/{invitationId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        invitationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke a pending organization member invitation. */
+    delete: operations["revokeEnterpriseMemberInvitation"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/sso/providers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List configured enterprise SSO and LDAP identity providers. */
+    get: operations["listEnterpriseSSOProviders"];
+    put?: never;
+    /** Configure a new enterprise OIDC, SAML, or LDAP identity provider. */
+    post: operations["createEnterpriseSSOProvider"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/sso/providers/{providerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        providerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete an enterprise SSO or LDAP provider configuration. */
+    delete: operations["deleteEnterpriseSSOProvider"];
+    options?: never;
+    head?: never;
+    /** Update an enterprise SSO or LDAP provider configuration. */
+    patch: operations["updateEnterpriseSSOProvider"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/security-policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the centrally enforced enterprise security policy and locked fields.
+     * @description Remains readable and enforced even when the deployment license enters expired_readonly so zero-egress and DLP controls never weaken.
+     */
+    get: operations["getEnterpriseSecurityPolicy"];
+    /** Update the centrally enforced enterprise security policy lock. */
+    put: operations["updateEnterpriseSecurityPolicy"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/audit-events": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Query append-only hash-chained enterprise audit events. */
+    get: operations["listEnterpriseAuditEvents"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/audit-events/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export a tamper-evident lingerx.audit.export/v1 compliance JSON report.
+     * @description Exports a contiguous hash-chained slice of enterprise_audit_events that can be verified completely offline with lingerx-license-tool verify-audit. Remains permanently accessible even in expired_readonly license state.
+     */
+    post: operations["exportEnterpriseAuditReport"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/nodes": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List on-premises shared inference pool nodes and health state. */
+    get: operations["listEnterpriseInferenceNodes"];
+    put?: never;
+    /** Register a new shared on-premises inference pool node. */
+    post: operations["createEnterpriseInferenceNode"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/nodes/{nodeId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        nodeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove a shared inference pool node. */
+    delete: operations["deleteEnterpriseInferenceNode"];
+    options?: never;
+    head?: never;
+    /** Update an enterprise shared inference node. */
+    patch: operations["updateEnterpriseInferenceNode"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/quotas": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List org, role, and account inference pool quota rules. */
+    get: operations["listEnterpriseInferenceQuotas"];
+    /** Create or update an inference pool quota rule. */
+    put: operations["upsertEnterpriseInferenceQuota"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/quotas/{quotaId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        quotaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete an inference pool quota rule. */
+    delete: operations["deleteEnterpriseInferenceQuota"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/tokens": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List scoped shared inference pool tokens without returning secrets. */
+    get: operations["listEnterpriseInferenceTokens"];
+    put?: never;
+    /** Issue a new scoped token for the shared on-premises inference pool. */
+    post: operations["createEnterpriseInferenceToken"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/tokens/{tokenId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        tokenId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke a scoped shared inference pool token. */
+    delete: operations["revokeEnterpriseInferenceToken"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/enterprise/inference-pool/usage": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Query daily shared inference pool token and request usage aggregates. */
+    get: operations["listEnterpriseInferenceUsage"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /** @enum {string} */
+    EnterpriseErrorCode:
+      | "ENTERPRISE_MODE_DISABLED"
+      | "ENTERPRISE_MODULE_NOT_LICENSED"
+      | "ENTERPRISE_LICENSE_EXPIRED_READONLY"
+      | "ENTERPRISE_LICENSE_INVALID"
+      | "ENTERPRISE_SEAT_CAP_EXCEEDED"
+      | "ENTERPRISE_INFERENCE_NODE_CAP_EXCEEDED"
+      | "ENTERPRISE_INFERENCE_QUOTA_EXCEEDED"
+      | "ENTERPRISE_POLICY_LOCKED"
+      | "ENTERPRISE_ROLE_FORBIDDEN"
+      | "ENTERPRISE_SSO_STATE_INVALID"
+      | "ENTERPRISE_NOT_IMPLEMENTED";
     /** @description Reliable LiveKit data packet on topic linger.voice.live sent by the VoiceSession publisher to Voice Runtime. tool_result answers one tool_request; context silently tells the live model where the Human is, such as the page they opened; audio_stats reports how the browser received the reply audio and sent the microphone since its previous report, only for Voice Runtime to log. These packets only steer the conversation and never authorize writes. */
     VoiceLiveClientEvent: {
       /** @enum {string} */
@@ -9508,16 +10804,36 @@ export interface components {
       updated_at: components["schemas"]["Timestamp"];
     };
     /** @enum {string} */
-    HelperKnowledgeSourceKind: "note" | "document" | "wiki_page";
+    HelperKnowledgeSourceKind:
+      | "note"
+      | "document"
+      | "wiki_page"
+      | "local_vault";
+    /** @enum {string} */
+    HelperLocalVaultAccessMode: "read_only" | "append_inbox";
+    /** @description Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub. */
+    HelperLocalVaultMeta: {
+      is_obsidian_vault?: boolean;
+      vault_name?: string;
+      access_mode?: components["schemas"]["HelperLocalVaultAccessMode"];
+      writable_subpath?: string;
+      note_count?: number;
+      indexed_at?: string;
+    };
     HelperKnowledgeSource: {
       id: components["schemas"]["Id"];
       agent_actor_id: components["schemas"]["Id"];
       source_kind: components["schemas"]["HelperKnowledgeSourceKind"];
       title: string;
-      /** @description Stored body for curated note entries. Omitted for document or wiki_page references. */
+      /** @description Stored body for curated note entries. Omitted for document, wiki_page, or local_vault references. */
       content?: string;
       document_id?: components["schemas"]["Id"];
       wiki_page_key?: string;
+      /** @description Sponsor-owned Local Computer hosting this local_vault knowledge source. */
+      local_computer_id?: components["schemas"]["Id"];
+      /** @description Host-generated local vault identifier on local_computer_id. */
+      local_vault_id?: string;
+      local_vault_meta?: components["schemas"]["HelperLocalVaultMeta"];
       provenance_label?: string;
       source_handoff_id?: components["schemas"]["Id"];
       source_agent_actor_id?: components["schemas"]["Id"];
@@ -9833,6 +11149,11 @@ export interface components {
       document_id?: components["schemas"]["Id"];
       /** @description Required when source_kind is wiki_page. Must name a single non-wildcard Personal Wiki page owned by the Sponsor. */
       wiki_page_key?: string;
+      /** @description Required when source_kind is local_vault. Must name a Local Computer owned by the Sponsor. */
+      local_computer_id?: components["schemas"]["Id"];
+      /** @description Required when source_kind is local_vault. Names the mounted Obsidian Vault or Markdown folder on local_computer_id. */
+      local_vault_id?: string;
+      local_vault_meta?: components["schemas"]["HelperLocalVaultMeta"];
       provenance_label?: string;
     };
     HelperHandoffPreviewRequest: {
@@ -11810,6 +13131,92 @@ export interface components {
       default_model_id?: string;
       set_pi_default?: boolean;
     };
+    /** @description Live status of one locally mounted Obsidian Vault or Markdown folder on a Local Computer (host absolute path omitted on remote APIs). */
+    LocalVaultStatusItem: {
+      vault_id: string;
+      tenant_id?: string;
+      owner_actor_id?: string;
+      label: string;
+      vault_name: string;
+      is_obsidian_vault: boolean;
+      access_mode: components["schemas"]["HelperLocalVaultAccessMode"];
+      writable_subpath?: string;
+      status: string;
+      note_count: number;
+      chunk_count: number;
+      link_count: number;
+      tag_count: number;
+      /** Format: int64 */
+      index_size_bytes: number;
+      indexed_at?: string;
+      last_error?: string;
+      watcher_mode: string;
+      created_at: string;
+      updated_at: string;
+    };
+    /** @description Owner-only view of locally mounted Obsidian Vaults and Markdown folders on one Local Computer. */
+    LocalVaultListView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      supported?: boolean;
+      items: components["schemas"]["LocalVaultStatusItem"][];
+    };
+    /** @description Live local FTS5 test-search query executed inside the Local Computer Daemon. */
+    LocalVaultSearchRequest: {
+      query: string;
+      vault?: string;
+      tags?: string[];
+      path_prefix?: string;
+      limit?: number;
+    };
+    LocalVaultSearchHit: {
+      vault_id: string;
+      vault_name: string;
+      is_obsidian_vault: boolean;
+      rel_path: string;
+      title: string;
+      heading_path?: string;
+      start_line: number;
+      end_line: number;
+      snippet: string;
+      tags?: string[];
+      score: number;
+    };
+    LocalVaultSearchResponse: {
+      query: string;
+      total_hits: number;
+      /** Format: int64 */
+      duration_ms: number;
+      hits: components["schemas"]["LocalVaultSearchHit"][];
+    };
+    LocalVaultReindexRequest: {
+      vault?: string;
+      full?: boolean;
+    };
+    LocalVaultReindexResultItem: {
+      vault_id: string;
+      vault_name: string;
+      files_scanned: number;
+      files_indexed: number;
+      files_skipped: number;
+      files_removed: number;
+      note_count: number;
+      chunk_count: number;
+      link_count: number;
+      /** Format: int64 */
+      duration_ms: number;
+      indexed_at: string;
+    };
+    LocalVaultReindexResponse: {
+      results: components["schemas"]["LocalVaultReindexResultItem"][];
+    };
+    /** @description Update the access contract of one mounted vault between read_only and controlled append_inbox. */
+    LocalVaultAccessUpdateRequest: {
+      access_mode: components["schemas"]["HelperLocalVaultAccessMode"];
+      writable_subpath?: string;
+      label?: string;
+    };
     /**
      * @description Host memory architecture class. uma is verified unified memory (e.g. Apple Silicon); discrete has dedicated GPU VRAM separate from host RAM; host is standard system RAM without verified UMA or discrete VRAM telemetry.
      * @enum {string}
@@ -12249,6 +13656,523 @@ export interface components {
     };
     SystemTelemetryErrorResponse: {
       error: components["schemas"]["SystemTelemetryError"];
+    };
+    /**
+     * @description Highest tenant-wide local model health severity across owned Local Computers.
+     * @enum {string}
+     */
+    LocalHealthSummarySeverity:
+      | "none"
+      | "collecting"
+      | "healthy"
+      | "advisory"
+      | "critical"
+      | "regressed";
+    /**
+     * @description Active local inference engine family observed on the Local Computer.
+     * @enum {string}
+     */
+    LocalHealthEngineKind:
+      | "llamacpp"
+      | "omlx_managed"
+      | "omlx_attached"
+      | "ollama"
+      | "lmstudio"
+      | "byok_other"
+      | "none";
+    /**
+     * @description Current local model health lifecycle state for one Local Computer.
+     * @enum {string}
+     */
+    LocalHealthStatus:
+      | "hidden_cloud_only"
+      | "collecting"
+      | "healthy"
+      | "advisory"
+      | "critical"
+      | "regressed";
+    /**
+     * @description Deterministic local model health checkup rule identifier.
+     * @enum {string}
+     */
+    LocalHealthRuleId:
+      | "R01_OOM_STEPDOWN"
+      | "R02_EXTERNAL_VRAM_CONTENTION"
+      | "R03_QUEUE_CONTENTION"
+      | "R04_KV_CACHE_THRASH"
+      | "R05_DECODE_TOO_SLOW_FOR_TIER"
+      | "R06_REASONING_BLOAT"
+      | "R07_TTL_TOO_SHORT_COLD_CHURN"
+      | "R08_TTL_TOO_LONG_MEM_PRESSURE"
+      | "R09_STANDBY_BG_STARVATION"
+      | "R10_OMLX_STALL_OR_ERROR_SPIKE"
+      | "R11_THERMAL_THROTTLE_SUSTAINED"
+      | "R12_HEADROOM_UPGRADE_OPPORTUNITY";
+    /** @enum {string} */
+    LocalHealthVerificationVerdict:
+      | "collecting"
+      | "improved"
+      | "neutral"
+      | "regressed"
+      | "inconclusive_low_sample"
+      | "inconclusive_config_drifted"
+      | "rolled_back";
+    /** @description Lightweight per-computer health summary for ambient badges, Live Center, and Desktop tray surfaces. */
+    LocalHealthComputerSummary: {
+      computer_id: components["schemas"]["Id"];
+      computer_name: string;
+      online: boolean;
+      supported: boolean;
+      viewer_is_owner: boolean;
+      writable: boolean;
+      engine_kind: components["schemas"]["LocalHealthEngineKind"];
+      status: components["schemas"]["LocalHealthStatus"];
+      health_score: number;
+      sample_turns: number;
+      min_sample_turns: number;
+      active_report_id?: string | null;
+      active_report_fingerprint?: string | null;
+      top_rule_id?: components["schemas"]["LocalHealthRuleId"] | null;
+      top_bottleneck_code?: string | null;
+      actionable_finding_count: number;
+      /** Format: int64 */
+      snoozed_until_ms?: number | null;
+      verification_verdict?:
+        | components["schemas"]["LocalHealthVerificationVerdict"]
+        | null;
+      rollback_recommended: boolean;
+      /** Format: int64 */
+      updated_at_ms: number;
+    };
+    /** @description Lightweight tenant-wide rollup of local model health across the viewer's Local Computers. */
+    TenantLocalHealthSummaryResponse: {
+      highest_severity: components["schemas"]["LocalHealthSummarySeverity"];
+      actionable_count: number;
+      regressed_count: number;
+      computers: components["schemas"]["LocalHealthComputerSummary"][];
+    };
+    /** @description Sample gate progress before automatic periodic checkup reports are emitted. */
+    LocalHealthSamplingProgress: {
+      valid_turns: number;
+      min_sample_turns: number;
+      /** Format: double */
+      active_hours: number;
+      /** Format: double */
+      min_active_hours: number;
+      ready: boolean;
+      window_days: number;
+    };
+    /** @description Deterministic aggregated local inference metrics over a checkup or verification window. */
+    LocalHealthWindowMetrics: {
+      /** Format: double */
+      decode_tok_s_avg?: number | null;
+      /** Format: double */
+      decode_tok_s_p50?: number | null;
+      /** Format: double */
+      decode_tok_s_p95?: number | null;
+      /** Format: double */
+      ttft_ms_p50?: number | null;
+      /** Format: double */
+      ttft_ms_p95?: number | null;
+      /** Format: double */
+      cache_hit_rate_pct?: number | null;
+      /** Format: double */
+      queued_ms_p95?: number | null;
+      /** Format: double */
+      error_rate_pct: number;
+      /** Format: double */
+      user_cancel_rate_pct: number;
+      /** Format: double */
+      cold_load_rate_pct: number;
+      /** Format: int64 */
+      standby_reject_count: number;
+      /** Format: int64 */
+      oom_stepdown_count: number;
+      /** Format: int64 */
+      thermal_throttle_count: number;
+      /** Format: int64 */
+      omlx_stall_count: number;
+      /** Format: double */
+      reasoning_token_ratio_pct?: number | null;
+      /** Format: int64 */
+      valid_turns: number;
+    };
+    /** @enum {string} */
+    LocalHealthTriggerMode: "periodic" | "critical_event" | "manual";
+    /** @enum {string} */
+    LocalHealthReportSeverity: "healthy" | "advisory" | "critical";
+    /** @enum {string} */
+    LocalHealthReportStatus:
+      | "ready"
+      | "viewed"
+      | "partially_applied"
+      | "applied"
+      | "dismissed"
+      | "snoozed"
+      | "superseded";
+    /** @enum {string} */
+    LocalHealthFindingSeverity: "critical" | "advisory";
+    /** @enum {string} */
+    LocalHealthConfidence: "high" | "medium";
+    /** @enum {string} */
+    LocalHealthImpactCategory:
+      | "stability"
+      | "reliability"
+      | "latency"
+      | "memory"
+      | "quality_upgrade";
+    /** @enum {string} */
+    LocalHealthActionKind: "apply_tuning" | "manual_guide";
+    /** @enum {string} */
+    LocalHealthRiskLevel: "low" | "medium" | "high";
+    /**
+     * @description Whether a finding requires explicit user confirmation or is eligible for future safe auto-apply.
+     * @enum {string}
+     */
+    LocalHealthApplyPolicy: "confirm_required" | "auto_eligible";
+    /** @description Regression guard thresholds frozen with a finding and evaluated during post-tuning verification. */
+    LocalHealthAutoRollbackGuard: {
+      window_sec: number;
+      min_turns: number;
+      /** Format: double */
+      max_error_rate_delta_pct: number;
+      /** Format: double */
+      max_decode_tok_s_drop_pct: number;
+      /** Format: double */
+      max_ttft_ms_increase_pct: number;
+      max_new_oom_stepdowns: number;
+      /** Format: double */
+      max_user_cancel_rate_delta_pct: number;
+    };
+    /** @description Single structured numeric measurement supporting a diagnostic finding. */
+    LocalHealthEvidenceMetric: {
+      key: string;
+      /** Format: double */
+      value: number;
+      unit: string;
+      /** Format: double */
+      threshold?: number | null;
+      /** Format: double */
+      baseline_value?: number | null;
+    };
+    /** @description External desktop application holding significant GPU VRAM or unified memory. */
+    LocalHealthExternalHolder: {
+      name: string;
+      /** Format: double */
+      memory_gb: number;
+    };
+    /**
+     * @description Control plane layer that owns one tuning parameter change.
+     * @enum {string}
+     */
+    LocalHealthParamLayer: "daemon" | "teamhub" | "external";
+    /** @description Exact before and after configuration diff for one tuning knob. */
+    LocalHealthParamDiff: {
+      knob_key: string;
+      layer: components["schemas"]["LocalHealthParamLayer"];
+      target_id?: string | null;
+      before_value: string;
+      after_value: string;
+      unit?: string | null;
+    };
+    /**
+     * @description Distinguishes copyable CLI commands from localized UI guidance steps.
+     * @enum {string}
+     */
+    LocalHealthManualCommandKind: "shell_command" | "ui_instruction";
+    /** @description Copyable shell or UI guidance instruction for read-only external engines or manual actions. */
+    LocalHealthManualCommand: {
+      engine: components["schemas"]["LocalHealthEngineKind"];
+      label_code: string;
+      command: string;
+      kind?: components["schemas"]["LocalHealthManualCommandKind"];
+    };
+    /** @description Scalar parameter value used to interpolate localized benefit and cost copy. */
+    LocalHealthParamValue: string | number;
+    /** @description Structured key-value map for localized benefit or cost message interpolation. */
+    LocalHealthTemplateParams: {
+      [key: string]: components["schemas"]["LocalHealthParamValue"];
+    };
+    /** @description Deterministic diagnostic finding with structured evidence, parameter diffs, and rollback guard. */
+    LocalHealthFinding: {
+      finding_id: string;
+      rule_id: components["schemas"]["LocalHealthRuleId"];
+      dedup_fingerprint: string;
+      severity: components["schemas"]["LocalHealthFindingSeverity"];
+      confidence: components["schemas"]["LocalHealthConfidence"];
+      impact_category: components["schemas"]["LocalHealthImpactCategory"];
+      model_id: string;
+      engine: string;
+      evidence_rule_ids: components["schemas"]["LocalHealthRuleId"][];
+      bottleneck_code: string;
+      action_kind: components["schemas"]["LocalHealthActionKind"];
+      writable: boolean;
+      requires_reload: boolean;
+      estimated_reload_sec: number;
+      risk_level: components["schemas"]["LocalHealthRiskLevel"];
+      apply_policy: components["schemas"]["LocalHealthApplyPolicy"];
+      auto_rollback_guard: components["schemas"]["LocalHealthAutoRollbackGuard"];
+      evidence_metrics: components["schemas"]["LocalHealthEvidenceMetric"][];
+      sparkline_points: number[];
+      /** Format: double */
+      sparkline_threshold?: number | null;
+      external_holders: components["schemas"]["LocalHealthExternalHolder"][];
+      param_diffs: components["schemas"]["LocalHealthParamDiff"][];
+      manual_commands: components["schemas"]["LocalHealthManualCommand"][];
+      benefit_code: string;
+      benefit_params: components["schemas"]["LocalHealthTemplateParams"];
+      cost_code: string;
+      cost_params: components["schemas"]["LocalHealthTemplateParams"];
+      applied: boolean;
+      dismissed: boolean;
+    };
+    /** @description Complete locally computed diagnostic checkup report with ranked findings and frozen metrics. */
+    LocalHealthReport: {
+      report_id: string;
+      computer_id: components["schemas"]["Id"];
+      hardware_fingerprint: string;
+      trigger_mode: components["schemas"]["LocalHealthTriggerMode"];
+      severity: components["schemas"]["LocalHealthReportSeverity"];
+      health_score: number;
+      /** Format: int64 */
+      window_start_ms: number;
+      /** Format: int64 */
+      window_end_ms: number;
+      sample_turns: number;
+      low_sample_warning: boolean;
+      status: components["schemas"]["LocalHealthReportStatus"];
+      primary_bottleneck_code: string;
+      findings: components["schemas"]["LocalHealthFinding"][];
+      secondary_findings: components["schemas"]["LocalHealthFinding"][];
+      metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      /** Format: int64 */
+      created_at_ms: number;
+      /** Format: int64 */
+      notified_at_ms?: number | null;
+      /** Format: int64 */
+      snoozed_until_ms?: number | null;
+      /** Format: int64 */
+      dismissed_at_ms?: number | null;
+    };
+    /** @description Compact history item for a previously generated local health checkup report. */
+    LocalHealthReportSummary: {
+      report_id: string;
+      trigger_mode: components["schemas"]["LocalHealthTriggerMode"];
+      severity: components["schemas"]["LocalHealthReportSeverity"];
+      health_score: number;
+      sample_turns: number;
+      low_sample_warning: boolean;
+      status: components["schemas"]["LocalHealthReportStatus"];
+      primary_bottleneck_code: string;
+      finding_count: number;
+      /** Format: int64 */
+      created_at_ms: number;
+    };
+    /** @enum {string} */
+    LocalHealthDeltaDirection: "improved" | "neutral" | "regressed";
+    /** @description Before-versus-after comparison for one metric during post-tuning verification. */
+    LocalHealthMetricDelta: {
+      metric_key: string;
+      /** Format: double */
+      before_value: number;
+      /** Format: double */
+      after_value: number;
+      /** Format: double */
+      delta_pct: number;
+      unit: string;
+      direction: components["schemas"]["LocalHealthDeltaDirection"];
+    };
+    /** @description Post-tuning 48-hour / N-turn baseline comparison and regression verdict. */
+    LocalHealthVerification: {
+      verification_id: string;
+      snapshot_id: string;
+      report_id: string;
+      computer_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      baseline_start_ms: number;
+      /** Format: int64 */
+      baseline_end_ms: number;
+      /** Format: int64 */
+      eval_start_ms: number;
+      /** Format: int64 */
+      eval_target_end_ms: number;
+      min_post_turns: number;
+      post_valid_turns: number;
+      baseline_metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      post_metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      deltas: components["schemas"]["LocalHealthMetricDelta"][];
+      verdict: components["schemas"]["LocalHealthVerificationVerdict"];
+      rollback_recommended: boolean;
+      auto_rollback_triggered: boolean;
+      /** Format: int64 */
+      evaluated_at_ms?: number | null;
+      /** Format: int64 */
+      updated_at_ms: number;
+    };
+    /** @enum {string} */
+    LocalHealthExecutionMode: "user_confirmed" | "auto_safe";
+    /** @enum {string} */
+    LocalHealthSnapshotStatus:
+      | "pending_apply"
+      | "applying"
+      | "applied"
+      | "rolling_back"
+      | "rolled_back"
+      | "rolled_back_on_error"
+      | "failed_needs_reconcile";
+    /** @description Immutable configuration snapshot recorded before one-click tuning application to guarantee rollback. */
+    LocalHealthTuningSnapshot: {
+      snapshot_id: string;
+      idempotency_key: string;
+      report_id: string;
+      finding_ids: string[];
+      computer_id: components["schemas"]["Id"];
+      execution_mode: components["schemas"]["LocalHealthExecutionMode"];
+      status: components["schemas"]["LocalHealthSnapshotStatus"];
+      param_diffs: components["schemas"]["LocalHealthParamDiff"][];
+      /** Format: int64 */
+      applied_at_ms?: number | null;
+      /** Format: int64 */
+      rolled_back_at_ms?: number | null;
+      rollback_reason?: string | null;
+      can_rollback: boolean;
+      error_detail?: string | null;
+      /** Format: int64 */
+      created_at_ms: number;
+    };
+    /** @enum {string} */
+    LocalHealthPolicyMode: "recommend_only" | "auto_safe" | "disabled";
+    /**
+     * @description Maximum risk tier eligible for future safe automatic tuning.
+     * @enum {string}
+     */
+    LocalHealthAutoRiskLevel: "low" | "medium";
+    /** @description Local checkup cadence, verification window, and future auto-apply policy on one Local Computer. */
+    LocalHealthPolicy: {
+      mode: components["schemas"]["LocalHealthPolicyMode"];
+      periodic_interval_hours: number;
+      verification_hours: number;
+      min_sample_turns: number;
+      max_auto_risk_level: components["schemas"]["LocalHealthAutoRiskLevel"];
+      auto_rollback_enabled: boolean;
+      /** Format: int64 */
+      updated_at_ms: number;
+    };
+    /** @description Full local model health overview for one Local Computer, including reports, snapshots, verification, and policy. */
+    LocalHealthOverviewResponse: {
+      supported: boolean;
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      viewer_is_owner: boolean;
+      writable: boolean;
+      engine_kind: components["schemas"]["LocalHealthEngineKind"];
+      status: components["schemas"]["LocalHealthStatus"];
+      health_score: number;
+      /** Format: int64 */
+      daemon_config_gen: number;
+      sampling_progress: components["schemas"]["LocalHealthSamplingProgress"];
+      current_metrics: components["schemas"]["LocalHealthWindowMetrics"];
+      latest_report: components["schemas"]["LocalHealthReport"] | null;
+      recent_reports: components["schemas"]["LocalHealthReportSummary"][];
+      active_verification:
+        | components["schemas"]["LocalHealthVerification"]
+        | null;
+      snapshots: components["schemas"]["LocalHealthTuningSnapshot"][];
+      policy: components["schemas"]["LocalHealthPolicy"];
+    };
+    RunLocalHealthCheckupRequest: {
+      /** @description When true, emit an on-demand report during the sampling window with low_sample_warning set. */
+      force?: boolean;
+    };
+    RunLocalHealthCheckupResponse: {
+      report: components["schemas"]["LocalHealthReport"];
+      overview: components["schemas"]["LocalHealthOverviewResponse"];
+    };
+    ApplyLocalHealthTuningRequest: {
+      report_id: string;
+      finding_ids: string[];
+      idempotency_key: components["schemas"]["IdempotencyKey"];
+      /** Format: int64 */
+      expected_daemon_config_gen?: number;
+    };
+    ApplyLocalHealthTuningResponse: {
+      snapshot: components["schemas"]["LocalHealthTuningSnapshot"];
+      verification?: components["schemas"]["LocalHealthVerification"] | null;
+      pending_agent_switches: components["schemas"]["Id"][];
+      reload_required: boolean;
+      estimated_reload_sec: number;
+    };
+    /** @enum {string} */
+    LocalHealthApplyConflictErrorCode: "APPLY_IN_PROGRESS" | "CONFIG_DRIFTED";
+    /** @description Error payload returned when tuning application hits concurrency or configuration drift. */
+    LocalHealthApplyConflictError: {
+      code: components["schemas"]["LocalHealthApplyConflictErrorCode"];
+      message: string;
+      request_id: string;
+      drifted_keys?: string[];
+      details?: components["schemas"]["ErrorDetail"][];
+      /** @default false */
+      retryable: boolean;
+    };
+    LocalHealthApplyConflictErrorResponse: {
+      error: components["schemas"]["LocalHealthApplyConflictError"];
+    };
+    RollbackLocalHealthTuningRequest: {
+      snapshot_id: string;
+      idempotency_key: components["schemas"]["IdempotencyKey"];
+      force?: boolean;
+      skip_drifted_keys?: boolean;
+      reason?: string;
+    };
+    RollbackLocalHealthTuningResponse: {
+      snapshot: components["schemas"]["LocalHealthTuningSnapshot"];
+      restored_keys: string[];
+      skipped_keys: string[];
+    };
+    /** @enum {string} */
+    LocalHealthRollbackConflictErrorCode:
+      | "MANUAL_DRIFT_DETECTED"
+      | "ROLLBACK_IN_PROGRESS";
+    /** @description Error payload returned when rollback detects manual configuration drift or an in-progress rollback. */
+    LocalHealthRollbackConflictError: {
+      code: components["schemas"]["LocalHealthRollbackConflictErrorCode"];
+      message: string;
+      request_id: string;
+      drifted_keys: string[];
+      details?: components["schemas"]["ErrorDetail"][];
+      /** @default false */
+      retryable: boolean;
+    };
+    LocalHealthRollbackConflictErrorResponse: {
+      error: components["schemas"]["LocalHealthRollbackConflictError"];
+    };
+    /** @enum {string} */
+    LocalHealthDismissAction: "snooze" | "dismiss" | "mark_viewed";
+    DismissLocalHealthFindingRequest: {
+      report_id: string;
+      action: components["schemas"]["LocalHealthDismissAction"];
+      finding_id?: string;
+      rule_id?: components["schemas"]["LocalHealthRuleId"];
+      dedup_fingerprint?: string;
+      snooze_days?: number;
+    };
+    DismissLocalHealthFindingResponse: {
+      ok: boolean;
+      report_status: components["schemas"]["LocalHealthReportStatus"];
+      /** Format: int64 */
+      muted_until_ms?: number | null;
+    };
+    /** @description Partial update to a Local Computer's health checkup policy. */
+    LocalHealthPolicyPatch: {
+      mode?: components["schemas"]["LocalHealthPolicyMode"];
+      periodic_interval_hours?: number;
+      verification_hours?: number;
+      min_sample_turns?: number;
+      max_auto_risk_level?: components["schemas"]["LocalHealthAutoRiskLevel"];
+      auto_rollback_enabled?: boolean;
+    };
+    UpdateLocalHealthPolicyResponse: {
+      policy: components["schemas"]["LocalHealthPolicy"];
     };
     /** @description Persistent per-model local inference performance summary aggregated over 7d or 30d in the Daemon SQLite store. */
     LocalModelPerfRollup: {
@@ -13583,7 +15507,7 @@ export interface components {
       | "background_check"
       | "background_proactive"
       | "background_routine";
-    /** @description Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one. */
+    /** @description Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one. */
     AgentRuntimeExecutionFailure: {
       /** @enum {string} */
       code:
@@ -13597,6 +15521,7 @@ export interface components {
         | "model_not_offered"
         | "local_model_unavailable"
         | "model_gateway_unavailable"
+        | "airgap_cloud_model_blocked"
         | "context_too_long"
         | "model_service_error"
         | "timeout"
@@ -15475,6 +17400,8 @@ export interface components {
       rule: string;
       severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
       masked_location: string;
+      /** @description Safe surrounding line excerpt with the matched secret replaced by [REDACTED]. */
+      redacted_snippet?: string;
     };
     WikiGardenBlockedResponse: {
       /** @description Always true when secret scanning blocks public Knowledge Garden export. */
@@ -16288,6 +18215,7 @@ export interface components {
       received: number;
       estimated: boolean;
       state: string;
+      reason?: string;
       room?: string;
       turn?: string;
     };
@@ -16300,6 +18228,49 @@ export interface components {
       /** @enum {string} */
       action: "clear" | "enable" | "disable" | "approve" | "deny";
       id?: string;
+    };
+    /** @enum {string} */
+    AirgapEnforcementStatus: "active" | "inactive" | "unreachable";
+    AirgapEnforcementMap: {
+      teamhub: components["schemas"]["AirgapEnforcementStatus"];
+      node_services: components["schemas"]["AirgapEnforcementStatus"];
+      daemon?: components["schemas"]["AirgapEnforcementStatus"];
+      desktop?: components["schemas"]["AirgapEnforcementStatus"];
+    };
+    AirgapHonestBoundary: {
+      enforced: string[];
+      not_enforced: string[];
+    };
+    AirgapStatus: {
+      enabled: boolean;
+      updated_at?: string;
+      source?: string;
+      /** Format: int64 */
+      blocked_count: number;
+      enforcement: components["schemas"]["AirgapEnforcementMap"];
+      honest_boundary: components["schemas"]["AirgapHonestBoundary"];
+    };
+    AirgapToggleRequest: {
+      enabled: boolean;
+      /** @enum {string} */
+      source?:
+        | "ui"
+        | "topbar"
+        | "network-panel"
+        | "command-palette"
+        | "desktop"
+        | "desktop-reconnect"
+        | "renderer"
+        | "tray"
+        | "cli"
+        | "deeplink"
+        | "runtime";
+    };
+    LocalRuntimeModulesState: {
+      disabled_ids: string[];
+    };
+    LocalRuntimeModulesUpdateRequest: {
+      disabled_ids: string[];
     };
     /**
      * @description A backend that runs searches.
@@ -18565,18 +20536,24 @@ export interface components {
       enabled?: boolean;
     };
     AgentPackageExportRequest: {
-      /** @description Include curated working memory (MEMORY.md) in the exported archive. Defaults to true. */
+      /** @description Include curated working memory (MEMORY.md, summary, journals, and retired ledger). Defaults to true. */
       include_memory?: boolean;
-      /** @description Include Agent schedules in schedules.json with every schedule forced enabled=false. Defaults to true. */
+      /** @description Include Agent routines in routines.json with every routine forced enabled=false. Defaults to true. */
       include_schedules?: boolean;
-      /** @description Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true. */
+      /** @description Include Look Around proactive sweep settings forced enabled=false. Defaults to true. */
+      include_look_around?: boolean;
+      /** @description Include non-secret MCP server descriptors (public HTTP/SSE, stdio templates, local HTTP templates, and allowed_tools). Credentials are always stripped. Defaults to true. */
       include_mcp_servers?: boolean;
-      /** @description Include explicitly bound Skill packages under skills/<name>/. Defaults to true. */
+      /** @description Include explicitly bound Skill packages (including allowed static binary assets and binding configs) under skills/<name>/. Defaults to true. */
       include_skills?: boolean;
-      /** @description Optional v1.1 concise tagline displayed on blind-box preview cards. */
+      /** @description Optional concise tagline displayed on preview cards. */
       tagline?: string;
-      /** @description Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials. */
+      /** @description Optional starter prompts (at most 3) shown during 3-turn sandbox trials. */
       demo_prompts?: string[];
+      /** @description When true, automatically replace detected secret values in the in-memory export copy with [REDACTED:<rule>] placeholders instead of blocking with 422, without mutating the live Agent. */
+      redact_secrets?: boolean;
+      /** @description Optional personal backup passphrase. When provided, encrypts the exported archive with Argon2id + AES-256-GCM. Encrypted backups cannot enter the 3-turn sandbox preview chat. */
+      passphrase?: string;
     };
     AgentPackageStrippedItem: {
       kind: string;
@@ -18591,15 +20568,65 @@ export interface components {
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       stripped: components["schemas"]["AgentPackageStrippedItem"][];
     };
+    AgentPackageBundleExportRequest: {
+      /** @description Specific Sponsor-owned Agent Actor IDs to include in the migration bundle. Ignored when include_all_agents is true. */
+      agent_ids?: components["schemas"]["Id"][];
+      /** @description Export every active Sponsor-owned Agent (including Another Me). Defaults to true when agent_ids is empty. */
+      include_all_agents?: boolean;
+      /** @description Include full Agent working memory, summaries, and monthly journals. Defaults to true. */
+      include_memory?: boolean;
+      /** @description Include bound Skill packages and metadata. Defaults to true. */
+      include_skills?: boolean;
+      /** @description Include scheduled and event-triggered Routines (forced enabled=false). Defaults to true. */
+      include_schedules?: boolean;
+      /** @description Include Look Around configs (forced enabled=false). Defaults to true. */
+      include_look_around?: boolean;
+      /** @description Include per-Agent and tenant-shared MCP server descriptors (credentials stripped). Defaults to true. */
+      include_mcp_servers?: boolean;
+      /** @description Include L1 Personal Profile and L1 User Memory in workspace/personal_profile.json. Defaults to false. */
+      include_personal_profile?: boolean;
+      /** @description Include My Rules (proactive guidelines) in workspace/my_rules.json. Defaults to false. */
+      include_my_rules?: boolean;
+      /** @description Include non-secret Account profile, Voice/TTS settings, System Model Routes, Privacy Router policy/glossary, and optional client_preferences in workspace/account_settings.json. Defaults to false. */
+      include_account_settings?: boolean;
+      /** @description Optional client/desktop-local UI preferences JSON (theme, language, interface mode, navigation) packaged verbatim for cross-device restore (max 64 KiB). */
+      client_preferences?: {
+        [key: string]: unknown;
+      };
+      /** @description Automatically redact detected secrets in the exported copy with [REDACTED:<rule>] instead of blocking. */
+      redact_secrets?: boolean;
+      /** @description Optional passphrase to encrypt the migration bundle with Argon2id + AES-256-GCM. */
+      passphrase?: string;
+    };
+    /** @enum {string} */
+    AgentPackageVisibilityScope: "sponsor" | "workspace";
+    /**
+     * @description Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned Agent name or Another Me identity.
+     * @enum {string}
+     */
+    AgentPackageConflictPolicy:
+      | "rename"
+      | "skip"
+      | "overwrite"
+      | "merge_into_another_me";
+    /**
+     * @description Merge strategy for workspace-level personal profile, user memory, My Rules, and global settings when the target device already has data.
+     * @enum {string}
+     */
+    AgentPackageWorkspaceMergePolicy: "keep_existing" | "merge" | "replace";
+    /** @enum {string} */
+    AgentPackageMultipartBool: "true" | "false";
     AgentPackagePublicImportMultipart: {
       /**
        * Format: binary
-       * @description Declarative .linger-agent.zip archive to preview or import.
+       * @description Declarative .linger-agent.zip archive, v2.0 migration bundle, or encrypted .linger-backup.enc archive.
        */
       package: string;
-      /** @description Optional Agent display name override. */
+      /** @description Optional decryption passphrase for an Argon2id + AES-256-GCM encrypted backup package. */
+      passphrase?: string;
+      /** @description Optional Agent display name override for single-Agent imports. */
       name?: string;
-      /** @description Optional target Computer ID override for the imported General Agent. */
+      /** @description Optional target Computer ID override for imported Agents. */
       computer_id?: string;
       /** @description Optional target workspace grant ID override. */
       workspace_grant_id?: string;
@@ -18609,35 +20636,57 @@ export interface components {
       model?: string;
       /** @description Optional reasoning effort override. */
       reasoning_effort?: string;
-      /**
-       * @description Optional Agent visibility scope override. Defaults to sponsor.
-       * @enum {string}
-       */
-      visibility_scope?: "sponsor" | "tenant";
-      /**
-       * @description Whether to seed imported working memory when present in the archive. Defaults to true.
-       * @enum {string}
-       */
-      import_memory?: "true" | "false";
-      /**
-       * @description Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
-       * @enum {string}
-       */
-      import_mcp_servers?: "true" | "false";
+      /** @description Optional Agent visibility scope override. Defaults to sponsor. */
+      visibility_scope?: components["schemas"]["AgentPackageVisibilityScope"];
+      conflict_policy?: components["schemas"]["AgentPackageConflictPolicy"];
+      workspace_merge_policy?: components["schemas"]["AgentPackageWorkspaceMergePolicy"];
+      /** @description Whether to restore Agent working memory, summary, and monthly journals. Defaults to true. */
+      import_memory?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import/reuse packaged Skills. Defaults to true. */
+      import_skills?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import direct-room Routines (always disabled by default). Defaults to true. */
+      import_schedules?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to import Look Around config (always disabled by default). Defaults to true. */
+      import_look_around?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to register MCP servers from the archive. Defaults to true. */
+      import_mcp_servers?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore L1 Personal Profile and User Memory from a migration bundle. Defaults to true. */
+      import_personal_profile?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore My Rules from a migration bundle. Defaults to true. */
+      import_my_rules?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Whether to restore non-secret Account global settings and return client_preferences from a migration bundle. Defaults to true. */
+      import_account_settings?: components["schemas"]["AgentPackageMultipartBool"];
+      /** @description Optional JSON array of per-Agent overrides (slug, include, name, conflict_policy, computer_id, workspace_grant_id, runtime_type, model, reasoning_effort, visibility_scope). */
+      agent_overrides_json?: string;
+    };
+    /** @enum {string} */
+    AgentPackageAgentType: "general" | "anotherme";
+    AgentPackageSuggestedRuntime: {
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
     };
     AgentPackageManifestSummary: {
       schema_version: string;
       package_kind: string;
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      visibility_scope?: components["schemas"]["AgentPackageVisibilityScope"];
+      inherit_shared_mcps?: boolean;
       tagline?: string;
       demo_prompts?: string[];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       has_memory: boolean;
+      has_memory_summary?: boolean;
+      journal_months?: string[];
       memory_files: string[];
       skills: string[];
       schedules_count: number;
+      has_look_around?: boolean;
       mcp_servers_count: number;
+      suggested_runtime?: components["schemas"]["AgentPackageSuggestedRuntime"];
     };
     /** @enum {string} */
     AgentPackagePlanItemKind:
@@ -18658,24 +20707,154 @@ export interface components {
       warnings: string[];
       required_connectors: string[];
     };
+    /** @enum {string} */
+    AgentPackageImportAction: "created" | "merged" | "overwritten" | "skipped";
     AgentPackageImportedAgent: {
       actor_id: components["schemas"]["Id"];
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      action?: components["schemas"]["AgentPackageImportAction"];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       direct_room_id?: components["schemas"]["Id"];
       memory_imported: boolean;
       skills_imported: number;
+      skills_reused?: number;
       schedules_imported: number;
+      look_around_imported?: boolean;
       mcp_servers_imported: number;
+    };
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionStatus: "resolved" | "needs_setup";
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionMatchKind:
+      | "explicit"
+      | "exact"
+      | "same_harness_fallback"
+      | "cross_harness_fallback"
+      | "default_available"
+      | "needs_setup";
+    AgentPackageRuntimeResolution: {
+      status: components["schemas"]["AgentPackageRuntimeResolutionStatus"];
+      match_kind: components["schemas"]["AgentPackageRuntimeResolutionMatchKind"];
+      suggested?: components["schemas"]["AgentPackageSuggestedRuntime"];
+      computer_id?: string;
+      computer_display_name?: string;
+      workspace_grant_id?: string;
+      workspace_grant_label?: string;
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
+      reason?: string;
+    };
+    AgentPackageImportAgentItem: {
+      slug: string;
+      agent_type: components["schemas"]["AgentPackageAgentType"];
+      conflict_detected: boolean;
+      existing_actor_id?: components["schemas"]["Id"];
+      existing_agent_name?: string;
+      effective_conflict_policy: components["schemas"]["AgentPackageConflictPolicy"];
+      runtime_resolution: components["schemas"]["AgentPackageRuntimeResolution"];
+      manifest: components["schemas"]["AgentPackageManifestSummary"];
+      plan: components["schemas"]["AgentPackageImportPlan"];
+      imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    AgentPackageTargetWorkspaceGrant: {
+      grant_id: string;
+      label: string;
+      mode: string;
+    };
+    AgentPackageTargetRuntime: {
+      type: string;
+      status: string;
+      default_model?: string;
+      models: string[];
+    };
+    AgentPackageTargetComputer: {
+      computer_id: string;
+      display_name: string;
+      status: string;
+      workspace_grants: components["schemas"]["AgentPackageTargetWorkspaceGrant"][];
+      runtimes: components["schemas"]["AgentPackageTargetRuntime"][];
+    };
+    AgentPackageWorkspacePreview: {
+      has_personal_profile: boolean;
+      has_user_memory: boolean;
+      has_my_rules: boolean;
+      my_rules_count: number;
+      has_account_profile: boolean;
+      has_voice_settings: boolean;
+      system_model_routes_count: number;
+      has_privacy_router: boolean;
+      has_client_preferences: boolean;
+      shared_mcps_count: number;
+    };
+    AgentPackageWorkspaceImportResult: {
+      personal_profile_action?: string;
+      user_memory_action?: string;
+      my_rules_action?: string;
+      account_profile_action?: string;
+      voice_settings_action?: string;
+      system_model_routes_action?: string;
+      privacy_router_action?: string;
+      shared_mcps_imported: number;
+      client_preferences?: {
+        [key: string]: unknown;
+      };
+      warnings?: string[];
+    };
+    /** @enum {string} */
+    AgentPackageChecklistCategory:
+      | "runtime_mapping"
+      | "oauth_connector"
+      | "mcp_credentials"
+      | "mcp_stdio_review"
+      | "mcp_local_http"
+      | "routine_enable"
+      | "group_routine"
+      | "look_around_enable"
+      | "webhook_recreate"
+      | "external_channel_reconnect"
+      | "workspace_settings_review";
+    /** @enum {string} */
+    AgentPackageChecklistSeverity: "action_required" | "review" | "info";
+    AgentPackageChecklistItem: {
+      category: components["schemas"]["AgentPackageChecklistCategory"];
+      severity: components["schemas"]["AgentPackageChecklistSeverity"];
+      agent_slug?: string;
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      title: string;
+      detail: string;
+      target_name?: string;
+      metadata?: {
+        [key: string]: unknown;
+      };
+    };
+    /** @description Summary of automatic in-memory secret redactions applied during export. */
+    AgentPackageRedactionItem: {
+      file: string;
+      line: number;
+      rule: string;
+      count: number;
     };
     AgentPackageImportResponse: {
       dry_run: boolean;
       blocked: boolean;
+      encrypted?: boolean;
+      package_kind?: string;
+      schema_version?: string;
       manifest: components["schemas"]["AgentPackageManifestSummary"];
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+      agents?: components["schemas"]["AgentPackageImportAgentItem"][];
+      available_computers?: components["schemas"]["AgentPackageTargetComputer"][];
+      workspace_preview?: components["schemas"]["AgentPackageWorkspacePreview"];
+      workspace_import?: components["schemas"]["AgentPackageWorkspaceImportResult"];
+      post_import_checklist?: components["schemas"]["AgentPackageChecklistItem"][];
+      redactions?: components["schemas"]["AgentPackageRedactionItem"][];
     };
     /**
      * @description Allowed transcript roles in a stateless 3-turn sandbox preview.
@@ -18687,7 +20866,7 @@ export interface components {
       content: string;
     };
     AgentPackagePreviewChatRequest: {
-      /** @description Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1). */
+      /** @description Base64-encoded plaintext single-Agent .linger-agent.zip archive bytes (v1.0, v1.1, or v2.0). Encrypted archives and bundles are strictly rejected. */
       archive_base64: string;
       /** @description Alternating user/assistant preview messages ending with a user turn. Server strictly enforces at most 3 user turns. */
       messages: components["schemas"]["AgentPackagePreviewMessage"][];
@@ -19927,6 +22106,513 @@ export interface components {
       goal: components["schemas"]["PersonalGoal"];
       work_item: components["schemas"]["WorkItem"];
     };
+    VaultMirrorPolicy: {
+      auto_sync: boolean;
+      debounce_ms: number;
+      retention_days: number;
+      max_snapshots: number;
+      /** Format: int64 */
+      max_total_bytes: number;
+    };
+    VaultMirrorStatus: {
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      is_local_installation: boolean;
+      local_mirror_path?: string;
+      local_recovery_path?: string;
+      auto_sync: boolean;
+      last_synced_at?: components["schemas"]["Timestamp"];
+      file_count: number;
+      /** Format: int64 */
+      total_mirror_bytes: number;
+      pending_external_edits: number;
+      conflict_count: number;
+      redaction_count: number;
+      snapshot_count: number;
+      /** Format: int64 */
+      recovery_total_bytes: number;
+      policy: components["schemas"]["VaultMirrorPolicy"];
+    };
+    VaultMirrorSettingsPatchRequest: {
+      auto_sync?: boolean;
+      debounce_ms?: number;
+      retention_days?: number;
+      max_snapshots?: number;
+      /** Format: int64 */
+      max_total_bytes?: number;
+    };
+    /** @description Sanitized credential redaction finding without any secret bytes. */
+    VaultMirrorRedactionFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: string;
+      masked_location: string;
+    };
+    VaultMirrorSyncResponse: {
+      status: components["schemas"]["VaultMirrorStatus"];
+      written_files: string[];
+      unchanged_files: number;
+      removed_files: string[];
+      preserved_external_edits: string[];
+      redactions: components["schemas"]["VaultMirrorRedactionFinding"][];
+    };
+    /**
+     * @description Classification of a mirrored or snapshotted asset file.
+     * @enum {string}
+     */
+    VaultMirrorAssetKind:
+      | "readme"
+      | "manifest"
+      | "user_profile"
+      | "rules"
+      | "agent_soul"
+      | "agent_memory"
+      | "agent_summary"
+      | "agent_journal"
+      | "agent_session"
+      | "agent_routines"
+      | "agent_look_around"
+      | "agent_mcps"
+      | "agent_connectors"
+      | "agent_skill_file";
+    /**
+     * @description Synchronization status comparing authoritative state, last-synced manifest baseline, and local disk bytes.
+     * @enum {string}
+     */
+    VaultMirrorFileSyncStatus:
+      | "synced"
+      | "local_modified"
+      | "conflict"
+      | "read_only_modified"
+      | "redacted_readonly"
+      | "orphaned_local_edit"
+      | "missing_on_disk";
+    VaultMirrorTreeEntry: {
+      relative_path: string;
+      asset_kind: components["schemas"]["VaultMirrorAssetKind"];
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      editable: boolean;
+      readonly_reason?: string;
+      sync_status: components["schemas"]["VaultMirrorFileSyncStatus"];
+      /** Format: int64 */
+      size_bytes: number;
+      base_revision?: string;
+      synced_sha256?: string;
+      authority_sha256?: string;
+      disk_sha256?: string;
+      redaction_count: number;
+      apply_back_blocked: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    VaultMirrorTreeResponse: {
+      status: components["schemas"]["VaultMirrorStatus"];
+      entries: components["schemas"]["VaultMirrorTreeEntry"][];
+    };
+    /** @enum {string} */
+    VaultMirrorDiffLineKind: "context" | "added" | "removed";
+    VaultMirrorDiffLine: {
+      kind: components["schemas"]["VaultMirrorDiffLineKind"];
+      old_line?: number;
+      new_line?: number;
+      text: string;
+    };
+    VaultMirrorDiffHunk: {
+      old_start: number;
+      old_count: number;
+      new_start: number;
+      new_count: number;
+      lines: components["schemas"]["VaultMirrorDiffLine"][];
+    };
+    VaultMirrorFileDetail: {
+      entry: components["schemas"]["VaultMirrorTreeEntry"];
+      authority_content: string;
+      disk_content?: string;
+      diff_hunks: components["schemas"]["VaultMirrorDiffHunk"][];
+      added_lines: number;
+      removed_lines: number;
+      redactions: components["schemas"]["VaultMirrorRedactionFinding"][];
+    };
+    VaultMirrorApplyRequest: {
+      paths?: string[];
+      force?: boolean;
+    };
+    VaultMirrorApplyConflict: {
+      relative_path: string;
+      reason: string;
+    };
+    VaultMirrorApplyResponse: {
+      safety_snapshot_id?: string;
+      applied_paths: string[];
+      conflicts: components["schemas"]["VaultMirrorApplyConflict"][];
+      blocked_secrets: components["schemas"]["VaultMirrorRedactionFinding"][];
+      status: components["schemas"]["VaultMirrorStatus"];
+    };
+    VaultMirrorDiscardRequest: {
+      paths?: string[];
+    };
+    VaultMirrorDiscardResponse: {
+      restored_paths: string[];
+      status: components["schemas"]["VaultMirrorStatus"];
+    };
+    /**
+     * @description Event or user action that created a Local Recovery snapshot.
+     * @enum {string}
+     */
+    RecoverySnapshotTrigger:
+      | "manual"
+      | "pre_soul_edit"
+      | "pre_memory_edit"
+      | "pre_profile_edit"
+      | "pre_rules_edit"
+      | "pre_routines_edit"
+      | "pre_mcp_edit"
+      | "pre_look_around_edit"
+      | "pre_skill_change"
+      | "pre_agent_import"
+      | "pre_agent_archive"
+      | "pre_agent_delete"
+      | "pre_mirror_apply"
+      | "pre_rollback"
+      | "nightly_dreaming";
+    /**
+     * @description Whether a snapshot covers the owner's full workspace or a single Agent/asset scope.
+     * @enum {string}
+     */
+    RecoverySnapshotScope: "workspace" | "asset";
+    RecoverySnapshotSummary: {
+      id: string;
+      created_at: components["schemas"]["Timestamp"];
+      trigger: components["schemas"]["RecoverySnapshotTrigger"];
+      scope: components["schemas"]["RecoverySnapshotScope"];
+      target_agent_actor_id?: components["schemas"]["Id"];
+      target_agent_name?: string;
+      note: string;
+      pinned: boolean;
+      restored_from_snapshot_id?: string;
+      composite_sha256: string;
+      asset_count: number;
+      /** Format: int64 */
+      total_bytes: number;
+      assets_summary: string[];
+      redaction_count: number;
+    };
+    RecoverySnapshotListResponse: {
+      items: components["schemas"]["RecoverySnapshotSummary"][];
+      has_more: boolean;
+      next_cursor?: components["schemas"]["Cursor"];
+      total_count: number;
+      /** Format: int64 */
+      total_bytes: number;
+    };
+    RecoverySnapshotCreateRequest: {
+      note?: string;
+      agent_id?: components["schemas"]["Id"];
+    };
+    RecoverySnapshotEntry: {
+      relative_path: string;
+      asset_kind: components["schemas"]["VaultMirrorAssetKind"];
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      base_revision?: string;
+      content_sha256: string;
+      structured_sha256?: string;
+      /** Format: int64 */
+      size_bytes: number;
+      restorable: boolean;
+      readonly_reason?: string;
+    };
+    RecoverySnapshotDetail: {
+      summary: components["schemas"]["RecoverySnapshotSummary"];
+      entries: components["schemas"]["RecoverySnapshotEntry"][];
+    };
+    RecoverySnapshotUpdateRequest: {
+      note?: string;
+      pinned?: boolean;
+    };
+    /** @enum {string} */
+    RecoveryFileDiffStatus: "added" | "removed" | "modified" | "unchanged";
+    RecoveryFileDiff: {
+      relative_path: string;
+      asset_kind: components["schemas"]["VaultMirrorAssetKind"];
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      status: components["schemas"]["RecoveryFileDiffStatus"];
+      added_lines: number;
+      removed_lines: number;
+      truncated: boolean;
+      hunks: components["schemas"]["VaultMirrorDiffHunk"][];
+    };
+    RecoverySnapshotDiffResponse: {
+      snapshot_id: string;
+      compare_to: string;
+      files: components["schemas"]["RecoveryFileDiff"][];
+      added_total: number;
+      removed_total: number;
+    };
+    RecoverySnapshotRestoreRequest: {
+      paths?: string[];
+      agent_id?: components["schemas"]["Id"];
+    };
+    RecoveryRestoreSkippedItem: {
+      relative_path: string;
+      reason: string;
+    };
+    RecoverySnapshotRestoreResponse: {
+      safety_snapshot_id: string;
+      restored_from_snapshot_id: string;
+      applied_paths: string[];
+      skipped_items: components["schemas"]["RecoveryRestoreSkippedItem"][];
+      mirror_synced_at: components["schemas"]["Timestamp"];
+      status: components["schemas"]["VaultMirrorStatus"];
+    };
+    /**
+     * @description Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+     * @enum {string}
+     */
+    CompanionMode: "local_only" | "self_hosted" | "official";
+    /**
+     * @description Offline Ed25519 entitlement lifecycle state.
+     * @enum {string}
+     */
+    CompanionEntitlementState:
+      | "active"
+      | "grace_period"
+      | "expired"
+      | "free"
+      | "self_hosted";
+    /** @enum {string} */
+    CompanionEntitlementPlan:
+      | "free"
+      | "companion_sync"
+      | "companion_pro"
+      | "self_hosted";
+    CompanionEntitlementQuotas: {
+      /** Format: int64 */
+      sync_storage_bytes: number;
+      max_devices: number;
+      max_gardens: number;
+      snapshot_retention_days: number;
+    };
+    CompanionEntitlementResponse: {
+      state: components["schemas"]["CompanionEntitlementState"];
+      plan: components["schemas"]["CompanionEntitlementPlan"];
+      features: string[];
+      quotas: components["schemas"]["CompanionEntitlementQuotas"];
+      expires_at?: components["schemas"]["Timestamp"];
+      grace_until?: components["schemas"]["Timestamp"];
+      key_id?: string;
+      /** @description Always true. Local core features, LAN/Tailscale pairing, local export/import, and local static Garden export are permanently free. */
+      local_features_free: boolean;
+    };
+    CompanionRelayStatusResponse: {
+      enabled: boolean;
+      air_gapped: boolean;
+      relay_url: string;
+      static_public_key: string;
+      spki_pins: string[];
+      connected: boolean;
+      lan_addresses: string[];
+      tailscale_addresses: string[];
+    };
+    CompanionGardenDeployment: {
+      slug: string;
+      title: string;
+      public_url: string;
+      custom_domain: string;
+      /** @enum {string} */
+      custom_domain_status: "none" | "pending" | "verified" | "failed";
+      verification_token: string;
+      page_count: number;
+      bundle_sha256: string;
+      /** @enum {string} */
+      status: "published" | "unpublished";
+      published_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    CompanionStatusResponse: {
+      mode: components["schemas"]["CompanionMode"];
+      endpoint_url: string;
+      vault_id: string;
+      device_id: string;
+      device_name: string;
+      configured: boolean;
+      authenticated: boolean;
+      vault_unlocked: boolean;
+      sync_enabled: boolean;
+      relay_enabled: boolean;
+      air_gapped: boolean;
+      air_gapped_by_env: boolean;
+      custom_entitlement_public_key: string;
+      last_head_commit_id: string;
+      /** Format: int64 */
+      last_server_seq: number;
+      last_synced_at?: components["schemas"]["Timestamp"];
+      last_sync_error: string;
+      open_conflict_count: number;
+      entitlement: components["schemas"]["CompanionEntitlementResponse"];
+      relay: components["schemas"]["CompanionRelayStatusResponse"];
+      gardens: components["schemas"]["CompanionGardenDeployment"][];
+    };
+    UpdateCompanionConfigRequest: {
+      endpoint_url?: string;
+      mode?: components["schemas"]["CompanionMode"];
+      device_name?: string;
+      sync_enabled?: boolean;
+      relay_enabled?: boolean;
+      air_gapped?: boolean;
+      custom_entitlement_public_key?: string;
+    };
+    CompanionAuthRequest: {
+      /** @enum {string} */
+      action: "register" | "login";
+      email: string;
+      password: string;
+    };
+    CompanionRecoveryPhraseRequest: {
+      /** @enum {string} */
+      action: "generate" | "unlock";
+      /** @description 24-word BIP-39 English recovery phrase required when action is unlock. */
+      mnemonic?: string;
+    };
+    CompanionRecoveryPhraseResponse: {
+      vault_id: string;
+      unlocked: boolean;
+      /** @description Returned once only when action is generate so the Human can back up their 24-word phrase offline. */
+      mnemonic?: string;
+      verify_tag: string;
+    };
+    CompanionSyncResponse: {
+      commit_id: string;
+      /** Format: int64 */
+      server_seq: number;
+      uploaded_blobs: number;
+      reused_blobs: number;
+      synced_files: number;
+      conflicts_created: number;
+      synced_at: components["schemas"]["Timestamp"];
+    };
+    CompanionSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: string;
+      masked_location: string;
+    };
+    CompanionSecretBlockedResponse: {
+      /** @enum {string} */
+      code: "COMPANION_SECRET_SCAN_BLOCKED" | "GARDEN_SECRET_SCAN_BLOCKED";
+      message: string;
+      findings: components["schemas"]["CompanionSecretFinding"][];
+    };
+    CompanionSyncConflict: {
+      id: components["schemas"]["Id"];
+      source_path: string;
+      conflict_path: string;
+      local_commit_id: string;
+      remote_commit_id: string;
+      remote_device_id: string;
+      local_content: string;
+      remote_content: string;
+      /** @enum {string} */
+      status:
+        | "open"
+        | "resolved_local"
+        | "resolved_remote"
+        | "resolved_merged"
+        | "dismissed";
+      resolved_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    CompanionSyncConflictListResponse: {
+      items: components["schemas"]["CompanionSyncConflict"][];
+    };
+    ResolveCompanionSyncConflictRequest: {
+      /** @enum {string} */
+      resolution: "keep_local" | "keep_remote" | "keep_merged" | "dismiss";
+      merged_content?: string;
+    };
+    CompanionSnapshotSummary: {
+      id: string;
+      /** @enum {string} */
+      source: "cloud" | "local";
+      /** @enum {string} */
+      kind: "sync" | "rollback" | "pre_rollback" | "manual" | "sync_checkpoint";
+      commit_id: string;
+      /** Format: int64 */
+      server_seq: number;
+      device_id: string;
+      file_count: number;
+      /** Format: int64 */
+      total_bytes: number;
+      summary: string;
+      target_commit_id?: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    CompanionSnapshotListResponse: {
+      items: components["schemas"]["CompanionSnapshotSummary"][];
+    };
+    CompanionRollbackResponse: {
+      pre_rollback_snapshot_id: string;
+      restored_snapshot_id: string;
+      new_commit_id: string;
+      restored_files: number;
+      rolled_back_at: components["schemas"]["Timestamp"];
+    };
+    CompanionGardenListResponse: {
+      items: components["schemas"]["CompanionGardenDeployment"][];
+    };
+    PublishCompanionGardenRequest: {
+      slug?: string;
+      title?: string;
+      description?: string;
+      /**
+       * @description When true, builds and returns the static zero-CDN bundle locally without making any outbound network call (permanently free).
+       * @default false
+       */
+      local_only: boolean;
+      page_keys?: string[];
+    };
+    CompanionGardenPublishedFile: {
+      path: string;
+      content_type: string;
+      sha256: string;
+      /** @description Populated for local_only static exports so the client can save the bundle offline. */
+      content_base64?: string;
+    };
+    PublishCompanionGardenResponse: {
+      slug: string;
+      title: string;
+      local_only: boolean;
+      public_url: string;
+      page_count: number;
+      bundle_sha256: string;
+      csp_policy: string;
+      published_at: components["schemas"]["Timestamp"];
+      files: components["schemas"]["CompanionGardenPublishedFile"][];
+    };
+    CompanionGardenCustomDomainRequest: {
+      domain: string;
+      /** @default false */
+      verify: boolean;
+    };
+    CompanionGardenCustomDomainResponse: {
+      slug: string;
+      domain: string;
+      /** @enum {string} */
+      status: "none" | "pending" | "verified" | "failed";
+      verification_token: string;
+      cname_target: string;
+    };
+    RedeemCompanionEntitlementRequest: {
+      /** @description License or voucher redemption code submitted to Companion Cloud POST /v1/billing/redeem. */
+      code?: string;
+      /** @description Optional offline LGRENT1 Ed25519 entitlement token installed directly without network access. */
+      token?: string;
+    };
     /**
      * @description Network IM channel provider identifier.
      * @enum {string}
@@ -19989,6 +22675,572 @@ export interface components {
     };
     IMChannelPairingVerifyRequest: {
       verify_code: string;
+    };
+    /** @enum {string} */
+    EnterpriseSSOProtocol: "oidc" | "saml" | "ldap";
+    PublicEnterpriseSSOProvider: {
+      id: components["schemas"]["Id"];
+      slug: string;
+      display_name: string;
+      protocol: components["schemas"]["EnterpriseSSOProtocol"];
+      enforce_sso_only: boolean;
+    };
+    PublicEnterpriseSSOProviderListResponse: {
+      enterprise_mode: boolean;
+      providers: components["schemas"]["PublicEnterpriseSSOProvider"][];
+    };
+    StartEnterpriseSSOLoginRequest: {
+      redirect_uri?: string;
+      post_login_path?: string;
+    };
+    StartEnterpriseSSOLoginResponse: {
+      authorization_url: string;
+      state: string;
+      expires_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseOrganization: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      slug: string;
+      display_name: string;
+      deployment_fingerprint: string;
+      /** @enum {string} */
+      status: "active" | "suspended";
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /**
+     * @description Organization RBAC role assigned to a Human Account.
+     * @enum {string}
+     */
+    EnterpriseRole: "owner" | "admin" | "security_admin" | "auditor" | "member";
+    /**
+     * @description Four-state graceful-degradation license status. unlicensed uses community tier defaults; active and grace allow normal operation; expired_readonly preserves historical reads, security policy locks, and compliance audit exports while blocking new admin mutations and shared inference calls.
+     * @enum {string}
+     */
+    EnterpriseLicenseState:
+      | "unlicensed"
+      | "active"
+      | "grace"
+      | "expired_readonly";
+    /**
+     * @description Licensed product tier for an on-premises enterprise deployment.
+     * @enum {string}
+     */
+    EnterpriseEdition:
+      | "community"
+      | "team"
+      | "enterprise"
+      | "airgap_enterprise";
+    EnterpriseLicenseModules: {
+      sso: boolean;
+      rbac: boolean;
+      policy_lock: boolean;
+      audit_export: boolean;
+      shared_inference_pool: boolean;
+      ldap: boolean;
+    };
+    EnterpriseLicenseDecision: {
+      state: components["schemas"]["EnterpriseLicenseState"];
+      edition: components["schemas"]["EnterpriseEdition"];
+      effective_seat_cap: number;
+      effective_max_inference_nodes: number;
+      effective_modules: components["schemas"]["EnterpriseLicenseModules"];
+      license_id?: string;
+      customer_name?: string;
+      customer_org_id?: string;
+      key_id?: string;
+      not_before?: components["schemas"]["Timestamp"];
+      expires_at?: components["schemas"]["Timestamp"];
+      grace_ends_at?: components["schemas"]["Timestamp"];
+      grace_days_remaining: number;
+      allow_historical_read: boolean;
+      allow_admin_write: boolean;
+      allow_shared_inference: boolean;
+      allow_audit_export: boolean;
+      enforce_security_policy_lock: boolean;
+      allow_license_install: boolean;
+      observed_at: components["schemas"]["Timestamp"];
+      next_high_water_mark: components["schemas"]["Timestamp"];
+      clock_rollback_detected: boolean;
+      /** Format: int64 */
+      clock_rollback_seconds: number;
+      warnings: string[];
+    };
+    EnterpriseStatusResponse: {
+      enterprise_mode: boolean;
+      strict_airgap: boolean;
+      organization?: components["schemas"]["EnterpriseOrganization"];
+      caller_role?: components["schemas"]["EnterpriseRole"];
+      occupied_seats: number;
+      license: components["schemas"]["EnterpriseLicenseDecision"];
+    };
+    UpdateEnterpriseOrganizationRequest: {
+      slug?: string;
+      display_name?: string;
+      deployment_fingerprint?: string;
+    };
+    EnterpriseLicenseResponse: {
+      occupied_seats: number;
+      decision: components["schemas"]["EnterpriseLicenseDecision"];
+    };
+    EnterpriseLicenseEnvelope: {
+      /** @enum {string} */
+      envelope_version: "lingerx.license/v1";
+      key_id: string;
+      payload_b64: string;
+      signature_b64: string;
+    };
+    InstallEnterpriseLicenseRequest: {
+      envelope: components["schemas"]["EnterpriseLicenseEnvelope"];
+    };
+    /** @enum {string} */
+    EnterpriseMembershipStatus:
+      | "active"
+      | "invited"
+      | "suspended"
+      | "offboarded";
+    EnterpriseMember: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      account_id: components["schemas"]["Id"];
+      actor_id?: components["schemas"]["Id"];
+      /** Format: email */
+      email: string;
+      role: components["schemas"]["EnterpriseRole"];
+      status: components["schemas"]["EnterpriseMembershipStatus"];
+      seat_occupied: boolean;
+      sso_provider_id?: components["schemas"]["Id"];
+      department: string;
+      joined_at?: components["schemas"]["Timestamp"];
+      offboarded_at?: components["schemas"]["Timestamp"];
+      offboard_reason?: string;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseMemberListResponse: {
+      members: components["schemas"]["EnterpriseMember"][];
+      occupied_seats: number;
+      seat_cap: number;
+    };
+    UpdateEnterpriseMemberRequest: {
+      role?: components["schemas"]["EnterpriseRole"];
+      status?: components["schemas"]["EnterpriseMembershipStatus"];
+      seat_occupied?: boolean;
+      department?: string;
+    };
+    OffboardEnterpriseMemberRequest: {
+      reason?: string;
+    };
+    OffboardEnterpriseMemberResponse: {
+      member: components["schemas"]["EnterpriseMember"];
+      /** Format: int64 */
+      revoked_sessions_count: number;
+      /** Format: int64 */
+      revoked_inference_tokens_count: number;
+    };
+    /** @enum {string} */
+    EnterpriseInvitationStatus: "pending" | "accepted" | "revoked" | "expired";
+    EnterpriseMemberInvitation: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /** Format: email */
+      email: string;
+      role: components["schemas"]["EnterpriseRole"];
+      status: components["schemas"]["EnterpriseInvitationStatus"];
+      invited_by_account_id: components["schemas"]["Id"];
+      expires_at: components["schemas"]["Timestamp"];
+      accepted_at?: components["schemas"]["Timestamp"];
+      revoked_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseMemberInvitationListResponse: {
+      invitations: components["schemas"]["EnterpriseMemberInvitation"][];
+    };
+    CreateEnterpriseMemberInvitationRequest: {
+      /** Format: email */
+      email: string;
+      role: components["schemas"]["EnterpriseRole"];
+      /** @default 168 */
+      ttl_hours: number;
+    };
+    CreateEnterpriseMemberInvitationResponse: {
+      invitation: components["schemas"]["EnterpriseMemberInvitation"];
+      /** @description One-time invitation secret returned only on creation. */
+      invite_token: string;
+    };
+    EnterpriseSSOProvider: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      slug: string;
+      display_name: string;
+      protocol: components["schemas"]["EnterpriseSSOProtocol"];
+      enabled: boolean;
+      issuer_url: string;
+      authorization_endpoint: string;
+      token_endpoint: string;
+      userinfo_endpoint: string;
+      jwks_uri: string;
+      client_id: string;
+      has_client_secret: boolean;
+      scopes: string[];
+      allowed_email_domains: string[];
+      default_role: components["schemas"]["EnterpriseRole"];
+      role_claim_name: string;
+      role_mapping: {
+        [key: string]: components["schemas"]["EnterpriseRole"];
+      };
+      jit_provisioning_enabled: boolean;
+      enforce_sso_only: boolean;
+      extra_config: {
+        [key: string]: unknown;
+      };
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseSSOProviderListResponse: {
+      providers: components["schemas"]["EnterpriseSSOProvider"][];
+    };
+    CreateEnterpriseSSOProviderRequest: {
+      slug: string;
+      display_name: string;
+      protocol: components["schemas"]["EnterpriseSSOProtocol"];
+      /** @default false */
+      enabled: boolean;
+      issuer_url?: string;
+      authorization_endpoint?: string;
+      token_endpoint?: string;
+      userinfo_endpoint?: string;
+      jwks_uri?: string;
+      client_id?: string;
+      client_secret?: string;
+      scopes?: string[];
+      allowed_email_domains?: string[];
+      default_role?: components["schemas"]["EnterpriseRole"];
+      role_claim_name?: string;
+      role_mapping?: {
+        [key: string]: components["schemas"]["EnterpriseRole"];
+      };
+      jit_provisioning_enabled?: boolean;
+      enforce_sso_only?: boolean;
+      extra_config?: {
+        [key: string]: unknown;
+      };
+    };
+    UpdateEnterpriseSSOProviderRequest: {
+      display_name?: string;
+      enabled?: boolean;
+      issuer_url?: string;
+      authorization_endpoint?: string;
+      token_endpoint?: string;
+      userinfo_endpoint?: string;
+      jwks_uri?: string;
+      client_id?: string;
+      client_secret?: string;
+      scopes?: string[];
+      allowed_email_domains?: string[];
+      default_role?: components["schemas"]["EnterpriseRole"];
+      role_claim_name?: string;
+      role_mapping?: {
+        [key: string]: components["schemas"]["EnterpriseRole"];
+      };
+      jit_provisioning_enabled?: boolean;
+      enforce_sso_only?: boolean;
+      extra_config?: {
+        [key: string]: unknown;
+      };
+    };
+    EnterpriseSecurityPolicy: {
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      policy_version: number;
+      airgap_zero_egress: boolean;
+      block_public_cloud_models: boolean;
+      allowed_model_providers: string[];
+      allowed_egress_cidrs: string[];
+      allow_external_mcp: boolean;
+      allowed_mcp_servers: string[];
+      allow_web_search: boolean;
+      allow_mobile_relay: boolean;
+      allow_skill_external_install: boolean;
+      require_sso_login: boolean;
+      max_session_ttl_hours: number;
+      audit_retention_days: number;
+      dlp_redact_secrets: boolean;
+      custom_rules: {
+        [key: string]: unknown;
+      };
+      locked_fields: string[];
+      updated_by_account_id?: components["schemas"]["Id"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    UpdateEnterpriseSecurityPolicyRequest: {
+      airgap_zero_egress: boolean;
+      block_public_cloud_models: boolean;
+      allowed_model_providers: string[];
+      allowed_egress_cidrs: string[];
+      allow_external_mcp: boolean;
+      allowed_mcp_servers: string[];
+      allow_web_search: boolean;
+      allow_mobile_relay: boolean;
+      allow_skill_external_install: boolean;
+      require_sso_login: boolean;
+      max_session_ttl_hours: number;
+      audit_retention_days: number;
+      dlp_redact_secrets: boolean;
+      custom_rules?: {
+        [key: string]: unknown;
+      };
+      locked_fields: string[];
+    };
+    /** @enum {string} */
+    EnterpriseAuditCategory:
+      | "auth"
+      | "rbac"
+      | "license"
+      | "policy"
+      | "inference"
+      | "audit"
+      | "session"
+      | "system";
+    /** @enum {string} */
+    EnterpriseAuditOutcome: "success" | "denied" | "failure" | "warning";
+    /** @enum {string} */
+    EnterpriseAuditSeverity: "info" | "warning" | "high" | "critical";
+    EnterpriseAuditEvent: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      chain_seq: number;
+      occurred_at: components["schemas"]["Timestamp"];
+      category: components["schemas"]["EnterpriseAuditCategory"];
+      action: string;
+      outcome: components["schemas"]["EnterpriseAuditOutcome"];
+      severity: components["schemas"]["EnterpriseAuditSeverity"];
+      actor_account_id?: string;
+      actor_actor_id?: string;
+      actor_email?: string;
+      actor_role?: string;
+      target_type?: string;
+      target_id?: string;
+      request_id?: string;
+      client_ip?: string;
+      user_agent?: string;
+      metadata?: {
+        [key: string]: unknown;
+      };
+      prev_hash: string;
+      event_hash: string;
+    };
+    EnterpriseAuditEventListResponse: {
+      events: components["schemas"]["EnterpriseAuditEvent"][];
+      /** Format: int64 */
+      next_before_seq?: number;
+      has_more: boolean;
+    };
+    ExportEnterpriseAuditReportRequest: {
+      /**
+       * Format: int64
+       * @default 1
+       */
+      from_seq: number;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      to_seq: number;
+      /** @default 10000 */
+      max_events: number;
+    };
+    EnterpriseAuditExportReport: {
+      /** @enum {string} */
+      schema: "lingerx.audit.export/v1";
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      exported_at: components["schemas"]["Timestamp"];
+      /** Format: int64 */
+      from_seq: number;
+      /** Format: int64 */
+      to_seq: number;
+      event_count: number;
+      start_prev_hash: string;
+      head_event_hash: string;
+      report_sha256: string;
+      events: components["schemas"]["EnterpriseAuditEvent"][];
+    };
+    /** @enum {string} */
+    EnterpriseInferenceProviderKind:
+      | "vllm"
+      | "sglang"
+      | "ollama"
+      | "omlx"
+      | "openai_compatible"
+      | "custom";
+    /** @enum {string} */
+    EnterpriseInferenceNodeStatus:
+      | "active"
+      | "draining"
+      | "disabled"
+      | "unhealthy";
+    /** @enum {string} */
+    EnterpriseInferenceHealthStatus:
+      | "unknown"
+      | "healthy"
+      | "degraded"
+      | "unhealthy";
+    EnterpriseInferenceNode: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      name: string;
+      endpoint_url: string;
+      provider_kind: components["schemas"]["EnterpriseInferenceProviderKind"];
+      has_api_key: boolean;
+      models: string[];
+      weight: number;
+      max_concurrency: number;
+      status: components["schemas"]["EnterpriseInferenceNodeStatus"];
+      health_status: components["schemas"]["EnterpriseInferenceHealthStatus"];
+      last_health_check_at?: components["schemas"]["Timestamp"];
+      last_latency_ms?: number;
+      last_error: string;
+      hardware_info: {
+        [key: string]: unknown;
+      };
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceNodeListResponse: {
+      nodes: components["schemas"]["EnterpriseInferenceNode"][];
+      max_inference_nodes: number;
+    };
+    CreateEnterpriseInferenceNodeRequest: {
+      name: string;
+      endpoint_url: string;
+      provider_kind: components["schemas"]["EnterpriseInferenceProviderKind"];
+      api_key?: string;
+      models?: string[];
+      /** @default 100 */
+      weight: number;
+      /** @default 16 */
+      max_concurrency: number;
+      status?: components["schemas"]["EnterpriseInferenceNodeStatus"];
+      hardware_info?: {
+        [key: string]: unknown;
+      };
+    };
+    UpdateEnterpriseInferenceNodeRequest: {
+      name?: string;
+      endpoint_url?: string;
+      provider_kind?: components["schemas"]["EnterpriseInferenceProviderKind"];
+      api_key?: string;
+      models?: string[];
+      weight?: number;
+      max_concurrency?: number;
+      status?: components["schemas"]["EnterpriseInferenceNodeStatus"];
+      hardware_info?: {
+        [key: string]: unknown;
+      };
+    };
+    /** @enum {string} */
+    EnterpriseInferenceQuotaScope: "org" | "role" | "account";
+    EnterpriseInferenceQuota: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      scope_type: components["schemas"]["EnterpriseInferenceQuotaScope"];
+      scope_id: string;
+      /** Format: int64 */
+      daily_token_limit: number;
+      /** Format: int64 */
+      monthly_token_limit: number;
+      daily_request_limit: number;
+      max_concurrent_requests: number;
+      allowed_models: string[];
+      enabled: boolean;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceQuotaListResponse: {
+      quotas: components["schemas"]["EnterpriseInferenceQuota"][];
+    };
+    UpsertEnterpriseInferenceQuotaRequest: {
+      scope_type: components["schemas"]["EnterpriseInferenceQuotaScope"];
+      scope_id: string;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      daily_token_limit: number;
+      /**
+       * Format: int64
+       * @default 0
+       */
+      monthly_token_limit: number;
+      /** @default 0 */
+      daily_request_limit: number;
+      /** @default 4 */
+      max_concurrent_requests: number;
+      allowed_models?: string[];
+      /** @default true */
+      enabled: boolean;
+    };
+    EnterpriseInferenceToken: {
+      id: components["schemas"]["Id"];
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      account_id: components["schemas"]["Id"];
+      label: string;
+      token_prefix: string;
+      allowed_models: string[];
+      expires_at?: components["schemas"]["Timestamp"];
+      last_used_at?: components["schemas"]["Timestamp"];
+      revoked_at?: components["schemas"]["Timestamp"];
+      revoked_reason?: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceTokenListResponse: {
+      tokens: components["schemas"]["EnterpriseInferenceToken"][];
+    };
+    CreateEnterpriseInferenceTokenRequest: {
+      account_id?: components["schemas"]["Id"];
+      label: string;
+      allowed_models?: string[];
+      expires_in_days?: number;
+    };
+    CreateEnterpriseInferenceTokenResponse: {
+      token: components["schemas"]["EnterpriseInferenceToken"];
+      /** @description Plaintext inference pool bearer token returned only once on creation. */
+      raw_token: string;
+    };
+    EnterpriseInferenceUsageDailyRecord: {
+      org_id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      usage_date: string;
+      account_id: components["schemas"]["Id"];
+      node_id: string;
+      model: string;
+      /** Format: int64 */
+      request_count: number;
+      /** Format: int64 */
+      error_count: number;
+      /** Format: int64 */
+      prompt_tokens: number;
+      /** Format: int64 */
+      completion_tokens: number;
+      /** Format: int64 */
+      total_tokens: number;
+      /** Format: int64 */
+      total_latency_ms: number;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    EnterpriseInferenceUsageResponse: {
+      records: components["schemas"]["EnterpriseInferenceUsageDailyRecord"][];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -20140,6 +23392,24 @@ export interface components {
       };
       content: {
         "application/json": components["schemas"]["SystemTelemetryErrorResponse"];
+      };
+    };
+    /** @description Tuning application conflicted with an in-flight apply or configuration drift since the checkup report was read. */
+    LocalHealthApplyConflict: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["LocalHealthApplyConflictErrorResponse"];
+      };
+    };
+    /** @description Rollback detected manual configuration edits made after the tuning snapshot was applied, or another rollback is already in progress. */
+    LocalHealthRollbackConflict: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["LocalHealthRollbackConflictErrorResponse"];
       };
     };
     /** @description The resource existed but was explicitly removed and cannot be reused. */
@@ -23012,6 +26282,138 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  listLocalComputerLocalVaults: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current local vault list view (with online/supported status). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultListView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  searchLocalComputerLocalVaults: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalVaultSearchRequest"];
+      };
+    };
+    responses: {
+      /** @description Ranked bounded note excerpts with line numbers and tags. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultSearchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  reindexLocalComputerLocalVaults: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LocalVaultReindexRequest"];
+      };
+    };
+    responses: {
+      /** @description Per-vault reindex summary statistics. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultReindexResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateLocalComputerLocalVaultAccess: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        vaultId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalVaultAccessUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local vault status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalVaultStatusItem"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getLocalComputerSystemTelemetry: {
     parameters: {
       query?: never;
@@ -23063,6 +26465,227 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getTenantLocalHealthSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-wide local model health summary rollup. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TenantLocalHealthSummaryResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getLocalHealthOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Full local model health overview for the requested Local Computer. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalHealthOverviewResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  runLocalHealthCheckup: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["RunLocalHealthCheckupRequest"];
+      };
+    };
+    responses: {
+      /** @description Newly generated local health checkup report and refreshed overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RunLocalHealthCheckupResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  applyLocalHealthTuning: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ApplyLocalHealthTuningRequest"];
+      };
+    };
+    responses: {
+      /** @description Recorded tuning snapshot, optional verification handle, and reload metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApplyLocalHealthTuningResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["LocalHealthApplyConflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rollbackLocalHealthTuning: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RollbackLocalHealthTuningRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated snapshot status and lists of restored and skipped parameter keys. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RollbackLocalHealthTuningResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["LocalHealthRollbackConflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  dismissLocalHealthFinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DismissLocalHealthFindingRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated report status and optional mute expiry timestamp. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DismissLocalHealthFindingResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateLocalHealthPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalHealthPolicyPatch"];
+      };
+    };
+    responses: {
+      /** @description Updated local model health policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["UpdateLocalHealthPolicyResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getLocalComputerPerfRollup: {
@@ -27712,6 +31335,104 @@ export interface operations {
           [name: string]: unknown;
         };
         content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  getLocalAirgapStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current local Air-Gapped Mode state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AirgapStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  setLocalAirgapStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AirgapToggleRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local Air-Gapped Mode state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AirgapStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  getLocalRuntimeModules: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current local runtime module pause state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalRuntimeModulesState"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  setLocalRuntimeModules: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalRuntimeModulesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local runtime module pause state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalRuntimeModulesState"];
+        };
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
@@ -33061,15 +36782,18 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Verified declarative .linger-agent.zip archive. */
+      /** @description Verified declarative .linger-agent.zip or encrypted .linger-backup.enc archive. */
       200: {
         headers: {
           "Content-Disposition"?: string;
           "X-Linger-Package-Sha256"?: string;
+          "X-Linger-Package-Encrypted"?: string;
+          "X-Linger-Package-Redactions-Count"?: string;
           [name: string]: unknown;
         };
         content: {
           "application/zip": string;
+          "application/octet-stream": string;
         };
       };
       400: components["responses"]["BadRequest"];
@@ -33087,10 +36811,54 @@ export interface operations {
       };
     };
   };
+  exportTenantAgentBundle: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentPackageBundleExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified v2.0 migration bundle (.linger-agent.zip or encrypted .linger-backup.enc). */
+      200: {
+        headers: {
+          "Content-Disposition"?: string;
+          "X-Linger-Package-Sha256"?: string;
+          "X-Linger-Package-Encrypted"?: string;
+          "X-Linger-Package-Redactions-Count"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/zip": string;
+          "application/octet-stream": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Bundle export refused because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+    };
+  };
   importTenantAgentPackage: {
     parameters: {
       query?: {
-        /** @description Validate and preview the import plan without creating an Agent. */
+        /** @description Validate and preview the import plan without creating or mutating state. */
         dry_run?: boolean;
       };
       header?: never;
@@ -33114,7 +36882,7 @@ export interface operations {
           "application/json": components["schemas"]["AgentPackageImportResponse"];
         };
       };
-      /** @description General Agent imported from the verified package. */
+      /** @description Agent(s) and optional workspace settings imported from the verified archive. */
       201: {
         headers: {
           [name: string]: unknown;
@@ -33129,13 +36897,15 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
-      /** @description Import refused because the archive contains detected credentials. */
+      /** @description Import refused because credentials were detected (blocked=true) or a passphrase is missing/invalid (error code PASSPHRASE_REQUIRED or INVALID_PASSPHRASE). */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+          "application/json":
+            | components["schemas"]["AgentPackageBlockedResponse"]
+            | components["schemas"]["ErrorResponse"];
         };
       };
     };
@@ -34855,6 +38625,922 @@ export interface operations {
       413: components["responses"]["PayloadTooLarge"];
     };
   };
+  getVaultMirrorStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Vault Mirror and Local Recovery status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateVaultMirrorSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["VaultMirrorSettingsPatchRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Vault Mirror and Local Recovery status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  syncVaultMirror: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Incremental mirror sync report. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorSyncResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getVaultMirrorTree: {
+    parameters: {
+      query?: {
+        agent_id?: components["schemas"]["Id"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Mirror file tree and sync status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorTreeResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getVaultMirrorFile: {
+    parameters: {
+      query: {
+        path: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Mirrored file content and line-level diff. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorFileDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  applyVaultMirrorEdits: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["VaultMirrorApplyRequest"];
+      };
+    };
+    responses: {
+      /** @description External local edits applied successfully. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorApplyResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Authoritative state moved since last mirror sync; retry with force=true to overwrite. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorApplyResponse"];
+        };
+      };
+      /** @description Apply blocked because secrets or redaction placeholders were detected in local edits. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorApplyResponse"];
+        };
+      };
+    };
+  };
+  discardVaultMirrorEdits: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["VaultMirrorDiscardRequest"];
+      };
+    };
+    responses: {
+      /** @description Specified local files restored from authoritative state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorDiscardResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  downloadVaultMirrorArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deterministic redacted Vault Mirror ZIP archive. */
+      200: {
+        headers: {
+          "Content-Disposition"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/zip": string;
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listRecoverySnapshots: {
+    parameters: {
+      query?: {
+        agent_id?: components["schemas"]["Id"];
+        trigger?: components["schemas"]["RecoverySnapshotTrigger"];
+        cursor?: components["schemas"]["Cursor"];
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paginated recovery snapshots. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["RecoverySnapshotCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Manual snapshot created. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Snapshot details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDetail"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Snapshot deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RecoverySnapshotUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated snapshot details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  diffRecoverySnapshot: {
+    parameters: {
+      query?: {
+        compare_to?: string;
+        path?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Line-level snapshot diff. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDiffResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  restoreRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["RecoverySnapshotRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Snapshot restored and local mirror refreshed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotRestoreResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getCompanionStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Complete Companion status view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateCompanionConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateCompanionConfigRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Companion status view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionStatusResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  authenticateCompanionCloud: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanionAuthRequest"];
+      };
+    };
+    responses: {
+      /** @description Authenticated Companion status view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionStatusResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  initializeCompanionRecoveryPhrase: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanionRecoveryPhraseRequest"];
+      };
+    };
+    responses: {
+      /** @description E2EE vault initialized or unlocked. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionRecoveryPhraseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  triggerCompanionSync: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Incremental E2EE sync completed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSyncResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description Sync hard-blocked because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSecretBlockedResponse"];
+        };
+      };
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCompanionSyncConflicts: {
+    parameters: {
+      query?: {
+        status?: "open" | "all";
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sync conflicts ordered newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSyncConflictListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  resolveCompanionSyncConflict: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        conflictId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ResolveCompanionSyncConflictRequest"];
+      };
+    };
+    responses: {
+      /** @description Resolved sync conflict record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSyncConflict"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCompanionSnapshots: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Combined cloud and local snapshot list ordered newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSnapshotListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rollbackCompanionSnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        snapshotId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Rollback completed with pre_rollback protection snapshot ID. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionRollbackResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCompanionGardens: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Hosted Public Garden deployments. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionGardenListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  publishCompanionGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PublishCompanionGardenRequest"];
+      };
+    };
+    responses: {
+      /** @description Public Garden static bundle built locally or published to Companion Cloud. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PublishCompanionGardenResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Publish hard-blocked because ScanSecretsForGarden detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionSecretBlockedResponse"];
+        };
+      };
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  unpublishCompanionGarden: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Public Garden unpublished. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  bindCompanionGardenCustomDomain: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        slug: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CompanionGardenCustomDomainRequest"];
+      };
+    };
+    responses: {
+      /** @description Custom domain binding or verification status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionGardenCustomDomainResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getCompanionRelayStatus: {
+    parameters: {
+      query?: {
+        refresh?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Companion Relay status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionRelayStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getCompanionEntitlement: {
+    parameters: {
+      query?: {
+        refresh?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Offline-verified entitlement state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionEntitlementResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  redeemCompanionEntitlementCode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RedeemCompanionEntitlementRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified and sealed entitlement state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CompanionEntitlementResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   listIMChannels: {
     parameters: {
       query?: never;
@@ -35009,6 +39695,906 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listPublicEnterpriseSSOProviders: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Enabled public SSO provider descriptors. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PublicEnterpriseSSOProviderListResponse"];
+        };
+      };
+      500: components["responses"]["InternalError"];
+    };
+  };
+  startEnterpriseSSOLogin: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["StartEnterpriseSSOLoginRequest"];
+      };
+    };
+    responses: {
+      /** @description Authorization redirect URL and OIDC state token. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["StartEnterpriseSSOLoginResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  completeEnterpriseSSOCallback: {
+    parameters: {
+      query: {
+        code?: string;
+        state: string;
+        error?: string;
+        error_description?: string;
+      };
+      header?: never;
+      path: {
+        providerSlug: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Authenticated enterprise session. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Session"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getEnterpriseStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current enterprise status and license evaluation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseStatusResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseOrganization: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseOrganizationRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated enterprise organization. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseOrganization"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getEnterpriseLicense: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current license state and seat usage. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseLicenseResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  installEnterpriseLicense: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InstallEnterpriseLicenseRequest"];
+      };
+    };
+    responses: {
+      /** @description Installed license decision. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseLicenseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseMembers: {
+    parameters: {
+      query?: {
+        status?: components["schemas"]["EnterpriseMembershipStatus"];
+        role?: components["schemas"]["EnterpriseRole"];
+        limit?: number;
+        offset?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Enterprise membership directory. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseMemberListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseMemberRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated enterprise membership. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseMember"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  offboardEnterpriseMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["OffboardEnterpriseMemberRequest"];
+      };
+    };
+    responses: {
+      /** @description Offboarding summary with revoked session and token counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OffboardEnterpriseMemberResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseMemberInvitations: {
+    parameters: {
+      query?: {
+        status?: components["schemas"]["EnterpriseInvitationStatus"];
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Invitation list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseMemberInvitationListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseMemberInvitation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseMemberInvitationRequest"];
+      };
+    };
+    responses: {
+      /** @description Created invitation and one-time token. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CreateEnterpriseMemberInvitationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  revokeEnterpriseMemberInvitation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        invitationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Invitation revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseSSOProviders: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Configured identity providers. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSSOProviderListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseSSOProvider: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseSSOProviderRequest"];
+      };
+    };
+    responses: {
+      /** @description Created SSO provider. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSSOProvider"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteEnterpriseSSOProvider: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        providerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Provider deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseSSOProvider: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        providerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseSSOProviderRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated SSO provider. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSSOProvider"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getEnterpriseSecurityPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective security policy lock configuration. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSecurityPolicy"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseSecurityPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseSecurityPolicyRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated security policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseSecurityPolicy"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseAuditEvents: {
+    parameters: {
+      query?: {
+        category?: components["schemas"]["EnterpriseAuditCategory"];
+        action?: string;
+        outcome?: components["schemas"]["EnterpriseAuditOutcome"];
+        actor_account_id?: components["schemas"]["Id"];
+        before_seq?: number;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Page of append-only audit events. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseAuditEventListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  exportEnterpriseAuditReport: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["ExportEnterpriseAuditReportRequest"];
+      };
+    };
+    responses: {
+      /** @description Hash-chained compliance audit report. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseAuditExportReport"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceNodes: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Inference pool nodes. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceNodeListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseInferenceNode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseInferenceNodeRequest"];
+      };
+    };
+    responses: {
+      /** @description Created inference pool node. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceNode"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteEnterpriseInferenceNode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        nodeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Inference node removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateEnterpriseInferenceNode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        nodeId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateEnterpriseInferenceNodeRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated inference pool node. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceNode"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceQuotas: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Configured inference quotas. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceQuotaListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  upsertEnterpriseInferenceQuota: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpsertEnterpriseInferenceQuotaRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved inference quota rule. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceQuota"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteEnterpriseInferenceQuota: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        quotaId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Quota rule deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceTokens: {
+    parameters: {
+      query?: {
+        account_id?: components["schemas"]["Id"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Scoped inference tokens. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceTokenListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createEnterpriseInferenceToken: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateEnterpriseInferenceTokenRequest"];
+      };
+    };
+    responses: {
+      /** @description Created token metadata and one-time secret value. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CreateEnterpriseInferenceTokenResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  revokeEnterpriseInferenceToken: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        tokenId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Token revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listEnterpriseInferenceUsage: {
+    parameters: {
+      query: {
+        from_date: string;
+        to_date: string;
+        account_id?: components["schemas"]["Id"];
+        node_id?: components["schemas"]["Id"];
+        model?: string;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Daily inference usage records. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["EnterpriseInferenceUsageResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
 }

@@ -83,7 +83,11 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   runtimeBusy: "Runtime settings can't change while this Agent is working.",
   skillsAndCapabilities: "Skills & capabilities",
   skillsAndCapabilitiesHint: "View built-in defaults and toggle custom skills",
+  localMirrorAndRecovery: "Local files & Time Machine",
+  localMirrorAndRecoveryHint:
+    "Browse mirrored SOUL/MEMORY files and restore past snapshots",
   agentActions: "Agent actions",
+  exportAgent: "Export Agent…",
   profileUnavailable: "Agent profile is unavailable.",
 
   // The avatar editor and the profile dialog.

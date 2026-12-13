@@ -97,6 +97,11 @@ fun LiveComputeSection(
     val sourceLocalLabel = stringResource(R.string.ops_compute_source_local)
     val sourceSubLabel = stringResource(R.string.ops_compute_source_subscription)
     val sourceByokLabel = stringResource(R.string.ops_compute_source_byok)
+    val checkupDoneToast = stringResource(R.string.local_health_run_done_toast)
+    val checkupAppliedToast = stringResource(R.string.local_health_applied_toast)
+    val checkupRolledBackToast = stringResource(R.string.local_health_rolled_back_toast)
+    val checkupDismissedToast = stringResource(R.string.local_health_dismissed_toast)
+    val checkupCmdCopiedToast = stringResource(R.string.local_health_cmd_copied_toast)
 
     LazyColumn(
         modifier = modifier
@@ -204,6 +209,36 @@ fun LiveComputeSection(
                             )
                         },
                         onOpenByok = { controller.openByokSheet(modelTargetId) },
+                    )
+                }
+            }
+
+            // 3b. Proactive Local Model Health Checkup Card
+            val healthOverview = ui.localHealthOverview
+            if (modelTargetId != null && healthOverview != null) {
+                item(key = "local_health_checkup") {
+                    LocalModelCheckupCard(
+                        overview = healthOverview,
+                        modelSource = ui.modelSource,
+                        localModels = ui.localModels,
+                        computerOnline = ui.activeComputer?.isOnline ?: healthOverview.online,
+                        runBusy = ui.localHealthRunBusy,
+                        rollbackBusy = ui.localHealthRollbackBusy,
+                        onOpenSheet = { controller.openLocalHealthSheet(modelTargetId) },
+                        onRunNow = { force ->
+                            controller.runLocalHealthCheckup(
+                                computerId = modelTargetId,
+                                force = force,
+                                doneToast = checkupDoneToast,
+                            )
+                        },
+                        onQuickRollback = { snapshotId ->
+                            controller.rollbackLocalHealthTuning(
+                                computerId = modelTargetId,
+                                snapshotId = snapshotId,
+                                rolledBackToast = checkupRolledBackToast,
+                            )
+                        },
                     )
                 }
             }
@@ -410,6 +445,63 @@ fun LiveComputeSection(
                     String.format(removedComputerPattern, name)
                 }
             },
+        )
+    }
+
+    val sheetHealthOverview = ui.localHealthOverview
+    if (ui.localHealthSheetOpen && modelTargetId != null && sheetHealthOverview != null) {
+        LocalModelCheckupSheet(
+            overview = sheetHealthOverview,
+            computerOnline = ui.activeComputer?.isOnline ?: sheetHealthOverview.online,
+            loading = ui.localHealthLoading,
+            runBusy = ui.localHealthRunBusy,
+            applyBusy = ui.localHealthApplyBusy,
+            applyStage = ui.localHealthApplyStage,
+            rollbackBusy = ui.localHealthRollbackBusy,
+            dismissBusy = ui.localHealthDismissBusy,
+            error = ui.localHealthError,
+            applyConflict = ui.localHealthApplyConflict,
+            driftDialog = ui.localHealthRollbackDriftDialog,
+            onDismiss = { controller.dismissLocalHealthSheet() },
+            onRunCheckup = { force ->
+                controller.runLocalHealthCheckup(
+                    computerId = modelTargetId,
+                    force = force,
+                    doneToast = checkupDoneToast,
+                )
+            },
+            onApplyFindings = { reportId, findingIds, expectedGen ->
+                controller.applyLocalHealthTuning(
+                    computerId = modelTargetId,
+                    reportId = reportId,
+                    findingIds = findingIds,
+                    expectedDaemonConfigGen = expectedGen,
+                    appliedToast = checkupAppliedToast,
+                )
+            },
+            onRollbackSnapshot = { snapshotId, force, skipDrifted ->
+                controller.rollbackLocalHealthTuning(
+                    computerId = modelTargetId,
+                    snapshotId = snapshotId,
+                    force = force,
+                    skipDriftedKeys = skipDrifted,
+                    rolledBackToast = checkupRolledBackToast,
+                )
+            },
+            onDismissRollbackDriftDialog = { controller.dismissLocalHealthRollbackDriftDialog() },
+            onDismissFinding = { reportId, action, findingId, ruleId, dedup, snoozeDays ->
+                controller.dismissLocalHealthFinding(
+                    computerId = modelTargetId,
+                    reportId = reportId,
+                    action = action,
+                    findingId = findingId,
+                    ruleId = ruleId,
+                    dedupFingerprint = dedup,
+                    snoozeDays = snoozeDays,
+                    doneToast = checkupDismissedToast,
+                )
+            },
+            onCopyCommandToast = { controller.toastCallback(checkupCmdCopiedToast) },
         )
     }
 }

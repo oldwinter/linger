@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +21,45 @@ import (
 
 const MaxEvents = 2000
 const Retention = 15 * time.Minute
+
+// Canonical traffic source names recorded in networkactivity events.
+const (
+	SourceModel   = "model"
+	SourceSearch  = "search"
+	SourceSync    = "sync"
+	SourceRelay   = "relay"
+	SourceGarden  = "garden"
+	SourceGateway = "gateway"
+)
+
+// ReasonBlockedByAirgap tags network activity events stopped before dialing by
+// local Air-Gapped Mode.
+const ReasonBlockedByAirgap = "blocked_by_airgap"
+
+// ErrBlockedByAirgap reports that a request was stopped before dialing because
+// Air-Gapped Mode restricts traffic to loopback-only destinations.
+var ErrBlockedByAirgap = errors.New("outbound request blocked by air-gapped mode")
+
+type airgapRequestChecker struct {
+	check func(req *http.Request) bool
+}
+
+var registeredAirgapChecker atomic.Pointer[airgapRequestChecker]
+
+// SetAirgapChecker registers the process-wide Air-Gapped Mode pre-dial gate so
+// every observed transport stops non-loopback requests with 0 bytes sent.
+func SetAirgapChecker(check func(req *http.Request) bool) {
+	if check == nil {
+		registeredAirgapChecker.Store(nil)
+		return
+	}
+	registeredAirgapChecker.Store(&airgapRequestChecker{check: check})
+}
+
+func blockedByAirgap(req *http.Request) bool {
+	checker := registeredAirgapChecker.Load()
+	return checker != nil && checker.check != nil && checker.check(req)
+}
 
 type Scope struct {
 	Owner string
@@ -38,14 +78,17 @@ type Event struct {
 	Received  int64  `json:"received"`
 	Estimated bool   `json:"estimated"`
 	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
 	Room      string `json:"room,omitempty"`
 	Turn      string `json:"turn,omitempty"`
 	owner     string
 }
 
 type Ledger struct {
-	mu     sync.Mutex
-	events []Event
+	mu         sync.Mutex
+	events     []Event
+	nextSinkID uint64
+	sinks      []sinkEntry
 }
 
 type key struct{}
@@ -98,26 +141,98 @@ func (l *Ledger) Clear(owner string) {
 	l.events = kept
 }
 
-func (l *Ledger) record(e Event) {
+// RecordBlocked appends a zero-byte blocked event for an outbound attempt that
+// was refused before dialing (for example under Air-Gapped mode).
+func (l *Ledger) RecordBlocked(scope Scope, source, kind, host string) {
+	l.RecordBlockedWithReason(scope, source, kind, host, "")
+}
+
+// RecordBlockedWithReason records one pre-dial blocked attempt with 0 bytes
+// transferred and an explicit structured reason code.
+func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, reason string) {
+	if l == nil {
+		return
+	}
+	if source == "" {
+		source = SourceSync
+	}
+	if kind == "" {
+		kind = "unknown"
+	}
+	l.record(Event{
+		ID:       newEventID(),
+		Source:   source,
+		Kind:     kind,
+		Target:   target(targetHost),
+		Boundary: "blocked",
+		State:    "blocked",
+		Reason:   reason,
+		Room:     scope.Room,
+		Turn:     scope.Turn,
+		owner:    scope.Owner,
+	})
+}
+
+func newEventID() string {
+	var nonce [12]byte
+	_, _ = rand.Read(nonce[:])
+	return hex.EncodeToString(nonce[:])
+}
+
+// BlockedCount returns the number of retained blocked events matching owner
+// (or all owners when owner is empty) and optional reason.
+func (l *Ledger) BlockedCount(owner, reason string) int {
+	if l == nil {
+		return 0
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.prune(time.Now().UnixMilli())
+	count := 0
+	for _, e := range l.events {
+		if owner != "" && e.owner != owner {
+			continue
+		}
+		if e.State != "blocked" {
+			continue
+		}
+		if reason != "" && e.Reason != reason {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func (l *Ledger) record(e Event) {
+	l.mu.Lock()
 	e.At = time.Now().UnixMilli()
+	obs := ObservedEvent{Owner: e.owner, Event: e}
+	sinks := l.snapshotSinksLocked()
 	l.prune(e.At)
 	// Coalesce stream fragments without losing the direction or time of bytes.
+	coalesced := false
 	for i := len(l.events) - 1; i >= 0 && l.events[i].At/250 == e.At/250; i-- {
 		last := l.events[i]
 		if last.ID == e.ID && last.State == e.State && last.Boundary == e.Boundary && (last.Sent > 0) == (e.Sent > 0) {
 			e.Sent += last.Sent
 			e.Received += last.Received
 			l.events[i] = e
-			return
+			coalesced = true
+			break
 		}
 	}
-	if len(l.events) >= MaxEvents {
-		l.events[0] = Event{}
-		l.events = l.events[1:]
+	if !coalesced {
+		if len(l.events) >= MaxEvents {
+			l.events[0] = Event{}
+			l.events = l.events[1:]
+		}
+		l.events = append(l.events, e)
 	}
-	l.events = append(l.events, e)
+	l.mu.Unlock()
+	if len(sinks) > 0 {
+		dispatchSinks(sinks, obs)
+	}
 }
 
 func boundary(peer net.Addr, opaque bool) string {
@@ -162,18 +277,38 @@ func target(host string) string {
 
 var ErrDenied = errors.New("network request declined")
 
+// ErrBlocked reports an outbound request refused by policy before any socket
+// dial occurs (zero bytes sent or received). It wraps ErrDenied.
+var ErrBlocked = fmt.Errorf("%w: blocked by outbound policy", ErrDenied)
+
 type transport struct {
 	base           http.RoundTripper
 	source, kind   string
 	device, opaque bool
+	allow          func(context.Context, Event) bool
+	fallbackLedger *Ledger
 }
 
 func ServerTransport(base http.RoundTripper, source, kind string) http.RoundTripper {
-	return transport{base, source, kind, false, false}
+	return transport{base: base, source: source, kind: kind}
+}
+
+// GuardedServerTransport wraps base like ServerTransport and evaluates allow
+// before every outbound request. Returning false closes the request body,
+// records a zero-byte state="blocked", boundary="blocked" event, and fails with
+// ErrBlocked without dialing the network.
+func GuardedServerTransport(base http.RoundTripper, ledger *Ledger, source, kind string, allow func(context.Context, Event) bool) http.RoundTripper {
+	return transport{
+		base:           base,
+		source:         source,
+		kind:           kind,
+		allow:          allow,
+		fallbackLedger: ledger,
+	}
 }
 
 func DeviceTransport(base http.RoundTripper, source, kind string, opaque bool) http.RoundTripper {
-	return transport{base, source, kind, true, opaque}
+	return transport{base: base, source: source, kind: kind, device: true, opaque: opaque}
 }
 
 func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -185,12 +320,51 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.device && o.ledger == nil {
 		o.ledger = &Device
 	}
+	if o.ledger == nil && t.fallbackLedger != nil {
+		o.ledger = t.fallbackLedger
+	}
+	if t.allow != nil {
+		blocked := Event{
+			ID:       newEventID(),
+			Source:   t.source,
+			Kind:     t.kind,
+			Target:   target(req.URL.Hostname()),
+			Boundary: "blocked",
+			State:    "blocked",
+			Room:     o.scope.Room,
+			Turn:     o.scope.Turn,
+			owner:    o.scope.Owner,
+		}
+		if !t.allow(req.Context(), blocked) {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			if o.ledger != nil {
+				o.ledger.record(blocked)
+			}
+			return nil, ErrBlocked
+		}
+	}
 	if o.ledger == nil {
+		if blockedByAirgap(req) {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, ErrBlockedByAirgap
+		}
 		return base.RoundTrip(req)
 	}
-	var nonce [12]byte
-	rand.Read(nonce[:])
-	e := Event{ID: hex.EncodeToString(nonce[:]), Source: t.source, Kind: t.kind, Target: target(req.URL.Hostname()), Boundary: "unknown", Room: o.scope.Room, Turn: o.scope.Turn, owner: o.scope.Owner}
+	e := Event{ID: newEventID(), Source: t.source, Kind: t.kind, Target: target(req.URL.Hostname()), Boundary: "unknown", Room: o.scope.Room, Turn: o.scope.Turn, owner: o.scope.Owner}
+	if blockedByAirgap(req) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		e.State = "blocked"
+		e.Boundary = "blocked"
+		e.Reason = ReasonBlockedByAirgap
+		o.ledger.record(e)
+		return nil, ErrBlockedByAirgap
+	}
 	// A GET's encoded query is application data too. Only its length survives.
 	queryBytes := int64(len(req.URL.RawQuery))
 	if o.before != nil && t.source == "search" {
@@ -234,6 +408,10 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			mu.Lock()
 			defer mu.Unlock()
+			if wrote {
+				return
+			}
+			wrote = true
 			n := consumed.Swap(0)
 			if info.Err == nil {
 				if req.ContentLength > 0 {
@@ -242,7 +420,6 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				n += queryBytes
 			}
 			log("sent", n, 0, info.Err != nil)
-			wrote = true
 		},
 	}
 	out := req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
@@ -253,7 +430,15 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !wrote {
-		log("sent", consumed.Load(), 0, true)
+		wrote = true
+		n := consumed.Swap(0)
+		if err == nil {
+			if req.ContentLength > 0 {
+				n = req.ContentLength
+			}
+			n += queryBytes
+		}
+		log("sent", n, 0, err != nil)
 	}
 	if err != nil {
 		log(result(req.Context(), err), 0, 0, false)
@@ -329,16 +514,46 @@ func (r *reader) Close() error {
 }
 
 // Socket counts complete application frames, excluding transport framing.
-type Socket struct{ event Event }
+type Socket struct {
+	event  Event
+	ledger *Ledger
+}
 
 func NewSocket(peer net.Addr, host string) Socket {
-	var id [12]byte
-	rand.Read(id[:])
-	e := Event{ID: hex.EncodeToString(id[:]), Source: "sync", Kind: "unknown", Target: target(host), Boundary: boundary(peer, false)}
+	return NewSourceSocket(nil, Scope{}, peer, host, SourceSync, "unknown")
+}
+
+// NewSourceSocket creates a Socket tagged with an explicit source (such as
+// SourceRelay, SourceSync, or SourceGarden) and kind. When ledger is nil,
+// frames are recorded on the process-local Device ledger.
+func NewSourceSocket(ledger *Ledger, scope Scope, peer net.Addr, host, source, kind string) Socket {
+	if source == "" {
+		source = SourceSync
+	}
+	if kind == "" {
+		kind = "unknown"
+	}
+	e := Event{
+		ID:       newEventID(),
+		Source:   source,
+		Kind:     kind,
+		Target:   target(host),
+		Boundary: boundary(peer, false),
+		Room:     scope.Room,
+		Turn:     scope.Turn,
+		owner:    scope.Owner,
+	}
 	if e.Boundary == "local" && e.Target != "localhost" && !net.ParseIP(host).IsLoopback() {
 		e.Boundary = "proxy"
 	}
-	return Socket{event: e}
+	return Socket{event: e, ledger: ledger}
+}
+
+func (s Socket) targetLedger() *Ledger {
+	if s.ledger != nil {
+		return s.ledger
+	}
+	return &Device
 }
 
 func (s Socket) Frame(sent, received int) {
@@ -352,7 +567,20 @@ func (s Socket) Frame(sent, received int) {
 	if sent > 0 {
 		e.State = "sent"
 	}
-	Device.record(e)
+	s.targetLedger().record(e)
+}
+
+// RecordBlocked records a zero-byte blocked event on the socket's ledger.
+func (s Socket) RecordBlocked() {
+	if s.event.ID == "" {
+		return
+	}
+	e := s.event
+	e.Sent = 0
+	e.Received = 0
+	e.State = "blocked"
+	e.Boundary = "blocked"
+	s.targetLedger().record(e)
 }
 
 // ModelChunk accepts only fixed-format application metadata from the managed

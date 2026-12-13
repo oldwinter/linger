@@ -1,0 +1,297 @@
+import {
+  ArrowRight01Icon,
+  Cancel01Icon,
+  CheckmarkCircle02Icon,
+  Clock01Icon,
+  Folder01Icon,
+  KeyboardIcon,
+  LayoutGridIcon,
+  Message01Icon,
+  SmartPhone01Icon,
+  SparklesIcon,
+  ViewOffIcon,
+} from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+
+import type { DesktopOnboardingLxMilestoneId } from "@/app/desktop-shell";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { pairedPhonesQueryOptions } from "@/features/settings/phone-queries";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { useOnboardingLx } from "./bridge";
+import { useWorkspaceMode } from "./context";
+import { ensureOnboardingLxStyles } from "./onboarding-lx-styles";
+import { onboardingLxMessages as m } from "./onboarding-lx.messages";
+import { formatAcceleratorInline } from "./shortcut-keys";
+
+export function OnboardingLxChecklistDrawer() {
+  ensureOnboardingLxStyles();
+  const onboarding = useOnboardingLx();
+  const mode = useWorkspaceMode();
+  const { client } = useTeamHubRuntime();
+  const t = useT();
+  const { isDesktop, desktopState, state } = onboarding;
+  const phonesQuery = useQuery({
+    ...pairedPhonesQueryOptions(client),
+    enabled: !state.milestones.phone_paired,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const pairedPhoneCount =
+    (phonesQuery.data?.items.length ?? 0) +
+    (desktopState?.quickPhonePairing?.pairedDeviceCount ?? 0);
+  useEffect(() => {
+    if (pairedPhoneCount > 0 && !state.milestones.phone_paired) {
+      onboarding.recordMilestone("phone_paired");
+    }
+  }, [onboarding, pairedPhoneCount, state.milestones.phone_paired]);
+  const platform = desktopState?.platform ?? "darwin";
+  const accel =
+    desktopState?.shortcuts.quickPanel.accelerator ??
+    "CommandOrControl+Alt+Space";
+  const keys = formatAcceleratorInline(accel, platform);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onboarding.setChecklistOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onboarding]);
+
+  const items: readonly {
+    readonly id: DesktopOnboardingLxMilestoneId;
+    readonly icon: typeof Message01Icon;
+    readonly title: string;
+    readonly desc: string;
+    readonly desktopOnly?: boolean;
+    readonly actionLabel: string;
+    readonly onAction: () => void;
+  }[] = [
+    {
+      id: "first_chat",
+      icon: Message01Icon,
+      title: t(m.milestoneFirstChatTitle),
+      desc: t(m.milestoneFirstChatDesc),
+      actionLabel: t(m.milestoneActionGo),
+      onAction: () => {
+        onboarding.setChecklistOpen(false);
+        onboarding.fillComposerAndClose();
+      },
+    },
+    {
+      id: "quick_panel",
+      icon: KeyboardIcon,
+      title: t(m.milestoneQuickPanelTitle, { keys }),
+      desc: t(m.milestoneQuickPanelDesc),
+      desktopOnly: !isDesktop,
+      actionLabel: t(m.milestoneActionGo),
+      onAction: () => {
+        onboarding.openGuide({ mode: "revisit", step: 1 });
+      },
+    },
+    {
+      id: "folder_grant",
+      icon: Folder01Icon,
+      title: t(m.milestoneFolderGrantTitle),
+      desc: t(m.milestoneFolderGrantDesc),
+      actionLabel: t(m.milestoneActionOpen),
+      onAction: () => {
+        if (isDesktop) {
+          void onboarding.pickReadOnlyFolder();
+        } else {
+          onboarding.openSettingsSection("computers");
+        }
+      },
+    },
+    {
+      id: "routine_or_helper",
+      icon: Clock01Icon,
+      title: t(m.milestoneRoutineTitle),
+      desc: t(m.milestoneRoutineDesc),
+      actionLabel: t(m.milestoneActionOpen),
+      onAction: () => {
+        onboarding.setChecklistOpen(false);
+        onboarding.recordMilestone("routine_or_helper");
+        mode?.setRequest({ tool: "routines" });
+      },
+    },
+    {
+      id: "phone_paired",
+      icon: SmartPhone01Icon,
+      title: t(m.milestonePhoneTitle),
+      desc: t(m.milestonePhoneDesc),
+      actionLabel: t(m.milestoneActionOpen),
+      onAction: () => {
+        onboarding.openPhonePairing();
+      },
+    },
+    {
+      id: "expert_preview",
+      icon: LayoutGridIcon,
+      title: t(m.milestoneExpertTitle),
+      desc: t(m.milestoneExpertDesc),
+      actionLabel: t(m.milestoneActionGo),
+      onAction: () => {
+        onboarding.setChecklistOpen(false);
+        onboarding.recordMilestone("expert_preview");
+        mode?.explore();
+      },
+    },
+  ];
+
+  const progressPct = Math.round(
+    (onboarding.completedCount / onboarding.totalCount) * 100,
+  );
+
+  return (
+    <div
+      className="olx-drawer-root olx-drawer-backdrop"
+      data-testid="onboarding-lx-checklist-backdrop"
+    >
+      <button
+        aria-label={t(m.closeGuide)}
+        className="fixed inset-0 cursor-default bg-transparent"
+        data-voice-close=""
+        onClick={() => onboarding.setChecklistOpen(false)}
+        tabIndex={-1}
+        type="button"
+      />
+      <aside
+        aria-label={t(m.checklistTitle)}
+        className="olx-drawer"
+        data-testid="onboarding-lx-checklist-drawer"
+        role="dialog"
+      >
+        <div className="border-b border-border px-4 py-3.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                <Icon
+                  className="olx-accent-text"
+                  icon={SparklesIcon}
+                  size={15}
+                />
+                <span>{t(m.checklistTitle)}</span>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {onboarding.completedCount >= onboarding.totalCount
+                  ? t(m.checklistAllDone)
+                  : t(m.checklistSubtitle)}
+              </p>
+            </div>
+            <button
+              aria-label={t(m.closeGuide)}
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+              data-voice-close=""
+              onClick={() => onboarding.setChecklistOpen(false)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={14} />
+            </button>
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+              <div
+                className="olx-accent-fill h-full rounded-full transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <span className="text-[11px] font-medium tabular-nums text-muted-foreground">
+              {onboarding.completedCount}/{onboarding.totalCount}
+            </span>
+          </div>
+        </div>
+
+        <ul className="workspace-scrollbar flex-1 divide-y divide-border overflow-y-auto px-2 py-1.5">
+          {items.map((item) => {
+            const done = Boolean(state.milestones[item.id]);
+            return (
+              <li
+                className="flex items-start gap-2.5 rounded-xl px-2 py-2.5 transition-colors hover:bg-accent"
+                data-milestone-done={done ? "true" : "false"}
+                data-testid={`onboarding-lx-milestone-${item.id}`}
+                key={item.id}
+              >
+                <span
+                  className={cn(
+                    "olx-milestone-badge mt-0.5",
+                    done && "olx-milestone-badge--done",
+                  )}
+                >
+                  <Icon
+                    icon={done ? CheckmarkCircle02Icon : item.icon}
+                    size={13}
+                  />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={cn(
+                      "text-xs font-medium leading-snug",
+                      done
+                        ? "text-muted-foreground line-through"
+                        : "text-foreground",
+                    )}
+                  >
+                    {item.title}
+                  </div>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                    {item.desc}
+                  </p>
+                </div>
+                {item.desktopOnly ? (
+                  <span className="shrink-0 rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                    {t(m.checklistDesktopOnly)}
+                  </span>
+                ) : done ? (
+                  <span className="olx-accent-text shrink-0 text-[11px] font-medium">
+                    {t(m.milestoneActionDone)}
+                  </span>
+                ) : (
+                  <Button
+                    className="shrink-0"
+                    onClick={item.onAction}
+                    size="compact"
+                    tone="ghost"
+                  >
+                    {item.actionLabel}
+                    <Icon icon={ArrowRight01Icon} size={12} />
+                  </Button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+
+        <div className="flex items-center justify-between gap-2 border-t border-border bg-muted/40 px-3.5 py-2.5">
+          <button
+            className="olx-accent-text inline-flex items-center gap-1 text-xs font-medium hover:underline"
+            data-testid="onboarding-lx-drawer-reopen-guide"
+            onClick={() => onboarding.openGuide({ mode: "revisit" })}
+            type="button"
+          >
+            <Icon icon={SparklesIcon} size={13} />
+            <span>{t(m.checklistReopenGuide)}</span>
+          </button>
+          <button
+            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+            data-testid="onboarding-lx-hide-pill"
+            data-voice-close=""
+            onClick={() => onboarding.setChecklistDismissed(true)}
+            type="button"
+          >
+            <Icon icon={ViewOffIcon} size={13} />
+            <span>{t(m.checklistHidePill)}</span>
+          </button>
+        </div>
+      </aside>
+    </div>
+  );
+}

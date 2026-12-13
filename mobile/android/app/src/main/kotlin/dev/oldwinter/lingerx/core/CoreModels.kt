@@ -176,6 +176,7 @@ data class HostProfileDto(
     @SerialName("tailscale_url") val tailscaleUrl: String? = null,
     @SerialName("relay_url") val relayUrl: String? = null,
     @SerialName("relay_urls") val relayUrls: List<String> = emptyList(),
+    @SerialName("relay_static_public_keys") val relayStaticPublicKeys: Map<String, String> = emptyMap(),
     @SerialName("lan_noise_urls") val lanNoiseUrls: List<String> = emptyList(),
     @SerialName("host_public_key") val hostPublicKey: String? = null,
     @SerialName("preferred_route") val preferredRoute: String? = null,
@@ -212,6 +213,144 @@ data class NeedsYouInboxCountsDto(
 )
 
 @Serializable
+data class RouteEventDto(
+    val kind: String = "",
+    @SerialName("from_tier") val fromTier: String = "",
+    @SerialName("to_tier") val toTier: String = "",
+    @SerialName("from_endpoint") val fromEndpoint: String = "",
+    @SerialName("to_endpoint") val toEndpoint: String = "",
+    @SerialName("relay_host") val relayHost: String = "",
+    @SerialName("rtt_ms") val rttMs: Long = 0L,
+    @SerialName("static_public_key_pinned") val staticPublicKeyPinned: Boolean = false,
+    @SerialName("spki_pinned") val spkiPinned: Boolean = false,
+    val reason: String = "",
+    val timestamp: String = "",
+)
+
+@Serializable
+data class RouteDiagnosticsDto(
+    @SerialName("active_tier") val activeTier: String = "",
+    @SerialName("active_endpoint") val activeEndpoint: String = "",
+    @SerialName("preferred_route") val preferredRoute: String = "auto",
+    @SerialName("relay_host") val relayHost: String = "",
+    @SerialName("relay_static_public_key") val relayStaticPublicKey: String = "",
+    @SerialName("static_public_key_pinned") val staticPublicKeyPinned: Boolean = false,
+    @SerialName("spki_pinned") val spkiPinned: Boolean = false,
+    @SerialName("spki_pin_count") val spkiPinCount: Int = 0,
+    @SerialName("e2e_encrypted") val e2eEncrypted: Boolean = false,
+    @SerialName("rtt_ms") val rttMs: Long = 0L,
+    @SerialName("last_transition") val lastTransition: RouteEventDto? = null,
+    @SerialName("upgrade_count") val upgradeCount: Int = 0,
+    @SerialName("downgrade_count") val downgradeCount: Int = 0,
+    @SerialName("updated_at") val updatedAt: String = "",
+)
+
+enum class RouteTierKind {
+    LAN,
+    TAILSCALE,
+    RELAY,
+    UNKNOWN,
+}
+
+data class TransparentRouteBadgeState(
+    val tier: RouteTierKind,
+    val rttMs: Int,
+    val isEndToEndEncrypted: Boolean,
+    val relayHost: String,
+    val staticPublicKeyPinned: Boolean,
+    val spkiPinned: Boolean,
+    val spkiPinCount: Int,
+    val preferredRoute: String,
+    val canTryLanUpgrade: Boolean,
+)
+
+fun normalizeRouteTierKind(rawTier: String?, fallbackVia: String? = null): RouteTierKind {
+    val primary = rawTier?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+    val candidate = primary.ifEmpty { fallbackVia?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty() }
+    return when (candidate) {
+        "lan", "primary" -> RouteTierKind.LAN
+        "tailscale", "fallback" -> RouteTierKind.TAILSCALE
+        "relay" -> RouteTierKind.RELAY
+        else -> RouteTierKind.UNKNOWN
+    }
+}
+
+fun extractEndpointHost(rawUrl: String?): String {
+    val trimmed = rawUrl?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    val withoutScheme = trimmed.substringAfter("://", "")
+    if (withoutScheme.isEmpty()) return ""
+    return withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#').lowercase(java.util.Locale.ROOT)
+}
+
+/**
+ * Resolves transparent 3-tier route presentation (LAN Direct / Tailscale / E2EE Relay),
+ * live RTT, E2EE lock state, Relay host, and pinning posture without ever disguising
+ * a Relay route as direct LAN.
+ */
+fun resolveTransparentRoute(
+    activeHost: HostProfileDto?,
+    routeDiagnostics: RouteDiagnosticsDto?,
+    activeRouteTier: String?,
+    activeVia: String?,
+    activeEndpoint: String?,
+    rttMs: Int,
+    relayEncrypted: Boolean,
+    relayHost: String? = null,
+    staticPublicKeyPinned: Boolean = false,
+    spkiPinned: Boolean = false,
+): TransparentRouteBadgeState {
+    val tier = normalizeRouteTierKind(
+        rawTier = routeDiagnostics?.activeTier?.takeIf { it.isNotBlank() } ?: activeRouteTier,
+        fallbackVia = activeVia,
+    )
+    val effectiveRtt = routeDiagnostics?.rttMs?.toInt()?.takeIf { it > 0 }
+        ?: rttMs.takeIf { it > 0 }
+        ?: activeHost?.lastRttMs?.takeIf { it > 0 }
+        ?: 0
+    val ep = routeDiagnostics?.activeEndpoint?.takeIf { it.isNotBlank() }
+        ?: activeEndpoint?.takeIf { it.isNotBlank() }
+        ?: activeHost?.primaryUrl.orEmpty()
+    val effectiveRelayHost = if (tier == RouteTierKind.RELAY) {
+        routeDiagnostics?.relayHost?.takeIf { it.isNotBlank() }
+            ?: relayHost?.takeIf { it.isNotBlank() }
+            ?: extractEndpointHost(ep)
+    } else {
+        ""
+    }
+    val effectiveEncrypted = when {
+        tier == RouteTierKind.RELAY -> true
+        routeDiagnostics != null -> routeDiagnostics.e2eEncrypted || relayEncrypted
+        relayEncrypted -> true
+        ep.startsWith("https://", ignoreCase = true) || ep.startsWith("wss://", ignoreCase = true) -> true
+        activeHost != null -> activeHost.tls
+        else -> false
+    }
+    val effectiveStaticPinned = tier == RouteTierKind.RELAY &&
+        (routeDiagnostics?.staticPublicKeyPinned == true || staticPublicKeyPinned)
+    val effectiveSpkiPinned = routeDiagnostics?.spkiPinned == true || spkiPinned ||
+        (tier != RouteTierKind.RELAY && effectiveEncrypted && !activeHost?.tlsFingerprint.isNullOrBlank())
+    val effectiveSpkiPinCount = routeDiagnostics?.spkiPinCount?.takeIf { it > 0 }
+        ?: if (effectiveSpkiPinned) 1 else 0
+    val preferred = routeDiagnostics?.preferredRoute?.takeIf { it.isNotBlank() }
+        ?: activeHost?.effectivePreferredRoute()
+        ?: RoutePreference.AUTO
+    val canUpgrade = preferred == RoutePreference.AUTO &&
+        (tier == RouteTierKind.TAILSCALE || tier == RouteTierKind.RELAY)
+    return TransparentRouteBadgeState(
+        tier = tier,
+        rttMs = effectiveRtt,
+        isEndToEndEncrypted = effectiveEncrypted,
+        relayHost = effectiveRelayHost,
+        staticPublicKeyPinned = effectiveStaticPinned,
+        spkiPinned = effectiveSpkiPinned,
+        spkiPinCount = effectiveSpkiPinCount,
+        preferredRoute = preferred,
+        canTryLanUpgrade = canUpgrade,
+    )
+}
+
+@Serializable
 data class CoreScopeDto(
     @SerialName("demo_mode") val demoMode: Boolean = false,
     @SerialName("active_tab") val activeTab: Int = 0,
@@ -229,6 +368,10 @@ data class CoreScopeDto(
     @SerialName("active_route_tier") val activeRouteTier: String? = null,
     @SerialName("active_endpoint") val activeEndpoint: String? = null,
     @SerialName("relay_encrypted") val relayEncrypted: Boolean = false,
+    @SerialName("relay_host") val relayHost: String? = null,
+    @SerialName("static_public_key_pinned") val staticPublicKeyPinned: Boolean = false,
+    @SerialName("spki_pinned") val spkiPinned: Boolean = false,
+    @SerialName("route_diagnostics") val routeDiagnostics: RouteDiagnosticsDto? = null,
     @SerialName("relay_pending_code") val relayPendingCode: String = "",
     @SerialName("tenant_id") val tenantId: String? = null,
     val identity: CurrentIdentityDto? = null,
@@ -715,6 +858,7 @@ data class SettingsScopeDto(
     val hosts: List<HostProfileDto> = emptyList(),
     @SerialName("active_host") val activeHost: HostProfileDto? = null,
     @SerialName("companion_devices") val companionDevices: List<CompanionDeviceDto> = emptyList(),
+    @SerialName("route_diagnostics") val routeDiagnostics: RouteDiagnosticsDto? = null,
     @SerialName("cache_stats") val cacheStats: CacheStatsDto = CacheStatsDto(),
     val update: UpdaterSnapshotDto = UpdaterSnapshotDto(),
 )
@@ -744,6 +888,9 @@ data class QrDecodeResultDto(
     val mode: String? = null,
     val kind: String? = null,
     @SerialName("host_name") val hostName: String? = null,
+    @SerialName("relay_count") val relayCount: Int = 0,
+    @SerialName("static_public_key_pinned") val staticPublicKeyPinned: Boolean = false,
+    @SerialName("spki_pinned") val spkiPinned: Boolean = false,
     val error: String? = null,
 )
 

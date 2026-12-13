@@ -79,6 +79,9 @@ export const EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   "devices.json",
   "device-sessions.json",
   "tls-key.pem",
+  "companion-vault.key",
+  "companion-entitlement.jwt",
+  "companion-recovery.txt",
   "id_rsa",
   "id_ed25519",
   "id_ecdsa",
@@ -258,13 +261,16 @@ const isFileBelow = async (root: string, file: string): Promise<boolean> => {
 const newestRegularFiles = async (
   candidates: readonly string[],
   limit: number,
+  root?: string,
 ): Promise<string[]> => {
   const dated = await Promise.all(
     candidates.map(async (file) => {
       const info = await lstat(file).catch(() => undefined);
-      return info && !info.isSymbolicLink() && info.isFile()
-        ? { file, mtimeMs: info.mtimeMs }
-        : undefined;
+      if (!info || info.isSymbolicLink() || !info.isFile()) return undefined;
+      if (root !== undefined && !(await hasNoSymlinkBelow(root, file))) {
+        return undefined;
+      }
+      return { file, mtimeMs: info.mtimeMs };
     }),
   );
   return dated
@@ -282,12 +288,16 @@ const MAX_BYOK_STATE_BYTES = 64 * 1024;
 // the zip as files, and their values are also scrubbed from every bundled text
 // in case an engine, daemon log, or step record echoes them verbatim.
 const localmodelsSecretValues = async (home: string): Promise<string[]> => {
-  const keyFiles = await listFilesBelow(
-    home,
-    path.join(home, "runtime", "localmodels", "models", "deployments"),
-    1,
-    (file) => path.basename(file) === "api-key",
-  );
+  const keyFiles = [
+    ...(await listFilesBelow(
+      home,
+      path.join(home, "runtime", "localmodels", "models", "deployments"),
+      1,
+      (file) => path.basename(file) === "api-key",
+    )),
+    path.join(home, "runtime", "localmodels", "state", "speech", "api-key"),
+    path.join(home, "runtime", "localmodels", "state", "tts", "api-key"),
+  ];
   const secrets = await Promise.all(
     keyFiles.map(async (file) => {
       if (!(await hasNoSymlinkBelow(home, file))) return undefined;
@@ -329,23 +339,49 @@ const localmodelsFiles = async (
   prefix: string,
 ): Promise<DiagnosticsFile[]> => {
   const root = path.join(home, "runtime", "localmodels");
-  if (!(await hasNoSymlinkBelow(home, root))) return [];
-  const modelSource = path.join(root, "state", "model-source.json");
+  const stateRoot = path.join(root, "state");
+  const toolsRoot = path.join(home, "tools", "localmodels");
+  const stateRootSafe = await hasNoSymlinkBelow(home, stateRoot);
+  const toolsRootSafe = await hasNoSymlinkBelow(home, toolsRoot);
+  const modelSource = path.join(stateRoot, "model-source.json");
+  const regionState = path.join(stateRoot, "region.json");
+  const runtimeIndex = path.join(stateRoot, "runtime-index.json");
+  const kitRecords = toolsRootSafe
+    ? ["active.json", "bundled.json", "rejected.json"].map((name) =>
+        path.join(toolsRoot, name),
+      )
+    : [];
   const libraryModels = await listFilesBelow(
     home,
-    path.join(root, "state", "library", "models"),
+    path.join(stateRoot, "library", "models"),
     0,
     (file) => /\.json$/.test(file),
   );
+  const jobDomains = ["library", "speech", "tts"] as const;
+  const domainJobFiles = (
+    await Promise.all(
+      jobDomains.map(async (domain) => {
+        const jobsDir = path.join(stateRoot, domain, "jobs");
+        const [records, logs] = await Promise.all([
+          listFilesBelow(home, jobsDir, 0, (file) => /\.json$/.test(file)),
+          listFilesBelow(home, jobsDir, 0, (file) => /\.log$/.test(file)),
+        ]);
+        return [
+          ...(await newestRegularFiles(records, MAX_LOCALMODELS_FILES, home)),
+          ...(await newestRegularFiles(logs, MAX_LOCALMODELS_FILES, home)),
+        ];
+      }),
+    )
+  ).flat();
   const stackRuns = await listFilesBelow(
     home,
-    path.join(root, "state", "stacks"),
+    path.join(stateRoot, "stacks"),
     0,
     (file) => /\.(?:run\.json|progress)$/.test(file),
   );
   const deployments = await listFilesBelow(
     home,
-    path.join(root, "state", "deployments", "local"),
+    path.join(stateRoot, "deployments", "local"),
     0,
     (file) => /\.json$/.test(file),
   );
@@ -362,12 +398,16 @@ const localmodelsFiles = async (
     (file) => path.basename(file) === "engine.log",
   );
   const selected = [
-    ...((await isFileBelow(home, modelSource)) ? [modelSource] : []),
-    ...(await newestRegularFiles(libraryModels, MAX_LOCALMODELS_FILES)),
-    ...(await newestRegularFiles(stackRuns, MAX_LOCALMODELS_FILES)),
-    ...(await newestRegularFiles(deployments, MAX_LOCALMODELS_FILES)),
-    ...(await newestRegularFiles(serverLogs, MAX_LOCALMODELS_FILES)),
-    ...(await newestRegularFiles(engineLogs, MAX_LOCALMODELS_FILES)),
+    ...(stateRootSafe ? await newestRegularFiles([modelSource], 1, home) : []),
+    ...(stateRootSafe ? await newestRegularFiles([regionState], 1, home) : []),
+    ...(stateRootSafe ? await newestRegularFiles([runtimeIndex], 1, home) : []),
+    ...(await newestRegularFiles(kitRecords, kitRecords.length, home)),
+    ...(await newestRegularFiles(libraryModels, MAX_LOCALMODELS_FILES, home)),
+    ...domainJobFiles,
+    ...(await newestRegularFiles(stackRuns, MAX_LOCALMODELS_FILES, home)),
+    ...(await newestRegularFiles(deployments, MAX_LOCALMODELS_FILES, home)),
+    ...(await newestRegularFiles(serverLogs, MAX_LOCALMODELS_FILES, home)),
+    ...(await newestRegularFiles(engineLogs, MAX_LOCALMODELS_FILES, home)),
   ];
   return selected.map((file) => ({
     file,
@@ -396,7 +436,9 @@ const listFiles = async (
     if (entry.isDirectory()) {
       if (depth > 0 && !skip.has(entry.name))
         files.push(...(await listFiles(file, depth - 1, keep, skip)));
-    } else if (entry.isFile() && keep(file)) files.push(file);
+    } else if (entry.isFile() && keep(file)) {
+      files.push(file);
+    }
   }
   return files.sort();
 };
@@ -530,6 +572,23 @@ export const desktopFiles = async (
   ])
     if (await isFileBelow(userData, file))
       files.push({ file, entry: diagnosticsEntry("desktop", userData, file) });
+  const daemonJobStreams = await listFilesBelow(
+    userData,
+    path.join(userData, "computer", "state", "local-models", "jobs"),
+    0,
+    (file) => /\.jsonl$/.test(file),
+  );
+  for (const file of await newestRegularFiles(
+    daemonJobStreams,
+    MAX_LOCALMODELS_FILES,
+    userData,
+  )) {
+    files.push({
+      file,
+      entry: diagnosticsEntry("desktop", userData, file),
+      maxBytes: MAX_LOCALMODELS_BYTES,
+    });
+  }
   return files.filter((item) => !excludedFromDiagnostics(item.file));
 };
 
@@ -654,11 +713,18 @@ export const collectDiagnostics = async (
     zip.addBuffer(redacted, entry);
     return true;
   };
-  const files = [...(await desktopFiles(options.userData))];
+  const files: Array<{ item: DiagnosticsFile; root: string }> = (
+    await desktopFiles(options.userData)
+  ).map((item) => ({
+    item,
+    root: options.userData,
+  }));
   let v2UpdateSummary: Record<string, unknown> | undefined;
   for (const [index, home] of homes.entries()) {
     const prefix = index === 0 ? "linger-home" : `linger-home-${index + 1}`;
-    files.push(...(await installationFiles(home, prefix)));
+    for (const item of await installationFiles(home, prefix)) {
+      files.push({ item, root: home });
+    }
     if (!v2UpdateSummary) {
       const readBoundedJsonBelow = async <T>(
         file: string,
@@ -715,16 +781,17 @@ export const collectDiagnostics = async (
         ...(v2UpdateSummary ? { v2Update: v2UpdateSummary } : {}),
         os: `${os.type()} ${os.release()} ${os.arch()}`,
         homes,
-        files: cappedFiles.map((item) => item.entry),
+        files: cappedFiles.map(({ item }) => item.entry),
         ...(skippedByCount > 0 ? { omittedFiles: skippedByCount } : {}),
       },
       null,
       2,
     ),
   );
-  for (const item of cappedFiles) {
+  for (const { item, root } of cappedFiles) {
     if (remainingTotalBytes <= 0) break;
     try {
+      if (!(await isFileBelow(root, item.file))) continue;
       const cap = Math.min(
         item.maxBytes ?? MAX_FILE_BYTES,
         remainingTotalBytes,

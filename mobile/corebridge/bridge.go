@@ -21,6 +21,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/qrscan"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/updater"
 	"github.com/oldwinter/linger/mobile/internal/voice"
@@ -199,6 +200,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 				Data: map[string]any{"enabled": enabled},
 			})
 		},
+		OnRouteEvent: func(ev relaytransport.RouteEvent) { rt.emitRouteChanged(ev) },
 	})
 
 	rt.store.SetOnThemeChanged(func(pref config.ThemePreference) {
@@ -761,8 +763,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := r.store.SetHostPreferredRoute(ctx, p.HostID, p.Route); err != nil {
 			return nil, "", err
 		}
-		r.coalescer.MarkDirty("core", "hosts", "settings")
+		r.coalescer.MarkDirty("core", "hosts", "settings", "diagnostics")
 		return map[string]any{"updated": true}, "", nil
+
+	case "host.tryLanUpgrade":
+		return r.handleTryLANUpgrade(ctx)
 
 	case "host.rotateToken":
 		if err := r.store.RotateActiveToken(ctx); err != nil {
@@ -1614,42 +1619,10 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 			data["helpers"] = r.buildHelpersScope(snap)
 
 		case sc == "settings":
-			hosts := snap.Hosts
-			activeHost := snap.ActiveHost
-			if demo != nil {
-				hosts = demo.hosts()
-				h := hosts[0]
-				activeHost = &h
-			}
-			data["settings"] = SettingsScopeDTO{
-				Prefs:            snap.Prefs,
-				ActiveLocale:     i18n.ActiveLocale(),
-				Hosts:            nonNilSlice(hosts),
-				ActiveHost:       activeHost,
-				CompanionStatus:  snap.CompanionStatus,
-				CompanionHealth:  snap.CompanionHealth,
-				CompanionDevices: snap.CompanionDevices,
-				PushStatus:       snap.PushStatus,
-				EdgeStatus:       snap.EdgeStatus,
-				CacheStats:       snap.CacheStats,
-				Update:           snap.Update,
-				PendingHandoffs:  snap.PendingHandoffs,
-				PendingQuickAsks: snap.PendingQuickAsks,
-				LiveHandoff:      snap.LiveHandoff,
-			}
+			data["settings"] = r.buildSettingsScope(snap, demo)
 
 		case sc == "diagnostics":
-			probes := make(map[string]HostProbeDTO, len(snap.HostProbes))
-			for id, pr := range snap.HostProbes {
-				probes[id] = toHostProbeDTO(pr)
-			}
-			data["diagnostics"] = DiagnosticsScopeDTO{
-				Text:          r.store.DiagnosticsText(),
-				StreamCursors: snap.StreamCursors,
-				HostProbes:    probes,
-				CacheStats:    snap.CacheStats,
-				Discovered:    toDiscoveredHostDTOs(snap.Discovered),
-			}
+			data["diagnostics"] = r.buildDiagnosticsScope(snap, demo)
 		}
 	}
 
@@ -1671,38 +1644,43 @@ func (r *Runtime) buildCoreScope(snap state.Snapshot, demo *demoState, sysDark b
 		t := snap.LastHeartbeat
 		lastHB = &t
 	}
+	routeDiagPtr := optionalRouteDiagnostics(snap.RouteDiagnostics)
 	dto := CoreScopeDTO{
-		DemoMode:            demo != nil,
-		ActiveTab:           snap.ActiveTab,
-		ActiveHost:          snap.ActiveHost,
-		Prefs:               snap.Prefs,
-		ActiveLocale:        i18n.ActiveLocale(),
-		SystemDark:          sysDark,
-		Phase:               snap.Phase,
-		SSEState:            snap.SSEState,
-		Online:              snap.Online,
-		Suspended:           snap.Suspended,
-		BiometricLocked:     snap.BiometricLocked,
-		RTTMs:               snap.RTTMs,
-		ActiveVia:           snap.ActiveVia,
-		ActiveRouteTier:     snap.ActiveRouteTier,
-		ActiveEndpoint:      snap.ActiveEndpoint,
-		RelayEncrypted:      snap.RelayEncrypted,
-		RelayPendingCode:    snap.RelayPendingCode,
-		TenantID:            snap.TenantID,
-		Identity:            snap.Identity,
-		Tenants:             snap.Tenants,
-		NeedsYouAvailable:   snap.NeedsYouAvailable,
-		NeedsYouCounts:      snap.NeedsYouCounts,
-		PendingDecisionCnt:  len(snap.PendingDecisions),
-		BlockedTerminalCnt:  len(snap.BlockedTerminals),
-		OfflineViewingCache: snap.OfflineViewingCache,
-		StatusMessage:       snap.StatusMessage,
-		TransientError:      snap.TransientError,
-		PendingPairURI:      snap.PendingPairURI,
-		PendingDeepLink:     snap.PendingDeepLink,
-		LastHeartbeat:       lastHB,
-		ComposerReturnSends: snap.ComposerReturnSends,
+		DemoMode:              demo != nil,
+		ActiveTab:             snap.ActiveTab,
+		ActiveHost:            snap.ActiveHost,
+		Prefs:                 snap.Prefs,
+		ActiveLocale:          i18n.ActiveLocale(),
+		SystemDark:            sysDark,
+		Phase:                 snap.Phase,
+		SSEState:              snap.SSEState,
+		Online:                snap.Online,
+		Suspended:             snap.Suspended,
+		BiometricLocked:       snap.BiometricLocked,
+		RTTMs:                 snap.RTTMs,
+		ActiveVia:             snap.ActiveVia,
+		ActiveRouteTier:       snap.ActiveRouteTier,
+		ActiveEndpoint:        snap.ActiveEndpoint,
+		RelayEncrypted:        snap.RelayEncrypted,
+		RelayHost:             snap.RouteDiagnostics.RelayHost,
+		StaticPublicKeyPinned: snap.RouteDiagnostics.StaticPublicKeyPinned,
+		SPKIPinned:            snap.RouteDiagnostics.SPKIPinned,
+		RouteDiagnostics:      routeDiagPtr,
+		RelayPendingCode:      snap.RelayPendingCode,
+		TenantID:              snap.TenantID,
+		Identity:              snap.Identity,
+		Tenants:               snap.Tenants,
+		NeedsYouAvailable:     snap.NeedsYouAvailable,
+		NeedsYouCounts:        snap.NeedsYouCounts,
+		PendingDecisionCnt:    len(snap.PendingDecisions),
+		BlockedTerminalCnt:    len(snap.BlockedTerminals),
+		OfflineViewingCache:   snap.OfflineViewingCache,
+		StatusMessage:         snap.StatusMessage,
+		TransientError:        snap.TransientError,
+		PendingPairURI:        snap.PendingPairURI,
+		PendingDeepLink:       snap.PendingDeepLink,
+		LastHeartbeat:         lastHB,
+		ComposerReturnSends:   snap.ComposerReturnSends,
 	}
 	if demo != nil {
 		demo.fillCore(&dto)
@@ -2010,12 +1988,15 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 		rp, err := discovery.ParseRelayPairingURI(trimmed)
 		if err == nil {
 			return QRDecodeResultDTO{
-				Found:        true,
-				Text:         trimmed,
-				IsPairingURI: true,
-				Mode:         "relay",
-				Kind:         string(deeplink.KindPair),
-				HostName:     rp.Name,
+				Found:                 true,
+				Text:                  trimmed,
+				IsPairingURI:          true,
+				Mode:                  "relay",
+				Kind:                  string(deeplink.KindPair),
+				HostName:              rp.Name,
+				RelayCount:            len(rp.RelayURLs()),
+				StaticPublicKeyPinned: len(rp.RelayStaticPublicKeys()) > 0,
+				SPKIPinned:            len(rp.RelaySPKIPins()) > 0,
 			}
 		}
 		return QRDecodeResultDTO{

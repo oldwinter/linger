@@ -34,8 +34,8 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
-import { Button } from "@/components/ui/button";
 import { BrandMark } from "@/components/ui/brand-mark";
+import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
@@ -73,6 +73,15 @@ const MeetingRoutine = lazy(async () => ({
 }));
 const ModelSetup = lazy(async () => ({
   default: (await import("../interface-mode/model-setup")).ModelSetup,
+}));
+const SimpleModeCheckupNotice = lazy(() =>
+  import("@/features/local-models/health-checkup/checkup-global-surfaces").then(
+    (mod) => ({ default: mod.SimpleModeCheckupNotice }),
+  ),
+);
+const StarterCards = lazy(async () => ({
+  default: (await import("@/features/onboarding-lx/starter-cards"))
+    .StarterCards,
 }));
 const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
@@ -545,6 +554,7 @@ export function RoomChatComposerSection({
 
   const commitSend = useCallback(
     (composition: MessageComposition) => {
+      window.dispatchEvent(new Event("linger:dl-sent"));
       const snapshotOverview = airlockOverviewRef.current;
       const snapshotChannel = privacyChannelRef.current;
       const originalBody = composition.body;
@@ -748,6 +758,26 @@ export function RoomChatComposerSection({
   const hasSent =
     mode?.simple &&
     orderedMessages.some((message) => message.author.id === currentActorId);
+  const onboarding = useOptionalOnboardingLx();
+  const registerOnboardingComposer = onboarding?.registerComposer;
+  const recordOnboardingMilestone = onboarding?.recordMilestone;
+  useEffect(() => {
+    if (!registerOnboardingComposer) return;
+    registerOnboardingComposer({
+      fillAndFocus: (body) => {
+        if (body !== undefined) {
+          interactions.composerRef.current?.replaceBody(body);
+        }
+        interactions.composerRef.current?.focus();
+      },
+    });
+    return () => registerOnboardingComposer(null);
+  }, [interactions.composerRef, registerOnboardingComposer]);
+  useEffect(() => {
+    if (hasSent && recordOnboardingMilestone) {
+      recordOnboardingMilestone("first_chat");
+    }
+  }, [hasSent, recordOnboardingMilestone]);
   if (room.participation === "left") return null;
   if (room.channel) {
     return (
@@ -863,42 +893,52 @@ export function RoomChatComposerSection({
           tenantId={tenantId}
         />
       ) : null}
-      {mode?.simple && (
-        <>
-          <mode.Invitation
-            busy={
-              agentWorking ||
-              Boolean(
-                liveDraftBody ||
-                pendingHighRiskSend ||
-                airlockOverview?.pending_decisions.length ||
-                delivery.outboxError ||
-                backgroundTasks.length ||
-                dockVisible,
-              )
-            }
-          />
-          {initialChat && (
-            <div className="mb-6 flex flex-col items-center gap-4">
-              <BrandMark decorative className="size-11 rounded-xl shadow-sm" />
-              <h2 className="text-center text-2xl font-medium tracking-tight">
-                {t(m.start)}
-              </h2>
-            </div>
-          )}
-          {issue &&
-            needsModel &&
-            directAgentRegistration?.created_by?.id === currentActorId && (
+      {mode?.simple &&
+        (() => {
+          const simpleBusy =
+            agentWorking ||
+            Boolean(
+              liveDraftBody ||
+              pendingHighRiskSend ||
+              airlockOverview?.pending_decisions.length ||
+              delivery.outboxError ||
+              backgroundTasks.length ||
+              dockVisible,
+            );
+          return (
+            <>
+              <mode.Invitation busy={simpleBusy} />
               <Suspense fallback={null}>
-                <ModelSetup
-                  computerId={issue.computer_id}
-                  computer={issue.display_name}
+                <SimpleModeCheckupNotice
+                  busy={simpleBusy}
                   tenantId={tenantId}
                 />
               </Suspense>
-            )}
-        </>
-      )}
+              {initialChat && (
+                <div className="mb-6 flex flex-col items-center gap-4">
+                  <BrandMark
+                    decorative
+                    className="size-11 rounded-xl shadow-sm"
+                  />
+                  <h2 className="text-center text-2xl font-medium tracking-tight">
+                    {t(m.start)}
+                  </h2>
+                </div>
+              )}
+              {issue &&
+                needsModel &&
+                directAgentRegistration?.created_by?.id === currentActorId && (
+                  <Suspense fallback={null}>
+                    <ModelSetup
+                      computerId={issue.computer_id}
+                      computer={issue.display_name}
+                      tenantId={tenantId}
+                    />
+                  </Suspense>
+                )}
+            </>
+          );
+        })()}
       {directAgentPeer && hasSent && (
         <div hidden={agentWorking}>
           <Suspense fallback={null}>
@@ -1018,6 +1058,7 @@ export function RoomChatComposerSection({
               </Suspense>
               <Suspense fallback={null}>
                 <ComposerNetwork
+                  localInference={privacyChannel.kind === "local"}
                   model={directAgentRegistration?.runtime?.model ?? undefined}
                   client={client}
                   room={roomId}
@@ -1088,20 +1129,20 @@ export function RoomChatComposerSection({
             !liveDraftBody &&
             !agentWorking &&
             !needsModel && (
-              <div className="mt-3 text-center">
-                <Button
-                  tone="ghost"
-                  size="compact"
-                  onClick={() => {
-                    interactions.composerRef.current?.replaceBody(
-                      t(m.exampleText),
-                    );
+              <Suspense fallback={null}>
+                <StarterCards
+                  grantedFolderLabel={
+                    onboarding?.desktopState?.grantedFolders[0]?.label
+                  }
+                  onFillPrompt={(prompt) => {
+                    if (prompt !== undefined) {
+                      interactions.composerRef.current?.replaceBody(prompt);
+                    }
                     interactions.composerRef.current?.focus();
                   }}
-                >
-                  {t(m.example)}
-                </Button>
-              </div>
+                  variant="inline"
+                />
+              </Suspense>
             )}
         </>
       )}

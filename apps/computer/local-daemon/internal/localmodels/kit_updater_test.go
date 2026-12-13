@@ -469,6 +469,7 @@ func TestKitUpdaterRolloutZeroKillSwitchBlocksManualCheck(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	var checkLogs bytes.Buffer
 	updater := NewKitUpdater(KitUpdaterOptions{
 		ToolHandle:         env.handle,
 		BundledTool:        env.bundled,
@@ -482,6 +483,7 @@ func TestKitUpdaterRolloutZeroKillSwitchBlocksManualCheck(t *testing.T) {
 		HTTPClient:         newRoutedTLSClient(ts),
 		DisableNpmFallback: true,
 		DisableAutoCheck:   true,
+		Logger:             slog.New(slog.NewJSONHandler(&checkLogs, nil)),
 	})
 	defer updater.Close()
 
@@ -491,6 +493,12 @@ func TestKitUpdaterRolloutZeroKillSwitchBlocksManualCheck(t *testing.T) {
 	}
 	if st.State != KitUpdateStateUpToDate || st.AvailableVersion != "" {
 		t.Fatalf("expected rollout=0 kill-switch to yield up_to_date, got %+v", st)
+	}
+	logged := checkLogs.String()
+	for _, want := range []string{`"msg":"localmodels.kit_update.check_completed"`, `"state":"up_to_date"`, `"current_origin":"bundled"`} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected check log to contain %s, got: %s", want, logged)
+		}
 	}
 }
 

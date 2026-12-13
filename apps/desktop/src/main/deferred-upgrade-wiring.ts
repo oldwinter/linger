@@ -16,6 +16,7 @@ import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgr
 import type { LocalServerModule } from "./local-server.js";
 import type { Logger } from "./log.js";
 import {
+  hasBundledWindowsRuntimeTools,
   isPathInsideRoots,
   pruneStagedRuntimes,
   stageShellRuntimeAssets,
@@ -40,6 +41,8 @@ export interface StagedShellRuntimePaths {
   readonly computerToolsDir: string;
   readonly teamhubCliDir: string;
   readonly stagedNodePath?: string;
+  readonly windowsRuntimeDir?: string;
+  readonly hasBundledWindowsRuntime?: boolean;
   readonly installBundleRoots: readonly string[];
 }
 
@@ -75,20 +78,31 @@ export async function prepareStagedShellRuntime(options: {
   let computerToolsDir = options.rawComputerToolsDir;
   let teamhubCliDir = options.rawTeamhubCliDir;
   let stagedNodePath: string | undefined;
-  // Phase 1A keeps Windows runtime assets in-place so relative `pwsh.exe` /
-  // `git-bash` discovery stays intact until Phase 1B implements Windows pipe
-  // detach and portable tool isolation.
-  if (
-    platform !== "win32" &&
+  const rawWindowsRuntimeDir = path.join(options.resourcesPath, "runtime");
+  const hasBundledWindowsRuntime =
+    platform === "win32" &&
     options.isPackaged &&
-    existsSync(options.shellDaemonPath)
-  ) {
-    const rawBundledNodePath = path.join(
+    hasBundledWindowsRuntimeTools(rawWindowsRuntimeDir);
+  let windowsRuntimeDir: string | undefined = hasBundledWindowsRuntime
+    ? rawWindowsRuntimeDir
+    : undefined;
+  if (options.isPackaged && existsSync(options.shellDaemonPath)) {
+    const nodeExe = platform === "win32" ? "node.exe" : "node";
+    const primaryBundledNode = path.join(
       options.resourcesPath,
       "runtime",
       "bin",
-      "node",
+      nodeExe,
     );
+    const altWinBundledNode =
+      platform === "win32"
+        ? path.join(options.resourcesPath, "runtime", nodeExe)
+        : undefined;
+    const rawBundledNodePath = existsSync(primaryBundledNode)
+      ? primaryBundledNode
+      : altWinBundledNode && existsSync(altWinBundledNode)
+        ? altWinBundledNode
+        : undefined;
     try {
       const staged = await stageShellRuntimeAssets({
         home: options.activeLocalHome,
@@ -99,8 +113,9 @@ export async function prepareStagedShellRuntime(options: {
         ...(existsSync(options.rawTeamhubCliDir)
           ? { teamhubCliDir: options.rawTeamhubCliDir }
           : {}),
-        ...(existsSync(rawBundledNodePath)
-          ? { bundledNodePath: rawBundledNodePath }
+        ...(rawBundledNodePath ? { bundledNodePath: rawBundledNodePath } : {}),
+        ...(hasBundledWindowsRuntime
+          ? { windowsRuntimeDir: rawWindowsRuntimeDir }
           : {}),
         platform,
       });
@@ -108,11 +123,13 @@ export async function prepareStagedShellRuntime(options: {
       if (staged.computerTools) computerToolsDir = staged.computerTools.dir;
       if (staged.teamhubCli) teamhubCliDir = staged.teamhubCli.dir;
       if (staged.node) stagedNodePath = staged.node.path;
+      if (staged.windowsRuntime) windowsRuntimeDir = staged.windowsRuntime.dir;
       options.log.info("desktop.runtime_staged", {
         daemon_reused: staged.daemon.reused,
         tools_reused: staged.computerTools?.reused,
         cli_reused: staged.teamhubCli?.reused,
         node_reused: staged.node?.reused,
+        win_runtime_reused: staged.windowsRuntime?.reused,
         window_share_staged: Boolean(staged.daemon.windowSharePath),
       });
     } catch (error) {
@@ -120,8 +137,8 @@ export async function prepareStagedShellRuntime(options: {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    // Keep `<home>/runtime/bundled-pi/bin/pi` pointing at the staged
-    // `computer-tools/bin/pi` instead of inside `.app`.
+    // Keep `<home>/runtime/bundled-pi/bin/pi(.exe)` pointing at the staged
+    // `computer-tools/bin/pi(.exe)` instead of inside `.app` or `<installDir>`.
     if (existsSync(computerToolsDir)) {
       const toolsNode = resolveToolsNodePath({
         home: options.activeLocalHome,
@@ -147,6 +164,8 @@ export async function prepareStagedShellRuntime(options: {
     computerToolsDir,
     teamhubCliDir,
     ...(stagedNodePath ? { stagedNodePath } : {}),
+    ...(windowsRuntimeDir ? { windowsRuntimeDir } : {}),
+    ...(hasBundledWindowsRuntime ? { hasBundledWindowsRuntime } : {}),
     installBundleRoots,
   };
 }
@@ -154,18 +173,34 @@ export async function prepareStagedShellRuntime(options: {
 export function createCanSurviveShellRestart(options: {
   readonly platform: NodeJS.Platform;
   readonly shellVersion: string;
-  readonly installBundleRoots: readonly string[];
-  readonly effectiveComputerToolsDir: string;
+  readonly stagedRuntime?: StagedShellRuntimePaths;
+  readonly installBundleRoots?: readonly string[];
+  readonly effectiveComputerToolsDir?: string;
   readonly effectiveTeamhubCliDir?: string;
+  readonly effectiveWindowsRuntimeDir?: string;
+  readonly hasBundledWindowsRuntime?: boolean;
   readonly getDaemon: () => ComputerDaemonModule | undefined;
   readonly getBundleStore: () => BundleStoreModule | undefined;
 }): (
   request: ShellRestartSurvivalRequest,
 ) => Promise<ShellRestartSurvivalAssessment> {
+  const installBundleRoots =
+    options.installBundleRoots ??
+    options.stagedRuntime?.installBundleRoots ??
+    [];
+  const effectiveComputerToolsDir =
+    options.effectiveComputerToolsDir ??
+    options.stagedRuntime?.computerToolsDir ??
+    "";
+  const effectiveTeamhubCliDir =
+    options.effectiveTeamhubCliDir ?? options.stagedRuntime?.teamhubCliDir;
+  const effectiveWindowsRuntimeDir =
+    options.effectiveWindowsRuntimeDir ??
+    options.stagedRuntime?.windowsRuntimeDir;
+  const hasBundledWindowsRuntime =
+    options.hasBundledWindowsRuntime ??
+    options.stagedRuntime?.hasBundledWindowsRuntime;
   return async (request) => {
-    if (options.platform === "win32") {
-      return { eligible: false, reason: "platform_unsupported" };
-    }
     if (request.requiresCleanRestart) {
       return { eligible: false, reason: "breaking_update" };
     }
@@ -199,53 +234,86 @@ export function createCanSurviveShellRestart(options: {
     ) {
       return { eligible: false, reason: "incompatible_backend" };
     }
-    if (options.installBundleRoots.length > 0) {
+    if (installBundleRoots.length > 0) {
       const runtimePaths = liveDaemon.activeRuntimePaths();
       const currentDaemonExe = runtimePaths.executablePath;
+      const missingWindowsRuntimeIsolation =
+        options.platform === "win32" &&
+        hasBundledWindowsRuntime === true &&
+        (!runtimePaths.windowsRuntimeDir ||
+          isPathInsideRoots(
+            runtimePaths.windowsRuntimeDir,
+            installBundleRoots,
+            options.platform,
+          ));
+      const missingWindowsNodeIsolation =
+        options.platform === "win32" &&
+        existsSync(effectiveComputerToolsDir) &&
+        (!runtimePaths.toolsNodePath ||
+          isPathInsideRoots(
+            runtimePaths.toolsNodePath,
+            installBundleRoots,
+            options.platform,
+          ));
       const unsafePath =
         !currentDaemonExe ||
         isPathInsideRoots(
           currentDaemonExe,
-          options.installBundleRoots,
+          installBundleRoots,
           options.platform,
         ) ||
-        (existsSync(options.effectiveComputerToolsDir) &&
+        (existsSync(effectiveComputerToolsDir) &&
           isPathInsideRoots(
-            options.effectiveComputerToolsDir,
-            options.installBundleRoots,
+            effectiveComputerToolsDir,
+            installBundleRoots,
             options.platform,
           )) ||
-        (options.effectiveTeamhubCliDir !== undefined &&
-          existsSync(options.effectiveTeamhubCliDir) &&
+        (effectiveTeamhubCliDir !== undefined &&
+          existsSync(effectiveTeamhubCliDir) &&
           isPathInsideRoots(
-            options.effectiveTeamhubCliDir,
-            options.installBundleRoots,
+            effectiveTeamhubCliDir,
+            installBundleRoots,
+            options.platform,
+          )) ||
+        (effectiveWindowsRuntimeDir !== undefined &&
+          existsSync(effectiveWindowsRuntimeDir) &&
+          isPathInsideRoots(
+            effectiveWindowsRuntimeDir,
+            installBundleRoots,
             options.platform,
           )) ||
         (runtimePaths.computerToolsDir !== undefined &&
           isPathInsideRoots(
             runtimePaths.computerToolsDir,
-            options.installBundleRoots,
+            installBundleRoots,
             options.platform,
           )) ||
         (runtimePaths.teamhubCliDirectory !== undefined &&
           isPathInsideRoots(
             runtimePaths.teamhubCliDirectory,
-            options.installBundleRoots,
+            installBundleRoots,
             options.platform,
           )) ||
         (runtimePaths.cliNodePath !== undefined &&
           isPathInsideRoots(
             runtimePaths.cliNodePath,
-            options.installBundleRoots,
+            installBundleRoots,
             options.platform,
           )) ||
         (runtimePaths.toolsNodePath !== undefined &&
           isPathInsideRoots(
             runtimePaths.toolsNodePath,
-            options.installBundleRoots,
+            installBundleRoots,
             options.platform,
-          ));
+          )) ||
+        (runtimePaths.windowsRuntimeDir !== undefined &&
+          isPathInsideRoots(
+            runtimePaths.windowsRuntimeDir,
+            installBundleRoots,
+            options.platform,
+          )) ||
+        missingWindowsRuntimeIsolation ||
+        missingWindowsNodeIsolation;
       if (unsafePath) {
         return { eligible: false, reason: "unsafe_runtime_path" };
       }
@@ -254,13 +322,39 @@ export function createCanSurviveShellRestart(options: {
   };
 }
 
+export interface StagedRuntimeEnvRefs {
+  computerToolsDir: string;
+  toolsNodePath?: string;
+  windowsRuntimeDir?: string;
+}
+
+export function buildStagedRuntimeEnv(
+  refs: Readonly<Partial<StagedRuntimeEnvRefs>>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (refs.computerToolsDir && existsSync(refs.computerToolsDir)) {
+    env.LINGER_COMPUTER_TOOLS_DIR = refs.computerToolsDir;
+  }
+  if (refs.toolsNodePath && existsSync(refs.toolsNodePath)) {
+    env.LINGER_TOOLS_NODE_PATH = refs.toolsNodePath;
+  }
+  if (refs.windowsRuntimeDir && existsSync(refs.windowsRuntimeDir)) {
+    env.LINGER_WINDOWS_RUNTIME_DIR = refs.windowsRuntimeDir;
+  }
+  return env;
+}
+
 export function createDetachedWorkCallbacks(options: {
   readonly getDaemon: () => ComputerDaemonModule | undefined;
   readonly getDeferredUpgrade: () =>
     | DeferredBackgroundUpgradeCoordinator
     | undefined;
+  readonly getStagedRuntimeEnv?: () => Readonly<Record<string, string>>;
 }) {
   return {
+    ...(options.getStagedRuntimeEnv
+      ? { stagedRuntimeEnv: options.getStagedRuntimeEnv }
+      : {}),
     waitForActiveDetachedWork: async () => {
       const liveDaemon = options.getDaemon();
       if (!liveDaemon) return { activeWork: 0 };
@@ -377,11 +471,13 @@ export function collectStagedRuntimeKeepPaths(
     stagedRuntime.computerToolsDir,
     stagedRuntime.teamhubCliDir,
     stagedRuntime.stagedNodePath,
+    stagedRuntime.windowsRuntimeDir,
     daemon?.currentExecutablePath(),
     active?.computerToolsDir,
     active?.teamhubCliDirectory,
     active?.cliNodePath,
     active?.toolsNodePath,
+    active?.windowsRuntimeDir,
   ].filter((item): item is string => Boolean(item));
 }
 
@@ -466,6 +562,9 @@ export function reloadDaemonBinaryForRelease(options: {
     ...(options.stagedRuntime.stagedNodePath
       ? { stagedNodePath: options.stagedRuntime.stagedNodePath }
       : {}),
+    ...(options.stagedRuntime.windowsRuntimeDir
+      ? { windowsRuntimeDir: options.stagedRuntime.windowsRuntimeDir }
+      : {}),
     storeHome: options.storeHome,
     userData: options.userData,
     appVersion: options.release.appVersion,
@@ -480,10 +579,12 @@ export function reloadDaemonBinaryForRelease(options: {
 
 export function reloadDaemonBinaryWithRuntime(options: {
   readonly daemon: ComputerDaemonModule;
-  readonly daemonPath: string;
-  readonly teamhubCliDirectory: string;
-  readonly toolsDir: string;
+  readonly stagedRuntime?: StagedShellRuntimePaths;
+  readonly daemonPath?: string;
+  readonly teamhubCliDirectory?: string;
+  readonly toolsDir?: string;
   readonly stagedNodePath?: string;
+  readonly windowsRuntimeDir?: string;
   readonly storeHome: string;
   readonly userData: string;
   readonly appVersion: string;
@@ -494,14 +595,21 @@ export function reloadDaemonBinaryWithRuntime(options: {
   readonly releaseInfraNode?: string;
   readonly isValidSemver: (value: string) => boolean;
 }): void {
+  const daemonPath = options.daemonPath ?? options.stagedRuntime?.daemonPath;
+  const teamhubCliDirectory =
+    options.teamhubCliDirectory ?? options.stagedRuntime?.teamhubCliDir;
+  const toolsDir = options.toolsDir ?? options.stagedRuntime?.computerToolsDir;
+  const stagedNodePath =
+    options.stagedNodePath ?? options.stagedRuntime?.stagedNodePath;
+  const windowsRuntimeDir =
+    options.windowsRuntimeDir ?? options.stagedRuntime?.windowsRuntimeDir;
+  if (!daemonPath || !teamhubCliDirectory || !toolsDir) return;
   const toolsNode = resolveToolsNodePath({
     home: options.storeHome,
     ...(options.releaseInfraNode
       ? { releaseInfraNode: options.releaseInfraNode }
       : {}),
-    ...(options.stagedNodePath
-      ? { stagedNodePath: options.stagedNodePath }
-      : {}),
+    ...(stagedNodePath ? { stagedNodePath } : {}),
     resourcesPath: options.isPackaged ? options.resourcesPath : undefined,
     isPackaged: options.isPackaged,
   });
@@ -510,9 +618,7 @@ export function reloadDaemonBinaryWithRuntime(options: {
     ...(options.releaseInfraNode
       ? { releaseInfraNode: options.releaseInfraNode }
       : {}),
-    ...(options.stagedNodePath
-      ? { stagedNodePath: options.stagedNodePath }
-      : {}),
+    ...(stagedNodePath ? { stagedNodePath } : {}),
     resourcesPath: options.isPackaged ? options.resourcesPath : undefined,
     isPackaged: options.isPackaged,
     fallbackExecPath: options.execPath,
@@ -520,18 +626,19 @@ export function reloadDaemonBinaryWithRuntime(options: {
   const validVersion = options.isValidSemver(options.appVersion);
   options.daemon.reloadBinary({
     spawn: spawnDaemon(
-      options.daemonPath,
+      daemonPath,
       path.join(options.userData, "logs", "computer-daemon.log"),
     ),
-    executablePath: options.daemonPath,
+    executablePath: daemonPath,
     appVersion: validVersion ? options.appVersion : options.shellVersion,
-    teamhubCliDirectory: options.teamhubCliDirectory,
+    teamhubCliDirectory,
     extraEnv: {
       ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
       ...(cliNode ? { LINGER_CLI_NODE_PATH: cliNode } : {}),
       ...(validVersion ? { LINGER_APP_VERSION: options.appVersion } : {}),
-      ...(existsSync(options.toolsDir)
-        ? { LINGER_COMPUTER_TOOLS_DIR: options.toolsDir }
+      ...(existsSync(toolsDir) ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir } : {}),
+      ...(windowsRuntimeDir && existsSync(windowsRuntimeDir)
+        ? { LINGER_WINDOWS_RUNTIME_DIR: windowsRuntimeDir }
         : {}),
     },
     whenIdle: false,

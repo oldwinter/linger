@@ -6,6 +6,7 @@ import {
   type ContextType,
   type ReactNode,
 } from "react";
+import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import type { TeamHubVoiceMediaPolicy } from "@/features/teamhub/teamhub-types";
 import {
   VoiceCapabilitiesContext,
@@ -37,15 +38,21 @@ function TenantVoiceControlProvider({
   children: ReactNode;
   tenantId: string;
 }) {
+  const voiceModuleEnabled = useCoreModules().isEnabled("voice-transcription");
   const [contexts, setContexts] = useState<VoiceContexts>({
     livekit: null,
   });
   // Publishing a context must not rerender its source engine in a feedback loop.
   const controller = useMemo(
-    () => <VoiceBackendController tenantId={tenantId} onChange={setContexts} />,
-    [tenantId],
+    () =>
+      voiceModuleEnabled ? (
+        <VoiceBackendController tenantId={tenantId} onChange={setContexts} />
+      ) : null,
+    [tenantId, voiceModuleEnabled],
   );
-  const { livekit, policy, retryConnection } = contexts;
+  const { livekit, policy, retryConnection } = voiceModuleEnabled
+    ? contexts
+    : { livekit: null, policy: undefined, retryConnection: undefined };
   const ready = Boolean(policy && (!policy.voice_media_supported || livekit));
   const capabilities = useMemo(
     () =>

@@ -1,0 +1,55 @@
+# Linger Enterprise Internal TLS Reverse Proxy Configuration
+#
+# By default, Caddy issues certificates from its built-in internal PKI
+# (CADDY_TLS_DIRECTIVE=internal). Export Caddy's root certificate from
+# /data/caddy/pki/authorities/local/root.crt and distribute it via corporate
+# MDM (Jamf, Intune, or Linux ca-certificates) to avoid browser trust warnings.
+#
+# To use a corporate PKI certificate instead:
+#   1. Place server.crt (full chain) and server.key in deploy/enterprise/certs/
+#   2. Set CADDY_TLS_DIRECTIVE="/etc/caddy/certs/server.crt /etc/caddy/certs/server.key"
+#      in .env.enterprise and restart the caddy container.
+
+{
+	admin 127.0.0.1:2019
+	auto_https disable_redirects
+	log {
+		output stdout
+		format json
+	}
+}
+
+http://{$LINGER_HOSTNAME:linger.corp.local} {
+	redir https://{host}{uri} 308
+}
+
+https://{$LINGER_HOSTNAME:linger.corp.local} {
+	tls {$CADDY_TLS_DIRECTIVE:internal}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Disable response buffering so SSE streams (real-time room events and
+	# shared inference pool /v1/chat/completions) flush token-by-token.
+	reverse_proxy web:3000 {
+		flush_interval -1
+		header_up X-Forwarded-Proto https
+		header_up X-Real-IP {remote_host}
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 300s
+		}
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

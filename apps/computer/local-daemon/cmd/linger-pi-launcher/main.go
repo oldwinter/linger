@@ -79,7 +79,7 @@ func resolveStagedHomeNode(toolsDir, nodeName string) string {
 	stagedNodeRoot := filepath.Join(home, "store", "runtime", "node")
 	if entries, err := os.ReadDir(stagedNodeRoot); err == nil {
 		for _, entry := range entries {
-			if !entry.IsDir() {
+			if !entry.IsDir() || strings.Contains(entry.Name(), ".staging-") {
 				continue
 			}
 			for _, candidate := range []string{

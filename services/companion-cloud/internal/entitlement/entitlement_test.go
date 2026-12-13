@@ -1,0 +1,171 @@
+package entitlement
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
+)
+
+func TestTokenWireFormatGraceAndKeyRotation(t *testing.T) {
+	ring := NewKeyRing()
+	pub1Rec, err := ring.Rotate("k1-2026a")
+	if err != nil {
+		t.Fatalf("rotate k1: %v", err)
+	}
+
+	baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	exp := baseTime.Add(24 * time.Hour)
+	graceUntil := exp.Add(14 * 24 * time.Hour)
+
+	token, signedClaims, err := ring.Sign(Claims{
+		V:        1,
+		Iss:      "companion-cloud",
+		Sub:      "usr_123",
+		Plan:     config.PlanCompanionPro,
+		Features: []string{FeatureZeroConfigRelay, FeatureE2EESync, FeaturePublicGardenHost, FeatureCustomDomain},
+		Quotas: Quotas{
+			SyncStorageBytes:      50 * 1024 * 1024 * 1024,
+			MaxDevices:            10,
+			MaxGardens:            3,
+			SnapshotRetentionDays: 365,
+		},
+		Iat:        baseTime.Unix(),
+		Exp:        exp.Unix(),
+		GraceUntil: graceUntil.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	// Verify exact Wave 1-B wire format:
+	// LGRENT1.<base64url_no_pad(canonical_json)>.<base64url_no_pad(ed25519_sig)>
+	// where Ed25519 signs the raw ASCII bytes of the middle base64url segment.
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] != "LGRENT1" {
+		t.Fatalf("unexpected token format: %q", token)
+	}
+	if strings.Contains(parts[1], "=") || strings.Contains(parts[2], "=") {
+		t.Fatalf("token segments must be unpadded base64url: %q", token)
+	}
+	pub1Bytes, err := base64.RawURLEncoding.DecodeString(pub1Rec.PublicKey)
+	if err != nil {
+		t.Fatalf("decode pub1: %v", err)
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("decode sig: %v", err)
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pub1Bytes), []byte(parts[1]), sigBytes) {
+		t.Fatal("Ed25519 must sign the raw ASCII bytes of the middle payload segment")
+	}
+
+	// Active window check.
+	res, err := ring.Verify(token, baseTime.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("verify active token: %v", err)
+	}
+	if res.Status != StatusActive || res.InGrace {
+		t.Fatalf("expected active non-grace status, got %+v", res)
+	}
+	if res.Claims.Kid != "k1-2026a" || res.Claims.Sub != signedClaims.Sub {
+		t.Fatalf("unexpected verified claims: %+v", res.Claims)
+	}
+
+	// 14-day grace window check (valid but InGrace == true).
+	graceRes, err := ring.Verify(token, exp.Add(7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("verify during 14-day grace period: %v", err)
+	}
+	if graceRes.Status != StatusGrace || !graceRes.InGrace {
+		t.Fatalf("expected grace status, got %+v", graceRes)
+	}
+
+	// Expired past 14-day grace window must fail.
+	if _, err := ring.Verify(token, graceUntil.Add(time.Second)); !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("expected ErrTokenExpired past grace window, got %v", err)
+	}
+
+	// Tampered payload must fail signature check.
+	tampered := parts[0] + "." + parts[1][:len(parts[1])-1] + "A." + parts[2]
+	if _, err := ring.Verify(tampered, baseTime); err == nil {
+		t.Fatal("tampered token must not verify")
+	}
+
+	// Rotate to k2: old token signed with k1 must still verify, new token uses k2.
+	if _, err := ring.Rotate("k2-2026b"); err != nil {
+		t.Fatalf("rotate k2: %v", err)
+	}
+	if _, err := ring.Verify(token, baseTime.Add(time.Hour)); err != nil {
+		t.Fatalf("old kid token failed after rotation: %v", err)
+	}
+	token2, claims2, err := ring.Sign(signedClaims)
+	if err != nil {
+		t.Fatalf("sign with k2: %v", err)
+	}
+	if claims2.Kid != "k2-2026b" {
+		t.Fatalf("new token kid = %q, want k2-2026b", claims2.Kid)
+	}
+	if _, err := ring.Verify(token2, baseTime.Add(time.Hour)); err != nil {
+		t.Fatalf("verify k2 token: %v", err)
+	}
+}
+
+func TestSelfHostedAutoEntitlementAndKeyFilePersistence(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(ctx, "sqlite://:memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	keyFile := filepath.Join(t.TempDir(), "entitlement-keys.json")
+	ring, err := LoadOrGenerate(keyFile, "")
+	if err != nil {
+		t.Fatalf("load or generate keyring: %v", err)
+	}
+	reloaded, err := LoadOrGenerate(keyFile, "")
+	if err != nil {
+		t.Fatalf("reload keyring: %v", err)
+	}
+	if reloaded.ActiveKid() != ring.ActiveKid() {
+		t.Fatalf("reloaded kid = %q, want %q", reloaded.ActiveKid(), ring.ActiveKid())
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeSelfHosted
+	authSvc := auth.NewService(db, cfg)
+	reg, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "selfhost@example.org",
+		Password: "local-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	entSvc := NewService(db, cfg, reloaded)
+	issued, err := entSvc.IssueForUser(ctx, reg.User.ID)
+	if err != nil {
+		t.Fatalf("issue entitlement: %v", err)
+	}
+	if issued.Claims.Plan != config.PlanSelfHosted {
+		t.Fatalf("plan = %q, want self_hosted", issued.Claims.Plan)
+	}
+	if issued.Claims.Quotas.SyncStorageBytes != config.Unlimited || issued.Claims.Quotas.MaxGardens != int(config.Unlimited) {
+		t.Fatalf("expected unlimited quotas for self_hosted, got %+v", issued.Claims.Quotas)
+	}
+	if _, err := entSvc.Verify(issued.Token); err != nil {
+		t.Fatalf("verify issued self_hosted token: %v", err)
+	}
+}

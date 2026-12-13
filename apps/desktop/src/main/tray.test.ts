@@ -110,6 +110,7 @@ import {
   ACTION_CENTER_NAVIGATE_PATH,
   ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+  LOCAL_MODEL_CHECKUP_NAVIGATE_PATH,
   NETWORK_ACTIVITY_NAVIGATE_PATH,
   PINNED_CARDS_NAVIGATE_PATH,
   SETTINGS_NAVIGATE_PATH,
@@ -1283,6 +1284,108 @@ describe("TrayModule availability", () => {
       flatMenu().find((item) => item.label === "Open window to switch mode")
         ?.enabled,
     ).toBe(false);
+
+    await host.stop("quit");
+  });
+
+  it("navigates to /settings/models/checkup from Group 3 checkup item without altering tray title counts", async () => {
+    const bus = new EventBus();
+    const navigate = vi.fn();
+    const tray = new TrayModule({ quit: vi.fn() });
+    let activity: LiveTrayActivitySnapshot = {
+      needsYouCount: 0,
+      runningCount: 0,
+      waitingWorkItemsCount: 0,
+      needsYouItems: [],
+      runningItems: [],
+      terminals: [],
+      herdrAvailable: false,
+      networkPrivacy: {
+        available: true,
+        localOnly: true,
+        pendingApprovals: 0,
+        offDeviceBytes: 0,
+      },
+      localModelCheckup: {
+        severity: "critical",
+        actionableCount: 2,
+        regressedCount: 0,
+      },
+    };
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        {
+          ...stubModule("WindowManager"),
+          show: vi.fn(),
+          navigate,
+        } as never,
+        {
+          ...stubModule("PocketHandoff"),
+          snapshot: () => ({ trayActivity: activity }),
+        } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    const latestTray = state.trays.at(-1)!;
+    // Tray bar dual counts remain empty even when checkup is critical.
+    if (process.platform === "darwin") {
+      expect(latestTray.setTitle).toHaveBeenLastCalledWith("");
+    } else {
+      expect(latestTray.setTitle).not.toHaveBeenCalled();
+    }
+
+    const flat = () =>
+      flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+    const checkupEntry = flat().find((item) =>
+      String(item.label ?? "").startsWith("Local Model Checkup"),
+    );
+    expect(checkupEntry).toBeDefined();
+    checkupEntry?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenCalledWith(LOCAL_MODEL_CHECKUP_NAVIGATE_PATH);
+
+    // When computerId is present, navigate preserves ?computer=... query.
+    activity = {
+      ...activity,
+      localModelCheckup: {
+        severity: "regressed",
+        actionableCount: 1,
+        regressedCount: 1,
+        computerId: "cmp-studio",
+      },
+    };
+    bus.emit("pocket-handoff.updated");
+    const regressedEntry = flat().find((item) =>
+      String(item.label ?? "").startsWith("Local Model Checkup"),
+    );
+    regressedEntry?.click?.(undefined as never, undefined, undefined as never);
+    expect(navigate).toHaveBeenLastCalledWith(
+      `${LOCAL_MODEL_CHECKUP_NAVIGATE_PATH}?computer=cmp-studio`,
+    );
 
     await host.stop("quit");
   });

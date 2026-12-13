@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -33,6 +34,7 @@ func (a *App) putAgentSkillBinding(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent Skill binding is invalid")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreSkillChange, c.Param("agentId"), "Before updating bound Skill")
 	binding, err := a.agents.PutAgentSkillBindingTx(
 		c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"),
 		c.Param("agentId"), c.Param("skillId"), request,
@@ -65,6 +67,7 @@ func (a *App) putAgentSkillBinding(c *gin.Context) {
 		a.internalError(c, "put Agent Skill binding", err)
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.JSON(http.StatusOK, binding)
 }
 
@@ -74,6 +77,7 @@ func (a *App) deleteAgentSkillBinding(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "expected_binding_version is required")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreSkillChange, c.Param("agentId"), "Before removing bound Skill")
 	err := a.agents.DeleteAgentSkillBinding(c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("tenantId"), c.Param("agentId"), c.Param("skillId"), expected)
 	if errors.Is(err, agentregistry.ErrAgentSkillBindingConflict) {
@@ -83,5 +87,6 @@ func (a *App) deleteAgentSkillBinding(c *gin.Context) {
 	if a.writeSkillError(c, "delete Agent Skill binding", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.Status(http.StatusNoContent)
 }

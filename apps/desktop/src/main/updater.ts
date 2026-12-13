@@ -84,16 +84,18 @@ import {
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 import { evaluateRollbackEligibility } from "./update-guard-report.js";
 import {
+  extractMacUpdateArchive,
+  selectUpdatePackage,
+} from "./archive-extract.js";
+import {
   DEFAULT_FEED_URL,
   ManifestError,
   UPDATE_PUBLIC_KEY,
   applyUpdateMirrorUrl,
-  archivePackageFor,
   compareVersions,
   desktopFeedUrls,
   isAllowedUpdateFeedUrl,
   isValidVersion,
-  packageFor,
   packageUrl,
   releasePageUrl,
   resolveDesktopReleaseChannel,
@@ -230,9 +232,20 @@ export interface UpdaterOptions {
   readonly restart: (options?: {
     readonly cleanRestart?: boolean;
   }) => Promise<void>;
-  // Stops modules and quits without relaunching: the setup program, already
-  // running, replaces the files and starts the new version.
-  readonly quit: () => Promise<void>;
+  // Stops modules and quits without relaunching: the setup program or Windows
+  // archive apply helper replaces the files and starts the new version.
+  // `cleanRestart: true` tells QuitGuard to terminate the daemon instead of
+  // detaching it (used for breaking updates, forced installs, or fail-closed paths).
+  readonly quit: (options?: {
+    readonly cleanRestart?: boolean;
+  }) => Promise<void>;
+  // Optional pre-launch hook invoked before spawning a Windows setup/apply
+  // helper so lifecycle locks `detachDaemon` before a racing `--quit --keep-services`
+  // arrives, and resets it if helper launch fails.
+  readonly prepareQuit?: (options: {
+    readonly cleanRestart?: boolean;
+    readonly reset?: boolean;
+  }) => void;
   // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
   // Now") install so active runs do not block applying a staged update.
   readonly stopTasksBeforeUpdate?: () => Promise<StopTasksBeforeUpdateResult | void>;
@@ -1256,26 +1269,11 @@ export function validateTarListing(
 }
 
 // /usr/bin/tar keeps the symlinks and code signatures inside the bundle.
-const untar = async (archive: string, directory: string): Promise<void> => {
-  const resolvedArchive = path.resolve(archive);
-  const resolvedDirectory = path.resolve(directory);
-  const archiveInfo = await lstat(resolvedArchive).catch(() => undefined);
-  if (!archiveInfo || archiveInfo.isSymbolicLink() || !archiveInfo.isFile()) {
-    throw new UpdateError("Update archive is missing or not a regular file");
-  }
-  const { stdout } = await run("/usr/bin/tar", ["-tvzf", resolvedArchive], {
-    maxBuffer: 32 * 1024 * 1024,
+const untar = (archive: string, directory: string): Promise<void> =>
+  extractMacUpdateArchive(archive, directory, {
+    validateListing: validateTarListing,
+    createError: (message) => new UpdateError(message),
   });
-  validateTarListing(String(stdout ?? ""), resolvedDirectory);
-  await run("/usr/bin/tar", [
-    "--no-same-owner",
-    "--no-same-permissions",
-    "-xzf",
-    resolvedArchive,
-    "-C",
-    resolvedDirectory,
-  ]);
-};
 
 // The portable zip holds one top-level Linger folder; unpackArchive strips
 // it and falls back to the built-in extractor where tar.exe cannot read it.
@@ -2520,24 +2518,34 @@ export class UpdaterModule implements Module {
       if (this.#stopped) return;
     }
     try {
+      let cleanRestart = false;
+      if (!surviveActiveWork) {
+        if (force || this.#staged?.requiresCleanRestart) {
+          cleanRestart = true;
+        } else if (this.#options.canSurviveShellRestart) {
+          const assessment = await this.#assessShellRestartSurvival(version);
+          if (!assessment.eligible) cleanRestart = true;
+        }
+      }
       if (this.#staged?.mode === "windows-archive") {
+        this.#options.prepareQuit?.(cleanRestart ? { cleanRestart: true } : {});
         await this.#runWindowsArchiveApply();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
-        await this.#options.quit();
+        if (cleanRestart) {
+          await this.#options.quit({ cleanRestart: true });
+        } else {
+          await this.#options.quit();
+        }
       } else if (this.#options.install?.kind === "windows-setup") {
+        this.#options.prepareQuit?.(cleanRestart ? { cleanRestart: true } : {});
         await this.#runSetup();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
-        await this.#options.quit();
-      } else {
-        let cleanRestart = false;
-        if (!surviveActiveWork) {
-          if (force || this.#staged?.requiresCleanRestart) {
-            cleanRestart = true;
-          } else if (this.#options.canSurviveShellRestart) {
-            const assessment = await this.#assessShellRestartSurvival(version);
-            if (!assessment.eligible) cleanRestart = true;
-          }
+        if (cleanRestart) {
+          await this.#options.quit({ cleanRestart: true });
+        } else {
+          await this.#options.quit();
         }
+      } else {
         await this.#swap();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
         if (cleanRestart) {
@@ -2547,6 +2555,7 @@ export class UpdaterModule implements Module {
         }
       }
     } catch (error) {
+      this.#options.prepareQuit?.({ reset: true });
       this.#releaseDrainFence();
       this.#fail("update.install_failed", error);
     }
@@ -2645,20 +2654,13 @@ export class UpdaterModule implements Module {
         signature.toString("utf8"),
         this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
       );
-      const pkg = packageFor(
+      const { selectedPkg, archivePkg } = selectUpdatePackage(
         manifest,
+        install.kind,
         this.#options.platform,
         this.#options.arch,
+        install.kind === "windows-setup" && Boolean(install.installDir),
       );
-      const archivePkg =
-        install.kind === "windows-setup" && install.installDir
-          ? archivePackageFor(
-              manifest,
-              this.#options.platform,
-              this.#options.arch,
-            )
-          : undefined;
-      const selectedPkg = archivePkg ?? pkg;
       if (priorStaged) {
         const stillPresent = await this.#stagedExists(priorStaged);
         if (!isCurrent() || installTookOver()) return;

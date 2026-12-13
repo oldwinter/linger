@@ -28,7 +28,7 @@ export function modeKey(account: string) {
 
 // Read before the first Room records its visit. Never infer another person's
 // experience from machine-wide theme, installation date or window dimensions.
-function hasPreviousUse(account: string) {
+export function hasPreviousUse(account: string) {
   const id = encodeURIComponent(account);
   const keys = ACCOUNT_PREFERENCE_KEY_PREFIXES;
   return Boolean(
@@ -134,6 +134,14 @@ export function recommendation(state: Discovery, today = localDay()) {
 
 export function silence(mode: InterfaceMode): Discovery {
   return { mode, explored: true, quiet: true, days: [], actions: {} };
+}
+
+export function writeInterfaceMode(account: string, mode: InterfaceMode): void {
+  try {
+    localStorage.setItem(modeKey(account), JSON.stringify(silence(mode)));
+  } catch {
+    // Private browsing or blocked storage still keeps the in-memory choice.
+  }
 }
 
 // Only successful user mutations call this. Operation identities stay in

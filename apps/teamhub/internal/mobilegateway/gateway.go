@@ -14,6 +14,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // Phone is an authenticated Paired Phone.
@@ -96,6 +99,12 @@ type Config struct {
 	// VoiceBridgeURL is the Voice Bridge websocket on Node Services.
 	VoiceBridgeURL   string
 	VoiceBridgeToken string
+	// ActivityLedger receives transparent LAN and Relay frame byte counts and
+	// Air-Gapped blocked events. When nil, networkactivity.Device is used.
+	ActivityLedger *networkactivity.Ledger
+	// AirGapped reports whether Air-Gapped mode is active; when true, every
+	// outbound Relay link is immediately disconnected and refused.
+	AirGapped func() bool
 }
 
 // Gateway owns every live phone session.
@@ -105,6 +114,9 @@ type Gateway struct {
 	lanAddress       string
 	voiceBridgeURL   string
 	voiceBridgeToken string
+	activityLedger   *networkactivity.Ledger
+	airGappedFn      func() bool
+	airGapped        atomic.Bool
 	handler          http.Handler
 	phones           Phones
 	logger           *slog.Logger
@@ -144,10 +156,29 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 	return &Gateway{
 		key: cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
 		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
-		voiceBridgeToken: cfg.VoiceBridgeToken, handler: handler, phones: phones,
+		voiceBridgeToken: cfg.VoiceBridgeToken, activityLedger: cfg.ActivityLedger,
+		airGappedFn: cfg.AirGapped, handler: handler, phones: phones,
 		logger: logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
 		pairing: newRateLimiter(pairingPerMinute, time.Minute),
 	}
+}
+
+// IsAirGapped reports whether outbound Relay links are currently hard-blocked.
+func (g *Gateway) IsAirGapped() bool {
+	if airgap.Enabled() || g.airGapped.Load() {
+		return true
+	}
+	return g.airGappedFn != nil && g.airGappedFn()
+}
+
+// SetAirGapped toggles the Gateway's Air-Gapped state. Turning Air-Gapped on
+// immediately cancels every active outbound Relay link while retaining the
+// configured Relay list for seamless recovery when Air-Gapped turns off.
+func (g *Gateway) SetAirGapped(blocked bool) {
+	g.airGapped.Store(blocked)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.reconcileRelaysLocked()
 }
 
 // HostID names this computer on the Relay.
@@ -185,6 +216,13 @@ func (g *Gateway) SetRelays(relays []Relay) {
 
 func (g *Gateway) reconcileRelaysLocked() {
 	if g.runCtx == nil {
+		return
+	}
+	if g.IsAirGapped() {
+		for u, link := range g.links {
+			link.cancel()
+			delete(g.links, u)
+		}
 		return
 	}
 	wanted := map[string]Relay{}
@@ -231,6 +269,12 @@ func (g *Gateway) Run(ctx context.Context) {
 	g.runCtx = ctx
 	g.reconcileRelaysLocked()
 	g.mu.Unlock()
+	unsubAirgap := airgap.OnChange(func(_ bool) {
+		g.mu.Lock()
+		g.reconcileRelaysLocked()
+		g.mu.Unlock()
+	})
+	defer unsubAirgap()
 	defer func() {
 		g.mu.Lock()
 		g.runCtx = nil

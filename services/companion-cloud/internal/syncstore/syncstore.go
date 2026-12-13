@@ -1,0 +1,1380 @@
+package syncstore
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/httpx"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
+)
+
+var (
+	ErrVaultNotFound        = errors.New("vault not found")
+	ErrVaultForbidden       = errors.New("vault belongs to another account")
+	ErrBlobNotFound         = errors.New("blob not found")
+	ErrBlobTooLarge         = errors.New("blob exceeds maximum object size")
+	ErrStorageQuotaExceeded = errors.New("storage quota exceeded")
+	ErrSnapshotNotFound     = errors.New("snapshot not found")
+	ErrInvalidIdentifier    = errors.New("invalid identifier")
+)
+
+// CommitConflictError carries the current head and missing commits when a CAS
+// commit fails expected_parent_commit_id matching.
+type CommitConflictError struct {
+	HeadCommitID  string         `json:"head_commit_id"`
+	HeadServerSeq int64          `json:"head_server_seq"`
+	Commits       []CommitRecord `json:"commits"`
+}
+
+func (e *CommitConflictError) Error() string {
+	return "expected parent commit does not match vault head"
+}
+
+// QuotaExceededError includes usage and plan ceiling details.
+type QuotaExceededError struct {
+	UsedBytes      int64 `json:"used_bytes"`
+	QuotaBytes     int64 `json:"quota_bytes"`
+	RequestedBytes int64 `json:"requested_bytes"`
+}
+
+func (e *QuotaExceededError) Error() string {
+	return ErrStorageQuotaExceeded.Error()
+}
+
+func (e *QuotaExceededError) Unwrap() error {
+	return ErrStorageQuotaExceeded
+}
+
+// VaultHeaderRequest stores zero-knowledge wrapped master key metadata.
+type VaultHeaderRequest struct {
+	HeaderVersion        int             `json:"header_version"`
+	KDFParams            json.RawMessage `json:"kdf_params"`
+	WrappedVMKPassphrase string          `json:"wrapped_vmk_passphrase"`
+	WrappedVMKRecovery   string          `json:"wrapped_vmk_recovery"`
+	KeyCheck             string          `json:"key_check"`
+}
+
+// VaultHeader represents persisted E2EE vault key-wrapping metadata.
+type VaultHeader struct {
+	VaultID              string          `json:"vault_id"`
+	HeaderVersion        int             `json:"header_version"`
+	KDFParams            json.RawMessage `json:"kdf_params"`
+	WrappedVMKPassphrase string          `json:"wrapped_vmk_passphrase"`
+	WrappedVMKRecovery   string          `json:"wrapped_vmk_recovery"`
+	KeyCheck             string          `json:"key_check"`
+	HeadServerSeq        int64           `json:"head_server_seq"`
+	HeadCommitID         string          `json:"head_commit_id"`
+	CreatedAt            string          `json:"created_at"`
+	UpdatedAt            string          `json:"updated_at"`
+}
+
+// MissingBlobsRequest queries which blob IDs are absent from a vault.
+type MissingBlobsRequest struct {
+	BlobIDs []string `json:"blob_ids"`
+}
+
+// MissingBlobsResponse partitions queried blob IDs into missing and present sets.
+type MissingBlobsResponse struct {
+	Missing []string `json:"missing"`
+	Present []string `json:"present"`
+}
+
+// PutBlobResult reports blob upload and deduplication outcome.
+type PutBlobResult struct {
+	VaultID      string `json:"vault_id"`
+	BlobID       string `json:"blob_id"`
+	SizeBytes    int64  `json:"size_bytes"`
+	Deduplicated bool   `json:"deduplicated"`
+}
+
+// AppendCommitRequest submits an encrypted commit with CAS parent expectation.
+type AppendCommitRequest struct {
+	ExpectedParentCommitID string          `json:"expected_parent_commit_id"`
+	CommitID               string          `json:"commit_id"`
+	DeviceID               string          `json:"device_id"`
+	CiphertextCommit       string          `json:"ciphertext_commit"`
+	Ciphertext             string          `json:"ciphertext,omitempty"`
+	BlobRefs               []string        `json:"blob_refs,omitempty"`
+	SnapshotMeta           json.RawMessage `json:"snapshot_meta,omitempty"`
+}
+
+// CommitRecord represents one persisted encrypted commit in sequence order.
+type CommitRecord struct {
+	VaultID          string          `json:"vault_id"`
+	ServerSeq        int64           `json:"server_seq"`
+	CommitID         string          `json:"commit_id"`
+	ParentCommitID   string          `json:"parent_commit_id"`
+	DeviceID         string          `json:"device_id"`
+	CiphertextCommit string          `json:"ciphertext_commit"`
+	BlobRefs         []string        `json:"blob_refs"`
+	SnapshotMeta     json.RawMessage `json:"snapshot_meta,omitempty"`
+	SizeBytes        int64           `json:"size_bytes"`
+	CreatedAt        string          `json:"created_at"`
+}
+
+// ListCommitsResponse returns commits after a cursor sequence number.
+type ListCommitsResponse struct {
+	VaultID       string         `json:"vault_id"`
+	HeadServerSeq int64          `json:"head_server_seq"`
+	HeadCommitID  string         `json:"head_commit_id"`
+	Commits       []CommitRecord `json:"commits"`
+	HasMore       bool           `json:"has_more"`
+}
+
+// CreateSnapshotRequest records an opaque encrypted time-machine snapshot manifest.
+type CreateSnapshotRequest struct {
+	ServerSeq          int64  `json:"server_seq"`
+	CommitID           string `json:"commit_id"`
+	ManifestCiphertext string `json:"manifest_ciphertext"`
+}
+
+// SnapshotRecord represents one time-machine manifest entry.
+type SnapshotRecord struct {
+	SnapshotID         string          `json:"snapshot_id"`
+	VaultID            string          `json:"vault_id"`
+	ServerSeq          int64           `json:"server_seq"`
+	CommitID           string          `json:"commit_id"`
+	ParentCommitID     string          `json:"parent_commit_id,omitempty"`
+	DeviceID           string          `json:"device_id,omitempty"`
+	CiphertextCommit   string          `json:"ciphertext_commit,omitempty"`
+	SnapshotMeta       json.RawMessage `json:"snapshot_meta,omitempty"`
+	ManifestCiphertext string          `json:"manifest_ciphertext"`
+	SizeBytes          int64           `json:"size_bytes"`
+	CreatedAt          string          `json:"created_at"`
+	ExpiresAt          string          `json:"expires_at,omitempty"`
+}
+
+// Service implements zero-knowledge E2EE vault storage, deduplicated blob
+// persistence, CAS commit sequencing, and snapshot retention.
+type Service struct {
+	db    *storage.DB
+	blobs storage.BlobStore
+	cfg   config.Config
+	now   func() time.Time
+}
+
+// NewService constructs a syncstore Service.
+func NewService(db *storage.DB, blobs storage.BlobStore, cfg config.Config) *Service {
+	return &Service{
+		db:    db,
+		blobs: blobs,
+		cfg:   cfg,
+		now:   func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// SetClock overrides the service clock for deterministic retention tests.
+func (s *Service) SetClock(fn func() time.Time) {
+	if fn != nil {
+		s.now = fn
+	}
+}
+
+// PutHeader creates or updates a vault's zero-knowledge wrapped-key header.
+func (s *Service) PutHeader(ctx context.Context, userID, vaultID string, req VaultHeaderRequest) (*VaultHeader, error) {
+	if !isSafeID(vaultID) {
+		return nil, fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
+	}
+	if (strings.TrimSpace(req.WrappedVMKPassphrase) == "" && strings.TrimSpace(req.WrappedVMKRecovery) == "") || strings.TrimSpace(req.KeyCheck) == "" {
+		return nil, errors.New("wrapped_vmk_passphrase or wrapped_vmk_recovery and key_check are required")
+	}
+	headerVersion := req.HeaderVersion
+	if headerVersion <= 0 {
+		headerVersion = 1
+	}
+	kdfJSON := strings.TrimSpace(string(req.KDFParams))
+	if kdfJSON == "" {
+		kdfJSON = "{}"
+	}
+	if !json.Valid([]byte(kdfJSON)) {
+		return nil, errors.New("kdf_params must be valid JSON")
+	}
+
+	nowStr := s.now().UTC().Format(time.RFC3339Nano)
+	var out *VaultHeader
+	err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		var (
+			ownerID        string
+			latestSeq      int64
+			latestCommitID string
+			createdAt      string
+		)
+		err := tx.QueryRow(ctx,
+			`SELECT user_id, latest_seq, latest_commit_id, created_at
+			 FROM sync_vaults
+			 WHERE vault_id = ?`+tx.ForUpdateSuffix(),
+			vaultID,
+		).Scan(&ownerID, &latestSeq, &latestCommitID, &createdAt)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			createdAt = nowStr
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO sync_vaults (
+					vault_id, user_id, header_version, kdf_params_json,
+					wrapped_vmk_passphrase, wrapped_vmk_recovery, key_check,
+					latest_seq, latest_commit_id, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)`,
+				vaultID, userID, headerVersion, kdfJSON,
+				req.WrappedVMKPassphrase, req.WrappedVMKRecovery, req.KeyCheck,
+				createdAt, nowStr,
+			); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		default:
+			if ownerID != userID {
+				return ErrVaultForbidden
+			}
+			if _, err := tx.Exec(ctx,
+				`UPDATE sync_vaults
+				 SET header_version = ?, kdf_params_json = ?,
+				     wrapped_vmk_passphrase = ?, wrapped_vmk_recovery = ?,
+				     key_check = ?, updated_at = ?
+				 WHERE vault_id = ?`,
+				headerVersion, kdfJSON,
+				req.WrappedVMKPassphrase, req.WrappedVMKRecovery,
+				req.KeyCheck, nowStr, vaultID,
+			); err != nil {
+				return err
+			}
+		}
+
+		out = &VaultHeader{
+			VaultID:              vaultID,
+			HeaderVersion:        headerVersion,
+			KDFParams:            json.RawMessage(kdfJSON),
+			WrappedVMKPassphrase: req.WrappedVMKPassphrase,
+			WrappedVMKRecovery:   req.WrappedVMKRecovery,
+			KeyCheck:             req.KeyCheck,
+			HeadServerSeq:        latestSeq,
+			HeadCommitID:         latestCommitID,
+			CreatedAt:            createdAt,
+			UpdatedAt:            nowStr,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetHeader retrieves a vault header owned by userID.
+func (s *Service) GetHeader(ctx context.Context, userID, vaultID string) (*VaultHeader, error) {
+	if !isSafeID(vaultID) {
+		return nil, fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
+	}
+	var (
+		ownerID string
+		kdfJSON string
+		hdr     VaultHeader
+	)
+	err := s.db.QueryRow(ctx,
+		`SELECT vault_id, user_id, header_version, kdf_params_json,
+		        wrapped_vmk_passphrase, wrapped_vmk_recovery, key_check,
+		        latest_seq, latest_commit_id, created_at, updated_at
+		 FROM sync_vaults
+		 WHERE vault_id = ?`,
+		vaultID,
+	).Scan(
+		&hdr.VaultID, &ownerID, &hdr.HeaderVersion, &kdfJSON,
+		&hdr.WrappedVMKPassphrase, &hdr.WrappedVMKRecovery, &hdr.KeyCheck,
+		&hdr.HeadServerSeq, &hdr.HeadCommitID, &hdr.CreatedAt, &hdr.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrVaultNotFound
+		}
+		return nil, err
+	}
+	if ownerID != userID {
+		return nil, ErrVaultNotFound
+	}
+	hdr.KDFParams = json.RawMessage(kdfJSON)
+	return &hdr, nil
+}
+
+// MissingBlobs reports which blob IDs are not yet stored in vaultID.
+func (s *Service) MissingBlobs(ctx context.Context, userID, vaultID string, blobIDs []string) (*MissingBlobsResponse, error) {
+	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
+		return nil, err
+	}
+	if len(blobIDs) > 2000 {
+		return nil, errors.New("blob_ids batch exceeds maximum of 2000")
+	}
+
+	missing := []string{}
+	present := []string{}
+	seen := make(map[string]struct{}, len(blobIDs))
+	for _, raw := range blobIDs {
+		id := strings.TrimSpace(raw)
+		if !isSafeID(id) {
+			return nil, fmt.Errorf("%w: blob_id %q", ErrInvalidIdentifier, raw)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		var count int
+		if err := s.db.QueryRow(ctx,
+			`SELECT COUNT(*) FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
+			vaultID, id,
+		).Scan(&count); err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			present = append(present, id)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	return &MissingBlobsResponse{Missing: missing, Present: present}, nil
+}
+
+// PutBlob stores opaque encrypted blob bytes with deduplication and per-plan
+// storage quota enforcement.
+func (s *Service) PutBlob(ctx context.Context, userID, userPlan, vaultID, blobID string, data []byte) (*PutBlobResult, error) {
+	if !isSafeID(vaultID) || !isSafeID(blobID) {
+		return nil, ErrInvalidIdentifier
+	}
+	if int64(len(data)) > s.cfg.MaxBlobBytes {
+		return nil, ErrBlobTooLarge
+	}
+	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
+		return nil, err
+	}
+
+	var existingSize int64
+	err := s.db.QueryRow(ctx,
+		`SELECT size_bytes FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
+		vaultID, blobID,
+	).Scan(&existingSize)
+	if err == nil {
+		return &PutBlobResult{
+			VaultID:      vaultID,
+			BlobID:       blobID,
+			SizeBytes:    existingSize,
+			Deduplicated: true,
+		}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	storageKey := blobStorageKey(vaultID, blobID)
+	size := int64(len(data))
+
+	// Check quota before writing object bytes to disk/S3.
+	if err := s.checkStorageQuota(ctx, nil, userID, userPlan, size); err != nil {
+		return nil, err
+	}
+	if err := s.blobs.Put(ctx, storageKey, data); err != nil {
+		return nil, fmt.Errorf("persist blob: %w", err)
+	}
+
+	nowStr := s.now().UTC().Format(time.RFC3339Nano)
+	deduplicated := false
+	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		var exists int64
+		qErr := tx.QueryRow(ctx,
+			`SELECT size_bytes FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
+			vaultID, blobID,
+		).Scan(&exists)
+		if qErr == nil {
+			deduplicated = true
+			size = exists
+			return nil
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, size); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx,
+			`INSERT INTO sync_blobs (vault_id, blob_id, user_id, size_bytes, storage_key, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			vaultID, blobID, userID, size, storageKey, nowStr,
+		)
+		if storage.IsUniqueViolation(err) {
+			deduplicated = true
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, ErrStorageQuotaExceeded) {
+			_ = s.blobs.Delete(ctx, storageKey)
+		}
+		return nil, err
+	}
+
+	return &PutBlobResult{
+		VaultID:      vaultID,
+		BlobID:       blobID,
+		SizeBytes:    size,
+		Deduplicated: deduplicated,
+	}, nil
+}
+
+// GetBlob retrieves raw encrypted blob bytes for vaultID/blobID.
+func (s *Service) GetBlob(ctx context.Context, userID, vaultID, blobID string) ([]byte, error) {
+	if !isSafeID(vaultID) || !isSafeID(blobID) {
+		return nil, ErrInvalidIdentifier
+	}
+	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
+		return nil, err
+	}
+	var storageKey string
+	err := s.db.QueryRow(ctx,
+		`SELECT storage_key FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
+		vaultID, blobID,
+	).Scan(&storageKey)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrBlobNotFound
+		}
+		return nil, err
+	}
+	data, err := s.blobs.Get(ctx, storageKey)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			return nil, ErrBlobNotFound
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+// StatBlob returns the stored byte length of a vault blob.
+func (s *Service) StatBlob(ctx context.Context, userID, vaultID, blobID string) (int64, error) {
+	if !isSafeID(vaultID) || !isSafeID(blobID) {
+		return 0, ErrInvalidIdentifier
+	}
+	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
+		return 0, err
+	}
+	var size int64
+	err := s.db.QueryRow(ctx,
+		`SELECT size_bytes FROM sync_blobs WHERE vault_id = ? AND blob_id = ?`,
+		vaultID, blobID,
+	).Scan(&size)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrBlobNotFound
+		}
+		return 0, err
+	}
+	return size, nil
+}
+
+// AppendCommit appends an encrypted commit using strict CAS validation against
+// vault.latest_commit_id and DB-enforced unique (vault_id, server_seq).
+func (s *Service) AppendCommit(ctx context.Context, userID, userPlan, defaultDeviceID, vaultID string, req AppendCommitRequest) (*CommitRecord, bool, error) {
+	if !isSafeID(vaultID) || !isSafeID(req.CommitID) {
+		return nil, false, ErrInvalidIdentifier
+	}
+	ciphertext := strings.TrimSpace(req.CiphertextCommit)
+	if ciphertext == "" {
+		ciphertext = strings.TrimSpace(req.Ciphertext)
+	}
+	if ciphertext == "" {
+		return nil, false, errors.New("ciphertext_commit is required")
+	}
+	deviceID := strings.TrimSpace(req.DeviceID)
+	if deviceID == "" {
+		deviceID = defaultDeviceID
+	}
+	blobRefs := req.BlobRefs
+	if blobRefs == nil {
+		blobRefs = []string{}
+	}
+	blobRefsBytes, err := json.Marshal(blobRefs)
+	if err != nil {
+		return nil, false, err
+	}
+	snapshotMetaStr := strings.TrimSpace(string(req.SnapshotMeta))
+	if snapshotMetaStr == "null" {
+		snapshotMetaStr = ""
+	}
+	if snapshotMetaStr != "" && !json.Valid([]byte(snapshotMetaStr)) {
+		return nil, false, errors.New("snapshot_meta must be valid JSON")
+	}
+
+	now := s.now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	commitSize := int64(len(ciphertext) + len(snapshotMetaStr))
+
+	var (
+		record     *CommitRecord
+		idempotent bool
+	)
+	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		var (
+			ownerID        string
+			latestSeq      int64
+			latestCommitID string
+		)
+		err := tx.QueryRow(ctx,
+			`SELECT user_id, latest_seq, latest_commit_id
+			 FROM sync_vaults
+			 WHERE vault_id = ?`+tx.ForUpdateSuffix(),
+			vaultID,
+		).Scan(&ownerID, &latestSeq, &latestCommitID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrVaultNotFound
+			}
+			return err
+		}
+		if ownerID != userID {
+			return ErrVaultNotFound
+		}
+
+		// Check idempotent retry for the same commit_id.
+		existing, found, err := loadCommitByIDTx(ctx, tx, vaultID, req.CommitID)
+		if err != nil {
+			return err
+		}
+		if found {
+			if existing.ParentCommitID == req.ExpectedParentCommitID && existing.CiphertextCommit == ciphertext {
+				record = existing
+				idempotent = true
+				return nil
+			}
+			missing, err := loadMissingCommitsTx(ctx, tx, vaultID, req.ExpectedParentCommitID)
+			if err != nil {
+				return err
+			}
+			return &CommitConflictError{
+				HeadCommitID:  latestCommitID,
+				HeadServerSeq: latestSeq,
+				Commits:       missing,
+			}
+		}
+
+		// CAS parent check: expected_parent_commit_id must match current vault head.
+		if latestCommitID != req.ExpectedParentCommitID {
+			missing, err := loadMissingCommitsTx(ctx, tx, vaultID, req.ExpectedParentCommitID)
+			if err != nil {
+				return err
+			}
+			return &CommitConflictError{
+				HeadCommitID:  latestCommitID,
+				HeadServerSeq: latestSeq,
+				Commits:       missing,
+			}
+		}
+
+		if err := s.checkStorageQuota(ctx, tx, userID, userPlan, commitSize); err != nil {
+			return err
+		}
+
+		nextSeq := latestSeq + 1
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO sync_commits (
+				vault_id, server_seq, commit_id, parent_commit_id, device_id,
+				ciphertext_b64, blob_refs_json, snapshot_meta_json, size_bytes, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			vaultID, nextSeq, req.CommitID, req.ExpectedParentCommitID, deviceID,
+			ciphertext, string(blobRefsBytes), snapshotMetaStr, commitSize, nowStr,
+		); err != nil {
+			if storage.IsUniqueViolation(err) {
+				missing, listErr := loadMissingCommitsTx(ctx, tx, vaultID, req.ExpectedParentCommitID)
+				if listErr != nil {
+					return listErr
+				}
+				return &CommitConflictError{
+					HeadCommitID:  latestCommitID,
+					HeadServerSeq: latestSeq,
+					Commits:       missing,
+				}
+			}
+			return err
+		}
+
+		if _, err := tx.Exec(ctx,
+			`UPDATE sync_vaults
+			 SET latest_seq = ?, latest_commit_id = ?, updated_at = ?
+			 WHERE vault_id = ?`,
+			nextSeq, req.CommitID, nowStr, vaultID,
+		); err != nil {
+			return err
+		}
+
+		// Record snapshot timeline metadata if attached to the commit.
+		if snapshotMetaStr != "" {
+			snapID, err := randomHexID("snp_")
+			if err != nil {
+				return err
+			}
+			var expiresVal any
+			if exp := s.snapshotExpiry(userPlan, now); exp != nil {
+				expiresVal = exp.Format(time.RFC3339Nano)
+			}
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO sync_snapshots (
+					snapshot_id, vault_id, user_id, server_seq, commit_id,
+					manifest_ciphertext_b64, size_bytes, created_at, expires_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				snapID, vaultID, userID, nextSeq, req.CommitID,
+				snapshotMetaStr, int64(len(snapshotMetaStr)), nowStr, expiresVal,
+			); err != nil {
+				return err
+			}
+		}
+
+		rec := &CommitRecord{
+			VaultID:          vaultID,
+			ServerSeq:        nextSeq,
+			CommitID:         req.CommitID,
+			ParentCommitID:   req.ExpectedParentCommitID,
+			DeviceID:         deviceID,
+			CiphertextCommit: ciphertext,
+			BlobRefs:         blobRefs,
+			SizeBytes:        commitSize,
+			CreatedAt:        nowStr,
+		}
+		if snapshotMetaStr != "" {
+			rec.SnapshotMeta = json.RawMessage(snapshotMetaStr)
+		}
+		record = rec
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return record, idempotent, nil
+}
+
+// ListCommits returns commits strictly after afterSeq in ascending server_seq order.
+func (s *Service) ListCommits(ctx context.Context, userID, vaultID string, afterSeq int64, limit int) (*ListCommitsResponse, error) {
+	if !isSafeID(vaultID) {
+		return nil, ErrInvalidIdentifier
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var (
+		ownerID        string
+		latestSeq      int64
+		latestCommitID string
+	)
+	err := s.db.QueryRow(ctx,
+		`SELECT user_id, latest_seq, latest_commit_id FROM sync_vaults WHERE vault_id = ?`,
+		vaultID,
+	).Scan(&ownerID, &latestSeq, &latestCommitID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrVaultNotFound
+		}
+		return nil, err
+	}
+	if ownerID != userID {
+		return nil, ErrVaultNotFound
+	}
+
+	rows, err := s.db.Query(ctx,
+		`SELECT vault_id, server_seq, commit_id, parent_commit_id, device_id,
+		        ciphertext_b64, blob_refs_json, snapshot_meta_json, size_bytes, created_at
+		 FROM sync_commits
+		 WHERE vault_id = ? AND server_seq > ?
+		 ORDER BY server_seq ASC
+		 LIMIT ?`,
+		vaultID, afterSeq, limit+1,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	commits, err := scanCommitRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	hasMore := false
+	if len(commits) > limit {
+		hasMore = true
+		commits = commits[:limit]
+	}
+	return &ListCommitsResponse{
+		VaultID:       vaultID,
+		HeadServerSeq: latestSeq,
+		HeadCommitID:  latestCommitID,
+		Commits:       commits,
+		HasMore:       hasMore,
+	}, nil
+}
+
+// CreateSnapshot appends an encrypted snapshot manifest to the vault timeline.
+func (s *Service) CreateSnapshot(ctx context.Context, userID, userPlan, vaultID string, req CreateSnapshotRequest) (*SnapshotRecord, error) {
+	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.CommitID) == "" || strings.TrimSpace(req.ManifestCiphertext) == "" {
+		return nil, errors.New("commit_id and manifest_ciphertext are required")
+	}
+	size := int64(len(req.ManifestCiphertext))
+	if err := s.checkStorageQuota(ctx, nil, userID, userPlan, size); err != nil {
+		return nil, err
+	}
+	snapID, err := randomHexID("snp_")
+	if err != nil {
+		return nil, err
+	}
+	now := s.now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	var expiresVal any
+	var expiresStr string
+	if exp := s.snapshotExpiry(userPlan, now); exp != nil {
+		expiresStr = exp.Format(time.RFC3339Nano)
+		expiresVal = expiresStr
+	}
+
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO sync_snapshots (
+			snapshot_id, vault_id, user_id, server_seq, commit_id,
+			manifest_ciphertext_b64, size_bytes, created_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snapID, vaultID, userID, req.ServerSeq, req.CommitID,
+		req.ManifestCiphertext, size, nowStr, expiresVal,
+	); err != nil {
+		return nil, err
+	}
+
+	return &SnapshotRecord{
+		SnapshotID:         snapID,
+		VaultID:            vaultID,
+		ServerSeq:          req.ServerSeq,
+		CommitID:           req.CommitID,
+		ManifestCiphertext: req.ManifestCiphertext,
+		SizeBytes:          size,
+		CreatedAt:          nowStr,
+		ExpiresAt:          expiresStr,
+	}, nil
+}
+
+// ListSnapshots returns non-expired time-machine snapshots ordered newest first.
+func (s *Service) ListSnapshots(ctx context.Context, userID, vaultID string) ([]SnapshotRecord, error) {
+	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
+		return nil, err
+	}
+	nowStr := s.now().UTC().Format(time.RFC3339Nano)
+	rows, err := s.db.Query(ctx,
+		`SELECT s.snapshot_id, s.vault_id, s.server_seq, s.commit_id,
+		        s.manifest_ciphertext_b64, s.size_bytes, s.created_at, s.expires_at,
+		        c.parent_commit_id, c.device_id, c.ciphertext_b64, c.snapshot_meta_json
+		 FROM sync_snapshots s
+		 LEFT JOIN sync_commits c ON c.vault_id = s.vault_id AND c.commit_id = s.commit_id
+		 WHERE s.vault_id = ? AND (s.expires_at IS NULL OR s.expires_at > ?)
+		 ORDER BY s.server_seq DESC, s.created_at DESC`,
+		vaultID, nowStr,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []SnapshotRecord{}
+	for rows.Next() {
+		var (
+			rec          SnapshotRecord
+			expires      sql.NullString
+			parentID     sql.NullString
+			deviceID     sql.NullString
+			ciphertext   sql.NullString
+			snapshotMeta sql.NullString
+		)
+		if err := rows.Scan(
+			&rec.SnapshotID, &rec.VaultID, &rec.ServerSeq, &rec.CommitID,
+			&rec.ManifestCiphertext, &rec.SizeBytes, &rec.CreatedAt, &expires,
+			&parentID, &deviceID, &ciphertext, &snapshotMeta,
+		); err != nil {
+			return nil, err
+		}
+		if expires.Valid {
+			rec.ExpiresAt = expires.String
+		}
+		if parentID.Valid {
+			rec.ParentCommitID = parentID.String
+		}
+		if deviceID.Valid {
+			rec.DeviceID = deviceID.String
+		}
+		if ciphertext.Valid {
+			rec.CiphertextCommit = ciphertext.String
+		}
+		if snapshotMeta.Valid && strings.TrimSpace(snapshotMeta.String) != "" && json.Valid([]byte(snapshotMeta.String)) {
+			rec.SnapshotMeta = json.RawMessage(snapshotMeta.String)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// GetSnapshot returns a single encrypted snapshot manifest by ID.
+func (s *Service) GetSnapshot(ctx context.Context, userID, vaultID, snapshotID string) (*SnapshotRecord, error) {
+	if err := s.assertVaultOwner(ctx, userID, vaultID); err != nil {
+		return nil, err
+	}
+	var (
+		rec          SnapshotRecord
+		expires      sql.NullString
+		parentID     sql.NullString
+		deviceID     sql.NullString
+		ciphertext   sql.NullString
+		snapshotMeta sql.NullString
+	)
+	err := s.db.QueryRow(ctx,
+		`SELECT s.snapshot_id, s.vault_id, s.server_seq, s.commit_id,
+		        s.manifest_ciphertext_b64, s.size_bytes, s.created_at, s.expires_at,
+		        c.parent_commit_id, c.device_id, c.ciphertext_b64, c.snapshot_meta_json
+		 FROM sync_snapshots s
+		 LEFT JOIN sync_commits c ON c.vault_id = s.vault_id AND c.commit_id = s.commit_id
+		 WHERE s.vault_id = ? AND s.snapshot_id = ?`,
+		vaultID, snapshotID,
+	).Scan(
+		&rec.SnapshotID, &rec.VaultID, &rec.ServerSeq, &rec.CommitID,
+		&rec.ManifestCiphertext, &rec.SizeBytes, &rec.CreatedAt, &expires,
+		&parentID, &deviceID, &ciphertext, &snapshotMeta,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrSnapshotNotFound
+		}
+		return nil, err
+	}
+	if expires.Valid {
+		rec.ExpiresAt = expires.String
+	}
+	if parentID.Valid {
+		rec.ParentCommitID = parentID.String
+	}
+	if deviceID.Valid {
+		rec.DeviceID = deviceID.String
+	}
+	if ciphertext.Valid {
+		rec.CiphertextCommit = ciphertext.String
+	}
+	if snapshotMeta.Valid && strings.TrimSpace(snapshotMeta.String) != "" && json.Valid([]byte(snapshotMeta.String)) {
+		rec.SnapshotMeta = json.RawMessage(snapshotMeta.String)
+	}
+	return &rec, nil
+}
+
+// PruneExpiredSnapshots deletes snapshots whose retention window has passed.
+// If vaultID is empty, prunes across all vaults.
+func (s *Service) PruneExpiredSnapshots(ctx context.Context, vaultID string) (int64, error) {
+	nowStr := s.now().UTC().Format(time.RFC3339Nano)
+	var (
+		res sql.Result
+		err error
+	)
+	if vaultID != "" {
+		res, err = s.db.Exec(ctx,
+			`DELETE FROM sync_snapshots WHERE vault_id = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
+			vaultID, nowStr,
+		)
+	} else {
+		res, err = s.db.Exec(ctx,
+			`DELETE FROM sync_snapshots WHERE expires_at IS NOT NULL AND expires_at <= ?`,
+			nowStr,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// RegisterRoutes attaches all /v1/sync/vaults/* endpoints to mux.
+func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
+	mux.HandleFunc("PUT /v1/sync/vaults/{vault_id}/header", authSvc.RequireAuth(s.handlePutHeader))
+	mux.HandleFunc("GET /v1/sync/vaults/{vault_id}/header", authSvc.RequireAuth(s.handleGetHeader))
+	mux.HandleFunc("POST /v1/sync/vaults/{vault_id}/blobs/missing", authSvc.RequireAuth(s.handleMissingBlobs))
+	mux.HandleFunc("PUT /v1/sync/vaults/{vault_id}/blobs/{blob_id}", authSvc.RequireAuth(s.handlePutBlob))
+	mux.HandleFunc("GET /v1/sync/vaults/{vault_id}/blobs/{blob_id}", authSvc.RequireAuth(s.handleGetBlob))
+	mux.HandleFunc("HEAD /v1/sync/vaults/{vault_id}/blobs/{blob_id}", authSvc.RequireAuth(s.handleHeadBlob))
+	mux.HandleFunc("POST /v1/sync/vaults/{vault_id}/commits", authSvc.RequireAuth(s.handleAppendCommit))
+	mux.HandleFunc("GET /v1/sync/vaults/{vault_id}/commits", authSvc.RequireAuth(s.handleListCommits))
+	mux.HandleFunc("GET /v1/sync/vaults/{vault_id}/snapshots", authSvc.RequireAuth(s.handleListSnapshots))
+	mux.HandleFunc("POST /v1/sync/vaults/{vault_id}/snapshots", authSvc.RequireAuth(s.handleCreateSnapshot))
+	mux.HandleFunc("GET /v1/sync/vaults/{vault_id}/snapshots/{snapshot_id}", authSvc.RequireAuth(s.handleGetSnapshot))
+	mux.HandleFunc("POST /v1/sync/vaults/{vault_id}/snapshots/prune", authSvc.RequireAuth(s.handlePruneSnapshots))
+}
+
+func (s *Service) handlePutHeader(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var req VaultHeaderRequest
+	if err := httpx.DecodeJSON(r, 256*1024, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	hdr, err := s.PutHeader(r.Context(), p.UserID, r.PathValue("vault_id"), req)
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, hdr)
+}
+
+func (s *Service) handleGetHeader(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	hdr, err := s.GetHeader(r.Context(), p.UserID, r.PathValue("vault_id"))
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, hdr)
+}
+
+func (s *Service) handleMissingBlobs(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var req MissingBlobsRequest
+	if err := httpx.DecodeJSON(r, 512*1024, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	res, err := s.MissingBlobs(r.Context(), p.UserID, r.PathValue("vault_id"), req.BlobIDs)
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, res)
+}
+
+func (s *Service) handlePutBlob(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	limited := io.LimitReader(r.Body, s.cfg.MaxBlobBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "failed to read blob payload")
+		return
+	}
+	if int64(len(data)) > s.cfg.MaxBlobBytes {
+		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BLOB_TOO_LARGE", "blob exceeds maximum object size")
+		return
+	}
+	res, err := s.PutBlob(r.Context(), p.UserID, p.Plan, r.PathValue("vault_id"), r.PathValue("blob_id"), data)
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	if res.Deduplicated {
+		status = http.StatusOK
+	}
+	httpx.WriteJSON(w, status, res)
+}
+
+func (s *Service) handleGetBlob(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	data, err := s.GetBlob(r.Context(), p.UserID, r.PathValue("vault_id"), r.PathValue("blob_id"))
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, immutable")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data) //nolint:gosec // encrypted application/octet-stream blob served with nosniff
+}
+
+func (s *Service) handleHeadBlob(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	size, err := s.StatBlob(r.Context(), p.UserID, r.PathValue("vault_id"), r.PathValue("blob_id"))
+	if err != nil {
+		if errors.Is(err, ErrBlobNotFound) || errors.Is(err, ErrVaultNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Service) handleAppendCommit(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var req AppendCommitRequest
+	if err := httpx.DecodeJSON(r, 8*1024*1024, &req); err != nil {
+		if errors.Is(err, httpx.ErrBodyTooLarge) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "COMMIT_TOO_LARGE", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	rec, idempotent, err := s.AppendCommit(r.Context(), p.UserID, p.Plan, p.DeviceID, r.PathValue("vault_id"), req)
+	if err != nil {
+		var conflict *CommitConflictError
+		if errors.As(err, &conflict) {
+			httpx.WriteJSON(w, http.StatusConflict, map[string]any{
+				"code": "COMMIT_CONFLICT",
+				"error": httpx.ErrorBody{
+					Code:    "COMMIT_CONFLICT",
+					Message: conflict.Error(),
+				},
+				"head_commit_id":  conflict.HeadCommitID,
+				"head_server_seq": conflict.HeadServerSeq,
+				"commits":         conflict.Commits,
+			})
+			return
+		}
+		s.writeSyncError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	if idempotent {
+		status = http.StatusOK
+	}
+	httpx.WriteJSON(w, status, rec)
+}
+
+func (s *Service) handleListCommits(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var afterSeq int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_AFTER_SEQ", "after_seq must be a non-negative integer")
+			return
+		}
+		afterSeq = v
+	}
+	limit := 200
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_LIMIT", "limit must be positive")
+			return
+		}
+		limit = v
+	}
+	res, err := s.ListCommits(r.Context(), p.UserID, r.PathValue("vault_id"), afterSeq, limit)
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, res)
+}
+
+func (s *Service) handleListSnapshots(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	snaps, err := s.ListSnapshots(r.Context(), p.UserID, r.PathValue("vault_id"))
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"snapshots": snaps})
+}
+
+func (s *Service) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	var req CreateSnapshotRequest
+	if err := httpx.DecodeJSON(r, 4*1024*1024, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	rec, err := s.CreateSnapshot(r.Context(), p.UserID, p.Plan, r.PathValue("vault_id"), req)
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, rec)
+}
+
+func (s *Service) handleGetSnapshot(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	rec, err := s.GetSnapshot(r.Context(), p.UserID, r.PathValue("vault_id"), r.PathValue("snapshot_id"))
+	if err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, rec)
+}
+
+func (s *Service) handlePruneSnapshots(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.RequirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	vaultID := r.PathValue("vault_id")
+	if err := s.assertVaultOwner(r.Context(), p.UserID, vaultID); err != nil {
+		s.writeSyncError(w, err)
+		return
+	}
+	pruned, err := s.PruneExpiredSnapshots(r.Context(), vaultID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "prune failed")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"pruned": pruned})
+}
+
+func (s *Service) writeSyncError(w http.ResponseWriter, err error) {
+	var quotaErr *QuotaExceededError
+	if errors.As(err, &quotaErr) {
+		httpx.WriteJSON(w, http.StatusPaymentRequired, map[string]any{
+			"code": "STORAGE_QUOTA_EXCEEDED",
+			"error": httpx.ErrorBody{
+				Code:    "STORAGE_QUOTA_EXCEEDED",
+				Message: quotaErr.Error(),
+			},
+			"used_bytes":      quotaErr.UsedBytes,
+			"quota_bytes":     quotaErr.QuotaBytes,
+			"requested_bytes": quotaErr.RequestedBytes,
+		})
+		return
+	}
+	switch {
+	case errors.Is(err, ErrVaultNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "VAULT_NOT_FOUND", err.Error())
+	case errors.Is(err, ErrVaultForbidden):
+		httpx.WriteError(w, http.StatusForbidden, "VAULT_FORBIDDEN", err.Error())
+	case errors.Is(err, ErrBlobNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "BLOB_NOT_FOUND", err.Error())
+	case errors.Is(err, ErrSnapshotNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", err.Error())
+	case errors.Is(err, ErrBlobTooLarge):
+		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "BLOB_TOO_LARGE", err.Error())
+	case errors.Is(err, ErrInvalidIdentifier):
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_IDENTIFIER", err.Error())
+	default:
+		httpx.WriteError(w, http.StatusBadRequest, "SYNC_ERROR", err.Error())
+	}
+}
+
+func (s *Service) assertVaultOwner(ctx context.Context, userID, vaultID string) error {
+	if !isSafeID(vaultID) {
+		return fmt.Errorf("%w: vault_id", ErrInvalidIdentifier)
+	}
+	var ownerID string
+	err := s.db.QueryRow(ctx, `SELECT user_id FROM sync_vaults WHERE vault_id = ?`, vaultID).Scan(&ownerID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrVaultNotFound
+		}
+		return err
+	}
+	if ownerID != userID {
+		return ErrVaultNotFound
+	}
+	return nil
+}
+
+func (s *Service) checkStorageQuota(ctx context.Context, tx *storage.Tx, userID, userPlan string, additionalBytes int64) error {
+	quota := s.cfg.QuotaFor(userPlan)
+	if quota.StorageQuotaBytes < 0 {
+		return nil
+	}
+	var blobBytes, commitBytes, snapBytes int64
+	queryRow := func(q string, args ...any) *sql.Row {
+		if tx != nil {
+			return tx.QueryRow(ctx, q, args...)
+		}
+		return s.db.QueryRow(ctx, q, args...)
+	}
+	if err := queryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM sync_blobs WHERE user_id = ?`, userID).Scan(&blobBytes); err != nil {
+		return err
+	}
+	if err := queryRow(
+		`SELECT COALESCE(SUM(c.size_bytes), 0)
+		 FROM sync_commits c
+		 JOIN sync_vaults v ON v.vault_id = c.vault_id
+		 WHERE v.user_id = ?`, userID,
+	).Scan(&commitBytes); err != nil {
+		return err
+	}
+	if err := queryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM sync_snapshots WHERE user_id = ?`, userID).Scan(&snapBytes); err != nil {
+		return err
+	}
+	used := blobBytes + commitBytes + snapBytes
+	if used+additionalBytes > quota.StorageQuotaBytes {
+		return &QuotaExceededError{
+			UsedBytes:      used,
+			QuotaBytes:     quota.StorageQuotaBytes,
+			RequestedBytes: additionalBytes,
+		}
+	}
+	return nil
+}
+
+func (s *Service) snapshotExpiry(userPlan string, now time.Time) *time.Time {
+	quota := s.cfg.QuotaFor(userPlan)
+	if quota.HistoryDays < 0 {
+		return nil
+	}
+	days := quota.HistoryDays
+	if days == 0 {
+		days = 7
+	}
+	t := now.UTC().Add(time.Duration(days) * 24 * time.Hour)
+	return &t
+}
+
+func loadCommitByIDTx(ctx context.Context, tx *storage.Tx, vaultID, commitID string) (*CommitRecord, bool, error) {
+	var (
+		rec             CommitRecord
+		blobRefsJSON    string
+		snapshotMetaStr string
+	)
+	err := tx.QueryRow(ctx,
+		`SELECT vault_id, server_seq, commit_id, parent_commit_id, device_id,
+		        ciphertext_b64, blob_refs_json, snapshot_meta_json, size_bytes, created_at
+		 FROM sync_commits
+		 WHERE vault_id = ? AND commit_id = ?`,
+		vaultID, commitID,
+	).Scan(
+		&rec.VaultID, &rec.ServerSeq, &rec.CommitID, &rec.ParentCommitID, &rec.DeviceID,
+		&rec.CiphertextCommit, &blobRefsJSON, &snapshotMetaStr, &rec.SizeBytes, &rec.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	_ = json.Unmarshal([]byte(blobRefsJSON), &rec.BlobRefs)
+	if rec.BlobRefs == nil {
+		rec.BlobRefs = []string{}
+	}
+	if snapshotMetaStr != "" {
+		rec.SnapshotMeta = json.RawMessage(snapshotMetaStr)
+	}
+	return &rec, true, nil
+}
+
+func loadMissingCommitsTx(ctx context.Context, tx *storage.Tx, vaultID, expectedParentCommitID string) ([]CommitRecord, error) {
+	var afterSeq int64
+	if strings.TrimSpace(expectedParentCommitID) != "" {
+		var parentSeq int64
+		err := tx.QueryRow(ctx,
+			`SELECT server_seq FROM sync_commits WHERE vault_id = ? AND commit_id = ?`,
+			vaultID, expectedParentCommitID,
+		).Scan(&parentSeq)
+		if err == nil {
+			afterSeq = parentSeq
+		}
+	}
+	rows, err := tx.Query(ctx,
+		`SELECT vault_id, server_seq, commit_id, parent_commit_id, device_id,
+		        ciphertext_b64, blob_refs_json, snapshot_meta_json, size_bytes, created_at
+		 FROM sync_commits
+		 WHERE vault_id = ? AND server_seq > ?
+		 ORDER BY server_seq ASC`,
+		vaultID, afterSeq,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanCommitRows(rows)
+}
+
+func scanCommitRows(rows *sql.Rows) ([]CommitRecord, error) {
+	commits := []CommitRecord{}
+	for rows.Next() {
+		var (
+			rec             CommitRecord
+			blobRefsJSON    string
+			snapshotMetaStr string
+		)
+		if err := rows.Scan(
+			&rec.VaultID, &rec.ServerSeq, &rec.CommitID, &rec.ParentCommitID, &rec.DeviceID,
+			&rec.CiphertextCommit, &blobRefsJSON, &snapshotMetaStr, &rec.SizeBytes, &rec.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(blobRefsJSON), &rec.BlobRefs)
+		if rec.BlobRefs == nil {
+			rec.BlobRefs = []string{}
+		}
+		if snapshotMetaStr != "" {
+			rec.SnapshotMeta = json.RawMessage(snapshotMetaStr)
+		}
+		commits = append(commits, rec)
+	}
+	return commits, rows.Err()
+}
+
+func blobStorageKey(vaultID, blobID string) string {
+	prefix := blobID
+	if len(prefix) > 2 {
+		prefix = prefix[:2]
+	}
+	return "sync/" + vaultID + "/" + prefix + "/" + blobID
+}
+
+func isSafeID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func randomHexID(prefix string) (string, error) {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(buf), nil
+}

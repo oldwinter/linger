@@ -11,9 +11,11 @@ import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.enablePushAlertsAfterPermission
 import dev.oldwinter.lingerx.core.openArchivedHelpers
 import dev.oldwinter.lingerx.core.openHelperDetail
 import dev.oldwinter.lingerx.core.openHelpers
+import dev.oldwinter.lingerx.ui.components.NotificationOnboardingBannerHost
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
 import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -62,6 +64,13 @@ fun RenderRoomsWithHelpers(
         onOpenHelpers = { viewModel.openHelpers() },
         activeHelpersCount = activeHelpersCount,
         archivedHelpersCount = archivedHelpersCount,
+        topBanner = {
+            NotificationOnboardingBannerHost(
+                core = state.core,
+                onPermissionGranted = { toast -> viewModel.enablePushAlertsAfterPermission(toast) },
+                onShowDeniedHint = { hint -> viewModel.showToast(hint) },
+            )
+        },
     )
 }
 

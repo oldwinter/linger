@@ -138,6 +138,7 @@
         "LINGER_PI_SESSION_ROOT",
         "LINGER_TOOLS_NODE_PATH",
         "LINGER_WEB_URL",
+        "LINGER_WINDOWS_RUNTIME_DIR",
         "MSYS2_ARG_CONV_EXCL",
         "MSYS_NO_PATHCONV",
         "OPENCODE_CONFIG",
@@ -181,6 +182,8 @@
         "LINGER_HEALTH_GATE_TIMEOUT_MS",
         "LINGER_NO_FOCUS",
         "LINGER_NODE",
+        "LINGER_OPTIONAL_PACKS_DIR",
+        "LINGER_PACKAGE_PROFILE",
         "LINGER_PG_DUMP_BIN",
         "LINGER_PG_RESTORE_BIN",
         "LINGER_PSQL_BIN",
@@ -207,6 +210,7 @@
         "PYTHONHOME",
         "PYTHONINSPECT",
         "PYTHONSTARTUP",
+        "LINGER_AIRGAP_MODE",
         "LINGER_APP_VERSION",
         "LINGER_COMPUTER_BIN",
         "LINGER_FALLBACK_NODE_DEPS_DIR",
@@ -322,6 +326,36 @@
         "LOCALMODELS_STATE_DIR",
         "OMLX_BASE_URL",
         "OMLX_RUNTIME_DESCRIPTOR_FILE"
+      ]
+    },
+    "enterprise": {
+      "owner": "docs",
+      "description": "Advanced on-premises enterprise license verification, clock-rollback detection, deployment binding, and audit retention overrides read by TeamHub (internal/config/enterprise.go). Defaults apply in personal and standard enterprise deployments, so they are not listed in .env.example.",
+      "names": [
+        "TEAMHUB_ENTERPRISE_AUDIT_RETENTION_DAYS",
+        "TEAMHUB_ENTERPRISE_CLOCK_ROLLBACK_THRESHOLD",
+        "TEAMHUB_ENTERPRISE_DEPLOYMENT_FINGERPRINT",
+        "TEAMHUB_ENTERPRISE_LICENSE_GRACE_DAYS",
+        "TEAMHUB_ENTERPRISE_LICENSE_PUBLIC_KEY"
+      ]
+    },
+    "companion": {
+      "owner": "docs",
+      "description": "Optional LingerX Companion engine controls read by TeamHub: TEAMHUB_COMPANION_AIR_GAPPED enforces process-wide zero-egress blocking for Companion and Relay links (default false); TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY registers a self-hosted Ed25519 public key for offline LGRENT1 entitlement verification. TEAMHUB_COMPANION_ENDPOINT is documented in .env.example.",
+      "names": [
+        "TEAMHUB_COMPANION_AIR_GAPPED",
+        "TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY"
+      ]
+    },
+    "local-cli": {
+      "owner": "out-of-env",
+      "description": "Optional per-invocation overrides for the local linger / lingerx CLI (apps/computer/local-daemon/internal/lingercli) to target a specific local instance, TeamHub URL, tenant, local identity key, or pre-authenticated session cookie; not part of .env.",
+      "names": [
+        "LINGER_INSTANCE",
+        "LINGER_LOCAL_IDENTITY_KEY",
+        "LINGER_SESSION_COOKIE",
+        "LINGER_TEAMHUB_URL",
+        "LINGER_TENANT_ID"
       ]
     }
   }

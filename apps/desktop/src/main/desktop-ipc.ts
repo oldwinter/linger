@@ -1,7 +1,14 @@
 import os from "node:os";
 import path from "node:path";
 
-import { app, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
+import {
+  app,
+  dialog,
+  ipcMain,
+  safeStorage,
+  shell,
+  type IpcMainInvokeEvent,
+} from "electron";
 import { LOCAL_MODEL_ID_PATTERN } from "@linger/service-kit/local-model-id";
 import { z } from "zod";
 
@@ -18,6 +25,7 @@ import {
   type WorkspaceGrantView,
 } from "../shared/api.js";
 import { LANGUAGES } from "../i18n/language.js";
+import type { AgentPackagesHost } from "./agent-packages.js";
 import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
@@ -26,8 +34,15 @@ import {
   registerDeferredUpgradeIpc,
   runRollbackToPreviousVersion,
 } from "./desktop-ipc-deferred.js";
+import { registerAirgapAndCoreModulesIpc } from "./desktop-ipc-airgap.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
+import {
+  createElectronCompanionVaultKeyStore,
+  registerCompanionVaultIpc,
+  type CompanionAirGapAdapter,
+  type CompanionVaultKeysHost,
+} from "./companion-vault-keys.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   THEME_PREFERENCES,
@@ -42,6 +57,11 @@ import {
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
+import {
+  registerAgentPackagesIpcHandlers,
+  registerLocalVaultsIpcHandlers,
+  type DesktopLocalVaultsIpcHost,
+} from "./desktop-ipc-local-vaults.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
@@ -55,18 +75,31 @@ import type { IMessageModule } from "./imessage.js";
 import type { LanguageModule } from "./language.js";
 import type { LocalModelsStorageHost } from "./local-models-storage.js";
 import {
+  registerStorageIpc,
+  type VaultMirrorStorageHost,
+} from "./vault-mirror-storage.js";
+import {
   executeMagpieInstall,
   getMagpieInstallSpec,
   MAGPIE_RELEASES_URL,
 } from "./magpie-install-gate.js";
 import type { LocalServerModule } from "./local-server.js";
-import type { Module, ModuleContext } from "./modules.js";
+import type { BusEvents, Module, ModuleContext } from "./modules.js";
+import {
+  DESKTOP_ABOUT_EXTERNAL_URLS,
+  DESKTOP_ABOUT_LINK_TARGETS,
+} from "./upstream-attribution.js";
 import {
   hasForbiddenObjectKeys,
   rejectForbiddenKeys,
   sanitizeErrorForRenderer,
 } from "./desktop-ipc-sanitizers.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
+import { registerOnboardingLxDesktopIpc } from "./onboarding-lx/ipc.js";
+import {
+  registerOptionalPacksIpc,
+  type OptionalPackManager,
+} from "./optional-packs/index.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { applyShellTheme } from "./shell-theme.js";
@@ -128,12 +161,6 @@ export interface DesktopAboutHost {
   readonly openExternal?: (url: string) => Promise<void>;
   readonly restartApp?: () => Promise<void>;
 }
-
-const ABOUT_EXTERNAL_URLS: Record<DesktopAboutLinkTarget, string> = {
-  repo: "https://github.com/oldwinter/linger",
-  releases: "https://github.com/oldwinter/linger/releases",
-  issues: "https://github.com/oldwinter/linger/issues",
-};
 
 const noControlChars = (value: string): boolean => !hasControlChars(value);
 
@@ -244,7 +271,7 @@ const updatePreferencesPatchInput = z
   })
   .strict();
 const aboutPathTargetInput = z.enum(["config", "logs", "localHome", "updates"]);
-const aboutLinkTargetInput = z.enum(["repo", "releases", "issues"]);
+const aboutLinkTargetInput = z.enum(DESKTOP_ABOUT_LINK_TARGETS);
 const changelogVersionInput = z
   .string()
   .trim()
@@ -382,56 +409,33 @@ const driverInstallRequestInput = z
   })
   .strict();
 
-const storageTargetPathInput = z
-  .string()
-  .min(1)
-  .max(4096)
-  .refine(noControlChars, "Path must not contain control characters");
-
-const mobileCompanionCommandInput = z
-  .unknown()
-  .refine(
-    (value) =>
-      typeof value === "object" &&
-      value !== null &&
-      !Array.isArray(value) &&
-      Object.keys(value).length <= 16 &&
-      !hasForbiddenObjectKeys(value),
-    "Invalid mobile companion command",
-  )
-  .pipe(
-    z
-      .object({
-        op: z
-          .string()
-          .min(1)
-          .max(64)
-          .refine(noControlChars, "Invalid operation"),
-      })
-      .passthrough(),
-  );
-const tailscaleMeshCommandInput = z
-  .unknown()
-  .refine(
-    (value) =>
-      typeof value === "object" &&
-      value !== null &&
-      !Array.isArray(value) &&
-      Object.keys(value).length <= 16 &&
-      !hasForbiddenObjectKeys(value),
-    "Invalid Tailscale Mesh command",
-  )
-  .pipe(
-    z
-      .object({
-        op: z
-          .string()
-          .min(1)
-          .max(64)
-          .refine(noControlChars, "Invalid operation"),
-      })
-      .passthrough(),
-  );
+const desktopCommandInput = (label: string) =>
+  z
+    .unknown()
+    .refine(
+      (value) =>
+        typeof value === "object" &&
+        value !== null &&
+        !Array.isArray(value) &&
+        Object.keys(value).length <= 16 &&
+        !hasForbiddenObjectKeys(value),
+      `Invalid ${label}`,
+    )
+    .pipe(
+      z
+        .object({
+          op: z
+            .string()
+            .min(1)
+            .max(64)
+            .refine(noControlChars, "Invalid operation"),
+        })
+        .passthrough(),
+    );
+const mobileCompanionCommandInput = desktopCommandInput(
+  "mobile companion command",
+);
+const tailscaleMeshCommandInput = desktopCommandInput("Tailscale Mesh command");
 const artifactFolderOpenInput = z
   .object({
     publicationGroupId: z
@@ -534,7 +538,9 @@ export class DesktopIpcModule implements Module {
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
+  readonly #vaultMirrorStorage: VaultMirrorStorageHost | undefined;
   readonly #artifactFiles: ArtifactFilesHost | undefined;
+  readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
@@ -542,6 +548,10 @@ export class DesktopIpcModule implements Module {
   readonly #tailscaleMesh: DesktopTailscaleMeshHost | undefined;
   readonly #pinnedCards: DesktopPinnedCardsHost | undefined;
   readonly #aboutHost: DesktopAboutHost | undefined;
+  readonly #optionalPacks: OptionalPackManager | undefined;
+  readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
+  readonly #companionAirGap: CompanionAirGapAdapter | undefined;
+  readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -553,7 +563,9 @@ export class DesktopIpcModule implements Module {
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
+    vaultMirrorStorage?: VaultMirrorStorageHost;
     artifactFiles?: ArtifactFilesHost;
+    agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
@@ -561,6 +573,10 @@ export class DesktopIpcModule implements Module {
     tailscaleMesh?: DesktopTailscaleMeshHost;
     pinnedCards?: DesktopPinnedCardsHost;
     aboutHost?: DesktopAboutHost;
+    optionalPacks?: OptionalPackManager;
+    companionVaultKeys?: CompanionVaultKeysHost;
+    companionAirGap?: CompanionAirGapAdapter;
+    localVaultsHost?: DesktopLocalVaultsIpcHost;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -582,7 +598,9 @@ export class DesktopIpcModule implements Module {
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
+    this.#vaultMirrorStorage = options.vaultMirrorStorage;
     this.#artifactFiles = options.artifactFiles;
+    this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
@@ -590,6 +608,10 @@ export class DesktopIpcModule implements Module {
     this.#tailscaleMesh = options.tailscaleMesh;
     this.#pinnedCards = options.pinnedCards;
     this.#aboutHost = options.aboutHost;
+    this.#optionalPacks = options.optionalPacks;
+    this.#companionVaultKeys = options.companionVaultKeys;
+    this.#companionAirGap = options.companionAirGap;
+    this.#localVaultsHost = options.localVaultsHost;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -759,6 +781,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.networkActivity, (clear) =>
       daemon.networkActivity.read(clear, owns),
     );
+    registerOptionalPacksIpc(handle, this.#optionalPacks, owns);
     handle(IPC.localAccountSignIn, async (): Promise<LocalAccountSignIn> => {
       if (!localServer) {
         return {
@@ -1036,28 +1059,16 @@ export class DesktopIpcModule implements Module {
       const parsed = updatePreferencesPatchInput.parse(patch);
       const before = ctx.config.get();
       const nextPatch: Record<string, unknown> = {};
-      if (parsed.channel !== undefined) {
-        nextPatch.updateChannel = parsed.channel;
-      }
-      if (parsed.autoCheckUpdates !== undefined) {
-        nextPatch.autoCheckUpdates = parsed.autoCheckUpdates;
-      }
-      if (parsed.updateCheckIntervalMinutes !== undefined) {
-        nextPatch.updateCheckIntervalMinutes =
-          parsed.updateCheckIntervalMinutes;
-      }
-      if (parsed.autoDownloadUpdates !== undefined) {
-        nextPatch.autoDownloadUpdates = parsed.autoDownloadUpdates;
-      }
-      if (parsed.autoInstallUpdatesWhenIdle !== undefined) {
-        nextPatch.autoInstallUpdatesWhenIdle =
-          parsed.autoInstallUpdatesWhenIdle;
-      }
-      if (parsed.updateFeedUrl !== undefined) {
-        nextPatch.updateFeedUrl = parsed.updateFeedUrl ?? undefined;
-      }
-      if (parsed.updateMirrorUrl !== undefined) {
-        nextPatch.updateMirrorUrl = parsed.updateMirrorUrl ?? undefined;
+      for (const [key, value] of [
+        ["updateChannel", parsed.channel],
+        ["autoCheckUpdates", parsed.autoCheckUpdates],
+        ["updateCheckIntervalMinutes", parsed.updateCheckIntervalMinutes],
+        ["autoDownloadUpdates", parsed.autoDownloadUpdates],
+        ["autoInstallUpdatesWhenIdle", parsed.autoInstallUpdatesWhenIdle],
+        ["updateFeedUrl", parsed.updateFeedUrl],
+        ["updateMirrorUrl", parsed.updateMirrorUrl],
+      ] as const) {
+        if (value !== undefined) nextPatch[key] = value ?? undefined;
       }
       const updated = ctx.config.update(nextPatch);
       const sourceChanged =
@@ -1173,7 +1184,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.aboutOpenExternal, async (rawTarget) => {
       const target: DesktopAboutLinkTarget =
         aboutLinkTargetInput.parse(rawTarget);
-      const url = ABOUT_EXTERNAL_URLS[target];
+      const url = DESKTOP_ABOUT_EXTERNAL_URLS[target];
       if (this.#aboutHost?.openExternal) {
         await this.#aboutHost.openExternal(url);
         return;
@@ -1266,82 +1277,85 @@ export class DesktopIpcModule implements Module {
       );
     }
 
-    const localModelsStorage = this.#localModelsStorage;
-    if (localModelsStorage) {
-      handleMainFrame(IPC.localModelsStorageOpenFolder, () =>
-        localModelsStorage.openFolder(),
-      );
-      handleMainFrame(IPC.localModelsStorageRevealPath, (targetPath) => {
-        const parsed = storageTargetPathInput.safeParse(targetPath);
-        if (!parsed.success) {
-          return { ok: false, code: "INVALID_PATH" } as const;
-        }
-        return localModelsStorage.revealPath(parsed.data);
+    registerStorageIpc({
+      handleMainFrame,
+      localModelsStorage: this.#localModelsStorage,
+      vaultMirrorStorage: this.#vaultMirrorStorage,
+    });
+
+    const handleParsed = <T>(
+      channel: string,
+      schema: z.ZodType<T>,
+      run: (data: T) => unknown,
+    ): void => {
+      handleMainFrame(channel, (request) => {
+        const parsed = schema.safeParse(request);
+        return parsed.success
+          ? run(parsed.data)
+          : ({ ok: false, code: "INVALID_REQUEST" } as const);
       });
-    }
+    };
 
     const artifactFolders = this.#artifactFolders;
     if (artifactFolders) {
-      handleMainFrame(IPC.artifactFoldersOpen, (request) => {
-        const parsed = artifactFolderOpenInput.safeParse(request);
-        if (!parsed.success) {
-          return { ok: false, code: "INVALID_REQUEST" } as const;
-        }
-        return artifactFolders.openFolder(parsed.data);
-      });
+      handleParsed(IPC.artifactFoldersOpen, artifactFolderOpenInput, (data) =>
+        artifactFolders.openFolder(data),
+      );
       if (artifactFolders.downloadZip) {
         const downloadZip = artifactFolders.downloadZip.bind(artifactFolders);
-        handleMainFrame(IPC.artifactFoldersDownloadZip, (request) => {
-          const parsed = artifactFolderOpenInput.safeParse(request);
-          if (!parsed.success) {
-            return { ok: false, code: "INVALID_REQUEST" } as const;
-          }
-          return downloadZip(parsed.data);
-        });
+        handleParsed(
+          IPC.artifactFoldersDownloadZip,
+          artifactFolderOpenInput,
+          downloadZip,
+        );
       }
       if (artifactFolders.revealZip) {
         const revealZip = artifactFolders.revealZip.bind(artifactFolders);
-        handleMainFrame(IPC.artifactFoldersRevealZip, (request) => {
-          const parsed = artifactFolderOpenInput.safeParse(request);
-          if (!parsed.success) {
-            return { ok: false, code: "INVALID_REQUEST" } as const;
-          }
-          return revealZip(parsed.data);
-        });
+        handleParsed(
+          IPC.artifactFoldersRevealZip,
+          artifactFolderOpenInput,
+          revealZip,
+        );
       }
     }
 
     const artifactFiles = this.#artifactFiles;
     if (artifactFiles) {
-      handleMainFrame(IPC.artifactFilesOpenDefault, (request) => {
-        const parsed = artifactFileInput.safeParse(request);
-        if (!parsed.success) {
-          return { ok: false, code: "INVALID_REQUEST" } as const;
-        }
-        return artifactFiles.openWithDefaultApp(parsed.data);
-      });
-      handleMainFrame(IPC.artifactFilesDownload, (request) => {
-        const parsed = artifactFileDownloadInput.safeParse(request);
-        if (!parsed.success) {
-          return { ok: false, code: "INVALID_REQUEST" } as const;
-        }
-        return artifactFiles.downloadFile(parsed.data);
-      });
-      handleMainFrame(IPC.artifactFilesReveal, (request) => {
-        const parsed = artifactFileInput.safeParse(request);
-        if (!parsed.success) {
-          return { ok: false, code: "INVALID_REQUEST" } as const;
-        }
-        return artifactFiles.revealInFolder(parsed.data);
-      });
+      handleParsed(IPC.artifactFilesOpenDefault, artifactFileInput, (data) =>
+        artifactFiles.openWithDefaultApp(data),
+      );
+      handleParsed(
+        IPC.artifactFilesDownload,
+        artifactFileDownloadInput,
+        (data) => artifactFiles.downloadFile(data),
+      );
+      handleParsed(IPC.artifactFilesReveal, artifactFileInput, (data) =>
+        artifactFiles.revealInFolder(data),
+      );
     }
 
+    registerCompanionVaultIpc({
+      handle: handleMainFrame,
+      ctx,
+      store:
+        this.#companionVaultKeys ??
+        createElectronCompanionVaultKeyStore({
+          getApp: () => app,
+          getDialog: () => dialog,
+          getSafeStorage: () => safeStorage,
+          getWindow: () => windows.window(),
+          log: ctx.log,
+        }),
+      ...(this.#companionAirGap ? { airGap: this.#companionAirGap } : {}),
+    });
+
+    registerAgentPackagesIpcHandlers(handleMainFrame, this.#agentPackages);
+
     const piPrewarmer = this.#piPrewarmer;
-    if (piPrewarmer) {
-      handleMainFrame(IPC.piRuntimePrewarm, (reason) => {
-        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
-      });
-    }
+    if (piPrewarmer)
+      handleMainFrame(IPC.piRuntimePrewarm, (reason) =>
+        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`),
+      );
 
     handleMainFrame(IPC.localGatewayGetInstallSpec, () =>
       getMagpieInstallSpec(),
@@ -1415,7 +1429,7 @@ export class DesktopIpcModule implements Module {
       handleMainFrame(IPC.pinnedCardsCloseAll, () => pinnedCards.closeAll());
     }
 
-    const sendToWindow = (channel: string, payload: unknown): void => {
+    const sendToWindow = (channel: string, payload: unknown): boolean => {
       const contents = windows.webContents();
       const serverUrl = ctx.config.get().serverUrl;
       const currentOrigin = contents?.getURL?.() || contents?.mainFrame?.origin;
@@ -1427,8 +1441,18 @@ export class DesktopIpcModule implements Module {
         sameOrigin(currentOrigin, serverUrl)
       ) {
         contents.send(channel, payload);
+        return true;
       }
+      return false;
     };
+
+    registerLocalVaultsIpcHandlers(
+      handleMainFrame,
+      sendToWindow,
+      rejectForbiddenKeys,
+      this.#localVaultsHost,
+      () => windows.webContents(),
+    );
 
     if (this.#imessage) {
       const imessage = ctx.get<IMessageModule>("IMessage");
@@ -1454,6 +1478,13 @@ export class DesktopIpcModule implements Module {
     const pushSettings = (): void => {
       sendToWindow(IPC.settingsEvent, settings());
     };
+    const forwardOptional = (
+      enabled: unknown,
+      event: keyof BusEvents,
+      channel: string,
+      read: () => unknown,
+    ): (() => void)[] =>
+      enabled ? [ctx.bus.on(event, () => sendToWindow(channel, read()))] : [];
     this.#unsubscribe.push(
       ctx.bus.on("computer.connection", push),
       ctx.bus.on("runtime.state", push),
@@ -1471,48 +1502,40 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),
-      ...(globalShortcut
-        ? [
-            ctx.bus.on("shortcuts.changed", () =>
-              sendToWindow(IPC.shortcutsEvent, globalShortcut.state()),
-            ),
-          ]
-        : []),
-      ...(driverUpdater
-        ? [
-            ctx.bus.on("driver-update.changed", () =>
-              sendToWindow(
-                IPC.driverUpdateInstallStateEvent,
-                driverUpdater.installState(),
-              ),
-            ),
-          ]
-        : []),
-      ...(mobileCompanion
-        ? [
-            ctx.bus.on("mobile-companion.changed", () =>
-              sendToWindow(
-                IPC.mobileCompanionStateEvent,
-                mobileCompanion.state(),
-              ),
-            ),
-          ]
-        : []),
-      ...(tailscaleMesh
-        ? [
-            ctx.bus.on("tailscale-mesh.changed", () =>
-              sendToWindow(IPC.tailscaleMeshStateEvent, tailscaleMesh.state()),
-            ),
-          ]
-        : []),
-      ...(pinnedCards
-        ? [
-            ctx.bus.on("pinned-cards.changed", () =>
-              sendToWindow(IPC.pinnedCardsStateEvent, pinnedCards.list()),
-            ),
-          ]
-        : []),
+      ...registerAirgapAndCoreModulesIpc(ctx, handleMainFrame, sendToWindow),
+      ...forwardOptional(
+        globalShortcut,
+        "shortcuts.changed",
+        IPC.shortcutsEvent,
+        () => globalShortcut!.state(),
+      ),
+      ...forwardOptional(
+        driverUpdater,
+        "driver-update.changed",
+        IPC.driverUpdateInstallStateEvent,
+        () => driverUpdater!.installState(),
+      ),
+      ...forwardOptional(
+        mobileCompanion,
+        "mobile-companion.changed",
+        IPC.mobileCompanionStateEvent,
+        () => mobileCompanion!.state(),
+      ),
+      ...forwardOptional(
+        tailscaleMesh,
+        "tailscale-mesh.changed",
+        IPC.tailscaleMeshStateEvent,
+        () => tailscaleMesh!.state(),
+      ),
+      ...forwardOptional(
+        pinnedCards,
+        "pinned-cards.changed",
+        IPC.pinnedCardsStateEvent,
+        () => pinnedCards!.list(),
+      ),
     );
+    // LingerX onboarding-lx
+    registerOnboardingLxDesktopIpc(handle, ctx);
   }
 
   async stop(): Promise<void> {

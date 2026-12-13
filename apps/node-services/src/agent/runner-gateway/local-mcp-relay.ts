@@ -23,6 +23,14 @@ import {
   normalizeHost,
   validatePublicHostSyntax,
 } from "@linger/service-kit/netaddr";
+import {
+  AIRGAP_ERROR_CODE,
+  isAirgapPermittedUrl,
+} from "@linger/service-kit/airgap";
+import {
+  isNodeAirgapEnabled,
+  recordNodeAirgapBlocked,
+} from "../../airgap-runtime.js";
 
 export { isPublicIpAddress };
 
@@ -551,6 +559,38 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       }
     };
     try {
+      const targetUrl =
+        typeof authority.target === "string"
+          ? authority.target
+          : authority.target.toString();
+      if (isNodeAirgapEnabled() && !isAirgapPermittedUrl(targetUrl)) {
+        let targetHost = "unknown";
+        try {
+          targetHost = new URL(targetUrl).hostname || "unknown";
+        } catch {
+          targetHost = "unknown";
+        }
+        recordNodeAirgapBlocked("mcp", "mcp", targetHost);
+        logRequestTiming(503, "failed");
+        finishAudit(
+          auditedToolCalls.map((call) => ({
+            auditId: call.auditId,
+            outcome: "failed" as const,
+            httpStatus: 503,
+          })),
+        );
+        releaseRequest();
+        return Response.json(
+          {
+            error: {
+              code: AIRGAP_ERROR_CODE,
+              message:
+                "Air-Gapped Mode is active: remote MCP servers are blocked. Only strict loopback MCP servers are permitted.",
+            },
+          },
+          { status: 503 },
+        );
+      }
       const headers = relayHeaders(request.headers, authority.targetHeaders);
       const remainingAuthorityMs = Math.max(
         1,

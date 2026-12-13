@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -20,7 +21,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -34,16 +37,22 @@ const (
 	relaySilenceTimeout = 60 * time.Second
 )
 
-// wsWire adapts a gorilla WebSocket to wire.
+// wsWire adapts a gorilla WebSocket to wire and reports frame bytes to
+// networkactivity.Socket without storing frame contents.
 type wsWire struct {
 	conn      *websocket.Conn
+	sock      networkactivity.Socket
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 }
 
 func newWSWire(conn *websocket.Conn) *wsWire {
+	return newWSWireWithSocket(conn, networkactivity.Socket{})
+}
+
+func newWSWireWithSocket(conn *websocket.Conn, sock networkactivity.Socket) *wsWire {
 	conn.SetReadLimit(relayMaxMessage)
-	return &wsWire{conn: conn}
+	return &wsWire{conn: conn, sock: sock}
 }
 
 func (w *wsWire) Read(ctx context.Context) ([]byte, error) {
@@ -70,6 +79,7 @@ func (w *wsWire) Read(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 		if kind == websocket.BinaryMessage {
+			w.sock.Frame(0, len(message))
 			return message, nil
 		}
 	}
@@ -146,6 +156,7 @@ func (w *wsWire) readWithIdleTimeout(ctx context.Context, idle time.Duration) ([
 			return nil, err
 		}
 		if kind == websocket.BinaryMessage {
+			w.sock.Frame(0, len(message))
 			return message, nil
 		}
 	}
@@ -188,6 +199,7 @@ func (w *wsWire) Write(ctx context.Context, message []byte) error {
 		}
 		return err
 	}
+	w.sock.Frame(len(message), 0)
 	return nil
 }
 
@@ -274,7 +286,15 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 		if err != nil {
 			return
 		}
-		g.serve(serveCtx, newWSWire(conn), "lan")
+		sock := networkactivity.NewSourceSocket(
+			g.activityLedger,
+			networkactivity.Scope{},
+			conn.RemoteAddr(),
+			hostFromAddr(conn.RemoteAddr()),
+			networkactivity.SourceRelay,
+			"lan",
+		)
+		g.serve(serveCtx, newWSWireWithSocket(conn, sock), "lan")
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	afterDone := make(chan struct{})
@@ -529,7 +549,11 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	if err != nil {
 		return err
 	}
-	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if g.IsAirGapped() {
+		g.recordRelayBlocked("control", hostFromURL(endpoint))
+		return networkactivity.ErrBlocked
+	}
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint, g.activityLedger)
 	if err != nil {
 		return err
 	}
@@ -540,6 +564,14 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	if err != nil {
 		return err
 	}
+	controlSock := networkactivity.NewSourceSocket(
+		g.activityLedger,
+		networkactivity.Scope{},
+		conn.RemoteAddr(),
+		hostFromURL(endpoint),
+		networkactivity.SourceRelay,
+		"control",
+	)
 	// Data sockets belong to this control connection: when it ends, spares
 	// waiting on it close and no announced phone is still dialed.
 	var dataWG sync.WaitGroup
@@ -585,12 +617,25 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	send := func(message relayMessage) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
+		encoded, marshalErr := json.Marshal(message)
+		if marshalErr != nil {
+			return marshalErr
+		}
 		_ = conn.SetWriteDeadline(deadline(writeTimeout))
-		return conn.WriteJSON(message)
+		if writeErr := conn.WriteMessage(websocket.TextMessage, encoded); writeErr != nil {
+			return writeErr
+		}
+		controlSock.Frame(len(encoded), 0)
+		return nil
 	}
 	for {
+		_, rawMessage, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		controlSock.Frame(0, len(rawMessage))
 		var message relayMessage
-		if err := conn.ReadJSON(&message); err != nil {
+		if err := json.Unmarshal(rawMessage, &message); err != nil {
 			return err
 		}
 		alive()
@@ -634,6 +679,8 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			}
 		case "error":
 			return fmt.Errorf("relay refused the host: %s", message.Code)
+		case "revoke":
+			return errors.New("relay revoked this host")
 		}
 	}
 }
@@ -684,7 +731,11 @@ func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, 
 	if err != nil {
 		return nil
 	}
-	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if g.IsAirGapped() {
+		g.recordRelayBlocked("data", hostFromURL(endpoint))
+		return nil
+	}
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint, g.activityLedger)
 	if err != nil {
 		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
 		return nil
@@ -697,7 +748,42 @@ func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, 
 		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
 		return nil
 	}
-	return newWSWire(conn)
+	dataSock := networkactivity.NewSourceSocket(
+		g.activityLedger,
+		networkactivity.Scope{},
+		conn.RemoteAddr(),
+		hostFromURL(endpoint),
+		networkactivity.SourceRelay,
+		"data",
+	)
+	return newWSWireWithSocket(conn, dataSock)
+}
+
+func (g *Gateway) recordRelayBlocked(kind, host string) {
+	ledger := g.activityLedger
+	if ledger == nil {
+		ledger = &networkactivity.Device
+	}
+	airgap.RecordBlocked(ledger, networkactivity.Scope{}, networkactivity.SourceRelay, kind, host)
+}
+
+func hostFromAddr(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
+}
+
+func hostFromURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return parsed.Hostname()
 }
 
 // maxRelayDataSockets bounds the data sockets one control connection may have
@@ -714,7 +800,7 @@ var errRelayAddress = errors.New("relay resolves to a disallowed address")
 // private, shared address space, and non-public targets are also refused on
 // every dial so DNS rebinding cannot pivot into the computer's network. Proxy
 // stays nil so implicit environment proxies cannot bypass DialContext checks.
-func relayDialer(publicOnly bool) *websocket.Dialer {
+func relayDialer(publicOnly bool, ledger *networkactivity.Ledger) *websocket.Dialer {
 	dialer := &net.Dialer{
 		Timeout: handshakeTimeout,
 		Control: func(_, address string, _ syscall.RawConn) error {
@@ -723,7 +809,7 @@ func relayDialer(publicOnly bool) *websocket.Dialer {
 	}
 	return &websocket.Dialer{
 		HandshakeTimeout: handshakeTimeout,
-		NetDialContext:   dialer.DialContext,
+		NetDialContext:   airgap.WrapDialContext(dialer.DialContext, ledger, networkactivity.SourceRelay, "control"),
 		Proxy:            nil,
 	}
 }
@@ -739,6 +825,9 @@ func checkRelayDialAddress(address string, publicOnly bool) error {
 	addr, parseErr := netip.ParseAddr(host)
 	if parseErr != nil || !addr.IsValid() || addr.Zone() != "" {
 		return errRelayAddress
+	}
+	if airgap.Enabled() && !netaddr.IsLoopbackIP(addr) {
+		return airgap.ErrBlocked
 	}
 	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
 		return errRelayAddress

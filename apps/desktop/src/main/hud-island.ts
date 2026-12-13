@@ -14,6 +14,7 @@ import { z } from "zod";
 
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import { attachAirgapSessionGuard } from "./airgap-guard.js";
 import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import { supportsFramelessVoiceIsland } from "../shared/api.js";
 import {
@@ -196,6 +197,7 @@ export class HudIslandModule implements Module {
   #ctx: ModuleContext | undefined;
   #window: BrowserWindow | undefined;
   #stopping = false;
+  #moduleSuspended = false;
   #programmaticMove = false;
   #dropActive = false;
   #expanded = false;
@@ -232,6 +234,9 @@ export class HudIslandModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("hud-island"),
+    );
 
     const pages = this.#session();
     pages.protocol.handle("app", (request) => this.#serve(request));
@@ -407,7 +412,34 @@ export class HudIslandModule implements Module {
   }
 
   isEnabled(): boolean {
+    if (this.#moduleSuspended) return false;
     return this.#ctx?.config.get().hudIsland?.enabled ?? false;
+  }
+
+  isWindowAlive(): boolean {
+    return Boolean(this.#window && !this.#window.isDestroyed());
+  }
+
+  setModuleSuspended(suspended: boolean): void {
+    if (this.#moduleSuspended === suspended) return;
+    this.#moduleSuspended = suspended;
+    if (!this.#ctx || this.#stopping) return;
+    if (suspended) {
+      this.#dropActive = false;
+      this.#expanded = false;
+      this.#userExpandedHub = false;
+      this.#clearDecisionFeedback();
+      this.#clearGhostHideTimer();
+      this.#destroyWindow();
+    } else if (
+      (this.#ctx.config.get().hudIsland?.enabled ?? false) &&
+      !headlessDisplay() &&
+      !this.#pocketHandoff().isScreenLocked()
+    ) {
+      this.#ensureWindow(false);
+      this.#syncVisibilityAndState();
+    }
+    this.#ctx.bus.emit("hud-island.changed");
   }
 
   hasCustomPosition(): boolean {
@@ -419,7 +451,7 @@ export class HudIslandModule implements Module {
   }
 
   show(): void {
-    if (!this.#ctx || this.#stopping) return;
+    if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
     this.#updateHudConfig({ enabled: true });
     if (!headlessDisplay() && !this.#pocketHandoff().isScreenLocked()) {
       this.#ensureWindow(false);
@@ -460,7 +492,13 @@ export class HudIslandModule implements Module {
   }
 
   focus(): void {
-    if (!this.#ctx || this.#stopping || headlessDisplay()) return;
+    if (
+      !this.#ctx ||
+      this.#stopping ||
+      this.#moduleSuspended ||
+      headlessDisplay()
+    )
+      return;
     if (!this.isEnabled()) {
       this.#updateHudConfig({ enabled: true });
       this.#ctx.bus.emit("hud-island.changed");
@@ -1451,7 +1489,7 @@ export class HudIslandModule implements Module {
   }
 
   #session(): Session {
-    return session.fromPartition(PARTITION);
+    return attachAirgapSessionGuard(session.fromPartition(PARTITION));
   }
 
   get #t() {

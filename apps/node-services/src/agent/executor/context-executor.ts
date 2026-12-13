@@ -25,6 +25,7 @@ import type {
 } from "../agent-features/contracts.js";
 import { renderAcceptedNotification } from "../prompt/accepted-notification.js";
 import { DEFAULT_CLOUD_INSTRUCTION_TIER } from "../prompt/instruction-tier.js";
+import { extractLocalVaultBindings } from "./local-vault-resources.js";
 import {
   type ActivatedContextRuntime,
   type ContextRuntimeActivator,
@@ -1914,6 +1915,7 @@ export class ContextExecutor<TRuntimeSettings> {
         agent,
         runtime: this.runtime,
         resources: this.#ghost.resources,
+        ...extractLocalVaultBindings(this.identity.knowledgeSources),
         checkpointRuntimeSession: async (session) => {
           if (runtimeSessionAwaitsFirstRun(session)) return;
           const checkpointStartedAt = Date.now();

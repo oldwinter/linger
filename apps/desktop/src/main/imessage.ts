@@ -9,6 +9,7 @@ import type {
   IMessageSetResult,
   IMessageStatus,
 } from "../shared/api.js";
+import { isDesktopAirgapEnabled } from "./airgap-guard.js";
 import { IMessageHandlesError, normalizeIMessageHandles } from "./config.js";
 import type { IMessageChecks } from "./imessage-permissions.js";
 import { IMsgRuntimeError } from "./imsg-runtime.js";
@@ -91,6 +92,8 @@ export class IMessageModule implements Module {
   readonly #unsubscribe: (() => void)[] = [];
   readonly #stopping = new AbortController();
   #stopped = false;
+  #moduleSuspended = false;
+  #airgapSuspended = false;
   // What the next stop must forget: the reply target after new handles, or
   // everything after the switch was turned off.
   #forget: "none" | "target" | "all" = "none";
@@ -105,6 +108,12 @@ export class IMessageModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#airgapSuspended = isDesktopAirgapEnabled();
+    this.#moduleSuspended = Boolean(
+      ctx.config
+        .get()
+        .coreModules?.disabledIds?.includes("external-connectors"),
+    );
     const restartOnServerChange = (): void => {
       if (!this.#bridge && !this.#bridgeHandles) return;
       this.#serverEpoch += 1;
@@ -121,7 +130,13 @@ export class IMessageModule implements Module {
       : "missing";
     this.#publish();
     // An app update can pin a newer imsg, so an enabled channel installs it.
-    if (ctx.config.get().imessage.enabled) this.#install();
+    if (
+      ctx.config.get().imessage.enabled &&
+      !this.#airgapSuspended &&
+      !this.#moduleSuspended
+    ) {
+      this.#install();
+    }
     this.refresh().catch((error: unknown) =>
       ctx.log.warn("imessage.check_failed", { error: String(error) }),
     );
@@ -176,7 +191,33 @@ export class IMessageModule implements Module {
   // Starting needs every check passed; only a clear negative stops a
   // running bridge, so a check that could not answer this time (`unknown`,
   // e.g. an osascript timeout) keeps the previous decision.
+  setModuleSuspended(suspended: boolean): void {
+    if (this.#moduleSuspended === suspended) return;
+    this.#moduleSuspended = suspended;
+    if (suspended) {
+      // Preserve persisted channel state when temporarily disabled via Core Modules.
+      this.#forget = "none";
+    }
+    this.#syncBridge();
+    this.#publish();
+  }
+
+  setAirgapSuspended(suspended: boolean): void {
+    if (this.#airgapSuspended === suspended) return;
+    this.#airgapSuspended = suspended;
+    if (suspended) {
+      this.#forget = "none";
+    }
+    this.#syncBridge();
+    this.#publish();
+  }
+
+  isRunning(): boolean {
+    return this.#bridge !== undefined;
+  }
+
   #shouldRun(): boolean {
+    if (this.#moduleSuspended || this.#airgapSuspended) return false;
     const { enabled, handles } = this.#ctx!.config.get().imessage;
     const checks = this.#checks;
     const pairing = this.#activePairing(false);

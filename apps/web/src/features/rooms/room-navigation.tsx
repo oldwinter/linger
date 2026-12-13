@@ -34,11 +34,18 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { isDesktopShell, useDesktopListCollapsed } from "@/app/desktop-shell";
+import { isNavItemDisabledByCoreModules } from "@/features/core-modules/core-modules";
+import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
+
+const LazyAirgapCapsule = lazy(async () => ({
+  default: (await import("@/features/airgap/airgap-capsule")).AirgapCapsule,
+}));
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
+import { UpstreamAttributionRailItem } from "@/components/upstream-attribution";
 import {
   useRoomListWidth,
   useSecondarySidebarCollapsed,
@@ -607,19 +614,22 @@ export function RoomNavigation({
   ]);
 
   const labs = useExperimentalFeaturesControl();
+  const coreModules = useCoreModules();
   const navZones = useMemo(() => {
     const resolved = resolvePrimaryNavZones(navPreferences, activeRouteItemId);
+    const visible = (id: PrimaryNavItemId) =>
+      labs.isNavItemVisible(id) &&
+      !isNavItemDisabledByCoreModules(id, coreModules.disabledSet);
     return {
-      hiddenItems: resolved.hiddenItems.filter(labs.isNavItemVisible),
-      primaryItems: resolved.primaryItems.filter(labs.isNavItemVisible),
+      hiddenItems: resolved.hiddenItems.filter(visible),
+      primaryItems: resolved.primaryItems.filter(visible),
       temporaryActiveItem:
-        resolved.temporaryActiveItem &&
-        labs.isNavItemVisible(resolved.temporaryActiveItem)
+        resolved.temporaryActiveItem && visible(resolved.temporaryActiveItem)
           ? resolved.temporaryActiveItem
           : null,
-      utilityItems: resolved.utilityItems.filter(labs.isNavItemVisible),
+      utilityItems: resolved.utilityItems.filter(visible),
     };
-  }, [activeRouteItemId, labs, navPreferences]);
+  }, [activeRouteItemId, coreModules.disabledSet, labs, navPreferences]);
 
   // Stay subscribed across every signed-in route so the primary rail badge
   // never goes blind outside /rooms, throttling slightly while off /rooms.
@@ -1464,14 +1474,16 @@ export function RoomNavigation({
                     temporary: true,
                   })
                 : null}
-              <TerminalRailButton
-                pending={actionCenterSummary.activeTerminals[0]}
-                accountId={accountId}
-                roomId={roomId}
-                tenantId={tenant.id}
-                inert={inert}
-                onCloseMobile={onCloseMobile}
-              />
+              {coreModules.isEnabled("terminal-workspace") ? (
+                <TerminalRailButton
+                  pending={actionCenterSummary.activeTerminals[0]}
+                  accountId={accountId}
+                  roomId={roomId}
+                  tenantId={tenant.id}
+                  inert={inert}
+                  onCloseMobile={onCloseMobile}
+                />
+              ) : null}
               <ActionMenu
                 buttonClassName="room-rail-link relative flex cursor-pointer select-none items-center text-app-muted"
                 items={moreMenuItems}
@@ -1635,6 +1647,12 @@ export function RoomNavigation({
             </Suspense>
           ) : null}
           <div className="primary-navigation-footer flex shrink-0 flex-col gap-2.5">
+            <UpstreamAttributionRailItem
+              expanded={railExpanded}
+              inert={inert}
+              onSelect={onCloseMobile}
+              to={`${tenantPrefix}/settings/about`}
+            />
             {typeof accountMenu === "function"
               ? accountMenu({ expanded: railExpanded })
               : accountMenu}
@@ -1738,6 +1756,9 @@ export function RoomNavigation({
               ) : null}
               {historyButtons}
               {topBarSearchButton}
+              <Suspense fallback={null}>
+                <LazyAirgapCapsule className="ml-auto" tenantId={tenant.id} />
+              </Suspense>
             </>,
             webTopBarHost,
           )

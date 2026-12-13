@@ -11,8 +11,10 @@ set -euo pipefail
 # Optional standalone modes:
 #   --all-go                 Run the full module race suite in place of the core subset
 #   --verify-elf <path.so>   Verify ELF64 PT_LOAD p_align >= 16384 (16 KB Android page alignment)
-#   --verify-apk <path.apk> [abi] [--require-uncompressed]
-#                            Verify native libs, compression mode, and 16 KB ELF alignment inside APK
+#   --verify-apk <path.apk> [abi] [--require-uncompressed] [--expect-voice-excluded|--expect-voice-bundled]
+#                            Verify native libs, compression mode, voice-lib split state, and 16 KB ELF alignment inside APK
+#   --verify-voice-pack <split.apk> [abi] [--require-uncompressed]
+#                            Verify LiveKit Voice Pack Split APK native libs and 16 KB ELF alignment
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -112,25 +114,42 @@ verify_apk_native_libs() {
   local apk_path="$1"
   local abi="${2:-arm64-v8a}"
   local require_uncompressed="${3:-false}"
+  local voice_expectation="${4:-any}"
   local tmp_dir
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir}"' RETURN
 
-  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" <<'PY'
+  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" "$voice_expectation" <<'PY'
 import os, sys, zipfile
 
-apk_path, abi, tmp_dir, req_uncomp_raw = sys.argv[1:5]
+apk_path, abi, tmp_dir, req_uncomp_raw, voice_expectation = sys.argv[1:6]
 require_uncompressed = req_uncomp_raw == "true"
 prefix = f"lib/{abi}/"
 required = [
     f"{prefix}liblingercore.so",
     f"{prefix}liblingercore_jni.so",
 ]
+voice_libs = [
+    f"{prefix}liblkjingle_peerconnection_so.so",
+    f"{prefix}liblivekit_ffi.so",
+    f"{prefix}libjnidispatch.so",
+]
 with zipfile.ZipFile(apk_path, "r") as zf:
     names = set(zf.namelist())
     for entry in required:
         if entry not in names:
             sys.exit(f"ERROR: Missing required native library in APK: {entry}")
+
+    present_voice = [entry for entry in voice_libs if entry in names]
+    missing_voice = [entry for entry in voice_libs if entry not in names]
+    if voice_expectation == "excluded" and present_voice:
+        sys.exit(
+            f"ERROR: Slim APK must not bundle LiveKit voice native libs, found: {present_voice}"
+        )
+    if voice_expectation == "bundled" and missing_voice:
+        sys.exit(
+            f"ERROR: Full APK must bundle all LiveKit voice native libs, missing: {missing_voice}"
+        )
 
     so_entries = sorted(n for n in names if n.startswith(prefix) and n.endswith(".so"))
     for entry in so_entries:
@@ -153,6 +172,73 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         print(
             f"OK: APK contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
         )
+    if voice_expectation == "excluded":
+        print("OK: Verified slim APK excludes all 3 LiveKit voice native libraries")
+    elif voice_expectation == "bundled":
+        print("OK: Verified full APK bundles all 3 LiveKit voice native libraries")
+PY
+
+  local so_file
+  for so_file in "${tmp_dir}"/*.so; do
+    verify_elf_16k "${so_file}"
+  done
+}
+
+verify_voice_pack_apk() {
+  local apk_path="$1"
+  local abi="${2:-arm64-v8a}"
+  local require_uncompressed="${3:-false}"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dir}"' RETURN
+
+  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" <<'PY'
+import os, sys, zipfile
+
+apk_path, abi, tmp_dir, req_uncomp_raw = sys.argv[1:5]
+require_uncompressed = req_uncomp_raw == "true"
+prefix = f"lib/{abi}/"
+required = [
+    f"{prefix}liblkjingle_peerconnection_so.so",
+    f"{prefix}liblivekit_ffi.so",
+    f"{prefix}libjnidispatch.so",
+]
+forbidden = [
+    f"{prefix}liblingercore.so",
+    f"{prefix}liblingercore_jni.so",
+]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    names = set(zf.namelist())
+    if "AndroidManifest.xml" not in names:
+        sys.exit("ERROR: Voice Pack Split APK is missing AndroidManifest.xml")
+    for entry in forbidden:
+        if entry in names:
+            sys.exit(f"ERROR: Voice Pack Split APK must not duplicate base native lib: {entry}")
+    for entry in required:
+        if entry not in names:
+            sys.exit(f"ERROR: Missing required LiveKit native library in Voice Pack APK: {entry}")
+
+    so_entries = sorted(n for n in names if n.startswith(prefix) and n.endswith(".so"))
+    for entry in so_entries:
+        info = zf.getinfo(entry)
+        if info.file_size == 0:
+            sys.exit(f"ERROR: {entry} is empty")
+        if require_uncompressed:
+            if info.compress_type != zipfile.ZIP_STORED:
+                sys.exit(
+                    f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) when --require-uncompressed is set, got compress_type={info.compress_type}"
+                )
+        elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            sys.exit(
+                f"ERROR: {entry} has unsupported ZIP compression type {info.compress_type}"
+            )
+        dst = os.path.join(tmp_dir, os.path.basename(entry))
+        with zf.open(info, "r") as src, open(dst, "wb") as out:
+            out.write(src.read())
+        mode = "uncompressed" if info.compress_type == zipfile.ZIP_STORED else "compressed"
+        print(
+            f"OK: Voice Pack contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
+        )
 PY
 
   local so_file
@@ -171,8 +257,31 @@ if [[ "${1:-}" == "--verify-elf" ]]; then
 fi
 
 if [[ "${1:-}" == "--verify-apk" ]]; then
+  if [[ $# -lt 2 || $# -gt 5 ]]; then
+    echo "Usage: $0 --verify-apk <path.apk> [abi] [--require-uncompressed] [--expect-voice-excluded|--expect-voice-bundled]" >&2
+    exit 2
+  fi
+  apk_arg="$2"
+  abi_arg="arm64-v8a"
+  req_uncomp="false"
+  voice_expect="any"
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --require-uncompressed) req_uncomp="true" ;;
+      --expect-voice-excluded) voice_expect="excluded" ;;
+      --expect-voice-bundled) voice_expect="bundled" ;;
+      *) abi_arg="$1" ;;
+    esac
+    shift
+  done
+  verify_apk_native_libs "${apk_arg}" "${abi_arg}" "${req_uncomp}" "${voice_expect}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--verify-voice-pack" ]]; then
   if [[ $# -lt 2 || $# -gt 4 ]]; then
-    echo "Usage: $0 --verify-apk <path.apk> [abi] [--require-uncompressed]" >&2
+    echo "Usage: $0 --verify-voice-pack <split.apk> [abi] [--require-uncompressed]" >&2
     exit 2
   fi
   apk_arg="$2"
@@ -186,7 +295,7 @@ if [[ "${1:-}" == "--verify-apk" ]]; then
     esac
     shift
   done
-  verify_apk_native_libs "${apk_arg}" "${abi_arg}" "${req_uncomp}"
+  verify_voice_pack_apk "${apk_arg}" "${abi_arg}" "${req_uncomp}"
   exit 0
 fi
 

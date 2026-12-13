@@ -122,3 +122,59 @@ func TestNewHTTPClientDisablesProxyAndRedirectsByDefault(t *testing.T) {
 		t.Fatalf("CheckRedirect returned %v, want http.ErrUseLastResponse", err)
 	}
 }
+
+func TestLoopbackHostSyntaxAndPolicy(t *testing.T) {
+	allowedHosts := []string{
+		"localhost",
+		"LOCALHOST",
+		"localhost.",
+		"127.0.0.1",
+		"127.255.255.254",
+		"::1",
+		"[::1]",
+	}
+	for _, host := range allowedHosts {
+		if err := ValidateLoopbackHostSyntax(host); err != nil {
+			t.Errorf("ValidateLoopbackHostSyntax(%q) = %v, want nil", host, err)
+		}
+		if !IsStrictLoopbackHost(host) {
+			t.Errorf("IsStrictLoopbackHost(%q) = false, want true", host)
+		}
+	}
+
+	rejectedHosts := []string{
+		"",
+		"127.0.0.1.evil.com",
+		"localhost.evil.com",
+		"api.localhost",
+		"localhost..",
+		"[localhost]",
+		"127.0.0.1.",
+		"0177.0.0.1",
+		"0x7f000001",
+		"2130706433",
+		"127.1",
+		"0.0.0.0",
+		"::",
+		"::1%lo0",
+		"::ffff:127.0.0.1",
+		"192.168.1.1",
+		"10.0.0.1",
+		"100.64.0.1",
+		"93.184.216.34",
+		"api.openai.com",
+	}
+	for _, host := range rejectedHosts {
+		if err := ValidateLoopbackHostSyntax(host); err == nil {
+			t.Errorf("ValidateLoopbackHostSyntax(%q) = nil, want error", host)
+		}
+	}
+
+	// FilterAddrs under PolicyLoopbackOnly fails closed if any address is non-loopback.
+	if _, err := FilterAddrs([]netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("192.168.1.1"),
+	}, PolicyLoopbackOnly); err == nil {
+		t.Fatal("PolicyLoopbackOnly must fail closed when any address is non-loopback")
+	}
+}

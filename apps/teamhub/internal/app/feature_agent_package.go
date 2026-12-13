@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -14,12 +15,14 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 type agentPackageService interface {
 	ExportForSponsor(ctx context.Context, accountID, tenantID, agentActorID string, opts agentpackage.ExportOptions) (agentpackage.ExportResult, error)
+	ExportBundleForSponsor(ctx context.Context, accountID, tenantID string, opts agentpackage.BundleExportOptions) (agentpackage.ExportResult, error)
 	ImportForSponsor(ctx context.Context, accountID, tenantID string, archiveBytes []byte, opts agentpackage.ImportOptions) (agentpackage.ImportOutcome, error)
 	SponsorAccountForActor(ctx context.Context, tenantID, actorID string) (string, error)
 }
@@ -31,7 +34,10 @@ type agentPackagePreviewService interface {
 const (
 	exportAgentPackageAction = "export_agent_package"
 	importAgentPackageAction = "import_agent_package"
-	maxAgentCLIImportBytes   = 24 << 20
+	maxAgentCLIImportBytes   = 68 << 20
+	maxPreviewChatBodyBytes  = 24 << 20
+	maxAgentOverridesBytes   = 64 << 10
+	maxAgentOverridesItems   = 64
 )
 
 func (a *App) registerAgentPackages() {
@@ -81,6 +87,9 @@ func (a *App) exportTenantAgentPackage(c *gin.Context) {
 		if req.IncludeSchedules != nil {
 			opts.IncludeSchedules = *req.IncludeSchedules
 		}
+		if req.IncludeLookAround != nil {
+			opts.IncludeLookAround = *req.IncludeLookAround
+		}
 		if req.IncludeMcpServers != nil {
 			opts.IncludeMCPServers = *req.IncludeMcpServers
 		}
@@ -89,6 +98,12 @@ func (a *App) exportTenantAgentPackage(c *gin.Context) {
 		}
 		if req.DemoPrompts != nil {
 			opts.DemoPrompts = append([]string(nil), (*req.DemoPrompts)...)
+		}
+		if req.RedactSecrets != nil {
+			opts.RedactSecrets = *req.RedactSecrets
+		}
+		if req.Passphrase != nil {
+			opts.Passphrase = *req.Passphrase
 		}
 	}
 
@@ -102,10 +117,87 @@ func (a *App) exportTenantAgentPackage(c *gin.Context) {
 	if a.writePublicAgentPackageError(c, "export Agent package", err) {
 		return
 	}
+	writePublicExportArchive(c, result)
+}
+
+func (a *App) exportTenantAgentBundle(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	opts := agentpackage.DefaultBundleExportOptions()
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		var req httpapi.AgentPackageBundleExportRequest
+		if err := decodeJSON(c, &req); err != nil && !errors.Is(err, io.EOF) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Agent bundle export request exceeds maximum size")
+				return
+			}
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent bundle export options are invalid")
+			return
+		}
+		if req.AgentIds != nil {
+			opts.AgentIDs = append([]string(nil), (*req.AgentIds)...)
+			if req.IncludeAllAgents == nil && len(opts.AgentIDs) > 0 {
+				opts.IncludeAllAgents = false
+			}
+		}
+		if req.IncludeAllAgents != nil {
+			opts.IncludeAllAgents = *req.IncludeAllAgents
+		}
+		if req.IncludeMemory != nil {
+			opts.IncludeMemory = *req.IncludeMemory
+		}
+		if req.IncludeSkills != nil {
+			opts.IncludeSkills = *req.IncludeSkills
+		}
+		if req.IncludeSchedules != nil {
+			opts.IncludeSchedules = *req.IncludeSchedules
+		}
+		if req.IncludeLookAround != nil {
+			opts.IncludeLookAround = *req.IncludeLookAround
+		}
+		if req.IncludeMcpServers != nil {
+			opts.IncludeMCPServers = *req.IncludeMcpServers
+		}
+		if req.IncludePersonalProfile != nil {
+			opts.IncludePersonalProfile = *req.IncludePersonalProfile
+		}
+		if req.IncludeMyRules != nil {
+			opts.IncludeMyRules = *req.IncludeMyRules
+		}
+		if req.IncludeAccountSettings != nil {
+			opts.IncludeAccountSettings = *req.IncludeAccountSettings
+		}
+		if req.ClientPreferences != nil {
+			opts.ClientPreferences = *req.ClientPreferences
+		}
+		if req.RedactSecrets != nil {
+			opts.RedactSecrets = *req.RedactSecrets
+		}
+		if req.Passphrase != nil {
+			opts.Passphrase = *req.Passphrase
+		}
+	}
+
+	result, err := a.agentPackages.ExportBundleForSponsor(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		tenantID,
+		opts,
+	)
+	if a.writePublicAgentPackageError(c, "export Agent migration bundle", err) {
+		return
+	}
+	writePublicExportArchive(c, result)
+}
+
+func writePublicExportArchive(c *gin.Context, result agentpackage.ExportResult) {
 	c.Header("Cache-Control", "no-store")
 	if result.Blocked {
 		c.JSON(http.StatusUnprocessableEntity, publicBlockedResponse(
-			"Export blocked: potential secrets were detected in this Agent; no archive was produced.",
+			"Export blocked: potential secrets were detected; enable auto-redaction or remove secrets before exporting.",
 			result.Findings,
 			result.Stripped,
 		))
@@ -114,7 +206,13 @@ func (a *App) exportTenantAgentPackage(c *gin.Context) {
 	c.Header("Content-Disposition", `attachment; filename="`+result.Filename+`"`)
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("X-Linger-Package-Sha256", result.SHA256)
-	c.Data(http.StatusOK, "application/zip", result.Archive)
+	c.Header("X-Linger-Package-Encrypted", strconv.FormatBool(result.Encrypted))
+	c.Header("X-Linger-Package-Redactions-Count", strconv.Itoa(len(result.Redactions)))
+	contentType := "application/zip"
+	if result.Encrypted {
+		contentType = "application/octet-stream"
+	}
+	c.Data(http.StatusOK, contentType, result.Archive)
 }
 
 func (a *App) importTenantAgentPackage(c *gin.Context) {
@@ -132,7 +230,7 @@ func (a *App) importTenantAgentPackage(c *gin.Context) {
 		dryRun = parsed
 	}
 
-	limits := agentpackage.DefaultLimits()
+	limits := agentpackage.DefaultBundleLimits()
 	archiveBytes, opts, err := parsePublicAgentPackageMultipart(c, limits, dryRun)
 	if err != nil {
 		if errors.Is(err, agentpackage.ErrArchiveTooLarge) {
@@ -143,6 +241,9 @@ func (a *App) importTenantAgentPackage(c *gin.Context) {
 		return
 	}
 
+	if !dryRun {
+		a.captureVaultPreMutation(c, vaultmirror.TriggerPreAgentImport, "", "Before importing Agent package")
+	}
 	outcome, err := a.agentPackages.ImportForSponsor(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
@@ -165,6 +266,8 @@ func (a *App) importTenantAgentPackage(c *gin.Context) {
 	status := http.StatusCreated
 	if outcome.DryRun {
 		status = http.StatusOK
+	} else {
+		a.scheduleVaultMirrorSync(c)
 	}
 	c.JSON(status, publicImportResponse(outcome))
 }
@@ -182,7 +285,7 @@ func (a *App) previewChatTenantAgentPackage(c *gin.Context) {
 		return
 	}
 	var req httpapi.AgentPackagePreviewChatRequest
-	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxAgentCLIImportBytes)
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxPreviewChatBodyBytes)
 	if err := decodeStrictJSON(body, &req, "request body must contain one JSON object"); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -319,9 +422,68 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
-	// Lock CLI package export strictly to the calling Agent's own identity so a
-	// General Agent cannot exfiltrate another Agent or AnotherMe owned by the
-	// same Sponsor.
+
+	wantsBundle := req.Bundle != nil && *req.Bundle
+	wantsWorkspaceModules := (req.IncludePersonalProfile != nil && *req.IncludePersonalProfile) ||
+		(req.IncludeMyRules != nil && *req.IncludeMyRules) ||
+		(req.IncludeAccountSettings != nil && *req.IncludeAccountSettings)
+
+	if wantsBundle || wantsWorkspaceModules {
+		if auth.AgentType != "anotherme" {
+			a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Full-machine bundle and workspace module exports require Another Me authority")
+			return
+		}
+		accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, auth.SponsorActorID)
+		if a.writeCLIAgentPackageError(c, "resolve sponsor account", err) {
+			return
+		}
+		bOpts := agentpackage.DefaultBundleExportOptions()
+		if req.ActorId != nil && strings.TrimSpace(*req.ActorId) != "" {
+			bOpts.AgentIDs = []string{strings.TrimSpace(*req.ActorId)}
+			bOpts.IncludeAllAgents = false
+		}
+		if req.IncludeMemory != nil {
+			bOpts.IncludeMemory = *req.IncludeMemory
+		}
+		if req.IncludeSkills != nil {
+			bOpts.IncludeSkills = *req.IncludeSkills
+		}
+		if req.IncludeSchedules != nil {
+			bOpts.IncludeSchedules = *req.IncludeSchedules
+		}
+		if req.IncludeLookAround != nil {
+			bOpts.IncludeLookAround = *req.IncludeLookAround
+		}
+		if req.IncludeMcpServers != nil {
+			bOpts.IncludeMCPServers = *req.IncludeMcpServers
+		}
+		if req.IncludePersonalProfile != nil {
+			bOpts.IncludePersonalProfile = *req.IncludePersonalProfile
+		}
+		if req.IncludeMyRules != nil {
+			bOpts.IncludeMyRules = *req.IncludeMyRules
+		}
+		if req.IncludeAccountSettings != nil {
+			bOpts.IncludeAccountSettings = *req.IncludeAccountSettings
+		}
+		if req.RedactSecrets != nil {
+			bOpts.RedactSecrets = *req.RedactSecrets
+		}
+		if req.Passphrase != nil {
+			bOpts.Passphrase = *req.Passphrase
+		}
+
+		result, err := a.agentPackages.ExportBundleForSponsor(c.Request.Context(), accountID, auth.TenantID, bOpts)
+		if a.writeCLIAgentPackageError(c, "export Agent migration bundle", err) {
+			return
+		}
+		writeCLIExportArchive(c, result)
+		return
+	}
+
+	// Lock single-Agent CLI package export strictly to the calling Agent's own
+	// identity so a General Agent cannot exfiltrate another Agent or AnotherMe
+	// owned by the same Sponsor.
 	if req.ActorId != nil {
 		requestedActorID := strings.TrimSpace(*req.ActorId)
 		if requestedActorID != "" && requestedActorID != auth.AgentActorID {
@@ -344,18 +506,31 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 	if req.IncludeSchedules != nil {
 		opts.IncludeSchedules = *req.IncludeSchedules
 	}
+	if req.IncludeLookAround != nil {
+		opts.IncludeLookAround = *req.IncludeLookAround
+	}
 	if req.IncludeMcpServers != nil {
 		opts.IncludeMCPServers = *req.IncludeMcpServers
+	}
+	if req.RedactSecrets != nil {
+		opts.RedactSecrets = *req.RedactSecrets
+	}
+	if req.Passphrase != nil {
+		opts.Passphrase = *req.Passphrase
 	}
 
 	result, err := a.agentPackages.ExportForSponsor(c.Request.Context(), accountID, auth.TenantID, targetActorID, opts)
 	if a.writeCLIAgentPackageError(c, "export Agent package", err) {
 		return
 	}
+	writeCLIExportArchive(c, result)
+}
+
+func writeCLIExportArchive(c *gin.Context, result agentpackage.ExportResult) {
 	c.Header("Cache-Control", "no-store")
 	if result.Blocked {
 		c.JSON(http.StatusUnprocessableEntity, cliBlockedResponse(
-			"Export blocked: potential secrets were detected in this Agent; no archive was produced.",
+			"Export blocked: potential secrets were detected in this Agent; pass --redact-secrets to auto-redact or remove secrets.",
 			result.Findings,
 			result.Stripped,
 		))
@@ -364,7 +539,13 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 	c.Header("Content-Disposition", `attachment; filename="`+result.Filename+`"`)
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("X-Linger-Package-Sha256", result.SHA256)
-	c.Data(http.StatusOK, "application/zip", result.Archive)
+	c.Header("X-Linger-Package-Encrypted", strconv.FormatBool(result.Encrypted))
+	c.Header("X-Linger-Package-Redactions-Count", strconv.Itoa(len(result.Redactions)))
+	contentType := "application/zip"
+	if result.Encrypted {
+		contentType = "application/octet-stream"
+	}
+	c.Data(http.StatusOK, contentType, result.Archive)
 }
 
 func (a *App) importAgentCliPackage(c *gin.Context) {
@@ -372,7 +553,7 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	// Authorize before buffering up to 24 MiB of base64 JSON payload so
+	// Authorize before buffering up to 68 MiB of base64 JSON payload so
 	// unauthenticated requests cannot amplify memory or CPU usage.
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, importAgentPackageAction)
 	if a.writeAgentAuthError(c, "authorize import Agent package", err) {
@@ -401,10 +582,10 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	}
 	encodedArchive := strings.TrimSpace(req.ArchiveBase64)
 	if encodedArchive == "" {
-		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "archive_base64 must be valid base64-encoded ZIP bytes")
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "archive_base64 must be valid base64-encoded ZIP or encrypted archive bytes")
 		return
 	}
-	maxArchiveBytes := agentpackage.DefaultLimits().MaxArchiveBytes
+	maxArchiveBytes := agentpackage.DefaultBundleLimits().MaxArchiveBytes
 	// Guard decoded allocation size before base64 decoding.
 	if int64(base64.StdEncoding.DecodedLen(len(encodedArchive))) > maxArchiveBytes+2 {
 		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, "Agent package archive exceeds maximum size")
@@ -412,7 +593,7 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	}
 	archiveBytes, err := base64.StdEncoding.DecodeString(encodedArchive)
 	if err != nil || len(archiveBytes) == 0 {
-		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "archive_base64 must be valid base64-encoded ZIP bytes")
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "archive_base64 must be valid base64-encoded ZIP or encrypted archive bytes")
 		return
 	}
 	if int64(len(archiveBytes)) > maxArchiveBytes {
@@ -424,14 +605,20 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 		return
 	}
 
-	opts := agentpackage.ImportOptions{
-		DryRun:               req.DryRun != nil && *req.DryRun,
-		ImportMemory:         req.ImportMemory == nil || *req.ImportMemory,
-		ImportMCPServers:     req.ImportMcpServers == nil || *req.ImportMcpServers,
-		FallbackAgentActorID: auth.AgentActorID,
+	opts := agentpackage.DefaultImportOptions()
+	opts.DryRun = req.DryRun != nil && *req.DryRun
+	opts.FallbackAgentActorID = auth.AgentActorID
+	if req.Passphrase != nil {
+		opts.Passphrase = *req.Passphrase
 	}
 	if req.Name != nil {
 		opts.NameOverride = strings.TrimSpace(*req.Name)
+	}
+	if req.ComputerId != nil {
+		opts.ComputerID = strings.TrimSpace(*req.ComputerId)
+	}
+	if req.WorkspaceGrantId != nil {
+		opts.WorkspaceGrantID = strings.TrimSpace(*req.WorkspaceGrantId)
 	}
 	if req.RuntimeType != nil {
 		opts.RuntimeType = strings.TrimSpace(*req.RuntimeType)
@@ -442,7 +629,40 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	if req.ReasoningEffort != nil {
 		opts.ReasoningEffort = strings.TrimSpace(*req.ReasoningEffort)
 	}
+	if req.ConflictPolicy != nil {
+		opts.ConflictPolicy = strings.TrimSpace(string(*req.ConflictPolicy))
+	}
+	if req.WorkspaceMergePolicy != nil {
+		opts.WorkspaceMergePolicy = strings.TrimSpace(string(*req.WorkspaceMergePolicy))
+	}
+	if req.ImportMemory != nil {
+		opts.ImportMemory = *req.ImportMemory
+	}
+	if req.ImportSkills != nil {
+		opts.ImportSkills = *req.ImportSkills
+	}
+	if req.ImportSchedules != nil {
+		opts.ImportSchedules = *req.ImportSchedules
+	}
+	if req.ImportLookAround != nil {
+		opts.ImportLookAround = *req.ImportLookAround
+	}
+	if req.ImportMcpServers != nil {
+		opts.ImportMCPServers = *req.ImportMcpServers
+	}
+	if req.ImportPersonalProfile != nil {
+		opts.ImportPersonalProfile = *req.ImportPersonalProfile
+	}
+	if req.ImportMyRules != nil {
+		opts.ImportMyRules = *req.ImportMyRules
+	}
+	if req.ImportAccountSettings != nil {
+		opts.ImportAccountSettings = *req.ImportAccountSettings
+	}
 
+	if !opts.DryRun {
+		a.captureVaultPreMutationForTenant(c.Request.Context(), accountID, auth.TenantID, vaultmirror.TriggerPreAgentImport, "", "Before importing Agent package via CLI")
+	}
 	outcome, err := a.agentPackages.ImportForSponsor(c.Request.Context(), accountID, auth.TenantID, archiveBytes, opts)
 	if a.writeCLIAgentPackageError(c, "import Agent package", err) {
 		return
@@ -459,6 +679,8 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	status := http.StatusCreated
 	if outcome.DryRun {
 		status = http.StatusOK
+	} else {
+		a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), accountID, auth.TenantID)
 	}
 	c.JSON(status, cliImportResponse(outcome))
 }
@@ -507,32 +729,60 @@ func parsePublicAgentPackageMultipart(
 		return nil, agentpackage.ImportOptions{}, errors.New("uploaded package archive is empty")
 	}
 
-	opts := agentpackage.ImportOptions{
-		DryRun:           dryRun,
-		NameOverride:     strings.TrimSpace(c.Request.FormValue("name")),
-		ComputerID:       strings.TrimSpace(c.Request.FormValue("computer_id")),
-		WorkspaceGrantID: strings.TrimSpace(c.Request.FormValue("workspace_grant_id")),
-		RuntimeType:      strings.TrimSpace(c.Request.FormValue("runtime_type")),
-		Model:            strings.TrimSpace(c.Request.FormValue("model")),
-		ReasoningEffort:  strings.TrimSpace(c.Request.FormValue("reasoning_effort")),
-		VisibilityScope:  strings.TrimSpace(c.Request.FormValue("visibility_scope")),
-		ImportMemory:     true,
-		ImportMCPServers: true,
+	opts := agentpackage.DefaultImportOptions()
+	opts.DryRun = dryRun
+	opts.Passphrase = c.Request.FormValue("passphrase")
+	opts.NameOverride = strings.TrimSpace(c.Request.FormValue("name"))
+	opts.ComputerID = strings.TrimSpace(c.Request.FormValue("computer_id"))
+	opts.WorkspaceGrantID = strings.TrimSpace(c.Request.FormValue("workspace_grant_id"))
+	opts.RuntimeType = strings.TrimSpace(c.Request.FormValue("runtime_type"))
+	opts.Model = strings.TrimSpace(c.Request.FormValue("model"))
+	opts.ReasoningEffort = strings.TrimSpace(c.Request.FormValue("reasoning_effort"))
+	opts.VisibilityScope = strings.TrimSpace(c.Request.FormValue("visibility_scope"))
+	if raw := strings.TrimSpace(c.Request.FormValue("conflict_policy")); raw != "" {
+		opts.ConflictPolicy = raw
 	}
-	if raw := strings.TrimSpace(c.Request.FormValue("import_memory")); raw != "" {
-		v, err := strconv.ParseBool(raw)
-		if err != nil {
-			return nil, agentpackage.ImportOptions{}, errors.New("import_memory must be true or false")
+	if raw := strings.TrimSpace(c.Request.FormValue("workspace_merge_policy")); raw != "" {
+		opts.WorkspaceMergePolicy = raw
+	}
+
+	boolFields := []struct {
+		field  string
+		target *bool
+	}{
+		{"import_memory", &opts.ImportMemory},
+		{"import_skills", &opts.ImportSkills},
+		{"import_schedules", &opts.ImportSchedules},
+		{"import_look_around", &opts.ImportLookAround},
+		{"import_mcp_servers", &opts.ImportMCPServers},
+		{"import_personal_profile", &opts.ImportPersonalProfile},
+		{"import_my_rules", &opts.ImportMyRules},
+		{"import_account_settings", &opts.ImportAccountSettings},
+	}
+	for _, bf := range boolFields {
+		if raw := strings.TrimSpace(c.Request.FormValue(bf.field)); raw != "" {
+			v, parseErr := strconv.ParseBool(raw)
+			if parseErr != nil {
+				return nil, agentpackage.ImportOptions{}, errors.New(bf.field + " must be true or false")
+			}
+			*bf.target = v
 		}
-		opts.ImportMemory = v
 	}
-	if raw := strings.TrimSpace(c.Request.FormValue("import_mcp_servers")); raw != "" {
-		v, err := strconv.ParseBool(raw)
-		if err != nil {
-			return nil, agentpackage.ImportOptions{}, errors.New("import_mcp_servers must be true or false")
+
+	if rawOverrides := strings.TrimSpace(c.Request.FormValue("agent_overrides_json")); rawOverrides != "" {
+		if len(rawOverrides) > maxAgentOverridesBytes {
+			return nil, agentpackage.ImportOptions{}, errors.New("agent_overrides_json exceeds 64 KiB limit")
 		}
-		opts.ImportMCPServers = v
+		var overrides []agentpackage.ImportAgentOverride
+		if unmarshalErr := json.Unmarshal([]byte(rawOverrides), &overrides); unmarshalErr != nil {
+			return nil, agentpackage.ImportOptions{}, errors.New("agent_overrides_json must be a valid JSON array")
+		}
+		if len(overrides) > maxAgentOverridesItems {
+			return nil, agentpackage.ImportOptions{}, errors.New("agent_overrides_json exceeds maximum of 64 items")
+		}
+		opts.AgentOverrides = overrides
 	}
+
 	return content, opts, nil
 }
 
@@ -547,6 +797,16 @@ func (a *App) writePublicAgentPackageError(c *gin.Context, action string, err er
 		a.writeError(c, http.StatusForbidden, "AGENT_SPONSOR_REQUIRED", "only the Agent Sponsor can export this Agent package")
 	case errors.Is(err, agentpackage.ErrArchiveTooLarge):
 		a.writeError(c, http.StatusRequestEntityTooLarge, "PACKAGE_TOO_LARGE", err.Error())
+	case errors.Is(err, agentpackage.ErrPassphraseRequired):
+		a.writeError(c, http.StatusUnprocessableEntity, "PASSPHRASE_REQUIRED", "this backup package is encrypted; provide the backup passphrase to continue")
+	case errors.Is(err, agentpackage.ErrInvalidPassphrase):
+		a.writeError(c, http.StatusUnprocessableEntity, "INVALID_PASSPHRASE", "the provided backup passphrase is incorrect or the encrypted archive is corrupted")
+	case errors.Is(err, agentpackage.ErrWeakPassphrase):
+		a.writeError(c, http.StatusBadRequest, "WEAK_PASSPHRASE", err.Error())
+	case errors.Is(err, agentpackage.ErrEncryptedPackageNotAllowed):
+		a.writeError(c, http.StatusBadRequest, "ENCRYPTED_PACKAGE_NOT_ALLOWED", "encrypted backup packages cannot be used in sandbox preview chat")
+	case errors.Is(err, agentpackage.ErrBundlePreviewNotSupported):
+		a.writeError(c, http.StatusBadRequest, "BUNDLE_PREVIEW_NOT_SUPPORTED", "multi-Agent migration bundles cannot be previewed in sandbox chat")
 	case errors.Is(err, agentpackage.ErrUnsupportedSchemaVersion):
 		a.writeError(c, http.StatusBadRequest, "UNSUPPORTED_SCHEMA_VERSION", err.Error())
 	case errors.Is(err, agentpackage.ErrUnsafeArchivePath):
@@ -578,7 +838,14 @@ func (a *App) writeCLIAgentPackageError(c *gin.Context, action string, err error
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Only an active Agent of your Sponsor can be exported")
 	case errors.Is(err, agentpackage.ErrArchiveTooLarge):
 		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, err.Error())
-	case errors.Is(err, agentpackage.ErrUnsupportedSchemaVersion),
+	case errors.Is(err, agentpackage.ErrPassphraseRequired):
+		a.writeAgentAPIError(c, http.StatusUnprocessableEntity, api.AgentApiErrorCodePassphraseRequired, "This backup package is encrypted; pass --passphrase-file to decrypt it")
+	case errors.Is(err, agentpackage.ErrInvalidPassphrase):
+		a.writeAgentAPIError(c, http.StatusUnprocessableEntity, api.AgentApiErrorCodeInvalidPassphrase, "The provided backup passphrase is incorrect or the encrypted archive is corrupted")
+	case errors.Is(err, agentpackage.ErrWeakPassphrase),
+		errors.Is(err, agentpackage.ErrEncryptedPackageNotAllowed),
+		errors.Is(err, agentpackage.ErrBundlePreviewNotSupported),
+		errors.Is(err, agentpackage.ErrUnsupportedSchemaVersion),
 		errors.Is(err, agentpackage.ErrUnsafeArchivePath),
 		errors.Is(err, agentpackage.ErrSecretBearingField),
 		errors.Is(err, agentpackage.ErrRuntimeRequired),
@@ -602,14 +869,19 @@ func publicBlockedResponse(
 ) httpapi.AgentPackageBlockedResponse {
 	outFindings := make([]httpapi.AgentPackageSecretFinding, 0, len(findings))
 	for _, f := range findings {
-		outFindings = append(outFindings, httpapi.AgentPackageSecretFinding{
+		item := httpapi.AgentPackageSecretFinding{
 			File:           f.File,
 			Line:           f.Line,
 			Column:         f.Column,
 			Rule:           f.Rule,
 			Severity:       httpapi.AgentPackageSecretFindingSeverity(f.Severity),
 			MaskedLocation: f.MaskedLocation,
-		})
+		}
+		if f.RedactedSnippet != "" {
+			snippet := f.RedactedSnippet
+			item.RedactedSnippet = &snippet
+		}
+		outFindings = append(outFindings, item)
 	}
 	outStripped := make([]httpapi.AgentPackageStrippedItem, 0, len(stripped))
 	for _, s := range stripped {
@@ -635,14 +907,19 @@ func cliBlockedResponse(
 ) api.AgentPackageBlockedResponse {
 	outFindings := make([]api.AgentPackageSecretFinding, 0, len(findings))
 	for _, f := range findings {
-		outFindings = append(outFindings, api.AgentPackageSecretFinding{
+		item := api.AgentPackageSecretFinding{
 			File:           f.File,
 			Line:           f.Line,
 			Column:         f.Column,
 			Rule:           f.Rule,
 			Severity:       api.AgentPackageSecretFindingSeverity(f.Severity),
 			MaskedLocation: f.MaskedLocation,
-		})
+		}
+		if f.RedactedSnippet != "" {
+			snippet := f.RedactedSnippet
+			item.RedactedSnippet = &snippet
+		}
+		outFindings = append(outFindings, item)
 	}
 	outStripped := make([]api.AgentPackageStrippedItem, 0, len(stripped))
 	for _, s := range stripped {
@@ -673,6 +950,18 @@ func publicManifestSummary(m agentpackage.Manifest) httpapi.AgentPackageManifest
 		SchedulesCount:  m.Includes.SchedulesCount,
 		McpServersCount: m.Includes.MCPServersCount,
 	}
+	if m.Agent.AgentType != "" {
+		at := httpapi.AgentPackageAgentType(m.Agent.AgentType)
+		summary.AgentType = &at
+	}
+	if m.Agent.VisibilityScope != "" {
+		vs := httpapi.AgentPackageVisibilityScope(m.Agent.VisibilityScope)
+		summary.VisibilityScope = &vs
+	}
+	if m.Agent.InheritSharedMCPs {
+		v := true
+		summary.InheritSharedMcps = &v
+	}
 	if m.Agent.Tagline != "" {
 		tl := m.Agent.Tagline
 		summary.Tagline = &tl
@@ -685,143 +974,393 @@ func publicManifestSummary(m agentpackage.Manifest) httpapi.AgentPackageManifest
 		ak := m.Agent.AvatarKey
 		summary.AvatarKey = &ak
 	}
+	if m.Agent.AvatarFile != "" {
+		v := true
+		summary.HasAvatarImage = &v
+	}
+	if m.Includes.HasMemorySummary {
+		v := true
+		summary.HasMemorySummary = &v
+	}
+	if len(m.Includes.JournalMonths) > 0 {
+		jm := append([]string(nil), m.Includes.JournalMonths...)
+		summary.JournalMonths = &jm
+	}
+	if m.Includes.HasLookAround {
+		v := true
+		summary.HasLookAround = &v
+	}
+	if m.Agent.SuggestedRuntime != nil {
+		summary.SuggestedRuntime = publicSuggestedRuntime(m.Agent.SuggestedRuntime)
+	}
 	return summary
 }
 
-func publicImportResponse(outcome agentpackage.ImportOutcome) httpapi.AgentPackageImportResponse {
-	summary := publicManifestSummary(outcome.Parsed.Manifest)
-	comes := make([]httpapi.AgentPackagePlanItem, 0, len(outcome.Parsed.Plan.Comes))
-	for _, item := range outcome.Parsed.Plan.Comes {
+func publicSuggestedRuntime(sr *agentpackage.ManifestSuggestedRuntime) *httpapi.AgentPackageSuggestedRuntime {
+	if sr == nil {
+		return nil
+	}
+	out := &httpapi.AgentPackageSuggestedRuntime{}
+	if sr.RuntimeType != "" {
+		v := sr.RuntimeType
+		out.RuntimeType = &v
+	}
+	if sr.Model != "" {
+		v := sr.Model
+		out.Model = &v
+	}
+	if sr.ReasoningEffort != "" {
+		v := sr.ReasoningEffort
+		out.ReasoningEffort = &v
+	}
+	return out
+}
+
+func publicPlan(plan agentpackage.ImportPlan) httpapi.AgentPackageImportPlan {
+	comes := make([]httpapi.AgentPackagePlanItem, 0, len(plan.Comes))
+	for _, item := range plan.Comes {
 		comes = append(comes, httpapi.AgentPackagePlanItem{
 			Kind:   httpapi.AgentPackagePlanItemKind(item.Kind),
 			Name:   item.Name,
 			Detail: item.Detail,
 		})
 	}
-	stripped := make([]httpapi.AgentPackageStrippedItem, 0, len(outcome.Parsed.Plan.Stripped))
-	for _, item := range outcome.Parsed.Plan.Stripped {
+	stripped := make([]httpapi.AgentPackageStrippedItem, 0, len(plan.Stripped))
+	for _, item := range plan.Stripped {
 		stripped = append(stripped, httpapi.AgentPackageStrippedItem{
 			Kind:   item.Kind,
 			Name:   item.Name,
 			Reason: item.Reason,
 		})
 	}
+	return httpapi.AgentPackageImportPlan{
+		Comes:              comes,
+		Stripped:           stripped,
+		Warnings:           nonNilSlice(plan.Warnings),
+		RequiredConnectors: nonNilSlice(plan.RequiredConnectors),
+	}
+}
+
+func publicImportedAgent(imp *agentpackage.ImportedAgentSummary) *httpapi.AgentPackageImportedAgent {
+	if imp == nil {
+		return nil
+	}
+	out := &httpapi.AgentPackageImportedAgent{
+		ActorId:            imp.ActorID,
+		Name:               imp.Name,
+		Description:        imp.Description,
+		MemoryImported:     imp.MemoryImported,
+		SkillsImported:     imp.SkillsImported,
+		SchedulesImported:  imp.SchedulesImported,
+		McpServersImported: imp.MCPServersImported,
+	}
+	if imp.AgentType != "" {
+		at := httpapi.AgentPackageAgentType(imp.AgentType)
+		out.AgentType = &at
+	}
+	if imp.Action != "" {
+		act := httpapi.AgentPackageImportAction(imp.Action)
+		out.Action = &act
+	}
+	if imp.AvatarKey != "" {
+		ak := imp.AvatarKey
+		out.AvatarKey = &ak
+	}
+	if imp.HasAvatarImage {
+		v := true
+		out.HasAvatarImage = &v
+	}
+	if imp.DirectRoomID != "" {
+		rid := imp.DirectRoomID
+		out.DirectRoomId = &rid
+	}
+	if imp.SkillsReused > 0 {
+		v := imp.SkillsReused
+		out.SkillsReused = &v
+	}
+	if imp.LookAroundImported {
+		v := true
+		out.LookAroundImported = &v
+	}
+	return out
+}
+
+func publicRuntimeResolution(r agentpackage.RuntimeResolution) httpapi.AgentPackageRuntimeResolution {
+	out := httpapi.AgentPackageRuntimeResolution{
+		Status:    httpapi.AgentPackageRuntimeResolutionStatus(r.Status),
+		MatchKind: httpapi.AgentPackageRuntimeResolutionMatchKind(r.MatchKind),
+		Suggested: publicSuggestedRuntime(r.Suggested),
+	}
+	if r.ComputerID != "" {
+		v := r.ComputerID
+		out.ComputerId = &v
+	}
+	if r.ComputerDisplayName != "" {
+		v := r.ComputerDisplayName
+		out.ComputerDisplayName = &v
+	}
+	if r.WorkspaceGrantID != "" {
+		v := r.WorkspaceGrantID
+		out.WorkspaceGrantId = &v
+	}
+	if r.WorkspaceGrantLabel != "" {
+		v := r.WorkspaceGrantLabel
+		out.WorkspaceGrantLabel = &v
+	}
+	if r.RuntimeType != "" {
+		v := r.RuntimeType
+		out.RuntimeType = &v
+	}
+	if r.Model != "" {
+		v := r.Model
+		out.Model = &v
+	}
+	if r.ReasoningEffort != "" {
+		v := r.ReasoningEffort
+		out.ReasoningEffort = &v
+	}
+	if r.Reason != "" {
+		v := r.Reason
+		out.Reason = &v
+	}
+	return out
+}
+
+func publicImportResponse(outcome agentpackage.ImportOutcome) httpapi.AgentPackageImportResponse {
+	encrypted := outcome.Encrypted
+	packageKind := outcome.PackageKind
+	if packageKind == "" {
+		packageKind = outcome.Parsed.Manifest.PackageKind
+	}
+	schemaVersion := outcome.SchemaVersion
+	if schemaVersion == "" {
+		schemaVersion = outcome.Parsed.Manifest.SchemaVersion
+	}
+
 	resp := httpapi.AgentPackageImportResponse{
-		DryRun:   outcome.DryRun,
-		Blocked:  outcome.Parsed.Blocked,
-		Manifest: summary,
-		Plan: httpapi.AgentPackageImportPlan{
-			Comes:              comes,
-			Stripped:           stripped,
-			Warnings:           nonNilSlice(outcome.Parsed.Plan.Warnings),
-			RequiredConnectors: nonNilSlice(outcome.Parsed.Plan.RequiredConnectors),
-		},
-		Findings: []httpapi.AgentPackageSecretFinding{},
+		DryRun:        outcome.DryRun,
+		Blocked:       outcome.Parsed.Blocked,
+		Encrypted:     &encrypted,
+		PackageKind:   &packageKind,
+		SchemaVersion: &schemaVersion,
+		Manifest:      publicManifestSummary(outcome.Parsed.Manifest),
+		Plan:          publicPlan(outcome.Parsed.Plan),
+		Findings:      []httpapi.AgentPackageSecretFinding{},
+		ImportedAgent: publicImportedAgent(outcome.ImportedAgent),
 	}
-	if outcome.ImportedAgent != nil {
-		imp := outcome.ImportedAgent
-		agentSummary := &httpapi.AgentPackageImportedAgent{
-			ActorId:            imp.ActorID,
-			Name:               imp.Name,
-			Description:        imp.Description,
-			MemoryImported:     imp.MemoryImported,
-			SkillsImported:     imp.SkillsImported,
-			SchedulesImported:  imp.SchedulesImported,
-			McpServersImported: imp.MCPServersImported,
+
+	if len(outcome.Agents) > 0 {
+		items := make([]httpapi.AgentPackageImportAgentItem, 0, len(outcome.Agents))
+		for _, ag := range outcome.Agents {
+			item := httpapi.AgentPackageImportAgentItem{
+				Slug:                    ag.Slug,
+				AgentType:               httpapi.AgentPackageAgentType(ag.AgentType),
+				ConflictDetected:        ag.ConflictDetected,
+				EffectiveConflictPolicy: httpapi.AgentPackageConflictPolicy(ag.EffectiveConflictPolicy),
+				RuntimeResolution:       publicRuntimeResolution(ag.RuntimeResolution),
+				Manifest:                publicManifestSummary(ag.Parsed.Manifest),
+				Plan:                    publicPlan(ag.Parsed.Plan),
+				ImportedAgent:           publicImportedAgent(ag.ImportedAgent),
+			}
+			if ag.ExistingActorID != "" {
+				v := ag.ExistingActorID
+				item.ExistingActorId = &v
+			}
+			if ag.ExistingAgentName != "" {
+				v := ag.ExistingAgentName
+				item.ExistingAgentName = &v
+			}
+			items = append(items, item)
 		}
-		if imp.AvatarKey != "" {
-			ak := imp.AvatarKey
-			agentSummary.AvatarKey = &ak
-		}
-		if imp.DirectRoomID != "" {
-			rid := imp.DirectRoomID
-			agentSummary.DirectRoomId = &rid
-		}
-		resp.ImportedAgent = agentSummary
+		resp.Agents = &items
 	}
+
+	if len(outcome.AvailableComputers) > 0 {
+		comps := make([]httpapi.AgentPackageTargetComputer, 0, len(outcome.AvailableComputers))
+		for _, comp := range outcome.AvailableComputers {
+			grants := make([]httpapi.AgentPackageTargetWorkspaceGrant, 0, len(comp.WorkspaceGrants))
+			for _, g := range comp.WorkspaceGrants {
+				grants = append(grants, httpapi.AgentPackageTargetWorkspaceGrant{
+					GrantId: g.GrantID,
+					Label:   g.Label,
+					Mode:    g.Mode,
+				})
+			}
+			runtimes := make([]httpapi.AgentPackageTargetRuntime, 0, len(comp.Runtimes))
+			for _, rt := range comp.Runtimes {
+				r := httpapi.AgentPackageTargetRuntime{
+					Type:   rt.Type,
+					Status: rt.Status,
+					Models: nonNilSlice(rt.Models),
+				}
+				if rt.DefaultModel != "" {
+					dm := rt.DefaultModel
+					r.DefaultModel = &dm
+				}
+				runtimes = append(runtimes, r)
+			}
+			comps = append(comps, httpapi.AgentPackageTargetComputer{
+				ComputerId:      comp.ComputerID,
+				DisplayName:     comp.DisplayName,
+				Status:          comp.Status,
+				WorkspaceGrants: grants,
+				Runtimes:        runtimes,
+			})
+		}
+		resp.AvailableComputers = &comps
+	}
+
+	if outcome.WorkspacePreview != nil {
+		wp := outcome.WorkspacePreview
+		hasMyRules := wp.MyRulesCount > 0 || wp.MyCluesCount > 0
+		for _, mod := range wp.IncludedModules {
+			if mod == "my_rules" {
+				hasMyRules = true
+				break
+			}
+		}
+		resp.WorkspacePreview = &httpapi.AgentPackageWorkspacePreview{
+			HasPersonalProfile:     wp.HasPersonalProfile,
+			HasUserMemory:          wp.HasUserMemory,
+			HasMyRules:             hasMyRules,
+			MyRulesCount:           wp.MyRulesCount,
+			HasAccountProfile:      wp.HasAccountProfile,
+			HasVoiceSettings:       wp.HasVoiceSettings,
+			SystemModelRoutesCount: wp.SystemModelRouteCount,
+			HasPrivacyRouter:       wp.HasPrivacyRouter,
+			HasClientPreferences:   wp.HasClientPreferences,
+			SharedMcpsCount:        wp.SharedMCPsCount,
+		}
+	}
+
+	if outcome.WorkspaceImport != nil {
+		wi := outcome.WorkspaceImport
+		out := &httpapi.AgentPackageWorkspaceImportResult{
+			SharedMcpsImported: wi.SharedMCPsImported,
+		}
+		if wi.PersonalProfileAction != "" {
+			v := wi.PersonalProfileAction
+			out.PersonalProfileAction = &v
+		}
+		if wi.UserMemoryAction != "" {
+			v := wi.UserMemoryAction
+			out.UserMemoryAction = &v
+		}
+		if wi.MyRulesAction != "" {
+			v := wi.MyRulesAction
+			out.MyRulesAction = &v
+		}
+		if wi.AccountProfileAction != "" {
+			v := wi.AccountProfileAction
+			out.AccountProfileAction = &v
+		}
+		if wi.VoiceSettingsAction != "" {
+			v := wi.VoiceSettingsAction
+			out.VoiceSettingsAction = &v
+		}
+		if wi.SystemModelRoutesApplied > 0 {
+			v := "applied"
+			out.SystemModelRoutesAction = &v
+		}
+		if wi.PrivacyRouterAction != "" {
+			v := wi.PrivacyRouterAction
+			out.PrivacyRouterAction = &v
+		}
+		if len(wi.ClientPreferences) > 0 {
+			cp := wi.ClientPreferences
+			out.ClientPreferences = &cp
+		}
+		if len(wi.Warnings) > 0 {
+			w := append([]string(nil), wi.Warnings...)
+			out.Warnings = &w
+		}
+		resp.WorkspaceImport = out
+	}
+
+	if len(outcome.PostImportChecklist) > 0 {
+		checklist := make([]httpapi.AgentPackageChecklistItem, 0, len(outcome.PostImportChecklist))
+		for _, item := range outcome.PostImportChecklist {
+			cItem := httpapi.AgentPackageChecklistItem{
+				Category: httpapi.AgentPackageChecklistCategory(item.Category),
+				Severity: httpapi.AgentPackageChecklistSeverity(item.Severity),
+				Title:    item.Title,
+				Detail:   item.Detail,
+			}
+			if item.AgentSlug != "" {
+				v := item.AgentSlug
+				cItem.AgentSlug = &v
+			}
+			if item.AgentActorID != "" {
+				v := item.AgentActorID
+				cItem.AgentActorId = &v
+			}
+			if item.AgentName != "" {
+				v := item.AgentName
+				cItem.AgentName = &v
+			}
+			if item.TargetName != "" {
+				v := item.TargetName
+				cItem.TargetName = &v
+			}
+			if len(item.Metadata) > 0 {
+				m := item.Metadata
+				cItem.Metadata = &m
+			}
+			checklist = append(checklist, cItem)
+		}
+		resp.PostImportChecklist = &checklist
+	}
+
+	if len(outcome.Redactions) > 0 {
+		reds := make([]httpapi.AgentPackageRedactionItem, 0, len(outcome.Redactions))
+		for _, r := range outcome.Redactions {
+			reds = append(reds, httpapi.AgentPackageRedactionItem{
+				File:  r.File,
+				Line:  r.Line,
+				Rule:  r.Rule,
+				Count: r.Count,
+			})
+		}
+		resp.Redactions = &reds
+	}
+
 	return resp
 }
 
 func cliImportResponse(outcome agentpackage.ImportOutcome) api.AgentPackageImportResponse {
-	m := outcome.Parsed.Manifest
-	summary := api.AgentPackageManifestSummary{
-		SchemaVersion:   m.SchemaVersion,
-		PackageKind:     m.PackageKind,
-		Name:            m.Agent.Name,
-		Description:     m.Agent.Description,
-		HasMemory:       m.Includes.Memory,
-		MemoryFiles:     nonNilSlice(m.Includes.MemoryFiles),
-		Skills:          nonNilSlice(m.Includes.Skills),
-		SchedulesCount:  m.Includes.SchedulesCount,
-		McpServersCount: m.Includes.MCPServersCount,
+	pub := publicImportResponse(outcome)
+	raw, _ := json.Marshal(pub)
+	var out api.AgentPackageImportResponse
+	_ = json.Unmarshal(raw, &out)
+	if out.Findings == nil {
+		out.Findings = []api.AgentPackageSecretFinding{}
 	}
-	if m.Agent.Tagline != "" {
-		tl := m.Agent.Tagline
-		summary.Tagline = &tl
+	if out.Manifest.MemoryFiles == nil {
+		out.Manifest.MemoryFiles = []string{}
 	}
-	if len(m.Agent.DemoPrompts) > 0 {
-		prompts := append([]string(nil), m.Agent.DemoPrompts...)
-		summary.DemoPrompts = &prompts
+	if out.Manifest.Skills == nil {
+		out.Manifest.Skills = []string{}
 	}
-	if m.Agent.AvatarKey != "" {
-		ak := m.Agent.AvatarKey
-		summary.AvatarKey = &ak
+	if out.Plan.Comes == nil {
+		out.Plan.Comes = []api.AgentPackagePlanItem{}
 	}
-	comes := make([]api.AgentPackagePlanItem, 0, len(outcome.Parsed.Plan.Comes))
-	for _, item := range outcome.Parsed.Plan.Comes {
-		comes = append(comes, api.AgentPackagePlanItem{
-			Kind:   api.AgentPackagePlanItemKind(item.Kind),
-			Name:   item.Name,
-			Detail: item.Detail,
-		})
+	if out.Plan.Stripped == nil {
+		out.Plan.Stripped = []api.AgentPackageStrippedItem{}
 	}
-	stripped := make([]api.AgentPackageStrippedItem, 0, len(outcome.Parsed.Plan.Stripped))
-	for _, item := range outcome.Parsed.Plan.Stripped {
-		stripped = append(stripped, api.AgentPackageStrippedItem{
-			Kind:   item.Kind,
-			Name:   item.Name,
-			Reason: item.Reason,
-		})
+	if out.Plan.Warnings == nil {
+		out.Plan.Warnings = []string{}
 	}
-	resp := api.AgentPackageImportResponse{
-		DryRun:   outcome.DryRun,
-		Blocked:  outcome.Parsed.Blocked,
-		Manifest: summary,
-		Plan: api.AgentPackageImportPlan{
-			Comes:              comes,
-			Stripped:           stripped,
-			Warnings:           nonNilSlice(outcome.Parsed.Plan.Warnings),
-			RequiredConnectors: nonNilSlice(outcome.Parsed.Plan.RequiredConnectors),
-		},
-		Findings: []api.AgentPackageSecretFinding{},
+	if out.Plan.RequiredConnectors == nil {
+		out.Plan.RequiredConnectors = []string{}
 	}
-	if outcome.ImportedAgent != nil {
-		imp := outcome.ImportedAgent
-		agentSummary := &api.AgentPackageImportedAgent{
-			ActorId:            imp.ActorID,
-			Name:               imp.Name,
-			Description:        imp.Description,
-			MemoryImported:     imp.MemoryImported,
-			SkillsImported:     imp.SkillsImported,
-			SchedulesImported:  imp.SchedulesImported,
-			McpServersImported: imp.MCPServersImported,
-		}
-		if imp.AvatarKey != "" {
-			ak := imp.AvatarKey
-			agentSummary.AvatarKey = &ak
-		}
-		if imp.DirectRoomID != "" {
-			rid := imp.DirectRoomID
-			agentSummary.DirectRoomId = &rid
-		}
-		resp.ImportedAgent = agentSummary
-	}
-	return resp
+	return out
 }
 
-func nonNilSlice(values []string) []string {
-	if values == nil {
+func nonNilSlice(items []string) []string {
+	if len(items) == 0 {
 		return []string{}
 	}
-	return values
+	out := make([]string, len(items))
+	copy(out, items)
+	return out
 }

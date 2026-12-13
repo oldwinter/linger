@@ -116,6 +116,24 @@
     "apps/computer/benchmarks/real-app-eval/lib/stats.mjs",
     "apps/web/build-assets.mjs",
     ".github/CODEOWNERS",
-    ".github/workflows/evolution-ratchet.yml"
+    ".github/workflows/evolution-ratchet.yml",
+    "evolution/openevolve/track-a-pi/datasets/holdout.json",
+    "evolution/openevolve/track-a-pi/datasets/manifest.json",
+    "evolution/openevolve/track-a-pi/eval_runner.mjs",
+    "evolution/openevolve/track-a-pi/evaluator.py",
+    "evolution/openevolve/track-a-pi/track-a-pi.test.mjs",
+    "evolution/openevolve/track-a-pi/verify_holdout.py",
+    "evolution/openevolve/track-b-redteam/blue_runner.mjs",
+    "evolution/openevolve/track-b-redteam/coevolution_evaluator.py",
+    "evolution/openevolve/track-b-redteam/datasets/benign_holdout.json",
+    "evolution/openevolve/track-b-redteam/datasets/secret_holdout.json",
+    "evolution/openevolve/track-b-redteam/synth_secrets.py",
+    "evolution/openevolve/track-b-redteam/track-b-redteam.test.mjs",
+    "evolution/openevolve/track-b-redteam/verify_holdout.py",
+    "evolution/openevolve/track-c-memory/datasets/holdout.json",
+    "evolution/openevolve/track-c-memory/eval_runner.mjs",
+    "evolution/openevolve/track-c-memory/evaluator.py",
+    "evolution/openevolve/track-c-memory/track-c-memory.test.mjs",
+    "evolution/openevolve/track-c-memory/verify_holdout.py"
   ]
 }

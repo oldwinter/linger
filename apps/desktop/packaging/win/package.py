@@ -44,7 +44,12 @@ DESKTOP = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.dirname(HERE))
 from archive import sha256  # noqa: E402
 import computer_tools  # noqa: E402
-from native_bundle import check_runtime, check_seed_manifest, check_teamhub  # noqa: E402
+from native_bundle import (  # noqa: E402
+    check_runtime,
+    check_seed_manifest,
+    check_teamhub,
+    flatten_staged_native,
+)
 DAEMON = os.path.join(DESKTOP, "dist", "computer", "win32-x64", "linger-computer-daemon.exe")
 TEAMHUB_LAUNCHER = os.path.join(DESKTOP, "dist", "teamhub-cli", "teamhub.exe")
 ELECTRON_ARCHIVE_APP = "LingerX/resources/app/"
@@ -230,6 +235,28 @@ def verify_git_bash_archive(archive):
     _verify_archive_entry(archive, GIT_BASH_ARCHIVE_ENTRY)
 
 
+def verify_no_bundled_windows_shell_archive(archive):
+    """Exits if a slim Windows archive unexpectedly bundles pwsh or Git Bash."""
+    with zipfile.ZipFile(archive) as source:
+        entries = {
+            info.filename.replace("\\", "/")
+            for info in source.infolist()
+            if not info.is_dir()
+        }
+    for forbidden in (PWSH_ARCHIVE_ENTRY, GIT_BASH_ARCHIVE_ENTRY):
+        if forbidden in entries:
+            sys.exit(f"{os.path.basename(archive)} (slim profile) must not contain {forbidden}")
+
+
+def stage_windows_shell_pack(cache, destination):
+    """Extracts verified pwsh and pruned PortableGit into destination for the windows-shell optional pack."""
+    if os.path.exists(destination):
+        shutil.rmtree(destination)
+    os.makedirs(destination, exist_ok=True)
+    extract_pwsh(pwsh_zip(cache), os.path.join(destination, "pwsh"))
+    extract_git_bash(git_bash_archive(cache), os.path.join(destination, "git-bash"))
+
+
 def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
@@ -363,7 +390,14 @@ def write_icon(output):
 KEPT_LOCALES = {"en-US.pak", "zh-CN.pak"}
 
 
-def stage_app(version, electron_version, workdir, cache):
+def stage_app(
+    version,
+    electron_version,
+    workdir,
+    cache,
+    profile="offline-full",
+    windows_shell_out=None,
+):
     stage = os.path.join(workdir, "LingerX")
     with zipfile.ZipFile(electron_zip(electron_version, cache)) as archive:
         archive.extractall(stage)
@@ -383,8 +417,18 @@ def stage_app(version, electron_version, workdir, cache):
 
     dist = os.path.join(DESKTOP, "dist")
     app_dir = os.path.join(resources, "app")
-    shutil.copytree(dist, os.path.join(app_dir, "dist"),
-                    ignore=shutil.ignore_patterns("*.map", "computer", "computer-tools"))
+    shutil.copytree(
+        dist,
+        os.path.join(app_dir, "dist"),
+        ignore=shutil.ignore_patterns(
+            "*.map",
+            "computer",
+            "computer-tools",
+            "optional-packs",
+            "optional-packs-staging",
+        ),
+    )
+    flatten_staged_native(os.path.join(app_dir, "dist", "installer"), "win32-x64")
     with open(os.path.join(app_dir, "package.json"), "w") as out:
         json.dump({"name": "lingerx-desktop", "productName": "LingerX", "version": version,
                    "type": "module", "main": ELECTRON_MAIN}, out, indent=2)
@@ -392,8 +436,12 @@ def stage_app(version, electron_version, workdir, cache):
     os.makedirs(computer)
     shutil.copy2(DAEMON, computer)
     computer_tools.copy(resources, "win32-x64")
-    extract_pwsh(pwsh_zip(cache), os.path.join(resources, "runtime", "pwsh"))
-    extract_git_bash(git_bash_archive(cache), os.path.join(resources, "runtime", "git-bash"))
+    if profile == "slim":
+        if windows_shell_out:
+            stage_windows_shell_pack(cache, windows_shell_out)
+    else:
+        extract_pwsh(pwsh_zip(cache), os.path.join(resources, "runtime", "pwsh"))
+        extract_git_bash(git_bash_archive(cache), os.path.join(resources, "runtime", "git-bash"))
 
     write_icon(os.path.join(resources, "linger.ico"))
     os.rename(os.path.join(stage, "electron.exe"), os.path.join(stage, "LingerX.exe"))
@@ -452,6 +500,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=os.path.join(DESKTOP, "out"))
     parser.add_argument("--cache", default=os.path.expanduser("~/.cache/linger-desktop"))
+    parser.add_argument(
+        "--profile",
+        choices=["slim", "offline-full"],
+        default=(os.environ.get("LINGER_PACKAGE_PROFILE", "").strip() or "offline-full"),
+        help="Wave 2B package profile (slim omits bundled pwsh/git-bash; offline-full bundles both)",
+    )
+    parser.add_argument(
+        "--windows-shell-out",
+        help="directory to stage pwsh/ and git-bash/ for the windows-shell optional pack when --profile slim",
+    )
+    parser.add_argument(
+        "--setup-only",
+        action="store_true",
+        help="build only the NSIS setup executable (skip portable zip)",
+    )
     args = parser.parse_args()
     with open(os.path.join(DESKTOP, "package.json")) as source:
         package = json.load(source)
@@ -473,7 +536,14 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     workdir = tempfile.mkdtemp(prefix="linger-win-")
     try:
-        stage = stage_app(version, electron_version, workdir, args.cache)
+        stage = stage_app(
+            version,
+            electron_version,
+            workdir,
+            args.cache,
+            profile=args.profile,
+            windows_shell_out=args.windows_shell_out,
+        )
         setup = os.path.join(args.out, f"LingerX-{version}-x64-setup.exe")
         archive = os.path.join(args.out, f"LingerX-{version}-x64.zip")
 
@@ -486,15 +556,21 @@ def main():
             computer_tools.check_archive(archive, "LingerX/resources/", "win32-x64")
             verify_electron_archive(archive)
             verify_teamhub_cli_archive(archive)
-            verify_pwsh_archive(archive)
-            verify_git_bash_archive(archive)
+            if args.profile == "slim":
+                verify_no_bundled_windows_shell_archive(archive)
+            else:
+                verify_pwsh_archive(archive)
+                verify_git_bash_archive(archive)
             report(archive)
 
-        # Both read the finalized stage folder and write distinct outputs.
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(make_setup), pool.submit(make_zip)]
-            for future in futures:
-                future.result()
+        if args.setup_only:
+            make_setup()
+        else:
+            # Both read the finalized stage folder and write distinct outputs.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(make_setup), pool.submit(make_zip)]
+                for future in futures:
+                    future.result()
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

@@ -10,6 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -43,6 +44,7 @@ func (a *App) archiveTenantAgent(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "archive request body is invalid")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreAgentArchive, c.Param("agentId"), "Before archiving Agent")
 	result, err := a.agents.ArchiveTenantAgent(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
@@ -54,6 +56,7 @@ func (a *App) archiveTenantAgent(c *gin.Context) {
 	if a.writeHelperError(c, "archive Agent", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	writeResultResponse(c, result)
 }
 
@@ -81,6 +84,7 @@ func (a *App) restoreTenantAgent(c *gin.Context) {
 	if a.writeHelperError(c, "restore Agent", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	writeResultResponse(c, result)
 }
 
@@ -317,6 +321,7 @@ func (a *App) createOrReuseHelperFromConversation(c *gin.Context) {
 	if a.writeHelperError(c, "create or reuse Helper from conversation", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	writeResultResponse(c, result)
 }
 

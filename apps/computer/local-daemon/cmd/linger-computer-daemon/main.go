@@ -50,6 +50,7 @@ import (
 )
 
 func main() {
+	maybeDispatchLocalCLI()
 	closeInheritedFDs()
 	// On Windows, OAuth login sets BROWSER to this executable with
 	// LINGER_OAUTH_CAPTURE_FILE so CLIs invoke a native .exe without cmd.exe
@@ -205,7 +206,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	environment := computerconfig.ProcessEnvironment()
+	environment := initDaemonAirgap(computerconfig.ProcessEnvironment())
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -491,6 +492,11 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	localVaults, err := openLocalVaults(computer.StateDirectory)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, localVaults.Close()) }()
 	managedServices, err := localprocess.NewManagedServiceRegistry(computer.StateDirectory, providerEnvironment)
 	if err != nil {
 		return err
@@ -600,8 +606,9 @@ func run(args []string) (resultErr error) {
 		}
 		defer func() { resultErr = errors.Join(resultErr, toolManager.Close()) }()
 	}
-	// The Desktop app connects over either a private local Unix socket
-	// (--desktop-socket, allowing detach/reconnect across updates) or stdio.
+	// The Desktop app connects over either a private local control bridge
+	// (--desktop-socket: Unix socket on macOS/Linux or Owner-ACL Named Pipe on
+	// Windows, allowing detach/reconnect across updates) or stdio.
 	var desktop *desktopChannel
 	var desktopBridgeServer *desktopBridge
 	permissionOptions := localtools.ComputerPermissionOptions{Platform: runtime.GOOS, Desktop: computer.Desktop != nil}
@@ -610,6 +617,7 @@ func run(args []string) (resultErr error) {
 			if desktopBridgeSupported() {
 				desktopBridgeServer = newDesktopBridge(desktopBridgeOptions{
 					SocketPath: parsed.desktopSocket,
+					TokenPath:  desktopBridgeDefaultTokenPath(parsed.desktopSocket, computer.StateDirectory),
 					Identity: computeDesktopIdentity(
 						executable,
 						resolveLingerAppVersion(environment),
@@ -870,12 +878,7 @@ func run(args []string) (resultErr error) {
 		hasGitBash := resolvedGitBashPath != ""
 		daemonWindowsGitBash = &hasGitBash
 	}
-	desktopBridgeSocket := strings.TrimSpace(parsed.desktopSocket)
-	if desktopBridgeSocket != "" {
-		if absSocket, absErr := filepath.Abs(desktopBridgeSocket); absErr == nil {
-			desktopBridgeSocket = absSocket
-		}
-	}
+	desktopBridgeSocket := normalizeDesktopBridgeSocketArg(parsed.desktopSocket)
 	localDaemon, err = daemon.New(daemon.Options{
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 		Runtimes:           runtimes,
@@ -917,7 +920,7 @@ func run(args []string) (resultErr error) {
 			DisableMicroPrefix:    !computer.UIFeatures.MicroPrefix,
 		}, OperationResolver: resolver,
 		Ledger: daemon.NewMemoryLedger(), Registrations: registrationStore, Assignments: assignmentStore, ContextViews: views,
-		LocalSkills: localSkills, LocalTools: toolBinder,
+		LocalSkills: localSkills, LocalTools: toolBinder, LocalVaults: localVaults,
 		BrowserConnections: browserConnections, Owners: owners,
 		ComputerPermissions: localtools.NewComputerPermissions(permissionOptions),
 		CLICredentials:      cliCredentials,
@@ -1083,21 +1086,11 @@ func run(args []string) (resultErr error) {
 		localModelsStateDir: localModelsStateDir,
 		kitUpdater:          kitUpdater,
 	}
-	controlServer, err := lingercontrol.New(computer.StateDirectory, controller)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults)
 	if err != nil {
 		return err
 	}
-	if toolManager != nil {
-		controlServer.SetBrowserBridge(toolManager.BrowserBridgeHandler())
-	}
-	if err := controlServer.Start(); err != nil {
-		return err
-	}
-	defer func() {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer closeCancel()
-		_ = controlServer.Close(closeCtx)
-	}()
+	defer closeControlServer()
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {
@@ -1106,16 +1099,11 @@ func run(args []string) (resultErr error) {
 			defer unregisterNativeHost()
 		}
 	}
-	wireDesktopBridgeHandlers(
-		desktopBridgeServer,
-		desktop,
-		localDaemon,
-		func(reason string) (bool, int, int) {
-			snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
-			return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
-		},
-		controller.InterruptForUpdate,
-	)
+	wireDesktopBridgeHandlers(desktopBridgeServer, desktop, localDaemon, func(reason string) (bool, int, int) {
+		snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
+		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
+	}, controller.InterruptForUpdate)
+	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
 	if desktopBridgeServer != nil {
 		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
 			return err
@@ -2470,6 +2458,28 @@ func resolveStartupLocalModelsTool(
 	return resolveStartupLocalModelsToolWithKeys(cfgTool, environment, retireStale, nil)
 }
 
+func logSelectedLocalModelsKit(resolution localmodels.EffectiveKitResolution) {
+	var version, kitDir string
+	switch {
+	case resolution.Origin == localmodels.KitOriginActive && resolution.Active != nil:
+		version = resolution.Active.Manifest.Version
+		kitDir = resolution.Active.KitDir
+	case resolution.Tool != nil:
+		version = resolution.Tool.VersionFromDisk()
+		if _, dir, ok := localmodels.KitDirFromTool(resolution.Tool); ok {
+			kitDir = dir
+		} else {
+			kitDir = strings.TrimSpace(resolution.Tool.ModuleDirectory)
+		}
+	}
+	slog.Info("localmodels.kit_selected",
+		"origin", string(resolution.Origin),
+		"version", version,
+		"reason", resolution.Reason,
+		"kit_dir", kitDir,
+	)
+}
+
 func resolveStartupLocalModelsToolWithKeys(
 	cfgTool *localmodels.Tool,
 	environment map[string]string,
@@ -2477,25 +2487,31 @@ func resolveStartupLocalModelsToolWithKeys(
 	publicKeys map[string]ed25519.PublicKey,
 ) (*localmodels.ToolHandle, localmodels.EffectiveKitResolution) {
 	if cfgTool == nil {
-		return localmodels.NewToolHandle(nil), localmodels.EffectiveKitResolution{
+		res := localmodels.EffectiveKitResolution{
 			Origin: localmodels.KitOriginBundled,
 			Reason: "tool_unconfigured",
 		}
+		logSelectedLocalModelsKit(res)
+		return localmodels.NewToolHandle(nil), res
 	}
 	if localmodels.IsDevLocalModelsEnvironment(environment) {
-		return localmodels.NewToolHandleWithOrigin(cfgTool, localmodels.KitOriginDev), localmodels.EffectiveKitResolution{
+		res := localmodels.EffectiveKitResolution{
 			Tool:   cfgTool,
 			Origin: localmodels.KitOriginDev,
 			Reason: "dev_override",
 		}
+		logSelectedLocalModelsKit(res)
+		return localmodels.NewToolHandleWithOrigin(cfgTool, localmodels.KitOriginDev), res
 	}
 	toolsRoot := localmodels.KitToolsRoot(cfgTool)
 	if toolsRoot == "" {
-		return localmodels.NewToolHandleWithOrigin(cfgTool, localmodels.KitOriginBundled), localmodels.EffectiveKitResolution{
+		res := localmodels.EffectiveKitResolution{
 			Tool:   cfgTool,
 			Origin: localmodels.KitOriginBundled,
 			Reason: "non_hashed_tool_dir",
 		}
+		logSelectedLocalModelsKit(res)
+		return localmodels.NewToolHandleWithOrigin(cfgTool, localmodels.KitOriginBundled), res
 	}
 	daemonVersion := ""
 	if localmodels.IsValidSemver(transport.ReleaseVersion) {
@@ -2524,5 +2540,6 @@ func resolveStartupLocalModelsToolWithKeys(
 	case resolution.Err != nil:
 		slog.Warn("localmodels.active_kit_ignored", "reason", resolution.Reason, "error", resolution.Err)
 	}
+	logSelectedLocalModelsKit(resolution)
 	return localmodels.NewToolHandleWithOrigin(resolution.Tool, resolution.Origin), resolution
 }

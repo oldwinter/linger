@@ -22,6 +22,7 @@ export const searchMessages = defineMessages("search", {
   placesPlaceholder: "Search places",
   placeMyRulesTitle: "My Rules",
   placeShortcutsTitle: "Shortcuts",
+  placeEvolutionAtlasTitle: "Evolution Atlas",
   removeScope: "Remove {scope} scope",
   searchIn: "Search in",
   recent: "Recent",

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -209,6 +210,13 @@ func startByokPathProxyWithAirlock(
 		strippedPath, ok := stripCapabilityPrefix(r.URL.Path, capabilityToken)
 		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if airgap.Enabled() && airgap.CheckURL(creds.BaseURL) != nil {
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "model", "prompt", reqURL.Hostname())
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"` + airgap.ErrorCodeCloudModelBlocked + `","message":"Air-Gapped Mode is active: remote BYOK endpoints are blocked. Switch to a local loopback model to continue.","suggested_action":"switch_local_model"}}`))
 			return
 		}
 		switch r.Method {

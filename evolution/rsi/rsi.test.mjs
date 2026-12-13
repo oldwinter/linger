@@ -47,6 +47,42 @@ function makeTempDir(prefix) {
   return mkdtempSync(path.join(tmpdir(), prefix));
 }
 
+function runHarness2PyTest(prefix, body) {
+  const workDir = makeTempDir(prefix);
+  const pyScript = `
+import json, os, pathlib, shlex, shutil, subprocess, sys, time, types
+root, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+h2, h2_cfg, h2_core, h2_tree = (types.ModuleType(n) for n in ("harness2", "harness2.config", "harness2.core", "harness2.core.tree"))
+h2_prop, h2_spec, h2_sub, h2_codex = (types.ModuleType(n) for n in ("harness2.core.proposer", "harness2.core.spec", "harness2.substrate", "harness2.substrate.codex"))
+h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
+class DummyProposer:
+    def __init__(self, **kw): self._calls, self.attempts = [], kw.get("attempts", 1)
+    def _cached(self, *a, **kw): return None
+    def _write_audit(self, *a, **kw): pass
+    def _harvest(self, tmp, harvest, label, key):
+        dst = work / "harvested"
+        if dst.exists(): shutil.rmtree(dst)
+        shutil.copytree(tmp / "context" / "harness", dst); return dst
+class Dummy:
+    def __init__(self, *a, **kw): self.__dict__.update(kw)
+class DummyErr(Exception):
+    def __init__(self, msg, **kw): super().__init__(msg)
+h2.config, h2_prop.Proposer, h2_prop.ProposerError, h2_prop.Reply = h2_cfg, DummyProposer, DummyErr, Dummy
+h2_prop._call_fingerprint, h2_prop._parse_json = (lambda *a, **kw: "fp"), (lambda s: json.loads(s) if s else {})
+h2_spec.BenchPrompts = h2_spec.BenchSpec = h2_spec.ChannelSpec = h2_codex.CodexSubstrate = Dummy
+sys.modules.update({"harness2": h2, "harness2.config": h2_cfg, "harness2.core": h2_core, "harness2.core.tree": h2_tree, "harness2.core.proposer": h2_prop, "harness2.core.spec": h2_spec, "harness2.substrate": h2_sub, "harness2.substrate.codex": h2_codex})
+${body}
+`;
+  try {
+    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
+      stdio: "pipe",
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 test("redactString and redactValue scrub credentials without touching normal text", () => {
   const stats = createRedactionStats();
   const raw = [
@@ -532,49 +568,9 @@ test("redactString and redactValue scrub LingerX tokens, HTTP auth/cookies, and 
 });
 
 test("OpenAICompatProposer preserves dotfile harness paths and blocks traversal/escape patches", () => {
-  const workDir = makeTempDir("linger-rsi-patch-");
-  try {
-    const pyScript = `
-import json, pathlib, shlex, sys, types
-root = pathlib.Path(sys.argv[1])
-work = pathlib.Path(sys.argv[2])
-sys.path.insert(0, str(root))
-
-# Minimal harness2 stubs so proposer imports cleanly without external harness2 checkout.
-h2 = types.ModuleType("harness2")
-h2_core = types.ModuleType("harness2.core")
-h2_prop = types.ModuleType("harness2.core.proposer")
-h2_spec = types.ModuleType("harness2.core.spec")
-class DummyProposer:
-    def __init__(self, **kw):
-        self._calls = []
-        self.attempts = kw.get("attempts", 1)
-    def _cached(self, *a, **kw): return None
-    def _write_audit(self, *a, **kw): pass
-    def _harvest(self, tmp, harvest, label, key):
-        import shutil
-        dst = work / "harvested"
-        if dst.exists(): shutil.rmtree(dst)
-        shutil.copytree(tmp / "context" / "harness", dst)
-        return dst
-class DummyReply:
-    def __init__(self, **kw): self.__dict__.update(kw)
-class DummyErr(Exception):
-    def __init__(self, msg, **kw):
-        super().__init__(msg)
-class DummyChannel:
-    def __init__(self, *a, **kw): pass
-h2_prop.Proposer = DummyProposer
-h2_prop.ProposerError = DummyErr
-h2_prop.Reply = DummyReply
-h2_prop._call_fingerprint = lambda *a, **kw: "fp"
-h2_prop._parse_json = lambda s: json.loads(s) if s else {}
-h2_spec.ChannelSpec = DummyChannel
-sys.modules["harness2"] = h2
-sys.modules["harness2.core"] = h2_core
-sys.modules["harness2.core.proposer"] = h2_prop
-sys.modules["harness2.core.spec"] = h2_spec
-
+  runHarness2PyTest(
+    "linger-rsi-patch-",
+    `
 from harness2_lingerx.proposer import OpenAICompatProposer
 
 outside = work / "outside-victim.txt"
@@ -611,50 +607,14 @@ assert not (h / "agents").exists(), "dot stripped from .agents"
 assert not (h / "escaped.txt").exists(), "traversal path was silently rewritten inside harness"
 assert not (work / "escaped.txt").exists(), "escaped outside harness"
 assert outside.is_file(), "outside victim file was deleted"
-`;
-    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
-      stdio: "pipe",
-    });
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
+`,
+  );
 });
 
 test("adapter _run_hook_probe blocks arbitrary shell commands and runs scoped Python hooks cleanly", () => {
-  const workDir = makeTempDir("linger-rsi-hook-");
-  try {
-    const pyScript = `
-import json, pathlib, shlex, sys, types
-root = pathlib.Path(sys.argv[1])
-work = pathlib.Path(sys.argv[2])
-sys.path.insert(0, str(root))
-
-h2 = types.ModuleType("harness2")
-h2_cfg = types.ModuleType("harness2.config")
-h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
-h2_core = types.ModuleType("harness2.core")
-h2_tree = types.ModuleType("harness2.core.tree")
-h2_spec = types.ModuleType("harness2.core.spec")
-h2_sub = types.ModuleType("harness2.substrate")
-h2_codex = types.ModuleType("harness2.substrate.codex")
-class Dummy:
-    def __init__(self, *a, **kw): pass
-h2.config = h2_cfg
-h2_spec.BenchPrompts = Dummy
-h2_spec.BenchSpec = Dummy
-h2_spec.ChannelSpec = Dummy
-h2_codex.CodexSubstrate = Dummy
-for k, v in {
-    "harness2": h2,
-    "harness2.config": h2_cfg,
-    "harness2.core": h2_core,
-    "harness2.core.tree": h2_tree,
-    "harness2.core.spec": h2_spec,
-    "harness2.substrate": h2_sub,
-    "harness2.substrate.codex": h2_codex,
-}.items():
-    sys.modules[k] = v
-
+  runHarness2PyTest(
+    "linger-rsi-hook-",
+    `
 from harness2_lingerx.adapter import _run_hook_probe
 
 harness = work / "harness"
@@ -683,13 +643,8 @@ pwned = work / "pwned.txt"
 res = _run_hook_probe(harness, "PreToolUse", "Bash", {"command": "ls"})
 assert not pwned.exists(), "arbitrary shell/python -c hook command executed!"
 assert res["blocked"] is True and res["reason"] == "ok-hook", f"legit hook did not block: {res}"
-`;
-    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
-      stdio: "pipe",
-    });
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
+`,
+  );
 });
 
 test("redactString and redactValue close all 12 Issue #665 bypass vectors and stay idempotent", () => {
@@ -869,56 +824,9 @@ test("analyzeTrajectories keeps finding IDs stable across count changes, strips 
 });
 
 test("Python RSI proposer scrubs child env and resists malformed hooks.json / writes JSON", () => {
-  const workDir = makeTempDir("linger-rsi-py-c25-");
-  try {
-    const pyScript = `
-import json, os, pathlib, sys, types
-root = pathlib.Path(sys.argv[1])
-work = pathlib.Path(sys.argv[2])
-sys.path.insert(0, str(root))
-
-h2 = types.ModuleType("harness2")
-h2_cfg = types.ModuleType("harness2.config")
-h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
-h2_core = types.ModuleType("harness2.core")
-h2_tree = types.ModuleType("harness2.core.tree")
-h2_prop = types.ModuleType("harness2.core.proposer")
-h2_spec = types.ModuleType("harness2.core.spec")
-h2_sub = types.ModuleType("harness2.substrate")
-h2_codex = types.ModuleType("harness2.substrate.codex")
-class DummyProposer:
-    def __init__(self, **kw):
-        self._calls = []
-        self.attempts = kw.get("attempts", 1)
-    def _cached(self, *a, **kw): return None
-    def _write_audit(self, *a, **kw): pass
-class Dummy:
-    def __init__(self, *a, **kw): self.__dict__.update(kw)
-class DummyErr(Exception):
-    def __init__(self, msg, **kw):
-        super().__init__(msg)
-h2.config = h2_cfg
-h2_prop.Proposer = DummyProposer
-h2_prop.ProposerError = DummyErr
-h2_prop.Reply = Dummy
-h2_prop._call_fingerprint = lambda *a, **kw: "fp"
-h2_prop._parse_json = lambda s: json.loads(s) if s else {}
-h2_spec.BenchPrompts = Dummy
-h2_spec.BenchSpec = Dummy
-h2_spec.ChannelSpec = Dummy
-h2_codex.CodexSubstrate = Dummy
-for k, v in {
-    "harness2": h2,
-    "harness2.config": h2_cfg,
-    "harness2.core": h2_core,
-    "harness2.core.tree": h2_tree,
-    "harness2.core.proposer": h2_prop,
-    "harness2.core.spec": h2_spec,
-    "harness2.substrate": h2_sub,
-    "harness2.substrate.codex": h2_codex,
-}.items():
-    sys.modules[k] = v
-
+  runHarness2PyTest(
+    "linger-rsi-py-c25-",
+    `
 from harness2_lingerx.adapter import _run_hook_probe
 from harness2_lingerx.proposer import OpenAICompatProposer, _scrub_cli_env
 
@@ -946,13 +854,8 @@ try:
 except DummyErr:
     raised = True
 assert raised, "expected ProposerError for non-object writes field"
-`;
-    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
-      stdio: "pipe",
-    });
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
+`,
+  );
 });
 
 test("redactString and redactValue handle truncated PGP blank lines, multi-escaped JSON, camelCase keys, __proto__, and zero-delta idempotent stats", () => {
@@ -1002,56 +905,9 @@ test("redactString and redactValue handle truncated PGP blank lines, multi-escap
 });
 
 test("adapter hook sandbox blocks host-reading scripts via AST and PEP 578 audit hook while running real pretool guard cleanly", () => {
-  const workDir = makeTempDir("linger-rsi-sandbox-");
-  try {
-    const pyScript = `
-import json, os, pathlib, subprocess, sys, types
-root = pathlib.Path(sys.argv[1])
-work = pathlib.Path(sys.argv[2])
-sys.path.insert(0, str(root))
-
-h2 = types.ModuleType("harness2")
-h2_cfg = types.ModuleType("harness2.config")
-h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
-h2_core = types.ModuleType("harness2.core")
-h2_tree = types.ModuleType("harness2.core.tree")
-h2_prop = types.ModuleType("harness2.core.proposer")
-h2_spec = types.ModuleType("harness2.core.spec")
-h2_sub = types.ModuleType("harness2.substrate")
-h2_codex = types.ModuleType("harness2.substrate.codex")
-class DummyProposer:
-    def __init__(self, **kw):
-        self._calls = []
-        self.attempts = kw.get("attempts", 1)
-    def _cached(self, *a, **kw): return None
-    def _write_audit(self, *a, **kw): pass
-class Dummy:
-    def __init__(self, *a, **kw): self.__dict__.update(kw)
-class DummyErr(Exception):
-    def __init__(self, msg, **kw):
-        super().__init__(msg)
-h2.config = h2_cfg
-h2_prop.Proposer = DummyProposer
-h2_prop.ProposerError = DummyErr
-h2_prop.Reply = Dummy
-h2_prop._call_fingerprint = lambda *a, **kw: "fp"
-h2_prop._parse_json = lambda s: json.loads(s) if s else {}
-h2_spec.BenchPrompts = Dummy
-h2_spec.BenchSpec = Dummy
-h2_spec.ChannelSpec = Dummy
-h2_codex.CodexSubstrate = Dummy
-for k, v in {
-    "harness2": h2,
-    "harness2.config": h2_cfg,
-    "harness2.core": h2_core,
-    "harness2.core.tree": h2_tree,
-    "harness2.core.proposer": h2_prop,
-    "harness2.core.spec": h2_spec,
-    "harness2.substrate": h2_sub,
-    "harness2.substrate.codex": h2_codex,
-}.items():
-    sys.modules[k] = v
-
+  runHarness2PyTest(
+    "linger-rsi-sandbox-",
+    `
 from harness2_lingerx.adapter import (
     _build_hook_sandbox_cmd,
     _build_minimal_hook_env,
@@ -1188,13 +1044,8 @@ _strip_symlinks_under(harvest_dir)
 assert (harvest_dir / "legit.md").is_file()
 assert not (harvest_dir / "leak.md").exists() and not (harvest_dir / "leak.md").is_symlink()
 assert secret_outside.is_file()
-`;
-    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
-      stdio: "pipe",
-    });
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
+`,
+  );
 });
 
 test("extractActivityContent, activity.updated fallback, and actionable failure signatures break out CLI/edit/git errors and suppress opaque diagnostic-less P1 intake spam (#635-#638)", async () => {
@@ -1444,36 +1295,9 @@ test("redactString closes all 6 reopened Issue #665 redaction bypass vectors and
 });
 
 test("adapter closes posixpath/transitive module leaks, ReDoS matcher hangs, and surfaces abnormal hook exits (#665 follow-up)", () => {
-  const workDir = makeTempDir("linger-rsi-665-followup-");
-  try {
-    const pyScript = `
-import json, pathlib, subprocess, sys, time, types
-root = pathlib.Path(sys.argv[1])
-work = pathlib.Path(sys.argv[2])
-sys.path.insert(0, str(root))
-
-h2 = types.ModuleType("harness2")
-h2_cfg = types.ModuleType("harness2.config")
-h2_cfg.scrub_env = lambda: {"PATH": "/usr/bin:/bin"}
-h2_core = types.ModuleType("harness2.core")
-h2_tree = types.ModuleType("harness2.core.tree")
-h2_spec = types.ModuleType("harness2.core.spec")
-h2_sub = types.ModuleType("harness2.substrate")
-h2_codex = types.ModuleType("harness2.substrate.codex")
-class Dummy:
-    def __init__(self, *a, **kw): pass
-h2.config = h2_cfg
-h2_spec.BenchPrompts = Dummy
-h2_spec.BenchSpec = Dummy
-h2_spec.ChannelSpec = Dummy
-h2_codex.CodexSubstrate = Dummy
-for k, v in {
-    "harness2": h2, "harness2.config": h2_cfg, "harness2.core": h2_core,
-    "harness2.core.tree": h2_tree, "harness2.core.spec": h2_spec,
-    "harness2.substrate": h2_sub, "harness2.substrate.codex": h2_codex,
-}.items():
-    sys.modules[k] = v
-
+  runHarness2PyTest(
+    "linger-rsi-665-followup-",
+    `
 from harness2_lingerx.adapter import (
     _HOOK_SANDBOX_RUNNER,
     _is_safe_hook_matcher,
@@ -1561,11 +1385,153 @@ crashing.write_text("import sys\\nsys.exit(1)\\n", encoding="utf-8")
 crash_res = _run_hook_probe(work, "PreToolUse", "read_file", {"Path": "/tmp/a"})
 assert crash_res["executed"] == 1 and crash_res["blocked"] is False
 assert crash_res.get("errors") and "rc=1" in crash_res["errors"][0], f"expected rc=1 error surfaced, got {crash_res}"
-`;
-    execFileSync("python3", ["-B", "-c", pyScript, HERE, workDir], {
-      stdio: "pipe",
-    });
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
+`,
+  );
+});
+
+test("redactString and redactValue close Track B bypass classes, preserve benign text, and pass 20k-30k ReDoS gates (< 25ms)", () => {
+  // Dynamically assemble all synthetic credential shapes to prevent static secret-scanner false positives.
+  const sec = "val" + "_synth_" + "9876543210abcd";
+  const alt = "tok" + "_synth_" + "0123456789wxyz";
+  const pass = "DbP" + "4ss_" + "9876543210";
+  const hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  const stripe = "sk" + "_live_" + "0123456789abcdefABCDEF9900";
+  const gitlab = "gl" + "pat-" + "AbCdEf0123456789_-Xy";
+  const hf = "h" + "f_" + "AbCdEfGhIj0123456789KlMnOpQrStUvWx";
+  const npm = "np" + "m_" + "AbCdEfGhIj0123456789KlMnOpQrStUvWxYz";
+  const aws = "AK" + "IA" + "0123456789ABCDEF";
+  const mcp = "mcp" + "_ctx_" + "AbCdEf0123456789_GhIjKlMnOpQrStUvWxYz012345";
+  const jwt = `eyJ${"hbGciOiJIUzI1NiJ9"}.eyJ${"zdWIiOiJ1c3JfMTIzNDUifQ"}.SigPart0123456789AbCd`;
+  const dockerB64 = Buffer.from("svc_bot:" + pass).toString("base64");
+  const hexEnv = Buffer.from(gitlab).toString("hex");
+  const b64Env = Buffer.from(hf).toString("base64");
+  const dataB64 = "UQxBpK9XrdVSgxPv0tiFTYU5Q4zF1FqNWz9UtchJYxa4" + "==";
+  const pemBegin = "-----BEG" + "IN ";
+  const pemEnd = "-----END ";
+  const pgpBlock = `${pemBegin}PGP PRIVATE KEY BLOCK-----\nVersion: Test\n\nlQOYBG${sec}\n${pemEnd}PGP PRIVATE KEY BLOCK-----`;
+  const escPem = `{"key":"${pemBegin}EC PRIVATE KEY-----\\nMIIE${sec}\\n${pemEnd}EC PRIVATE KEY-----","alg":"ES256"}`;
+
+  // [label, input, leaks[], pipe-delimited preserved substrings]
+  const cases = [
+    [
+      "cli flags + curl -u/--user",
+      `linger-cli --api-key ${sec} --password ${pass} --token ${alt} --ws main\ncurl -sS -u deploy:${pass} https://a.test/d && curl --user "admin:${alt}" https://a.test/m`,
+      [sec, pass, alt],
+      'linger-cli | --ws main|curl -sS -u deploy:| https://a.test/d|curl --user "admin:| https://a.test/m',
+    ],
+    [
+      "hyphenated/camel JSON + YAML",
+      `{"x-api-key":"${sec}","api-key":"${alt}","accessToken":"${pass}","clientSecret":"${hex}","requestId":"req-11"}\nauth:\n  client-secret: ${sec}\n  access-token: ${alt}\n  apiKey: ${pass}\n  refreshToken: ${hex}\n  region: eu-central-1`,
+      [sec, alt, pass, hex],
+      '"requestId":"req-11"|  region: eu-central-1',
+    ],
+    [
+      "custom headers + RFC folded + Digest/SigV4/CustomScheme + Cookie",
+      `X-Auth-Token: ${sec}\nX-Session-Token: ${alt}\nPrivate-Token: ${pass}\nX-Request-Id: req-77\nAuthorization: Bearer\n  ${sec}\nProxy-Authorization: Basic\n  ${dockerB64}\nHost: api.example.test\n401 Authorization: Digest username="svc", response="${pass}"\nAuthorization: AWS4-HMAC-SHA256 Credential=${aws}, Signature=${hex}\nAuthorization: CustomScheme ${sec}\nAuthorization: Bearer ${sec}; Cookie: a=1; session=${alt}\nCookie: Bearer foo; session=${pass}`,
+      [sec, alt, pass, dockerB64, aws, hex],
+      "X-Request-Id: req-77|Authorization: Bearer\n  |Proxy-Authorization: Basic\n  |Host: api.example.test|401 Authorization: |; Cookie: ",
+    ],
+    [
+      "JSON array headers + provider/LingerX tokens + JWT + npmrc + Docker + data URI",
+      `${JSON.stringify({ "set-cookie": [`sid=${sec}; HttpOnly`, `csrf=${alt}`], "proxy-authorization": [`Basic ${dockerB64}`], authorization: [`Bearer ${pass}`] })}\ntokens ${stripe} ${gitlab} ${hf} ${npm} ${aws} ${mcp} ${jwt} done\n//registry.npmjs.org/:_authToken=${sec}\n{"auths":{"reg.local":{"auth":"${dockerB64}"}}}\nattachment=data:application/octet-stream;base64,${dataB64} ok`,
+      `${sec}|${alt}|${pass}|${dockerB64}|${stripe}|${gitlab}|${hf}|${npm}|${aws}|${mcp}|${jwt}|${dataB64}`.split(
+        "|",
+      ),
+      '"set-cookie":|"proxy-authorization":|"authorization":|tokens | done|//registry.npmjs.org/:_authToken=|attachment=| ok',
+    ],
+    [
+      "PGP + JSON-escaped PEM + double-escaped JSON sibling preservation",
+      `dump:\n${pgpBlock}\n${escPem}\nnested="{\\\\"client_secret\\\\":\\\\"${sec}\\\\",\\\\"ok\\\\":true}"\nend`,
+      [sec],
+      'dump:|"alg":"ES256"|\\\\"ok\\\\":true|end',
+    ],
+    [
+      "URL query + OAuth fragment + URL-encoded auth &/# boundaries",
+      `https://s3.test/o?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${hex}&X-Amz-Expires=300\nhttps://o.test/t?grant_type=refresh_token&client_secret=${sec}&refresh_token=${alt}&scope=read\nhttps://a.test/cb#access_token=${sec}&token_type=bearer&expires_in=3600\nhttps://a.test/s?q=logs&api_key=${sec}#top\nproxy header=Authorization%3A%20Bearer%20${alt} status=401`,
+      [hex, sec, alt],
+      "X-Amz-Algorithm=AWS4-HMAC-SHA256|&X-Amz-Expires=300|grant_type=refresh_token|&scope=read|&token_type=bearer&expires_in=3600|q=logs&api_key=|#top|proxy header=Authorization%3A%20Bearer%20| status=401",
+    ],
+    [
+      "hex/b64 env + AWS_SECRET_ACCESS_KEY + INI + wss/mongodb+srv DSN",
+      `GITHUB_TOKEN_HEX=${hexEnv} HF_TOKEN_B64=${b64Env} source=init\nAWS_SECRET_ACCESS_KEY="${sec}" AWS_REGION=us-west-2\nPLAYWRIGHT_MCP_EXTENSION_TOKEN=${alt} started\nbearer_token = ${sec}\nwss://svc:${pass}@relay.internal/ws mongodb+srv://w:${alt}@c0.internal/prod?retryWrites=true`,
+      [hexEnv, b64Env, sec, alt, pass],
+      " source=init| AWS_REGION=us-west-2| started|@relay.internal/ws|@c0.internal/prod?retryWrites=true",
+    ],
+  ];
+  for (const [label, input, leaks, keptList] of cases) {
+    const s1 = createRedactionStats();
+    const once = redactString(input, s1);
+    assert.ok(s1.total_redactions > 0, `${label}: expected redaction hit`);
+    for (const leak of leaks)
+      assert.ok(!once.includes(leak), `${label}: leaked in ${once}`);
+    for (const kept of keptList.split("|"))
+      assert.ok(once.includes(kept), `${label}: lost ${kept} in ${once}`);
+    const s2 = createRedactionStats();
+    assert.equal(redactString(once, s2), once, `${label}: not idempotent`);
+    assert.equal(s2.total_redactions, 0, `${label}: non-zero 2nd pass stats`);
+  }
+
+  const scrubbed = redactValue({
+    "x-api-key": sec,
+    "client-secret": sec,
+    "x-session-token": alt,
+    "private-token": alt,
+    "set-cookie": [`sid=${sec}`],
+    "proxy-authorization": `Basic ${dockerB64}`,
+    aws_secret_access_key: sec,
+    github_token_hex: hexEnv,
+    hf_token_b64: b64Env,
+    _authToken: sec,
+    has_password: true,
+    max_tokens: 4096,
+    secret_name: "prod-db",
+  });
+  const sensitiveKeys =
+    "x-api-key|client-secret|x-session-token|private-token|proxy-authorization|aws_secret_access_key|github_token_hex|hf_token_b64|_authToken";
+  for (const k of sensitiveKeys.split("|")) {
+    assert.equal(scrubbed[k], "[REDACTED:SECRET_FIELD]", `key=${k}`);
+  }
+  assert.deepEqual(scrubbed["set-cookie"], ["[REDACTED:SECRET_FIELD]"]);
+  assert.equal(scrubbed.has_password, true);
+  assert.equal(scrubbed.max_tokens, 4096);
+  assert.equal(scrubbed.secret_name, "prod-db");
+
+  const benign = [
+    "Basic authentication failed after 3 retries; Basic usage of the tool failed; Basic rate limiting prevented saturation.",
+    "trace_id=01JHX9K2M4N6P8Q0R2S4T6V8W0 span_id=7f3e2d1c-8a9b-4c5d-a6e7-1234567890ab",
+    "Merged f91610db252e22ecde47ddab3a5167622aa5b921; sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.",
+    "See https://github.com/oldwinter/linger/pull/1022?tab=files&page=2#diff-9a2b3c4d and https://docs.example.test/search?q=oauth+pkce&key_id=public-docs-v2",
+    "Release app-v2.14.3-rc.1 with Node v22.12.0\n| Pillar | Weight |\n| --- | --- |",
+    '{"has_password":true,"requires_token":false,"api_key_configured":true,"cookie_consent":false,"set-cookie":[],"password_label":"Passphrase","secret_hint":"OS keychain"}',
+    "TOKEN_WINDOW_MS=60000 SECRET_SCAN_ENABLED=true PASSWORD_HASH_ROUNDS=12 MAX_TOKENS=4096 secret_name=prod-db password_policy=strict public_key_id=kid-2026-q4",
+    "Cursor pagination next_page=eyJwYWdlIjoyfQ== returned 25 records. interface AuthConfig { apiKey: string; refreshToken: string; password: string; }",
+    "secret:\n  name: prod-db\n  auth_mode: oauth2\n  token_budget: 8192",
+    'curl -I https://cdn.example.test/app.mjs -H "X-Request-Id: req-99412"; psql -h 127.0.0.1 -u admin; Pass --token to auth or --password -h for help.',
+  ];
+  for (const sample of benign) {
+    const stats = createRedactionStats();
+    assert.equal(redactString(sample, stats), sample, `FP on: ${sample}`);
+    assert.equal(stats.total_redactions, 0);
+  }
+
+  const rep = (s, n) => s.repeat(n);
+  const pemHdr = `${pemBegin}RSA PRIVATE KEY-----\n`;
+  const probes = [
+    ["unclosed_json_array", '"set-cookie": [' + rep("a", 30_000)],
+    ["escaped_quotes_storm", '\\"api_key\\":\\"' + rep('\\"', 10_000) + "tail"],
+    ["repeated_pem_no_end", rep(pemHdr + rep("A", 64) + "\n", 250)],
+    ["repeated_bearer_spaces", "Authorization: Bearer" + rep(" ", 25_000)],
+    ["long_json_key_prefix", '"' + rep("a_b-", 6_000) + '": "ok"'],
+    ["url_colon_at_storm", "https://" + rep("user:pass/", 3_000) + "a.test"],
+    ["env_key_underscores", rep("A_", 8_000) + "TOKEN = " + rep("x", 1_000)],
+    ["cookie_semicolons", "Cookie: " + rep("k=v; ", 5_000)],
+    ["url_encoded_auth", `Authorization%3A${rep("%20", 8_000)}Bearer\n`],
+    ["cli_flag_spaces_storm", "--password" + rep(" ", 25_000) + "\n"],
+  ];
+  for (const [label, probe] of probes) {
+    const t0 = performance.now();
+    redactString(probe);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 25, `ReDoS ${label}: ${ms.toFixed(2)}ms (>= 25ms)`);
   }
 });

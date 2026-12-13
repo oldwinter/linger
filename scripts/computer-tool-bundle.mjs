@@ -24,6 +24,9 @@ export {
   PI_EXTENSION_ASSETS,
   QUICKJS_TOOL_ASSETS,
   piRuntimeEntry,
+  stageComputerTools,
+  stageComputerUsePack,
+  validatedComputerToolAssets,
 } from "../apps/computer/scripts/bundle-computer-tools.mjs";
 export { NODE_RUNTIME_RELEASES } from "./local-computer-node-distributions.mjs";
 
@@ -45,9 +48,9 @@ export const validatedComputerToolBundle = async (bundle, target) => {
   return entries;
 };
 
-export const stageComputerToolBundle = async (bundle, target) => {
+export const stageComputerToolBundle = async (bundle, target, options = {}) => {
   await stagePinnedNodeRuntime(bundle, target);
-  await stageComputerTools(bundle, { target });
+  await stageComputerTools(bundle, { target, ...options });
   return await validatedComputerToolBundle(bundle, target);
 };
 

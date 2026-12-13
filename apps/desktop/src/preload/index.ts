@@ -6,6 +6,9 @@ import {
   supportsFramelessVoiceIsland,
   type ComputerStatus,
   type DeferredBackgroundUpgradeState,
+  type DesktopAirgapState,
+  type DesktopCoreModulesState,
+  type DesktopDeepLinkEvent,
   type DesktopDriverInstallState,
   type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
@@ -17,6 +20,10 @@ import {
   type PreviewViewState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
+import type {
+  OnboardingLxDesktopState,
+  OnboardingLxOpenRequest,
+} from "../shared/onboarding-lx.js";
 import type { TailscaleMeshState } from "../shared/tailscale-mesh.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
@@ -103,6 +110,14 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localAccountSyncPassword, password),
   },
   networkActivity: (clear) => ipcRenderer.invoke(IPC.networkActivity, clear),
+  optionalPacks: {
+    getSnapshot: () => ipcRenderer.invoke(IPC.optionalPacksSnapshot),
+    previewInstall: (packId) =>
+      ipcRenderer.invoke(IPC.optionalPacksPreview, packId),
+    install: (packId, confirmed) =>
+      ipcRenderer.invoke(IPC.optionalPacksInstall, { packId, confirmed }),
+    cancel: (packId) => ipcRenderer.invoke(IPC.optionalPacksCancel, packId),
+  },
   localServer: {
     owned: () => ipcRenderer.invoke(IPC.localServerOwned),
   },
@@ -252,6 +267,35 @@ const api: LingerDesktopApi = {
     },
     run: (command) => ipcRenderer.invoke(IPC.tailscaleMeshRun, command),
   },
+  airgap: {
+    getState: () => ipcRenderer.invoke(IPC.airgapState),
+    setEnabled: (enabled, source) =>
+      ipcRenderer.invoke(IPC.airgapSet, { enabled, source }),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: DesktopAirgapState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.airgapStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.airgapStateEvent, listener);
+      };
+    },
+  },
+  coreModules: {
+    getState: () => ipcRenderer.invoke(IPC.coreModulesState),
+    setEnabled: (moduleId, enabled) =>
+      ipcRenderer.invoke(IPC.coreModulesSet, { moduleId, enabled }),
+    resetDefaults: () => ipcRenderer.invoke(IPC.coreModulesReset),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DesktopCoreModulesState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.coreModulesStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.coreModulesStateEvent, listener);
+      };
+    },
+  },
   diagnostics: {
     save: () => ipcRenderer.invoke(IPC.diagnosticsSave),
   },
@@ -288,6 +332,14 @@ const api: LingerDesktopApi = {
     revealPath: (targetPath) =>
       ipcRenderer.invoke(IPC.localModelsStorageRevealPath, targetPath),
   },
+  vaultMirror: {
+    openFolder: (targetDir) =>
+      ipcRenderer.invoke(IPC.vaultMirrorOpenFolder, targetDir),
+    revealPath: (targetPath) =>
+      ipcRenderer.invoke(IPC.vaultMirrorRevealPath, targetPath),
+    openInObsidian: (targetDir) =>
+      ipcRenderer.invoke(IPC.vaultMirrorOpenInObsidian, targetDir),
+  },
   artifactFolders: {
     openFolder: (request) =>
       ipcRenderer.invoke(IPC.artifactFoldersOpen, request),
@@ -304,6 +356,11 @@ const api: LingerDesktopApi = {
     revealInFolder: (request) =>
       ipcRenderer.invoke(IPC.artifactFilesReveal, request),
   },
+  agentPackages: {
+    savePackage: (request) => ipcRenderer.invoke(IPC.agentPackageSave, request),
+    revealSavedPackage: (savedPath) =>
+      ipcRenderer.invoke(IPC.agentPackageReveal, savedPath),
+  },
   piRuntime: {
     prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
   },
@@ -311,6 +368,45 @@ const api: LingerDesktopApi = {
     getInstallSpec: () => ipcRenderer.invoke(IPC.localGatewayGetInstallSpec),
     installMagpie: (request) =>
       ipcRenderer.invoke(IPC.localGatewayInstallMagpie, request),
+  },
+  companion: {
+    hasCachedVaultKey: () => ipcRenderer.invoke(IPC.companionHasCachedVaultKey),
+    storeVaultKey: (request) =>
+      ipcRenderer.invoke(IPC.companionStoreVaultKey, request),
+    loadVaultKey: () => ipcRenderer.invoke(IPC.companionLoadVaultKey),
+    clearVaultKey: () => ipcRenderer.invoke(IPC.companionClearVaultKey),
+    saveRecoveryKit: (request) =>
+      ipcRenderer.invoke(IPC.companionSaveRecoveryKit, request),
+    getSettings: () => ipcRenderer.invoke(IPC.companionGetSettings),
+    updateSettings: (patch) =>
+      ipcRenderer.invoke(IPC.companionUpdateSettings, patch),
+  },
+  localVaults: {
+    list: () => ipcRenderer.invoke(IPC.localVaultsList),
+    pickAndMount: (options) =>
+      ipcRenderer.invoke(IPC.localVaultsPickAndMount, options),
+    unmount: (vaultId) => ipcRenderer.invoke(IPC.localVaultsUnmount, vaultId),
+    updateAccess: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsUpdateAccess, request),
+    reindex: (request) => ipcRenderer.invoke(IPC.localVaultsReindex, request),
+    search: (request) => ipcRenderer.invoke(IPC.localVaultsSearch, request),
+    openInObsidian: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsOpenInObsidian, request),
+    revealFile: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsRevealFile, request),
+    getCliStatus: () => ipcRenderer.invoke(IPC.localVaultsCliStatus),
+    installCli: () => ipcRenderer.invoke(IPC.localVaultsCliInstall),
+  },
+  deepLink: {
+    consumePending: () => ipcRenderer.invoke(IPC.deepLinkConsumePending),
+    onEvent: (callback) => {
+      const listener = (_event: unknown, payload: DesktopDeepLinkEvent): void =>
+        callback(payload);
+      ipcRenderer.on(IPC.deepLinkEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.deepLinkEvent, listener);
+      };
+    },
   },
   pinnedCards: {
     list: () => ipcRenderer.invoke(IPC.pinnedCardsList),
@@ -350,6 +446,50 @@ const api: LingerDesktopApi = {
         },
       }
     : {}),
+  // LingerX onboarding-lx
+  onboardingLx: {
+    getState: () => ipcRenderer.invoke(IPC.onboardingLxState),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: OnboardingLxDesktopState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.onboardingLxStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.onboardingLxStateEvent, listener);
+      };
+    },
+    onOpen: (callback) => {
+      const listener = (
+        _event: unknown,
+        request: OnboardingLxOpenRequest,
+      ): void => callback(request);
+      ipcRenderer.on(IPC.onboardingLxOpenEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.onboardingLxOpenEvent, listener);
+      };
+    },
+    open: (options) => ipcRenderer.invoke(IPC.onboardingLxOpen, options),
+    refreshRadar: () => ipcRenderer.invoke(IPC.onboardingLxRefreshRadar),
+    setQuickPanelShortcut: (accelerator) =>
+      ipcRenderer.invoke(IPC.onboardingLxSetQuickPanelShortcut, accelerator),
+    tryQuickPanel: () => ipcRenderer.invoke(IPC.onboardingLxTryQuickPanel),
+    setOpenAtLogin: (on) =>
+      ipcRenderer.invoke(IPC.onboardingLxSetOpenAtLogin, on),
+    setHudIsland: (on) => ipcRenderer.invoke(IPC.onboardingLxSetHudIsland, on),
+    pickReadOnlyFolder: () =>
+      ipcRenderer.invoke(IPC.onboardingLxPickReadOnlyFolder),
+    updateState: (patch) =>
+      ipcRenderer.invoke(IPC.onboardingLxUpdateState, patch),
+    cancelBackgroundDownload: () =>
+      ipcRenderer.invoke(IPC.onboardingLxCancelBackgroundDownload),
+    startQuickPhonePairing: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStart),
+    stopQuickPhonePairing: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStop),
+    getQuickPhonePairingState: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneState),
+  },
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);
