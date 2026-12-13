@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -96,6 +96,7 @@ import { buildV2HealthProbes } from "./v2-runtime-helpers.js";
 import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
 import { storageHosts } from "./vault-mirror-storage.js";
+import * as localVaultsWiring from "./local-vaults-wiring.js";
 import {
   LocalServerModule,
   signInWithLocalIdentity,
@@ -179,9 +180,7 @@ if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
   app.quit();
 } else {
   const lifecycle = new AppLifecycle({ quit: () => app.quit() });
-  app.on("second-instance", (_event, argv) => {
-    lifecycle.handleSecondInstance(argv);
-  });
+  localVaultsWiring.initEarlyDeepLinks(app, lifecycle, process.argv);
   app.on("activate", () => {
     lifecycle.handleActivate();
   });
@@ -1123,6 +1122,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       getTranslator: () => translator(config.get().language ?? "en"),
       onStopHostDriver: () => void daemon.stopHostDriver(),
     });
+  const localVaultsHost = localVaultsWiring.createDesktopLocalVaultsHost({
+    electron: { app, dialog, shell },
+    daemonDirectory,
+    daemonExecutable: activeDaemonExecutable,
+    resolveEnv: () => inspectEnv(loginShell),
+    config,
+    userData,
+    home,
+    lifecycle,
+    log,
+  });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1249,28 +1259,16 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         fetch: observeDesktop(bundleUpdateFetch, "update"),
         log,
       }),
-      aboutHost: {
-        userDataDir: userData,
-        logsDir: path.join(userData, "logs"),
-        updatesDir: path.join(userData, "updates"),
-        localHomeDir: () => localServer.home,
+      aboutHost: localVaultsWiring.createDesktopAboutHost({
+        userData,
         isPackaged: app.isPackaged,
-        revealPath: async (targetPath) => {
-          mkdirSync(targetPath, { recursive: true });
-          if (process.platform === "linux") {
-            await openWithXdg(targetPath);
-            return;
-          }
-          const err = await shell.openPath(targetPath);
-          if (err) throw new Error(err);
-        },
-        openExternal: (url) =>
-          process.platform === "linux"
-            ? openWithXdg(url)
-            : shell.openExternal(url),
+        localHomeDir: () => localServer.home,
+        openWithXdg,
+        shell,
         restartApp: async () =>
           lifecycle.requestRestart({ detachDaemon: false }),
-      },
+      }),
+      localVaultsHost,
       imessage: imessage !== undefined,
     }),
   ];
@@ -1414,6 +1412,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   try {
     await host.start();
     if (lifecycle.shouldAbortStart()) return;
+    localVaultsHost.markDaemonReady?.();
     // Uptime since process start, to see where launch time goes.
     log.info("desktop.started", {
       version: VERSION,

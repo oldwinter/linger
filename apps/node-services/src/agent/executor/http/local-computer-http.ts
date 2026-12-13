@@ -1477,6 +1477,11 @@ const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
   "local_benchmark_cancel",
   "local_models_hub_search",
   "local_perf_rollup",
+  "local_vault_list",
+  "local_vault_status",
+  "local_vault_reindex",
+  "local_vault_search",
+  "local_vault_update_access",
 ]);
 
 function isLocalAiControlAction(

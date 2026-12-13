@@ -8,6 +8,7 @@ import {
   type DeferredBackgroundUpgradeState,
   type DesktopAirgapState,
   type DesktopCoreModulesState,
+  type DesktopDeepLinkEvent,
   type DesktopDriverInstallState,
   type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
@@ -383,6 +384,33 @@ const api: LingerDesktopApi = {
     getSettings: () => ipcRenderer.invoke(IPC.companionGetSettings),
     updateSettings: (patch) =>
       ipcRenderer.invoke(IPC.companionUpdateSettings, patch),
+  },
+  localVaults: {
+    list: () => ipcRenderer.invoke(IPC.localVaultsList),
+    pickAndMount: (options) =>
+      ipcRenderer.invoke(IPC.localVaultsPickAndMount, options),
+    unmount: (vaultId) => ipcRenderer.invoke(IPC.localVaultsUnmount, vaultId),
+    updateAccess: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsUpdateAccess, request),
+    reindex: (request) => ipcRenderer.invoke(IPC.localVaultsReindex, request),
+    search: (request) => ipcRenderer.invoke(IPC.localVaultsSearch, request),
+    openInObsidian: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsOpenInObsidian, request),
+    revealFile: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsRevealFile, request),
+    getCliStatus: () => ipcRenderer.invoke(IPC.localVaultsCliStatus),
+    installCli: () => ipcRenderer.invoke(IPC.localVaultsCliInstall),
+  },
+  deepLink: {
+    consumePending: () => ipcRenderer.invoke(IPC.deepLinkConsumePending),
+    onEvent: (callback) => {
+      const listener = (_event: unknown, payload: DesktopDeepLinkEvent): void =>
+        callback(payload);
+      ipcRenderer.on(IPC.deepLinkEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.deepLinkEvent, listener);
+      };
+    },
   },
   pinnedCards: {
     list: () => ipcRenderer.invoke(IPC.pinnedCardsList),

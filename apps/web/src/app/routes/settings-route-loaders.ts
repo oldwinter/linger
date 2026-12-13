@@ -22,6 +22,7 @@ export type SettingsRouteKey =
   | "privacy-router"
   | "enterprise"
   | "modules"
+  | "knowledge-vaults"
   | "labs"
   | "about";
 
@@ -142,6 +143,12 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/core-modules/core-modules-settings-page")
         ).CoreModulesSettingsPage,
+      };
+    case "knowledge-vaults":
+      return {
+        Component: (
+          await import("@/features/local-vaults/local-vaults-settings-page")
+        ).LocalVaultsSettingsPage,
       };
     case "labs":
       return {

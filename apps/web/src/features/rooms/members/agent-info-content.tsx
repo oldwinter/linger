@@ -74,6 +74,14 @@ const AgentSkillsManager = lazy(() =>
   })),
 );
 
+const HelperLocalVaultsSection = lazy(() =>
+  import("@/features/local-vaults/helper-local-vaults-section").then(
+    (module) => ({
+      default: module.HelperLocalVaultsSection,
+    }),
+  ),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["tasks", agentInfoMessages.tabTasks],
@@ -356,6 +364,14 @@ export function AgentInfoContent({
           </section>
         ) : null}
         {detailsActions}
+        <Suspense fallback={null}>
+          <HelperLocalVaultsSection
+            agentActorId={actor.id}
+            agentHandle={actor.handle}
+            canEdit={canEditIdentity}
+            tenantId={tenantId}
+          />
+        </Suspense>
       </div>
       {tab === "tasks" ? (
         <div

@@ -390,7 +390,12 @@ export type LocalAiControlAction =
   | "local_benchmark_status"
   | "local_benchmark_cancel"
   | "local_models_hub_search"
-  | "local_perf_rollup";
+  | "local_perf_rollup"
+  | "local_vault_list"
+  | "local_vault_status"
+  | "local_vault_reindex"
+  | "local_vault_search"
+  | "local_vault_update_access";
 /**
  * Runs a Computer-Owner-authorized read-only Antigravity status inspection on the host Computer without transmitting raw OAuth credentials.
  */
@@ -2395,6 +2400,10 @@ export interface LocalRunResources {
    * @maxItems 128
    */
   mcp_servers: LocalMcpRelayDescriptor[];
+  /**
+   * @maxItems 32
+   */
+  local_vault_ids?: string[];
 }
 /**
  * Stops one model_invoke the Daemon is running. Its executed model_invoke follows as usual, canceled unless the call finished first; a cancel for a call that is not running does nothing. The Agent Service sends it only to a Computer release that decodes it.

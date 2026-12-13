@@ -288,3 +288,11 @@ export function parseWorldRadioRecallPayload(
     ...(parsed.roomId !== undefined ? { roomId: parsed.roomId } : {}),
   };
 }
+
+export const WORLD_RADIO_IPC = {
+  worldRadioGetBridge: "world-radio.get-bridge",
+  worldRadioSyncState: "world-radio.sync-state",
+  worldRadioCommandEvent: "world-radio.command.event",
+  worldRadioPowerEvent: "world-radio.power.event",
+  worldRadioNotifyRecall: "world-radio.notify-recall",
+} as const;

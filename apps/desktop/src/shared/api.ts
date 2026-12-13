@@ -13,10 +13,15 @@ import type {
   DesktopDriverInstallState,
 } from "@linger/service-kit/nvidia-driver";
 import type {
+  DesktopDeepLinkApi,
+  DesktopLocalVaultsApi,
+} from "./local-vaults-api.js";
+import type {
   MobileCompanionCommand,
   MobileCompanionState,
 } from "./mobile-companion.js";
 import type { DesktopOptionalPacksApi } from "./optional-packs-api.js";
+export type * from "./local-vaults-api.js";
 export type {
   DesktopOptionalPacksApi,
   InstallAuditComponent,
@@ -72,7 +77,7 @@ export type {
   DesktopPinnedCardsApi,
   PinnedCardSizePreset,
 };
-import type { WorldRadioDesktopApi } from "./world-radio.js";
+import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
 export type * from "./world-radio.js";
 
 export type DesktopThemePreference = "system" | "light" | "dark";
@@ -1052,6 +1057,12 @@ export interface LingerDesktopApi {
   // LingerX Companion vault keystore (Electron safeStorage), 24-word Recovery
   // Kit export, and local sync preferences. Older desktop builds lack it.
   readonly companion?: DesktopCompanionApi;
+  // Native Obsidian Vault & Markdown folder mounting, instant local search,
+  // verified Obsidian/Finder open, and local `linger` CLI PATH integration.
+  readonly localVaults?: DesktopLocalVaultsApi;
+  // Dual-scheme (`linger://` + `lingerx://`) deep-link intake with cold/warm
+  // buffering and strict anti-injection sanitization.
+  readonly deepLink?: DesktopDeepLinkApi;
   // macOS only.
   readonly imessage?: {
     // Checks again before answering.
@@ -1062,7 +1073,6 @@ export interface LingerDesktopApi {
   };
   // LingerX onboarding-lx
   readonly onboardingLx?: DesktopOnboardingLxApi;
-  // Labs World Radio loopback daemon bridge, state sync, commands & power events.
   readonly worldRadio?: WorldRadioDesktopApi;
 }
 
@@ -1465,11 +1475,7 @@ export const IPC = {
   companionSaveRecoveryKit: "companion.save-recovery-kit",
   companionGetSettings: "companion.get-settings",
   companionUpdateSettings: "companion.update-settings",
-  worldRadioGetBridge: "world-radio.get-bridge",
-  worldRadioSyncState: "world-radio.sync-state",
-  worldRadioCommandEvent: "world-radio.command.event",
-  worldRadioPowerEvent: "world-radio.power.event",
-  worldRadioNotifyRecall: "world-radio.notify-recall",
+  ...WORLD_RADIO_IPC,
   airgapState: "desktop.airgap.state",
   airgapSet: "desktop.airgap.set",
   airgapStateEvent: "desktop.airgap.state.event",
@@ -1477,4 +1483,16 @@ export const IPC = {
   coreModulesSet: "desktop.core-modules.set",
   coreModulesReset: "desktop.core-modules.reset",
   coreModulesStateEvent: "desktop.core-modules.state.event",
+  localVaultsList: "local-vaults.list",
+  localVaultsPickAndMount: "local-vaults.pick-and-mount",
+  localVaultsUnmount: "local-vaults.unmount",
+  localVaultsUpdateAccess: "local-vaults.update-access",
+  localVaultsReindex: "local-vaults.reindex",
+  localVaultsSearch: "local-vaults.search",
+  localVaultsOpenInObsidian: "local-vaults.open-in-obsidian",
+  localVaultsRevealFile: "local-vaults.reveal-file",
+  localVaultsCliStatus: "local-vaults.cli-status",
+  localVaultsCliInstall: "local-vaults.cli-install",
+  deepLinkConsumePending: "deep-link.consume-pending",
+  deepLinkEvent: "deep-link.event",
 } as const;

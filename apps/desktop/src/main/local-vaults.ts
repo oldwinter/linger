@@ -1,0 +1,558 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { realpath } from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+import type {
+  DesktopCliStatus,
+  DesktopLocalVaultAccessMode,
+  DesktopLocalVaultActionResult,
+  DesktopLocalVaultPickMountOptions,
+  DesktopLocalVaultReindexItem,
+  DesktopLocalVaultSearchResult,
+  DesktopLocalVaultStatus,
+} from "../shared/api.js";
+import type { VaultFileResolution } from "./deep-link.js";
+import { sanitizeXdgEnv } from "./open-url.js";
+import { validateWorkspaceGrantPath } from "./workspace-grants.js";
+
+const UNIX_CONTROL_SOCKET_MAX_BYTES = 100;
+const CONTROL_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const VAULT_ID_RE = /^lvlt_[A-Za-z0-9_-]{8,64}$/;
+
+export interface DaemonControlHttpResult {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+export type DaemonControlRequester = (
+  method: "GET" | "POST",
+  requestPath: string,
+  payload?: unknown,
+) => Promise<DaemonControlHttpResult>;
+
+/**
+ * Computes the Local Computer Daemon control socket / Windows named pipe path
+ * matching `apps/computer/local-daemon/internal/linger/control/listener_*.go`.
+ */
+export function resolveDaemonControlSocketPath(
+  stateDirectory: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const absolute = path.resolve(stateDirectory);
+  if (platform === "win32") {
+    const ownerFile = path.join(absolute, "daemon.lock", "owner.json");
+    const raw = readFileSync(ownerFile, "utf8");
+    const parsed = JSON.parse(raw) as { nonce?: unknown };
+    if (typeof parsed.nonce !== "string" || !parsed.nonce) {
+      throw new Error("Local Daemon control pipe identity is unavailable");
+    }
+    const normalized = absolute.replaceAll("\\", "/").toLowerCase();
+    const digest = createHash("sha256")
+      .update(`${normalized}\x00${parsed.nonce}`)
+      .digest("hex");
+    return `\\\\.\\pipe\\linger-computer-${digest}`;
+  }
+  const colocated = path.join(absolute, "control.sock");
+  if (Buffer.byteLength(colocated) <= UNIX_CONTROL_SOCKET_MAX_BYTES) {
+    return colocated;
+  }
+  const uid = process.getuid?.() ?? 0;
+  const digest = createHash("sha256").update(absolute).digest("hex");
+  return path.join("/tmp", `sx-c-${String(uid)}-${digest}`, "control.sock");
+}
+
+export function createDaemonControlRequester(
+  resolveStateDirectory: () => string,
+  platform: NodeJS.Platform = process.platform,
+): DaemonControlRequester {
+  return async (method, requestPath, payload) => {
+    const stateDir = resolveStateDirectory();
+    const socketPath = resolveDaemonControlSocketPath(stateDir, platform);
+    const bodyText = payload !== undefined ? JSON.stringify(payload) : "";
+    return await new Promise<DaemonControlHttpResult>((resolve, reject) => {
+      const req = http.request(
+        {
+          socketPath,
+          path: requestPath,
+          method,
+          headers:
+            bodyText.length > 0
+              ? {
+                  "Content-Type": "application/json",
+                  "Content-Length": Buffer.byteLength(bodyText),
+                }
+              : {},
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on("data", (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > MAX_RESPONSE_BYTES) {
+              req.destroy(new Error("Daemon control response exceeded limit"));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            let decoded: unknown = null;
+            if (raw.trim().length > 0) {
+              try {
+                decoded = JSON.parse(raw);
+              } catch {
+                decoded = { raw };
+              }
+            }
+            resolve({ status: res.statusCode ?? 500, body: decoded });
+          });
+        },
+      );
+      req.setTimeout(CONTROL_TIMEOUT_MS, () => {
+        req.destroy(new Error("Timed out talking to Local Computer Daemon"));
+      });
+      req.on("error", reject);
+      if (bodyText.length > 0) {
+        req.write(bodyText);
+      }
+      req.end();
+    });
+  };
+}
+
+function extractDaemonError(res: DaemonControlHttpResult): {
+  code: string;
+  message: string;
+} {
+  const doc = res.body as {
+    error?: { code?: unknown; message?: unknown };
+    code?: unknown;
+    message?: unknown;
+  } | null;
+  const code =
+    (typeof doc?.error?.code === "string" && doc.error.code) ||
+    (typeof doc?.code === "string" && doc.code) ||
+    "DAEMON_ERROR";
+  const message =
+    (typeof doc?.error?.message === "string" && doc.error.message) ||
+    (typeof doc?.message === "string" && doc.message) ||
+    `Local Daemon returned HTTP ${String(res.status)}`;
+  return { code, message };
+}
+
+/**
+ * Constructs a strict `obsidian://open` URI exclusively from host-verified
+ * vault metadata and relative note path. Never accepts raw `obsidian://` input
+ * from the renderer and never relaxes `sanitizeExternalUrl`.
+ */
+export function buildSafeObsidianOpenUri(params: {
+  readonly vaultName: string;
+  readonly relativePath: string;
+  readonly heading?: string;
+}): string {
+  const vaultName = params.vaultName.trim();
+  const relPath = params.relativePath.replaceAll("\\", "/").replace(/^\/+/, "");
+  if (!vaultName || !relPath || relPath.includes("..")) {
+    throw new Error("Invalid Obsidian target");
+  }
+  const heading = params.heading?.trim();
+  const fileTarget = heading ? `${relPath}#${heading}` : relPath;
+  return `obsidian://open?vault=${encodeURIComponent(vaultName)}&file=${encodeURIComponent(fileTarget)}`;
+}
+
+export interface LocalVaultsBridgeOptions {
+  readonly requestDaemon: DaemonControlRequester;
+  readonly pickDirectory: () => Promise<string | undefined>;
+  readonly openObsidianUri: (uri: string) => Promise<void>;
+  readonly showItemInFolder: (filePath: string) => void;
+  readonly resolveDaemonExecutable: () => string | Promise<string>;
+  readonly resolveTenantId?: () => string | undefined;
+  readonly resolveOwnerActorId?: () => string | undefined;
+  readonly resolveEnv?: () => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
+  readonly homeDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly protectedPaths?: readonly string[];
+}
+
+export class LocalVaultsBridge {
+  readonly #options: LocalVaultsBridgeOptions;
+
+  constructor(options: LocalVaultsBridgeOptions) {
+    this.#options = options;
+  }
+
+  async list(): Promise<readonly DesktopLocalVaultStatus[]> {
+    const res = await this.#options.requestDaemon("GET", "/vaults");
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(extractDaemonError(res).message);
+    }
+    const items = (res.body as { items?: DesktopLocalVaultStatus[] } | null)
+      ?.items;
+    return Array.isArray(items) ? items : [];
+  }
+
+  async pickAndMount(
+    options: DesktopLocalVaultPickMountOptions = {},
+  ): Promise<DesktopLocalVaultStatus | null> {
+    const picked = await this.#options.pickDirectory();
+    if (!picked) return null;
+    const platform = this.#options.platform ?? process.platform;
+    const realDir = await realpath(picked);
+    const rawHome = this.#options.homeDir ?? os.homedir();
+    const realHome = await realpath(rawHome).catch(() => rawHome);
+    validateWorkspaceGrantPath(realDir, {
+      platform,
+      homeDir: realHome,
+      env: this.#options.env ?? process.env,
+      ...(this.#options.protectedPaths
+        ? { protectedPaths: this.#options.protectedPaths }
+        : {}),
+    });
+    const tenantId = this.#options.resolveTenantId?.();
+    const ownerActorId = this.#options.resolveOwnerActorId?.();
+    const res = await this.#options.requestDaemon("POST", "/vaults/mount", {
+      root_path: realDir,
+      ...(options.label?.trim() ? { label: options.label.trim() } : {}),
+      access_mode: options.accessMode ?? "read_only",
+      ...(options.writableSubpath?.trim()
+        ? { writable_subpath: options.writableSubpath.trim() }
+        : {}),
+      ...(tenantId ? { tenant_id: tenantId } : {}),
+      ...(ownerActorId ? { owner_actor_id: ownerActorId } : {}),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(extractDaemonError(res).message);
+    }
+    return res.body as DesktopLocalVaultStatus;
+  }
+
+  async unmount(vaultId: string): Promise<DesktopLocalVaultActionResult> {
+    if (!VAULT_ID_RE.test(vaultId)) {
+      return {
+        ok: false,
+        code: "INVALID_VAULT_ID",
+        message: "Invalid vault ID.",
+      };
+    }
+    const res = await this.#options.requestDaemon("POST", "/vaults/unmount", {
+      vault: vaultId,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      const err = extractDaemonError(res);
+      return { ok: false, code: err.code, message: err.message };
+    }
+    return { ok: true };
+  }
+
+  async updateAccess(request: {
+    readonly vaultId: string;
+    readonly accessMode: DesktopLocalVaultAccessMode;
+    readonly writableSubpath?: string;
+    readonly label?: string;
+  }): Promise<DesktopLocalVaultStatus> {
+    if (!VAULT_ID_RE.test(request.vaultId)) {
+      throw new Error("Invalid vault ID.");
+    }
+    const res = await this.#options.requestDaemon("POST", "/vaults/access", {
+      vault_id: request.vaultId,
+      access_mode: request.accessMode,
+      ...(request.writableSubpath !== undefined
+        ? { writable_subpath: request.writableSubpath }
+        : {}),
+      ...(request.label !== undefined ? { label: request.label } : {}),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(extractDaemonError(res).message);
+    }
+    return res.body as DesktopLocalVaultStatus;
+  }
+
+  async reindex(request?: {
+    readonly vaultId?: string;
+    readonly full?: boolean;
+  }): Promise<readonly DesktopLocalVaultReindexItem[]> {
+    const res = await this.#options.requestDaemon("POST", "/vaults/reindex", {
+      ...(request?.vaultId ? { vault: request.vaultId } : {}),
+      full: Boolean(request?.full),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(extractDaemonError(res).message);
+    }
+    const results = (
+      res.body as { results?: DesktopLocalVaultReindexItem[] } | null
+    )?.results;
+    return Array.isArray(results) ? results : [];
+  }
+
+  async search(request: {
+    readonly query: string;
+    readonly vaultId?: string;
+    readonly tags?: readonly string[];
+    readonly pathPrefix?: string;
+    readonly limit?: number;
+  }): Promise<DesktopLocalVaultSearchResult> {
+    const res = await this.#options.requestDaemon("POST", "/vaults/search", {
+      query: request.query,
+      ...(request.vaultId ? { vault: request.vaultId } : {}),
+      ...(request.tags && request.tags.length > 0
+        ? { tags: request.tags }
+        : {}),
+      ...(request.pathPrefix ? { path_prefix: request.pathPrefix } : {}),
+      ...(request.limit ? { limit: request.limit } : {}),
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(extractDaemonError(res).message);
+    }
+    return res.body as DesktopLocalVaultSearchResult;
+  }
+
+  async resolveFile(
+    vaultRef: string,
+    relativePath: string,
+  ): Promise<VaultFileResolution | null> {
+    const res = await this.#options.requestDaemon(
+      "POST",
+      "/vaults/resolve-file",
+      {
+        vault: vaultRef,
+        relative_path: relativePath,
+      },
+    );
+    if (res.status < 200 || res.status >= 300) {
+      return null;
+    }
+    const resolved = res.body as Partial<VaultFileResolution> | null;
+    if (
+      !resolved ||
+      typeof resolved.vault_id !== "string" ||
+      typeof resolved.vault_name !== "string" ||
+      typeof resolved.rel_path !== "string" ||
+      typeof resolved.real_path !== "string"
+    ) {
+      return null;
+    }
+    return {
+      vault_id: resolved.vault_id,
+      vault_name: resolved.vault_name,
+      is_obsidian_vault: Boolean(resolved.is_obsidian_vault),
+      rel_path: resolved.rel_path,
+      real_path: resolved.real_path,
+    };
+  }
+
+  async openInObsidian(request: {
+    readonly vaultId: string;
+    readonly relativePath: string;
+    readonly heading?: string;
+  }): Promise<DesktopLocalVaultActionResult> {
+    if (!VAULT_ID_RE.test(request.vaultId)) {
+      return {
+        ok: false,
+        code: "INVALID_VAULT_ID",
+        message: "Vault identifier is invalid.",
+      };
+    }
+    const resolved = await this.resolveFile(
+      request.vaultId,
+      request.relativePath,
+    );
+    if (!resolved) {
+      return {
+        ok: false,
+        code: "VAULT_FILE_NOT_FOUND",
+        message: "Could not verify file inside the mounted vault.",
+      };
+    }
+    if (!resolved.is_obsidian_vault) {
+      // Fallback safely to OS file manager for non-Obsidian Markdown folders.
+      this.#options.showItemInFolder(resolved.real_path);
+      return { ok: true };
+    }
+    const uri = buildSafeObsidianOpenUri({
+      vaultName: resolved.vault_name,
+      relativePath: resolved.rel_path,
+      ...(request.heading ? { heading: request.heading } : {}),
+    });
+    await this.#options.openObsidianUri(uri);
+    return { ok: true };
+  }
+
+  async revealFile(request: {
+    readonly vaultId: string;
+    readonly relativePath: string;
+  }): Promise<DesktopLocalVaultActionResult> {
+    if (!VAULT_ID_RE.test(request.vaultId)) {
+      return {
+        ok: false,
+        code: "INVALID_VAULT_ID",
+        message: "Vault identifier is invalid.",
+      };
+    }
+    const resolved = await this.resolveFile(
+      request.vaultId,
+      request.relativePath,
+    );
+    if (!resolved) {
+      return {
+        ok: false,
+        code: "VAULT_FILE_NOT_FOUND",
+        message: "Could not verify file inside the mounted vault.",
+      };
+    }
+    this.#options.showItemInFolder(resolved.real_path);
+    return { ok: true };
+  }
+
+  async getCliStatus(): Promise<DesktopCliStatus> {
+    const platform = this.#options.platform ?? process.platform;
+    const home = this.#options.homeDir ?? os.homedir();
+    const env = this.#options.resolveEnv
+      ? await this.#options.resolveEnv()
+      : (this.#options.env ?? process.env);
+    const daemonPath = await this.#options.resolveDaemonExecutable();
+
+    const targetDir =
+      platform === "win32"
+        ? path.win32.join(
+            env.LOCALAPPDATA ?? path.win32.join(home, "AppData", "Local"),
+            "Programs",
+            "LingerX",
+            "bin",
+          )
+        : path.join(home, ".local", "bin");
+    const ext = platform === "win32" ? ".cmd" : "";
+    const lingerPath = path.join(targetDir, `linger${ext}`);
+    const lingerxPath = path.join(targetDir, `lingerx${ext}`);
+
+    const pathEntries = (env.PATH ?? "")
+      .split(platform === "win32" ? ";" : ":")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    const onPath = pathEntries.some((entry) =>
+      platform === "win32"
+        ? entry.toLowerCase() === targetDir.toLowerCase()
+        : path.resolve(entry) === path.resolve(targetDir),
+    );
+
+    const installed =
+      existsSync(lingerPath) &&
+      (platform === "win32" ||
+        (() => {
+          try {
+            const stat = lstatSync(lingerPath);
+            return stat.isSymbolicLink()
+              ? readlinkSync(lingerPath) === daemonPath
+              : stat.isFile();
+          } catch {
+            return false;
+          }
+        })());
+
+    const shellSnippet =
+      platform === "win32"
+        ? `setx PATH "%PATH%;${targetDir}"`
+        : `export PATH="${targetDir}:$PATH"`;
+
+    return {
+      supported: existsSync(daemonPath),
+      installed,
+      targetDir,
+      lingerPath,
+      lingerxPath,
+      daemonPath,
+      onPath,
+      shellSnippet,
+    };
+  }
+
+  async installCli(): Promise<
+    DesktopCliStatus & DesktopLocalVaultActionResult
+  > {
+    const status = await this.getCliStatus();
+    if (!status.supported) {
+      return {
+        ...status,
+        ok: false,
+        code: "DAEMON_BINARY_MISSING",
+        message: "Local Computer Daemon binary was not found.",
+      };
+    }
+    const platform = this.#options.platform ?? process.platform;
+    try {
+      mkdirSync(status.targetDir, { recursive: true });
+      for (const linkPath of [status.lingerPath, status.lingerxPath]) {
+        // Use lstatSync rather than existsSync so dangling symlinks left behind
+        // by upgrades or moved bundles are removed cleanly instead of throwing EEXIST.
+        try {
+          lstatSync(linkPath);
+          unlinkSync(linkPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw error;
+          }
+        }
+        if (platform === "win32") {
+          const shim = `@echo off\r\n"${status.daemonPath}" cli %*\r\n`;
+          writeFileSync(linkPath, shim, "utf8");
+        } else {
+          try {
+            symlinkSync(status.daemonPath, linkPath);
+          } catch {
+            // Fallback executable wrapper if symlinks are disallowed.
+            const wrapper = `#!/bin/sh\nexec "${status.daemonPath.replaceAll('"', '\\"')}" cli "$@"\n`;
+            writeFileSync(linkPath, wrapper, { mode: 0o755 });
+            chmodSync(linkPath, 0o755);
+          }
+        }
+      }
+      return {
+        ...(await this.getCliStatus()),
+        ok: true,
+      };
+    } catch (error) {
+      return {
+        ...status,
+        ok: false,
+        code: "CLI_INSTALL_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+}
+
+/**
+ * Safely opens an already-validated `obsidian://open?...` URI on Linux via
+ * `xdg-open` with sanitized env (on macOS/Windows callers use `shell.openExternal`).
+ */
+export async function openObsidianUriOnLinux(uri: string): Promise<void> {
+  if (!uri.startsWith("obsidian://open?")) {
+    throw new Error("Refusing non-Obsidian URI");
+  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn("xdg-open", [uri], {
+      detached: true,
+      stdio: "ignore",
+      env: sanitizeXdgEnv(),
+      windowsHide: true,
+    });
+    child.once("error", reject);
+    child.unref();
+    resolve();
+  });
+}

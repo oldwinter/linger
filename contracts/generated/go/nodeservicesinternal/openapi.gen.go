@@ -1039,26 +1039,31 @@ func (e InternalErrorCode) Valid() bool {
 
 // Defines values for LocalAiControlRequestAction.
 const (
-	AirlockStatus        LocalAiControlRequestAction = "airlock_status"
-	LocalBenchmarkCancel LocalAiControlRequestAction = "local_benchmark_cancel"
-	LocalBenchmarkStart  LocalAiControlRequestAction = "local_benchmark_start"
-	LocalBenchmarkStatus LocalAiControlRequestAction = "local_benchmark_status"
-	LocalGatewayModels   LocalAiControlRequestAction = "local_gateway_models"
-	LocalGatewayRestore  LocalAiControlRequestAction = "local_gateway_restore"
-	LocalGatewayStatus   LocalAiControlRequestAction = "local_gateway_status"
-	LocalGatewayTakeover LocalAiControlRequestAction = "local_gateway_takeover"
-	LocalMediaManage     LocalAiControlRequestAction = "local_media_manage"
-	LocalMediaModels     LocalAiControlRequestAction = "local_media_models"
-	LocalMediaStatus     LocalAiControlRequestAction = "local_media_status"
-	LocalModelsHubSearch LocalAiControlRequestAction = "local_models_hub_search"
-	LocalPerfRollup      LocalAiControlRequestAction = "local_perf_rollup"
-	MeshStatus           LocalAiControlRequestAction = "mesh_status"
-	PrivacyCompare       LocalAiControlRequestAction = "privacy_compare"
-	PurgeVault           LocalAiControlRequestAction = "purge_vault"
-	SetGameMode          LocalAiControlRequestAction = "set_game_mode"
-	SubmitDecision       LocalAiControlRequestAction = "submit_decision"
-	UpdateGlossary       LocalAiControlRequestAction = "update_glossary"
-	UpdatePolicy         LocalAiControlRequestAction = "update_policy"
+	AirlockStatus          LocalAiControlRequestAction = "airlock_status"
+	LocalBenchmarkCancel   LocalAiControlRequestAction = "local_benchmark_cancel"
+	LocalBenchmarkStart    LocalAiControlRequestAction = "local_benchmark_start"
+	LocalBenchmarkStatus   LocalAiControlRequestAction = "local_benchmark_status"
+	LocalGatewayModels     LocalAiControlRequestAction = "local_gateway_models"
+	LocalGatewayRestore    LocalAiControlRequestAction = "local_gateway_restore"
+	LocalGatewayStatus     LocalAiControlRequestAction = "local_gateway_status"
+	LocalGatewayTakeover   LocalAiControlRequestAction = "local_gateway_takeover"
+	LocalMediaManage       LocalAiControlRequestAction = "local_media_manage"
+	LocalMediaModels       LocalAiControlRequestAction = "local_media_models"
+	LocalMediaStatus       LocalAiControlRequestAction = "local_media_status"
+	LocalModelsHubSearch   LocalAiControlRequestAction = "local_models_hub_search"
+	LocalPerfRollup        LocalAiControlRequestAction = "local_perf_rollup"
+	LocalVaultList         LocalAiControlRequestAction = "local_vault_list"
+	LocalVaultReindex      LocalAiControlRequestAction = "local_vault_reindex"
+	LocalVaultSearch       LocalAiControlRequestAction = "local_vault_search"
+	LocalVaultStatus       LocalAiControlRequestAction = "local_vault_status"
+	LocalVaultUpdateAccess LocalAiControlRequestAction = "local_vault_update_access"
+	MeshStatus             LocalAiControlRequestAction = "mesh_status"
+	PrivacyCompare         LocalAiControlRequestAction = "privacy_compare"
+	PurgeVault             LocalAiControlRequestAction = "purge_vault"
+	SetGameMode            LocalAiControlRequestAction = "set_game_mode"
+	SubmitDecision         LocalAiControlRequestAction = "submit_decision"
+	UpdateGlossary         LocalAiControlRequestAction = "update_glossary"
+	UpdatePolicy           LocalAiControlRequestAction = "update_policy"
 )
 
 // Valid indicates whether the value is a known member of the LocalAiControlRequestAction enum.
@@ -1089,6 +1094,16 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalModelsHubSearch:
 		return true
 	case LocalPerfRollup:
+		return true
+	case LocalVaultList:
+		return true
+	case LocalVaultReindex:
+		return true
+	case LocalVaultSearch:
+		return true
+	case LocalVaultStatus:
+		return true
+	case LocalVaultUpdateAccess:
 		return true
 	case MeshStatus:
 		return true
