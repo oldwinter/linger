@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
@@ -236,6 +237,38 @@ func (a *App) setLocalAirgapStatus(c *gin.Context) {
 	if input.Source != nil && strings.TrimSpace(string(*input.Source)) != "" {
 		source = strings.TrimSpace(string(*input.Source))
 	}
+	if !input.Enabled {
+		if locked, tenantID, p, hasPrincipal := a.enterpriseStrictAirgapPolicyLocked(c); locked {
+			if a.enterprise != nil && tenantID != "" {
+				var actor ent.AuditActor
+				if hasPrincipal {
+					actor = enterpriseActorFromPrincipal(c, p)
+				}
+				a.enterprise.RecordEventBestEffort(c.Request.Context(), ent.AppendAuditInput{
+					OrgID:      p.OrgID,
+					TenantID:   tenantID,
+					Category:   "policy",
+					Action:     "policy.violation_blocked",
+					Outcome:    "denied",
+					Severity:   "warning",
+					Actor:      actor,
+					TargetType: "enterprise_security_policy",
+					TargetID:   "airgap_zero_egress",
+					Metadata: map[string]any{
+						"field":             "airgap_zero_egress",
+						"reason_code":       "strict_airgap_locked",
+						"requested_enabled": false,
+						"source":            source,
+					},
+				})
+			}
+			a.writeEnterpriseError(c, "enforce strict airgap policy", &ent.PolicyViolationError{
+				Field:  "airgap_zero_egress",
+				Reason: "air-gapped mode is locked by organization strict_airgap security policy",
+			})
+			return
+		}
+	}
 	if _, err := airgap.SetEnabled(input.Enabled, source, a.cfg.AirgapHome != ""); err != nil {
 		a.writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not persist Air-Gapped Mode state")
 		return
@@ -278,4 +311,38 @@ func (a *App) setLocalRuntimeModules(c *gin.Context) {
 	c.JSON(http.StatusOK, api.LocalRuntimeModulesState{
 		DisabledIds: disabled,
 	})
+}
+
+func (a *App) enterpriseStrictAirgapPolicyLocked(c *gin.Context) (bool, string, principal, bool) {
+	if !a.cfg.Enterprise.Mode {
+		return false, "", principal{}, false
+	}
+	var p principal
+	var hasPrincipal bool
+	if raw, ok := c.Get(principalKey); ok {
+		if typed, typedOK := raw.(principal); typedOK {
+			p = typed
+			hasPrincipal = true
+		}
+	}
+	tenantID := strings.TrimSpace(p.Session.HumanTenantID)
+	if a.cfg.Enterprise.StrictAirgap {
+		return true, tenantID, p, hasPrincipal
+	}
+	if a.enterprise == nil || tenantID == "" {
+		return false, tenantID, p, hasPrincipal
+	}
+	pol, err := a.enterprise.GetSecurityPolicy(c.Request.Context(), tenantID)
+	if err != nil {
+		return false, tenantID, p, hasPrincipal
+	}
+	if pol.AirgapZeroEgress ||
+		slices.Contains(pol.LockedFields, "airgap_zero_egress") ||
+		slices.Contains(pol.LockedFields, "network_mode") {
+		return true, tenantID, p, hasPrincipal
+	}
+	if rawMode, ok := pol.CustomRules["network_mode"].(string); ok && strings.EqualFold(strings.TrimSpace(rawMode), "strict_airgap") {
+		return true, tenantID, p, hasPrincipal
+	}
+	return false, tenantID, p, hasPrincipal
 }

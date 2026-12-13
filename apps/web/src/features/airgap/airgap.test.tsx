@@ -168,4 +168,33 @@ describe("Air-Gapped Mode Web UI", () => {
       expect(networkActivityLabel(key)).not.toBe(networkMessages.unknown);
     }
   });
+
+  it("shows organization lock badge and disables Air-Gapped toggle when org strict_airgap policy is locked", async () => {
+    const setEnabled = vi.fn(async () => {});
+    renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
+      available: true,
+      enabled: true,
+      orgPolicyLocked: true,
+      blockedCount: 3,
+      enforcement: {
+        teamhub: "active",
+        nodeServices: "active",
+      },
+      setEnabled,
+    });
+
+    const trigger = screen.getByTestId("airgap-capsule-trigger");
+    expect(trigger).toHaveAttribute("data-airgap-org-locked", "true");
+
+    fireEvent.click(trigger);
+
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-enterprise-airgap-lock-badge="true"]'),
+    ).not.toBeNull();
+    const toggleBtn = screen.getByTestId("airgap-popover-toggle");
+    expect(toggleBtn).toBeDisabled();
+    fireEvent.click(toggleBtn);
+    expect(setEnabled).not.toHaveBeenCalled();
+  });
 });

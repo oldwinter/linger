@@ -50,4 +50,7 @@ export const airgapMessages = defineMessages("airgap", {
   cloudBlockedInspectNetwork: "View Network Activity",
   commandToggleOffDetail:
     "Currently hard-locked · turn off to resume normal network access",
+  orgPolicyLockedBadge: "Locked by organization",
+  orgPolicyLockedNotice:
+    "Strict airgap is locked by organization security policy. Members cannot disable Air-Gapped Mode.",
 });

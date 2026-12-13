@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/audit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
 )
 
@@ -275,7 +276,7 @@ func TestLicenseToolVerifyAuditValidAndSingleByteTamper(t *testing.T) {
 		if err := json.Unmarshal([]byte(stdout), &res); err != nil {
 			t.Fatal(err)
 		}
-		if !res.Valid || res.EventCount != 3 || res.HeadEventHash != report.HeadEventHash {
+		if !res.Valid || res.Status != license.AuditVerifyStatusValid || res.EventCount != 3 || res.HeadEventHash != report.HeadEventHash {
 			t.Fatalf("unexpected verify-audit result: %+v", res)
 		}
 	})
@@ -296,8 +297,92 @@ func TestLicenseToolVerifyAuditValidAndSingleByteTamper(t *testing.T) {
 		if err := json.Unmarshal([]byte(stdout), &res); err != nil {
 			t.Fatal(err)
 		}
-		if res.Valid || res.FailedSeq != 1 {
+		if res.Valid || res.Status != license.AuditVerifyStatusInvalid || res.FailedSeq != 1 {
 			t.Fatalf("expected invalid result failing at seq 1, got %+v", res)
+		}
+	})
+
+	t.Run("compliance report schema lingerx.audit_report.v1 valid and single byte tamper", func(t *testing.T) {
+		builder := audit.NewChainBuilder()
+		ev1, err := builder.Append(audit.EventInput{
+			TenantID:     "tenant_audit_demo",
+			EventID:      "ev_comp_1",
+			EventType:    audit.EventTypePolicyUpdated,
+			OccurredAt:   base,
+			ActorID:      "actor_owner",
+			ActorRole:    "owner",
+			Action:       "airgap.enable",
+			Outcome:      "success",
+			DomainClass:  audit.DomainClassNone,
+			AirgapLocked: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev2, err := builder.Append(audit.EventInput{
+			TenantID:     "tenant_audit_demo",
+			EventID:      "ev_comp_2",
+			EventType:    audit.EventTypeAirlockDecision,
+			OccurredAt:   base.Add(time.Minute),
+			ActorID:      "actor_member",
+			ActorRole:    "member",
+			Action:       "airlock.redacted",
+			Outcome:      "success",
+			DomainClass:  audit.DomainClassLoopback,
+			LocalTokens:  120,
+			AirgapLocked: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compReport := audit.BuildComplianceReport(audit.ReportMeta{
+			ReportID:         "cert_cli_1",
+			TenantID:         "tenant_audit_demo",
+			OrganizationName: "Acme Corp",
+			GeneratedAt:      base.Add(2 * time.Minute),
+			WindowStart:      base,
+			WindowEnd:        base.Add(time.Minute),
+			PolicyVersion:    "v1",
+		}, []audit.AuditEvent{ev1, ev2}, audit.EvaluateOptions{AirgapLockedBaseline: true})
+		compJSON, err := audit.ExportJSON(compReport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compPath := filepath.Join(tmp, "compliance-report.json")
+		if err := os.WriteFile(compPath, compJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr := runTestCLI(t, []string{
+			"verify-audit",
+			"--file", compPath,
+			"--expected-head-hash", compReport.IntegrityProof.HeadHash,
+		}, "", base)
+		if code != 0 {
+			t.Fatalf("verify-audit compliance exited %d: stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		var res license.AuditVerifyResult
+		if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+			t.Fatal(err)
+		}
+		if !res.Valid || res.Status != license.AuditVerifyStatusValid || res.EventCount != 2 || res.HeadEventHash != compReport.IntegrityProof.HeadHash {
+			t.Fatalf("unexpected compliance verify result: %+v", res)
+		}
+
+		tampered := strings.Replace(string(compJSON), `"airlock.redacted"`, `"airlock.redactee"`, 1)
+		if tampered == string(compJSON) {
+			t.Fatal("failed to tamper compliance JSON")
+		}
+		code, stdout, _ = runTestCLI(t, []string{"verify-audit", "--file", "-"}, tampered, base)
+		if code != 1 {
+			t.Fatalf("tampered compliance verify exited %d, want 1: %s", code, stdout)
+		}
+		var bad license.AuditVerifyResult
+		if err := json.Unmarshal([]byte(stdout), &bad); err != nil {
+			t.Fatal(err)
+		}
+		if bad.Valid || bad.Status != license.AuditVerifyStatusInvalid || bad.FailedSeq != 2 {
+			t.Fatalf("expected invalid result at seq 2, got %+v", bad)
 		}
 	})
 }

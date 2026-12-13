@@ -75,6 +75,7 @@ export function AirgapCapsule({
             : "border-border/80 bg-app-surface text-muted-foreground hover:bg-app-hover hover:text-foreground",
         )}
         data-airgap-active={airgap.enabled ? "true" : "false"}
+        data-airgap-org-locked={airgap.orgPolicyLocked ? "true" : "false"}
         data-testid="airgap-capsule-trigger"
         onClick={() => setOpen((prev) => !prev)}
         type="button"

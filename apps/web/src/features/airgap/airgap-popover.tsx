@@ -13,6 +13,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { useAirgap, type AirgapEnforcementStatus } from "./airgap-context";
+import { AirgapOrgLockBadge } from "./airgap-org-lock-badge";
 import { airgapMessages as m } from "./airgap.messages";
 
 const SUCCESS_TONE_CLASSES = cn(
@@ -50,6 +51,7 @@ export default function AirgapPopover({
   const t = useT();
   const navigate = useNavigate();
   const airgap = useAirgap();
+  const disableLockedByOrg = airgap.orgPolicyLocked && airgap.enabled;
 
   const statusLabel = (status: AirgapEnforcementStatus) =>
     status === "active"
@@ -79,15 +81,20 @@ export default function AirgapPopover({
             <Icon icon={airgap.enabled ? LockIcon : Shield01Icon} size={16} />
           </span>
           <div className="min-w-0">
-            <p className="text-sm font-semibold text-foreground">
-              {airgap.enabled
-                ? t(m.statusLockedTitle)
-                : t(m.statusUnlockedTitle)}
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p className="text-sm font-semibold text-foreground">
+                {airgap.enabled
+                  ? t(m.statusLockedTitle)
+                  : t(m.statusUnlockedTitle)}
+              </p>
+              {airgap.orgPolicyLocked ? <AirgapOrgLockBadge /> : null}
+            </div>
             <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
-              {airgap.enabled
-                ? t(m.statusLockedSubtitle)
-                : t(m.statusUnlockedSubtitle)}
+              {airgap.orgPolicyLocked
+                ? t(m.orgPolicyLockedNotice)
+                : airgap.enabled
+                  ? t(m.statusLockedSubtitle)
+                  : t(m.statusUnlockedSubtitle)}
             </p>
           </div>
         </div>
@@ -101,11 +108,12 @@ export default function AirgapPopover({
         </span>
         <Button
           data-testid="airgap-popover-toggle"
-          disabled={airgap.busy}
+          disabled={airgap.busy || disableLockedByOrg}
           onClick={() => void airgap.toggle("topbar")}
           size="compact"
           tone={airgap.enabled ? "secondary" : "primary"}
         >
+          {disableLockedByOrg ? <Icon icon={LockIcon} size={12} /> : null}
           {airgap.busy
             ? t(m.toggleBusy)
             : airgap.enabled
