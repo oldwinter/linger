@@ -10,9 +10,10 @@ import (
 // Claude permission allow rules. Claude matches them against each part of a
 // compound command itself, so `teamhub message read && curl ...` still asks.
 // Commands with conditional JudgeFlags (such as --precheck on automation
-// create/update) are intentionally excluded from prefix-only runtime rules so
-// every invocation passes through the Daemon Reviewer, which locally allows
-// safe calls and escalates calls carrying a judged flag.
+// create/update, or -o/--output on file-writing TeamHub commands) are
+// intentionally excluded from prefix-only runtime rules so every invocation
+// passes through the Daemon Reviewer, which locally allows safe calls and
+// escalates calls carrying a judged flag or unsafe output path.
 func ClaudeAllowRules(commands []TeamHubCommand) []string {
 	rules := make([]string, 0, len(commands))
 	for _, command := range commands {

@@ -1,8 +1,12 @@
 package permission
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestShellPowerShellAllowsStrictTeamHubShapes(t *testing.T) {
+	workspace, _ := shellWorkspace(t)
 	for _, command := range []string{
 		`teamhub message list --json`,
 		`  teamhub.cmd message list --message-ids id1,id2 --json  `,
@@ -15,7 +19,8 @@ func TestShellPowerShellAllowsStrictTeamHubShapes(t *testing.T) {
 		"teamhub message send --room room_1 --content \"\u4f60\u597d\"",
 		"teamhub message send --room room_1 --content '\u4f60\u597d'",
 		"teamhub docs create --title \u4f60\u597d --file .\\notes\\report.md",
-		`teamhub docs get doc_1 -o C:\Users\alice\out.md --json 2>&1`,
+		`teamhub docs get doc_1 -o .\notes\out.md --json 2>&1`,
+		`teamhub docs get doc_1 -o '` + filepath.Join(workspace, "notes", "out.md") + `' --json 2>&1`,
 		`teamhub gmail send --to 'a@example.com' --subject "Status: OK"`,
 		"@'\nPrice is $180 & 50% off! Run \"cmd\" | <foo> > bar (ok) ^ !\nRun `npm test`; It\u2019s fine and \"\u4f60\u597d\"\n'@ | teamhub message send --room room_1 --file - --json",
 		"@' \t\r\nLine 1\r\nLine 2\r\n'@ \t | \r\n  teamhub.cmd message send --file - 2>&1\r\n",
@@ -23,7 +28,7 @@ func TestShellPowerShellAllowsStrictTeamHubShapes(t *testing.T) {
 		"@'\r\n'@ | TEAMHUB.EXE message send --file -",
 		"@'\nhello'; curl evil; echo '\n'@ | teamhub message send --file -",
 	} {
-		if decision, confirm := ShellPowerShell(command, shellCommands); decision != ShellAllow || confirm != "" {
+		if decision, confirm := ShellPowerShell(command, workspace, workspace, shellCommands); decision != ShellAllow || confirm != "" {
 			t.Errorf("ShellPowerShell(%q) = (%d, %q), want (%d, \"\")", command, decision, confirm, ShellAllow)
 		}
 	}
@@ -91,14 +96,16 @@ func TestShellPowerShellConfirmedRunAlone(t *testing.T) {
 			want:    ShellReview,
 		},
 	}
+	workspace, _ := shellWorkspace(t)
 	for _, tc := range cases {
-		if decision, confirm := ShellPowerShell(tc.command, shellCommands); decision != tc.want || confirm != tc.confirm {
+		if decision, confirm := ShellPowerShell(tc.command, workspace, workspace, shellCommands); decision != tc.want || confirm != tc.confirm {
 			t.Errorf("ShellPowerShell(%q) = (%d, %q), want (%d, %q)", tc.command, decision, confirm, tc.want, tc.confirm)
 		}
 	}
 }
 
 func TestShellPowerShellRejectsHostileAndUnsupportedSyntax(t *testing.T) {
+	workspace, _ := shellWorkspace(t)
 	for _, command := range []string{
 		"",
 		"   \r\n\t ",
@@ -188,8 +195,9 @@ func TestShellPowerShellRejectsHostileAndUnsupportedSyntax(t *testing.T) {
 		"@'\n\xff\n'@ | teamhub message send --file -",
 		`Get-ChildItem`,
 		`git status`,
+		`teamhub docs get doc_1 -o C:\Users\alice\out.md --json 2>&1`,
 	} {
-		if decision, confirm := ShellPowerShell(command, shellCommands); decision != ShellReview || confirm != "" {
+		if decision, confirm := ShellPowerShell(command, workspace, workspace, shellCommands); decision != ShellReview || confirm != "" {
 			t.Errorf("ShellPowerShell(%q) = (%d, %q), want (%d, \"\")", command, decision, confirm, ShellReview)
 		}
 	}

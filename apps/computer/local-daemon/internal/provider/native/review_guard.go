@@ -726,7 +726,7 @@ func prepareToolReview(
 		var shellDecision permission.ShellDecision
 		var confirm string
 		if standardTool == "PowerShell" {
-			shellDecision, confirm = permission.ShellPowerShell(command, teamhubCommands)
+			shellDecision, confirm = permission.ShellPowerShell(command, effectiveCwd, canonicalRoot, teamhubCommands)
 		} else {
 			shellDecision, confirm = permission.Shell(command, effectiveCwd, canonicalRoot, teamhubCommands)
 		}

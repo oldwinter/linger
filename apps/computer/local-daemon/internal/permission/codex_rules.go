@@ -15,7 +15,9 @@ const CodexRulesFile = "linger-managed.rules"
 // CodexRules renders the execpolicy allow rules: the commands that only read
 // whatever their arguments, git status, and the TeamHub CLI commands that run
 // without review. Codex splits compound commands and refuses redirections
-// itself, so `cat a > b` or `ls && rm x` still asks.
+// itself, so `cat a > b` or `ls && rm x` still asks. Commands with conditional
+// JudgeFlags (such as --precheck or -o/--output) are excluded so every
+// invocation passes through the Daemon Reviewer hook.
 func CodexRules(teamhubCommands []TeamHubCommand) string {
 	var rules strings.Builder
 	rules.WriteString("# Written by the Linger Computer Daemon on every Run; edits are replaced.\n")

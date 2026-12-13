@@ -132,7 +132,7 @@ const TeamHubCommandManifestFile = "teamhub-commands.json"
 
 var (
 	commandPart      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
-	judgeFlagPattern = regexp.MustCompile(`^--[a-z0-9][a-z0-9-]*$`)
+	judgeFlagPattern = regexp.MustCompile(`^(--[a-z0-9][a-z0-9-]*|-[a-z0-9])$`)
 )
 
 // TeamHubCommand is a TeamHub CLI command path that runs without review.
@@ -141,19 +141,52 @@ type TeamHubCommand struct {
 	// Confirm marks a command whose write waits for the sponsor's TeamHub
 	// confirmation card when it needs approval.
 	Confirm bool
-	// JudgeFlags lists CLI flags (such as "--precheck") whose presence in an
-	// invocation forces the command through the permission reviewer instead of
-	// running from the local allowlist.
+	// JudgeFlags lists CLI flags (such as "--precheck", "-o", or "--output")
+	// that exclude the command from blanket runtime prefix allow rules so every
+	// invocation passes through the Daemon Reviewer.
 	JudgeFlags []string
+}
+
+// defaultTeamHubOutputFlagCommands lists allowlisted TeamHub commands that can
+// write to a caller-supplied -o/--output path. Keeping them in
+// defaultTeamHubJudgeFlags provides defense-in-depth against stale manifests or
+// handcrafted TeamHubCommand lists so ClaudeAllowRules and CodexRules never
+// emit unconditional prefix allow rules for file-writing commands.
+var defaultTeamHubOutputFlagCommands = map[string][]string{
+	"docs get":             {"-o", "--output"},
+	"docs image get":       {"-o", "--output"},
+	"docs file get":        {"-o", "--output"},
+	"gmail download":       {"--output"},
+	"outlook download":     {"--output"},
+	"feishu-mail download": {"--output"},
+	"figma export":         {"--output"},
+	"gdrive download":      {"--output"},
+	"slack download":       {"--output"},
+	"web open":             {"--output"},
+	"agent package export": {"-o", "--output"},
+	"wiki export-garden":   {"-o", "--output"},
+}
+
+// isTeamHubOutputPathFlag reports whether a normalized CLI flag names a local
+// file or directory output path whose target is validated by
+// shellPaths.teamhubStepPaths against the workspace jail and protected paths.
+func isTeamHubOutputPathFlag(flag string) bool {
+	lower := strings.ToLower(strings.TrimSpace(flag))
+	return lower == "-o" || lower == "--output" || lower == "--output-file" || strings.HasSuffix(lower, "-output")
 }
 
 // defaultTeamHubJudgeFlags provides defense-in-depth against stale or tampered
 // manifests so automation/routine create/update invocations carrying --precheck
-// are always routed to the permission reviewer.
+// and file-writing TeamHub commands carrying -o/--output are always routed
+// through the Daemon permission reviewer instead of receiving blanket runtime
+// prefix allow rules.
 func defaultTeamHubJudgeFlags(path []string) []string {
 	if len(path) == 2 && (path[0] == "automation" || path[0] == "routine") &&
 		(path[1] == "create" || path[1] == "update") {
 		return []string{"--precheck"}
+	}
+	if flags, ok := defaultTeamHubOutputFlagCommands[strings.ToLower(strings.Join(path, " "))]; ok {
+		return flags
 	}
 	return nil
 }

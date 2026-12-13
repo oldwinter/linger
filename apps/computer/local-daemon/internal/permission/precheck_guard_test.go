@@ -93,7 +93,7 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		if decision, _ := Shell(cmd, "/ws", "/ws", commands); decision != ShellAllow {
 			t.Errorf("POSIX Shell(%q) = %v, want ShellAllow", cmd, decision)
 		}
-		if decision, _ := ShellPowerShell(cmd, commands); decision != ShellAllow {
+		if decision, _ := ShellPowerShell(cmd, "/ws", "/ws", commands); decision != ShellAllow {
 			t.Errorf("PowerShell(%q) = %v, want ShellAllow", cmd, decision)
 		}
 	}
@@ -120,14 +120,14 @@ func TestShellAndPowerShellAlwaysJudgePrecheckAcrossAliasesAndPositions(t *testi
 		if decision, _ := Shell(cmd, "/ws", "/ws", commands); decision != ShellReview {
 			t.Errorf("POSIX Shell(%q) = %v, want ShellReview", cmd, decision)
 		}
-		if decision, _ := ShellPowerShell(cmd, commands); decision != ShellReview {
+		if decision, _ := ShellPowerShell(cmd, "/ws", "/ws", commands); decision != ShellReview {
 			t.Errorf("PowerShell(%q) = %v, want ShellReview", cmd, decision)
 		}
 	}
 
 	// PowerShell here-string piped into automation create with --precheck must also be judged.
 	hereStringCmd := "@'\nCheck PRs\n'@ | teamhub automation create --name 'Check' --in 10m --file - --precheck 'whoami'"
-	if decision, _ := ShellPowerShell(hereStringCmd, commands); decision != ShellReview {
+	if decision, _ := ShellPowerShell(hereStringCmd, "/ws", "/ws", commands); decision != ShellReview {
 		t.Errorf("PowerShell here-string with --precheck = %v, want ShellReview", decision)
 	}
 }
