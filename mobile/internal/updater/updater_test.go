@@ -173,6 +173,20 @@ invalidshort  LingerX-bad.apk
 	if m := MatchAPKAsset(univ, []string{"x86"}, true); m == nil || m.Name != "LingerX-0.3.1-android-universal.apk" {
 		t.Fatalf("universal match = %+v", m)
 	}
+	// Companion voice-pack split APKs must never be selected as a base app update.
+	withVoicePack := []ReleaseAsset{
+		{Name: "lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+		{Name: "LingerX-0.5.1-android-arm64-v8a.apk", DownloadURL: "https://example.com/base.apk", Size: 10700000},
+	}
+	if m := MatchAPKAsset(withVoicePack, []string{"arm64-v8a"}, true); m == nil || m.Name != "LingerX-0.5.1-android-arm64-v8a.apk" {
+		t.Fatalf("match with voice-pack split present = %+v, want base APK", m)
+	}
+	onlyVoicePack := []ReleaseAsset{
+		{Name: "lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+	}
+	if m := MatchAPKAsset(onlyVoicePack, []string{"arm64-v8a"}, true); m != nil {
+		t.Fatalf("expected nil when only a voice-pack split APK exists, got %+v", m)
+	}
 }
 
 func TestManagerCheckETag304DownloadVerifyAndInstallFlow(t *testing.T) {

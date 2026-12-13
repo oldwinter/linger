@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -18,6 +20,7 @@ import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.toActions
 import dev.oldwinter.lingerx.ui.screens.BriefingScreen
 import dev.oldwinter.lingerx.ui.screens.PinnedCardsScreen
 import dev.oldwinter.lingerx.ui.screens.VoiceScreen
@@ -60,6 +63,7 @@ internal fun RenderVoiceDestination(
         ?: libraryAgent?.actor?.displayName
         ?: room?.directPeer?.displayName
         ?: stringResource(R.string.common_default_agent)
+    val voicePackState by viewModel.voicePack.state.collectAsState()
     VoiceScreen(
         roomName = roomName,
         agentId = agentId,
@@ -72,6 +76,11 @@ internal fun RenderVoiceDestination(
         onSwitchToKeyboard = { viewModel.openRoom(roomId) },
         onEndCall = { viewModel.endVoice() },
         onRetry = { viewModel.openVoice(roomId) },
+        voicePackState = voicePackState,
+        voicePackActions = viewModel.voicePack.toActions(
+            pendingRoomId = roomId,
+            onReady = { viewModel.openVoice(roomId) },
+        ),
     )
 }
 
