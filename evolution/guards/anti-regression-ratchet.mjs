@@ -22,6 +22,116 @@ const SAFE_REDACTED_VALUE_RE =
   /^(?:""|``|[A-Za-z0-9_.]*(?:UIOnlyHint|Redacted|Masked)[A-Za-z0-9_]*)$/;
 const AGENT_HELPER_FN_RE =
   /^(?:agent[A-Z]|.*AgentWebhook|.*AgentSecret|.*AgentToken)/;
+const RUNTIME_EVENT_CHECK_CONSTRAINTS = [
+  "agent_runtime_status_events_metadata_check",
+  "agent_runtime_status_events_type_check",
+];
+const EVENT_TYPE_LITERAL_RE = /'([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)'/g;
+
+function stripSqlLineComments(sql) {
+  let out = "";
+  let i = 0;
+  let inSingle = false;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = i + 1 < sql.length ? sql[i + 1] : "";
+    if (inSingle) {
+      out += ch;
+      if (ch === "'" && next === "'") {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      while (i < sql.length && sql[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function extractBalancedParenExpr(source, openParenIdx) {
+  let depth = 0;
+  let inSingle = false;
+  for (let i = openParenIdx; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = i + 1 < source.length ? source[i + 1] : "";
+    if (inSingle) {
+      if (ch === "'" && next === "'") {
+        i += 1;
+        continue;
+      }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(openParenIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the latest Up-migration SQL CHECK clause for a named constraint across
+ * sorted migration files, ignoring any -- +goose Down sections.
+ */
+export function extractLatestSqlCheckClause(migrationsDir, constraintName) {
+  if (!fs.existsSync(migrationsDir)) return null;
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+
+  const escaped = constraintName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const constraintRe = new RegExp(
+    `\\bCONSTRAINT\\s+${escaped}\\s+CHECK\\s*\\(`,
+    "gi",
+  );
+  let latest = null;
+
+  for (const fileName of files) {
+    const raw = fs.readFileSync(path.join(migrationsDir, fileName), "utf8");
+    const downMatch = /^--\s*\+goose\s+Down\b/im.exec(raw);
+    const upOnly = downMatch ? raw.slice(0, downMatch.index) : raw;
+    const stripped = stripSqlLineComments(upOnly);
+
+    constraintRe.lastIndex = 0;
+    let match = constraintRe.exec(stripped);
+    while (match !== null) {
+      const openIdx = stripped.indexOf("(", match.index);
+      const expr =
+        openIdx >= 0 ? extractBalancedParenExpr(stripped, openIdx) : null;
+      if (expr) {
+        latest = { fileName, expr };
+      }
+      match = constraintRe.exec(stripped);
+    }
+  }
+  return latest;
+}
 
 /**
  * Strips Go line and block comments while preserving string literals and
@@ -589,6 +699,185 @@ export function checkAvatarValidationParity(repoRoot = DEFAULT_REPO_ROOT) {
   };
 }
 
+/**
+ * Guard 6 (#943 class): Enforces parity between Go event_type cases accepted by
+ * normalizeOfferedPresentationEvent() and both PostgreSQL CHECK constraints on
+ * agent_runtime_status_events across TeamHub migrations.
+ */
+export function checkRuntimeStatusEventDbParity(
+  repoRoot = DEFAULT_REPO_ROOT,
+  baseline = loadRatchetBaseline(),
+) {
+  const violations = [];
+  const ratchetDownCandidates = [];
+  const statusRelPath = "apps/teamhub/internal/agentruntimestate/status.go";
+  const statusAbsPath = path.join(repoRoot, statusRelPath);
+  const migrationsDir = path.join(repoRoot, "apps/teamhub/migrations");
+  const legacyGaps = baseline.runtime_status_event_db_check_legacy_gaps ?? {};
+
+  if (!fs.existsSync(statusAbsPath)) {
+    violations.push(
+      `[runtime-status-event-db-parity] Missing required file: ${statusRelPath}`,
+    );
+    return {
+      id: "runtime-status-event-db-parity",
+      ok: false,
+      measured: null,
+      violations,
+      ratchetDownCandidates,
+    };
+  }
+
+  const strippedGo = stripGoCommentsPreserveLines(
+    fs.readFileSync(statusAbsPath, "utf8"),
+  );
+  const normalizeBody = extractGoFunctionBody(
+    strippedGo,
+    "normalizeOfferedPresentationEvent",
+  );
+  if (!normalizeBody) {
+    violations.push(
+      `[runtime-status-event-db-parity] Could not locate normalizeOfferedPresentationEvent in ${statusRelPath}`,
+    );
+    return {
+      id: "runtime-status-event-db-parity",
+      ok: false,
+      measured: null,
+      violations,
+      ratchetDownCandidates,
+    };
+  }
+
+  const appEventTypes = [
+    ...new Set(
+      [
+        ...normalizeBody.matchAll(
+          /\bcase\s+"([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)"\s*:/g,
+        ),
+      ].map((m) => m[1]),
+    ),
+  ].sort();
+
+  const measured = { appEventTypes, constraints: {} };
+
+  for (const constraintName of RUNTIME_EVENT_CHECK_CONSTRAINTS) {
+    const latest = extractLatestSqlCheckClause(migrationsDir, constraintName);
+    if (!latest) {
+      violations.push(
+        `[runtime-status-event-db-parity] Could not locate SQL CHECK constraint ${constraintName} in apps/teamhub/migrations/*.sql`,
+      );
+      continue;
+    }
+    const dbEventTypes = new Set(
+      [...latest.expr.matchAll(EVENT_TYPE_LITERAL_RE)].map((m) => m[1]),
+    );
+    const missing = appEventTypes.filter((ev) => !dbEventTypes.has(ev));
+    const allowedLegacy = new Set(legacyGaps[constraintName] ?? []);
+    const unexpectedMissing = missing.filter((ev) => !allowedLegacy.has(ev));
+
+    measured.constraints[constraintName] = {
+      sourceMigration: latest.fileName,
+      allowedEventTypes: [...dbEventTypes].sort(),
+      missingEventTypes: missing,
+    };
+
+    if (unexpectedMissing.length > 0) {
+      violations.push(
+        `[runtime-status-event-db-parity] ${constraintName} (latest in ${latest.fileName}) is missing Go-accepted event_type(s): ${unexpectedMissing.join(", ")}. Add a PostgreSQL migration updating both metadata_check and type_check before accepting new presentation events (#943).`,
+      );
+    }
+
+    const retiredLegacy = [...allowedLegacy].filter(
+      (ev) => !missing.includes(ev),
+    );
+    if (retiredLegacy.length > 0) {
+      ratchetDownCandidates.push({
+        guard: "runtime-status-event-db-parity",
+        file: constraintName,
+        baseline: [...allowedLegacy].sort(),
+        actual: missing,
+      });
+    }
+  }
+
+  return {
+    id: "runtime-status-event-db-parity",
+    ok: violations.length === 0,
+    measured,
+    violations,
+    ratchetDownCandidates,
+  };
+}
+
+/**
+ * Guard 7 (#922 / #976 zero-debt): Ensures darwin resident local-daemon startup
+ * retains the libsystem_malloc MallocStackLogging=0 / MallocDebugReport=none
+ * re-exec guard so critical memory pressure never reintroduces stderr floods.
+ */
+export function checkDaemonDarwinMallocGuard(repoRoot = DEFAULT_REPO_ROOT) {
+  const violations = [];
+  const closeFdRel =
+    "apps/computer/local-daemon/cmd/linger-computer-daemon/close_inherited_fds.go";
+  const guardRel =
+    "apps/computer/local-daemon/cmd/linger-computer-daemon/malloc_guard_darwin.go";
+  const closeFdAbs = path.join(repoRoot, closeFdRel);
+  const guardAbs = path.join(repoRoot, guardRel);
+
+  if (!fs.existsSync(closeFdAbs)) {
+    violations.push(
+      `[daemon-darwin-malloc-guard] Missing required file: ${closeFdRel}`,
+    );
+  }
+  if (!fs.existsSync(guardAbs)) {
+    violations.push(
+      `[daemon-darwin-malloc-guard] Missing required file: ${guardRel}`,
+    );
+  }
+  if (violations.length > 0) {
+    return {
+      id: "daemon-darwin-malloc-guard",
+      ok: false,
+      measured: null,
+      violations,
+      ratchetDownCandidates: [],
+    };
+  }
+
+  const closeFdStripped = stripGoCommentsPreserveLines(
+    fs.readFileSync(closeFdAbs, "utf8"),
+  );
+  const closeFn = extractGoFunctionBody(closeFdStripped, "closeInheritedFDs");
+  if (!closeFn || !/\bensureDarwinMallocStackLoggingGuard\s*\(/.test(closeFn)) {
+    violations.push(
+      `[daemon-darwin-malloc-guard] closeInheritedFDs in ${closeFdRel} must invoke ensureDarwinMallocStackLoggingGuard() (#922).`,
+    );
+  }
+
+  const guardStripped = stripGoCommentsPreserveLines(
+    fs.readFileSync(guardAbs, "utf8"),
+  );
+  for (const requiredToken of [
+    '"MallocStackLogging"',
+    '"MallocDebugReport"',
+    "syscall.Exec",
+    "os.Unsetenv",
+  ]) {
+    if (!guardStripped.includes(requiredToken)) {
+      violations.push(
+        `[daemon-darwin-malloc-guard] ${guardRel} must retain ${requiredToken} to prevent macOS MallocStackLogging log floods (#922).`,
+      );
+    }
+  }
+
+  return {
+    id: "daemon-darwin-malloc-guard",
+    ok: violations.length === 0,
+    measured: { checkedFiles: [closeFdRel, guardRel] },
+    violations,
+    ratchetDownCandidates: [],
+  };
+}
+
 export function runAllAntiRegressionRatchets(
   repoRoot = DEFAULT_REPO_ROOT,
   baseline = loadRatchetBaseline(),
@@ -599,6 +888,8 @@ export function runAllAntiRegressionRatchets(
     checkDaemonSpawnAllowlistCeiling(repoRoot, baseline),
     checkAgentApiSecretIsolation(repoRoot),
     checkAvatarValidationParity(repoRoot),
+    checkRuntimeStatusEventDbParity(repoRoot, baseline),
+    checkDaemonDarwinMallocGuard(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
