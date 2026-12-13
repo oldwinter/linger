@@ -659,8 +659,16 @@ func TestWindowsStagedDaemonZeroInstallDirLockAndJobObjectCleanup(t *testing.T) 
 	if st1.BridgeProtocolVersion != desktopBridgeProtocolVersion {
 		t.Fatalf("BridgeProtocolVersion = %d, want %d", st1.BridgeProtocolVersion, desktopBridgeProtocolVersion)
 	}
-	if !strings.EqualFold(filepath.Clean(st1.ExecutablePath), filepath.Clean(daemonExe)) {
-		t.Fatalf("ExecutablePath = %q, want %q", st1.ExecutablePath, daemonExe)
+	realDaemonExe := filepath.Clean(daemonExe)
+	if resolved, evalErr := filepath.EvalSymlinks(realDaemonExe); evalErr == nil {
+		realDaemonExe = resolved
+	}
+	realReportedExe := filepath.Clean(st1.ExecutablePath)
+	if resolved, evalErr := filepath.EvalSymlinks(realReportedExe); evalErr == nil {
+		realReportedExe = resolved
+	}
+	if !strings.EqualFold(realReportedExe, realDaemonExe) {
+		t.Fatalf("ExecutablePath = %q (resolved %q), want %q", st1.ExecutablePath, realReportedExe, realDaemonExe)
 	}
 
 	client1.sendJSON(t, map[string]any{"type": "drain_enter", "id": "win-live-drain-1", "reason": "update_install"})
