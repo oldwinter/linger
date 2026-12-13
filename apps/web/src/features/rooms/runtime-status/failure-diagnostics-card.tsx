@@ -3,9 +3,10 @@ import {
   ClipboardCopyIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { getAirgapCloudBlockedCard } from "./airgap-blocked-slot";
 import type { TeamHubRunVisibilityKind } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
@@ -143,6 +144,9 @@ export function RuntimeFailureDiagnosticsDetails({
 }: RuntimeFailureDiagnosticsDetailsProps) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const airgapCloudBlocked =
+    failure?.code?.trim().toUpperCase() === "AIRGAP_CLOUD_MODEL_BLOCKED" ||
+    Boolean(stopReason?.includes("AIRGAP_CLOUD_MODEL_BLOCKED"));
 
   const reason = runtimeFailureMessage(t, failure);
   const diagnostic = runtimeFailureDiagnostic(failure);
@@ -200,11 +204,20 @@ export function RuntimeFailureDiagnosticsDetails({
     runId,
   );
 
+  const AirgapBlockedCard = airgapCloudBlocked
+    ? getAirgapCloudBlockedCard()
+    : null;
+
   return (
     <div
       className={cn("space-y-2", compact ? "text-2xs" : "text-xs")}
       data-testid="runtime-failure-diagnostics"
     >
+      {AirgapBlockedCard ? (
+        <Suspense fallback={null}>
+          <AirgapBlockedCard />
+        </Suspense>
+      ) : null}
       {showHeadline || diagnostic ? (
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
           {showHeadline ? (

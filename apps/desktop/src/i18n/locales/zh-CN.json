@@ -750,6 +750,11 @@
     "about": "关于 LingerX",
     "actionCenter": "实时中心…",
     "activeRoomSubtitle": "会话运行中",
+    "airgapMode": "纯本地飞行模式",
+    "airgapSublabelActive": "已硬锁本机回环 · 零外联",
+    "airgapSublabelBlocked": {
+      "other": "已硬锁本机 · 已拦截 {count} 次外联尝试"
+    },
     "autoWaiting": "等待任务空闲后自动更新（{version}）",
     "available": "LingerX {version} 已发布。点击打开下载页面。",
     "availableTitle": "有可用更新",

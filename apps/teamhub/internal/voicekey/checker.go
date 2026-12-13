@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // The provider APIs a saved key is checked against. Tests point an
@@ -124,7 +126,13 @@ func (c *HTTPChecker) probeSonioxRealtime(ctx context.Context, key string) error
 	ctx, cancel := context.WithTimeout(ctx, realtimeProbeTimeout)
 	defer cancel()
 	dialer := websocket.Dialer{
-		Proxy:            http.ProxyFromEnvironment,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if airgap.Enabled() {
+				return nil, nil
+			}
+			return http.ProxyFromEnvironment(req)
+		},
+		NetDialContext:   airgap.WrapDialContext(nil, nil, "probe", "metadata"),
 		HandshakeTimeout: realtimeProbeTimeout,
 	}
 	// The key goes with the connection; Soniox deprecates it in the start

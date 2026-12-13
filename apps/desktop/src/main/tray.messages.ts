@@ -70,6 +70,12 @@ export const trayMessages = defineMessages("tray", {
     other: "{count} outbound requests awaiting approval",
   },
   privacyNetworkSublabelActive: "Off-device traffic observed recently",
+  airgapMode: "Air-Gapped Mode",
+  airgapSublabelActive: "Hard-locked to local loopback",
+  airgapSublabelBlocked: {
+    one: "Hard-locked · {count} outbound attempt blocked",
+    other: "Hard-locked · {count} outbound attempts blocked",
+  },
   terminalsMenu: "Terminal Workspace",
   terminalsMenuWithCount: "Terminal Workspace ({count})",
   openTerminalWorkspace: "Open Terminal Workspace…",

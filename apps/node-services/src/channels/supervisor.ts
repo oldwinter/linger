@@ -144,6 +144,7 @@ export class ChannelSupervisor {
   #reconcileTimer: ReturnType<typeof setInterval> | undefined;
   #outboundTimer: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
+  #paused = false;
   #stopPromise: Promise<void> | undefined;
 
   constructor(options: ChannelSupervisorOptions) {
@@ -172,6 +173,26 @@ export class ChannelSupervisor {
     this.#outboundTimer.unref();
   }
 
+  setPaused(paused: boolean): void {
+    if (this.#paused === paused) return;
+    this.#paused = paused;
+    if (paused) {
+      const runners = [...this.#runners.values()];
+      this.#runners.clear();
+      for (const runner of runners) {
+        runner.controller.abort();
+      }
+      return;
+    }
+    if (!this.#stopped) {
+      this.#reconcileBestEffort();
+    }
+  }
+
+  isPaused(): boolean {
+    return this.#paused;
+  }
+
   activeCount(): number {
     return this.#runners.size;
   }
@@ -187,7 +208,7 @@ export class ChannelSupervisor {
   }
 
   async reconcile(): Promise<number> {
-    if (this.#stopped) return 0;
+    if (this.#stopped || this.#paused) return 0;
     if (this.#reconcileInFlight) {
       this.#reconcileQueued = true;
       return this.#reconcileInFlight;
@@ -200,7 +221,7 @@ export class ChannelSupervisor {
   }
 
   wakeRoom(roomId: string): void {
-    if (this.#stopped) return;
+    if (this.#stopped || this.#paused) return;
     let matched = false;
     for (const runner of this.#runners.values()) {
       if (!runner.roomId || runner.roomId === roomId) {
@@ -254,9 +275,10 @@ export class ChannelSupervisor {
   }
 
   async #reconcileOnce(): Promise<number> {
+    if (this.#stopped || this.#paused) return 0;
     const bindings = await this.#teamHub.listEnabledBindings();
     if (!bindings) return this.#runners.size;
-    if (this.#stopped) return 0;
+    if (this.#stopped || this.#paused) return 0;
 
     const wanted = new Map<string, InternalIMChannelBinding>();
     for (const binding of bindings) {

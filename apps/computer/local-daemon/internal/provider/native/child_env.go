@@ -7,6 +7,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const claudeDisableNonessentialTrafficKey = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
@@ -75,14 +77,35 @@ var claudeSessionKeys = []string{
 
 // childEnvironment renders Profile.Env for a provider process. It never
 // consults the Daemon's own environment, which carries Daemon secrets.
+// When Air-Gapped Mode is active, proxy environment variables are stripped and
+// LINGER_AIRGAP_MODE=1 + NO_PROXY=* are injected so compliant tools stay local.
 func childEnvironment(env map[string]string) []string {
-	kept := make(map[string]string, len(env))
+	airgapOn := airgap.Enabled()
+	kept := make(map[string]string, len(env)+2)
 	for key, value := range env {
-		if !claudeSessionKey(key) {
-			kept[key] = value
+		if claudeSessionKey(key) {
+			continue
 		}
+		if airgapOn && isProxyEnvKey(key) {
+			continue
+		}
+		kept[key] = value
+	}
+	if airgapOn {
+		kept[airgap.EnvVar] = "1"
+		kept["NO_PROXY"] = "*"
+		kept["no_proxy"] = "*"
 	}
 	return renderEnvironment(kept)
+}
+
+func isProxyEnvKey(key string) bool {
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "LINGER_SYSTEM_HTTPS_PROXY", "LINGER_SYSTEM_HTTP_PROXY":
+		return true
+	default:
+		return false
+	}
 }
 
 func claudeSessionKey(key string) bool {

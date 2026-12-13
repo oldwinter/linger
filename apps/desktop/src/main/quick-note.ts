@@ -173,6 +173,7 @@ export class QuickNoteModule implements Module {
   #window: BrowserWindow | undefined;
   #mode: QuickPanelMode = "note";
   #stopping = false;
+  #moduleSuspended = false;
   #lastShownAt = 0;
   #closeTimer: NodeJS.Timeout | undefined;
   #autoClosePending = false;
@@ -375,7 +376,23 @@ export class QuickNoteModule implements Module {
     this.#window = undefined;
   }
 
+  setModuleSuspended(suspended: boolean): void {
+    if (this.#moduleSuspended === suspended) return;
+    this.#moduleSuspended = suspended;
+    if (suspended) {
+      this.#stopAskPolling();
+      this.#resetAutoClose();
+      this.#window?.destroy();
+      this.#window = undefined;
+    }
+  }
+
+  isWindowAlive(): boolean {
+    return Boolean(this.#window && !this.#window.isDestroyed());
+  }
+
   toggle(mode: QuickPanelMode = "ask"): void {
+    if (this.#moduleSuspended) return;
     if (
       this.#window &&
       !this.#window.isDestroyed() &&
@@ -390,7 +407,7 @@ export class QuickNoteModule implements Module {
   }
 
   show(mode: QuickPanelMode = "note"): void {
-    if (!this.#ctx || this.#stopping) return;
+    if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
     this.#mode = mode;
     this.#resetAutoClose();
     this.#ctx.bus.emit("quick-panel.shown", mode);

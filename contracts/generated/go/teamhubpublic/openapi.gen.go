@@ -1028,6 +1028,54 @@ func (e AgentVisibilityScope) Valid() bool {
 	}
 }
 
+// Defines values for AirgapEnforcementStatus.
+const (
+	AirgapEnforcementStatusActive      AirgapEnforcementStatus = "active"
+	AirgapEnforcementStatusInactive    AirgapEnforcementStatus = "inactive"
+	AirgapEnforcementStatusUnreachable AirgapEnforcementStatus = "unreachable"
+)
+
+// Valid indicates whether the value is a known member of the AirgapEnforcementStatus enum.
+func (e AirgapEnforcementStatus) Valid() bool {
+	switch e {
+	case AirgapEnforcementStatusActive:
+		return true
+	case AirgapEnforcementStatusInactive:
+		return true
+	case AirgapEnforcementStatusUnreachable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AirgapToggleRequestSource.
+const (
+	Cli      AirgapToggleRequestSource = "cli"
+	Deeplink AirgapToggleRequestSource = "deeplink"
+	Runtime  AirgapToggleRequestSource = "runtime"
+	Tray     AirgapToggleRequestSource = "tray"
+	Ui       AirgapToggleRequestSource = "ui"
+)
+
+// Valid indicates whether the value is a known member of the AirgapToggleRequestSource enum.
+func (e AirgapToggleRequestSource) Valid() bool {
+	switch e {
+	case Cli:
+		return true
+	case Deeplink:
+		return true
+	case Runtime:
+		return true
+	case Tray:
+		return true
+	case Ui:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AnotherMeBackgroundFailureReason.
 const (
 	AnotherMeBackgroundFailureReasonRuntimeAuthRequired AnotherMeBackgroundFailureReason = "runtime_auth_required"
@@ -11698,43 +11746,43 @@ func (e WebhookAdapter) Valid() bool {
 
 // Defines values for WebhookDeliveryStatus.
 const (
-	WebhookDeliveryStatusAccepted           WebhookDeliveryStatus = "accepted"
-	WebhookDeliveryStatusDeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
-	WebhookDeliveryStatusDisabled           WebhookDeliveryStatus = "disabled"
-	WebhookDeliveryStatusFilteredOut        WebhookDeliveryStatus = "filtered_out"
-	WebhookDeliveryStatusPayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
-	WebhookDeliveryStatusRateLimited        WebhookDeliveryStatus = "rate_limited"
-	WebhookDeliveryStatusRoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
-	WebhookDeliveryStatusRoutedProactive    WebhookDeliveryStatus = "routed_proactive"
-	WebhookDeliveryStatusRoutedRoom         WebhookDeliveryStatus = "routed_room"
-	WebhookDeliveryStatusRoutedSubscription WebhookDeliveryStatus = "routed_subscription"
-	WebhookDeliveryStatusSignatureFailed    WebhookDeliveryStatus = "signature_failed"
+	Accepted           WebhookDeliveryStatus = "accepted"
+	DeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
+	Disabled           WebhookDeliveryStatus = "disabled"
+	FilteredOut        WebhookDeliveryStatus = "filtered_out"
+	PayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
+	RateLimited        WebhookDeliveryStatus = "rate_limited"
+	RoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
+	RoutedProactive    WebhookDeliveryStatus = "routed_proactive"
+	RoutedRoom         WebhookDeliveryStatus = "routed_room"
+	RoutedSubscription WebhookDeliveryStatus = "routed_subscription"
+	SignatureFailed    WebhookDeliveryStatus = "signature_failed"
 )
 
 // Valid indicates whether the value is a known member of the WebhookDeliveryStatus enum.
 func (e WebhookDeliveryStatus) Valid() bool {
 	switch e {
-	case WebhookDeliveryStatusAccepted:
+	case Accepted:
 		return true
-	case WebhookDeliveryStatusDeliveryFailed:
+	case DeliveryFailed:
 		return true
-	case WebhookDeliveryStatusDisabled:
+	case Disabled:
 		return true
-	case WebhookDeliveryStatusFilteredOut:
+	case FilteredOut:
 		return true
-	case WebhookDeliveryStatusPayloadInvalid:
+	case PayloadInvalid:
 		return true
-	case WebhookDeliveryStatusRateLimited:
+	case RateLimited:
 		return true
-	case WebhookDeliveryStatusRoutedOnceWait:
+	case RoutedOnceWait:
 		return true
-	case WebhookDeliveryStatusRoutedProactive:
+	case RoutedProactive:
 		return true
-	case WebhookDeliveryStatusRoutedRoom:
+	case RoutedRoom:
 		return true
-	case WebhookDeliveryStatusRoutedSubscription:
+	case RoutedSubscription:
 		return true
-	case WebhookDeliveryStatusSignatureFailed:
+	case SignatureFailed:
 		return true
 	default:
 		return false
@@ -13836,6 +13884,42 @@ type AgentType string
 
 // AgentVisibilityScope Tenant directory visibility only. Sponsor visibility does not hide the Agent from members of a Room where the Sponsor explicitly admitted it, and workspace visibility does not grant Agent management or ordinary Room admission rights.
 type AgentVisibilityScope string
+
+// AirgapEnforcementMap defines model for AirgapEnforcementMap.
+type AirgapEnforcementMap struct {
+	Daemon       *AirgapEnforcementStatus `json:"daemon,omitempty"`
+	Desktop      *AirgapEnforcementStatus `json:"desktop,omitempty"`
+	NodeServices AirgapEnforcementStatus  `json:"node_services"`
+	Teamhub      AirgapEnforcementStatus  `json:"teamhub"`
+}
+
+// AirgapEnforcementStatus defines model for AirgapEnforcementStatus.
+type AirgapEnforcementStatus string
+
+// AirgapHonestBoundary defines model for AirgapHonestBoundary.
+type AirgapHonestBoundary struct {
+	Enforced    []string `json:"enforced"`
+	NotEnforced []string `json:"not_enforced"`
+}
+
+// AirgapStatus defines model for AirgapStatus.
+type AirgapStatus struct {
+	BlockedCount   int64                `json:"blocked_count"`
+	Enabled        bool                 `json:"enabled"`
+	Enforcement    AirgapEnforcementMap `json:"enforcement"`
+	HonestBoundary AirgapHonestBoundary `json:"honest_boundary"`
+	Source         *string              `json:"source,omitempty"`
+	UpdatedAt      *string              `json:"updated_at,omitempty"`
+}
+
+// AirgapToggleRequest defines model for AirgapToggleRequest.
+type AirgapToggleRequest struct {
+	Enabled bool                       `json:"enabled"`
+	Source  *AirgapToggleRequestSource `json:"source,omitempty"`
+}
+
+// AirgapToggleRequestSource defines model for AirgapToggleRequest.Source.
+type AirgapToggleRequestSource string
 
 // AnotherMe The Human's Another Me and its live direct Chat. Empty until the Another Me exists or a registered Local Computer reports a placement blocker; room_id is also absent while the Chat is being deleted.
 type AnotherMe struct {
@@ -20355,6 +20439,16 @@ type LocalRuntimeDiagnosticErrorCode string
 // LocalRuntimeDiagnosticStatus defines model for LocalRuntimeDiagnosticStatus.
 type LocalRuntimeDiagnosticStatus string
 
+// LocalRuntimeModulesState defines model for LocalRuntimeModulesState.
+type LocalRuntimeModulesState struct {
+	DisabledIds []string `json:"disabled_ids"`
+}
+
+// LocalRuntimeModulesUpdateRequest defines model for LocalRuntimeModulesUpdateRequest.
+type LocalRuntimeModulesUpdateRequest struct {
+	DisabledIds []string `json:"disabled_ids"`
+}
+
 // LocalRuntimeType defines model for LocalRuntimeType.
 type LocalRuntimeType string
 
@@ -21681,6 +21775,7 @@ type NetworkActivityEvent struct {
 	Estimated bool    `json:"estimated"`
 	Id        string  `json:"id"`
 	Kind      string  `json:"kind"`
+	Reason    *string `json:"reason,omitempty"`
 	Received  int64   `json:"received"`
 	Room      *string `json:"room,omitempty"`
 	Sent      int64   `json:"sent"`
@@ -29272,11 +29367,17 @@ type ExchangeLocalComputerEnrollmentJSONRequestBody = LocalComputerEnrollmentExc
 // SetLocalComputerComputeMeshGameModeJSONRequestBody defines body for SetLocalComputerComputeMeshGameMode for application/json ContentType.
 type SetLocalComputerComputeMeshGameModeJSONRequestBody = ComputeMeshGameModeRequest
 
+// SetLocalAirgapStatusJSONRequestBody defines body for SetLocalAirgapStatus for application/json ContentType.
+type SetLocalAirgapStatusJSONRequestBody = AirgapToggleRequest
+
 // ProveLocalIdentityJSONRequestBody defines body for ProveLocalIdentity for application/json ContentType.
 type ProveLocalIdentityJSONRequestBody = LocalIdentityChallenge
 
 // ControlLocalNetworkActivityJSONRequestBody defines body for ControlLocalNetworkActivity for application/json ContentType.
 type ControlLocalNetworkActivityJSONRequestBody = NetworkActivityControl
+
+// SetLocalRuntimeModulesJSONRequestBody defines body for SetLocalRuntimeModules for application/json ContentType.
+type SetLocalRuntimeModulesJSONRequestBody = LocalRuntimeModulesUpdateRequest
 
 // CreateLocalSessionJSONRequestBody defines body for CreateLocalSession for application/json ContentType.
 type CreateLocalSessionJSONRequestBody = LocalSessionRequest

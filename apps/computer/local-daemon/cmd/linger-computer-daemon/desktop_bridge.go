@@ -119,6 +119,8 @@ type desktopBridge struct {
 	onDrainEnterSnapshot   func(reason string) (bool, int, int)
 	onDrainExit            func()
 	onInterruptForUpdate   func(reason string)
+	onAirgapSet            func(enabled bool, source string) error
+	onModuleSet            func(module string, enabled bool) error
 	statusSource           desktopStatusSource
 	shutdown               func(reason string)
 	shutdownOnce           sync.Once
@@ -581,6 +583,12 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		if cb != nil {
 			go cb(reason)
 		}
+		return false
+	case "airgap.set":
+		b.handleAirgapSetLine(client, line)
+		return false
+	case "module.set":
+		b.handleModuleSetLine(client, line)
 		return false
 	default:
 		b.mu.Unlock()

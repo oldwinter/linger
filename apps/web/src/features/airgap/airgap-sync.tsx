@@ -1,0 +1,172 @@
+import { useCallback, useEffect } from "react";
+
+import { isLocalClient } from "@/features/teamhub/network-observation";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+
+import type {
+  AirgapEnforcementStatus,
+  AirgapSyncHandlers,
+} from "./airgap-types";
+
+export type { AirgapSyncHandlers };
+
+interface DesktopAirgapStatePayload {
+  readonly enabled: boolean;
+  readonly updatedAt?: string;
+  readonly source?: string;
+  readonly blockedCount: number;
+  readonly enforcement: {
+    readonly desktop: AirgapEnforcementStatus;
+    readonly daemon: AirgapEnforcementStatus;
+    readonly teamhub: AirgapEnforcementStatus;
+    readonly nodeServices: AirgapEnforcementStatus;
+  };
+}
+
+interface DesktopAirgapBridge {
+  getState: () => Promise<DesktopAirgapStatePayload>;
+  setEnabled: (
+    enabled: boolean,
+    source?: string,
+  ) => Promise<DesktopAirgapStatePayload>;
+  onState: (callback: (state: DesktopAirgapStatePayload) => void) => () => void;
+}
+
+function getDesktopAirgapBridge(): DesktopAirgapBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (
+    window as Window & {
+      lingerDesktop?: { airgap?: DesktopAirgapBridge };
+    }
+  ).lingerDesktop?.airgap;
+}
+
+export default function AirgapSyncController({
+  onPatch,
+}: {
+  readonly onPatch: (patch: Partial<AirgapSyncHandlers>) => void;
+}) {
+  const runtime = useOptionalTeamHubRuntime();
+  const desktopBridge = getDesktopAirgapBridge();
+  const localHttpAvailable = Boolean(
+    runtime && isLocalClient(runtime.client.api),
+  );
+  const available = Boolean(desktopBridge) || localHttpAvailable;
+
+  const applyDesktopPayload = useCallback(
+    (payload: DesktopAirgapStatePayload) => {
+      onPatch({
+        available: true,
+        enabled: payload.enabled,
+        updatedAt: payload.updatedAt,
+        source: payload.source,
+        blockedCount: payload.blockedCount,
+        enforcement: payload.enforcement,
+      });
+    },
+    [onPatch],
+  );
+
+  const refresh = useCallback(async () => {
+    if (desktopBridge) {
+      try {
+        applyDesktopPayload(await desktopBridge.getState());
+      } catch {
+        // Keep last known snapshot on transient IPC failure.
+      }
+      return;
+    }
+    if (!localHttpAvailable || !runtime) return;
+    try {
+      const data = await teamHubData(
+        runtime.client.api.GET("/v0/local/airgap"),
+      );
+      onPatch({
+        available: true,
+        enabled: data.enabled,
+        updatedAt: data.updated_at,
+        source: data.source,
+        blockedCount: data.blocked_count,
+        enforcement: {
+          desktop: data.enabled ? "active" : "inactive",
+          daemon: data.enabled ? "active" : "inactive",
+          teamhub: data.enforcement.teamhub,
+          nodeServices: data.enforcement.node_services,
+        },
+      });
+    } catch {
+      // Ignore transient poll errors when TeamHub is restarting.
+    }
+  }, [
+    applyDesktopPayload,
+    desktopBridge,
+    localHttpAvailable,
+    onPatch,
+    runtime,
+  ]);
+
+  const setEnabled = useCallback(
+    async (nextEnabled: boolean, triggerSource = "web") => {
+      onPatch({ busy: true });
+      try {
+        if (desktopBridge) {
+          applyDesktopPayload(
+            await desktopBridge.setEnabled(nextEnabled, triggerSource),
+          );
+          return;
+        }
+        if (localHttpAvailable && runtime) {
+          const wireSource =
+            triggerSource === "tray" ||
+            triggerSource === "cli" ||
+            triggerSource === "deeplink" ||
+            triggerSource === "runtime"
+              ? triggerSource
+              : "ui";
+          const data = await teamHubData(
+            runtime.client.api.PUT("/v0/local/airgap", {
+              body: { enabled: nextEnabled, source: wireSource },
+            }),
+          );
+          onPatch({
+            available: true,
+            enabled: data.enabled,
+            updatedAt: data.updated_at,
+            source: data.source,
+            blockedCount: data.blocked_count,
+            enforcement: {
+              desktop: data.enabled ? "active" : "inactive",
+              daemon: data.enabled ? "active" : "inactive",
+              teamhub: data.enforcement.teamhub,
+              nodeServices: data.enforcement.node_services,
+            },
+          });
+        }
+      } finally {
+        onPatch({ busy: false });
+      }
+    },
+    [applyDesktopPayload, desktopBridge, localHttpAvailable, onPatch, runtime],
+  );
+
+  useEffect(() => {
+    onPatch({ available, refresh, setEnabled });
+  }, [available, onPatch, refresh, setEnabled]);
+
+  useEffect(() => {
+    if (!available) return;
+    void refresh();
+    if (desktopBridge) {
+      return desktopBridge.onState(applyDesktopPayload);
+    }
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 5_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [applyDesktopPayload, available, desktopBridge, refresh]);
+
+  return null;
+}

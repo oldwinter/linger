@@ -42,8 +42,17 @@ import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
+import { AirgapProvider } from "@/features/airgap/airgap-context";
+import {
+  CoreModulesProvider,
+  useCoreModuleEnabled,
+} from "@/features/core-modules/core-modules-context";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
+
+const LazyAirgapCapsule = lazy(
+  () => import("@/features/airgap/airgap-capsule"),
+);
 import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
@@ -414,73 +423,79 @@ function RoomShellReady({
 
   const rooms = roomsQuery.data;
   return (
-    <VoiceControlProvider
-      key={`${identity.account.id}:${tenantId}`}
-      tenantId={tenantId}
-    >
-      <TeamHubEventSync />
-      {/* Voice Mode lives above the Room routes so it survives navigation. */}
-      <VoiceModeSessionProvider key={`${identity.account.id}:${tenantId}`}>
-        {gateBlocking ? (
-          <Suspense fallback={null}>
-            <LocalComputerGate
-              accountId={identity.account.id}
-              onBrowseReadOnly={() => setBypassAccountId(identity.account.id)}
-              onSignOut={logout.mutate}
-              signingOut={logout.isPending}
+    <AirgapProvider>
+      <CoreModulesProvider accountId={identity.account.id}>
+        <VoiceControlProvider
+          key={`${identity.account.id}:${tenantId}`}
+          tenantId={tenantId}
+        >
+          <TeamHubEventSync />
+          {/* Voice Mode lives above the Room routes so it survives navigation. */}
+          <VoiceModeSessionProvider key={`${identity.account.id}:${tenantId}`}>
+            {gateBlocking ? (
+              <Suspense fallback={null}>
+                <LocalComputerGate
+                  accountId={identity.account.id}
+                  onBrowseReadOnly={() =>
+                    setBypassAccountId(identity.account.id)
+                  }
+                  onSignOut={logout.mutate}
+                  signingOut={logout.isPending}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            <RoomShellContent
+              key={identity.account.id}
+              actionCenterOpen={actionCenterState.open}
+              actionCenterTabRequest={actionCenterTabRequest}
+              inert={gateBlocking}
+              logout={logout}
+              needsYouCount={needsYouInboxCount(needsYouInbox.data)}
+              onActionCenterOpenChange={setActionCenterOpen}
+              onOpenActionCenter={openActionCenter}
+              onConnectComputer={
+                readOnlyBypass ? () => setBypassAccountId(null) : undefined
+              }
+              rooms={
+                navigationPending ? EMPTY_ROOMS : (rooms?.items ?? EMPTY_ROOMS)
+              }
+              navigationStatus={
+                navigationPending ? (
+                  <>
+                    <span className="sr-only" role="status">
+                      {t(navigationMessages.loadingRooms)}
+                    </span>
+                    <RoomNavigationLoading />
+                  </>
+                ) : roomsQuery.isError ? (
+                  <div role="alert">
+                    {t(navigationMessages.roomsUnavailable)}{" "}
+                    <Button onClick={() => void roomsQuery.refetch()}>
+                      {t(navigationMessages.retryRooms)}
+                    </Button>
+                  </div>
+                ) : undefined
+              }
+              anotherMeActorId={anotherMe?.agent_actor_id}
+              anotherMeRoomId={anotherMe?.room_id}
               tenantId={tenantId}
             />
-          </Suspense>
-        ) : null}
-        <RoomShellContent
-          key={identity.account.id}
-          actionCenterOpen={actionCenterState.open}
-          actionCenterTabRequest={actionCenterTabRequest}
-          inert={gateBlocking}
-          logout={logout}
-          needsYouCount={needsYouInboxCount(needsYouInbox.data)}
-          onActionCenterOpenChange={setActionCenterOpen}
-          onOpenActionCenter={openActionCenter}
-          onConnectComputer={
-            readOnlyBypass ? () => setBypassAccountId(null) : undefined
-          }
-          rooms={
-            navigationPending ? EMPTY_ROOMS : (rooms?.items ?? EMPTY_ROOMS)
-          }
-          navigationStatus={
-            navigationPending ? (
-              <>
-                <span className="sr-only" role="status">
-                  {t(navigationMessages.loadingRooms)}
-                </span>
-                <RoomNavigationLoading />
-              </>
-            ) : roomsQuery.isError ? (
-              <div role="alert">
-                {t(navigationMessages.roomsUnavailable)}{" "}
-                <Button onClick={() => void roomsQuery.refetch()}>
-                  {t(navigationMessages.retryRooms)}
-                </Button>
-              </div>
-            ) : undefined
-          }
-          anotherMeActorId={anotherMe?.agent_actor_id}
-          anotherMeRoomId={anotherMe?.room_id}
-          tenantId={tenantId}
-        />
-        {arrived.arrival && anotherMeRoomId ? (
-          <Suspense fallback={null}>
-            <AnotherMeArrivedBanner
-              arrival={arrived.arrival}
-              onDismiss={arrived.dismiss}
-              onOpen={() =>
-                openRoom(anotherMeRoomId, arrived.arrival?.messageId)
-              }
-            />
-          </Suspense>
-        ) : null}
-      </VoiceModeSessionProvider>
-    </VoiceControlProvider>
+            {arrived.arrival && anotherMeRoomId ? (
+              <Suspense fallback={null}>
+                <AnotherMeArrivedBanner
+                  arrival={arrived.arrival}
+                  onDismiss={arrived.dismiss}
+                  onOpen={() =>
+                    openRoom(anotherMeRoomId, arrived.arrival?.messageId)
+                  }
+                />
+              </Suspense>
+            ) : null}
+          </VoiceModeSessionProvider>
+        </VoiceControlProvider>
+      </CoreModulesProvider>
+    </AirgapProvider>
   );
 }
 
@@ -489,7 +504,9 @@ function VoiceModeWindowHost(props: {
   anotherMeActorId?: string;
   currentActorId?: string;
 }) {
-  if (!useOptionalVoiceModeSession()?.session) return null;
+  const voiceEnabled = useCoreModuleEnabled("voice-transcription");
+  const session = useOptionalVoiceModeSession()?.session;
+  if (!voiceEnabled || !session) return null;
   return (
     <Suspense fallback={null}>
       <VoiceModeMiniWindow {...props} />
@@ -1078,22 +1095,30 @@ function RoomShellContent({
                 {roomOpen ? null : (
                   <div className="flex h-(--app-header-height) shrink-0 items-center gap-3 bg-app-sidebar px-3 md:hidden">
                     <MobileNavigationButton />
-                    <span className="truncate text-sm font-medium">
+                    <span className="min-w-0 flex-1 truncate text-sm font-medium">
                       {t(navigationMessages.space, {
                         name: spaceOwnerNameFor(identity, tenantId),
                       })}
                     </span>
+                    <Suspense fallback={null}>
+                      <LazyAirgapCapsule compact tenantId={tenantId} />
+                    </Suspense>
                   </div>
                 )}
                 {/* Pages without their own header row put their title in this bar
                   on the desktop window frame; Room and Library hide it. Keep it
                   pinned above shell banners so top window dragging never shifts down. */}
                 {desktopShell ? (
-                  <div className="desktop-frame-bar">
+                  <div className="desktop-frame-bar flex items-center justify-between gap-2">
                     <div
                       className="flex min-w-0 flex-1"
                       ref={setFrameTitleSlot}
                     />
+                    <div className="mr-2" data-desktop-no-drag>
+                      <Suspense fallback={null}>
+                        <LazyAirgapCapsule tenantId={tenantId} />
+                      </Suspense>
+                    </div>
                   </div>
                 ) : null}
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">

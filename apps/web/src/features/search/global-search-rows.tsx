@@ -32,6 +32,8 @@ import {
   SparklesIcon,
   Sun03Icon,
 } from "@hugeicons/core-free-icons";
+import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
+import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import type { CSSProperties, ReactNode } from "react";
 
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -419,6 +421,8 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "new-goal") return Flag01Icon;
   if (id === "open-action-center") return Pulse01Icon;
   if (id === "toggle-sidebar") return Compass01Icon;
+  if (id === "toggle-airgap") return LockIcon;
+  if (id === "core-modules") return Layers01Icon;
   return Compass01Icon;
 }
 

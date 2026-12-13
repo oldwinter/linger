@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -335,10 +336,12 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 		d := *websocket.DefaultDialer
 		d.HandshakeTimeout = 10 * time.Second
 		d.TLSClientConfig = tlsCfg.Clone()
+		d.NetDialContext = airgap.WrapDialContext(d.NetDialContext, nil, "sync", "unknown")
 		dialer = &d
 	} else {
 		d := *cfg.Dialer
 		d.TLSClientConfig = mergeTunnelTLSConfig(d.TLSClientConfig, parsedPins)
+		d.NetDialContext = airgap.WrapDialContext(d.NetDialContext, nil, "sync", "unknown")
 		dialer = &d
 	}
 

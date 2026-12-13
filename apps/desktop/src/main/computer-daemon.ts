@@ -90,6 +90,7 @@ import type {
   CredentialStore,
 } from "./computer-credential.js";
 import type { DesktopConfig } from "./config.js";
+import { applyAirgapChildEnv, isDesktopAirgapEnabled } from "./airgap-guard.js";
 import { NetworkActivityBridge } from "./network-activity.js";
 import {
   applyDevLocalmodelsEnvironment,
@@ -424,6 +425,11 @@ export class ComputerDaemonModule implements Module {
   readonly networkActivity = new NetworkActivityBridge((message) =>
     this.#send(this.#child, message),
   );
+  readonly #pendingAirgapAcks = new Map<
+    string,
+    (ack: { enabled: boolean; blockedCount: number } | null) => void
+  >();
+  readonly #pendingModuleAcks = new Map<string, (acked: boolean) => void>();
   #driver?: HostDriver;
   #closingDriver?: Promise<void>;
   #state: RuntimeState = "stopped";
@@ -1085,6 +1091,76 @@ export class ComputerDaemonModule implements Module {
     this.#setState("stopped");
   }
 
+  async setAirgap(
+    enabled: boolean,
+    source = "desktop",
+    timeoutMs = 3_000,
+  ): Promise<{ readonly acked: boolean; readonly blockedCount: number }> {
+    if (!this.#child) {
+      return { acked: false, blockedCount: 0 };
+    }
+    const id = randomBytes(8).toString("hex");
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.#pendingAirgapAcks.delete(id);
+        resolve({ acked: false, blockedCount: 0 });
+      }, timeoutMs);
+      timer.unref?.();
+      this.#pendingAirgapAcks.set(id, (ack) => {
+        clearTimeout(timer);
+        if (!ack) {
+          resolve({ acked: false, blockedCount: 0 });
+          return;
+        }
+        resolve({ acked: true, blockedCount: ack.blockedCount });
+      });
+      const sent = this.#send(this.#child, {
+        type: "airgap.set",
+        id,
+        enabled,
+        source,
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.#pendingAirgapAcks.delete(id);
+        resolve({ acked: false, blockedCount: 0 });
+      }
+    });
+  }
+
+  async setRuntimeModule(
+    moduleId: string,
+    enabled: boolean,
+    timeoutMs = 3_000,
+  ): Promise<boolean> {
+    if (!this.#child) {
+      return false;
+    }
+    const id = randomBytes(8).toString("hex");
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.#pendingModuleAcks.delete(id);
+        resolve(false);
+      }, timeoutMs);
+      timer.unref?.();
+      this.#pendingModuleAcks.set(id, (acked) => {
+        clearTimeout(timer);
+        resolve(acked);
+      });
+      const sent = this.#send(this.#child, {
+        type: "module.set",
+        id,
+        module: moduleId,
+        enabled,
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.#pendingModuleAcks.delete(id);
+        resolve(false);
+      }
+    });
+  }
+
   // Stops the daemon for an explicit "Quit and Stop Tasks" or force-update
   // confirmation by sending a structured shutdown reason before closing stdin.
   async stopTasksAndTerminate(
@@ -1513,7 +1589,9 @@ export class ComputerDaemonModule implements Module {
         if (attached.outcome !== "fallback") return;
       }
       let env = this.#launchEnvironment(this.#env, config);
-      if (this.#options.resolveProxy) {
+      if (isDesktopAirgapEnabled()) {
+        env = applyAirgapChildEnv(env, true) as Record<string, string>;
+      } else if (this.#options.resolveProxy) {
         const startedAt = Date.now();
         const directUrls = [
           credential.gatewayUrl,
@@ -1637,6 +1715,9 @@ export class ComputerDaemonModule implements Module {
       app_version?: unknown;
       bridge_protocol_version?: unknown;
       events?: unknown;
+      enabled?: unknown;
+      blocked_count?: unknown;
+      ok?: unknown;
     };
     try {
       status = JSON.parse(line) as typeof status;
@@ -1661,6 +1742,26 @@ export class ComputerDaemonModule implements Module {
           activeOperations,
           activeModelInvokes,
         });
+      }
+      return;
+    }
+    if (status.type === "airgap.ack" && typeof status.id === "string") {
+      const resolve = this.#pendingAirgapAcks.get(status.id);
+      if (resolve) {
+        this.#pendingAirgapAcks.delete(status.id);
+        resolve({
+          enabled: status.enabled === true,
+          blockedCount:
+            typeof status.blocked_count === "number" ? status.blocked_count : 0,
+        });
+      }
+      return;
+    }
+    if (status.type === "module.ack" && typeof status.id === "string") {
+      const resolve = this.#pendingModuleAcks.get(status.id);
+      if (resolve) {
+        this.#pendingModuleAcks.delete(status.id);
+        resolve(status.ok === true);
       }
       return;
     }

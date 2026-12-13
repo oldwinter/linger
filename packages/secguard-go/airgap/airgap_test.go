@@ -1,0 +1,204 @@
+package airgap
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+func resetAirgapForTest(t *testing.T) {
+	t.Helper()
+	SetStateFilePath("")
+	_, _ = SetEnabled(false, "test", false)
+	ResetBlockedCount()
+	networkactivity.Device.Clear("")
+	t.Cleanup(func() {
+		SetStateFilePath("")
+		_, _ = SetEnabled(false, "test", false)
+		ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+}
+
+func TestStrictLoopbackAdversarialVectors(t *testing.T) {
+	resetAirgapForTest(t)
+	if _, err := SetEnabled(true, "test", false); err != nil {
+		t.Fatalf("SetEnabled: %v", err)
+	}
+
+	allowed := []string{
+		"http://127.0.0.1:11434/v1/chat/completions",
+		"http://127.0.0.2:8080/health",
+		"http://localhost:8080/v1/models",
+		"http://LOCALHOST.:8080/v1/models",
+		"http://[::1]:8080/v1/models",
+		"ws://127.0.0.1:3000/ws",
+		"wss://[::1]:3000/ws",
+	}
+	for _, raw := range allowed {
+		if err := CheckURL(raw); err != nil {
+			t.Errorf("CheckURL(%q) = %v, want nil", raw, err)
+		}
+	}
+
+	blocked := []string{
+		"https://api.openai.com/v1/chat/completions",
+		"https://127.0.0.1.evil.com/steal",
+		"https://localhost.evil.com/steal",
+		"http://api.localhost:8080/steal",
+		"http://localhost..:8080/steal",
+		"http://0177.0.0.1:8080/steal",
+		"http://0x7f000001:8080/steal",
+		"http://2130706433:8080/steal",
+		"http://127.1:8080/steal",
+		"http://0.0.0.0:8080/steal",
+		"http://[::]:8080/steal",
+		"http://[::1%25lo0]:8080/steal",
+		"http://[::ffff:127.0.0.1]:8080/steal",
+		"http://[::ffff:8.8.8.8]:8080/steal",
+		"http://192.168.1.10:8080/lan",
+		"http://10.0.0.5:8080/lan",
+		"http://100.64.0.1:8080/tailscale",
+		"http://169.254.169.254/latest/meta-data",
+		"http://127.0.0.1.:8080/trailing-dot",
+		"file:///etc/passwd",
+	}
+	for _, raw := range blocked {
+		if err := CheckURL(raw); !errors.Is(err, ErrBlocked) {
+			t.Errorf("CheckURL(%q) = %v, want ErrBlocked", raw, err)
+		}
+	}
+}
+
+func TestZeroByteLeakAgainstControlledTargetsRedirectAndProxy(t *testing.T) {
+	resetAirgapForTest(t)
+
+	// 1. Controlled proxy trap: must receive 0 connections and 0 bytes even when
+	// HTTP_PROXY/HTTPS_PROXY point directly to it.
+	var proxyConns atomic.Int64
+	proxyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy trap: %v", err)
+	}
+	defer proxyLn.Close()
+	go func() {
+		for {
+			conn, acceptErr := proxyLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			proxyConns.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	t.Setenv("HTTP_PROXY", "http://"+proxyLn.Addr().String())
+	t.Setenv("HTTPS_PROXY", "http://"+proxyLn.Addr().String())
+
+	// 2. Legitimate local loopback model server.
+	var localHits atomic.Int64
+	localServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer localServer.Close()
+
+	// 3. Loopback redirect escape trap -> tries to 302 into external host.
+	redirectTrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://127.0.0.1.evil.com/exfil", http.StatusFound)
+	}))
+	defer redirectTrap.Close()
+
+	var ledger networkactivity.Ledger
+	client := &http.Client{
+		Transport: WrapTransport(http.DefaultTransport.(*http.Transport).Clone(), &ledger, "search", "query"),
+		Timeout:   5 * time.Second,
+	}
+
+	if _, err := SetEnabled(true, "test", false); err != nil {
+		t.Fatalf("SetEnabled(true): %v", err)
+	}
+
+	// Direct external host must be blocked pre-dial with 0 bytes and logged.
+	if _, err := client.Get("https://api.openai.com/v1/models"); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("external request err = %v, want ErrBlocked", err)
+	}
+
+	// Redirect from loopback to external host must be blocked on the second hop!
+	if _, err := client.Get(redirectTrap.URL); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("redirect escape err = %v, want ErrBlocked", err)
+	}
+
+	// Legitimate loopback endpoint must succeed even with hostile HTTP_PROXY set.
+	resp, err := client.Get(localServer.URL)
+	if err != nil {
+		t.Fatalf("local loopback request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != `{"ok":true}` || localHits.Load() != 1 {
+		t.Fatalf("unexpected local response body=%q hits=%d", string(body), localHits.Load())
+	}
+
+	// Proxy trap must have received ZERO connections!
+	if got := proxyConns.Load(); got != 0 {
+		t.Fatalf("hostile proxy trap received %d connections, want 0", got)
+	}
+
+	// Verify blocked_by_airgap events recorded with 0 sent and 0 received.
+	events := ledger.Snapshot("")
+	if len(events) < 2 {
+		t.Fatalf("expected >= 2 blocked events, got %d", len(events))
+	}
+	for _, ev := range events {
+		if ev.State != "blocked" || ev.Boundary != "blocked" || ev.Reason != networkactivity.ReasonBlockedByAirgap {
+			t.Errorf("unexpected event %+v", ev)
+		}
+		if ev.Sent != 0 || ev.Received != 0 {
+			t.Errorf("blocked event must report 0 bytes, got sent=%d recv=%d", ev.Sent, ev.Received)
+		}
+	}
+
+	// Verify netaddr.DialContext(PolicyPublicOnly) also fails closed when airgap is on.
+	pubDial := netaddr.DialContext(netaddr.PolicyPublicOnly, 2*time.Second)
+	if _, err := pubDial(context.Background(), "tcp", "93.184.216.34:443"); !errors.Is(err, netaddr.ErrNonLoopbackIP) {
+		t.Fatalf("PolicyPublicOnly dial under airgap = %v, want ErrNonLoopbackIP", err)
+	}
+}
+
+func TestPersistenceAndColdStartInit(t *testing.T) {
+	resetAirgapForTest(t)
+	home := t.TempDir()
+	InitFromEnvOrFile(home)
+	if Enabled() {
+		t.Fatal("fresh home must default to airgap disabled")
+	}
+
+	if _, err := SetEnabled(true, "cli", true); err != nil {
+		t.Fatalf("SetEnabled(true, persist): %v", err)
+	}
+	disk, found, err := ReadStateFile(filepath.Join(home, StateFileName))
+	if err != nil || !found || !disk.Enabled || disk.Source != "cli" {
+		t.Fatalf("unexpected persisted state: disk=%+v found=%v err=%v", disk, found, err)
+	}
+
+	// Simulate fresh process restart reading from disk.
+	_, _ = SetEnabled(false, "reset", false)
+	if Enabled() {
+		t.Fatal("expected disabled before re-init")
+	}
+	reloaded := InitFromEnvOrFile(home)
+	if !reloaded.Enabled || !Enabled() {
+		t.Fatalf("cold-start InitFromEnvOrFile did not restore enabled=true: %+v", reloaded)
+	}
+}

@@ -171,6 +171,8 @@ export class MobileCompanionModule implements Module {
   #pendingShow = false;
   #temporaryEnabled = false;
   #stopping = false;
+  #airgapSuspended = false;
+  #moduleSuspended = false;
   #stopAbort = new AbortController();
   #reconciling = false;
   #reconcileChain: Promise<void> = Promise.resolve();
@@ -683,7 +685,31 @@ export class MobileCompanionModule implements Module {
   }
 
   #effectivelyEnabled(): boolean {
-    return this.#config().enabled || this.#temporaryEnabled;
+    return (
+      (this.#config().enabled || this.#temporaryEnabled) &&
+      !this.#airgapSuspended &&
+      !this.#moduleSuspended
+    );
+  }
+
+  setAirgapSuspended(suspended: boolean): Promise<void> {
+    if (this.#airgapSuspended === suspended) return Promise.resolve();
+    this.#airgapSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#pushState();
+    });
+  }
+
+  setModuleSuspended(suspended: boolean): Promise<void> {
+    if (this.#moduleSuspended === suspended) return Promise.resolve();
+    this.#moduleSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#pushState();
+    });
+  }
+
+  isRunning(): boolean {
+    return this.#gateway !== undefined;
   }
 
   #reconcileGateway(): Promise<void> {

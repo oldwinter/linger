@@ -91,6 +91,7 @@ export class IMessageModule implements Module {
   readonly #unsubscribe: (() => void)[] = [];
   readonly #stopping = new AbortController();
   #stopped = false;
+  #moduleSuspended = false;
   // What the next stop must forget: the reply target after new handles, or
   // everything after the switch was turned off.
   #forget: "none" | "target" | "all" = "none";
@@ -176,7 +177,23 @@ export class IMessageModule implements Module {
   // Starting needs every check passed; only a clear negative stops a
   // running bridge, so a check that could not answer this time (`unknown`,
   // e.g. an osascript timeout) keeps the previous decision.
+  setModuleSuspended(suspended: boolean): void {
+    if (this.#moduleSuspended === suspended) return;
+    this.#moduleSuspended = suspended;
+    if (suspended) {
+      // Preserve persisted channel state when temporarily disabled via Core Modules.
+      this.#forget = "none";
+    }
+    this.#syncBridge();
+    this.#publish();
+  }
+
+  isRunning(): boolean {
+    return this.#bridge !== undefined;
+  }
+
   #shouldRun(): boolean {
+    if (this.#moduleSuspended) return false;
     const { enabled, handles } = this.#ctx!.config.get().imessage;
     const checks = this.#checks;
     const pairing = this.#activePairing(false);

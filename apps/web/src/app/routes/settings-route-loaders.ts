@@ -20,6 +20,7 @@ export type SettingsRouteKey =
   | "system"
   | "privacy-router"
   | "enterprise"
+  | "modules"
   | "labs"
   | "about";
 
@@ -128,6 +129,12 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/enterprise/enterprise-settings-page")
         ).EnterpriseSettingsPage,
+      };
+    case "modules":
+      return {
+        Component: (
+          await import("@/features/core-modules/core-modules-settings-page")
+        ).CoreModulesSettingsPage,
       };
     case "labs":
       return {

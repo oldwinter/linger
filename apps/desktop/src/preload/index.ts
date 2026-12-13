@@ -6,6 +6,8 @@ import {
   supportsFramelessVoiceIsland,
   type ComputerStatus,
   type DeferredBackgroundUpgradeState,
+  type DesktopAirgapState,
+  type DesktopCoreModulesState,
   type DesktopDriverInstallState,
   type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
@@ -263,6 +265,35 @@ const api: LingerDesktopApi = {
       };
     },
     run: (command) => ipcRenderer.invoke(IPC.tailscaleMeshRun, command),
+  },
+  airgap: {
+    getState: () => ipcRenderer.invoke(IPC.airgapState),
+    setEnabled: (enabled, source) =>
+      ipcRenderer.invoke(IPC.airgapSet, { enabled, source }),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: DesktopAirgapState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.airgapStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.airgapStateEvent, listener);
+      };
+    },
+  },
+  coreModules: {
+    getState: () => ipcRenderer.invoke(IPC.coreModulesState),
+    setEnabled: (moduleId, enabled) =>
+      ipcRenderer.invoke(IPC.coreModulesSet, { moduleId, enabled }),
+    resetDefaults: () => ipcRenderer.invoke(IPC.coreModulesReset),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DesktopCoreModulesState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.coreModulesStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.coreModulesStateEvent, listener);
+      };
+    },
   },
   diagnostics: {
     save: () => ipcRenderer.invoke(IPC.diagnosticsSave),

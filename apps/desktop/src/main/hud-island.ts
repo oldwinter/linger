@@ -196,6 +196,7 @@ export class HudIslandModule implements Module {
   #ctx: ModuleContext | undefined;
   #window: BrowserWindow | undefined;
   #stopping = false;
+  #moduleSuspended = false;
   #programmaticMove = false;
   #dropActive = false;
   #expanded = false;
@@ -407,7 +408,34 @@ export class HudIslandModule implements Module {
   }
 
   isEnabled(): boolean {
+    if (this.#moduleSuspended) return false;
     return this.#ctx?.config.get().hudIsland?.enabled ?? false;
+  }
+
+  isWindowAlive(): boolean {
+    return Boolean(this.#window && !this.#window.isDestroyed());
+  }
+
+  setModuleSuspended(suspended: boolean): void {
+    if (this.#moduleSuspended === suspended) return;
+    this.#moduleSuspended = suspended;
+    if (!this.#ctx || this.#stopping) return;
+    if (suspended) {
+      this.#dropActive = false;
+      this.#expanded = false;
+      this.#userExpandedHub = false;
+      this.#clearDecisionFeedback();
+      this.#clearGhostHideTimer();
+      this.#destroyWindow();
+    } else if (
+      (this.#ctx.config.get().hudIsland?.enabled ?? false) &&
+      !headlessDisplay() &&
+      !this.#pocketHandoff().isScreenLocked()
+    ) {
+      this.#ensureWindow(false);
+      this.#syncVisibilityAndState();
+    }
+    this.#ctx.bus.emit("hud-island.changed");
   }
 
   hasCustomPosition(): boolean {
@@ -419,7 +447,7 @@ export class HudIslandModule implements Module {
   }
 
   show(): void {
-    if (!this.#ctx || this.#stopping) return;
+    if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
     this.#updateHudConfig({ enabled: true });
     if (!headlessDisplay() && !this.#pocketHandoff().isScreenLocked()) {
       this.#ensureWindow(false);
@@ -460,7 +488,13 @@ export class HudIslandModule implements Module {
   }
 
   focus(): void {
-    if (!this.#ctx || this.#stopping || headlessDisplay()) return;
+    if (
+      !this.#ctx ||
+      this.#stopping ||
+      this.#moduleSuspended ||
+      headlessDisplay()
+    )
+      return;
     if (!this.isEnabled()) {
       this.#updateHudConfig({ enabled: true });
       this.#ctx.bus.emit("hud-island.changed");

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -649,6 +650,19 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 	lease, valid := p.lookupLease(candidateToken)
 	if !valid {
 		writeExternalGatewayJSONError(w, http.StatusUnauthorized, "EXTGW_UNAUTHORIZED", "Operation capability token is invalid or revoked.")
+		return
+	}
+
+	// Magpie listens on 127.0.0.1 but proxies to cloud model vendors; under
+	// Air-Gapped Mode refuse fail-closed with 0 bytes forwarded upstream.
+	if airgap.Enabled() {
+		airgap.RecordBlocked(&networkactivity.Device, lease.activity, "gateway", "prompt", "localhost")
+		writeExternalGatewayJSONError(
+			w,
+			http.StatusForbidden,
+			airgap.ErrorCodeCloudModelBlocked,
+			"Air-Gapped Mode is active: external cloud model gateways are blocked. Switch to a local model to continue.",
+		)
 		return
 	}
 

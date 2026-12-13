@@ -24,7 +24,13 @@ import { isValidSemver } from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
 import { createWindowAgentPackages } from "./agent-packages.js";
+import {
+  createAirgapDisableConfirmer,
+  createAirgapGuardedFetches,
+} from "./airgap-bootstrap.js";
+import { AirgapController } from "./airgap-controller.js";
 import { AppMenuModule } from "./app-menu.js";
+import { CoreModulesController } from "./core-modules-controller.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
 import { ArtifactFolders } from "./artifact-folders.js";
@@ -128,11 +134,9 @@ import {
   screenCaptureRegistrationOptions,
   SystemPermissions,
 } from "./system-permissions.js";
-import { createProxiedFetch } from "./system-proxy.js";
 import { TrayModule } from "./tray.js";
 import { updateNotice } from "./tray-menu.js";
 import { observeDesktop } from "./network-activity.js";
-import { createUpdateTransportFetch } from "./update-fetch.js";
 import type {
   BundleModuleId,
   LocalReleaseDescriptor,
@@ -302,25 +306,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       : undefined;
   };
   const loginShell = resolveLoginShell(log);
-  const outboundFetch = createProxiedFetch({
-    env: process.env,
-    loginShellEnv: loginShell,
-    defaultFetch: (input, init) => net.fetch(input, init),
-    createProxySession: () =>
-      session.fromPartition("linger-outbound-proxy", { cache: false }),
-    onResolved: ({ source, ms }) =>
-      log.info("desktop.outbound_proxy", { source, ms }),
-    onError: (error) =>
-      log.warn("desktop.outbound_proxy_failed", { error: String(error) }),
-  });
-  // BundleUpdater performs hop-by-hop redirect validation and must not use
-  // Electron's net.fetch with redirect:"manual" (which rejects/cancels 3xx).
-  // Keep Node updateFetch proxy resolution and redirect guards on each hop.
-  const bundleUpdateFetch = createUpdateTransportFetch({
-    env: process.env,
-    loginShellEnv: loginShell,
-    resolveProxy: (url) => session.defaultSession.resolveProxy(url),
-  });
+  const { outboundFetch, bundleUpdateFetch } = createAirgapGuardedFetches(
+    loginShell,
+    log,
+    {
+      netFetch: (input, init) => net.fetch(input, init),
+      fromPartition: (part, opts) => session.fromPartition(part, opts),
+      resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    },
+  );
   const shellDaemonPath = daemonExecutable();
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
   const bundleStoreRef: { current?: BundleStoreModule } = {};
@@ -1125,6 +1119,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       credentials: "include",
       signal,
     });
+  const airgapController = new AirgapController({
+    homeDir: lingerHome(process.env),
+    confirmDisable: createAirgapDisableConfirmer(dialog),
+  });
+  const coreModulesController = new CoreModulesController();
   const modules: Module[] = [
     {
       name: "Config",
@@ -1162,6 +1161,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     localServer,
     mobileCompanion,
     tailscaleMesh,
+    airgapController,
+    coreModulesController,
     bundleUpdater,
     releaseOrchestrator,
     diagnostics,

@@ -4,6 +4,13 @@ import { isRecord } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { readBodyWithLimit, type HttpHost } from "../http-host.js";
+import {
+  isNodeAirgapEnabled,
+  isNodeModuleDisabled,
+  onNodeAirgapChange,
+  onNodeModulesChange,
+  recordNodeAirgapBlocked,
+} from "../airgap-runtime.js";
 import { hasBearerToken } from "@linger/service-kit/node";
 import type { ChannelPairingProvider, PairingPollResult } from "./adapter.js";
 import { readChannelsConfig, type ChannelsConfig } from "./config.js";
@@ -178,6 +185,21 @@ export async function startChannelsService(
     }
 
     if (pathname === PAIRINGS_PATH && request.method === "POST") {
+      if (isNodeAirgapEnabled()) {
+        recordNodeAirgapBlocked("channel", "sync", "ilinkai.weixin.qq.com");
+        return errorResponse(
+          403,
+          "AIRGAP_BLOCKED",
+          "Air-Gapped Mode is active: external IM channel pairing is blocked.",
+        );
+      }
+      if (isNodeModuleDisabled("external-connectors")) {
+        return errorResponse(
+          503,
+          "MODULE_DISABLED",
+          "External Connectors module is disabled in Settings > Modules.",
+        );
+      }
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return parsed.response;
       const body = parsed.value;
@@ -273,6 +295,15 @@ export async function startChannelsService(
     return errorResponse(404, "NOT_FOUND", "Channel route not found");
   };
 
+  const syncSupervisorPause = (): void => {
+    supervisor?.setPaused(
+      isNodeAirgapEnabled() || isNodeModuleDisabled("external-connectors"),
+    );
+  };
+  syncSupervisorPause();
+  const offAirgap = onNodeAirgapChange(syncSupervisorPause);
+  const offModules = onNodeModulesChange(syncSupervisorPause);
+
   const unmount = options.http.mount({
     prefixes: [CHANNELS_PREFIX, RECONCILE_PATH, WAKE_PATH],
     fetch: handleRequest,
@@ -280,12 +311,15 @@ export async function startChannelsService(
 
   return {
     started() {
+      syncSupervisorPause();
       supervisor?.startBackgroundLoops();
     },
     stopping() {
       void supervisor?.stop();
     },
     async stop() {
+      offAirgap();
+      offModules();
       unmount();
       await supervisor?.stop();
     },

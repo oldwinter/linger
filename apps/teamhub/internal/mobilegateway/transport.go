@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/crypto/curve25519"
@@ -806,7 +807,7 @@ func relayDialer(publicOnly bool) *websocket.Dialer {
 	}
 	return &websocket.Dialer{
 		HandshakeTimeout: handshakeTimeout,
-		NetDialContext:   dialer.DialContext,
+		NetDialContext:   airgap.WrapDialContext(dialer.DialContext, nil, "sync", "unknown"),
 		Proxy:            nil,
 	}
 }
@@ -822,6 +823,9 @@ func checkRelayDialAddress(address string, publicOnly bool) error {
 	addr, parseErr := netip.ParseAddr(host)
 	if parseErr != nil || !addr.IsValid() || addr.Zone() != "" {
 		return errRelayAddress
+	}
+	if airgap.Enabled() && !netaddr.IsLoopbackIP(addr) {
+		return airgap.ErrBlocked
 	}
 	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
 		return errRelayAddress

@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ComponentType } from "react";
 
+import { createCoreModuleRouteComponent } from "@/features/core-modules/core-module-route-gate";
 import { createExperimentalRouteComponent } from "@/features/labs/route";
 
 import {
@@ -106,8 +107,13 @@ export async function loadSecondaryRoute(
       };
     case "work-items":
       return {
-        Component: (await import("@/features/work-items/work-items-page"))
-          .WorkItemsPage,
+        Component: createCoreModuleRouteComponent(
+          "work-dashboard",
+          async () => ({
+            Component: (await import("@/features/work-items/work-items-page"))
+              .WorkItemsPage,
+          }),
+        ),
       };
     case "work-item-pair":
       return {
@@ -151,13 +157,23 @@ export async function loadSecondaryRoute(
       };
     case "connected-apps":
       return {
-        Component: (await import("@/features/apps/connected-apps-page"))
-          .ConnectedAppsPage,
+        Component: createCoreModuleRouteComponent(
+          "external-connectors",
+          async () => ({
+            Component: (await import("@/features/apps/connected-apps-page"))
+              .ConnectedAppsPage,
+          }),
+        ),
       };
     case "routines":
       return {
-        Component: (await import("@/features/routines/routines-page"))
-          .RoutinesPage,
+        Component: createCoreModuleRouteComponent(
+          "routines-proactive",
+          async () => ({
+            Component: (await import("@/features/routines/routines-page"))
+              .RoutinesPage,
+          }),
+        ),
       };
     case "briefing":
       return {
@@ -182,18 +198,33 @@ export async function loadSecondaryRoute(
       };
     case "moments":
       return {
-        Component: (await import("@/features/personal-pulse/moments-page"))
-          .MomentsPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-pulse",
+          async () => ({
+            Component: (await import("@/features/personal-pulse/moments-page"))
+              .MomentsPage,
+          }),
+        ),
       };
     case "ideas":
       return {
-        Component: (await import("@/features/personal-pulse/ideas-page"))
-          .IdeasPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-pulse",
+          async () => ({
+            Component: (await import("@/features/personal-pulse/ideas-page"))
+              .IdeasPage,
+          }),
+        ),
       };
     case "goals":
       return {
-        Component: (await import("@/features/personal-pulse/goals-page"))
-          .GoalsPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-pulse",
+          async () => ({
+            Component: (await import("@/features/personal-pulse/goals-page"))
+              .GoalsPage,
+          }),
+        ),
       };
     case "evolution-atlas":
       return {

@@ -4453,6 +4453,42 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/local/airgap": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read local Air-Gapped Mode state, blocked count, and honest enforcement boundary from a loopback-only TeamHub. */
+    get: operations["getLocalAirgapStatus"];
+    /** Atomically enable or disable local Air-Gapped Mode without restarting services. */
+    put: operations["setLocalAirgapStatus"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local/runtime-modules": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read which Core Modules have paused local TeamHub background execution. */
+    get: operations["getLocalRuntimeModules"];
+    /** Update which Core Modules pause local TeamHub background scheduling without deleting user data. */
+    put: operations["setLocalRuntimeModules"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/web-search/backends": {
     parameters: {
       query?: never;
@@ -17330,6 +17366,7 @@ export interface components {
       received: number;
       estimated: boolean;
       state: string;
+      reason?: string;
       room?: string;
       turn?: string;
     };
@@ -17342,6 +17379,38 @@ export interface components {
       /** @enum {string} */
       action: "clear" | "enable" | "disable" | "approve" | "deny";
       id?: string;
+    };
+    /** @enum {string} */
+    AirgapEnforcementStatus: "active" | "inactive" | "unreachable";
+    AirgapEnforcementMap: {
+      teamhub: components["schemas"]["AirgapEnforcementStatus"];
+      node_services: components["schemas"]["AirgapEnforcementStatus"];
+      daemon?: components["schemas"]["AirgapEnforcementStatus"];
+      desktop?: components["schemas"]["AirgapEnforcementStatus"];
+    };
+    AirgapHonestBoundary: {
+      enforced: string[];
+      not_enforced: string[];
+    };
+    AirgapStatus: {
+      enabled: boolean;
+      updated_at?: string;
+      source?: string;
+      /** Format: int64 */
+      blocked_count: number;
+      enforcement: components["schemas"]["AirgapEnforcementMap"];
+      honest_boundary: components["schemas"]["AirgapHonestBoundary"];
+    };
+    AirgapToggleRequest: {
+      enabled: boolean;
+      /** @enum {string} */
+      source?: "ui" | "tray" | "cli" | "deeplink" | "runtime";
+    };
+    LocalRuntimeModulesState: {
+      disabled_ids: string[];
+    };
+    LocalRuntimeModulesUpdateRequest: {
+      disabled_ids: string[];
     };
     /**
      * @description A backend that runs searches.
@@ -30035,6 +30104,104 @@ export interface operations {
           [name: string]: unknown;
         };
         content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  getLocalAirgapStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current local Air-Gapped Mode state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AirgapStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  setLocalAirgapStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AirgapToggleRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local Air-Gapped Mode state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AirgapStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  getLocalRuntimeModules: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current local runtime module pause state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalRuntimeModulesState"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  setLocalRuntimeModules: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalRuntimeModulesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local runtime module pause state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalRuntimeModulesState"];
+        };
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];

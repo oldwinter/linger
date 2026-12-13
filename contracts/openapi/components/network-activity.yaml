@@ -55,6 +55,8 @@ components:
           type: boolean
         state:
           type: string
+        reason:
+          type: string
         room:
           type: string
         turn:

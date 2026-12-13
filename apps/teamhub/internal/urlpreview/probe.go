@@ -12,7 +12,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // Framing is what a probe learned about framing a page.
@@ -101,6 +103,9 @@ func newProber(s settings) *Prober {
 	// disallowed, then dial the verified IP literal through guarded so DNS
 	// rebinding and mixed public/private records cannot bypass SSRF checks.
 	directDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if airgap.Enabled() {
+			return nil, airgap.ErrBlocked
+		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, errNotProbed
@@ -171,7 +176,10 @@ func newProber(s settings) *Prober {
 		slots:    make(chan struct{}, maxConcurrentProbes),
 		direct:   &http.Client{Transport: transport(nil, directDial), CheckRedirect: lastResponse},
 		proxied: &http.Client{
-			Transport:     transport(strictProxy, (&net.Dialer{Timeout: probeTimeout}).DialContext),
+			Transport: transport(
+				strictProxy,
+				airgap.WrapDialContext((&net.Dialer{Timeout: probeTimeout}).DialContext, nil, "sync", "url"),
+			),
 			CheckRedirect: lastResponse,
 		},
 	}
@@ -181,6 +189,12 @@ func newProber(s settings) *Prober {
 // served over pageScheme ("http" or "https"; empty when unknown). It fails
 // only for an invalid URL; a page it did not read is Unknown.
 func (p *Prober) Probe(ctx context.Context, rawURL, pageScheme string) (Framing, error) {
+	if airgap.Enabled() {
+		if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+			airgap.RecordBlocked(nil, networkactivity.Scope{}, "preview", "url_preview", parsed.Hostname())
+		}
+		return Unknown, nil
+	}
 	target, err := parsePage(rawURL)
 	if err != nil {
 		return "", err

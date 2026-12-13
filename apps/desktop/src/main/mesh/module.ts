@@ -166,6 +166,8 @@ export class TailscaleMeshModule implements Module {
   #transitionEpoch = 0;
   #transitionAbort: AbortController | undefined;
   #stopping = false;
+  #airgapSuspended = false;
+  #moduleSuspended = false;
 
   constructor(options: TailscaleMeshModuleOptions = {}) {
     this.#options = options;
@@ -592,10 +594,34 @@ export class TailscaleMeshModule implements Module {
     };
   }
 
+  setAirgapSuspended(suspended: boolean): Promise<void> {
+    if (this.#airgapSuspended === suspended) return Promise.resolve();
+    this.#airgapSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#ctx?.bus.emit("tailscale-mesh.changed");
+    });
+  }
+
+  setModuleSuspended(suspended: boolean): Promise<void> {
+    if (this.#moduleSuspended === suspended) return Promise.resolve();
+    this.#moduleSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#ctx?.bus.emit("tailscale-mesh.changed");
+    });
+  }
+
+  isRunning(): boolean {
+    return this.#gateway !== undefined;
+  }
+
   async #reconcileGateway(): Promise<void> {
     if (this.#stopping) return;
     const config = this.#config();
-    const shouldRun = config.enabled && this.#mode() === "local_hub";
+    const shouldRun =
+      !this.#airgapSuspended &&
+      !this.#moduleSuspended &&
+      config.enabled &&
+      this.#mode() === "local_hub";
 
     if (!shouldRun) {
       this.#hubError = undefined;

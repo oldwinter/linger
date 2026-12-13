@@ -94,6 +94,11 @@ type Config struct {
 	// rejects non-probe HTTP requests with 503 + Retry-After and defers
 	// background DB writers until the file is removed.
 	WriteFenceFile string
+	// AirgapHome points to LINGER_HOME for persisting airgap-state.json on local
+	// desktop installations. AirgapMode activates fail-closed loopback-only mode
+	// from startup when LINGER_AIRGAP_MODE=1.
+	AirgapHome string
+	AirgapMode bool
 	// The optional features: each is assembled from its own group, and one
 	// whose configuration is missing is not built.
 	ExternalApps     ExternalAppsConfig
@@ -297,6 +302,7 @@ func Load(edits ...func(*Config)) (Config, error) {
 	if err := applyCompanion(&cfg); err != nil {
 		return Config{}, err
 	}
+	applyAirgap(&cfg)
 	// Caller edits land after every environment-reading helper, so a valid
 	// override cannot be clobbered, and before validate, so no edit can
 	// smuggle an invalid value past it.
@@ -725,6 +731,12 @@ func applyRoutinePrecheck(cfg *Config) error {
 		cfg.RoutinePrecheck.Timeout = timeout
 	}
 	return nil
+}
+
+func applyAirgap(cfg *Config) {
+	setNonemptyEnvironment(&cfg.AirgapHome, "LINGER_HOME")
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv("LINGER_AIRGAP_MODE")))
+	cfg.AirgapMode = raw == "1" || raw == "true" || raw == "yes" || raw == "on"
 }
 
 func setNonemptyEnvironment(target *string, name string) {
