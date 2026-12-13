@@ -843,15 +843,17 @@ export class ComputerDaemonModule implements Module {
       this.#expectedDaemonExecutable = options.executablePath;
       this.#cachedExpectedSha256 = undefined;
     }
-    if (options.appVersion !== undefined) {
+    if (options.appVersion !== undefined)
       this.#expectedAppVersion = options.appVersion;
-    }
-    if (options.binarySha256 !== undefined) {
+    if (options.binarySha256 !== undefined)
       this.#expectedBinarySha256Override = options.binarySha256;
-    }
     this.#pendingBinaryRotation = false;
     this.#pendingReloadShutdownReason = options.shutdownReason;
     this.#requestRestart(options.whenIdle ?? true);
+  }
+  refreshRuntimeEnvironment(extraEnv: Readonly<Record<string, string>>): void {
+    this.#extraEnv = { ...(this.#extraEnv ?? {}), ...extraEnv };
+    this.#requestRestart(true, { waitForModelInvokes: true });
   }
 
   // The localmodels --base-dir the daemon runs with, read from the same

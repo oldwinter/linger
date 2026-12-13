@@ -1,10 +1,22 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import zlib, { createZstdCompress } from "node:zlib";
+import { createWriteStream } from "node:fs";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -23,8 +35,12 @@ import {
 } from "../../../scripts/build-native-runtime.mjs";
 import { desktopActivity } from "../network-activity.js";
 import {
+  createDesktopOptionalPackManager,
   createPackArchive,
   CUA_MACOS_TEAM_ID,
+  detectBundledPackDirs,
+  detectDesktopPackageProfile,
+  extractPackArchive,
   OptionalPackManager,
   OptionalPackRequiredError,
   registerOptionalPacksIpc,
@@ -860,5 +876,529 @@ describe("Wave 2B desktop optional capability packs", () => {
     expect(validated).toContain(
       "cli/computer-tools/node_modules/jiti/package.json",
     );
+  });
+
+  it("streams multi-file archives with PAX long paths and blocks decompression bombs, single-file oversizes, and entry floods (#1094 / #1085)", async () => {
+    const work = await makeTempDir("linger-optpack-stream-");
+
+    // 1. Valid multi-file archive including >100-char PAX path, empty file, and multi-chunk payload.
+    const src = path.join(work, "valid-src");
+    const longDir = path.join(
+      src,
+      "nested-directory-segment-alpha",
+      "nested-directory-segment-beta",
+      "nested-directory-segment-gamma",
+      "nested-directory-segment-delta",
+    );
+    await mkdir(longDir, { recursive: true });
+    const longRel =
+      "nested-directory-segment-alpha/nested-directory-segment-beta/nested-directory-segment-gamma/nested-directory-segment-delta/long-file-name.txt";
+    const bigPayload = Buffer.alloc(512 * 1024);
+    for (let i = 0; i < bigPayload.length; i += 1) {
+      bigPayload[i] = (i * 13 + (i >> 5) * 7) & 0xff;
+    }
+    await writeFile(path.join(src, "large.bin"), bigPayload);
+    await writeFile(path.join(src, "empty.txt"), "");
+    await writeFile(path.join(src, "run.sh"), "#!/bin/sh\necho ok\n", {
+      mode: 0o755,
+    });
+    await writeFile(path.join(longDir, "long-file-name.txt"), "pax-content");
+
+    const validArchive = path.join(work, "valid.tar.zst");
+    await createPackArchive(src, validArchive, "tar.zst");
+    const outValid = path.join(work, "out-valid");
+    const extracted = await extractPackArchive(
+      validArchive,
+      "tar.zst",
+      outValid,
+    );
+    expect(extracted).toContain("large.bin");
+    expect(extracted).toContain("empty.txt");
+    expect(extracted).toContain("run.sh");
+    expect(extracted).toContain(longRel);
+    expect(await readFile(path.join(outValid, "large.bin"))).toEqual(
+      bigPayload,
+    );
+    expect(await readFile(path.join(outValid, "empty.txt"), "utf8")).toBe("");
+    expect(await readFile(path.join(outValid, longRel), "utf8")).toBe(
+      "pax-content",
+    );
+    if (process.platform !== "win32") {
+      expect((await stat(path.join(outValid, "run.sh"))).mode & 0o111).not.toBe(
+        0,
+      );
+    }
+
+    // 2. Entry-count limit enforcement.
+    await expect(
+      extractPackArchive(validArchive, "tar.zst", path.join(work, "out-maxe"), {
+        maxEntries: 2,
+      }),
+    ).rejects.toThrow(/maximum entry count/i);
+
+    // 3. Single-file size limit enforcement.
+    await expect(
+      extractPackArchive(validArchive, "tar.zst", path.join(work, "out-maxf"), {
+        maxFileBytes: 64 * 1024,
+      }),
+    ).rejects.toThrow(/exceeds maximum file size/i);
+
+    // 4. 64 MiB zero-filled decompression bomb (~2 KiB compressed, >30,000x ratio)
+    // is rejected immediately at the header without buffering 64 MiB.
+    const bombSize = 64 * 1024 * 1024;
+    const header = Buffer.alloc(512, 0);
+    Buffer.from("payload.bin", "utf8").copy(header, 0);
+    header.write("0000644\0", 100, "ascii");
+    header.write("0000000\0", 108, "ascii");
+    header.write("0000000\0", 116, "ascii");
+    header.write(`${bombSize.toString(8).padStart(11, "0")}\0`, 124, "ascii");
+    header.write("00000000000\0", 136, "ascii");
+    header.fill(0x20, 148, 156);
+    header.write("0", 156, 1, "ascii");
+    header.write("ustar\0", 257, "ascii");
+    header.write("00", 263, "ascii");
+    let checksum = 0;
+    for (let i = 0; i < 512; i += 1) checksum += header[i] ?? 0;
+    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+
+    const bombArchive = path.join(work, "bomb.tar.zst");
+    const zeroChunk = Buffer.alloc(1024 * 1024, 0);
+    async function* generateBombTar() {
+      yield header;
+      for (let i = 0; i < 64; i += 1) yield zeroChunk;
+      yield Buffer.alloc(1024, 0);
+    }
+    await pipeline(
+      Readable.from(generateBombTar()),
+      createZstdCompress({
+        params: { [zlib.constants.ZSTD_c_compressionLevel]: 12 },
+      }),
+      createWriteStream(bombArchive),
+    );
+    const bombArchiveStat = await stat(bombArchive);
+    expect(bombArchiveStat.size).toBeLessThan(32 * 1024);
+
+    const bombDest = path.join(work, "out-bomb");
+    await expect(
+      extractPackArchive(bombArchive, "tar.zst", bombDest, {
+        maxTotalBytes: 4 * 1024 * 1024,
+        maxFileBytes: 128 * 1024 * 1024,
+      }),
+    ).rejects.toThrow(/decompressed size exceeds maximum limit/i);
+    expect(existsSync(path.join(bombDest, "payload.bin"))).toBe(false);
+  });
+
+  it("wires createDesktopOptionalPackManager end-to-end against a real local signed HTTP feed without mocking loadManifest (#1062)", async () => {
+    const work = await makeTempDir("linger-optpack-e2e-");
+    const src = path.join(work, "voice-payload");
+    await mkdir(
+      path.join(src, "node_modules", "@linger", "voice-runtime", "dist"),
+      {
+        recursive: true,
+      },
+    );
+    await writeFile(
+      path.join(
+        src,
+        "node_modules",
+        "@linger",
+        "voice-runtime",
+        "dist",
+        "main.js",
+      ),
+      "export const voiceReady = true;\n",
+    );
+    const archiveFile = path.join(
+      work,
+      "LingerX-0.6.0-optional-voice-linux-x64.tar.zst",
+    );
+    const packed = await createPackArchive(src, archiveFile, "tar.zst");
+    const archiveBytes = await readFile(archiveFile);
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const publicKeyPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const manifestPayload = {
+      schema: 2,
+      version: "0.6.0",
+      channel: "daily",
+      components: [
+        {
+          id: "voice",
+          label: "Voice Calls & Meeting Recorder",
+          mode: "expert",
+          required: false,
+          defaultSelected: false,
+          targets: {
+            "linux-x64": {
+              // Relative URL resolved against releases root (NOT channels/daily/).
+              url: "download/v0.6.0/LingerX-0.6.0-optional-voice-linux-x64.tar.zst",
+              sizeBytes: packed.bytes,
+              sha256: packed.sha256,
+              format: "tar.zst",
+              extractTo: "extensions/voice",
+            },
+          },
+        },
+      ],
+    };
+    const rawManifest = Buffer.from(
+      JSON.stringify(manifestPayload, null, 2),
+      "utf8",
+    );
+    const sigBase64 = sign(null, rawManifest, privateKey).toString("base64");
+    const requestedPaths: string[] = [];
+
+    const { baseUrl } = await startServer((req, res) => {
+      requestedPaths.push(req.url ?? "");
+      if (req.url === "/channels/daily/manifest.json") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(rawManifest);
+        return;
+      }
+      if (req.url === "/channels/daily/manifest.json.sig") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end(`${sigBase64}\n`);
+        return;
+      }
+      if (
+        req.url ===
+        "/download/v0.6.0/LingerX-0.6.0-optional-voice-linux-x64.tar.zst"
+      ) {
+        res.writeHead(200, {
+          "content-type": "application/zstd",
+          "content-length": String(archiveBytes.length),
+        });
+        res.end(archiveBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const installedEvents: string[] = [];
+    const manager = createDesktopOptionalPackManager({
+      homeDir: path.join(work, "home"),
+      resourcesPath: path.join(work, "resources"),
+      isPackaged: true,
+      fetch: globalThis.fetch,
+      target: "linux-x64",
+      platform: "linux",
+      feedUrl: baseUrl,
+      channel: "daily",
+      allowLoopback: true,
+      publicKeyPem,
+      onPackInstalled: (packId, dir) => {
+        installedEvents.push(`${packId}@${dir}`);
+      },
+    });
+
+    const plan = await manager.previewInstall("voice");
+    expect(plan).not.toBeNull();
+    expect(plan?.ed25519Verified).toBe(true);
+    expect(plan?.primaryUrl).toBe(
+      `${baseUrl}/download/v0.6.0/LingerX-0.6.0-optional-voice-linux-x64.tar.zst`,
+    );
+    expect(plan?.sha256).toBe(packed.sha256);
+
+    const status = await manager.install("voice", { confirmed: true });
+    expect(status.state).toBe("installed");
+    expect(status.sha256Verified).toBe(true);
+    expect(installedEvents).toEqual([
+      `voice@${path.join(work, "home", ".lingerx", "optional-packs", "voice")}`,
+    ]);
+    expect(
+      existsSync(
+        path.join(
+          work,
+          "home",
+          ".lingerx",
+          "optional-packs",
+          "voice",
+          "node_modules",
+          "@linger",
+          "voice-runtime",
+          "dist",
+          "main.js",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      existsSync(
+        path.join(
+          work,
+          "home",
+          ".lingerx",
+          "optional-packs",
+          "voice",
+          ".installed-pack.json",
+        ),
+      ),
+    ).toBe(true);
+    expect(requestedPaths).toContain("/channels/daily/manifest.json");
+    expect(requestedPaths).toContain("/channels/daily/manifest.json.sig");
+    expect(requestedPaths).toContain(
+      "/download/v0.6.0/LingerX-0.6.0-optional-voice-linux-x64.tar.zst",
+    );
+
+    const snap = await manager.snapshot();
+    expect(snap.packs.find((p) => p.id === "voice")?.state).toBe("installed");
+  });
+
+  it("detects bundled voice + Web Installer extensions/<packId> and resolves offline-full profile without env override (#1062 / #1085)", async () => {
+    const work = await makeTempDir("linger-optpack-detect-");
+
+    // 1. offline-full packaged tree (no LINGER_PACKAGE_PROFILE env set)
+    const fullResources = path.join(work, "full-app", "resources");
+    await mkdir(
+      path.join(
+        fullResources,
+        "app",
+        "dist",
+        "installer",
+        "native",
+        "voice-tools",
+      ),
+      {
+        recursive: true,
+      },
+    );
+    await writeFile(
+      path.join(fullResources, "app", "dist", "installer", "distribution.json"),
+      JSON.stringify({ packageProfile: "offline-full", voiceTools: [] }),
+    );
+    await mkdir(path.join(fullResources, "cli", "computer-tools", "cua"), {
+      recursive: true,
+    });
+    await mkdir(path.join(fullResources, "runtime", "pwsh"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(fullResources, "runtime", "pwsh", "pwsh.exe"),
+      "pwsh",
+    );
+
+    const fullBundled = detectBundledPackDirs(fullResources, true);
+    expect(fullBundled.voice).toBe(
+      path.join(
+        fullResources,
+        "app",
+        "dist",
+        "installer",
+        "native",
+        "voice-tools",
+      ),
+    );
+    expect(fullBundled["computer-use"]).toBe(
+      path.join(fullResources, "cli", "computer-tools"),
+    );
+    expect(fullBundled["windows-shell"]).toBe(
+      path.join(fullResources, "runtime"),
+    );
+    expect(
+      detectDesktopPackageProfile({
+        resourcesPath: fullResources,
+        isPackaged: true,
+        env: {},
+        target: "win32-x64",
+        bundledDirs: fullBundled,
+      }),
+    ).toBe("offline-full");
+
+    // 2. Slim Web Installer layout with <installDir>/extensions/<packId>
+    const webInstallRoot = path.join(work, "LingerX");
+    const slimResources = path.join(webInstallRoot, "resources");
+    await mkdir(path.join(slimResources, "app", "dist", "installer"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(slimResources, "app", "dist", "installer", "distribution.json"),
+      JSON.stringify({ packageProfile: "slim", voiceTools: [] }),
+    );
+    await mkdir(
+      path.join(webInstallRoot, "extensions", "voice", "voice-tools"),
+      {
+        recursive: true,
+      },
+    );
+    await mkdir(
+      path.join(
+        webInstallRoot,
+        "extensions",
+        "computer-use",
+        "node_modules",
+        "@playwright",
+        "mcp",
+      ),
+      { recursive: true },
+    );
+    await writeFile(
+      path.join(
+        webInstallRoot,
+        "extensions",
+        "computer-use",
+        "node_modules",
+        "@playwright",
+        "mcp",
+        "cli.js",
+      ),
+      "console.log('ok');",
+    );
+    await mkdir(
+      path.join(
+        webInstallRoot,
+        "extensions",
+        "windows-shell",
+        "git-bash",
+        "bin",
+      ),
+      { recursive: true },
+    );
+    await writeFile(
+      path.join(
+        webInstallRoot,
+        "extensions",
+        "windows-shell",
+        "git-bash",
+        "bin",
+        "bash.exe",
+      ),
+      "bash",
+    );
+
+    const extBundled = detectBundledPackDirs(slimResources, true);
+    expect(extBundled.voice).toBe(
+      path.join(webInstallRoot, "extensions", "voice"),
+    );
+    expect(extBundled["computer-use"]).toBe(
+      path.join(webInstallRoot, "extensions", "computer-use"),
+    );
+    expect(extBundled["windows-shell"]).toBe(
+      path.join(webInstallRoot, "extensions", "windows-shell"),
+    );
+    expect(
+      detectDesktopPackageProfile({
+        resourcesPath: slimResources,
+        isPackaged: true,
+        env: {},
+        target: "win32-x64",
+        bundledDirs: extBundled,
+      }),
+    ).toBe("slim");
+  });
+
+  it("atomically swaps existing optional pack directories with Windows EBUSY/EPERM retry and rolls back on failure (#1085)", async () => {
+    const work = await makeTempDir("linger-optpack-swap-");
+    const srcV2 = path.join(work, "v2-src");
+    await mkdir(srcV2, { recursive: true });
+    await writeFile(path.join(srcV2, "version.txt"), "v2");
+    const archivePath = path.join(work, "voice-v2.tar.zst");
+    const packed = await createPackArchive(srcV2, archivePath, "tar.zst");
+    const archiveBytes = await readFile(archivePath);
+
+    const { baseUrl } = await startServer((_req, res) => {
+      res.writeHead(200, { "content-length": String(archiveBytes.length) });
+      res.end(archiveBytes);
+    });
+    const { verified } = createSignedManifest({
+      schema: 3,
+      appVersion: "0.6.1",
+      channel: "stable",
+      components: [
+        {
+          id: "voice",
+          label: "Voice Calls & Meeting Recorder",
+          mode: "expert",
+          required: false,
+          target: "win32-x64",
+          format: "tar.zst",
+          url: `${baseUrl}/voice-v2.tar.zst`,
+          sizeBytes: packed.bytes,
+          sha256: packed.sha256,
+          extractTo: "extensions/voice",
+        },
+      ],
+    });
+
+    // Case 1: Existing pack dir hits transient EBUSY on win32 rename -> retries, swaps atomically, cleans backup asynchronously.
+    const packsRoot = path.join(work, "packs-retry");
+    const existingDir = path.join(packsRoot, "voice");
+    await mkdir(existingDir, { recursive: true });
+    await writeFile(path.join(existingDir, "version.txt"), "v1");
+
+    let renameCalls = 0;
+    const removedBackups: string[] = [];
+    const manager = new OptionalPackManager({
+      profile: "slim",
+      target: "win32-x64",
+      platform: "win32",
+      homeDir: path.join(work, "home-retry"),
+      packsRoot,
+      allowLoopback: true,
+      rename: async (from, to) => {
+        renameCalls += 1;
+        if (renameCalls === 1) {
+          const err = new Error(
+            "EBUSY: resource busy or locked",
+          ) as NodeJS.ErrnoException;
+          err.code = "EBUSY";
+          throw err;
+        }
+        await rename(from, to);
+      },
+      remove: async (target) => {
+        removedBackups.push(target);
+        await rm(target, { recursive: true, force: true });
+      },
+    });
+    manager.setVerifiedManifest(verified);
+
+    const installed = await manager.install("voice", { confirmed: true });
+    expect(installed.state).toBe("installed");
+    expect(renameCalls).toBe(3); // 1 EBUSY + 1 move old->backup + 1 move staging->final
+    expect(await readFile(path.join(existingDir, "version.txt"), "utf8")).toBe(
+      "v2",
+    );
+    await vi.waitFor(() => {
+      expect(removedBackups).toHaveLength(1);
+      expect(existsSync(removedBackups[0]!)).toBe(false);
+    });
+
+    // Case 2: Swap failure after moving old dir aside rolls back previous v1 directory intact.
+    const packsRollback = path.join(work, "packs-rollback");
+    const rollbackDir = path.join(packsRollback, "voice");
+    await mkdir(rollbackDir, { recursive: true });
+    await writeFile(path.join(rollbackDir, "version.txt"), "v1-preserved");
+
+    const rollbackManager = new OptionalPackManager({
+      profile: "slim",
+      target: "win32-x64",
+      platform: "win32",
+      homeDir: path.join(work, "home-rollback"),
+      packsRoot: packsRollback,
+      allowLoopback: true,
+      rename: async (from, to) => {
+        if (from.includes(".staging-") && to === rollbackDir) {
+          const err = new Error(
+            "EXDEV: cross-device link not permitted",
+          ) as NodeJS.ErrnoException;
+          err.code = "EXDEV";
+          throw err;
+        }
+        await rename(from, to);
+      },
+    });
+    rollbackManager.setVerifiedManifest(verified);
+
+    await expect(
+      rollbackManager.install("voice", { confirmed: true }),
+    ).rejects.toThrow(/EXDEV/);
+    expect(await readFile(path.join(rollbackDir, "version.txt"), "utf8")).toBe(
+      "v1-preserved",
+    );
+    expect(
+      createHash("sha256").update("v1-preserved").digest("hex"),
+    ).toBeTruthy();
   });
 });

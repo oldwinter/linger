@@ -16,8 +16,14 @@ export {
 export {
   createDesktopOptionalPackManager,
   createDesktopOptionalPacks,
+  createDesktopOptionalPacksRuntime,
+  detectBundledExtensionsDir,
+  detectBundledPackDirs,
+  detectDesktopPackageProfile,
+  type DesktopOptionalPackFeedConfig,
   type DesktopOptionalPackHostOptions,
   type DesktopOptionalPacksHost,
+  type DesktopOptionalPacksRuntimeDeps,
 } from "./host.js";
 export { registerOptionalPacksIpc } from "./ipc.js";
 export {
@@ -58,10 +64,14 @@ export {
 } from "./profile.js";
 export {
   createPackArchive,
+  DEFAULT_MAX_PACK_ENTRIES,
+  DEFAULT_MAX_PACK_FILE_BYTES,
+  DEFAULT_MAX_PACK_TOTAL_BYTES,
   extractPackArchive,
   verifyFileSha256,
   verifyMacOsCuaCodesign,
   type CodesignRunner,
+  type ExtractPackArchiveOptions,
   type FileDigestCheck,
   type MacOsCodesignResult,
   type MacOsCodesignVerifyOptions,

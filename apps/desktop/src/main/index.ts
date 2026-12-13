@@ -117,7 +117,7 @@ import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
-import { createDesktopOptionalPacks } from "./optional-packs/index.js";
+import { createDesktopOptionalPacksRuntime } from "./optional-packs/index.js";
 import { wirePointChat } from "./point-chat/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
@@ -637,10 +637,23 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       log,
     });
   effectiveRuntimeRefs.toolsNodePath = initialDaemon.toolsNodePath;
-  const optionalPacks = createDesktopOptionalPacks(
-    app.isPackaged,
-    outboundFetch,
-  );
+  const bundlePublicKey =
+    !app.isPackaged && process.env.LINGER_UPDATE_PUBLIC_KEY_FILE
+      ? readFileSync(process.env.LINGER_UPDATE_PUBLIC_KEY_FILE, "utf8")
+      : undefined;
+  const optionalPacks = createDesktopOptionalPacksRuntime({
+    isPackaged: app.isPackaged,
+    fetch: updateFetch,
+    home,
+    resourcesPath: process.resourcesPath ?? "",
+    ...(bundlePublicKey ? { publicKeyPem: bundlePublicKey } : {}),
+    getConfig: () => config.get(),
+    effectiveRuntimeRefs,
+    getDaemon: () => daemonRef.current,
+    localServer,
+    bundleStoreRef,
+    log,
+  });
   const daemon = new ComputerDaemonModule({
     // On macOS packaged builds, the detached Go daemon hosts the signed
     // embedded `cua-driver` process directly from staged `computer-tools`
@@ -662,11 +675,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     defaultDisplayName,
     env: daemonEnv(
       loginShell,
-      initialDaemon.toolsNodePath,
+      effectiveRuntimeRefs,
       initialDaemon.appVersion || shellVersion,
-      effectiveComputerToolsDir,
       initialCliNodePath,
-      stagedRuntime.windowsRuntimeDir,
     ),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     ...(devLocalmodels ? { devLocalmodels } : {}),
@@ -689,10 +700,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     !app.isPackaged && process.env.LINGER_SEED_DIR
       ? path.resolve(process.env.LINGER_SEED_DIR)
       : path.join(here, "../seed");
-  const bundlePublicKey =
-    !app.isPackaged && process.env.LINGER_UPDATE_PUBLIC_KEY_FILE
-      ? readFileSync(process.env.LINGER_UPDATE_PUBLIC_KEY_FILE, "utf8")
-      : undefined;
   const hasCustomUpdateFeed = Boolean(configuredUpdateFeedUrl(config.get()));
   const rawCheckDelay = process.env.LINGER_BUNDLE_CHECK_DELAY_MS
     ? Number(process.env.LINGER_BUNDLE_CHECK_DELAY_MS)
@@ -798,6 +805,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         isPackaged: app.isPackaged,
         resourcesPath: process.resourcesPath,
         execPath: process.execPath,
+        runtimeRefs: effectiveRuntimeRefs,
         isValidSemver,
       });
     }
@@ -912,6 +920,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           isPackaged: app.isPackaged,
           resourcesPath: process.resourcesPath,
           execPath: process.execPath,
+          runtimeRefs: effectiveRuntimeRefs,
           isValidSemver,
         });
       }
@@ -1581,11 +1590,9 @@ async function inspectEnv(
 // daemon keeps LINGER_* from runtimes.
 async function daemonEnv(
   loginShell: Promise<Record<string, string> | undefined>,
-  toolsNodePath?: string,
+  runtimeRefs: Readonly<StagedRuntimeEnvRefs>,
   appVersion?: string,
-  toolsDirOverride?: string,
   cliNodePath?: string,
-  windowsRuntimeDir?: string,
 ): Promise<Record<string, string>> {
   const login = await loginShell;
   const env: Record<string, string> = {};
@@ -1605,11 +1612,9 @@ async function daemonEnv(
     env.LINGER_APP_VERSION = appVersion;
   const kitFeedUrl = process.env.LINGER_LOCALMODELS_KIT_FEED_URL?.trim();
   if (kitFeedUrl) env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
-  if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
-  const toolsDir = toolsDirOverride ?? computerToolsDirectory();
-  if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;
-  if (windowsRuntimeDir && existsSync(windowsRuntimeDir))
-    env.LINGER_WINDOWS_RUNTIME_DIR = windowsRuntimeDir;
+  Object.assign(env, buildStagedRuntimeEnv(runtimeRefs));
+  if (runtimeRefs.optionalPacksDir)
+    env.LINGER_OPTIONAL_PACKS_DIR = runtimeRefs.optionalPacksDir;
   return env;
 }
 

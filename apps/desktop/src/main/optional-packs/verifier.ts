@@ -5,11 +5,12 @@ import {
   chmod,
   lstat,
   mkdir,
+  open,
   readdir,
   readFile,
   realpath,
   stat,
-  writeFile,
+  type FileHandle,
 } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -178,13 +179,51 @@ function parseOctalField(
   return parsed;
 }
 
-function parsePaxPath(payload: Buffer): string | undefined {
+export const DEFAULT_MAX_PACK_TOTAL_BYTES = 1536 * 1024 * 1024; // 1.5 GiB
+export const DEFAULT_MAX_PACK_FILE_BYTES = 512 * 1024 * 1024; // 512 MiB
+export const DEFAULT_MAX_PACK_ENTRIES = 50_000;
+const MAX_TAR_METADATA_BYTES = 64 * 1024; // 64 KiB cap for PAX / GNU longname metadata
+const ZSTD_WINDOW_LOG_MAX = 27;
+
+export interface ExtractPackArchiveOptions {
+  /** Maximum cumulative extracted file bytes (default: 1.5 GiB). */
+  readonly maxTotalBytes?: number;
+  /** Maximum single extracted file size in bytes (default: 512 MiB). */
+  readonly maxFileBytes?: number;
+  /** Maximum number of tar entries (files + directories, default: 50,000). */
+  readonly maxEntries?: number;
+  /** Optional signal to cancel extraction promptly. */
+  readonly signal?: AbortSignal;
+}
+
+interface ParsedPaxAttributes {
+  readonly path?: string;
+  readonly size?: number;
+}
+
+function parsePaxAttributes(payload: Buffer): ParsedPaxAttributes {
   const text = payload.toString("utf8");
+  let paxPath: string | undefined;
+  let paxSize: number | undefined;
   for (const line of text.split("\n")) {
-    const match = /^\d+ path=(.+)$/.exec(line);
-    if (match?.[1]) return match[1];
+    const pathMatch = /^\d+ path=(.+)$/.exec(line);
+    if (pathMatch?.[1]) {
+      paxPath = pathMatch[1];
+      continue;
+    }
+    const sizeMatch = /^\d+ size=(\d+)$/.exec(line);
+    if (sizeMatch?.[1]) {
+      const parsed = Number.parseInt(sizeMatch[1], 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        throw new Error(`Invalid PAX size attribute: "${sizeMatch[1]}"`);
+      }
+      paxSize = parsed;
+    }
   }
-  return undefined;
+  return {
+    ...(paxPath !== undefined ? { path: paxPath } : {}),
+    ...(paxSize !== undefined ? { size: paxSize } : {}),
+  };
 }
 
 function sanitizeTarEntryPath(rawName: string): string {
@@ -205,90 +244,323 @@ function sanitizeTarEntryPath(rawName: string): string {
   return parts.join("/");
 }
 
-async function decompressArchiveToBuffer(
-  archivePath: string,
-  format: OptionalPackArchiveFormat,
-): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  const decoder =
-    format === "tar.zst" ? createZstdDecompress() : createGunzip();
-  await pipeline(createReadStream(archivePath), decoder, async (source) => {
-    for await (const chunk of source) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+async function writeBufferFully(
+  handle: FileHandle,
+  chunk: Buffer,
+): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.length) {
+    const { bytesWritten } = await handle.write(
+      chunk,
+      offset,
+      chunk.length - offset,
+    );
+    if (bytesWritten <= 0) {
+      throw new Error("Short write while extracting optional pack file");
     }
-  });
-  return Buffer.concat(chunks);
+    offset += bytesWritten;
+  }
 }
 
 /**
- * Safely unpacks a `.tar.zst` or `.tar.gz` optional pack into `stagingDir`.
- * Rejects symlinks, hardlinks, device nodes, and path traversal entries.
+ * Safely unpacks a `.tar.zst` or `.tar.gz` optional pack into `stagingDir`
+ * using a streaming tar parser so large packs (such as `windows-shell`) never
+ * buffer the full uncompressed archive in RAM. Rejects symlinks, hardlinks,
+ * device nodes, path traversal entries, and decompression bombs exceeding
+ * configured total-byte, single-file, or entry-count caps.
  */
 export async function extractPackArchive(
   archivePath: string,
   format: OptionalPackArchiveFormat,
   stagingDir: string,
+  options: ExtractPackArchiveOptions = {},
 ): Promise<readonly string[]> {
-  await mkdir(stagingDir, { recursive: true, mode: 0o700 });
-  const tarBuffer = await decompressArchiveToBuffer(archivePath, format);
+  const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_PACK_TOTAL_BYTES;
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_PACK_FILE_BYTES;
+  const maxEntries = options.maxEntries ?? DEFAULT_MAX_PACK_ENTRIES;
+  if (!Number.isSafeInteger(maxTotalBytes) || maxTotalBytes < 0) {
+    throw new Error(`Invalid maxTotalBytes limit: ${String(maxTotalBytes)}`);
+  }
+  if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 0) {
+    throw new Error(`Invalid maxFileBytes limit: ${String(maxFileBytes)}`);
+  }
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 0) {
+    throw new Error(`Invalid maxEntries limit: ${String(maxEntries)}`);
+  }
+
+  options.signal?.throwIfAborted();
+  const resolvedStaging = path.resolve(stagingDir);
+  await mkdir(resolvedStaging, { recursive: true, mode: 0o700 });
+
+  const source = createReadStream(archivePath);
+  const decoder =
+    format === "tar.zst"
+      ? createZstdDecompress({
+          params: {
+            [zlib.constants.ZSTD_d_windowLogMax]: ZSTD_WINDOW_LOG_MAX,
+          },
+        })
+      : createGunzip();
+  source.on("error", (err) => {
+    decoder.destroy(err);
+  });
+  source.pipe(decoder);
+
+  const onAbort = (): void => {
+    const reason =
+      options.signal?.reason instanceof Error
+        ? options.signal.reason
+        : new Error("Optional pack extraction was cancelled");
+    source.destroy();
+    decoder.destroy(reason);
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  // Bound total raw decompressed stream bytes (headers + padding + payloads)
+  // so corrupt or trailing-garbage streams cannot expand indefinitely.
+  const maxDecompressedStreamBytes =
+    maxTotalBytes + Math.min(maxEntries * 1024, 64 * 1024 * 1024) + 1024 * 1024;
+
   const extractedFiles: string[] = [];
+  const headerBuf = Buffer.allocUnsafe(512);
+  let headerOffset = 0;
+  let state: "header" | "metadata" | "file" | "padding" = "header";
+  let seenZeroBlock = false;
+
   let paxPath: string | undefined;
+  let paxSize: number | undefined;
   let gnuLongName: string | undefined;
 
-  for (let offset = 0; offset + 512 <= tarBuffer.length; ) {
-    const header = tarBuffer.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break;
-    const size = parseOctalField(header, 124, 12);
-    const mode = parseOctalField(header, 100, 8);
-    const typeFlag = readTarField(header, 156, 1) || "0";
-    const bodyStart = offset + 512;
-    const bodyEnd = bodyStart + size;
-    if (bodyEnd > tarBuffer.length) {
+  let metaType: "x" | "g" | "L" | undefined;
+  let metaBuf: Buffer | undefined;
+  let metaOffset = 0;
+
+  let activeHandle: FileHandle | undefined;
+  let activeFilePath = "";
+  let activeFileMode = 0o644;
+  let activeRelative = "";
+  let fileRemaining = 0;
+  let padRemaining = 0;
+
+  let entryCount = 0;
+  let totalExtractedBytes = 0;
+  let totalDecompressedStreamBytes = 0;
+
+  try {
+    for await (const rawChunk of decoder) {
+      options.signal?.throwIfAborted();
+      const chunk = Buffer.isBuffer(rawChunk)
+        ? rawChunk
+        : Buffer.from(rawChunk);
+      if (chunk.length === 0) continue;
+
+      totalDecompressedStreamBytes += chunk.length;
+      if (totalDecompressedStreamBytes > maxDecompressedStreamBytes) {
+        throw new Error(
+          `Optional pack decompressed stream exceeded maximum limit (${maxTotalBytes} bytes)`,
+        );
+      }
+
+      let pos = 0;
+      while (pos < chunk.length) {
+        if (state === "header") {
+          const take = Math.min(512 - headerOffset, chunk.length - pos);
+          chunk.copy(headerBuf, headerOffset, pos, pos + take);
+          headerOffset += take;
+          pos += take;
+          if (headerOffset < 512) continue;
+
+          headerOffset = 0;
+          if (headerBuf.every((byte) => byte === 0)) {
+            seenZeroBlock = true;
+            break;
+          }
+
+          const rawOctalSize = parseOctalField(headerBuf, 124, 12);
+          const mode = parseOctalField(headerBuf, 100, 8);
+          const typeFlag = readTarField(headerBuf, 156, 1) || "0";
+
+          if (typeFlag === "x" || typeFlag === "g" || typeFlag === "L") {
+            if (rawOctalSize > MAX_TAR_METADATA_BYTES) {
+              throw new Error(
+                `Optional pack tar metadata entry (${rawOctalSize} bytes) exceeds limit (${MAX_TAR_METADATA_BYTES} bytes)`,
+              );
+            }
+            padRemaining = (512 - (rawOctalSize % 512)) % 512;
+            if (rawOctalSize === 0) {
+              if (typeFlag === "x") {
+                paxPath = undefined;
+                paxSize = undefined;
+              } else if (typeFlag === "L") {
+                gnuLongName = "";
+              }
+              state = "header";
+            } else {
+              metaType = typeFlag;
+              metaBuf = Buffer.allocUnsafe(rawOctalSize);
+              metaOffset = 0;
+              state = "metadata";
+            }
+            continue;
+          }
+
+          const size = paxSize ?? rawOctalSize;
+          const prefix = readTarField(headerBuf, 345, 155);
+          const baseName = readTarField(headerBuf, 0, 100);
+          const rawName =
+            paxPath ??
+            gnuLongName ??
+            (prefix ? `${prefix}/${baseName}` : baseName);
+          paxPath = undefined;
+          paxSize = undefined;
+          gnuLongName = undefined;
+
+          if (typeFlag === "1" || typeFlag === "2") {
+            throw new Error(`Archive links are not permitted: "${rawName}"`);
+          }
+          if (typeFlag !== "0" && typeFlag !== "5") {
+            throw new Error(
+              `Unsupported tar entry type "${typeFlag}" for "${rawName}"`,
+            );
+          }
+
+          const relative = sanitizeTarEntryPath(rawName);
+          padRemaining = (512 - (size % 512)) % 512;
+          if (!relative) {
+            if (size > maxFileBytes) {
+              throw new Error(
+                `Archive entry "${rawName}" (${size} bytes) exceeds maximum file size (${maxFileBytes} bytes)`,
+              );
+            }
+            if (size > 0) {
+              padRemaining += size;
+              state = "padding";
+            }
+            continue;
+          }
+
+          entryCount += 1;
+          if (entryCount > maxEntries) {
+            throw new Error(
+              `Optional pack archive exceeds maximum entry count (${maxEntries})`,
+            );
+          }
+
+          const target = path.resolve(resolvedStaging, ...relative.split("/"));
+          if (
+            target !== resolvedStaging &&
+            !target.startsWith(`${resolvedStaging}${path.sep}`)
+          ) {
+            throw new Error(
+              `Archive entry escapes staging directory: "${rawName}"`,
+            );
+          }
+
+          if (typeFlag === "5") {
+            if (size > 0) {
+              throw new Error(
+                `Directory tar entry "${rawName}" has unexpected non-zero size (${size})`,
+              );
+            }
+            await mkdir(target, { recursive: true });
+            state = "header";
+            continue;
+          }
+
+          if (size > maxFileBytes) {
+            throw new Error(
+              `Optional pack archive entry "${relative}" (${size} bytes) exceeds maximum file size (${maxFileBytes} bytes)`,
+            );
+          }
+          totalExtractedBytes += size;
+          if (totalExtractedBytes > maxTotalBytes) {
+            throw new Error(
+              `Optional pack archive decompressed size exceeds maximum limit (${maxTotalBytes} bytes)`,
+            );
+          }
+
+          await mkdir(path.dirname(target), { recursive: true });
+          const fileMode = mode & 0o111 ? 0o755 : 0o644;
+          const handle = await open(target, "w", 0o600);
+          if (size === 0) {
+            await handle.close();
+            await chmod(target, fileMode).catch(() => undefined);
+            extractedFiles.push(relative);
+            state = "header";
+          } else {
+            activeHandle = handle;
+            activeFilePath = target;
+            activeFileMode = fileMode;
+            activeRelative = relative;
+            fileRemaining = size;
+            state = "file";
+          }
+          continue;
+        }
+
+        if (state === "metadata") {
+          const buf = metaBuf!;
+          const take = Math.min(buf.length - metaOffset, chunk.length - pos);
+          chunk.copy(buf, metaOffset, pos, pos + take);
+          metaOffset += take;
+          pos += take;
+          if (metaOffset === buf.length) {
+            if (metaType === "x") {
+              const pax = parsePaxAttributes(buf);
+              paxPath = pax.path;
+              paxSize = pax.size;
+            } else if (metaType === "L") {
+              gnuLongName = buf.toString("utf8").replace(/\0+$/u, "");
+            }
+            metaBuf = undefined;
+            metaType = undefined;
+            state = padRemaining > 0 ? "padding" : "header";
+          }
+          continue;
+        }
+
+        if (state === "file") {
+          const take = Math.min(fileRemaining, chunk.length - pos);
+          const slice = chunk.subarray(pos, pos + take);
+          await writeBufferFully(activeHandle!, slice);
+          fileRemaining -= take;
+          pos += take;
+          if (fileRemaining === 0) {
+            const closing = activeHandle!;
+            activeHandle = undefined;
+            await closing.close();
+            await chmod(activeFilePath, activeFileMode).catch(() => undefined);
+            extractedFiles.push(activeRelative);
+            state = padRemaining > 0 ? "padding" : "header";
+          }
+          continue;
+        }
+
+        // state === "padding"
+        const skip = Math.min(padRemaining, chunk.length - pos);
+        padRemaining -= skip;
+        pos += skip;
+        if (padRemaining === 0) {
+          state = "header";
+        }
+      }
+
+      if (seenZeroBlock) break;
+    }
+
+    if (!seenZeroBlock && (state !== "header" || headerOffset !== 0)) {
       throw new Error("Truncated tar archive entry");
     }
-    const body = tarBuffer.subarray(bodyStart, bodyEnd);
-    offset = bodyStart + Math.ceil(size / 512) * 512;
-
-    if (typeFlag === "x") {
-      paxPath = parsePaxPath(body);
-      continue;
+    return extractedFiles;
+  } finally {
+    options.signal?.removeEventListener("abort", onAbort);
+    if (activeHandle) {
+      await activeHandle.close().catch(() => undefined);
     }
-    if (typeFlag === "g") {
-      continue;
-    }
-    if (typeFlag === "L") {
-      gnuLongName = body.toString("utf8").replace(/\0+$/u, "");
-      continue;
-    }
-    const prefix = readTarField(header, 345, 155);
-    const baseName = readTarField(header, 0, 100);
-    const rawName =
-      paxPath ?? gnuLongName ?? (prefix ? `${prefix}/${baseName}` : baseName);
-    paxPath = undefined;
-    gnuLongName = undefined;
-
-    if (typeFlag === "1" || typeFlag === "2") {
-      throw new Error(`Archive links are not permitted: "${rawName}"`);
-    }
-    const relative = sanitizeTarEntryPath(rawName);
-    if (!relative) continue;
-    const target = path.join(stagingDir, ...relative.split("/"));
-    if (typeFlag === "5") {
-      await mkdir(target, { recursive: true });
-      continue;
-    }
-    if (typeFlag !== "0") {
-      throw new Error(
-        `Unsupported tar entry type "${typeFlag}" for "${rawName}"`,
-      );
-    }
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, body);
-    const fileMode = mode & 0o111 ? 0o755 : 0o644;
-    await chmod(target, fileMode).catch(() => undefined);
-    extractedFiles.push(relative);
+    source.unpipe(decoder);
+    if (!source.destroyed) source.destroy();
+    if (!decoder.destroyed) decoder.destroy();
   }
-  return extractedFiles;
 }
 
 function writeTarHeader(

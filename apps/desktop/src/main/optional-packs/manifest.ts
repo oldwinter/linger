@@ -8,7 +8,11 @@ import type {
   OptionalPackDownloadPlan,
   OptionalPackId,
 } from "../../shared/optional-packs-api.js";
-import { DEFAULT_FEED_URL, UPDATE_PUBLIC_KEY } from "../update-manifest.js";
+import {
+  applyUpdateMirrorUrl,
+  DEFAULT_FEED_URL,
+  UPDATE_PUBLIC_KEY,
+} from "../update-manifest.js";
 import {
   CUA_MACOS_TEAM_ID,
   isOptionalPackId,
@@ -355,10 +359,12 @@ export function resolveOptionalPacksFromManifest(
   options: {
     feedBase?: string;
     allowLoopback?: boolean;
+    mirrorUrl?: string;
   } = {},
 ): Map<OptionalPackId, ResolvedOptionalPackArtifact> {
   const feedBase = options.feedBase ?? `${DEFAULT_FEED_URL}/`;
   const allowLoopback = options.allowLoopback ?? false;
+  const mirrorUrl = options.mirrorUrl?.trim() || undefined;
   const resolved = new Map<OptionalPackId, ResolvedOptionalPackArtifact>();
   for (const spec of manifest.components) {
     if (!isOptionalPackId(spec.id)) continue;
@@ -376,10 +382,29 @@ export function resolveOptionalPacksFromManifest(
           extractTo: spec.extractTo,
         };
     if (!targetPayload) continue;
-    const url = resolveArtifactUrl(feedBase, targetPayload.url, allowLoopback);
-    const mirrors = (targetPayload.mirrors ?? []).map((mirrorUrl) =>
-      resolveArtifactUrl(feedBase, mirrorUrl, allowLoopback),
+    const canonicalUrl = resolveArtifactUrl(
+      feedBase,
+      targetPayload.url,
+      allowLoopback,
     );
+    const resolvedMirrors = (targetPayload.mirrors ?? []).map(
+      (mirrorCandidate) =>
+        resolveArtifactUrl(feedBase, mirrorCandidate, allowLoopback),
+    );
+    let url = canonicalUrl;
+    const mirrors = [...resolvedMirrors];
+    if (mirrorUrl) {
+      const mirrored = applyUpdateMirrorUrl(
+        new URL(canonicalUrl),
+        mirrorUrl,
+      ).href;
+      if (mirrored !== canonicalUrl) {
+        url = mirrored;
+        if (!mirrors.includes(canonicalUrl)) {
+          mirrors.unshift(canonicalUrl);
+        }
+      }
+    }
     const extractTo = validateSafeExtractPath(
       targetPayload.extractTo ??
         spec.extractTo ??

@@ -1137,12 +1137,17 @@ export function validateTarListing(
     /^[bcdlhps-][rwxstST-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\d+\s+\S+\s+(.+)$/;
   const gnuTarRe =
     /^[bcdlhps-][rwxstST-]{9}[.+@]?\s+\S+\/\S+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/;
+  const foldTarKey = (relativePath: string): string =>
+    relativePath.normalize("NFC").toLowerCase();
   const declaredSymlinks = new Map<string, string>();
+  const declaredRegularFiles = new Set<string>();
+  const declaredNonSymlinks = new Set<string>();
+  const allEntrySegments: string[][] = [];
   const assertNoSymlinkAncestor = (segments: readonly string[]): void => {
     let prefix = "";
     for (let i = 0; i < segments.length - 1; i++) {
       prefix = prefix ? `${prefix}/${segments[i]}` : segments[i]!;
-      if (declaredSymlinks.has(prefix)) {
+      if (declaredSymlinks.has(foldTarKey(prefix))) {
         throw new UpdateError(
           "Update archive entry traverses through a symlink",
         );
@@ -1206,11 +1211,17 @@ export function validateTarListing(
       throw new UpdateError("Update archive contains an unsafe entry path");
     }
     const entrySegments = normalizeTarRelativeSegments(normalizedPath);
+    if ((typeChar === "l" || typeChar === "h") && entrySegments.length === 0) {
+      throw new UpdateError("Update archive contains an unsafe entry path");
+    }
     assertNoSymlinkAncestor(entrySegments);
+    allEntrySegments.push(entrySegments);
     const entryTarget = path.resolve(resolvedDest, normalizedPath);
     if (!isInside(entryTarget)) {
       throw new UpdateError("Update archive entry escapes staging directory");
     }
+    const foldedEntryKey =
+      entrySegments.length > 0 ? foldTarKey(entrySegments.join("/")) : "";
     if (linkTarget !== undefined) {
       const normalizedLink = linkTarget.replace(/\\/g, "/");
       if (
@@ -1223,7 +1234,23 @@ export function validateTarListing(
       }
       if (typeChar === "h") {
         const hardlinkSegments = normalizeTarRelativeSegments(normalizedLink);
+        if (hardlinkSegments.length === 0) {
+          throw new UpdateError(
+            "Update archive contains an unsafe link target",
+          );
+        }
         assertNoSymlinkAncestor(hardlinkSegments);
+        const foldedTargetKey = foldTarKey(hardlinkSegments.join("/"));
+        if (declaredSymlinks.has(foldedTargetKey)) {
+          throw new UpdateError(
+            "Update archive hardlink cannot target a symlink",
+          );
+        }
+        if (!declaredRegularFiles.has(foldedTargetKey)) {
+          throw new UpdateError(
+            "Update archive hardlink must target a previously declared regular file",
+          );
+        }
       }
       const resolvedLink =
         typeChar === "l"
@@ -1232,15 +1259,43 @@ export function validateTarListing(
       if (!isInside(resolvedLink)) {
         throw new UpdateError("Update archive link escapes staging directory");
       }
-      if (typeChar === "l" && entrySegments.length > 0) {
-        declaredSymlinks.set(entrySegments.join("/"), normalizedLink);
+      if (typeChar === "l") {
+        if (
+          declaredSymlinks.has(foldedEntryKey) ||
+          declaredNonSymlinks.has(foldedEntryKey)
+        ) {
+          throw new UpdateError(
+            "Update archive contains conflicting symlink entries",
+          );
+        }
+        declaredSymlinks.set(foldedEntryKey, normalizedLink);
+      } else if (typeChar === "h") {
+        if (declaredSymlinks.has(foldedEntryKey)) {
+          throw new UpdateError(
+            "Update archive entry conflicts with a symlink",
+          );
+        }
+        declaredRegularFiles.add(foldedEntryKey);
+        declaredNonSymlinks.add(foldedEntryKey);
       }
+    } else if (foldedEntryKey) {
+      if (declaredSymlinks.has(foldedEntryKey)) {
+        throw new UpdateError("Update archive entry conflicts with a symlink");
+      }
+      if (typeChar === "-") {
+        declaredRegularFiles.add(foldedEntryKey);
+      }
+      declaredNonSymlinks.add(foldedEntryKey);
     }
   }
 
-  // Pass 2: virtually resolve every declared symlink against the complete map
-  // of declared symlinks so multi-hop symlink chains (including forward
-  // references) cannot resolve outside `destinationDir`.
+  // Pass 2: re-check all entry ancestors against the complete case-folded
+  // symlink table and virtually resolve every declared symlink so multi-hop
+  // chains (including forward references and APFS/NTFS case variants) cannot
+  // escape `destinationDir`.
+  for (const segments of allEntrySegments) {
+    assertNoSymlinkAncestor(segments);
+  }
   for (const [linkKey, initialTarget] of declaredSymlinks) {
     const stack = linkKey.split("/").slice(0, -1);
     const remaining = initialTarget.split("/");
@@ -1257,7 +1312,7 @@ export function validateTarListing(
         stack.pop();
         continue;
       }
-      stack.push(segment);
+      stack.push(foldTarKey(segment));
       const currentKey = stack.join("/");
       const chainedTarget = declaredSymlinks.get(currentKey);
       if (chainedTarget !== undefined) {
