@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -146,7 +147,10 @@ func TestExtractTarZstTarGzAndZip(t *testing.T) {
 		t.Fatalf("unexpected extracted content: %q (err=%v)", string(data), err)
 	}
 	info, err := os.Stat(filepath.Join(zstDest, "lingerx"))
-	if err != nil || info.Mode()&0o100 == 0 {
+	if err != nil {
+		t.Fatalf("expected lingerx to be extracted: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0o100 == 0 {
 		t.Fatalf("expected executable bit preserved on lingerx")
 	}
 
