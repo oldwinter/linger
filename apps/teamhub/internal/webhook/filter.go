@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"math"
 	"regexp"
@@ -25,7 +26,17 @@ const (
 	maxSummaryArrayItems  = 16
 )
 
-var pathSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+var (
+	pathSegmentPattern        = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	secretBearerInlinePattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])bearer[ \t]+[a-z0-9._~+/=-]{8,}`)
+	secretBasicAuthPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])basic[ \t]+([A-Za-z0-9+/]{4,}={0,2})(?:$|[^A-Za-z0-9+/=])`)
+	secretAWSAKIAPattern      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])akia[a-z0-9_-]{8,}`)
+	secretAWSTempKeyPattern   = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}(?:$|[^A-Za-z0-9])`)
+	secretGitHubTokenPattern  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,}`)
+	secretOpenAIKeyPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`)
+	secretStripeKeyPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`)
+	secretPEMPrivatePattern   = regexp.MustCompile(`(?i)-----begin [a-z0-9 -]*private key(?: block)?-----`)
+)
 
 // NormalizeFilterConfig validates and canonicalizes a webhook endpoint's
 // declarative where/pick/subject_from configuration.
@@ -394,14 +405,140 @@ func redactPreviewValue(v any) any {
 }
 
 func containsSecretMaterial(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	if lower == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return false
 	}
-	return strings.Contains(lower, "whsec_") ||
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "whsec_") ||
 		strings.Contains(lower, "/hooks/v1/") ||
+		strings.Contains(lower, "github_pat_") ||
 		strings.HasPrefix(lower, "bearer ") ||
-		strings.HasPrefix(lower, "bearer-")
+		strings.HasPrefix(lower, "bearer-") {
+		return true
+	}
+	return secretBearerInlinePattern.MatchString(trimmed) ||
+		secretAWSAKIAPattern.MatchString(trimmed) ||
+		secretAWSTempKeyPattern.MatchString(trimmed) ||
+		secretGitHubTokenPattern.MatchString(trimmed) ||
+		secretOpenAIKeyPattern.MatchString(trimmed) ||
+		secretStripeKeyPattern.MatchString(trimmed) ||
+		secretPEMPrivatePattern.MatchString(trimmed) ||
+		containsBasicAuthMaterial(trimmed)
+}
+
+func containsBasicAuthMaterial(trimmed string) bool {
+	lowerTrimmed := strings.ToLower(trimmed)
+	matches := secretBasicAuthPattern.FindAllStringSubmatch(trimmed, -1)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		token := m[1]
+		if decodesToBasicCredentials(token) {
+			return true
+		}
+		if len(token) >= 16 && isLikelyOpaqueBasicToken(token) {
+			return true
+		}
+		if strings.HasPrefix(lowerTrimmed, "basic ") &&
+			strings.TrimSpace(trimmed[len("basic "):]) == token &&
+			isLikelyOpaqueBasicToken(token) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodesToBasicCredentials(token string) bool {
+	var decoded []byte
+	var err error
+	if strings.Contains(token, "=") || len(token)%4 == 0 {
+		decoded, err = base64.StdEncoding.DecodeString(token)
+	} else {
+		decoded, err = base64.RawStdEncoding.DecodeString(token)
+	}
+	if err != nil || len(decoded) < 3 || !bytes.Contains(decoded, []byte(":")) || !utf8.Valid(decoded) {
+		return false
+	}
+	for _, r := range string(decoded) {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isLikelyOpaqueBasicToken(token string) bool {
+	if len(token) < 8 {
+		return false
+	}
+	if strings.ContainsAny(token, "+/=") {
+		return true
+	}
+	hasLower, hasUpper, hasDigit := false, false, false
+	for _, r := range token {
+		switch {
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		}
+	}
+	return (hasDigit && (hasLower || hasUpper)) || (hasLower && hasUpper)
+}
+
+// RedactSensitiveToken replaces value with RedactedPreviewValue whenever it
+// contains the non-empty secretToken (such as a real inbound webhook ID).
+func RedactSensitiveToken(value, secretToken string) string {
+	token := strings.ToLower(strings.TrimSpace(secretToken))
+	if token == "" || value == "" {
+		return value
+	}
+	if strings.Contains(strings.ToLower(value), token) {
+		return RedactedPreviewValue
+	}
+	return value
+}
+
+// RedactSensitiveTokenInMap recursively replaces any string value inside m
+// that contains secretToken (case-insensitively) with RedactedPreviewValue.
+func RedactSensitiveTokenInMap(m map[string]any, secretToken string) map[string]any {
+	token := strings.ToLower(strings.TrimSpace(secretToken))
+	if len(m) == 0 || token == "" {
+		return m
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = redactSensitiveTokenValue(v, token)
+	}
+	return out
+}
+
+func redactSensitiveTokenValue(v any, lowerToken string) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, elem := range x {
+			out[k] = redactSensitiveTokenValue(elem, lowerToken)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = redactSensitiveTokenValue(elem, lowerToken)
+		}
+		return out
+	case string:
+		if strings.Contains(strings.ToLower(x), lowerToken) {
+			return RedactedPreviewValue
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 func isSensitivePreviewKey(key string) bool {

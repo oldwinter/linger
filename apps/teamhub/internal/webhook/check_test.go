@@ -538,3 +538,68 @@ func TestCheckDeliveriesConservativeReplayForArrayTruncationAndClearedPick(t *te
 		t.Fatalf("explicit null should deterministically satisfy not_exists, got %+v", nullMatchRes)
 	}
 }
+
+func TestEvaluateFilterCheckRedactsNonSensitiveKeyAWSGitHubBasicOpenAIPEMAndPreservesBenignText(t *testing.T) {
+	t.Parallel()
+
+	secrets := map[string]string{
+		"aws_akia":      "AKIAIOSFODNN7EXAMPLE",
+		"aws_asia":      "ASIAIOSFODNN7EXAMPLE",
+		"gh_pat_old":    "ghp_1234567890abcdef1234567890abcdef1234",
+		"gh_oauth":      "gho_abcdef1234567890abcdef",
+		"gh_fine_pat":   "github_pat_11AAAAAA0000000000_secretTokenValue",
+		"basic_std":     "Basic dXNlcjpwYXNz",
+		"basic_inline":  "Authorization: Basic YWRtaW46c2VjcmV0",
+		"basic_opaque":  "Basic c2VjcmV0dG9rZW4xMjM0",
+		"bearer_inline": "use Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature",
+		"openai_key":    "sk-proj-1234567890abcdef1234",
+		"stripe_key":    "sk_live_51abc1234567890",
+		"pem_key":       "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----",
+	}
+	benign := map[string]string{
+		"plain_basic": "basic plan upgraded",
+		"basic_guide": "Basic setup guide",
+		"region":      "asia-northeast1",
+		"hyphen_word": "task-1234567890",
+		"desk_word":   "desk-lamp-123456",
+		"repo":        "oldwinter/linger",
+		"action":      "opened",
+	}
+
+	doc := map[string]any{}
+	for k, v := range secrets {
+		doc["note_"+k] = v
+	}
+	for k, v := range benign {
+		doc["info_"+k] = v
+	}
+
+	_, _, _, preview := EvaluateFilterCheck(doc, FilterConfig{})
+	raw, err := json.Marshal(preview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serialized := string(raw)
+
+	for k, secret := range secrets {
+		if preview["note_"+k] != RedactedPreviewValue {
+			t.Fatalf("expected note_%s (%q) to be redacted, got %v", k, secret, preview["note_"+k])
+		}
+		if strings.Contains(serialized, secret) {
+			t.Fatalf("serialized preview leaked secret %s (%q): %s", k, secret, serialized)
+		}
+	}
+	for k, expected := range benign {
+		if preview["info_"+k] != expected {
+			t.Fatalf("benign field info_%s was altered: got %v want %q", k, preview["info_"+k], expected)
+		}
+	}
+
+	// subject_from pointing at a non-sensitive key carrying AWS/GitHub/Basic credentials must also be redacted.
+	for _, subjectField := range []string{"note_aws_akia", "note_gh_pat_old", "note_basic_std", "note_openai_key"} {
+		_, _, subj, _ := EvaluateFilterCheck(doc, FilterConfig{SubjectFrom: subjectField})
+		if subj != RedactedPreviewValue {
+			t.Fatalf("subject_from=%s leaked unredacted subject_key %q", subjectField, subj)
+		}
+	}
+}

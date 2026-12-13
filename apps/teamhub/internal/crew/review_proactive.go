@@ -45,6 +45,9 @@ func (s *Service) SubmitRevisionFeedback(
 	}
 	note := ""
 	if req.Note != nil {
+		if hasDisallowedControlOrInvalidUTF8(*req.Note, true) {
+			return httpapi.CrewFeedbackResponse{}, ErrInvalid
+		}
 		note = clipRunes(*req.Note, 400)
 	}
 

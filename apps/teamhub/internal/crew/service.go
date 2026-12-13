@@ -245,6 +245,9 @@ func (s *Service) DiagnoseForOwner(
 	}
 	focusPrompt := ""
 	if req.FocusPrompt != nil {
+		if hasDisallowedControlOrInvalidUTF8(*req.FocusPrompt, true) {
+			return httpapi.CrewDiagnoseResponse{}, ErrInvalid
+		}
 		focusPrompt = strings.TrimSpace(*req.FocusPrompt)
 		if len([]rune(focusPrompt)) > 400 {
 			return httpapi.CrewDiagnoseResponse{}, ErrInvalid
@@ -516,6 +519,9 @@ func (s *Service) DryRunForOwner(
 	tenantID, ownerActorID string,
 	req httpapi.CrewDryRunRequest,
 ) (httpapi.CrewDryRunResponse, error) {
+	if hasDisallowedControlOrInvalidUTF8(req.SampleRequest, true) {
+		return httpapi.CrewDryRunResponse{}, ErrInvalid
+	}
 	sample := strings.TrimSpace(req.SampleRequest)
 	if sample == "" || len([]rune(sample)) > 500 {
 		return httpapi.CrewDryRunResponse{}, ErrInvalid
@@ -545,7 +551,13 @@ func (s *Service) DryRunForOwner(
 
 	targetScenarioKey := ""
 	if req.ScenarioKey != nil {
+		if hasDisallowedControlOrInvalidUTF8(*req.ScenarioKey, false) {
+			return httpapi.CrewDryRunResponse{}, ErrInvalid
+		}
 		targetScenarioKey = strings.TrimSpace(*req.ScenarioKey)
+		if len([]rune(targetScenarioKey)) > maxCrewKeyRunes {
+			return httpapi.CrewDryRunResponse{}, ErrInvalid
+		}
 	}
 
 	afterGroups := currentGroups
@@ -682,6 +694,9 @@ func (s *Service) ActOnSuggestion(
 	now := s.clockNow()
 	reason := ""
 	if req.Reason != nil {
+		if hasDisallowedControlOrInvalidUTF8(*req.Reason, true) {
+			return httpapi.CrewSuggestionActionResponse{}, ErrInvalid
+		}
 		reason = clipRunes(*req.Reason, 240)
 	}
 
