@@ -2,7 +2,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmod,
   cp,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -11,8 +13,16 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  darwinLibraryRelocations,
+  peImports,
+} from "./native-binary-helpers.mjs";
+
+export { peImports };
 
 export const SOURCES = Object.freeze({
   postgres: {
@@ -28,15 +38,24 @@ export const SOURCES = Object.freeze({
     sha256: "10bf9938906e5d643bbc4a7eea104b6f57ba4898e5b76b20e60484ea1d5a7f8f",
   },
 });
+// Keep in step with MINIMUM_MACOS in apps/desktop/packaging/mac/package.py.
+export const MACOS_DEPLOYMENT_TARGET = "14.0";
 // PostgreSQL's own Windows build needs meson and a full MSVC dependency set.
 // Windows uses the EDB binaries the PostgreSQL project links to instead, and
 // builds only pgvector against them with MSVC.
+// Note on Windows ICU: EDB's postgres.exe and initdb.exe directly import
+// icuin67.dll and icuuc67.dll (which imports icudt67.dll, 27.7 MB raw), so
+// those three ICU DLLs must stay until Windows migrates to a Meson source
+// build configured with -Dicu=disabled. All unused EDB files (include/,
+// share/locale/, static .lib/.a, StackBuilder/wxWidgets GUI DLLs, ecpg,
+// pgbench, pg_test_*, icuio67/icutu67) are pruned safely after pgvector builds.
 export const WINDOWS_POSTGRES = Object.freeze({
   version: "17.10",
   root: "pgsql",
   url: "https://get.enterprisedb.com/postgresql/postgresql-17.10-1-windows-x64-binaries.zip",
   sha256: "f9aafca58e7026a1ef2caeee711acf761671e57904d430adc85f468374f5a821",
   // Only the server and its client tools; never pgAdmin or StackBuilder.
+  // include/ is extracted temporarily to build pgvector, then pruned.
   keep: ["bin", "lib", "share", "include", "server_license.txt"],
 });
 // The EDB programs link the Visual C++ runtime but the zip leaves it out (the
@@ -48,6 +67,73 @@ export const WINDOWS_RUNTIME = Object.freeze([
   "vcruntime140.dll",
   "vcruntime140_1.dll",
 ]);
+export const REQUIRED_POSTGRES_BINARIES = Object.freeze([
+  "postgres",
+  "initdb",
+  "pg_ctl",
+  "pg_isready",
+  "createdb",
+  "psql",
+  "pg_dump",
+  "pg_restore",
+]);
+export const PRUNED_DIRECTORIES = Object.freeze([
+  "include",
+  "lib/pgxs",
+  "lib/postgresql/pgxs",
+  "lib/pkgconfig",
+  "share/doc",
+  "share/postgresql/doc",
+  "share/man",
+  "share/locale",
+  "share/postgresql/locale",
+]);
+export const PRUNED_BINARIES = Object.freeze([
+  "ecpg",
+  "pgbench",
+  "pg_test_fsync",
+  "pg_test_timing",
+  "pg_config",
+]);
+export const WINDOWS_PRUNED_BIN_ENTRIES = Object.freeze([
+  "stackbuilder.exe",
+  "test_cloexec.exe",
+  "testplug.dll",
+  "libcurl.dll",
+  "libcurl.lib",
+  "libecpg.dll",
+  "libecpg_compat.dll",
+  "libpgtypes.dll",
+  "icuio67.dll",
+  "icutu67.dll",
+]);
+const WINDOWS_SYSTEM_DLL_PREFIXES = [
+  "api-ms-",
+  "ext-ms-",
+  "advapi32.",
+  "bcrypt.",
+  "crypt32.",
+  "dbghelp.",
+  "iphlpapi.",
+  "kernel32.",
+  "msvcrt.",
+  "netapi32.",
+  "normaliz.",
+  "ntdll.",
+  "ole32.",
+  "psapi.",
+  "rpcrt4.",
+  "secur32.",
+  "shell32.",
+  "shlwapi.",
+  "sspicli.",
+  "ucrtbase.",
+  "user32.",
+  "userenv.",
+  "version.",
+  "wldap32.",
+  "ws2_32.",
+];
 export async function windowsRuntimeFiles(redistDirectory) {
   if (!redistDirectory)
     throw new Error(
@@ -90,15 +176,132 @@ export function assertArchiveEntries(entries, root) {
   }
 }
 export function nativeLibraryChanges(listing, prefix, directory) {
-  return listing
-    .split("\n")
-    .filter((line) => /^\s/.test(line))
-    .map((line) => line.trim().split(/\s+/)[0])
-    .filter((dependency) => dependency.startsWith(`${prefix}/lib/`))
-    .map((dependency) => [
-      dependency,
-      `@loader_path/${directory === "bin" ? "../lib/" : ""}${path.basename(dependency)}`,
-    ]);
+  return darwinLibraryRelocations(listing, prefix, directory);
+}
+function isWindowsSystemDll(name) {
+  const lower = name.toLowerCase();
+  return WINDOWS_SYSTEM_DLL_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+/**
+ * Verifies that every kept Windows PostgreSQL executable and backend extension
+ * (plus every transitively imported non-system DLL) has all required DLLs
+ * present in `prefix/bin/`. Prevents pruning from breaking runtime startup.
+ */
+export async function verifyWindowsPostgresDependencies(prefix) {
+  const binDir = path.join(prefix, "bin");
+  const libDir = path.join(prefix, "lib");
+  const binFiles = await readdir(binDir);
+  const binByLower = new Map(
+    binFiles.map((name) => [name.toLowerCase(), path.join(binDir, name)]),
+  );
+  const roots = binFiles
+    .filter((name) => /\.exe$/i.test(name))
+    .map((name) => ({ label: `bin/${name}`, file: path.join(binDir, name) }));
+  for (const ext of ["vector.dll", "plpgsql.dll"]) {
+    const full = path.join(libDir, ext);
+    if ((await stat(full).catch(() => undefined))?.isFile())
+      roots.push({ label: `lib/${ext}`, file: full });
+  }
+  const visited = new Set();
+  const missing = [];
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (visited.has(current.file)) continue;
+    visited.add(current.file);
+    const imports = peImports(await readFile(current.file));
+    for (const dll of imports) {
+      if (isWindowsSystemDll(dll)) continue;
+      const lower = dll.toLowerCase();
+      const resolved = binByLower.get(lower);
+      if (!resolved) {
+        missing.push(`${current.label} -> ${dll}`);
+        continue;
+      }
+      if (!visited.has(resolved))
+        queue.push({ label: `bin/${path.basename(resolved)}`, file: resolved });
+    }
+  }
+  if (missing.length > 0)
+    throw new Error(
+      `Windows PostgreSQL archive is missing required DLL imports: ${missing.join(", ")}`,
+    );
+}
+/**
+ * Collapses versioned Unix shared-library symlink chains (for example
+ * `libpq.5.17.dylib` + `libpq.5.dylib` + `libpq.dylib`, or `libpq.so.5.17` +
+ * `libpq.so.5` + `libpq.so`) into a single regular file at the runtime SONAME
+ * (`libpq.5.dylib` / `libpq.so.5`). Because `createRuntimeArchive` dereferences
+ * links for clients that forbid symlinks, collapsing beforehand prevents
+ * shipping duplicate copies of `libpq` while leaving zero symlinks behind.
+ */
+export async function deduplicateSharedLibraries(libDir, target) {
+  const darwin = target.startsWith("darwin");
+  const linux = target.startsWith("linux");
+  if (!darwin && !linux) return;
+  const entries = await readdir(libDir).catch(() => []);
+  const sonamePattern = darwin
+    ? /^(lib[A-Za-z0-9_+-]+)\.(\d+)\.dylib$/
+    : /^(lib[A-Za-z0-9_+-]+)\.so\.(\d+)$/;
+  const fullVersionPattern = darwin
+    ? /^(lib[A-Za-z0-9_+-]+)\.(\d+)\.\d+(?:\.\d+)*\.dylib$/
+    : /^(lib[A-Za-z0-9_+-]+)\.so\.(\d+)\.\d+(?:\.\d+)*$/;
+  const families = new Map();
+  for (const name of entries) {
+    const match = sonamePattern.exec(name);
+    if (match)
+      families.set(`${match[1]}:${match[2]}`, { base: match[1], name });
+  }
+  for (const { base, name } of families.values()) {
+    const sonamePath = path.join(libDir, name);
+    const info = await lstat(sonamePath);
+    if (info.isSymbolicLink()) {
+      const bytes = await readFile(sonamePath);
+      await rm(sonamePath, { force: true });
+      await writeFile(sonamePath, bytes, { mode: 0o755 });
+      await chmod(sonamePath, 0o755);
+    }
+    const unversioned = darwin ? `${base}.dylib` : `${base}.so`;
+    if (entries.includes(unversioned))
+      await rm(path.join(libDir, unversioned), { force: true });
+    for (const candidate of entries) {
+      const fullMatch = fullVersionPattern.exec(candidate);
+      if (fullMatch && fullMatch[1] === base && candidate !== name)
+        await rm(path.join(libDir, candidate), { force: true });
+    }
+  }
+}
+/**
+ * Removes build-only, benchmark, documentation, locale, and unused GUI files
+ * from a staged PostgreSQL prefix after `pgvector` has been compiled against it,
+ * and deduplicates Unix shared libraries.
+ */
+export async function prunePostgresPrefix(prefix, target) {
+  const windows = target.startsWith("win32");
+  const exe = windows ? ".exe" : "";
+  for (const relative of PRUNED_DIRECTORIES)
+    await rm(path.join(prefix, relative), { recursive: true, force: true });
+  const binDir = path.join(prefix, "bin");
+  for (const name of PRUNED_BINARIES)
+    await rm(path.join(binDir, `${name}${exe}`), { force: true });
+  if (windows) {
+    for (const name of WINDOWS_PRUNED_BIN_ENTRIES)
+      await rm(path.join(binDir, name), { force: true });
+    for (const name of await readdir(binDir).catch(() => [])) {
+      if (/^wx.*\.dll$/i.test(name) || /\.(?:lib|pdb)$/i.test(name))
+        await rm(path.join(binDir, name), { force: true });
+    }
+  }
+  const libDir = path.join(prefix, "lib");
+  for (const name of await readdir(libDir).catch(() => [])) {
+    if (/\.(?:a|lib|def|exp|pdb)$/i.test(name)) {
+      await rm(path.join(libDir, name), { force: true });
+      continue;
+    }
+    if (!windows && /^lib(?:ecpg|ecpg_compat|pgtypes)\b/.test(name))
+      await rm(path.join(libDir, name), { force: true });
+  }
+  if (!windows) await deduplicateSharedLibraries(libDir, target);
 }
 function run(command, args, cwd, env = {}, capture = false) {
   const result = spawnSync(command, args, {
@@ -223,7 +426,6 @@ async function prepareWindows(work, prefix) {
       throw new Error(`pgvector did not install ${file}`);
   for (const file of await windowsRuntimeFiles(process.env.VCToolsRedistDir))
     await cp(file, path.join(prefix, "bin", path.basename(file)));
-  await rm(path.join(prefix, "include"), { recursive: true, force: true });
   await licenses(prefix, [
     [path.join(prefix, "server_license.txt"), "postgresql.txt"],
     [path.join(vector, "LICENSE"), "pgvector.txt"],
@@ -237,6 +439,36 @@ async function prepareWindows(work, prefix) {
       2,
     ) + "\n",
   );
+  await prunePostgresPrefix(prefix, "win32-x64");
+  await verifyWindowsPostgresDependencies(prefix);
+}
+async function isMachoFile(file) {
+  const header = (await readFile(file)).subarray(0, 4);
+  return (
+    header.length === 4 &&
+    (header.readUInt32LE(0) === 0xfeedfacf ||
+      header.readUInt32BE(0) === 0xcafebabe)
+  );
+}
+async function isElfFile(file) {
+  const header = (await readFile(file)).subarray(0, 4);
+  return (
+    header.length === 4 &&
+    header[0] === 0x7f &&
+    header[1] === 0x45 &&
+    header[2] === 0x4c &&
+    header[3] === 0x46
+  );
+}
+async function listRegularFiles(directory) {
+  const files = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const full = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) files.push(...(await listRegularFiles(full)));
+    else if (entry.isFile()) files.push(full);
+  }
+  return files;
 }
 async function buildFromSource(work, prefix, target) {
   for (const source of Object.values(SOURCES))
@@ -257,11 +489,15 @@ async function buildFromSource(work, prefix, target) {
     );
   const pg = path.join(work, SOURCES.postgres.root);
   const vector = path.join(work, SOURCES.pgvector.root);
+  const jobs = String(Math.min(8, os.availableParallelism()));
+  const darwin = target.startsWith("darwin");
+  const minMacosFlag = `-mmacosx-version-min=${MACOS_DEPLOYMENT_TARGET}`;
   const env = {
-    CFLAGS: "-O2",
-    LDFLAGS: target.startsWith("linux")
-      ? "-Wl,-rpath,\\$$ORIGIN/../lib"
-      : "-Wl,-rpath,@loader_path/../lib",
+    CFLAGS: darwin ? `-O2 ${minMacosFlag}` : "-O2",
+    LDFLAGS: darwin
+      ? `${minMacosFlag} -Wl,-rpath,@loader_path/../lib`
+      : "-Wl,-rpath,\\$$ORIGIN/../lib",
+    ...(darwin ? { MACOSX_DEPLOYMENT_TARGET: MACOS_DEPLOYMENT_TARGET } : {}),
   };
   run(
     "./configure",
@@ -276,11 +512,11 @@ async function buildFromSource(work, prefix, target) {
     pg,
     env,
   );
-  run("make", ["-j2"], pg);
-  run("make", ["install"], pg);
+  run("make", [`-j${jobs}`], pg, env);
+  run("make", ["install"], pg, env);
   const pgConfig = `PG_CONFIG=${path.join(prefix, "bin/pg_config")}`;
-  run("make", ["-j2", pgConfig, "OPTFLAGS="], vector);
-  run("make", ["install", pgConfig], vector);
+  run("make", [`-j${jobs}`, pgConfig, "OPTFLAGS="], vector, env);
+  run("make", ["install", pgConfig], vector, env);
   await mkdir(path.join(prefix, "licenses"));
   await cp(
     path.join(pg, "COPYRIGHT"),
@@ -294,13 +530,17 @@ async function buildFromSource(work, prefix, target) {
     path.join(prefix, "licenses/sources.json"),
     JSON.stringify(SOURCES, null, 2) + "\n",
   );
-  if (target.startsWith("darwin")) {
+  await prunePostgresPrefix(prefix, target);
+  if (darwin) {
     // PostgreSQL's loader locates extension files relative to its executable.
-    // libpq consumers additionally need a relocatable Mach-O dependency.
+    // libpq consumers additionally need a relocatable Mach-O dependency, and
+    // stripping local symbols (-x) keeps all global symbols extensions bind to.
     for (const directory of ["bin", "lib"])
-      for (const name of await readdir(path.join(prefix, directory))) {
-        const file = path.join(prefix, directory, name);
-        if (!(await stat(file)).isFile()) continue;
+      for (const file of await listRegularFiles(path.join(prefix, directory))) {
+        if (!(await isMachoFile(file))) continue;
+        const name = path.basename(file);
+        if (directory === "lib" && name.endsWith(".dylib"))
+          run("install_name_tool", ["-id", `@loader_path/${name}`, file], work);
         const listing = spawnSync("otool", ["-L", file], {
           encoding: "utf8",
         });
@@ -315,7 +555,156 @@ async function buildFromSource(work, prefix, target) {
             work,
           );
         }
+        run("strip", ["-x", file], work);
+        run(
+          "codesign",
+          ["--force", "--sign", "-", "--identifier", name, file],
+          work,
+        );
       }
+  } else {
+    // Preserve .dynsym for loadable extensions (vector.so, plpgsql.so) while
+    // removing local symbols and debug sections.
+    for (const directory of ["bin", "lib"])
+      for (const file of await listRegularFiles(path.join(prefix, directory))) {
+        if (!(await isElfFile(file))) continue;
+        run("strip", ["--strip-unneeded", file], work);
+      }
+  }
+}
+async function allocateEphemeralPort() {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close((closeError) => {
+        if (closeError) reject(closeError);
+        else resolve(address.port);
+      });
+    });
+  });
+}
+/**
+ * Runs an isolated end-to-end cluster check (initdb, postgres, pg_ctl, psql,
+ * pgvector extension, pg_dump, pg_restore) against `prefix`.
+ */
+export async function smokeTestPostgres(prefix, work) {
+  const windows = process.platform === "win32";
+  const exe = windows ? ".exe" : "";
+  const bin = (name) => path.join(prefix, "bin", `${name}${exe}`);
+  for (const binary of REQUIRED_POSTGRES_BINARIES)
+    run(bin(binary), ["--version"], work);
+  // PostgreSQL refuses to initialize or start as uid 0 in root containers.
+  if (process.getuid?.() === 0) return;
+  const smokeDir = await mkdtemp(
+    path.join(windows ? os.tmpdir() : "/tmp", "lpg-"),
+  );
+  const dataDir = path.join(smokeDir, "data");
+  const sockDir = path.join(smokeDir, "s");
+  const logFile = path.join(smokeDir, "postgres.log");
+  const dumpFile = path.join(smokeDir, "smoke.dump");
+  let started = false;
+  try {
+    await mkdir(sockDir, { recursive: true });
+    run(
+      bin("initdb"),
+      [
+        "--pgdata",
+        dataDir,
+        "--username",
+        "linger_smoke",
+        "--encoding",
+        "UTF8",
+        "--no-locale",
+        "--no-sync",
+      ],
+      smokeDir,
+    );
+    const port = windows ? await allocateEphemeralPort() : 5432;
+    const connArgs = windows
+      ? ["-h", "127.0.0.1", "-p", String(port), "-U", "linger_smoke"]
+      : ["-h", sockDir, "-p", String(port), "-U", "linger_smoke"];
+    const serverOpts = windows
+      ? `-h 127.0.0.1 -p ${port}`
+      : `-c listen_addresses= -k ${sockDir} -p ${port}`;
+    run(
+      bin("pg_ctl"),
+      ["-D", dataDir, "-l", logFile, "-o", serverOpts, "start"],
+      smokeDir,
+    );
+    started = true;
+    run(bin("pg_isready"), connArgs, smokeDir);
+    run(bin("createdb"), [...connArgs, "smoke_src"], smokeDir);
+    run(
+      bin("psql"),
+      [
+        ...connArgs,
+        "-d",
+        "smoke_src",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-c",
+        "CREATE EXTENSION vector; CREATE TABLE items (id int primary key, embedding vector(3)); INSERT INTO items VALUES (1, '[1,2,3]');",
+      ],
+      smokeDir,
+    );
+    const distance = run(
+      bin("psql"),
+      [
+        ...connArgs,
+        "-d",
+        "smoke_src",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-tAc",
+        "SELECT embedding <-> '[1,2,4]' FROM items;",
+      ],
+      smokeDir,
+      {},
+      true,
+    ).trim();
+    if (distance !== "1")
+      throw new Error(`Unexpected pgvector smoke query result: ${distance}`);
+    run(
+      bin("pg_dump"),
+      [...connArgs, "-Fc", "-f", dumpFile, "smoke_src"],
+      smokeDir,
+    );
+    run(bin("createdb"), [...connArgs, "smoke_dst"], smokeDir);
+    run(
+      bin("pg_restore"),
+      [...connArgs, "-d", "smoke_dst", "--exit-on-error", dumpFile],
+      smokeDir,
+    );
+    const restoredCount = run(
+      bin("psql"),
+      [
+        ...connArgs,
+        "-d",
+        "smoke_dst",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-tAc",
+        "SELECT count(*) FROM items;",
+      ],
+      smokeDir,
+      {},
+      true,
+    ).trim();
+    if (restoredCount !== "1")
+      throw new Error(
+        `Unexpected pg_restore smoke count result: ${restoredCount}`,
+      );
+  } finally {
+    if (started) {
+      spawnSync(bin("pg_ctl"), ["-D", dataDir, "-m", "immediate", "stop"], {
+        windowsHide: true,
+        cwd: smokeDir,
+        stdio: "ignore",
+      });
+    }
+    await rm(smokeDir, { recursive: true, force: true });
   }
 }
 export async function prepareNativePostgres({
@@ -328,13 +717,12 @@ export async function prepareNativePostgres({
     throw new Error("--base-url requires an HTTP(S) publication directory");
   output = path.resolve(output);
   await mkdir(output, { recursive: true });
-  const work = await mkdtemp(path.join(output, ".build-"));
+  const work = await mkdtemp(path.join(os.tmpdir(), "linger-postgres-build-"));
   const prefix = path.join(work, "prefix");
   try {
     if (target === "win32-x64") await prepareWindows(work, prefix);
     else await buildFromSource(work, prefix, target);
-    for (const binary of ["postgres", "initdb", "pg_ctl", "createdb", "psql"])
-      run(path.join(prefix, "bin", binary), ["--version"], work);
+    await smokeTestPostgres(prefix, work);
     const pending = path.join(work, "postgres.tar.gz");
     await createRuntimeArchive(prefix, pending);
     const content = await readFile(pending);
