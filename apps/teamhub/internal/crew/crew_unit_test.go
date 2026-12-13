@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -908,5 +911,240 @@ func TestGroupMemberOverlap_NormalizedBeforePreviewAndConsistentForHistoricalSug
 		if mid == "actor_plan" {
 			t.Fatalf("unchecked actor_plan leaked from historical suggestion: %+v", histGroups[0].MemberActorIds)
 		}
+	}
+}
+
+func TestResolveSelectedOperations_DependencyOrderEquivalenceAndPartialScenarios(t *testing.T) {
+	t.Parallel()
+
+	helpers := map[string]HelperRecord{
+		"actor_plan":     {ActorID: "actor_plan", DisplayName: "Weekend planner", Description: "Plans outings", Status: "active"},
+		"actor_calendar": {ActorID: "actor_calendar", DisplayName: "Family calendar", Description: "Tracks schedules", Status: "active"},
+	}
+	fam := httpapi.CrewLifeWheelAreaFamily
+	tplLife := httpapi.CrewEffectiveTemplateLifeAssistant
+	tplMixed := httpapi.CrewEffectiveTemplateMixed
+	slotEntry := httpapi.CrewGroupSlotScenarioEntry
+	roleCoord := httpapi.CrewRoleCoordinator
+	modeAsk := httpapi.CrewHandoffAskUserFirst
+
+	gk := "family_handoff_group"
+	gName := "Family schedule handoff coordination"
+	sk1 := "family_handoff_flow"
+	sName1 := "Family schedule handoff flow"
+	sk2 := "family_handoff_flow_v2"
+	sName2 := "Family schedule handoff flow v2"
+	planID := "actor_plan"
+	calID := "actor_calendar"
+	resp := "Start family schedule tasks and confirm handoff to Family calendar"
+
+	// Exact model display order: upsert_scenario -> set_scenario_role -> upsert_group -> upsert_scenario_v2.
+	ops := []httpapi.CrewProposedOperation{
+		{
+			OperationId:  "create_family_handoff_scenario",
+			Kind:         httpapi.CrewOpUpsertScenario,
+			TemplateLens: tplLife,
+			TargetKind:   httpapi.CrewOpTargetScenario,
+			TargetLabel:  sName1,
+			Payload: httpapi.CrewOperationPayload{
+				ScenarioKey:       &sk1,
+				ScenarioName:      &sName1,
+				TemplateKind:      &tplLife,
+				FocusArea:         &fam,
+				GroupKey:          &gk,
+				EntryAgentActorId: &planID,
+			},
+		},
+		{
+			OperationId:   "set_family_handoff_entry_role",
+			Kind:          httpapi.CrewOpSetScenarioRole,
+			TemplateLens:  tplLife,
+			TargetKind:    httpapi.CrewOpTargetScenario,
+			TargetActorId: &planID,
+			TargetLabel:   sName1,
+			Payload: httpapi.CrewOperationPayload{
+				ScenarioKey:       &sk1,
+				ScenarioName:      &sName1,
+				TemplateKind:      &tplLife,
+				FocusArea:         &fam,
+				EntryAgentActorId: &planID,
+				RoleKind:          &roleCoord,
+				Responsibility:    &resp,
+				HandoffMode:       &modeAsk,
+			},
+		},
+		{
+			OperationId:  "create_family_handoff_group",
+			Kind:         httpapi.CrewOpUpsertGroup,
+			TemplateLens: tplLife,
+			TargetKind:   httpapi.CrewOpTargetGroup,
+			TargetLabel:  gName,
+			Payload: httpapi.CrewOperationPayload{
+				GroupKey:     &gk,
+				GroupName:    &gName,
+				PurposeSlot:  &slotEntry,
+				TemplateKind: &tplLife,
+				FocusArea:    &fam,
+			},
+		},
+		{
+			OperationId:  "create_family_handoff_scenario_v2",
+			Kind:         httpapi.CrewOpUpsertScenario,
+			TemplateLens: tplMixed,
+			TargetKind:   httpapi.CrewOpTargetScenario,
+			TargetLabel:  sName2,
+			Payload: httpapi.CrewOperationPayload{
+				ScenarioKey:       &sk2,
+				ScenarioName:      &sName2,
+				TemplateKind:      &tplMixed,
+				FocusArea:         &fam,
+				GroupKey:          &gk,
+				EntryAgentActorId: &planID,
+			},
+		},
+	}
+	focus := []httpapi.CrewLifeWheelArea{fam}
+	sug := httpapi.CrewSuggestion{Operations: ops, FocusAreas: &focus}
+
+	// 1. Model order, group-first order, and uncheck+recheck order MUST all produce identical
+	//    dependency execution order and link BOTH scenarios to the selected group without altering display order.
+	orders := map[string][]string{
+		"model_order":     {"create_family_handoff_scenario", "set_family_handoff_entry_role", "create_family_handoff_group", "create_family_handoff_scenario_v2"},
+		"group_first":     {"create_family_handoff_group", "set_family_handoff_entry_role", "create_family_handoff_scenario", "create_family_handoff_scenario_v2"},
+		"uncheck_recheck": {"set_family_handoff_entry_role", "create_family_handoff_scenario_v2", "create_family_handoff_scenario", "create_family_handoff_group"},
+	}
+	for name, selected := range orders {
+		resolved, err := ResolveSelectedOperations(sug, selected, nil, helpers)
+		if err != nil {
+			t.Fatalf("%s: ResolveSelectedOperations: %v", name, err)
+		}
+		if len(resolved) != 4 || resolved[0].Operation.OperationId != "create_family_handoff_group" ||
+			resolved[1].Operation.OperationId != "create_family_handoff_scenario" ||
+			resolved[2].Operation.OperationId != "create_family_handoff_scenario_v2" ||
+			resolved[3].Operation.OperationId != "set_family_handoff_entry_role" {
+			t.Fatalf("%s: unexpected execution order: [%s, %s, %s, %s]", name,
+				resolved[0].Operation.OperationId, resolved[1].Operation.OperationId,
+				resolved[2].Operation.OperationId, resolved[3].Operation.OperationId)
+		}
+		simGroups, simScenarios := SimulateCrewState(nil, nil, resolved, helpers)
+		if len(simGroups) != 1 || len(simScenarios) != 2 {
+			t.Fatalf("%s: expected 1 group and 2 scenarios, got %d/%d", name, len(simGroups), len(simScenarios))
+		}
+		for _, sc := range simScenarios {
+			if sc.GroupId == nil || *sc.GroupId != simGroups[0].Id {
+				t.Fatalf("%s: scenario %s lost group link: got=%v want=%s", name, sc.ScenarioKey, sc.GroupId, simGroups[0].Id)
+			}
+		}
+		preview := BuildRoutePreview(simGroups, simScenarios, sk1, helpers)
+		if len(preview.Steps) < 2 || !strings.Contains(preview.Steps[0].Label, gName) {
+			t.Fatalf("%s: route preview must reflect linked group %q, got steps=%+v", name, gName, preview.Steps)
+		}
+	}
+	// Display order on suggestion.Operations must remain untouched.
+	if sug.Operations[0].OperationId != "create_family_handoff_scenario" || sug.Operations[2].OperationId != "create_family_handoff_group" {
+		t.Fatalf("suggestion display order was mutated: %+v", sug.Operations)
+	}
+
+	// 2. Entry override on upsert_scenario must not be clobbered by set_scenario_role's stale payload.entry_agent_actor_id.
+	ovResolved, err := ResolveSelectedOperations(sug, orders["uncheck_recheck"], []httpapi.CrewOperationOverride{
+		{OperationId: "create_family_handoff_scenario", EntryAgentActorId: &calID},
+	}, helpers)
+	if err != nil {
+		t.Fatalf("override ResolveSelectedOperations: %v", err)
+	}
+	_, ovScenarios := SimulateCrewState(nil, nil, ovResolved, helpers)
+	for _, sc := range ovScenarios {
+		if sc.ScenarioKey == sk1 && sc.EntryAgentActorId != calID {
+			t.Fatalf("upsert_scenario entry override to %s was clobbered by set_scenario_role: got %s", calID, sc.EntryAgentActorId)
+		}
+	}
+
+	// 3. Unselected missing group must NOT be created implicitly; scenario stays unlinked (GroupId == nil).
+	partialNoGroup, err := ResolveSelectedOperations(sug, []string{"create_family_handoff_scenario", "set_family_handoff_entry_role"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("partialNoGroup: %v", err)
+	}
+	pGroups, pScenarios := SimulateCrewState(nil, nil, partialNoGroup, helpers)
+	if len(pGroups) != 0 || len(pScenarios) != 1 || pScenarios[0].GroupId != nil {
+		t.Fatalf("unselected missing group must not be created or linked, got groups=%+v scenarios=%+v", pGroups, pScenarios)
+	}
+
+	// 4. Existing group NOT selected for rename: scenario links to existing group without mutating its name.
+	existingGroup := httpapi.CrewGroup{
+		Id:           "cgrp_existing_family",
+		GroupKey:     gk,
+		Name:         "Original Family Group",
+		TemplateKind: tplLife,
+		PurposeSlot:  slotEntry,
+		FocusArea:    &fam,
+	}
+	partialExisting, err := ResolveSelectedOperations(sug, []string{"create_family_handoff_scenario", "create_family_handoff_scenario_v2"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("partialExisting: %v", err)
+	}
+	eGroups, eScenarios := SimulateCrewState([]httpapi.CrewGroup{existingGroup}, nil, partialExisting, helpers)
+	if len(eGroups) != 1 || eGroups[0].Name != "Original Family Group" {
+		t.Fatalf("unselected group upsert must not rename existing group, got %+v", eGroups)
+	}
+	for _, sc := range eScenarios {
+		if sc.GroupId == nil || *sc.GroupId != existingGroup.Id {
+			t.Fatalf("scenario %s must link to existing group %s, got %v", sc.ScenarioKey, existingGroup.Id, sc.GroupId)
+		}
+	}
+}
+
+type stubQueryRowErr struct{ err error }
+
+func (r stubQueryRowErr) Scan(...any) error { return r.err }
+
+type stubDBTXErr struct{ err error }
+
+func (d stubDBTXErr) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, d.err
+}
+func (d stubDBTXErr) Query(context.Context, string, ...any) (pgx.Rows, error) { return nil, d.err }
+func (d stubDBTXErr) QueryRow(context.Context, string, ...any) pgx.Row {
+	return stubQueryRowErr(d)
+}
+
+func TestLookupActiveCrewGroupIDTx_DoesNotSwallowQueryErrors(t *testing.T) {
+	t.Parallel()
+
+	// pgx.ErrNoRows maps cleanly to NULL group_id (unselected/missing group).
+	gid, err := lookupActiveCrewGroupIDTx(context.Background(), store.New(stubDBTXErr{err: pgx.ErrNoRows}), "t1", "o1", "missing_group")
+	if err != nil || gid.Valid {
+		t.Fatalf("expected (NULL, nil) on ErrNoRows, got (%+v, %v)", gid, err)
+	}
+
+	// Any real DB/query error MUST propagate instead of being silently treated as missing group.
+	boom := errors.New("connection reset by peer")
+	if _, err := lookupActiveCrewGroupIDTx(context.Background(), store.New(stubDBTXErr{err: boom}), "t1", "o1", "family_handoff_group"); !errors.Is(err, boom) {
+		t.Fatalf("expected DB error %v to propagate, got %v", boom, err)
+	}
+
+	// executeResolvedOperationsTx and restoreRevisionSnapshotTx must also fail closed on DB query error.
+	sk := "family_handoff_flow"
+	sName := "Family flow"
+	gk := "family_handoff_group"
+	planID := "actor_plan"
+	op := ResolvedOperation{
+		Operation: httpapi.CrewProposedOperation{
+			OperationId:  "op_sc",
+			Kind:         httpapi.CrewOpUpsertScenario,
+			TemplateLens: httpapi.CrewEffectiveTemplateLifeWheel,
+			Payload: httpapi.CrewOperationPayload{
+				ScenarioKey:       &sk,
+				ScenarioName:      &sName,
+				GroupKey:          &gk,
+				EntryAgentActorId: &planID,
+			},
+		},
+	}
+	if err := executeResolvedOperationsTx(context.Background(), store.New(stubDBTXErr{err: boom}), "t1", "o1", "rev_1", []ResolvedOperation{op}); !errors.Is(err, boom) {
+		t.Fatalf("executeResolvedOperationsTx swallowed group lookup DB error: got %v want %v", err, boom)
+	}
+	snap := revisionSnapshot{Groups: map[string]groupSnapshot{gk: {Exists: false, GroupKey: gk}}}
+	if err := restoreRevisionSnapshotTx(context.Background(), store.New(stubDBTXErr{err: boom}), "t1", "o1", snap); !errors.Is(err, boom) {
+		t.Fatalf("restoreRevisionSnapshotTx swallowed group lookup DB error: got %v want %v", err, boom)
 	}
 }

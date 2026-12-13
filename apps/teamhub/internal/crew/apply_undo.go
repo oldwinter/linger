@@ -584,6 +584,26 @@ func captureRevisionSnapshotTx(
 	return snap, nil
 }
 
+func lookupActiveCrewGroupIDTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, ownerActorID, groupKey string,
+) (pgtype.Text, error) {
+	if groupKey == "" {
+		return pgtype.Text{}, nil
+	}
+	gRow, err := queries.GetActiveCrewGroupByKey(ctx, store.GetActiveCrewGroupByKeyParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID, GroupKey: groupKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgtype.Text{}, nil
+	}
+	if err != nil {
+		return pgtype.Text{}, err
+	}
+	return pgtype.Text{String: gRow.ID, Valid: true}, nil
+}
+
 func executeResolvedOperationsTx(
 	ctx context.Context,
 	queries *store.Queries,
@@ -705,13 +725,9 @@ func executeResolvedOperationsTx(
 				tpl = string(*p.TemplateKind)
 			}
 			entryID := derefStr(p.EntryAgentActorId)
-			var groupID pgtype.Text
-			if gk := derefStr(p.GroupKey); gk != "" {
-				if gRow, gErr := queries.GetActiveCrewGroupByKey(ctx, store.GetActiveCrewGroupByKeyParams{
-					TenantID: tenantID, OwnerActorID: ownerActorID, GroupKey: gk,
-				}); gErr == nil {
-					groupID = pgtype.Text{String: gRow.ID, Valid: true}
-				}
+			groupID, err := lookupActiveCrewGroupIDTx(ctx, queries, tenantID, ownerActorID, derefStr(p.GroupKey))
+			if err != nil {
+				return err
 			}
 			focusArea := focusAreaString(p.FocusArea)
 			scRow, err := queries.GetActiveCrewScenarioByKey(ctx, store.GetActiveCrewScenarioByKeyParams{
@@ -746,13 +762,9 @@ func executeResolvedOperationsTx(
 		case httpapi.CrewOpSetScenarioRole:
 			sk := derefStr(p.ScenarioKey)
 			actorID := derefStr(op.TargetActorId)
-			var groupID pgtype.Text
-			if gk := derefStr(p.GroupKey); gk != "" {
-				if gRow, gErr := queries.GetActiveCrewGroupByKey(ctx, store.GetActiveCrewGroupByKeyParams{
-					TenantID: tenantID, OwnerActorID: ownerActorID, GroupKey: gk,
-				}); gErr == nil {
-					groupID = pgtype.Text{String: gRow.ID, Valid: true}
-				}
+			groupID, err := lookupActiveCrewGroupIDTx(ctx, queries, tenantID, ownerActorID, derefStr(p.GroupKey))
+			if err != nil {
+				return err
 			}
 			scRow, err := queries.GetActiveCrewScenarioByKey(ctx, store.GetActiveCrewScenarioByKeyParams{
 				TenantID: tenantID, OwnerActorID: ownerActorID, ScenarioKey: sk,
@@ -955,9 +967,13 @@ func restoreRevisionSnapshotTx(
 	for _, gk := range groupKeys {
 		snap := before.Groups[gk]
 		if !snap.Exists {
-			if cur, err := queries.GetActiveCrewGroupByKey(ctx, store.GetActiveCrewGroupByKeyParams{
+			cur, err := queries.GetActiveCrewGroupByKey(ctx, store.GetActiveCrewGroupByKeyParams{
 				TenantID: tenantID, OwnerActorID: ownerActorID, GroupKey: gk,
-			}); err == nil {
+			})
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if err == nil {
 				if err := queries.DeleteAllCrewGroupMembers(ctx, store.DeleteAllCrewGroupMembersParams{
 					GroupID: cur.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
 				}); err != nil {
@@ -999,9 +1015,13 @@ func restoreRevisionSnapshotTx(
 	for _, sk := range scenarioKeys {
 		snap := before.Scenarios[sk]
 		if !snap.Exists {
-			if cur, err := queries.GetActiveCrewScenarioByKey(ctx, store.GetActiveCrewScenarioByKeyParams{
+			cur, err := queries.GetActiveCrewScenarioByKey(ctx, store.GetActiveCrewScenarioByKeyParams{
 				TenantID: tenantID, OwnerActorID: ownerActorID, ScenarioKey: sk,
-			}); err == nil {
+			})
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if err == nil {
 				if err := queries.DeleteAllCrewScenarioRoles(ctx, store.DeleteAllCrewScenarioRolesParams{
 					ScenarioID: cur.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
 				}); err != nil {

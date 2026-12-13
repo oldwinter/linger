@@ -1009,3 +1009,310 @@ func TestCrewLifeWheel_PartialGroupMemberOverlapParityAndHistoricalSuggestion(t 
 		t.Fatalf("undo historical group status=%d body=%s", stUndo, uBody)
 	}
 }
+
+func TestCrewLifeWheel_SelectedOperationDependencyOrderAndGroupLinking(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	buildFourOpDraft := func(evID, planID string) crew.DiagnosisDraft {
+		fam := httpapi.CrewLifeWheelAreaFamily
+		tplLife := httpapi.CrewEffectiveTemplateLifeAssistant
+		tplMixed := httpapi.CrewEffectiveTemplateMixed
+		slotEntry := httpapi.CrewGroupSlotScenarioEntry
+		roleCoord := httpapi.CrewRoleCoordinator
+		modeAsk := httpapi.CrewHandoffAskUserFirst
+		return crew.DiagnosisDraft{
+			Verdict:             httpapi.CrewVerdictPropose,
+			RecommendedTemplate: tplLife,
+			MatterKey:           "family_handoff_friction",
+			Headline:            "Family schedule handoffs between Weekend planner and Family calendar are still done manually",
+			Summary:             "Create focused family scenarios and group under the family focus area.",
+			Facts: []httpapi.CrewFact{{
+				Basis:       httpapi.CrewFactObserved,
+				Statement:   "5 of 6 recent tasks involved sequential transfer from Weekend planner to Family calendar.",
+				EvidenceIds: []string{evID},
+			}},
+			Operations: []httpapi.CrewProposedOperation{
+				{
+					OperationId:   "create_family_handoff_scenario",
+					Kind:          httpapi.CrewOpUpsertScenario,
+					TemplateLens:  tplLife,
+					TargetKind:    httpapi.CrewOpTargetScenario,
+					TargetLabel:   "Family schedule handoff flow",
+					BeforeSummary: "Manual transfers",
+					AfterSummary:  "Define family handoff scenario entry",
+					ImpactScope:   "Family schedule tasks only",
+					EvidenceIds:   []string{evID},
+					Selectable:    true,
+					Payload: httpapi.CrewOperationPayload{
+						ScenarioKey:       ptrStr("family_handoff_flow"),
+						ScenarioName:      ptrStr("Family schedule handoff flow"),
+						TemplateKind:      &tplLife,
+						FocusArea:         &fam,
+						GroupKey:          ptrStr("family_handoff_group"),
+						EntryAgentActorId: ptrStr(planID),
+					},
+				},
+				{
+					OperationId:   "set_family_handoff_entry_role",
+					Kind:          httpapi.CrewOpSetScenarioRole,
+					TemplateLens:  tplLife,
+					TargetKind:    httpapi.CrewOpTargetScenario,
+					TargetActorId: ptrStr(planID),
+					TargetLabel:   "Family schedule handoff flow",
+					BeforeSummary: "No defined role",
+					AfterSummary:  "Weekend planner coordinates family schedule tasks",
+					ImpactScope:   "Family schedule tasks only",
+					EvidenceIds:   []string{evID},
+					Selectable:    true,
+					Payload: httpapi.CrewOperationPayload{
+						ScenarioKey:       ptrStr("family_handoff_flow"),
+						ScenarioName:      ptrStr("Family schedule handoff flow"),
+						TemplateKind:      &tplLife,
+						FocusArea:         &fam,
+						EntryAgentActorId: ptrStr(planID),
+						RoleKind:          &roleCoord,
+						Responsibility:    ptrStr("Start family schedule tasks and confirm handoff to Family calendar"),
+						HandoffMode:       &modeAsk,
+					},
+				},
+				{
+					OperationId:   "create_family_handoff_group",
+					Kind:          httpapi.CrewOpUpsertGroup,
+					TemplateLens:  tplLife,
+					TargetKind:    httpapi.CrewOpTargetGroup,
+					TargetLabel:   "Family schedule handoff coordination",
+					BeforeSummary: "No family group",
+					AfterSummary:  "Group family schedule coordination under family",
+					ImpactScope:   "Family schedule tasks only",
+					EvidenceIds:   []string{evID},
+					Selectable:    true,
+					Payload: httpapi.CrewOperationPayload{
+						GroupKey:     ptrStr("family_handoff_group"),
+						GroupName:    ptrStr("Family schedule handoff coordination"),
+						PurposeSlot:  &slotEntry,
+						TemplateKind: &tplLife,
+						FocusArea:    &fam,
+					},
+				},
+				{
+					OperationId:   "create_family_handoff_scenario_v2",
+					Kind:          httpapi.CrewOpUpsertScenario,
+					TemplateLens:  tplMixed,
+					TargetKind:    httpapi.CrewOpTargetScenario,
+					TargetLabel:   "Family schedule handoff flow v2",
+					BeforeSummary: "Manual transfers",
+					AfterSummary:  "Define mixed family handoff flow v2",
+					ImpactScope:   "Family schedule tasks only",
+					EvidenceIds:   []string{evID},
+					Selectable:    true,
+					Payload: httpapi.CrewOperationPayload{
+						ScenarioKey:       ptrStr("family_handoff_flow_v2"),
+						ScenarioName:      ptrStr("Family schedule handoff flow v2"),
+						TemplateKind:      &tplMixed,
+						FocusArea:         &fam,
+						GroupKey:          ptrStr("family_handoff_group"),
+						EntryAgentActorId: ptrStr(planID),
+					},
+				},
+			},
+			ModelUsed: "controlled-local-order-replay",
+		}
+	}
+
+	var planID, calID string
+	diag := &scriptedCrewDiagnoser{
+		handler: func(_ int, input crew.DiagnosisInput) (crew.DiagnosisDraft, error) {
+			return buildFourOpDraft(input.Evidence.Items[0].EvidenceId, planID), nil
+		},
+	}
+
+	env, pool := newConnectedAnotherMeEnv(t, nil, withDeps(func(d *app.Deps) {
+		d.CrewDiagnoser = diag
+	}))
+	alice := env.login("alice", alicePassword)
+	cal := createTestHelper(t, env, alice, "Family calendar", "Tracks family schedules", "Maintain family schedules.", "ord-cal")
+	plan := createTestHelper(t, env, alice, "Weekend planner", "Plans family outings", "Plan family outings.", "ord-plan")
+	calID, planID = cal.Actor.ID, plan.Actor.ID
+	seedWorkItemWithReassignment(t, pool, "wi_ord_1", "Weekend schedule", planID, calID)
+
+	diagnoseFamily := func() httpapi.CrewDiagnoseResponse {
+		status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{
+			"template_lens": "life_wheel",
+			"focus_areas":   []string{"family"},
+		}, "")
+		if status != http.StatusOK {
+			t.Fatalf("diagnose status=%d body=%s", status, body)
+		}
+		var resp httpapi.CrewDiagnoseResponse
+		decode(t, body, &resp)
+		// Display order MUST remain exact original model order.
+		if len(resp.Suggestion.Operations) != 4 ||
+			resp.Suggestion.Operations[0].OperationId != "create_family_handoff_scenario" ||
+			resp.Suggestion.Operations[2].OperationId != "create_family_handoff_group" {
+			t.Fatalf("display order was altered: %+v", resp.Suggestion.Operations)
+		}
+		return resp
+	}
+
+	queryLinkedCounts := func() (total, linked, groups int) {
+		if err := pool.QueryRow(t.Context(), `
+			SELECT
+				(SELECT count(*) FROM crew_scenarios WHERE tenant_id=$1 AND scenario_key IN ('family_handoff_flow','family_handoff_flow_v2') AND deleted_at IS NULL),
+				(SELECT count(*) FROM crew_scenarios s JOIN crew_groups g ON s.group_id = g.id AND g.deleted_at IS NULL WHERE s.tenant_id=$1 AND s.scenario_key IN ('family_handoff_flow','family_handoff_flow_v2') AND s.deleted_at IS NULL AND g.group_key='family_handoff_group'),
+				(SELECT count(*) FROM crew_groups WHERE tenant_id=$1 AND group_key='family_handoff_group' AND deleted_at IS NULL)
+		`, acmeTenant).Scan(&total, &linked, &groups); err != nil {
+			t.Fatalf("query linked counts: %v", err)
+		}
+		return total, linked, groups
+	}
+
+	// 1. Model order all selected: dry-run links group, apply links 2/2 scenarios, idempotent retry replays, undo reverts to 0.
+	diag1 := diagnoseFamily()
+	modelOrder := []string{
+		"create_family_handoff_scenario",
+		"set_family_handoff_entry_role",
+		"create_family_handoff_group",
+		"create_family_handoff_scenario_v2",
+	}
+	st, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/dry-run", map[string]any{
+		"sample_request":         "Plan Sunday family schedule",
+		"suggestion_id":          diag1.Suggestion.Id,
+		"focus_areas":            []string{"family"},
+		"selected_operation_ids": modelOrder,
+	}, "")
+	if st != http.StatusOK {
+		t.Fatalf("dry-run model order status=%d body=%s", st, body)
+	}
+	var dry1 httpapi.CrewDryRunResponse
+	decode(t, body, &dry1)
+	if dry1.AfterRoute.Mode != httpapi.CrewRouteModeCrewScenario || len(dry1.AfterRoute.Steps) < 2 || !strings.Contains(dry1.AfterRoute.Steps[0].Label, "Family schedule handoff coordination") {
+		t.Fatalf("dry-run in model order must reflect linked group step, got %+v", dry1.AfterRoute)
+	}
+
+	apply1Req := map[string]any{
+		"expected_crew_version":  diag1.CrewStateVersion,
+		"selected_operation_ids": modelOrder,
+	}
+	st, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/suggestions/"+diag1.Suggestion.Id+"/apply", apply1Req, "ord-apply-model")
+	if st != http.StatusOK {
+		t.Fatalf("apply model order status=%d body=%s", st, body)
+	}
+	var ap1 httpapi.CrewApplyResponse
+	decode(t, body, &ap1)
+	total, linked, groups := queryLinkedCounts()
+	if total != 2 || linked != 2 || groups != 1 {
+		t.Fatalf("model order all-selected must persist 1 group and 2/2 linked scenarios, got total=%d linked=%d groups=%d", total, linked, groups)
+	}
+	stRep, hdrRep, _ := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/suggestions/"+diag1.Suggestion.Id+"/apply", apply1Req, "ord-apply-model")
+	if stRep != http.StatusOK || hdrRep.Get("Idempotent-Replay") != "true" {
+		t.Fatalf("retry replay failed: status=%d hdr=%q", stRep, hdrRep.Get("Idempotent-Replay"))
+	}
+	stUndo, _, uBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+ap1.Revision.Id+"/undo", map[string]any{
+		"expected_crew_version": ap1.CrewStateVersion,
+	}, "ord-undo-model")
+	if stUndo != http.StatusOK {
+		t.Fatalf("undo model order status=%d body=%s", stUndo, uBody)
+	}
+	total, linked, groups = queryLinkedCounts()
+	if total != 0 || linked != 0 || groups != 0 {
+		t.Fatalf("undo must remove group and both scenarios, got total=%d linked=%d groups=%d", total, linked, groups)
+	}
+
+	// 2. Uncheck + recheck shuffled order + entry override on scenario: 2/2 linked AND entry override preserved (not clobbered by set_scenario_role).
+	diag2 := diagnoseFamily()
+	shuffledOrder := []string{
+		"set_family_handoff_entry_role",
+		"create_family_handoff_scenario_v2",
+		"create_family_handoff_scenario",
+		"create_family_handoff_group",
+	}
+	entryOverride := []map[string]any{{
+		"operation_id":         "create_family_handoff_scenario",
+		"entry_agent_actor_id": calID,
+	}}
+	st, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/suggestions/"+diag2.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version":  diag2.CrewStateVersion,
+		"selected_operation_ids": shuffledOrder,
+		"operation_overrides":    entryOverride,
+	}, "ord-apply-shuffled")
+	if st != http.StatusOK {
+		t.Fatalf("apply shuffled order status=%d body=%s", st, body)
+	}
+	var ap2 httpapi.CrewApplyResponse
+	decode(t, body, &ap2)
+	total, linked, groups = queryLinkedCounts()
+	if total != 2 || linked != 2 || groups != 1 {
+		t.Fatalf("uncheck+recheck order must link 2/2 scenarios, got total=%d linked=%d groups=%d", total, linked, groups)
+	}
+	for _, sc := range ap2.Scenarios {
+		if sc.ScenarioKey == "family_handoff_flow" {
+			if sc.EntryAgentActorId != calID || len(sc.Roles) != 1 || sc.Roles[0].ActorId != planID {
+				t.Fatalf("expected overridden entry %s with role %s preserved, got %+v", calID, planID, sc)
+			}
+		}
+	}
+	if stUndo, _, uBody = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+ap2.Revision.Id+"/undo", map[string]any{
+		"expected_crew_version": ap2.CrewStateVersion,
+	}, "ord-undo-shuffled"); stUndo != http.StatusOK {
+		t.Fatalf("undo shuffled status=%d body=%s", stUndo, uBody)
+	}
+
+	// 3. Partial selection when referenced group is UNSELECTED and DOES NOT EXIST: never creates group, scenario has NULL group_id.
+	diag3 := diagnoseFamily()
+	st, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/suggestions/"+diag3.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version":  diag3.CrewStateVersion,
+		"selected_operation_ids": []string{"create_family_handoff_scenario", "set_family_handoff_entry_role"},
+	}, "ord-apply-no-group")
+	if st != http.StatusOK {
+		t.Fatalf("apply without group status=%d body=%s", st, body)
+	}
+	var ap3 httpapi.CrewApplyResponse
+	decode(t, body, &ap3)
+	total, linked, groups = queryLinkedCounts()
+	if total != 1 || linked != 0 || groups != 0 {
+		t.Fatalf("unselected missing group must not be created: got total=%d linked=%d groups=%d", total, linked, groups)
+	}
+	if stUndo, _, uBody = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+ap3.Revision.Id+"/undo", map[string]any{
+		"expected_crew_version": ap3.CrewStateVersion,
+	}, "ord-undo-no-group"); stUndo != http.StatusOK {
+		t.Fatalf("undo partial status=%d body=%s", stUndo, uBody)
+	}
+
+	// 4. Existing group in DB, group upsert UNSELECTED: scenarios link to existing group WITHOUT renaming it, and undo keeps existing group.
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO crew_groups (id, tenant_id, owner_actor_id, group_key, name, template_kind, purpose_slot, focus_area)
+		VALUES ('cgrp_preexisting_fam', $1, 'actor_acme_alice', 'family_handoff_group', 'Original Family Group', 'life_wheel', 'scenario_entry', 'family')
+	`, acmeTenant); err != nil {
+		t.Fatalf("seed preexisting group: %v", err)
+	}
+	diag4 := diagnoseFamily()
+	st, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/suggestions/"+diag4.Suggestion.Id+"/apply", map[string]any{
+		"expected_crew_version":  diag4.CrewStateVersion,
+		"selected_operation_ids": []string{"create_family_handoff_scenario", "create_family_handoff_scenario_v2"},
+	}, "ord-apply-existing-group")
+	if st != http.StatusOK {
+		t.Fatalf("apply with existing group status=%d body=%s", st, body)
+	}
+	var ap4 httpapi.CrewApplyResponse
+	decode(t, body, &ap4)
+	total, linked, groups = queryLinkedCounts()
+	if total != 2 || linked != 2 || groups != 1 {
+		t.Fatalf("scenarios must link to preexisting group: total=%d linked=%d groups=%d", total, linked, groups)
+	}
+	var liveGroupName string
+	if err := pool.QueryRow(t.Context(), `SELECT name FROM crew_groups WHERE id='cgrp_preexisting_fam' AND deleted_at IS NULL`).Scan(&liveGroupName); err != nil {
+		t.Fatal(err)
+	}
+	if liveGroupName != "Original Family Group" {
+		t.Fatalf("unselected upsert_group must not rename preexisting group, got %q", liveGroupName)
+	}
+	if stUndo, _, uBody = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+ap4.Revision.Id+"/undo", map[string]any{
+		"expected_crew_version": ap4.CrewStateVersion,
+	}, "ord-undo-existing-group"); stUndo != http.StatusOK {
+		t.Fatalf("undo existing group link status=%d body=%s", stUndo, uBody)
+	}
+	total, linked, groups = queryLinkedCounts()
+	if total != 0 || linked != 0 || groups != 1 {
+		t.Fatalf("undo must remove scenarios while preserving preexisting group, got total=%d linked=%d groups=%d", total, linked, groups)
+	}
+}

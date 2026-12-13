@@ -29,8 +29,10 @@ func ResolveSelectedOperations(
 		return nil, fmt.Errorf("%w: at least one operation must be selected", ErrInvalid)
 	}
 	byID := make(map[string]httpapi.CrewProposedOperation, len(suggestion.Operations))
-	for _, op := range suggestion.Operations {
+	indexByID := make(map[string]int, len(suggestion.Operations))
+	for i, op := range suggestion.Operations {
 		byID[op.OperationId] = op
+		indexByID[op.OperationId] = i
 	}
 	overrideByID := make(map[string]httpapi.CrewOperationOverride, len(overrides))
 	for _, ov := range overrides {
@@ -87,7 +89,57 @@ func ResolveSelectedOperations(
 			return nil, fmt.Errorf("%w: override targets unselected operation %q", ErrInvalid, ovID)
 		}
 	}
+	// When a selected upsert_scenario owns scenario_key S, do not let a separate set_scenario_role
+	// for S clobber its entry_agent_actor_id unless the user explicitly overrode that role op.
+	selectedUpsertScenarios := make(map[string]struct{})
+	for _, item := range resolved {
+		if item.Operation.Kind == httpapi.CrewOpUpsertScenario {
+			if sk := derefStr(item.Operation.Payload.ScenarioKey); sk != "" {
+				selectedUpsertScenarios[sk] = struct{}{}
+			}
+		}
+	}
+	for i := range resolved {
+		op := &resolved[i].Operation
+		if op.Kind != httpapi.CrewOpSetScenarioRole {
+			continue
+		}
+		sk := derefStr(op.Payload.ScenarioKey)
+		if _, hasUpsert := selectedUpsertScenarios[sk]; !hasUpsert {
+			continue
+		}
+		ov, hasOv := overrideByID[op.OperationId]
+		if !hasOv || ov.EntryAgentActorId == nil {
+			op.Payload.EntryAgentActorId = nil
+		}
+	}
+	// Execute selected operations in canonical dependency order (groups -> group members ->
+	// scenarios -> scenario roles), breaking ties by original proposal index so dry-run,
+	// confirmation, and persistence are independent of model emission or checkbox toggle order.
+	sort.SliceStable(resolved, func(i, j int) bool {
+		pi := operationExecutionPhase(resolved[i].Operation.Kind)
+		pj := operationExecutionPhase(resolved[j].Operation.Kind)
+		if pi != pj {
+			return pi < pj
+		}
+		return indexByID[resolved[i].Operation.OperationId] < indexByID[resolved[j].Operation.OperationId]
+	})
 	return resolved, nil
+}
+
+func operationExecutionPhase(kind httpapi.CrewOperationKind) int {
+	switch kind {
+	case httpapi.CrewOpUpsertGroup:
+		return 0
+	case httpapi.CrewOpAssignGroupMember, httpapi.CrewOpRemoveGroupMember:
+		return 1
+	case httpapi.CrewOpUpsertScenario:
+		return 2
+	case httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
+		return 3
+	default:
+		return 4
+	}
 }
 
 func applyOperationOverride(

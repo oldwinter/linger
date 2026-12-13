@@ -171,9 +171,13 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 
 	availability := s.resolveAvailability(ctx, queries, tenantID, ownerActorID)
 	var anotherMeRoomID *string
-	if chat, chatErr := queries.GetAnotherMeChat(ctx, store.GetAnotherMeChatParams{
+	chat, chatErr := queries.GetAnotherMeChat(ctx, store.GetAnotherMeChatParams{
 		TenantID: tenantID, HumanActorID: ownerActorID,
-	}); chatErr == nil && chat.RoomID.Valid && chat.RoomID.String != "" {
+	})
+	if chatErr != nil && !errors.Is(chatErr, pgx.ErrNoRows) {
+		return httpapi.CrewOverview{}, chatErr
+	}
+	if chatErr == nil && chat.RoomID.Valid && chat.RoomID.String != "" {
 		rid := chat.RoomID.String
 		anotherMeRoomID = &rid
 	}

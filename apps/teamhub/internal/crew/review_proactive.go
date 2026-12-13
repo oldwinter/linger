@@ -99,16 +99,22 @@ func (s *Service) SubmitRevisionFeedback(
 			declined = appendUniqueBounded(declined, patternKey, 50)
 		}
 		if revRow.SuggestionID.Valid {
-			if sug, sErr := owned.suggestion(ctx, revRow.SuggestionID.String); sErr == nil {
+			sug, sErr := owned.suggestion(ctx, revRow.SuggestionID.String)
+			if sErr != nil && !errors.Is(sErr, pgx.ErrNoRows) {
+				return httpapi.CrewFeedbackResponse{}, sErr
+			}
+			if sErr == nil {
 				declined = appendUniqueBounded(declined, sug.MatterKey, 50)
-				_ = queries.UpsertCrewSuppression(ctx, store.UpsertCrewSuppressionParams{
+				if err := queries.UpsertCrewSuppression(ctx, store.UpsertCrewSuppressionParams{
 					TenantID:            tenantID,
 					OwnerActorID:        ownerActorID,
 					MatterKey:           sug.MatterKey,
 					Scope:               "permanent",
 					EvidenceFingerprint: sug.EvidenceFingerprint,
 					Reason:              "user preferred original division of labor",
-				})
+				}); err != nil {
+					return httpapi.CrewFeedbackResponse{}, err
+				}
 			}
 		}
 	}
@@ -235,18 +241,24 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnavailable, ReasonCode: &reason}, nil
 	}
 
-	_ = queries.RecordCrewProactiveCheck(ctx, store.RecordCrewProactiveCheckParams{
+	if err := queries.RecordCrewProactiveCheck(ctx, store.RecordCrewProactiveCheckParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID, EvidenceFingerprint: evidence.EvidenceFingerprint,
-	})
+	}); err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
 
 	if draft.Verdict != httpapi.CrewVerdictPropose {
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckNoChangeNeeded}, nil
 	}
 
 	// Deduplicate against snoozed or permanently dismissed suppressions for this matter.
-	if sup, supErr := queries.GetCrewSuppression(ctx, store.GetCrewSuppressionParams{
+	sup, supErr := queries.GetCrewSuppression(ctx, store.GetCrewSuppressionParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID, MatterKey: draft.MatterKey,
-	}); supErr == nil {
+	})
+	if supErr != nil && !errors.Is(supErr, pgx.ErrNoRows) {
+		return internalapi.ProactiveCrewCheckResponse{}, supErr
+	}
+	if supErr == nil {
 		if sup.Scope == "permanent" {
 			return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckSuppressed}, nil
 		}
@@ -280,9 +292,11 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	}); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
-	_ = queries.SupersedeOpenCrewSuggestions(ctx, store.SupersedeOpenCrewSuggestionsParams{
+	if err := queries.SupersedeOpenCrewSuggestions(ctx, store.SupersedeOpenCrewSuggestionsParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID, KeepID: sugID,
-	})
+	}); err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
 	return internalapi.ProactiveCrewCheckResponse{
 		Action:       internalapi.ProactiveCrewCheckProposed,
 		SuggestionId: &sugID,
@@ -433,7 +447,11 @@ func (s *Service) projectRevisionSummary(
 	} else {
 		var afterSnap revisionSnapshot
 		if json.Unmarshal(revRow.AfterSnapshotJson, &afterSnap) == nil {
-			if conflict, cErr := detectUndoConflictTx(ctx, queries, tenantID, ownerActorID, afterSnap); cErr == nil && conflict != "" {
+			conflict, cErr := detectUndoConflictTx(ctx, queries, tenantID, ownerActorID, afterSnap)
+			if cErr != nil {
+				return httpapi.CrewRevisionSummary{}, cErr
+			}
+			if conflict != "" {
 				undoable = false
 				r := "later_changes_conflict"
 				blockedReason = &r
