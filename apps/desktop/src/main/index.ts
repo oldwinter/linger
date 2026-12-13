@@ -118,6 +118,7 @@ import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
 import { createDesktopOptionalPacks } from "./optional-packs/index.js";
+import { wirePointChat } from "./point-chat/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
@@ -1180,6 +1181,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     new QuickNoteModule({
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
+    }),
+    wirePointChat({
+      here,
+      sessionCookie: webSessionCookie,
+      permissions: desktopPermissions,
     }),
     pinnedCards,
     new PocketHandoffModule({

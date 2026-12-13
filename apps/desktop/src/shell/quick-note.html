@@ -1590,6 +1590,10 @@
           ["path", { d: "M12 5V19" }],
           ["path", { d: "M5 12H19" }],
         ],
+        pointChat: [
+          ["circle", { cx: "12", cy: "12", r: "6.5" }],
+          ["path", { d: "M12 2.5V5.5M12 18.5V21.5M2.5 12H5.5M18.5 12H21.5" }],
+        ],
         trash: [
           ["path", { d: "M5 7H19" }],
           [
@@ -2035,6 +2039,18 @@
         sections.push({
           heading: t("commandsHeading"),
           items: [
+            ...(typeof window.lingerQuickNote?.startPointChat === "function"
+              ? [
+                  {
+                    id: "cmd-point-chat",
+                    icon: "pointChat",
+                    title: t("actionPointChat"),
+                    subtitle: t("pointChatSubtitle"),
+                    keys: ["↵"],
+                    run: () => window.lingerQuickNote?.startPointChat?.(),
+                  },
+                ]
+              : []),
             {
               id: "cmd-switch-dispatch",
               icon: "dispatch",
@@ -2279,6 +2295,14 @@
             label: t("actionSwitchDispatch"),
             keys: [mod, "2"],
             run: () => switchMode("dispatch"),
+          });
+        }
+
+        if (typeof window.lingerQuickNote?.startPointChat === "function") {
+          primaryActions.push({
+            icon: "pointChat",
+            label: t("actionPointChat"),
+            run: () => window.lingerQuickNote?.startPointChat?.(),
           });
         }
 

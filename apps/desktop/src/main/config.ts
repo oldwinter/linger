@@ -12,6 +12,7 @@ import { z } from "zod";
 
 import { LANGUAGES } from "../i18n/language.js";
 import { CORE_MODULE_IDS } from "../shared/airgap-core-modules.js";
+import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 import {
@@ -73,6 +74,20 @@ const hudIslandConfig = z.object({
     .optional(),
 });
 export type HudIslandConfig = z.infer<typeof hudIslandConfig>;
+
+const pointChatConfig = z.object({
+  enabled: z.boolean().default(true),
+  shortcut: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .default(DEFAULT_POINT_CHAT_ACCELERATOR),
+  includeScreenshot: z.boolean().default(true),
+  includeSurroundingContext: z.boolean().default(true),
+  defaultAgentActorId: z.string().trim().min(1).max(128).default("another-me"),
+});
+export type PointChatConfig = z.infer<typeof pointChatConfig>;
 
 export const IMESSAGE_HANDLES_MAX = 10;
 
@@ -311,6 +326,7 @@ const desktopConfig = z.object({
   mobileCompanion: mobileCompanionConfig.optional().catch(undefined),
   tailscaleMesh: tailscaleMeshConfig.optional().catch(undefined),
   hudIsland: hudIslandConfig.optional().catch(undefined),
+  pointChat: pointChatConfig.optional().catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
   shortcuts: z

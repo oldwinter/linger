@@ -387,6 +387,12 @@ vi.mock("../shell/offline.html", () => ({ default: "<html>offline</html>" }));
 vi.mock("../shell/titlebar.html", () => ({ default: "<html>titlebar</html>" }));
 vi.mock("../shell/setup.html", () => ({ default: "<html>setup</html>" }));
 vi.mock("../shell/quick-note.html", () => ({ default: "<html>note</html>" }));
+vi.mock("../shell/point-chat-overlay.html", () => ({
+  default: "<html>overlay</html>",
+}));
+vi.mock("../shell/point-chat-card.html", () => ({
+  default: "<html>card</html>",
+}));
 vi.mock("../shell/mobile-companion.html", () => ({
   default: "<html>companion</html>",
 }));

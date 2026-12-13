@@ -35,6 +35,7 @@ import {
   runRollbackToPreviousVersion,
 } from "./desktop-ipc-deferred.js";
 import { registerAirgapAndCoreModulesIpc } from "./desktop-ipc-airgap.js";
+import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import {
@@ -1540,6 +1541,7 @@ export class DesktopIpcModule implements Module {
     );
     // LingerX onboarding-lx
     registerOnboardingLxDesktopIpc(handle, ctx);
+    registerPointChatDesktopIpc({ handle: handleMainFrame, ctx });
     this.#unsubscribe.push(
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
     );
