@@ -29,6 +29,10 @@ import {
   type TeamHubRuntimeStateClient,
   isTeamHubNotFound,
 } from "./teamhub-runtime-state-client.js";
+import {
+  mapWireRecoveryContext,
+  type RunRecoveryContext,
+} from "../restart-resume/recovery-prompt.js";
 import { isRecord } from "@linger/service-kit";
 
 export type RuntimeStateAwaitable<T> = T | PromiseLike<T>;
@@ -54,6 +58,8 @@ export interface ClaimedLocalRun {
   readonly reasoningEffortOverride?: string;
   /** Optional per-Run model override from a fired Routine read when this Run was claimed. */
   readonly modelOverride?: string;
+  /** Structured L2 restart-resume metadata when TeamHub scheduled this Run as a recovery. */
+  readonly recoveryContext?: RunRecoveryContext;
   runId: string;
   attemptCount: number;
   messages: NonEmptyReadonlyArray<Message>;
@@ -626,6 +632,13 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         : {}),
       ...(result.run.model_override
         ? { modelOverride: result.run.model_override }
+        : {}),
+      ...(result.run.recovery_context
+        ? {
+            recoveryContext: mapWireRecoveryContext(
+              result.run.recovery_context,
+            ),
+          }
         : {}),
       messages: asNonEmpty(
         result.run.inputs.map((input) => toMessage(input.payload)),

@@ -9,16 +9,22 @@ import (
 )
 
 // onLocalComputerOnlineInterruptResume subscribes to Local Computer online
-// observations. When a Computer reports online status, it schedules a bounded,
-// deduplicated background sweep via interruptReconnectTrigger without ever
-// blocking or aborting the enclosing runtime-state transaction.
+// observations. When a Computer reports online status, it schedules bounded,
+// deduplicated background sweeps for L2 Room/Document recovery (first, higher
+// priority) and Delegated Tasks without ever blocking or aborting the enclosing
+// runtime-state transaction.
 func (a *App) onLocalComputerOnlineInterruptResume(_ context.Context, _ pgx.Tx, computer agentruntimestate.LocalComputer) error {
-	if a == nil || a.interruptReconnectTrigger == nil {
+	if a == nil {
 		return nil
 	}
 	if computer.Status != "online" || strings.TrimSpace(computer.ComputerID) == "" {
 		return nil
 	}
-	a.interruptReconnectTrigger.Trigger(computer.Owner.TenantID, computer.ComputerID)
+	if a.restartResume != nil {
+		a.restartResume.OnComputerOnline(computer.Owner.TenantID, computer.ComputerID)
+	}
+	if a.interruptReconnectTrigger != nil {
+		a.interruptReconnectTrigger.Trigger(computer.Owner.TenantID, computer.ComputerID)
+	}
 	return nil
 }

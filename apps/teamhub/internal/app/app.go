@@ -67,6 +67,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/restartresume"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomdocument"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
@@ -179,6 +180,7 @@ type App struct {
 	antigravityAccountsCaller      antigravityaccounts.Caller
 	taskExecutions                 *taskexecution.Service
 	interruptReconnectTrigger      *taskexecution.InterruptReconnectTrigger
+	restartResume                  *restartresume.Service
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
 	permissionReviews              *permissionreview.Service
 	proactive                      *proactive.Service
@@ -855,10 +857,19 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.registerPinnedWidgets()
 	a.registerLifeAlchemy()
 	a.registerPersonalPulse()
+	a.restartResume = restartresume.New(a.pool, restartresume.Options{
+		ParentCtx: a.workerContext,
+		Logger:    a.logger,
+	})
+	if a.taskExecutions != nil {
+		a.taskExecutions.SetInterruptRecoveryGate(a.restartResume)
+	}
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineInterruptResume)
+	runtimeState.OnRunsInterrupted(a.restartResume.HandleInterruptedRuns)
 	runtimeState.OnAgentLocalWorkSettled(a.agents.ApplyPendingRuntimeSwitchIfIdle)
+	runtimeState.OnAgentLocalWorkSettled(a.restartResume.OnAgentWorkSettled)
 	runtimeState.OnAgentWorkReconcile(a.agents.ReconcilePendingRuntimeSwitches)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {
@@ -943,6 +954,9 @@ func (a *App) closeBuilt() {
 	}
 	if a.interruptReconnectTrigger != nil {
 		a.interruptReconnectTrigger.Close()
+	}
+	if a.restartResume != nil {
+		a.restartResume.Close()
 	}
 	if a.enterpriseActivityUnreg != nil {
 		a.enterpriseActivityUnreg()
@@ -1311,6 +1325,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			}
 			if a.interruptReconnectTrigger != nil {
 				a.interruptReconnectTrigger.Close()
+			}
+			if a.restartResume != nil {
+				a.restartResume.Close()
 			}
 			if a.vaultMirror != nil {
 				a.vaultMirror.Close()

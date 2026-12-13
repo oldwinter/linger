@@ -195,9 +195,26 @@ func claimedRunResult(ctx context.Context, queries *store.Queries, owner context
 	if err != nil {
 		return ClaimLocalRunResult{}, err
 	}
+	var recoveryContext *RunRecoveryContext
+	if recRow, recErr := queries.GetRestartRecoveryByResumedRunID(ctx, run.RunID); recErr == nil {
+		origin := recRow.RecoveryOrigin.String
+		if origin == "" {
+			origin = "auto_restart"
+		}
+		recoveryContext = &RunRecoveryContext{
+			Origin:           origin,
+			InterruptedCause: promptCauseFromRecovery(origin, recRow.InterruptedCause),
+			AttemptNumber:    int(recRow.AttemptNumber),
+			MaxAttempts:      int(recRow.MaxAutoAttempts),
+			RootRunID:        recRow.RootRunID,
+			SourceRunID:      recRow.SourceRunID,
+		}
+	} else if !isNoRows(recErr) {
+		return ClaimLocalRunResult{}, recErr
+	}
 	var recentMessages *RecentMessages
-	if continues {
-		recentMessages, err = recentMessagesForFreshSession(ctx, queries, owner, initial, run.AttemptCount)
+	if continues || recoveryContext != nil {
+		recentMessages, err = recentMessagesForFreshSession(ctx, queries, owner, initial, run.AttemptCount, recoveryContext != nil)
 		if err != nil {
 			return ClaimLocalRunResult{}, err
 		}
@@ -220,8 +237,22 @@ func claimedRunResult(ctx context.Context, queries *store.Queries, owner context
 		RunID: run.RunID, AttemptCount: int(run.AttemptCount), Inputs: initial,
 		CancellationRequested: run.CancellationRequested, ContinuesContext: continues,
 		RecentMessages: recentMessages, ReasoningEffortOverride: reasoningEffortOverride,
-		ModelOverride: modelOverride,
+		ModelOverride: modelOverride, RecoveryContext: recoveryContext,
 	}}, nil
+}
+
+func promptCauseFromRecovery(origin, cause string) string {
+	if origin == "manual_resume" {
+		return "manual_resume"
+	}
+	switch cause {
+	case "update_install", "clean_restart_update", "force_switch_update":
+		return "update_install"
+	case "host_restart", "computer_unavailable", "computer_disconnected":
+		return "host_restart"
+	default:
+		return "process_interrupted"
+	}
 }
 
 // resolveRoutineModelOverride resolves the structured model_override for a Meta
@@ -387,6 +418,7 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 	var commitResult string
 	var finishedAt time.Time
 	var settledTenantID, settledActorID string
+	var failedEvent *InterruptedRunEvent
 	result, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (FinishLocalRunResult, error) {
 		contextRow, err := lockContext(ctx, queries, input.ContextKey)
 		if err != nil {
@@ -433,6 +465,9 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 		if run.Epoch.String != input.Epoch {
 			return FinishLocalRunResult{}, ErrFenced
 		}
+		preUpdatedAt := run.UpdatedAt
+		preStartedAt := run.StartedAt
+		preCreatedAt := run.CreatedAt
 		terminated, err := TerminateLocalRuns(ctx, queries, []string{input.RunID}, input.Terminal)
 		if err != nil {
 			return FinishLocalRunResult{}, err
@@ -457,11 +492,34 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 		}
 		commitResult, finishedAt = "committed", finished.FinishedAt.Time
 		settledTenantID, settledActorID = contextRow.TenantID, contextRow.AgentActorID
+		if stop.status == "failed" {
+			ev := InterruptedRunEvent{
+				RunID:      input.RunID,
+				ContextKey: input.ContextKey,
+				Terminal:   append(json.RawMessage(nil), terminalJSON...),
+			}
+			if preUpdatedAt.Valid {
+				u := preUpdatedAt.Time.UTC()
+				ev.PreTerminateUpdatedAt = &u
+			}
+			if preStartedAt.Valid {
+				st := preStartedAt.Time.UTC()
+				ev.StartedAt = &st
+			}
+			if preCreatedAt.Valid {
+				cr := preCreatedAt.Time.UTC()
+				ev.CreatedAt = &cr
+			}
+			failedEvent = &ev
+		}
 		converted, err := localRunFromRow(ctx, queries, finished)
 		return FinishLocalRunResult{Run: converted, Session: session}, err
 	})
 	if err == nil {
 		observeRunTerminalCommit(ctx, input.RunID, stop.status, commitResult, finishedAt)
+		if failedEvent != nil {
+			s.notifyRunsInterrupted(ctx, []InterruptedRunEvent{*failedEvent}, false)
+		}
 		if settledActorID != "" {
 			s.notifyAgentLocalWorkSettled(ctx, settledTenantID, settledActorID)
 		}

@@ -9497,6 +9497,27 @@ func (e ResolveCompanionSyncConflictRequestResolution) Valid() bool {
 	}
 }
 
+// Defines values for RestartResumeShutdownHintCause.
+const (
+	CleanRestartUpdate RestartResumeShutdownHintCause = "clean_restart_update"
+	ForceSwitchUpdate  RestartResumeShutdownHintCause = "force_switch_update"
+	ManualQuit         RestartResumeShutdownHintCause = "manual_quit"
+)
+
+// Valid indicates whether the value is a known member of the RestartResumeShutdownHintCause enum.
+func (e RestartResumeShutdownHintCause) Valid() bool {
+	switch e {
+	case CleanRestartUpdate:
+		return true
+	case ForceSwitchUpdate:
+		return true
+	case ManualQuit:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomBackgroundTaskCancelResultStatus.
 const (
 	RoomBackgroundTaskCancelResultStatusCanceled   RoomBackgroundTaskCancelResultStatus = "canceled"
@@ -9854,6 +9875,24 @@ func (e RoomRunCancelResultStatus) Valid() bool {
 	}
 }
 
+// Defines values for RoomRunRecoveryOrigin.
+const (
+	AutoRestart  RoomRunRecoveryOrigin = "auto_restart"
+	ManualResume RoomRunRecoveryOrigin = "manual_resume"
+)
+
+// Valid indicates whether the value is a known member of the RoomRunRecoveryOrigin enum.
+func (e RoomRunRecoveryOrigin) Valid() bool {
+	switch e {
+	case AutoRestart:
+		return true
+	case ManualResume:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomRunRedeliverResultStatus.
 const (
 	NothingToRedeliver RoomRunRedeliverResultStatus = "nothing_to_redeliver"
@@ -9866,6 +9905,30 @@ func (e RoomRunRedeliverResultStatus) Valid() bool {
 	case NothingToRedeliver:
 		return true
 	case Redelivered:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomRunResumeResultStatus.
+const (
+	AlreadyActive  RoomRunResumeResultStatus = "already_active"
+	AlreadyResumed RoomRunResumeResultStatus = "already_resumed"
+	NotResumable   RoomRunResumeResultStatus = "not_resumable"
+	Resumed        RoomRunResumeResultStatus = "resumed"
+)
+
+// Valid indicates whether the value is a known member of the RoomRunResumeResultStatus enum.
+func (e RoomRunResumeResultStatus) Valid() bool {
+	switch e {
+	case AlreadyActive:
+		return true
+	case AlreadyResumed:
+		return true
+	case NotResumable:
+		return true
+	case Resumed:
 		return true
 	default:
 		return false
@@ -24591,6 +24654,50 @@ type ResolveCompanionSyncConflictRequest struct {
 // ResolveCompanionSyncConflictRequestResolution defines model for ResolveCompanionSyncConflictRequest.Resolution.
 type ResolveCompanionSyncConflictRequestResolution string
 
+// RestartResumeSettings defines model for RestartResumeSettings.
+type RestartResumeSettings struct {
+	Enabled                bool  `json:"enabled"`
+	MaxAutoAttempts        int32 `json:"max_auto_attempts"`
+	MaxConcurrentResumes   int32 `json:"max_concurrent_resumes"`
+	ResumeAfterManualQuit  bool  `json:"resume_after_manual_quit"`
+	StalenessWindowMinutes int32 `json:"staleness_window_minutes"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// RestartResumeSettingsUpdateRequest defines model for RestartResumeSettingsUpdateRequest.
+type RestartResumeSettingsUpdateRequest struct {
+	Enabled                *bool  `json:"enabled,omitempty"`
+	MaxAutoAttempts        *int32 `json:"max_auto_attempts,omitempty"`
+	MaxConcurrentResumes   *int32 `json:"max_concurrent_resumes,omitempty"`
+	ResumeAfterManualQuit  *bool  `json:"resume_after_manual_quit,omitempty"`
+	StalenessWindowMinutes *int32 `json:"staleness_window_minutes,omitempty"`
+}
+
+// RestartResumeShutdownHintCause defines model for RestartResumeShutdownHintCause.
+type RestartResumeShutdownHintCause string
+
+// RestartResumeShutdownHintRequest defines model for RestartResumeShutdownHintRequest.
+type RestartResumeShutdownHintRequest struct {
+	Cause      RestartResumeShutdownHintCause `json:"cause"`
+	ComputerId *string                        `json:"computer_id,omitempty"`
+}
+
+// RestartResumeShutdownHintResult defines model for RestartResumeShutdownHintResult.
+type RestartResumeShutdownHintResult struct {
+	Cause RestartResumeShutdownHintCause `json:"cause"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt Timestamp `json:"expires_at"`
+
+	// HintId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	HintId Id `json:"hint_id"`
+
+	// ReportedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ReportedAt Timestamp `json:"reported_at"`
+}
+
 // RollbackLocalHealthTuningRequest defines model for RollbackLocalHealthTuningRequest.
 type RollbackLocalHealthTuningRequest struct {
 	Force *bool `json:"force,omitempty"`
@@ -25200,6 +25307,9 @@ type RoomRunCancelResult struct {
 // RoomRunCancelResultStatus defines model for RoomRunCancelResult.Status.
 type RoomRunCancelResultStatus string
 
+// RoomRunRecoveryOrigin Structured origin of a recovery Local Run created after a restart, update, or disconnect interruption.
+type RoomRunRecoveryOrigin string
+
 // RoomRunRedeliverResult defines model for RoomRunRedeliverResult.
 type RoomRunRedeliverResult struct {
 	RedeliveredCount int                          `json:"redelivered_count"`
@@ -25209,6 +25319,31 @@ type RoomRunRedeliverResult struct {
 
 // RoomRunRedeliverResultStatus defines model for RoomRunRedeliverResult.Status.
 type RoomRunRedeliverResultStatus string
+
+// RoomRunResumeRequest defines model for RoomRunResumeRequest.
+type RoomRunResumeRequest struct {
+	// RequestId Idempotency key for one manual resume action.
+	RequestId string `json:"request_id"`
+}
+
+// RoomRunResumeResult defines model for RoomRunResumeResult.
+type RoomRunResumeResult struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id `json:"agent_actor_id,omitempty"`
+
+	// RecoveryOrigin Structured origin of a recovery Local Run created after a restart, update, or disconnect interruption.
+	RecoveryOrigin *RoomRunRecoveryOrigin `json:"recovery_origin,omitempty"`
+
+	// ResumedRunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ResumedRunId *Id `json:"resumed_run_id,omitempty"`
+
+	// SourceRunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceRunId Id                        `json:"source_run_id"`
+	Status      RoomRunResumeResultStatus `json:"status"`
+}
+
+// RoomRunResumeResultStatus defines model for RoomRunResumeResultStatus.
+type RoomRunResumeResultStatus string
 
 // RoomRunStatus defines model for RoomRunStatus.
 type RoomRunStatus struct {
@@ -25235,8 +25370,20 @@ type RoomRunStatus struct {
 	// Queued True while the active Run is still queued and has not started running yet; omitted once running or terminal.
 	Queued *bool `json:"queued,omitempty"`
 
+	// RecoveryOrigin Structured origin of a recovery Local Run created after a restart, update, or disconnect interruption.
+	RecoveryOrigin *RoomRunRecoveryOrigin `json:"recovery_origin,omitempty"`
+
+	// RecoverySuppressionReason Structured suppression reason when automatic recovery did not run for this interrupted Run.
+	RecoverySuppressionReason *string `json:"recovery_suppression_reason,omitempty"`
+
 	// Replied The active Run's latest output is the Agent's final reply and nothing it must still answer or do came after it, while its native turn may still be ending. Clients show the Agent as no longer working; the Room list leaves the Run out the same way.
 	Replied bool `json:"replied"`
+
+	// ResumeAvailable True on a failed interrupted Run when manual one-click Resume is available.
+	ResumeAvailable *bool `json:"resume_available,omitempty"`
+
+	// ResumedFromRunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ResumedFromRunId *Id `json:"resumed_from_run_id,omitempty"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId Id `json:"room_id"`
@@ -31218,6 +31365,15 @@ type TransitionWorkItemJSONRequestBody = WorkItemTransitionRequest
 
 // UnarchiveWorkItemJSONRequestBody defines body for UnarchiveWorkItem for application/json ContentType.
 type UnarchiveWorkItemJSONRequestBody = WorkItemVersionRequest
+
+// ResumeRoomRunJSONRequestBody defines body for ResumeRoomRun for application/json ContentType.
+type ResumeRoomRunJSONRequestBody = RoomRunResumeRequest
+
+// UpdateRestartResumeSettingsJSONRequestBody defines body for UpdateRestartResumeSettings for application/json ContentType.
+type UpdateRestartResumeSettingsJSONRequestBody = RestartResumeSettingsUpdateRequest
+
+// ReportRestartResumeShutdownHintJSONRequestBody defines body for ReportRestartResumeShutdownHint for application/json ContentType.
+type ReportRestartResumeShutdownHintJSONRequestBody = RestartResumeShutdownHintRequest
 
 // TranscribeVoiceCompanionAudioJSONRequestBody defines body for TranscribeVoiceCompanionAudio for application/json ContentType.
 type TranscribeVoiceCompanionAudioJSONRequestBody = VoiceCompanionAudioTranscribeRequest

@@ -45,8 +45,35 @@ type InterruptedTaskWatchdogStore interface {
 	) (InterruptResumeDecision, error)
 }
 
+// InterruptRecoveryGateRequest carries the structured metadata required to
+// check unified L2 restart-resume policy and shared wake budgets for a Task.
+type InterruptRecoveryGateRequest struct {
+	TenantID       string
+	ComputerID     string
+	AgentActorID   string
+	LastActivityAt time.Time
+	Now            time.Time
+}
+
+// InterruptRecoveryGateDecision reports whether an interrupted Delegated Task
+// may auto-resume now, should be deferred for a later slot, or is suppressed.
+type InterruptRecoveryGateDecision struct {
+	Allow        bool
+	Defer        bool
+	Reason       string
+	IsLocalModel bool
+}
+
+// InterruptRecoveryGate unifies Delegated Task recovery with the TeamHub L2
+// restart-resume settings, staleness cutoff, priority, and concurrency/stagger
+// budget while preserving Task-level max-3 escalation semantics.
+type InterruptRecoveryGate interface {
+	EvaluateTaskCandidate(ctx context.Context, req InterruptRecoveryGateRequest) (InterruptRecoveryGateDecision, error)
+	NoteTaskDispatched(computerID string, isLocalModel bool, now time.Time)
+}
+
 // InterruptedTaskWatchdogOptions configures stability grace, batch limit,
-// consecutive auto-resume circuit breaker, and structured logger.
+// consecutive auto-resume circuit breaker, unified recovery gate, and logger.
 type InterruptedTaskWatchdogOptions struct {
 	// GraceWindow delays automatic recovery after interruption when no explicit
 	// resume_after timestamp is recorded in the fact payload. Zero defaults to
@@ -59,6 +86,9 @@ type InterruptedTaskWatchdogOptions struct {
 	// escalating to manual intervention. Zero defaults to
 	// MaxAutoInterruptResumes; a negative value disables the cap.
 	MaxAutoResumes int
+	// RecoveryGate applies unified L2 staleness, enabled toggle, manual-quit
+	// suppression, and shared concurrency/stagger budgets when non-nil.
+	RecoveryGate InterruptRecoveryGate
 	// Logger receives structured task_execution.interrupt_watchdog_* events.
 	Logger *slog.Logger
 }
@@ -83,6 +113,7 @@ type InterruptedTaskWatchdog struct {
 	graceWindow    time.Duration
 	batchLimit     int32
 	maxAutoResumes int
+	recoveryGate   InterruptRecoveryGate
 	logger         *slog.Logger
 }
 
@@ -122,6 +153,7 @@ func NewInterruptedTaskWatchdogWithStore(st InterruptedTaskWatchdogStore, opts I
 		graceWindow:    grace,
 		batchLimit:     batchLimit,
 		maxAutoResumes: maxResumes,
+		recoveryGate:   opts.RecoveryGate,
 		logger:         logger,
 	}
 }
@@ -241,6 +273,39 @@ func (w *InterruptedTaskWatchdog) sweep(ctx context.Context, computerID, source 
 			stats.NotDue++
 			continue
 		}
+		var gateDecision InterruptRecoveryGateDecision
+		if w.recoveryGate != nil {
+			lastActivity := candidateLastActivityAt(candidate)
+			var gateErr error
+			gateDecision, gateErr = w.recoveryGate.EvaluateTaskCandidate(ctx, InterruptRecoveryGateRequest{
+				TenantID:       candidate.TenantID,
+				ComputerID:     candidate.ComputerID,
+				AgentActorID:   candidate.AgentActorID,
+				LastActivityAt: lastActivity,
+				Now:            now,
+			})
+			if gateErr != nil {
+				stats.Failed++
+				errs = append(errs, gateErr)
+				continue
+			}
+			if !gateDecision.Allow {
+				if gateDecision.Defer {
+					stats.NotDue++
+				} else {
+					stats.Skipped++
+				}
+				w.logger.DebugContext(ctx, "task_execution.interrupt_watchdog_gated",
+					"task_id", candidate.TaskID,
+					"tenant_id", candidate.TenantID,
+					"computer_id", candidate.ComputerID,
+					"source", source,
+					"defer", gateDecision.Defer,
+					"reason", gateDecision.Reason,
+				)
+				continue
+			}
+		}
 		stats.Due++
 		decision, procErr := w.store.ProcessInterruptedTask(ctx, candidate, InterruptResumeOptions{
 			ExpectedGeneration:        candidate.Generation,
@@ -274,6 +339,9 @@ func (w *InterruptedTaskWatchdog) sweep(ctx context.Context, computerID, source 
 		switch decision.Outcome {
 		case InterruptResumeOutcomeResumed:
 			stats.Resumed++
+			if w.recoveryGate != nil {
+				w.recoveryGate.NoteTaskDispatched(candidate.ComputerID, gateDecision.IsLocalModel, now)
+			}
 			w.logger.InfoContext(ctx, "task_execution.interrupt_watchdog_resumed",
 				"task_id", candidate.TaskID,
 				"tenant_id", candidate.TenantID,
@@ -331,12 +399,15 @@ func SweepInterruptedTasks(ctx context.Context, pool *pgxpool.Pool, logger *slog
 }
 
 // SweepInterruptedTasks runs one InterruptedTaskWatchdog sweep pass using the
-// Service's PostgreSQL pool and structured logger.
+// Service's PostgreSQL pool, unified recovery gate, and structured logger.
 func (s *Service) SweepInterruptedTasks(ctx context.Context) (InterruptedTaskWatchdogSweepStats, error) {
 	if s == nil || s.pool == nil {
 		return InterruptedTaskWatchdogSweepStats{}, nil
 	}
-	return SweepInterruptedTasks(ctx, s.pool, s.log())
+	return NewInterruptedTaskWatchdog(s.pool, InterruptedTaskWatchdogOptions{
+		RecoveryGate: s.getInterruptRecoveryGate(),
+		Logger:       s.log(),
+	}).Sweep(ctx)
 }
 
 // SweepInterruptedTasksForComputer runs one targeted InterruptedTaskWatchdog
@@ -345,7 +416,29 @@ func (s *Service) SweepInterruptedTasksForComputer(ctx context.Context, computer
 	if s == nil || s.pool == nil {
 		return InterruptedTaskWatchdogSweepStats{}, nil
 	}
-	return NewInterruptedTaskWatchdog(s.pool, InterruptedTaskWatchdogOptions{Logger: s.log()}).SweepForComputer(ctx, computerID)
+	return NewInterruptedTaskWatchdog(s.pool, InterruptedTaskWatchdogOptions{
+		RecoveryGate: s.getInterruptRecoveryGate(),
+		Logger:       s.log(),
+	}).SweepForComputer(ctx, computerID)
+}
+
+func candidateLastActivityAt(candidate InterruptedTaskCandidate) time.Time {
+	var best time.Time
+	consider := func(ts time.Time) {
+		if ts.IsZero() {
+			return
+		}
+		u := ts.UTC()
+		if best.IsZero() || u.Before(best) {
+			best = u
+		}
+	}
+	if candidate.LatestInterruptFactCreatedAt != nil && !candidate.LatestInterruptFactCreatedAt.IsZero() {
+		consider(*candidate.LatestInterruptFactCreatedAt)
+	}
+	consider(candidate.ExecutionUpdatedAt)
+	consider(candidate.UpdatedAt)
+	return best
 }
 
 type pgInterruptedTaskWatchdogStore struct {

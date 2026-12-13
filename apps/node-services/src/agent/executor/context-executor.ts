@@ -869,10 +869,10 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   /**
-   * Shutdown stop: waits for the queued transitions and stops the Runtime
-   * within the remaining Run grace period. The process restarts, so a Run
-   * still active then goes back to the queue and resumes in the next
-   * process instead of ending canceled.
+   * Shutdown stop: waits for queued transitions and stops the Runtime within
+   * the remaining Run grace period. Active Runs terminate as structured
+   * `process_interrupted` so TeamHub L2 restart-resume guardrails govern
+   * whether the next process resumes them.
    */
   async stopForShutdown(
     stop: (operation: () => Promise<void>) => Promise<void>,
