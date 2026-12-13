@@ -1,6 +1,10 @@
 @import "tailwindcss";
 @import "./visual-theme.css";
 
+@source not "../**/*.test.ts";
+@source not "../**/*.test.tsx";
+@source not "../../e2e";
+
 @theme inline {
   --color-app-canvas: var(--app-canvas);
   --color-app-surface: var(--app-surface);
