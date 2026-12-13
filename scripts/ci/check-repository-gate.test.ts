@@ -212,12 +212,14 @@ describe("local repository gate", { timeout: 60_000 }, () => {
     expect(kana.status).toBe(0);
   });
 
-  it("allows CJK ideographs only in the translation catalogs and release changelog", () => {
+  it("allows CJK ideographs only in the translation catalogs, release changelog, and user manual", () => {
     const changedContent = '{ "greeting": "\u4f60\u597d" }\n';
     for (const changedPath of [
       "apps/web/src/i18n/locales/zh-CN.json",
       "apps/desktop/src/i18n/locales/zh-CN.json",
       "docs/changelog/releases.json",
+      "docs/manual/README.md",
+      "docs/manual/01-quickstart.md",
     ]) {
       const catalog = runGate({ changedPath, changedContent });
       expect(catalog.status).toBe(0);
