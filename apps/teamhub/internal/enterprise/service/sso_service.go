@@ -890,3 +890,17 @@ func isPrivilegedEnterpriseRole(role string) bool {
 		return false
 	}
 }
+
+func validateSSOEmailFallbackLink(existing Member) error {
+	if strings.TrimSpace(existing.SSOSubject) != "" || strings.TrimSpace(existing.SSOProviderID) != "" {
+		return fmt.Errorf("%w: account is already bound to a different SSO subject", ErrSSOAccountLinkDenied)
+	}
+	if isPrivilegedEnterpriseRole(existing.Role) {
+		return fmt.Errorf("%w: privileged role %q cannot be auto-linked by SSO email", ErrSSOAccountLinkDenied, existing.Role)
+	}
+	return nil
+}
+
+func errSSOJITExistingAccountDenied() error {
+	return fmt.Errorf("%w: pre-existing local account cannot be claimed via SSO JIT", ErrSSOAccountLinkDenied)
+}

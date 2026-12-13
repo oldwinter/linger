@@ -215,11 +215,8 @@ func (m *MemoryRepository) ProvisionSSOSessionTx(_ context.Context, params Provi
 			return AuthSessionResult{}, ErrMemberSuspended
 		}
 		if !matchedBySubject {
-			if strings.TrimSpace(existing.SSOSubject) != "" || strings.TrimSpace(existing.SSOProviderID) != "" {
-				return AuthSessionResult{}, fmt.Errorf("%w: account is already bound to a different SSO subject", ErrSSOAccountLinkDenied)
-			}
-			if isPrivilegedEnterpriseRole(existing.Role) {
-				return AuthSessionResult{}, fmt.Errorf("%w: privileged role %q cannot be auto-linked by SSO email", ErrSSOAccountLinkDenied, existing.Role)
+			if linkErr := validateSSOEmailFallbackLink(*existing); linkErr != nil {
+				return AuthSessionResult{}, linkErr
 			}
 		}
 		member = *existing
@@ -234,7 +231,7 @@ func (m *MemoryRepository) ProvisionSSOSessionTx(_ context.Context, params Provi
 		m.members[member.ID] = member
 	} else {
 		if existingAccountByEmail {
-			return AuthSessionResult{}, fmt.Errorf("%w: pre-existing local account cannot be claimed via SSO JIT", ErrSSOAccountLinkDenied)
+			return AuthSessionResult{}, errSSOJITExistingAccountDenied()
 		}
 		if !params.JITProvisioningEnabled {
 			return AuthSessionResult{}, ErrJITDisabled

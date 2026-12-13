@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -285,11 +283,8 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 			return AuthSessionResult{}, ErrMemberSuspended
 		}
 		if !matchedBySubject {
-			if strings.TrimSpace(existingMember.SSOSubject) != "" || strings.TrimSpace(existingMember.SSOProviderID) != "" {
-				return AuthSessionResult{}, fmt.Errorf("%w: account is already bound to a different SSO subject", ErrSSOAccountLinkDenied)
-			}
-			if isPrivilegedEnterpriseRole(existingMember.Role) {
-				return AuthSessionResult{}, fmt.Errorf("%w: privileged role %q cannot be auto-linked by SSO email", ErrSSOAccountLinkDenied, existingMember.Role)
+			if linkErr := validateSSOEmailFallbackLink(*existingMember); linkErr != nil {
+				return AuthSessionResult{}, linkErr
 			}
 		}
 		accountID = existingMember.AccountID
@@ -320,7 +315,7 @@ func (r *PostgresRepository) ProvisionSSOSessionTx(ctx context.Context, params P
 		}
 	} else {
 		if existingAccountByEmail {
-			return AuthSessionResult{}, fmt.Errorf("%w: pre-existing local account cannot be claimed via SSO JIT", ErrSSOAccountLinkDenied)
+			return AuthSessionResult{}, errSSOJITExistingAccountDenied()
 		}
 		if !params.JITProvisioningEnabled {
 			return AuthSessionResult{}, ErrJITDisabled
