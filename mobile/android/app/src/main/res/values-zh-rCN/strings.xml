@@ -141,6 +141,26 @@
     <string name="connect_allow_http">允许明文 HTTP（仅限可信局域网或 Tailscale）</string>
     <string name="connect_pairing_busy">正在连接…</string>
     <string name="connect_paste_link">粘贴链接</string>
+    <string name="connect_pair_link_invalid">配对链接无效或不受支持。</string>
+
+    <!-- External pairing deep-link confirmation -->
+    <string name="pair_confirm_title">确认配对请求</string>
+    <string name="pair_confirm_subtitle">来自外部链接的配对请求，请在配对前核对目标主机信息。</string>
+    <string name="pair_confirm_mode_label">连接模式：%1$s</string>
+    <string name="pair_confirm_mode_lan">局域网直连</string>
+    <string name="pair_confirm_mode_tailscale">Tailscale</string>
+    <string name="pair_confirm_mode_relay">E2EE 中继</string>
+    <string name="pair_confirm_mode_direct">直连</string>
+    <string name="pair_confirm_address_label">目标主机地址</string>
+    <string name="pair_confirm_fallback_label">备用路由地址</string>
+    <string name="pair_confirm_fp_label">证书指纹（fp）</string>
+    <string name="pair_confirm_relay_key_label">中继公钥短码（hk）</string>
+    <string name="pair_confirm_security_label">传输安全</string>
+    <string name="pair_confirm_unencrypted_value">未加密 HTTP（无 TLS 证书指纹）</string>
+    <string name="pair_confirm_plain_http_warning">此链接未启用 TLS 加密，默认禁止通过外部链接进行明文 HTTP 配对。</string>
+    <string name="pair_confirm_switch_warning_active">确认后将与该主机配对，并替换切换当前活跃主机（%1$s）。</string>
+    <string name="pair_confirm_switch_warning_generic">确认后将配对此设备并切换当前活跃主机。</string>
+    <string name="pair_confirm_action">确认配对</string>
 
     <!-- Live Voice screen -->
     <string name="voice_status_listening">正在聆听…</string>

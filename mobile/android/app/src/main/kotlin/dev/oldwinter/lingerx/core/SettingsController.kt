@@ -48,6 +48,7 @@ class SettingsController(
     private val onHostSwitched: () -> Unit,
     private val onSignedOut: () -> Unit,
     private val onHostUnpaired: (hostId: String) -> Unit = {},
+    private val onBiometricUnlocked: () -> Unit = {},
     private val dispatch: (String, JsonElement?) -> ActionResponseDto = { type, payload ->
         CoreBridge.dispatch(type, payload)
     },
@@ -145,6 +146,9 @@ class SettingsController(
     fun reportBiometricLocked(locked: Boolean) {
         updateState { st -> st.copy(core = st.core.copy(biometricLocked = locked)) }
         runQuiet("lifecycle.setBiometricLocked", buildJsonObject { put("locked", locked) }, emptyList())
+        if (!locked) {
+            onBiometricUnlocked()
+        }
     }
 
     fun clearCache() {

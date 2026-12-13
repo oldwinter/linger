@@ -80,6 +80,7 @@ import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.core.VoicePackInstallReceiver
 import dev.oldwinter.lingerx.core.pendingCount
+import dev.oldwinter.lingerx.ui.components.DeepLinkPairConfirmSheet
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.ModeHost
@@ -390,6 +391,16 @@ class MainActivity : FragmentActivity() {
                         // App Lock cover: the Go core sets biometric_locked on cold start
                         // and on suspend while prefs.biometric_lock is on.
                         val locked = state.core.biometricLocked && state.core.prefs.biometricLock
+                        val pendingPair = state.pendingPairConfirmation
+                        if (!locked && !state.core.biometricLocked && pendingPair != null) {
+                            DeepLinkPairConfirmSheet(
+                                pending = pendingPair,
+                                activeHost = state.core.activeHost ?: state.settingsScope.activeHost,
+                                busy = state.busy,
+                                onConfirm = { viewModel.confirmPendingPair() },
+                                onDismiss = { viewModel.cancelPendingPair() },
+                            )
+                        }
                         val lockTitle = stringResource(R.string.settings_lock_title)
                         val lockSubtitle = stringResource(R.string.settings_lock_subtitle)
                         LaunchedEffect(locked, biometricAvailable) {
@@ -478,7 +489,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
-        viewModel.handleVoicePackResume(); super.onResume()
+        if (!viewModel.uiState.value.core.biometricLocked) viewModel.handleVoicePackResume()
+        super.onResume()
     }
 
     override fun onStop() {

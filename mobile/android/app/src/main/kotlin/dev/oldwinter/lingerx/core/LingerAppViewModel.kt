@@ -41,7 +41,6 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 
 enum class RootTab(val index: Int) {
     ROOMS(0),
@@ -129,6 +128,7 @@ data class LingerUiState(
     val busy: Boolean = false,
     val pinProbe: PairProbeDto? = null,
     val pinProbeBusy: Boolean = false,
+    val pendingPairConfirmation: PendingPairConfirmation? = null,
 ) {
     fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {
         "light" -> false
@@ -192,12 +192,6 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private var refreshJob: Job? = null
     private var terminalsReturnTab: RootTab = RootTab.LIVE
 
-    // Cold-start deep links arrive before the native core finishes booting, so
-    // they are parked here and replayed once CoreBridge.start() succeeds (#620).
-    @Volatile
-    private var pendingDeepLink: String? = null
-    private val deepLinkDispatching = AtomicBoolean(false)
-
     private val localMessages = ConcurrentHashMap<String, List<MessageDto>>()
     private val localDemoRooms = ConcurrentHashMap<String, RoomListItemDto>()
     private val roomDetailsCache = ConcurrentHashMap<String, RoomDetailScopeDto>()
@@ -215,6 +209,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         onHostSwitched = { clearPerHostCaches() },
         onSignedOut = { clearPerHostCaches(clearPersistedDrafts = true); resetToConnect() },
         onHostUnpaired = { hostId -> drafts.clearPrefix(hostDraftPrefix(hostId)) },
+        onBiometricUnlocked = { deepLinks.flushPendingIfReady() },
+    )
+
+    /** Biometric-gated external deep-link router and explicit pair confirmation coordinator. */
+    val deepLinks = DeepLinkSecurityController(
+        scope = viewModelScope,
+        currentState = { _uiState.value },
+        updateState = { transform -> _uiState.update(transform) },
+        dispatch = { type, payload -> CoreBridge.dispatch(type, payload) },
+        refreshScopes = { scopes -> refreshScopes(scopes) },
+        onRouteDeepLink = { uri -> routeDeepLinkUri(uri) },
+        onConfirmPairUri = { uri, isRelay -> pairWithUri(uri, allowPlainHttp = false, relay = isRelay) },
+        onBannerError = { msg -> _uiState.update { it.copy(bannerError = msg) } },
+        strings = { resId -> appString(resId) },
     )
 
     /** Wave 2 chat actions: uploads, reactions, pins, forward, threads, attachment share. */
@@ -424,16 +432,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 if (!startInDemo) {
                     clearDemoRuntimeCaches()
                 }
-                _uiState.update { it.copy(nativeCoreActive = true, bannerError = null) }
                 val initialScopes = buildList {
                     addAll(listOf("core", "discovered", "rooms", "live", "work", "library", "helpers", "settings"))
                     if (startInDemo) {
                         addAll(DEMO_ROOM_IDS.map { "room:$it" })
                     }
                 }
+                // Hydrate core lock state before exposing nativeCoreActive so cold-start intents
+                // never race past biometric lock.
                 refreshScopes(initialScopes)
-                // Route cleanly based on whether a saved host / demo session exists (#620).
-                // Stay on Connect while awaiting desktop approval of a Noise_XK 6-digit Relay code.
                 val booted = _uiState.value
                 modes.migrate(booted.settingsScope.hosts)
                 val awaitingRelayApproval = booted.core.relayPendingCode.isNotBlank()
@@ -449,19 +456,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     AppRoute.Connect
                 }
                 _uiState.update { st ->
-                    if (st.route is AppRoute.Connect || st.route is AppRoute.Main) {
-                        st.copy(route = targetRoute)
-                    } else {
-                        st
-                    }
+                    val nextRoute = if (st.route is AppRoute.Connect || st.route is AppRoute.Main) targetRoute else st.route
+                    st.copy(nativeCoreActive = true, bannerError = null, route = nextRoute)
                 }
-                val queued = pendingDeepLink
-                pendingDeepLink = null
-                if (!queued.isNullOrBlank()) {
-                    offerDeepLink(queued)
-                } else if (booted.core.pendingDeepLink.isNotBlank()) {
-                    consumeCorePendingDeepLink()
-                } else {
+                val hasPendingLink = !deepLinks.pendingDeepLink.isNullOrBlank() ||
+                    booted.core.pendingDeepLink.isNotBlank() ||
+                    booted.core.pendingPairUri.isNotBlank()
+                if (hasPendingLink) {
+                    deepLinks.flushPendingIfReady()
+                } else if (!booted.core.biometricLocked) {
                     handleVoicePackResume()
                 }
             } else if (startInDemo) {
@@ -676,10 +679,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             next
         }
-        val corePendingLink = _uiState.value.core.pendingDeepLink
-        if (corePendingLink.isNotBlank() && !deepLinkDispatching.get()) {
-            consumeCorePendingDeepLink()
-        }
+        deepLinks.flushPendingIfReady()
     }
 
     // --- Navigation ---
@@ -1841,11 +1841,21 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
             _uiState.update { st ->
                 val awaitingRelayCode = resp.ok && st.core.relayPendingCode.isNotBlank()
+                val nextRoute = when {
+                    awaitingRelayCode -> AppRoute.Connect
+                    resp.ok -> AppRoute.Main(RootTab.ROOMS)
+                    else -> st.route
+                }
+                val nextReturn = when {
+                    awaitingRelayCode -> st.connectReturnRoute ?: st.route.takeUnless { it is AppRoute.Connect }
+                    resp.ok -> null
+                    else -> st.connectReturnRoute
+                }
                 st.copy(
                     busy = false,
                     bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
-                    route = if (resp.ok && !awaitingRelayCode) AppRoute.Main(RootTab.ROOMS) else st.route,
-                    connectReturnRoute = if (resp.ok && !awaitingRelayCode) null else st.connectReturnRoute,
+                    route = nextRoute,
+                    connectReturnRoute = nextReturn,
                 )
             }
         }
@@ -1984,6 +1994,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 workItems = emptyList(),
                 libraryDocs = emptyList(),
                 pinProbe = null,
+                pendingPairConfirmation = null,
                 connectReturnRoute = null,
                 route = AppRoute.Connect,
             )
@@ -2122,81 +2133,31 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setSuspended(suspended: Boolean) {
+        _uiState.update { st ->
+            val lockNow = suspended && st.core.prefs.biometricLock
+            st.copy(
+                core = st.core.copy(
+                    suspended = suspended,
+                    biometricLocked = if (lockNow) true else st.core.biometricLocked,
+                ),
+            )
+        }
         dispatchAsync("lifecycle.setSuspended", buildJsonObject { put("suspended", suspended) })
     }
 
     /**
-     * Entry point for both cold-start and warm intents.
-     *
-     * On a cold start the Go core is still booting, so the URI is stashed and
-     * replayed from [ensureStarted] once the runtime is live. Dropping straight
-     * into demo mode here silently swallowed real pairing links (#620 item 2).
+     * Entry point for both cold-start and warm external intents.
+     * Gated behind biometric lock and explicit confirmation for `pair` links.
      */
-    fun handleDeepLink(rawUri: String) {
-        val link = rawUri.trim()
-        if (link.isEmpty()) return
-        if (!_uiState.value.nativeCoreActive) {
-            pendingDeepLink = link
-            return
-        }
-        offerDeepLink(link)
-    }
+    fun handleDeepLink(rawUri: String) = deepLinks.handleDeepLink(rawUri)
 
-    private fun offerDeepLink(link: String) {
-        if (!_uiState.value.nativeCoreActive) {
-            pendingDeepLink = link
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            deepLinkDispatching.set(true)
-            try {
-                val opened = CoreBridge.dispatch("lifecycle.openUrl", buildJsonObject { put("url", link) })
-                if (!opened.ok) {
-                    refreshScopes(listOf("core"))
-                    _uiState.update {
-                        it.copy(
-                            bannerError = sanitizeCoreErrorMessage(opened.message)
-                                ?: appString(R.string.connect_core_unavailable),
-                        )
-                    }
-                    return@launch
-                }
-                val kind = (opened.data as? JsonObject)?.get("kind")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (kind == "pair") {
-                    CoreBridge.dispatch("lifecycle.consumePendingPairUri")
-                    withContext(Dispatchers.Main) { pairWithUri(link) }
-                    return@launch
-                }
-                // Let the core own parsing/validation: it hands back the canonical
-                // URI (or an empty string when a previous handler already consumed it).
-                val consumed = CoreBridge.dispatch("lifecycle.consumePendingDeepLink")
-                refreshScopes(listOf("core", "rooms", "live"))
-                val uri = (consumed.data as? JsonObject)?.get("uri")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (uri.isNullOrBlank()) return@launch
-                withContext(Dispatchers.Main) { routeDeepLink(uri) }
-            } finally {
-                deepLinkDispatching.set(false)
-            }
-        }
-    }
+    fun confirmPendingPair() = deepLinks.confirmPendingPair()
 
-    private fun consumeCorePendingDeepLink() {
-        if (!_uiState.value.nativeCoreActive || !deepLinkDispatching.compareAndSet(false, true)) return
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val consumed = CoreBridge.dispatch("lifecycle.consumePendingDeepLink")
-                val uri = (consumed.data as? JsonObject)?.get("uri")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (!uri.isNullOrBlank()) {
-                    refreshScopes(listOf("core", "rooms", "live"))
-                    withContext(Dispatchers.Main) { routeDeepLink(uri) }
-                }
-            } finally {
-                deepLinkDispatching.set(false)
-            }
-        }
-    }
+    fun cancelPendingPair() = deepLinks.cancelPendingPair()
 
-    private fun routeDeepLink(uri: String) = routeDeepLinkUri(uri)
+    internal fun requestExternalPairConfirmation(rawUri: String) {
+        deepLinks.requestPairConfirmation(rawUri)
+    }
 
     fun clearBannerError() {
         _uiState.update { it.copy(bannerError = null) }

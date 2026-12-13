@@ -1,0 +1,517 @@
+package dev.oldwinter.lingerx.core
+
+import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
+
+class DeepLinkSecurityControllerTest {
+
+    private val sampleDigestBytes: ByteArray = ByteArray(32) { idx -> (idx + 1).toByte() }
+    private val sampleFp: String = Base64.getUrlEncoder().withoutPadding().encodeToString(sampleDigestBytes)
+    private val sampleFpShort: String = "0102-0304-0506-0708"
+
+    private val sampleHostKeyBytes: ByteArray = ByteArray(32) { idx -> (0xA0 + idx).toByte() }
+    private val sampleHostKey: String = Base64.getUrlEncoder().withoutPadding().encodeToString(sampleHostKeyBytes)
+    private val sampleHostKeyShort: String = expectedGroupedSha256(sampleHostKeyBytes)
+
+    private val existingHost = HostProfileDto(
+        id = "host_existing",
+        name = "Workstation Pro",
+        primaryUrl = "https://192.168.1.10:48210",
+    )
+
+    private fun expectedGroupedSha256(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hex = digest.take(8).joinToString("") { b -> "%02X".format(b.toInt() and 0xFF) }
+        return "${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}"
+    }
+
+    private fun lanPairUri(
+        host: String = "192.168.1.42",
+        port: Int = 48210,
+        name: String = "Studio+Mac",
+        extraQuery: String = "",
+    ): String = buildString {
+        append("lingerx://pair?v=1&host=")
+        append(host)
+        append("&port=")
+        append(port)
+        append("&tls=1&fp=")
+        append(sampleFp)
+        append("&code=pair_secret_123&name=")
+        append(name)
+        if (extraQuery.isNotEmpty()) {
+            append('&')
+            append(extraQuery)
+        }
+    }
+
+    private fun relayPairUri(
+        name: String = "Home Mac Mini",
+        relayUrl: String = "wss://relay.linger.example/ws",
+        lanUrl: String = "wss://192.168.1.55:48211/ws",
+    ): String {
+        val json = """
+            {
+              "v": 1,
+              "name": "$name",
+              "host_key": "$sampleHostKey",
+              "invite": "inv_token_abc123",
+              "relays": [{"id": "r1", "url": "$relayUrl", "label": "Primary"}],
+              "lan": ["$lanUrl"]
+            }
+        """.trimIndent()
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(json.toByteArray(StandardCharsets.UTF_8))
+        return "lingerx://pair?d=$encoded"
+    }
+
+    private class Harness(initialState: LingerUiState) {
+        var state: LingerUiState = initialState
+        val dispatched = mutableListOf<Pair<String, JsonElement?>>()
+        val routedLinks = mutableListOf<String>()
+        val confirmedPairs = mutableListOf<Pair<String, Boolean>>()
+        val bannerErrors = mutableListOf<String>()
+        private var corePendingPairUri: String = initialState.core.pendingPairUri
+        private var corePendingDeepLink: String = initialState.core.pendingDeepLink
+
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+
+        val controller = DeepLinkSecurityController(
+            scope = scope,
+            currentState = { state },
+            updateState = { transform -> state = transform(state) },
+            dispatch = { type, payload ->
+                dispatched += type to payload
+                when (type) {
+                    "lifecycle.openUrl" -> {
+                        val url = ((payload as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull.orEmpty()
+                        when (DeepLinkRoutes.resolve(url)) {
+                            is DeepLinkDestination.Pair -> {
+                                corePendingPairUri = url
+                                ActionResponseDto(
+                                    ok = true,
+                                    data = buildJsonObject {
+                                        put("kind", "pair")
+                                        put("raw_uri", url)
+                                    },
+                                )
+                            }
+
+                            DeepLinkDestination.None -> ActionResponseDto(
+                                ok = false,
+                                code = "INVALID_DEEP_LINK",
+                                message = "invalid deep-link URI",
+                            )
+
+                            else -> {
+                                corePendingDeepLink = url
+                                ActionResponseDto(
+                                    ok = true,
+                                    data = buildJsonObject {
+                                        put("kind", "route")
+                                        put("raw_uri", url)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    "lifecycle.consumePendingPairUri" -> {
+                        val uri = corePendingPairUri
+                        corePendingPairUri = ""
+                        state = state.copy(core = state.core.copy(pendingPairUri = ""))
+                        ActionResponseDto(ok = true, data = buildJsonObject { put("uri", uri) })
+                    }
+
+                    "lifecycle.consumePendingDeepLink" -> {
+                        val uri = corePendingDeepLink
+                        corePendingDeepLink = ""
+                        state = state.copy(core = state.core.copy(pendingDeepLink = ""))
+                        ActionResponseDto(ok = true, data = buildJsonObject { put("uri", uri) })
+                    }
+
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            refreshScopes = {},
+            onRouteDeepLink = { uri -> routedLinks += uri },
+            onConfirmPairUri = { uri, isRelay -> confirmedPairs += uri to isRelay },
+            onBannerError = { msg ->
+                bannerErrors += msg
+                state = state.copy(bannerError = msg)
+            },
+            strings = { resId ->
+                when (resId) {
+                    R.string.connect_pair_link_invalid -> "INVALID_PAIR_LINK"
+                    else -> "STR_$resId"
+                }
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val settings = SettingsController(
+            scope = scope,
+            currentState = { state },
+            updateState = { transform -> state = transform(state) },
+            refresh = {},
+            showMessage = { _, _ -> },
+            strings = { "ok" },
+            onHostSwitched = {},
+            onSignedOut = {},
+            onBiometricUnlocked = { controller.flushPendingIfReady() },
+            dispatch = { type, payload ->
+                dispatched += type to payload
+                ActionResponseDto(ok = true)
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+    }
+
+    @Test
+    fun `biometric lock defers pair deep link until unlock and still requires explicit confirmation`() {
+        val pairUri = lanPairUri(extraQuery = "ts=100.64.1.8")
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(
+                    phase = "connected",
+                    activeHost = existingHost,
+                    biometricLocked = true,
+                    prefs = AppPreferencesDto(biometricLock = true),
+                ),
+            ),
+        )
+
+        // Incoming external pair intent while locked MUST NOT dispatch, pair, or mutate active host.
+        h.controller.handleDeepLink(pairUri)
+        assertTrue(h.confirmedPairs.isEmpty())
+        assertTrue(h.dispatched.isEmpty())
+        assertNull(h.state.pendingPairConfirmation)
+        assertEquals("host_existing", h.state.core.activeHost?.id)
+        assertEquals(pairUri, h.controller.pendingDeepLink)
+
+        // Calling confirmPendingPair while locked is also blocked (fail closed).
+        h.controller.confirmPendingPair()
+        assertTrue(h.confirmedPairs.isEmpty())
+
+        // Unlocking via SettingsController releases the stashed link ONLY into pending confirmation.
+        h.settings.reportBiometricLocked(false)
+        assertFalse(h.state.core.biometricLocked)
+        assertNull(h.controller.pendingDeepLink)
+        assertTrue(
+            "Unlocking must never silently invoke pairWithUri",
+            h.confirmedPairs.isEmpty(),
+        )
+        assertEquals("host_existing", h.state.core.activeHost?.id)
+
+        val pending = h.state.pendingPairConfirmation
+        assertNotNull(pending)
+        assertEquals("Studio Mac", pending!!.hostName)
+        assertEquals("https://192.168.1.42:48210", pending.targetAddress)
+        assertEquals("https://100.64.1.8:48210", pending.secondaryEndpoint)
+        assertEquals(PairConfirmationMode.LAN, pending.mode)
+        assertEquals(PairIdentityKind.TLS_FINGERPRINT, pending.identityKind)
+        assertEquals(sampleFpShort, pending.identitySummary)
+        assertFalse(pending.isRelayUri)
+        assertTrue(pending.tlsEnabled)
+    }
+
+    @Test
+    fun `unlocked external pair deep link stages confirmation, cancel keeps active host, confirm invokes pairing`() {
+        val pairUri = lanPairUri()
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(
+                    phase = "connected",
+                    activeHost = existingHost,
+                    biometricLocked = false,
+                ),
+            ),
+        )
+
+        // Step 1: Receive external pair link -> never auto-pairs.
+        h.controller.handleDeepLink(pairUri)
+        assertTrue(h.confirmedPairs.isEmpty())
+        assertEquals("host_existing", h.state.core.activeHost?.id)
+        val pending = h.state.pendingPairConfirmation
+        assertNotNull(pending)
+        assertEquals("https://192.168.1.42:48210", pending!!.targetAddress)
+        assertEquals(sampleFpShort, pending.identitySummary)
+
+        // Step 2: Cancel discards pending URI and preserves active host untouched.
+        h.controller.cancelPendingPair()
+        assertNull(h.state.pendingPairConfirmation)
+        assertTrue(h.confirmedPairs.isEmpty())
+        assertEquals("host_existing", h.state.core.activeHost?.id)
+
+        // Locking and unlocking after cancel must not resurface the cancelled link.
+        h.settings.reportBiometricLocked(true)
+        h.settings.reportBiometricLocked(false)
+        assertNull(h.state.pendingPairConfirmation)
+        assertTrue(h.confirmedPairs.isEmpty())
+
+        // Step 3: Receive again and explicitly confirm -> invokes pairWithUri once and clears pending state.
+        h.controller.handleDeepLink(pairUri)
+        assertNotNull(h.state.pendingPairConfirmation)
+        h.controller.confirmPendingPair()
+        assertNull(h.state.pendingPairConfirmation)
+        assertEquals(listOf(pairUri to false), h.confirmedPairs)
+
+        // Repeated confirm is a no-op once cleared.
+        h.controller.confirmPendingPair()
+        assertEquals(1, h.confirmedPairs.size)
+    }
+
+    @Test
+    fun `relay pairing deep link exposes relay host key short code and confirms with relay flag`() {
+        val uri = relayPairUri()
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(phase = "connected", activeHost = existingHost),
+            ),
+        )
+
+        h.controller.handleDeepLink(uri)
+        assertTrue(h.confirmedPairs.isEmpty())
+
+        val pending = h.state.pendingPairConfirmation
+        assertNotNull(pending)
+        assertTrue(pending!!.isRelayUri)
+        assertEquals("Home Mac Mini", pending.hostName)
+        assertEquals(PairConfirmationMode.RELAY, pending.mode)
+        assertEquals("wss://relay.linger.example/ws", pending.targetAddress)
+        assertEquals("wss://192.168.1.55:48211/ws", pending.secondaryEndpoint)
+        assertEquals(PairIdentityKind.RELAY_HOST_KEY, pending.identityKind)
+        assertEquals(sampleHostKeyShort, pending.identitySummary)
+
+        h.controller.confirmPendingPair()
+        assertNull(h.state.pendingPairConfirmation)
+        assertEquals(listOf(uri to true), h.confirmedPairs)
+    }
+
+    @Test
+    fun `locked state ignores invalid overwrite and keeps latest valid link across lock cycle`() {
+        val firstRoom = "lingerx://room/room_first"
+        val latestPair = lanPairUri(host = "100.64.2.9", name = "Tailscale+Mac")
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(
+                    phase = "connected",
+                    activeHost = existingHost,
+                    biometricLocked = true,
+                    prefs = AppPreferencesDto(biometricLock = true),
+                ),
+            ),
+        )
+
+        h.controller.handleDeepLink(firstRoom)
+        assertTrue(h.routedLinks.isEmpty())
+        assertEquals(firstRoom, h.controller.pendingDeepLink)
+
+        // Malformed URI while locked must not overwrite the stashed valid link.
+        h.controller.handleDeepLink("lingerx://pair?v=1&host=evil.com/bad&tls=1&code=x")
+        assertEquals(firstRoom, h.controller.pendingDeepLink)
+
+        // Newer valid link replaces the stashed link.
+        h.controller.handleDeepLink(latestPair)
+        assertEquals(latestPair, h.controller.pendingDeepLink)
+
+        // Unlock delivers only the latest valid link into explicit confirmation.
+        h.settings.reportBiometricLocked(false)
+        assertTrue(h.routedLinks.isEmpty())
+        assertTrue(h.confirmedPairs.isEmpty())
+        val pending = h.state.pendingPairConfirmation
+        assertNotNull(pending)
+        assertEquals("Tailscale Mac", pending!!.hostName)
+        assertEquals(PairConfirmationMode.TAILSCALE, pending.mode)
+        assertEquals("https://100.64.2.9:48210", pending.targetAddress)
+    }
+
+    @Test
+    fun `cold start stashes pair link and still respects biometric lock once core activates`() {
+        val pairUri = lanPairUri()
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = false,
+                core = CoreScopeDto(activeHost = existingHost),
+            ),
+        )
+
+        h.controller.handleDeepLink(pairUri)
+        assertEquals(pairUri, h.controller.pendingDeepLink)
+        assertTrue(h.confirmedPairs.isEmpty())
+
+        // Core finishes booting with biometric lock active -> flush must keep link stashed.
+        h.state = h.state.copy(
+            nativeCoreActive = true,
+            core = h.state.core.copy(
+                biometricLocked = true,
+                prefs = AppPreferencesDto(biometricLock = true),
+            ),
+        )
+        h.controller.flushPendingIfReady()
+        assertNull(h.state.pendingPairConfirmation)
+        assertTrue(h.confirmedPairs.isEmpty())
+        assertEquals(pairUri, h.controller.pendingDeepLink)
+
+        // After biometric authentication succeeds -> link moves to confirmation (still not paired).
+        h.settings.reportBiometricLocked(false)
+        assertNotNull(h.state.pendingPairConfirmation)
+        assertTrue(h.confirmedPairs.isEmpty())
+    }
+
+    @Test
+    fun `non-pair deep links defer while locked and navigate cleanly after unlock`() {
+        val roomUri = "lingerx://room/room_alpha"
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(
+                    phase = "connected",
+                    activeHost = existingHost,
+                    biometricLocked = true,
+                    prefs = AppPreferencesDto(biometricLock = true),
+                ),
+            ),
+        )
+
+        h.controller.handleDeepLink(roomUri)
+        assertTrue(h.routedLinks.isEmpty())
+
+        h.settings.reportBiometricLocked(false)
+        assertEquals(listOf(roomUri), h.routedLinks)
+        assertNull(h.state.pendingPairConfirmation)
+        assertTrue(h.confirmedPairs.isEmpty())
+    }
+
+    @Test
+    fun `core queued pending pair uri respects biometric lock and requires confirmation`() {
+        val pairUri = lanPairUri()
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(
+                    phase = "connected",
+                    activeHost = existingHost,
+                    biometricLocked = true,
+                    prefs = AppPreferencesDto(biometricLock = true),
+                    pendingPairUri = pairUri,
+                ),
+            ),
+        )
+
+        h.controller.flushPendingIfReady()
+        assertTrue(h.dispatched.isEmpty())
+        assertNull(h.state.pendingPairConfirmation)
+        assertTrue(h.confirmedPairs.isEmpty())
+
+        h.settings.reportBiometricLocked(false)
+        assertNotNull(h.state.pendingPairConfirmation)
+        assertEquals("https://192.168.1.42:48210", h.state.pendingPairConfirmation!!.targetAddress)
+        assertTrue(h.confirmedPairs.isEmpty())
+    }
+
+    @Test
+    fun `parser classifies direct, tailscale, hybrid fp plus hk, and plain http uris accurately`() {
+        val direct = PairUriPreviewParser.parse(
+            lanPairUri(host = "gateway.example.com", extraQuery = "host_key=$sampleHostKey"),
+        )
+        assertNotNull(direct)
+        assertEquals(PairConfirmationMode.DIRECT, direct!!.mode)
+        assertEquals(PairIdentityKind.TLS_FINGERPRINT, direct.identityKind)
+        assertEquals(sampleFpShort, direct.identitySummary)
+        assertEquals(sampleHostKeyShort, direct.secondaryIdentitySummary)
+
+        val tsNamed = PairUriPreviewParser.parse(lanPairUri(host = "studio.tail99.ts.net"))
+        assertNotNull(tsNamed)
+        assertEquals(PairConfirmationMode.TAILSCALE, tsNamed!!.mode)
+
+        val legacyHttpWithHk = PairUriPreviewParser.parse(
+            "linger://pair?v=1&host=192.168.1.20&port=48210&tls=0&code=abc123&hk=$sampleHostKey",
+        )
+        assertNotNull(legacyHttpWithHk)
+        assertFalse(legacyHttpWithHk!!.tlsEnabled)
+        assertEquals(PairConfirmationMode.LAN, legacyHttpWithHk.mode)
+        assertEquals(PairIdentityKind.RELAY_HOST_KEY, legacyHttpWithHk.identityKind)
+        assertEquals(sampleHostKeyShort, legacyHttpWithHk.identitySummary)
+
+        val plainHttpNoKey = PairUriPreviewParser.parse(
+            "lingerx://pair?v=1&host=10.0.0.5&port=48210&tls=0&code=abc123",
+        )
+        assertNotNull(plainHttpNoKey)
+        assertFalse(plainHttpNoKey!!.tlsEnabled)
+        assertEquals(PairIdentityKind.NONE, plainHttpNoKey.identityKind)
+        assertEquals("", plainHttpNoKey.identitySummary)
+    }
+
+    @Test
+    fun `malformed, injected, and non-pair uris are rejected safely without crash or host change`() {
+        val malformedPairUris = listOf(
+            "",
+            "   ",
+            "lingerx://pair",
+            "lingerx://pair?",
+            "lingerx://pair?foo=bar",
+            "lingerx://pair/extra?v=1&host=192.168.1.2&tls=0&code=abc",
+            "lingerx://user@pair?v=1&host=192.168.1.2&tls=0&code=abc",
+            "lingerx://pair?v=2&host=192.168.1.2&tls=0&code=abc",
+            "lingerx://pair?v=1&host=192.168.1.2&tls=1&code=abc",
+            "lingerx://pair?v=1&host=192.168.1.2&tls=1&fp=too-short&code=abc",
+            "lingerx://pair?v=1&host=evil.com/path&tls=0&code=abc",
+            "lingerx://pair?v=1&host=-bad.example&tls=0&code=abc",
+            "lingerx://pair?v=1&host=192.168.1.2&port=70000&tls=0&code=abc",
+            "lingerx://pair?v=1&host=192.168.1.2&tls=0&code=abc#fragment",
+            "lingerx://pair?v=1&host=192.168.1.2&tls=0&code=abc&code=dup",
+            "lingerx://pair?v=1&host=192.168.1.2&tls=0&code=abc&name=bad\u202Ename",
+            "lingerx://pair?d=not-valid-base64!!!",
+            "lingerx://pair?d=" + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("""{"v":1,"host_key":"bad","invite":"ok","relay":"wss://r.example"}""".toByteArray()),
+            "lingerx://pair?d=" + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("""{"v":1,"host_key":"$sampleHostKey","invite":"ok"}""".toByteArray()),
+            "lingerx://pair?d=" + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("""{"v":1,"name":"bad\u202Ename","host_key":"$sampleHostKey","invite":"ok","relay":"wss://r.example"}""".toByteArray()),
+            "https://evil.example/pair?v=1&host=192.168.1.2&tls=0&code=abc",
+        )
+
+        val h = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(phase = "connected", activeHost = existingHost),
+            ),
+        )
+
+        for (bad in malformedPairUris) {
+            assertNull("Expected parser to reject: $bad", PairUriPreviewParser.parse(bad))
+            h.controller.handleDeepLink(bad)
+            assertNull("Expected no pending pair for: $bad", h.state.pendingPairConfirmation)
+            assertTrue("Expected no pairing call for: $bad", h.confirmedPairs.isEmpty())
+            assertEquals("host_existing", h.state.core.activeHost?.id)
+        }
+
+        // Valid non-pair deep link continues to route normally when unlocked.
+        h.controller.handleDeepLink("lingerx://approvals")
+        assertEquals(listOf("lingerx://approvals"), h.routedLinks)
+        assertTrue(h.confirmedPairs.isEmpty())
+    }
+}

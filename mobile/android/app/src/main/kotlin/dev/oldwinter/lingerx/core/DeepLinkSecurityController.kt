@@ -1,0 +1,715 @@
+package dev.oldwinter.lingerx.core
+
+import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class PairConfirmationMode {
+    LAN,
+    TAILSCALE,
+    RELAY,
+    DIRECT,
+}
+
+enum class PairIdentityKind {
+    TLS_FINGERPRINT,
+    RELAY_HOST_KEY,
+    NONE,
+}
+
+/**
+ * Validated preview of an external `lingerx://pair` / `linger://pair` deep link.
+ * Held in UI state until the user explicitly confirms or cancels pairing.
+ */
+data class PendingPairConfirmation(
+    val rawUri: String,
+    val isRelayUri: Boolean,
+    val hostName: String,
+    val targetAddress: String,
+    val mode: PairConfirmationMode,
+    val identityKind: PairIdentityKind,
+    val identitySummary: String,
+    val secondaryEndpoint: String? = null,
+    val secondaryIdentitySummary: String? = null,
+    val tlsEnabled: Boolean = true,
+)
+
+/**
+ * Pure-Kotlin strict parser for external `lingerx://pair` and `linger://pair` URIs,
+ * mirroring `mobile/internal/discovery/pair_uri.go` and `mobile/internal/deeplink/deeplink.go`.
+ * Fails closed on malformed, oversized, injected, or control-character payloads.
+ */
+object PairUriPreviewParser {
+    private const val MAX_URI_LENGTH = 4096
+    private const val MAX_QUERY_PARAMS = 32
+    private const val MAX_QUERY_KEY_LENGTH = 64
+    private const val MAX_QUERY_VALUE_LENGTH = 2048
+    private const val DEFAULT_COMPANION_PORT = 48210
+    private val HEX_64_RE = Regex("^[0-9a-fA-F]{64}$")
+    private val SUPPORTED_NON_PAIR_HOSTS = setOf(
+        "room",
+        "approval",
+        "approvals",
+        "talk",
+        "briefing",
+        "widget",
+        "helpers",
+        "helper",
+    )
+
+    fun parse(rawUri: String): PendingPairConfirmation? {
+        val trimmed = rawUri.trim()
+        if (!hasValidBasicShape(trimmed)) return null
+
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return null
+        val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.ROOT)
+        if (scheme != "lingerx" && scheme != "linger") return null
+
+        val afterScheme = trimmed.substring(schemeSep + 3)
+        val queryIdx = afterScheme.indexOf('?')
+        if (queryIdx < 0) return null
+
+        val authorityAndPath = afterScheme.substring(0, queryIdx)
+        if (authorityAndPath.contains('@') || authorityAndPath.contains(':')) return null
+        val slashIdx = authorityAndPath.indexOf('/')
+        val hostPart = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
+        val pathPart = if (slashIdx >= 0) authorityAndPath.substring(slashIdx) else ""
+        if (!hostPart.equals("pair", ignoreCase = true)) return null
+        if (pathPart.isNotEmpty() && pathPart != "/") return null
+
+        val rawQuery = afterScheme.substring(queryIdx + 1)
+        val params = parseStrictQuery(rawQuery) ?: return null
+        val relayData = params["d"]
+        if (relayData != null) {
+            return parseRelayPayload(trimmed, relayData)
+        }
+        return parseCompanionPayload(trimmed, params)
+    }
+
+    /**
+     * Checks whether an incoming deep link is structurally acceptable to stash while
+     * the app is booting or locked behind biometric authentication.
+     */
+    fun isAcceptableDeepLink(rawUri: String): Boolean {
+        val trimmed = rawUri.trim()
+        if (!hasValidBasicShape(trimmed)) return false
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return false
+        val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.ROOT)
+        if (scheme != "lingerx" && scheme != "linger") return false
+        val afterScheme = trimmed.substring(schemeSep + 3)
+        val authorityAndPath = afterScheme.substringBefore('?')
+        if (authorityAndPath.contains('@') || authorityAndPath.contains('\\')) return false
+        val authority = authorityAndPath.substringBefore('/').lowercase(Locale.ROOT)
+        if (authority.isEmpty() || authority.contains(':')) return false
+        if (authority == "pair") {
+            return parse(trimmed) != null
+        }
+        if (authority !in SUPPORTED_NON_PAIR_HOSTS) return false
+        val path = authorityAndPath.substringAfter('/', "")
+        val lowerPath = path.lowercase(Locale.ROOT)
+        if (
+            path.split('/').any { it == "." || it == ".." } ||
+            lowerPath.contains("%2e") ||
+            lowerPath.contains("%2f") ||
+            lowerPath.contains("%5c")
+        ) {
+            return false
+        }
+        if (authority == "room" || authority == "helper") {
+            val segments = path.split('/').filter { it.isNotBlank() }
+            if (segments.size != 1) return false
+        }
+        return true
+    }
+
+    private fun parseRelayPayload(rawUri: String, encoded: String): PendingPairConfirmation? {
+        if (encoded.isBlank()) return null
+        val decodedBytes = decodeBase64Url(encoded) ?: return null
+        val jsonText = decodedBytes.toString(StandardCharsets.UTF_8)
+        val obj = runCatching { CoreBridgeJson.parseToJsonElement(jsonText) as? JsonObject }.getOrNull()
+            ?: return null
+
+        val version = (obj["v"] as? JsonPrimitive)?.intOrNull ?: return null
+        if (version != 1) return null
+
+        val rawHostKey = ((obj["host_key"] ?: obj["hk"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (containsUnsafeChars(rawHostKey)) return null
+        val hostKeyBytes = decode32ByteKey(rawHostKey) ?: return null
+
+        val invite = (obj["invite"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (!isSafeToken(invite)) return null
+
+        val relayUrls = mutableListOf<String>()
+        (obj["relays"] as? JsonArray)?.forEach { item ->
+            val url = ((item as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/')
+            if (!url.isNullOrEmpty()) {
+                if (!isValidEndpointUrl(url)) return null
+                if (url !in relayUrls) relayUrls += url
+            }
+        }
+        val singleRelay = (obj["relay"] as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/').orEmpty()
+        if (singleRelay.isNotEmpty()) {
+            if (!isValidEndpointUrl(singleRelay)) return null
+            if (singleRelay !in relayUrls) relayUrls += singleRelay
+        }
+
+        val lanUrls = mutableListOf<String>()
+        (obj["lan"] as? JsonArray)?.forEach { item ->
+            val url = (item as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/')
+            if (!url.isNullOrEmpty()) {
+                if (!isValidEndpointUrl(url)) return null
+                if (url !in lanUrls) lanUrls += url
+            }
+        }
+
+        if (relayUrls.isEmpty() && lanUrls.isEmpty()) return null
+
+        val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (containsUnsafeChars(rawName)) return null
+        val hostName = rawName.ifBlank { "Desktop" }.take(128)
+        val keyShortCode = formatGroupedHex(sha256(hostKeyBytes))
+
+        val mode: PairConfirmationMode
+        val targetAddress: String
+        val secondaryEndpoint: String?
+        if (relayUrls.isNotEmpty()) {
+            mode = PairConfirmationMode.RELAY
+            targetAddress = relayUrls.first()
+            secondaryEndpoint = lanUrls.firstOrNull()
+        } else {
+            targetAddress = lanUrls.first()
+            val lanHost = extractUrlHost(targetAddress)
+            mode = if (isTailscaleHost(lanHost)) PairConfirmationMode.TAILSCALE else PairConfirmationMode.LAN
+            secondaryEndpoint = lanUrls.drop(1).firstOrNull()
+        }
+
+        return PendingPairConfirmation(
+            rawUri = rawUri,
+            isRelayUri = true,
+            hostName = hostName,
+            targetAddress = targetAddress,
+            mode = mode,
+            identityKind = PairIdentityKind.RELAY_HOST_KEY,
+            identitySummary = keyShortCode,
+            secondaryEndpoint = secondaryEndpoint,
+            tlsEnabled = true,
+        )
+    }
+
+    private fun parseCompanionPayload(
+        rawUri: String,
+        params: Map<String, String>,
+    ): PendingPairConfirmation? {
+        if (params["v"]?.trim() != "1") return null
+
+        val host = params["host"]?.trim().orEmpty()
+        if (!isValidHost(host)) return null
+
+        val portStr = params["port"]?.trim().orEmpty()
+        val port = if (portStr.isEmpty()) {
+            DEFAULT_COMPANION_PORT
+        } else {
+            val parsedPort = portStr.toIntOrNull() ?: return null
+            if (parsedPort !in 1..65535) return null
+            parsedPort
+        }
+
+        val tlsEnabled = when (params["tls"]?.trim()) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> return null
+        }
+
+        val code = params["code"]?.trim().orEmpty()
+        if (!isSafeToken(code)) return null
+
+        val fpRaw = params["fp"]?.trim().orEmpty()
+        val fpShort = if (fpRaw.isNotEmpty()) {
+            val digest = decodeSpkiFingerprint(fpRaw) ?: return null
+            formatGroupedHex(digest)
+        } else {
+            if (tlsEnabled) return null
+            null
+        }
+
+        val tsHost = params["ts"]?.trim().orEmpty()
+        if (tsHost.isNotEmpty() && !isValidHost(tsHost)) return null
+
+        val relayUrl = params["relay"]?.trim()?.trimEnd('/').orEmpty()
+        if (relayUrl.isNotEmpty() && !isValidEndpointUrl(relayUrl)) return null
+
+        val hostKeyRaw = (params["host_key"] ?: params["hk"])?.trim().orEmpty()
+        val keyShort = if (hostKeyRaw.isNotEmpty()) {
+            val keyBytes = decode32ByteKey(hostKeyRaw) ?: return null
+            formatGroupedHex(sha256(keyBytes))
+        } else {
+            null
+        }
+
+        val name = params["name"]?.trim().orEmpty().ifBlank { host }.take(128)
+        val scheme = if (tlsEnabled) "https" else "http"
+        val targetAddress = "$scheme://${formatHostPort(host, port)}"
+        val secondaryEndpoint = when {
+            tsHost.isNotEmpty() -> "$scheme://${formatHostPort(tsHost, port)}"
+            relayUrl.isNotEmpty() -> relayUrl
+            else -> null
+        }
+        val mode = when {
+            isTailscaleHost(host) -> PairConfirmationMode.TAILSCALE
+            isPrivateOrLanHost(host) -> PairConfirmationMode.LAN
+            else -> PairConfirmationMode.DIRECT
+        }
+        val (identityKind, identitySummary) = when {
+            fpShort != null -> PairIdentityKind.TLS_FINGERPRINT to fpShort
+            keyShort != null -> PairIdentityKind.RELAY_HOST_KEY to keyShort
+            else -> PairIdentityKind.NONE to ""
+        }
+        val secondaryIdentity = if (fpShort != null) keyShort else null
+
+        return PendingPairConfirmation(
+            rawUri = rawUri,
+            isRelayUri = false,
+            hostName = name,
+            targetAddress = targetAddress,
+            mode = mode,
+            identityKind = identityKind,
+            identitySummary = identitySummary,
+            secondaryEndpoint = secondaryEndpoint,
+            secondaryIdentitySummary = secondaryIdentity,
+            tlsEnabled = tlsEnabled,
+        )
+    }
+
+    private fun hasValidBasicShape(raw: String): Boolean {
+        if (raw.isEmpty() || raw.length > MAX_URI_LENGTH) return false
+        if (raw.contains('#')) return false
+        if (containsUnsafeChars(raw)) return false
+        return true
+    }
+
+    private fun parseStrictQuery(rawQuery: String): Map<String, String>? {
+        if (rawQuery.isEmpty()) return null
+        val parts = rawQuery.split('&')
+        if (parts.isEmpty() || parts.size > MAX_QUERY_PARAMS) return null
+        val out = LinkedHashMap<String, String>(parts.size)
+        for (part in parts) {
+            if (part.isEmpty()) return null
+            val eqIdx = part.indexOf('=')
+            val rawKey = if (eqIdx >= 0) part.substring(0, eqIdx) else part
+            val rawVal = if (eqIdx >= 0) part.substring(eqIdx + 1) else ""
+            val key = decodeQueryComponent(rawKey) ?: return null
+            val value = decodeQueryComponent(rawVal) ?: return null
+            if (key.isEmpty() || key.length > MAX_QUERY_KEY_LENGTH || value.length > MAX_QUERY_VALUE_LENGTH) {
+                return null
+            }
+            if (containsUnsafeChars(key) || containsUnsafeChars(value)) return null
+            val lowerKey = key.lowercase(Locale.ROOT)
+            if (out.containsKey(lowerKey)) return null
+            out[lowerKey] = value
+        }
+        return out
+    }
+
+    private fun decodeQueryComponent(raw: String): String? =
+        runCatching { URLDecoder.decode(raw, StandardCharsets.UTF_8.name()) }.getOrNull()
+
+    private fun decodeBase64Url(raw: String): ByteArray? =
+        runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull()
+
+    private fun decodeSpkiFingerprint(fp: String): ByteArray? {
+        if (fp.length != 43 || fp.contains('=')) return null
+        val bytes = decodeBase64Url(fp) ?: return null
+        return bytes.takeIf { it.size == 32 }
+    }
+
+    private fun decode32ByteKey(raw: String): ByteArray? {
+        if (raw.isEmpty()) return null
+        if (HEX_64_RE.matches(raw)) {
+            return ByteArray(32) { idx ->
+                raw.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+            }
+        }
+        val candidates = listOf(
+            runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull(),
+            runCatching { Base64.getDecoder().decode(raw) }.getOrNull(),
+        )
+        return candidates.firstOrNull { it != null && it.size == 32 }
+    }
+
+    private fun sha256(bytes: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+
+    private fun formatGroupedHex(bytes: ByteArray): String {
+        val hex = buildString(16) {
+            for (i in 0 until minOf(8, bytes.size)) {
+                val v = bytes[i].toInt() and 0xFF
+                append(HEX_CHARS[v ushr 4])
+                append(HEX_CHARS[v and 0x0F])
+            }
+        }
+        return if (hex.length == 16) {
+            "${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}"
+        } else {
+            hex
+        }
+    }
+
+    private fun isSafeToken(token: String): Boolean =
+        token.isNotEmpty() && token.length <= 256 && token.all { it.code in 0x21..0x7E }
+
+    private fun isValidHost(host: String): Boolean {
+        if (host.isEmpty() || host.length > 253) return false
+        for (ch in host) {
+            if (ch <= ' ' || ch == '/' || ch == '\\' || ch == '@' || ch == '?' || ch == '#') {
+                return false
+            }
+        }
+        if (host.startsWith('[') && host.endsWith(']')) {
+            val inner = host.substring(1, host.length - 1)
+            return inner.isNotEmpty() && inner.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+        }
+        if (host.contains(':')) {
+            return host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+        }
+        if (parseIpv4(host) != null) return true
+        val trimmedDot = host.removeSuffix(".")
+        if (trimmedDot.isEmpty()) return false
+        val labels = trimmedDot.split('.')
+        return labels.all { label ->
+            label.isNotEmpty() &&
+                label.length <= 63 &&
+                label.first() != '-' &&
+                label.last() != '-' &&
+                label.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }
+        }
+    }
+
+    private fun isValidEndpointUrl(raw: String): Boolean {
+        if (raw.isEmpty() || containsUnsafeChars(raw)) return false
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme !in setOf("ws", "wss", "http", "https")) return false
+        if (uri.userInfo != null) return false
+        val host = uri.host?.trim().orEmpty()
+        return host.isNotEmpty() && isValidHost(host)
+    }
+
+    private fun extractUrlHost(raw: String): String =
+        runCatching { URI(raw).host?.trim().orEmpty() }.getOrDefault("")
+
+    private fun formatHostPort(host: String, port: Int): String {
+        val clean = host.trim()
+        val formattedHost = if (clean.contains(':') && !clean.startsWith('[')) "[$clean]" else clean
+        return "$formattedHost:$port"
+    }
+
+    private fun isTailscaleHost(rawHost: String): Boolean {
+        val host = rawHost.trim().trim('[', ']').lowercase(Locale.ROOT)
+        if (host.endsWith(".ts.net")) return true
+        val octets = parseIpv4(host) ?: return false
+        return octets[0] == 100 && octets[1] in 64..127
+    }
+
+    private fun isPrivateOrLanHost(rawHost: String): Boolean {
+        val host = rawHost.trim().trim('[', ']').lowercase(Locale.ROOT)
+        if (host == "localhost" || host == "::1" || host.endsWith(".local") || host.startsWith("fe80:")) {
+            return true
+        }
+        val octets = parseIpv4(host) ?: return false
+        return octets[0] == 10 ||
+            octets[0] == 127 ||
+            (octets[0] == 172 && octets[1] in 16..31) ||
+            (octets[0] == 192 && octets[1] == 168) ||
+            (octets[0] == 169 && octets[1] == 254)
+    }
+
+    private fun parseIpv4(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in 0 until 4) {
+            val n = parts[i].toIntOrNull() ?: return null
+            if (n !in 0..255) return null
+            out[i] = n
+        }
+        return out
+    }
+
+    private fun containsUnsafeChars(s: String): Boolean {
+        for (ch in s) {
+            val code = ch.code
+            if (
+                code < 0x20 ||
+                code in 0x7F..0x9F ||
+                ch == '\u2028' ||
+                ch == '\u2029' ||
+                ch == '\uFEFF' ||
+                ch == '\u200E' ||
+                ch == '\u200F' ||
+                ch == '\u061C' ||
+                ch in '\u202A'..'\u202E' ||
+                ch in '\u2066'..'\u2069'
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private const val HEX_CHARS = "0123456789ABCDEF"
+}
+
+/**
+ * Security gate for external deep links (`lingerx://` and `linger://`).
+ *
+ * Enforces two invariants:
+ * 1. Biometric lock hard gate: while `core.biometricLocked` is true (or before the native
+ *    core finishes booting), incoming external deep links are stashed and never executed or
+ *    paired until authentication unlocks the app.
+ * 2. Explicit user confirmation for external `pair` links: `lingerx://pair?...` intents
+ *    never silently call `pairWithUri`; they populate [LingerUiState.pendingPairConfirmation]
+ *    and only pair after [confirmPendingPair] is invoked explicitly.
+ */
+class DeepLinkSecurityController(
+    private val scope: CoroutineScope,
+    private val currentState: () -> LingerUiState,
+    private val updateState: ((LingerUiState) -> LingerUiState) -> Unit,
+    private val dispatch: (String, JsonElement?) -> ActionResponseDto,
+    private val refreshScopes: (List<String>) -> Unit,
+    private val onRouteDeepLink: (String) -> Unit,
+    private val onConfirmPairUri: (uri: String, isRelay: Boolean) -> Unit,
+    private val onBannerError: (String) -> Unit,
+    private val strings: (Int) -> String,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+) {
+    @Volatile
+    private var stashedDeepLink: String? = null
+    private val dispatching = AtomicBoolean(false)
+
+    internal val pendingDeepLink: String?
+        get() = stashedDeepLink
+
+    fun isBiometricLockActive(state: LingerUiState = currentState()): Boolean =
+        state.core.biometricLocked
+
+    fun handleDeepLink(rawUri: String) {
+        val link = rawUri.trim()
+        if (link.isEmpty()) return
+        val state = currentState()
+        if (!state.nativeCoreActive || isBiometricLockActive(state)) {
+            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
+                stashedDeepLink = link
+            }
+            return
+        }
+        offerDeepLink(link)
+    }
+
+    /**
+     * Releases any stashed deep link (or core-queued link) once the native core is active
+     * and biometric lock is unlocked. Pair links still require explicit confirmation.
+     */
+    fun flushPendingIfReady() {
+        val state = currentState()
+        if (!state.nativeCoreActive || isBiometricLockActive(state)) return
+        val queued = stashedDeepLink
+        if (!queued.isNullOrBlank()) {
+            stashedDeepLink = null
+            offerDeepLink(queued)
+            return
+        }
+        if (state.core.pendingPairUri.isNotBlank()) {
+            consumeCorePendingPairUri()
+            return
+        }
+        if (state.core.pendingDeepLink.isNotBlank()) {
+            consumeCorePendingDeepLink()
+        }
+    }
+
+    /**
+     * Stages an external pairing URI into explicit confirmation state without executing pairing.
+     */
+    fun requestPairConfirmation(rawUri: String): Boolean {
+        val link = rawUri.trim()
+        if (link.isEmpty()) return false
+        val state = currentState()
+        if (isBiometricLockActive(state)) {
+            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
+                stashedDeepLink = link
+            }
+            return false
+        }
+        val preview = PairUriPreviewParser.parse(link)
+        if (preview == null) {
+            onBannerError(strings(R.string.connect_pair_link_invalid))
+            return false
+        }
+        updateState { it.copy(pendingPairConfirmation = preview, bannerError = null) }
+        return true
+    }
+
+    /**
+     * Executes pairing for the currently confirmed external deep link and clears pending state.
+     */
+    fun confirmPendingPair() {
+        val state = currentState()
+        if (isBiometricLockActive(state)) return
+        val pending = state.pendingPairConfirmation ?: return
+        updateState { it.copy(pendingPairConfirmation = null) }
+        onConfirmPairUri(pending.rawUri, pending.isRelayUri)
+    }
+
+    /**
+     * Cancels and discards any pending external pairing confirmation, leaving active host untouched.
+     */
+    fun cancelPendingPair() {
+        updateState { it.copy(pendingPairConfirmation = null) }
+    }
+
+    private fun offerDeepLink(link: String) {
+        val state = currentState()
+        if (!state.nativeCoreActive || isBiometricLockActive(state)) {
+            if (PairUriPreviewParser.isAcceptableDeepLink(link)) {
+                stashedDeepLink = link
+            }
+            return
+        }
+        val resolved = DeepLinkRoutes.resolve(link)
+        val localPairPreview = if (resolved is DeepLinkDestination.Pair) {
+            PairUriPreviewParser.parse(link) ?: run {
+                onBannerError(strings(R.string.connect_pair_link_invalid))
+                return
+            }
+        } else {
+            null
+        }
+        scope.launch(ioDispatcher) {
+            dispatching.set(true)
+            try {
+                val opened = dispatch("lifecycle.openUrl", buildJsonObject { put("url", link) })
+                if (!opened.ok) {
+                    refreshScopes(listOf("core"))
+                    val msg = sanitizeCoreErrorMessage(opened.message)
+                        ?: strings(R.string.connect_pair_link_invalid)
+                    withContext(mainDispatcher) { onBannerError(msg) }
+                    return@launch
+                }
+                val kind = (opened.data as? JsonObject)?.get("kind")
+                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
+                if (kind == "pair" || localPairPreview != null) {
+                    dispatch("lifecycle.consumePendingPairUri", null)
+                    val preview = localPairPreview ?: PairUriPreviewParser.parse(link)
+                    withContext(mainDispatcher) {
+                        if (isBiometricLockActive(currentState())) {
+                            if (preview != null) {
+                                stashedDeepLink = link
+                            }
+                            return@withContext
+                        }
+                        if (preview == null) {
+                            onBannerError(strings(R.string.connect_pair_link_invalid))
+                            return@withContext
+                        }
+                        updateState { it.copy(pendingPairConfirmation = preview, bannerError = null) }
+                    }
+                    return@launch
+                }
+                val consumed = dispatch("lifecycle.consumePendingDeepLink", null)
+                refreshScopes(listOf("core", "rooms", "live"))
+                val uri = (consumed.data as? JsonObject)?.get("uri")
+                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
+                if (uri.isNullOrBlank()) return@launch
+                withContext(mainDispatcher) {
+                    if (isBiometricLockActive(currentState())) {
+                        if (PairUriPreviewParser.isAcceptableDeepLink(uri)) {
+                            stashedDeepLink = uri
+                        }
+                        return@withContext
+                    }
+                    if (DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair) {
+                        requestPairConfirmation(uri)
+                    } else {
+                        onRouteDeepLink(uri)
+                    }
+                }
+            } finally {
+                dispatching.set(false)
+            }
+        }
+    }
+
+    private fun consumeCorePendingPairUri() {
+        val state = currentState()
+        if (!state.nativeCoreActive || isBiometricLockActive(state) || !dispatching.compareAndSet(false, true)) {
+            return
+        }
+        scope.launch(ioDispatcher) {
+            try {
+                val consumed = dispatch("lifecycle.consumePendingPairUri", null)
+                val uri = (consumed.data as? JsonObject)?.get("uri")
+                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
+                if (!uri.isNullOrBlank()) {
+                    withContext(mainDispatcher) {
+                        requestPairConfirmation(uri)
+                    }
+                }
+            } finally {
+                dispatching.set(false)
+            }
+        }
+    }
+
+    private fun consumeCorePendingDeepLink() {
+        val state = currentState()
+        if (!state.nativeCoreActive || isBiometricLockActive(state) || !dispatching.compareAndSet(false, true)) {
+            return
+        }
+        scope.launch(ioDispatcher) {
+            try {
+                val consumed = dispatch("lifecycle.consumePendingDeepLink", null)
+                val uri = (consumed.data as? JsonObject)?.get("uri")
+                    ?.let { (it as? JsonPrimitive)?.contentOrNull }
+                if (!uri.isNullOrBlank()) {
+                    refreshScopes(listOf("core", "rooms", "live"))
+                    withContext(mainDispatcher) {
+                        if (isBiometricLockActive(currentState())) {
+                            if (PairUriPreviewParser.isAcceptableDeepLink(uri)) {
+                                stashedDeepLink = uri
+                            }
+                            return@withContext
+                        }
+                        if (DeepLinkRoutes.resolve(uri) is DeepLinkDestination.Pair) {
+                            requestPairConfirmation(uri)
+                        } else {
+                            onRouteDeepLink(uri)
+                        }
+                    }
+                }
+            } finally {
+                dispatching.set(false)
+            }
+        }
+    }
+}
