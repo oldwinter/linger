@@ -131,13 +131,42 @@ func (s *Service) List(ctx context.Context, authority Authority, cursor string, 
 	return s.listRoomReminders(ctx, store.New(s.pool), authority.TenantID, authority.RoomID, cursor, limit)
 }
 
+// ListForTenantHuman returns Routines across every non-deleted Room in tenantID
+// where accountID currently participates as a Human member.
+func (s *Service) ListForTenantHuman(ctx context.Context, accountID, tenantID string, filter TenantListFilter) (Page, error) {
+	limit := clampListLimit(filter.Limit)
+	params := store.ListTenantRemindersForHumanParams{
+		AccountID: accountID,
+		TenantID:  tenantID,
+		ListLimit: limit + 1,
+	}
+	if filter.RoomID != nil {
+		roomID := strings.TrimSpace(*filter.RoomID)
+		if roomID == "" {
+			return Page{}, ErrInvalid
+		}
+		params.RoomID = pgtype.Text{String: roomID, Valid: true}
+	}
+	if filter.Enabled != nil {
+		params.Enabled = pgtype.Bool{Bool: *filter.Enabled, Valid: true}
+	}
+	if filter.Cursor != "" {
+		createdAt, id, err := decodeCursor(filter.Cursor)
+		if err != nil {
+			return Page{}, err
+		}
+		params.CursorCreatedAt = pgtype.Timestamptz{Time: createdAt.UTC(), Valid: true}
+		params.CursorID = pgtype.Text{String: id, Valid: true}
+	}
+	records, err := store.New(s.pool).ListTenantRemindersForHuman(ctx, params)
+	if err != nil {
+		return Page{}, err
+	}
+	return pageFromRecords(records, limit), nil
+}
+
 func (s *Service) listRoomReminders(ctx context.Context, queries *store.Queries, tenantID, roomID, cursor string, limit int32) (Page, error) {
-	if limit <= 0 {
-		limit = defaultListLimit
-	}
-	if limit > maxListLimit {
-		limit = maxListLimit
-	}
+	limit = clampListLimit(limit)
 	params := store.ListRoomRemindersParams{
 		RoomID: roomID, TenantID: tenantID, ListLimit: limit + 1,
 	}
@@ -153,6 +182,20 @@ func (s *Service) listRoomReminders(ctx context.Context, queries *store.Queries,
 	if err != nil {
 		return Page{}, err
 	}
+	return pageFromRecords(records, limit), nil
+}
+
+func clampListLimit(limit int32) int32 {
+	if limit <= 0 {
+		return defaultListLimit
+	}
+	if limit > maxListLimit {
+		return maxListLimit
+	}
+	return limit
+}
+
+func pageFromRecords(records []store.RoomReminder, limit int32) Page {
 	page := Page{Items: make([]Reminder, 0, len(records))}
 	for _, record := range records {
 		if int32(len(page.Items)) == limit {
@@ -163,7 +206,7 @@ func (s *Service) listRoomReminders(ctx context.Context, queries *store.Queries,
 		}
 		page.Items = append(page.Items, reminderFromRecord(record))
 	}
-	return page, nil
+	return page
 }
 
 type normalizedCreateInput struct {

@@ -2,6 +2,7 @@ import {
   BookOpen01Icon,
   Building02Icon,
   CheckListIcon,
+  Clock01Icon,
   HeadphonesIcon,
   LibrariesIcon,
   Message01Icon,
@@ -43,6 +44,10 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
   dashboard: {
     icon: CheckListIcon,
     label: navigationMessages.dashboard,
+  },
+  routines: {
+    icon: Clock01Icon,
+    label: navigationMessages.routines,
   },
   connectors: {
     icon: Plug01Icon,

@@ -2725,6 +2725,10 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/routines:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-routines.yaml#/tenantRoutines'
   /v0/rooms/{roomId}/routines:
     parameters:
       - $ref: '#/components/parameters/RoomId'

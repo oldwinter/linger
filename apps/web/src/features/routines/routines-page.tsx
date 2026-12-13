@@ -1,0 +1,922 @@
+import {
+  ArrowUpRight01Icon,
+  Clock01Icon,
+  Layers01Icon,
+  ListViewIcon,
+  PlusSignIcon,
+  RefreshIcon,
+  Search01Icon,
+} from "@hugeicons/core-free-icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useParams } from "react-router";
+
+import { DesktopBarTitle } from "@/app/desktop-frame";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
+import { StatusPill } from "@/components/ui/status-pill";
+import { showToast } from "@/components/ui/toast-store";
+import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import {
+  invalidateRoutineQueries,
+  roomMembersQueryOptions,
+  tenantAgentsQueryOptions,
+  tenantRoomsQueryOptions,
+} from "@/features/rooms/room-queries";
+import {
+  deleteRoomRoutine,
+  RoutineDialog,
+} from "@/features/rooms/task-sidebar/routine-dialog";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubActorRef,
+  TeamHubRoomListItem,
+  TeamHubRoutine,
+  TeamHubScheduledRoutine,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
+import { RoutineListRow } from "./routine-list-row";
+import {
+  compareUpcomingRoutines,
+  computeRoutineStats,
+  filterRoutines,
+  groupRoutinesByRoom,
+  resolveRoutineRoomContext,
+  roomLabelFor,
+  selectableCreationRooms,
+  type RoutineFilterStatus,
+  type RoutineGroup,
+  type RoutineViewMode,
+} from "./routines-model";
+import { routinesHubMessages as m } from "./routines-page.messages";
+import { tenantRoutinesQueryOptions } from "./routines-queries";
+import {
+  RoutineRoomAvatar,
+  RoutineSearchField,
+  routinesMessages as rm,
+} from "./routines-shared";
+
+type DialogState =
+  | null
+  | { readonly kind: "pick-target" }
+  | { readonly kind: "create"; readonly room: TeamHubRoomListItem }
+  | { readonly kind: "edit"; readonly routine: TeamHubScheduledRoutine };
+
+const UNDO_TOAST_DURATION_MS = 5_000;
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
+export function RoutinesPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const t = useT();
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<RoutineFilterStatus>("all");
+  const [roomFilter, setRoomFilter] = useState<string>("all");
+  const [viewMode, setViewMode] = useState<RoutineViewMode>("grouped");
+  const [dialogState, setDialogState] = useState<DialogState>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [runningId, setRunningId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Keep relative countdowns and "done" transitions fresh once per minute.
+  useEffect(() => {
+    const interval = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  // Raycast-style `/` quick focus onto the search input.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "/" ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isTypingTarget(event.target)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      searchInputRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const routinesQuery = useQuery(tenantRoutinesQueryOptions(client, tenantId));
+  const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
+  const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
+
+  const routines = useMemo(
+    () => routinesQuery.data?.items ?? [],
+    [routinesQuery.data?.items],
+  );
+  const rooms = useMemo(
+    () => roomsQuery.data?.items ?? [],
+    [roomsQuery.data?.items],
+  );
+  const agents = useMemo(
+    () => agentsQuery.data?.items ?? [],
+    [agentsQuery.data?.items],
+  );
+
+  const roomsById = useMemo(() => {
+    const map = new Map<string, TeamHubRoomListItem>();
+    for (const room of rooms) map.set(room.id, room);
+    return map;
+  }, [rooms]);
+
+  const agentsByActorId = useMemo(() => {
+    const map = new Map<string, TeamHubTenantAgent>();
+    for (const agent of agents) map.set(agent.actor.id, agent);
+    return map;
+  }, [agents]);
+
+  const creationRooms = useMemo(() => selectableCreationRooms(rooms), [rooms]);
+
+  const stats = useMemo(
+    () => computeRoutineStats(routines, nowMs),
+    [nowMs, routines],
+  );
+
+  // Populate the Agent/Room dropdown with every Room that owns at least one
+  // Routine, sorted cleanly by display name.
+  const filterRoomOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const routine of routines) {
+      counts.set(routine.room_id, (counts.get(routine.room_id) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .map(([roomId, count]) => ({
+        count,
+        id: roomId,
+        label: roomLabelFor(roomsById.get(roomId), roomId),
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [roomsById, routines]);
+
+  const effectiveRoomFilter =
+    roomFilter === "all" ||
+    filterRoomOptions.some((option) => option.id === roomFilter)
+      ? roomFilter
+      : "all";
+
+  const filteredRoutines = useMemo(
+    () =>
+      filterRoutines({
+        agentsByActorId,
+        nowMs,
+        roomFilter: effectiveRoomFilter,
+        roomsById,
+        routines,
+        searchQuery,
+        statusFilter,
+      }),
+    [
+      agentsByActorId,
+      effectiveRoomFilter,
+      nowMs,
+      roomsById,
+      routines,
+      searchQuery,
+      statusFilter,
+    ],
+  );
+
+  const groupedRoutines = useMemo(
+    () => groupRoutinesByRoom(filteredRoutines, roomsById, nowMs),
+    [filteredRoutines, nowMs, roomsById],
+  );
+
+  const upcomingRoutines = useMemo(
+    () =>
+      [...filteredRoutines].sort((left, right) =>
+        compareUpcomingRoutines(left, right, nowMs, roomsById),
+      ),
+    [filteredRoutines, nowMs, roomsById],
+  );
+
+  const hasActiveFilters =
+    searchQuery.trim().length > 0 ||
+    statusFilter !== "all" ||
+    effectiveRoomFilter !== "all";
+
+  const activeDialogRoomId =
+    dialogState?.kind === "create"
+      ? dialogState.room.id
+      : dialogState?.kind === "edit"
+        ? dialogState.routine.room_id
+        : null;
+
+  const dialogMembersQuery = useQuery({
+    ...roomMembersQueryOptions(client, tenantId, activeDialogRoomId ?? ""),
+    enabled: Boolean(activeDialogRoomId),
+  });
+
+  const dialogMentionOptions = useMemo<TeamHubActorRef[]>(() => {
+    if (!activeDialogRoomId) return [];
+    const fromMembers = (dialogMembersQuery.data?.items ?? [])
+      .map((member) => member.actor)
+      .filter((actor) => actor.kind === "agent");
+    if (fromMembers.length > 0) return fromMembers;
+    const targetRoom = roomsById.get(activeDialogRoomId);
+    if (targetRoom?.kind === "direct" && targetRoom.direct_peer) {
+      return [targetRoom.direct_peer];
+    }
+    return (targetRoom?.member_preview ?? []).filter(
+      (actor) => actor.kind === "agent",
+    );
+  }, [activeDialogRoomId, dialogMembersQuery.data?.items, roomsById]);
+
+  const toggleMutation = useMutation({
+    mutationFn: ({
+      enabled,
+      routine,
+    }: {
+      enabled: boolean;
+      routine: TeamHubRoutine;
+    }) =>
+      teamHubData(
+        client.api.PATCH("/v0/routines/{routineId}", {
+          params: { path: { routineId: routine.id } },
+          body: {
+            expected_revision: routine.revision,
+            enabled,
+          },
+        }),
+      ),
+    onMutate: ({ routine }) => setTogglingId(routine.id),
+    onSuccess: async (saved) => {
+      await invalidateRoutineQueries(queryClient, tenantId, saved.room_id);
+      showToast({
+        action: {
+          label: t(rm.undo),
+          onClick: () =>
+            toggleMutation.mutate({
+              enabled: !saved.enabled,
+              routine: saved,
+            }),
+        },
+        durationMs: UNDO_TOAST_DURATION_MS,
+        message: t(saved.enabled ? rm.enabledRoutine : rm.pausedRoutine, {
+          name: saved.name,
+        }),
+        tone: "neutral",
+      });
+    },
+    onError: (cause) => {
+      showToast({
+        message:
+          cause instanceof Error && cause.message
+            ? cause.message
+            : t(rm.updateFailed),
+        tone: "danger",
+      });
+    },
+    onSettled: () => setTogglingId(null),
+  });
+
+  const runNowMutation = useMutation({
+    mutationFn: (routine: TeamHubScheduledRoutine) =>
+      teamHubData(
+        client.api.POST("/v0/routines/{routineId}/run", {
+          params: { path: { routineId: routine.id } },
+        }),
+      ),
+    onMutate: (routine) => setRunningId(routine.id),
+    onSuccess: async (saved) => {
+      await invalidateRoutineQueries(queryClient, tenantId, saved.room_id);
+      showToast({
+        message: t(m.runNowSucceeded, { name: saved.name }),
+        tone: "success",
+      });
+    },
+    onError: (cause, routine) => {
+      showToast({
+        message:
+          cause instanceof Error && cause.message
+            ? cause.message
+            : t(m.runNowFailed, { name: routine.name }),
+        tone: "danger",
+      });
+    },
+    onSettled: () => setRunningId(null),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: async (routine: TeamHubScheduledRoutine) => {
+      await deleteRoomRoutine(client, routine);
+      return routine;
+    },
+    onMutate: (routine) => setDeletingId(routine.id),
+    onSuccess: async (deleted) => {
+      await invalidateRoutineQueries(queryClient, tenantId, deleted.room_id);
+      showToast({
+        message: t(m.deletedRoutineToast, { name: deleted.name }),
+        tone: "neutral",
+      });
+    },
+    onError: (cause) => {
+      showToast({
+        message:
+          cause instanceof Error && cause.message
+            ? cause.message
+            : t(rm.deleteFailed),
+        tone: "danger",
+      });
+    },
+    onSettled: () => setDeletingId(null),
+  });
+
+  const statusTabs: ReadonlyArray<{
+    readonly count: number;
+    readonly id: RoutineFilterStatus;
+    readonly label: string;
+  }> = [
+    { count: stats.total, id: "all", label: t(m.filterAll) },
+    { count: stats.active, id: "active", label: t(m.filterActive) },
+    { count: stats.paused, id: "paused", label: t(m.filterPaused) },
+    { count: stats.eventWait, id: "event_wait", label: t(m.filterEventWait) },
+    { count: stats.listeners, id: "listener", label: t(m.filterListeners) },
+    { count: stats.done, id: "done", label: t(m.filterDone) },
+  ];
+
+  const handleResetFilters = () => {
+    setSearchQuery("");
+    setStatusFilter("all");
+    setRoomFilter("all");
+  };
+
+  const renderRow = (routine: TeamHubRoutine, showRoomBadge: boolean) => {
+    const context = resolveRoutineRoomContext(
+      routine,
+      roomsById,
+      agentsByActorId,
+    );
+    return (
+      <RoutineListRow
+        context={context}
+        deleting={deletingId === routine.id}
+        key={routine.id}
+        nowMs={nowMs}
+        onDelete={(target) => deleteMutation.mutate(target)}
+        onEdit={(target) => setDialogState({ kind: "edit", routine: target })}
+        onRunNow={(target) => runNowMutation.mutate(target)}
+        onToggle={(target) =>
+          toggleMutation.mutate({ enabled: !target.enabled, routine: target })
+        }
+        routine={routine}
+        running={runningId === routine.id}
+        showRoomBadge={showRoomBadge}
+        tenantId={tenantId}
+        toggling={togglingId === routine.id}
+      />
+    );
+  };
+
+  return (
+    <main
+      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]"
+      data-testid="global-routines-page"
+    >
+      <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 px-5 py-6 sm:px-8 sm:py-7">
+        {/* Header */}
+        <DesktopBarTitle>
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+              <h1 className="order-1 text-2xl font-medium tracking-tight text-foreground">
+                {t(m.title)}
+              </h1>
+
+              {!routinesQuery.isPending && !routinesQuery.isError ? (
+                <div
+                  className="order-3 flex basis-full flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground sm:order-2 sm:basis-auto"
+                  data-testid="routines-summary-stats"
+                >
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-foreground">
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 rounded-full bg-(--app-status-success-text)"
+                    />
+                    <span>{t(m.statActive, { count: stats.active })}</span>
+                  </span>
+                  {stats.paused > 0 ? (
+                    <span className="inline-flex items-center rounded-full border border-border bg-card px-2.5 py-0.5">
+                      {t(m.statPaused, { count: stats.paused })}
+                    </span>
+                  ) : null}
+                  {stats.eventWait + stats.listeners > 0 ? (
+                    <span className="inline-flex items-center rounded-full border border-border bg-card px-2.5 py-0.5">
+                      {t(m.statWatching, {
+                        count: stats.eventWait + stats.listeners,
+                      })}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3 sm:ml-auto">
+                <Button
+                  aria-label={t(m.refreshRoutines)}
+                  disabled={routinesQuery.isFetching}
+                  onClick={() => void routinesQuery.refetch()}
+                  size="compactIcon"
+                  title={t(m.refreshRoutines)}
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon
+                    className={cn(
+                      routinesQuery.isFetching && "motion-safe:animate-spin",
+                    )}
+                    icon={RefreshIcon}
+                    size={14}
+                  />
+                </Button>
+                <Button
+                  data-testid="global-new-routine-button"
+                  disabled={creationRooms.length === 0 && !roomsQuery.isPending}
+                  onClick={() => setDialogState({ kind: "pick-target" })}
+                  size="default"
+                  tone="primary"
+                  type="button"
+                >
+                  <Icon icon={PlusSignIcon} size={14} />
+                  <span>{t(m.newRoutine)}</span>
+                </Button>
+              </div>
+            </div>
+
+            <p className="text-xs leading-5 text-muted-foreground">
+              {t(m.subtitle)}
+            </p>
+          </div>
+        </DesktopBarTitle>
+
+        {/* Command-palette-style filter bar */}
+        {!routinesQuery.isError ? (
+          <section
+            aria-label={t(m.filterStatusLabel)}
+            className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3 shadow-town-sm"
+          >
+            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+              <RoutineSearchField
+                ariaLabel={t(m.searchAriaLabel)}
+                clearLabel={t(m.clearSearch)}
+                containerClassName="flex-1 bg-background focus-within:bg-card"
+                dataTestId="routines-search-input"
+                inputRef={searchInputRef}
+                onChange={setSearchQuery}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                    return;
+                  }
+                  if (event.key === "Escape" && searchQuery) {
+                    event.preventDefault();
+                    setSearchQuery("");
+                  }
+                }}
+                placeholder={t(m.searchPlaceholder)}
+                role="searchbox"
+                shortcutHint="/"
+                value={searchQuery}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2 lg:justify-end">
+                <Select
+                  aria-label={t(m.filterTargetLabel)}
+                  className="h-9 min-w-44 rounded-lg border border-border bg-background text-xs font-normal"
+                  onValueChange={setRoomFilter}
+                  value={effectiveRoomFilter}
+                >
+                  <SelectItem value="all">{t(m.filterAllTargets)}</SelectItem>
+                  {filterRoomOptions.map((option) => (
+                    <SelectItem key={option.id} value={option.id}>
+                      {option.label} ({option.count})
+                    </SelectItem>
+                  ))}
+                </Select>
+
+                <div
+                  aria-label={t(m.viewModeLabel)}
+                  className="inline-flex h-9 items-center rounded-lg border border-border bg-app-surface-soft p-0.5"
+                  role="group"
+                >
+                  <button
+                    aria-pressed={viewMode === "grouped"}
+                    className={cn(
+                      "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      viewMode === "grouped"
+                        ? "bg-card text-foreground shadow-town-sm"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    data-testid="routines-view-grouped"
+                    onClick={() => setViewMode("grouped")}
+                    type="button"
+                  >
+                    <Icon icon={Layers01Icon} size={13} />
+                    <span>{t(m.viewGrouped)}</span>
+                  </button>
+                  <button
+                    aria-pressed={viewMode === "upcoming"}
+                    className={cn(
+                      "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      viewMode === "upcoming"
+                        ? "bg-card text-foreground shadow-town-sm"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    data-testid="routines-view-upcoming"
+                    onClick={() => setViewMode("upcoming")}
+                    type="button"
+                  >
+                    <Icon icon={ListViewIcon} size={13} />
+                    <span>{t(m.viewUpcoming)}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+              <div
+                aria-label={t(m.filterStatusLabel)}
+                className="flex flex-wrap items-center gap-1"
+                role="group"
+              >
+                {statusTabs.map((tab) => {
+                  const selected = statusFilter === tab.id;
+                  return (
+                    <button
+                      aria-pressed={selected}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-md border border-transparent px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        selected
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                      )}
+                      data-testid={`routines-filter-${tab.id}`}
+                      key={tab.id}
+                      onClick={() => setStatusFilter(tab.id)}
+                      type="button"
+                    >
+                      <span>{tab.label}</span>
+                      {tab.count > 0 || tab.id === "all" ? (
+                        <span
+                          className={cn(
+                            "tabular-nums text-[11px]",
+                            selected
+                              ? "text-primary-foreground/80"
+                              : "text-muted-foreground/80",
+                          )}
+                        >
+                          {tab.count}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {hasActiveFilters ? (
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span className="tabular-nums">
+                    {t(m.resultsShown, {
+                      count: routines.length,
+                      shown: filteredRoutines.length,
+                      total: routines.length,
+                    })}
+                  </span>
+                  <button
+                    className="rounded-md px-1.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={handleResetFilters}
+                    type="button"
+                  >
+                    {t(m.resetFilters)}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {/* Content states */}
+        {routinesQuery.isPending ? (
+          <RoutinesLoadingSkeleton label={t(m.loadingRoutines)} />
+        ) : routinesQuery.isError ? (
+          <div
+            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-12 text-center shadow-town-sm"
+            role="alert"
+          >
+            <p className="text-sm font-medium text-destructive">
+              {routinesQuery.error instanceof Error &&
+              routinesQuery.error.message
+                ? routinesQuery.error.message
+                : t(m.loadFailed)}
+            </p>
+            <Button
+              onClick={() => void routinesQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
+        ) : routines.length === 0 ? (
+          <div
+            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-14 text-center shadow-town-sm"
+            data-testid="routines-empty-state"
+          >
+            <span className="flex size-10 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-muted-foreground">
+              <Icon icon={Clock01Icon} size={18} />
+            </span>
+            <div className="max-w-sm space-y-1">
+              <h2 className="text-sm font-medium text-foreground">
+                {t(m.emptyTitle)}
+              </h2>
+              <p className="text-xs leading-5 text-muted-foreground">
+                {t(m.emptyBody)}
+              </p>
+            </div>
+            {creationRooms.length > 0 ? (
+              <Button
+                className="mt-1"
+                onClick={() => setDialogState({ kind: "pick-target" })}
+                size="default"
+                tone="primary"
+                type="button"
+              >
+                <Icon icon={PlusSignIcon} size={14} />
+                <span>{t(m.newRoutine)}</span>
+              </Button>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {t(m.emptyNoRoomsHint)}
+              </p>
+            )}
+          </div>
+        ) : filteredRoutines.length === 0 ? (
+          <div
+            className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-12 text-center shadow-town-sm"
+            data-testid="routines-empty-filtered"
+          >
+            <span className="flex size-9 items-center justify-center rounded-xl border border-border bg-app-surface-soft text-muted-foreground">
+              <Icon icon={Search01Icon} size={16} />
+            </span>
+            <div className="max-w-sm space-y-1">
+              <h2 className="text-sm font-medium text-foreground">
+                {t(m.emptyFilteredTitle)}
+              </h2>
+              <p className="text-xs leading-5 text-muted-foreground">
+                {t(m.emptyFilteredBody)}
+              </p>
+            </div>
+            <Button
+              onClick={handleResetFilters}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.resetFilters)}
+            </Button>
+          </div>
+        ) : viewMode === "grouped" ? (
+          <div
+            className="flex flex-col gap-5"
+            data-testid="routines-grouped-view"
+          >
+            {groupedRoutines.map((group) => (
+              <RoutineRoomGroupSection
+                group={group}
+                key={group.roomId}
+                onAddRoutine={
+                  group.room && !group.isArchived
+                    ? () =>
+                        setDialogState({ kind: "create", room: group.room! })
+                    : undefined
+                }
+                renderRow={(routine) => renderRow(routine, false)}
+                tenantId={tenantId}
+              />
+            ))}
+          </div>
+        ) : (
+          <section
+            aria-label={t(m.viewUpcoming)}
+            className="overflow-hidden rounded-xl border border-border bg-card shadow-town-sm"
+            data-testid="routines-upcoming-view"
+          >
+            <ul className="divide-y divide-border/70">
+              {upcomingRoutines.map((routine) => renderRow(routine, true))}
+            </ul>
+          </section>
+        )}
+      </div>
+
+      {dialogState?.kind === "pick-target" ? (
+        <CreateRoutineTargetDialog
+          onClose={() => setDialogState(null)}
+          onSelect={(room) => setDialogState({ kind: "create", room })}
+          rooms={creationRooms}
+        />
+      ) : null}
+
+      {dialogState?.kind === "create" ? (
+        <RoutineDialog
+          client={client}
+          mentionActorId={
+            dialogState.room.kind === "direct"
+              ? dialogState.room.direct_peer?.id
+              : undefined
+          }
+          mentionOptions={dialogMentionOptions}
+          onClose={() => setDialogState(null)}
+          onSaved={async () => {
+            await invalidateRoutineQueries(
+              queryClient,
+              tenantId,
+              dialogState.room.id,
+            );
+            setDialogState(null);
+          }}
+          roomContext={
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <RoutineRoomAvatar room={dialogState.room} />
+                <span className="truncate text-xs font-medium text-foreground">
+                  {t(m.creatingInTarget, {
+                    name: roomLabelFor(dialogState.room, dialogState.room.id),
+                  })}
+                </span>
+              </div>
+              {creationRooms.length > 1 ? (
+                <button
+                  className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => setDialogState({ kind: "pick-target" })}
+                  type="button"
+                >
+                  {t(m.changeTarget)}
+                </button>
+              ) : null}
+            </div>
+          }
+          roomId={dialogState.room.id}
+        />
+      ) : null}
+
+      {dialogState?.kind === "edit" ? (
+        <RoutineDialog
+          client={client}
+          mentionOptions={dialogMentionOptions}
+          onClose={() => setDialogState(null)}
+          onSaved={async () => {
+            await invalidateRoutineQueries(
+              queryClient,
+              tenantId,
+              dialogState.routine.room_id,
+            );
+            setDialogState(null);
+          }}
+          roomContext={(() => {
+            const targetRoom = roomsById.get(dialogState.routine.room_id);
+            const label = roomLabelFor(targetRoom, dialogState.routine.room_id);
+            return (
+              <div className="flex items-center gap-2">
+                {targetRoom ? <RoutineRoomAvatar room={targetRoom} /> : null}
+                <span className="truncate text-xs font-medium text-foreground">
+                  {t(m.creatingInTarget, { name: label })}
+                </span>
+              </div>
+            );
+          })()}
+          roomId={dialogState.routine.room_id}
+          routine={dialogState.routine}
+        />
+      ) : null}
+    </main>
+  );
+}
+
+function RoutineRoomGroupSection({
+  group,
+  onAddRoutine,
+  renderRow,
+  tenantId,
+}: {
+  readonly group: RoutineGroup;
+  readonly onAddRoutine?: () => void;
+  readonly renderRow: (routine: TeamHubRoutine) => ReactNode;
+  readonly tenantId: string;
+}) {
+  const t = useT();
+  const roomHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(group.roomId)}/chat`;
+
+  return (
+    <section
+      aria-label={group.roomName}
+      className="flex flex-col gap-2"
+      data-testid={`routines-group-${group.roomId}`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex min-w-0 items-center gap-2.5">
+          {group.room ? <RoutineRoomAvatar room={group.room} /> : null}
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h2 className="truncate text-sm font-medium text-foreground">
+              {group.roomName}
+            </h2>
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {t(m.groupCount, { count: group.routines.length })}
+            </span>
+            {group.isArchived ? (
+              <StatusPill tone="warning">{t(m.groupArchivedBadge)}</StatusPill>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {onAddRoutine ? (
+            <button
+              aria-label={t(m.newRoutineInTarget, { target: group.roomName })}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={onAddRoutine}
+              type="button"
+            >
+              <Icon icon={PlusSignIcon} size={12} />
+              <span>{t(m.groupAddRoutine)}</span>
+            </button>
+          ) : null}
+          <Link
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={roomHref}
+          >
+            <span>{t(m.groupOpenRoom)}</span>
+            <Icon icon={ArrowUpRight01Icon} size={12} />
+          </Link>
+        </div>
+      </div>
+
+      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-town-sm">
+        <ul className="divide-y divide-border/70">
+          {group.routines.map((routine) => renderRow(routine))}
+        </ul>
+      </div>
+    </section>
+  );
+}
+
+function RoutinesLoadingSkeleton({ label }: { readonly label: string }) {
+  return (
+    <div
+      aria-busy="true"
+      aria-label={label}
+      className="flex flex-col gap-3"
+      role="status"
+    >
+      {[0, 1].map((groupIndex) => (
+        <div className="flex flex-col gap-2" key={groupIndex}>
+          <div className="flex items-center gap-2.5 px-1">
+            <span className="size-8 motion-safe:animate-pulse rounded-[20%] bg-muted" />
+            <span className="h-4 w-32 motion-safe:animate-pulse rounded bg-muted" />
+          </div>
+          <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border bg-card">
+            {[0, 1, 2].map((rowIndex) => (
+              <div
+                className="flex items-center justify-between gap-4 px-4 py-3.5"
+                key={rowIndex}
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <span className="mt-1.5 size-2 rounded-full bg-muted" />
+                  <div className="flex min-w-0 flex-1 flex-col gap-2">
+                    <span className="h-4 w-48 motion-safe:animate-pulse rounded bg-muted" />
+                    <span className="h-3 w-72 max-w-full motion-safe:animate-pulse rounded bg-muted" />
+                  </div>
+                </div>
+                <span className="h-4 w-28 motion-safe:animate-pulse rounded bg-muted" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
