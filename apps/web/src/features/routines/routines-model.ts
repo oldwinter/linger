@@ -44,15 +44,33 @@ export interface RoutineGroup {
   readonly routines: readonly TeamHubRoutine[];
 }
 
+function safeTrim(value: string | null | undefined): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function routineDisplayName(
+  routine: TeamHubRoutine,
+  fallback: string,
+): string {
+  const name = safeTrim(routine.name);
+  if (name) return name;
+  const firstLine = safeTrim(routine.instruction).split("\n")[0]?.trim() ?? "";
+  return firstLine || fallback;
+}
+
 export function isRoutineDone(routine: TeamHubRoutine, nowMs: number): boolean {
   if (routine.enabled || !isScheduled(routine)) return false;
   if (routine.cadence.kind === "once") {
-    const at = Date.parse(routine.cadence.run_at ?? "");
+    const at = Date.parse(
+      typeof routine.cadence.run_at === "string" ? routine.cadence.run_at : "",
+    );
     return !Number.isNaN(at) && at <= nowMs;
   }
   if (routine.cadence.kind === "once_wait") {
     if (routine.watch_pr?.paused_reason) return true;
-    const at = Date.parse(routine.cadence.run_at ?? "");
+    const at = Date.parse(
+      typeof routine.cadence.run_at === "string" ? routine.cadence.run_at : "",
+    );
     return !Number.isNaN(at) && at <= nowMs;
   }
   return false;
@@ -63,7 +81,11 @@ export function isEventWaitRoutine(routine: TeamHubRoutine): boolean {
 }
 
 export function isListenerRoutine(routine: TeamHubRoutine): boolean {
-  return !isScheduled(routine);
+  return (
+    !isScheduled(routine) &&
+    routine.listener != null &&
+    typeof routine.listener === "object"
+  );
 }
 
 export function isPausedRoutine(
@@ -113,11 +135,14 @@ export function roomLabelFor(
   room: TeamHubRoomListItem | undefined,
   fallbackId: string,
 ): string {
-  if (!room) return fallbackId;
-  if (room.kind === "direct" && room.direct_peer?.display_name?.trim()) {
-    return room.direct_peer.display_name.trim();
+  const safeFallback = safeTrim(fallbackId);
+  if (!room) return safeFallback;
+  const peerName =
+    room.kind === "direct" ? safeTrim(room.direct_peer?.display_name) : "";
+  if (peerName) {
+    return peerName;
   }
-  return room.name.trim() || fallbackId;
+  return safeTrim(room.name) || safeFallback;
 }
 
 export function isRoutineTargetArchived(
@@ -135,29 +160,33 @@ export function resolveRoutineRoomContext(
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
   agentsByActorId: ReadonlyMap<string, TeamHubTenantAgent>,
 ): RoutineRoomContext {
-  const room = roomsById.get(routine.room_id);
-  const roomName = roomLabelFor(room, routine.room_id);
+  const roomId = typeof routine.room_id === "string" ? routine.room_id : "";
+  const room = roomsById.get(roomId);
+  const roomName = roomLabelFor(room, roomId);
   const isDirect = room?.kind === "direct";
   const isArchived = isRoutineTargetArchived(room);
 
   let wakeTargetName: string | undefined;
   if (routine.mention_actor_id) {
     const agentRecord = agentsByActorId.get(routine.mention_actor_id);
-    if (agentRecord?.actor.display_name) {
-      wakeTargetName = agentRecord.actor.display_name;
+    const agentDisplayName = safeTrim(agentRecord?.actor?.display_name);
+    if (agentDisplayName) {
+      wakeTargetName = agentDisplayName;
     } else if (room?.direct_peer?.id === routine.mention_actor_id) {
-      wakeTargetName = room.direct_peer.display_name;
+      wakeTargetName = safeTrim(room.direct_peer.display_name) || undefined;
     } else {
-      const preview = room?.member_preview?.find(
-        (member) => member.id === routine.mention_actor_id,
-      );
-      wakeTargetName = preview?.display_name;
+      const preview = Array.isArray(room?.member_preview)
+        ? room.member_preview.find(
+            (member) => member?.id === routine.mention_actor_id,
+          )
+        : undefined;
+      wakeTargetName = safeTrim(preview?.display_name) || undefined;
     }
   }
 
   return {
     room,
-    roomId: routine.room_id,
+    roomId,
     roomName,
     isDirect,
     isArchived,
@@ -192,7 +221,7 @@ export function matchesSearchQuery(
   normalizedQuery: string,
 ): boolean {
   if (!normalizedQuery) return true;
-  const fields: Array<string | undefined> = [
+  const fields: Array<string | null | undefined> = [
     routine.name,
     routine.instruction,
     context.roomName,
@@ -206,7 +235,9 @@ export function matchesSearchQuery(
     routine.watch_pr?.pr_subject,
   ];
   return fields.some(
-    (value) => value && value.toLowerCase().includes(normalizedQuery),
+    (value) =>
+      typeof value === "string" &&
+      value.toLowerCase().includes(normalizedQuery),
   );
 }
 
@@ -247,7 +278,7 @@ export function filterRoutines({
 function nextRunTimestamp(routine: TeamHubRoutine): number {
   if (!routine.enabled) return Number.POSITIVE_INFINITY;
   const raw = routine.next_run_at ?? routine.cadence?.run_at;
-  if (!raw) return Number.POSITIVE_INFINITY;
+  if (typeof raw !== "string" || !raw) return Number.POSITIVE_INFINITY;
   const parsed = Date.parse(raw);
   return Number.isNaN(parsed) ? Number.POSITIVE_INFINITY : parsed;
 }
@@ -284,11 +315,15 @@ export function compareUpcomingRoutines(
     if (leftNext !== rightNext) return leftNext - rightNext;
   }
 
-  const leftCreated = Date.parse(left.created_at) || 0;
-  const rightCreated = Date.parse(right.created_at) || 0;
+  const leftCreated =
+    (typeof left.created_at === "string" ? Date.parse(left.created_at) : 0) ||
+    0;
+  const rightCreated =
+    (typeof right.created_at === "string" ? Date.parse(right.created_at) : 0) ||
+    0;
   if (leftCreated !== rightCreated) return rightCreated - leftCreated;
 
-  return left.id.localeCompare(right.id);
+  return (left.id ?? "").localeCompare(right.id ?? "");
 }
 
 export function groupRoutinesByRoom(
@@ -298,11 +333,12 @@ export function groupRoutinesByRoom(
 ): RoutineGroup[] {
   const byRoom = new Map<string, TeamHubRoutine[]>();
   for (const routine of routines) {
-    const bucket = byRoom.get(routine.room_id);
+    const roomId = typeof routine.room_id === "string" ? routine.room_id : "";
+    const bucket = byRoom.get(roomId);
     if (bucket) {
       bucket.push(routine);
     } else {
-      byRoom.set(routine.room_id, [routine]);
+      byRoom.set(roomId, [routine]);
     }
   }
 
@@ -354,6 +390,7 @@ export function selectableCreationRooms(
   return rooms
     .filter(
       (room) =>
+        room != null &&
         !isRoutineTargetArchived(room) &&
         room.kind !== "thread" &&
         room.participation !== "left",
@@ -362,8 +399,8 @@ export function selectableCreationRooms(
       const leftDirect = left.kind === "direct" ? 0 : 1;
       const rightDirect = right.kind === "direct" ? 0 : 1;
       if (leftDirect !== rightDirect) return leftDirect - rightDirect;
-      return roomLabelFor(left, left.id).localeCompare(
-        roomLabelFor(right, right.id),
+      return roomLabelFor(left, left.id ?? "").localeCompare(
+        roomLabelFor(right, right.id ?? ""),
       );
     });
 }
@@ -373,6 +410,7 @@ export function formatRelativeTimeDelta(
   nowMs: number,
   locale: string,
 ): string | null {
+  if (typeof isoTimestamp !== "string" || !isoTimestamp) return null;
   const targetMs = Date.parse(isoTimestamp);
   if (Number.isNaN(targetMs)) return null;
   const diffSec = Math.round((targetMs - nowMs) / 1000);
@@ -403,6 +441,7 @@ export function formatTabularDateTime(
   isoTimestamp: string,
   locale: string,
 ): string {
+  if (typeof isoTimestamp !== "string" || !isoTimestamp) return "";
   const date = new Date(isoTimestamp);
   if (Number.isNaN(date.getTime())) return isoTimestamp;
   return new Intl.DateTimeFormat(locale, {

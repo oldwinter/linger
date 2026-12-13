@@ -128,7 +128,7 @@ function TargetRoomRow({
           <span className="block truncate text-sm font-medium text-foreground">
             {label}
           </span>
-          {room.description ? (
+          {typeof room.description === "string" && room.description.trim() ? (
             <span className="block truncate text-xs text-muted-foreground">
               {room.description}
             </span>

@@ -8,10 +8,18 @@ import {
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useParams } from "react-router";
 
-import { DesktopBarTitle } from "@/app/desktop-frame";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -52,6 +60,7 @@ import {
   isRoutineTargetArchived,
   resolveRoutineRoomContext,
   roomLabelFor,
+  routineDisplayName,
   selectableCreationRooms,
   type RoutineFilterStatus,
   type RoutineGroup,
@@ -84,6 +93,35 @@ function isTypingTarget(target: EventTarget | null): boolean {
   );
 }
 
+function acquireRowLock(
+  ref: RefObject<Set<string>>,
+  setState: Dispatch<SetStateAction<ReadonlySet<string>>>,
+  id: string,
+): boolean {
+  if (!id || ref.current.has(id)) return false;
+  ref.current.add(id);
+  setState((current) => {
+    const next = new Set(current);
+    next.add(id);
+    return next;
+  });
+  return true;
+}
+
+function releaseRowLock(
+  ref: RefObject<Set<string>>,
+  setState: Dispatch<SetStateAction<ReadonlySet<string>>>,
+  id: string,
+): void {
+  if (!id || !ref.current.delete(id)) return;
+  setState((current) => {
+    if (!current.has(id)) return current;
+    const next = new Set(current);
+    next.delete(id);
+    return next;
+  });
+}
+
 export function RoutinesPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const { client } = useTeamHubRuntime();
@@ -97,9 +135,18 @@ export function RoutinesPage() {
   const [viewMode, setViewMode] = useState<RoutineViewMode>("grouped");
   const [dialogState, setDialogState] = useState<DialogState>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [togglingId, setTogglingId] = useState<string | null>(null);
-  const [runningId, setRunningId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [togglingIds, setTogglingIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [runningIds, setRunningIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const togglingIdsRef = useRef<Set<string>>(new Set());
+  const runningIdsRef = useRef<Set<string>>(new Set());
+  const deletingIdsRef = useRef<Set<string>>(new Set());
 
   // Keep relative countdowns and "done" transitions fresh once per minute.
   useEffect(() => {
@@ -131,21 +178,38 @@ export function RoutinesPage() {
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
 
   const routines = useMemo(
-    () => routinesQuery.data?.items ?? [],
+    () =>
+      Array.isArray(routinesQuery.data?.items)
+        ? routinesQuery.data.items.filter(
+            (item): item is TeamHubRoutine => item != null,
+          )
+        : [],
     [routinesQuery.data?.items],
   );
   const rooms = useMemo(
-    () => roomsQuery.data?.items ?? [],
+    () =>
+      Array.isArray(roomsQuery.data?.items)
+        ? roomsQuery.data.items.filter(
+            (item): item is TeamHubRoomListItem => item != null,
+          )
+        : [],
     [roomsQuery.data?.items],
   );
   const agents = useMemo(
-    () => agentsQuery.data?.items ?? [],
+    () =>
+      Array.isArray(agentsQuery.data?.items)
+        ? agentsQuery.data.items.filter(
+            (item): item is TeamHubTenantAgent => item != null,
+          )
+        : [],
     [agentsQuery.data?.items],
   );
 
   const roomsById = useMemo(() => {
     const map = new Map<string, TeamHubRoomListItem>();
-    for (const room of rooms) map.set(room.id, room);
+    for (const room of rooms) {
+      if (room.id) map.set(room.id, room);
+    }
     return map;
   }, [rooms]);
   const roomsByIdRef = useRef(roomsById);
@@ -155,7 +219,9 @@ export function RoutinesPage() {
 
   const agentsByActorId = useMemo(() => {
     const map = new Map<string, TeamHubTenantAgent>();
-    for (const agent of agents) map.set(agent.actor.id, agent);
+    for (const agent of agents) {
+      if (agent.actor?.id) map.set(agent.actor.id, agent);
+    }
     return map;
   }, [agents]);
 
@@ -171,6 +237,7 @@ export function RoutinesPage() {
   const filterRoomOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const routine of routines) {
+      if (!routine.room_id) continue;
       counts.set(routine.room_id, (counts.get(routine.room_id) ?? 0) + 1);
     }
     return [...counts.entries()]
@@ -242,17 +309,24 @@ export function RoutinesPage() {
 
   const dialogMentionOptions = useMemo<TeamHubActorRef[]>(() => {
     if (!activeDialogRoomId) return [];
-    const isActiveAgent = (actor: TeamHubActorRef) => {
-      if (actor.kind !== "agent") return false;
+    const isActiveAgent = (
+      actor: TeamHubActorRef | null | undefined,
+    ): actor is TeamHubActorRef => {
+      if (!actor || actor.kind !== "agent") return false;
       const record = agentsByActorId.get(actor.id);
       if (record && resolveHelperProfile({ agent: record }).archived) {
         return false;
       }
       return true;
     };
-    const fromMembers = (dialogMembersQuery.data?.items ?? [])
-      .map((member) => member.actor)
-      .filter(isActiveAgent);
+    const fromMembers: TeamHubActorRef[] = [];
+    if (Array.isArray(dialogMembersQuery.data?.items)) {
+      for (const member of dialogMembersQuery.data.items) {
+        if (isActiveAgent(member?.actor)) {
+          fromMembers.push(member.actor);
+        }
+      }
+    }
     if (fromMembers.length > 0) return fromMembers;
     const targetRoom = roomsById.get(activeDialogRoomId);
     if (
@@ -263,7 +337,9 @@ export function RoutinesPage() {
     ) {
       return [targetRoom.direct_peer];
     }
-    return (targetRoom?.member_preview ?? []).filter(isActiveAgent);
+    return (
+      Array.isArray(targetRoom?.member_preview) ? targetRoom.member_preview : []
+    ).filter(isActiveAgent);
   }, [
     activeDialogRoomId,
     agentsByActorId,
@@ -288,32 +364,25 @@ export function RoutinesPage() {
           },
         }),
       ),
-    onMutate: ({ routine }) => setTogglingId(routine.id),
     onSuccess: async (saved) => {
       await invalidateRoutineQueries(queryClient, tenantId, saved.room_id);
+      const displayName = routineDisplayName(saved, t(m.untitledAutomation));
       showToast({
         action: {
           label: t(rm.undo),
           onClick: () => {
-            if (
-              isRoutineTargetArchived(roomsByIdRef.current.get(saved.room_id))
-            ) {
-              return;
-            }
-            toggleMutation.mutate({
-              enabled: !saved.enabled,
-              routine: saved,
-            });
+            handleToggle(saved, !saved.enabled);
           },
         },
         durationMs: UNDO_TOAST_DURATION_MS,
         message: t(saved.enabled ? rm.enabledRoutine : rm.pausedRoutine, {
-          name: saved.name,
+          name: displayName,
         }),
         tone: "neutral",
       });
     },
-    onError: (cause) => {
+    onError: (cause, { routine }) => {
+      void invalidateRoutineQueries(queryClient, tenantId, routine.room_id);
       showToast({
         message:
           cause instanceof Error && cause.message
@@ -322,7 +391,9 @@ export function RoutinesPage() {
         tone: "danger",
       });
     },
-    onSettled: () => setTogglingId(null),
+    onSettled: (_data, _error, { routine }) => {
+      releaseRowLock(togglingIdsRef, setTogglingIds, routine.id);
+    },
   });
 
   const runNowMutation = useMutation({
@@ -332,11 +403,12 @@ export function RoutinesPage() {
           params: { path: { routineId: routine.id } },
         }),
       ),
-    onMutate: (routine) => setRunningId(routine.id),
     onSuccess: async (saved) => {
       await invalidateRoutineQueries(queryClient, tenantId, saved.room_id);
       showToast({
-        message: t(m.runNowSucceeded, { name: saved.name }),
+        message: t(m.runNowSucceeded, {
+          name: routineDisplayName(saved, t(m.untitledAutomation)),
+        }),
         tone: "success",
       });
     },
@@ -345,11 +417,15 @@ export function RoutinesPage() {
         message:
           cause instanceof Error && cause.message
             ? cause.message
-            : t(m.runNowFailed, { name: routine.name }),
+            : t(m.runNowFailed, {
+                name: routineDisplayName(routine, t(m.untitledAutomation)),
+              }),
         tone: "danger",
       });
     },
-    onSettled: () => setRunningId(null),
+    onSettled: (_data, _error, routine) => {
+      releaseRowLock(runningIdsRef, setRunningIds, routine.id);
+    },
   });
 
   const deleteMutation = useMutation({
@@ -357,15 +433,17 @@ export function RoutinesPage() {
       await deleteRoomRoutine(client, routine);
       return routine;
     },
-    onMutate: (routine) => setDeletingId(routine.id),
     onSuccess: async (deleted) => {
       await invalidateRoutineQueries(queryClient, tenantId, deleted.room_id);
       showToast({
-        message: t(m.deletedRoutineToast, { name: deleted.name }),
+        message: t(m.deletedRoutineToast, {
+          name: routineDisplayName(deleted, t(m.untitledAutomation)),
+        }),
         tone: "neutral",
       });
     },
-    onError: (cause) => {
+    onError: (cause, routine) => {
+      void invalidateRoutineQueries(queryClient, tenantId, routine.room_id);
       showToast({
         message:
           cause instanceof Error && cause.message
@@ -374,8 +452,42 @@ export function RoutinesPage() {
         tone: "danger",
       });
     },
-    onSettled: () => setDeletingId(null),
+    onSettled: (_data, _error, routine) => {
+      releaseRowLock(deletingIdsRef, setDeletingIds, routine.id);
+    },
   });
+
+  function handleToggle(target: TeamHubRoutine, nextEnabled = !target.enabled) {
+    if (isRoutineTargetArchived(roomsByIdRef.current.get(target.room_id))) {
+      return;
+    }
+    if (deletingIdsRef.current.has(target.id)) return;
+    if (!acquireRowLock(togglingIdsRef, setTogglingIds, target.id)) return;
+    toggleMutation.mutate({ enabled: nextEnabled, routine: target });
+  }
+
+  function handleRunNow(target: TeamHubScheduledRoutine) {
+    if (isRoutineTargetArchived(roomsByIdRef.current.get(target.room_id))) {
+      return;
+    }
+    if (deletingIdsRef.current.has(target.id)) return;
+    if (!acquireRowLock(runningIdsRef, setRunningIds, target.id)) return;
+    runNowMutation.mutate(target);
+  }
+
+  function handleDelete(target: TeamHubScheduledRoutine) {
+    if (isRoutineTargetArchived(roomsByIdRef.current.get(target.room_id))) {
+      return;
+    }
+    if (
+      runningIdsRef.current.has(target.id) ||
+      togglingIdsRef.current.has(target.id)
+    ) {
+      return;
+    }
+    if (!acquireRowLock(deletingIdsRef, setDeletingIds, target.id)) return;
+    deleteMutation.mutate(target);
+  }
 
   const statusTabs: ReadonlyArray<{
     readonly count: number;
@@ -405,27 +517,21 @@ export function RoutinesPage() {
     return (
       <RoutineListRow
         context={context}
-        deleting={deletingId === routine.id}
+        deleting={deletingIds.has(routine.id)}
         key={routine.id}
         nowMs={nowMs}
-        onDelete={(target) => deleteMutation.mutate(target)}
+        onDelete={handleDelete}
         onEdit={(target) => {
           if (isRoutineTargetArchived(roomsById.get(target.room_id))) return;
           setDialogState({ kind: "edit", routine: target });
         }}
-        onRunNow={(target) => {
-          if (isRoutineTargetArchived(roomsById.get(target.room_id))) return;
-          runNowMutation.mutate(target);
-        }}
-        onToggle={(target) => {
-          if (isRoutineTargetArchived(roomsById.get(target.room_id))) return;
-          toggleMutation.mutate({ enabled: !target.enabled, routine: target });
-        }}
+        onRunNow={handleRunNow}
+        onToggle={(target) => handleToggle(target)}
         routine={routine}
-        running={runningId === routine.id}
+        running={runningIds.has(routine.id)}
         showRoomBadge={showRoomBadge}
         tenantId={tenantId}
-        toggling={togglingId === routine.id}
+        toggling={togglingIds.has(routine.id)}
       />
     );
   };
@@ -435,87 +541,90 @@ export function RoutinesPage() {
       className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]"
       data-testid="global-routines-page"
     >
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 px-5 py-6 sm:px-8 sm:py-7">
-        {/* Header */}
-        <DesktopBarTitle>
-          <div className="flex flex-col gap-2">
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-              <h1 className="order-1 text-2xl font-medium tracking-tight text-foreground">
-                {t(m.title)}
-              </h1>
+      <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 px-4 py-5 sm:px-8 sm:py-7">
+        {/* Keep the multi-row header (title, stats pills, actions, subtitle) in
+            the page flow rather than DesktopBarTitle so Electron's 44px frame
+            bar never clips the subtitle or crowds the window controls. */}
+        <header
+          className="flex flex-col gap-2"
+          data-testid="routines-page-header"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <h1 className="order-1 text-2xl font-medium tracking-tight text-foreground">
+              {t(m.title)}
+            </h1>
 
-              {!routinesQuery.isPending && !routinesQuery.isError ? (
-                <div
-                  className="order-3 flex basis-full flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground sm:order-2 sm:basis-auto"
-                  data-testid="routines-summary-stats"
-                >
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-foreground">
-                    <span
-                      aria-hidden="true"
-                      className="size-1.5 rounded-full bg-(--app-status-success-text)"
-                    />
-                    <span>{t(m.statActive, { count: stats.active })}</span>
-                  </span>
-                  {stats.paused > 0 ? (
-                    <span className="inline-flex items-center rounded-full border border-border bg-card px-2.5 py-0.5">
-                      {t(m.statPaused, { count: stats.paused })}
-                    </span>
-                  ) : null}
-                  {stats.eventWait + stats.listeners > 0 ? (
-                    <span className="inline-flex items-center rounded-full border border-border bg-card px-2.5 py-0.5">
-                      {t(m.statWatching, {
-                        count: stats.eventWait + stats.listeners,
-                      })}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-
-              <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3 sm:ml-auto">
-                <Button
-                  aria-label={t(m.refreshRoutines)}
-                  disabled={routinesQuery.isFetching}
-                  onClick={() => void routinesQuery.refetch()}
-                  size="compactIcon"
-                  title={t(m.refreshRoutines)}
-                  tone="secondary"
-                  type="button"
-                >
-                  <Icon
-                    className={cn(
-                      routinesQuery.isFetching && "motion-safe:animate-spin",
-                    )}
-                    icon={RefreshIcon}
-                    size={14}
+            {!routinesQuery.isPending && !routinesQuery.isError ? (
+              <div
+                className="order-3 flex basis-full flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground sm:order-2 sm:basis-auto"
+                data-testid="routines-summary-stats"
+              >
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-0.5 text-foreground">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-(--app-status-success-text)"
                   />
-                </Button>
-                <Button
-                  data-testid="global-new-routine-button"
-                  disabled={creationRooms.length === 0 && !roomsQuery.isPending}
-                  onClick={() => setDialogState({ kind: "pick-target" })}
-                  size="default"
-                  tone="primary"
-                  type="button"
-                >
-                  <Icon icon={PlusSignIcon} size={14} />
-                  <span>{t(m.newRoutine)}</span>
-                </Button>
+                  <span>{t(m.statActive, { count: stats.active })}</span>
+                </span>
+                {stats.paused > 0 ? (
+                  <span className="inline-flex items-center rounded-full border border-border bg-card px-2.5 py-0.5">
+                    {t(m.statPaused, { count: stats.paused })}
+                  </span>
+                ) : null}
+                {stats.eventWait + stats.listeners > 0 ? (
+                  <span className="inline-flex items-center rounded-full border border-border bg-card px-2.5 py-0.5">
+                    {t(m.statWatching, {
+                      count: stats.eventWait + stats.listeners,
+                    })}
+                  </span>
+                ) : null}
               </div>
-            </div>
+            ) : null}
 
-            <p className="text-xs leading-5 text-muted-foreground">
-              {t(m.subtitle)}
-            </p>
+            <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3 sm:ml-auto">
+              <Button
+                aria-label={t(m.refreshRoutines)}
+                disabled={routinesQuery.isFetching}
+                onClick={() => void routinesQuery.refetch()}
+                size="compactIcon"
+                title={t(m.refreshRoutines)}
+                tone="secondary"
+                type="button"
+              >
+                <Icon
+                  className={cn(
+                    routinesQuery.isFetching && "motion-safe:animate-spin",
+                  )}
+                  icon={RefreshIcon}
+                  size={14}
+                />
+              </Button>
+              <Button
+                data-testid="global-new-routine-button"
+                disabled={creationRooms.length === 0 && !roomsQuery.isPending}
+                onClick={() => setDialogState({ kind: "pick-target" })}
+                size="default"
+                tone="primary"
+                type="button"
+              >
+                <Icon icon={PlusSignIcon} size={14} />
+                <span>{t(m.newRoutine)}</span>
+              </Button>
+            </div>
           </div>
-        </DesktopBarTitle>
+
+          <p className="text-xs leading-5 text-muted-foreground">
+            {t(m.subtitle)}
+          </p>
+        </header>
 
         {/* Command-palette-style filter bar */}
         {!routinesQuery.isError ? (
           <section
             aria-label={t(m.filterStatusLabel)}
-            className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3 shadow-town-sm"
+            className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-card p-3 shadow-town-sm"
           >
-            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <div className="flex min-w-0 flex-col gap-2.5 lg:flex-row lg:items-center">
               <RoutineSearchField
                 ariaLabel={t(m.searchAriaLabel)}
                 clearLabel={t(m.clearSearch)}
@@ -538,10 +647,10 @@ export function RoutinesPage() {
                 value={searchQuery}
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-2 lg:justify-end">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 lg:justify-end">
                 <Select
                   aria-label={t(m.filterTargetLabel)}
-                  className="h-9 min-w-44 rounded-lg border border-border bg-background text-xs font-normal"
+                  className="h-9 w-full min-w-0 max-w-full rounded-lg border border-border bg-background text-xs font-normal sm:w-auto sm:min-w-44 sm:max-w-64"
                   onValueChange={setRoomFilter}
                   value={effectiveRoomFilter}
                 >
@@ -872,14 +981,17 @@ function RoutineRoomGroupSection({
       className="flex flex-col gap-2"
       data-testid={`routines-group-${group.roomId}`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex min-w-0 max-w-full flex-1 items-center gap-2.5">
           {group.room ? <RoutineRoomAvatar room={group.room} /> : null}
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <h2 className="truncate text-sm font-medium text-foreground">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
+            <h2
+              className="min-w-0 max-w-full truncate text-sm font-medium text-foreground"
+              title={group.roomName}
+            >
               {group.roomName}
             </h2>
-            <span className="text-xs tabular-nums text-muted-foreground">
+            <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
               {t(m.groupCount, { count: group.routines.length })}
             </span>
             {group.isArchived ? (

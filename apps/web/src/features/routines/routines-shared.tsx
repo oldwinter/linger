@@ -16,7 +16,7 @@ export function RoutineMonoChip({
 }) {
   const Component = as;
   return (
-    <Component className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+    <Component className="max-w-full rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground [overflow-wrap:anywhere]">
       {children}
     </Component>
   );

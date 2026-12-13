@@ -11,6 +11,7 @@ import {
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { DesktopBarSlot } from "@/app/desktop-frame";
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import {
   roomRoutinesQueryKey,
@@ -173,11 +174,32 @@ function sampleRoutines(): TeamHubRoutine[] {
 }
 
 function renderRoutinesPage({
+  agents,
+  desktopBarSlot = null,
   failList = false,
+  onDeleteRequest,
+  onPatchRequest,
+  onRunRequest,
   rooms = sampleRooms(),
   routines = sampleRoutines(),
 }: {
+  agents?: unknown[];
+  desktopBarSlot?: HTMLElement | null;
   failList?: boolean;
+  onDeleteRequest?: (
+    routineId: string,
+    expectedRevision: string,
+    defaultResponse: () => Response,
+  ) => Response | Promise<Response>;
+  onPatchRequest?: (
+    routineId: string,
+    body: unknown,
+    defaultResponse: () => TeamHubRoutine,
+  ) => TeamHubRoutine | Response | Promise<TeamHubRoutine | Response>;
+  onRunRequest?: (
+    routineId: string,
+    defaultResponse: () => TeamHubRoutine,
+  ) => TeamHubRoutine | Response | Promise<TeamHubRoutine | Response>;
   rooms?: TeamHubRoomListItem[];
   routines?: TeamHubRoutine[];
 } = {}) {
@@ -200,7 +222,7 @@ function renderRoutinesPage({
     page: { has_more: false },
   }));
   runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
-    items: [
+    items: agents ?? [
       {
         actor: {
           id: "actor-anotherme",
@@ -243,43 +265,59 @@ function renderRoutinesPage({
   }));
   runtime.server.on("PATCH", "/v0/routines/{routineId}", ({ body, params }) => {
     patchCalls.push({ body, routineId: params.routineId! });
-    const patch = body as { enabled?: boolean; name?: string };
-    let updated: TeamHubRoutine | undefined;
-    currentRoutines = currentRoutines.map((item) => {
-      if (item.id !== params.routineId) return item;
-      updated = {
-        ...item,
-        enabled: patch.enabled ?? item.enabled,
-        name: patch.name ?? item.name,
-        revision: item.revision + 1,
-      };
-      return updated;
-    });
-    return updated!;
+    const applyPatch = () => {
+      const patch = body as { enabled?: boolean; name?: string };
+      let updated: TeamHubRoutine | undefined;
+      currentRoutines = currentRoutines.map((item) => {
+        if (item.id !== params.routineId) return item;
+        updated = {
+          ...item,
+          enabled: patch.enabled ?? item.enabled,
+          name: patch.name ?? item.name,
+          revision: item.revision + 1,
+        };
+        return updated;
+      });
+      return updated!;
+    };
+    return onPatchRequest
+      ? onPatchRequest(params.routineId!, body, applyPatch)
+      : applyPatch();
   });
   runtime.server.on("POST", "/v0/routines/{routineId}/run", ({ params }) => {
     runCalls.push(params.routineId!);
-    const target = currentRoutines.find(
-      (item) => item.id === params.routineId,
-    )!;
-    return {
-      ...target,
-      last_fire_status: "fired",
-      last_fire_at: "2026-12-13T10:05:00Z",
+    const applyRun = () => {
+      const target = currentRoutines.find(
+        (item) => item.id === params.routineId,
+      )!;
+      return {
+        ...target,
+        last_fire_status: "fired" as const,
+        last_fire_at: "2026-12-13T10:05:00Z",
+      };
     };
+    return onRunRequest
+      ? onRunRequest(params.routineId!, applyRun)
+      : applyRun();
   });
   runtime.server.on(
     "DELETE",
     "/v0/routines/{routineId}",
     ({ params, query }) => {
+      const expectedRevision = query.get("expected_revision") ?? "";
       deleteCalls.push({
-        expectedRevision: query.get("expected_revision") ?? "",
+        expectedRevision,
         routineId: params.routineId!,
       });
-      currentRoutines = currentRoutines.filter(
-        (item) => item.id !== params.routineId,
-      );
-      return new Response(null, { status: 204 });
+      const applyDelete = () => {
+        currentRoutines = currentRoutines.filter(
+          (item) => item.id !== params.routineId,
+        );
+        return new Response(null, { status: 204 });
+      };
+      return onDeleteRequest
+        ? onDeleteRequest(params.routineId!, expectedRevision, applyDelete)
+        : applyDelete();
     },
   );
   runtime.server.on(
@@ -323,15 +361,22 @@ function renderRoutinesPage({
   const view = render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
-          <Routes>
-            <Route element={<RoutinesPage />} path="/t/:tenantId/automations" />
-            <Route
-              element={<div data-testid="room-chat-destination">Room Chat</div>}
-              path="/t/:tenantId/rooms/:roomId/chat"
-            />
-          </Routes>
-        </MemoryRouter>
+        <DesktopBarSlot value={desktopBarSlot}>
+          <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
+            <Routes>
+              <Route
+                element={<RoutinesPage />}
+                path="/t/:tenantId/automations"
+              />
+              <Route
+                element={
+                  <div data-testid="room-chat-destination">Room Chat</div>
+                }
+                path="/t/:tenantId/rooms/:roomId/chat"
+              />
+            </Routes>
+          </MemoryRouter>
+        </DesktopBarSlot>
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
@@ -544,5 +589,275 @@ describe("RoutinesPage", () => {
       "Routines unavailable",
     );
     expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+  });
+
+  it("survives Go JSON null fields (cadence, name, instruction, room.name, agent.actor) without crashing", async () => {
+    const roomsWithNullName: TeamHubRoomListItem[] = [
+      {
+        ...sampleRooms()[1]!,
+        id: "room-null-name",
+        name: null as unknown as string,
+      },
+    ];
+    const chaoticRoutines: TeamHubRoutine[] = [
+      {
+        id: "rt-null-cadence",
+        room_id: "room-null-name",
+        created_by_actor_id: "actor-human",
+        name: "Null Cadence Record",
+        instruction: "Has null cadence",
+        cadence: null as unknown as TeamHubRoutine["cadence"],
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-10T00:00:00Z",
+        updated_at: "2026-12-10T00:00:00Z",
+      },
+      {
+        id: "rt-null-name",
+        room_id: "room-null-name",
+        created_by_actor_id: "actor-human",
+        name: null as unknown as string,
+        instruction: "Fallback title from instruction",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 30 },
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-10T00:00:00Z",
+        updated_at: "2026-12-10T00:00:00Z",
+      },
+      {
+        id: "rt-null-both",
+        room_id: "room-null-name",
+        created_by_actor_id: "actor-human",
+        name: null as unknown as string,
+        instruction: null as unknown as string,
+        cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+        enabled: false,
+        revision: 1,
+        created_at: "2026-12-10T00:00:00Z",
+        updated_at: "2026-12-10T00:00:00Z",
+      },
+    ];
+
+    renderRoutinesPage({
+      agents: [{ actor: null, agent_management_id: "mgmt-null" }],
+      rooms: roomsWithNullName,
+      routines: chaoticRoutines,
+    });
+
+    expect(await screen.findByText("Null Cadence Record")).toBeVisible();
+    expect(screen.getByText("Fallback title from instruction")).toBeVisible();
+    expect(screen.getByText("Untitled automation")).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "room-null-name" }),
+    ).toBeVisible();
+  });
+
+  it("maintains per-routine concurrency locks so concurrent toggle and Run now actions cannot unlock another in-flight row", async () => {
+    const patchResolvers = new Map<string, () => void>();
+    const runResolvers = new Map<string, () => void>();
+
+    const { patchCalls, runCalls } = renderRoutinesPage({
+      onPatchRequest: (routineId, _body, applyPatch) =>
+        new Promise<TeamHubRoutine>((resolve) => {
+          patchResolvers.set(routineId, () => resolve(applyPatch()));
+        }),
+      onRunRequest: (routineId, applyRun) =>
+        new Promise<TeamHubRoutine>((resolve) => {
+          runResolvers.set(routineId, () => resolve(applyRun()));
+        }),
+    });
+
+    const dailyRow = await screen.findByTestId(
+      "global-routine-row-routine-daily",
+    );
+    const prRow = screen.getByTestId("global-routine-row-routine-pr");
+    const dailySwitch = within(dailyRow).getByRole("switch");
+    const prSwitch = within(prRow).getByRole("switch");
+
+    // Start toggling row 1 -> row 1 locks.
+    fireEvent.click(dailySwitch);
+    await waitFor(() => expect(dailySwitch).toBeDisabled());
+    expect(prSwitch).not.toBeDisabled();
+
+    // Start toggling row 2 while row 1 is still in flight -> BOTH stay locked.
+    fireEvent.click(prSwitch);
+    await waitFor(() => expect(prSwitch).toBeDisabled());
+    expect(dailySwitch).toBeDisabled();
+
+    // Clicking row 1 again while in flight cannot fire a duplicate PATCH.
+    fireEvent.click(dailySwitch);
+    expect(
+      patchCalls.filter((call) => call.routineId === "routine-daily"),
+    ).toHaveLength(1);
+
+    // Finish row 2 first -> row 2 unlocks while row 1 stays locked.
+    patchResolvers.get("routine-pr")?.();
+    await waitFor(() => expect(prSwitch).not.toBeDisabled());
+    expect(dailySwitch).toBeDisabled();
+
+    // Finish row 1 -> row 1 unlocks.
+    patchResolvers.get("routine-daily")?.();
+    await waitFor(() => expect(dailySwitch).not.toBeDisabled());
+
+    // Now test concurrent Run now locks across both rows.
+    const dailyRunBtn = within(dailyRow).getByRole("button", {
+      name: "Run now",
+    });
+    const prRunBtn = within(prRow).getByRole("button", { name: "Run now" });
+
+    fireEvent.click(dailyRunBtn);
+    await waitFor(() => expect(dailyRunBtn).toBeDisabled());
+    expect(prRunBtn).not.toBeDisabled();
+
+    fireEvent.click(prRunBtn);
+    await waitFor(() => expect(prRunBtn).toBeDisabled());
+    expect(dailyRunBtn).toBeDisabled();
+
+    // Clicking row 1 again cannot double-trigger POST /run.
+    fireEvent.click(dailyRunBtn);
+    expect(runCalls.filter((id) => id === "routine-daily")).toHaveLength(1);
+
+    runResolvers.get("routine-pr")?.();
+    await waitFor(() => expect(prRunBtn).not.toBeDisabled());
+    expect(dailyRunBtn).toBeDisabled();
+
+    runResolvers.get("routine-daily")?.();
+    await waitFor(() => expect(dailyRunBtn).not.toBeDisabled());
+  });
+
+  it("shows error toast feedback and releases the per-routine lock when toggle or run fails", async () => {
+    renderRoutinesPage({
+      onPatchRequest: () =>
+        teamHubErrorResponse(409, "CONFLICT", "Revision conflict, retry"),
+      onRunRequest: () =>
+        teamHubErrorResponse(500, "INTERNAL", "Runner temporarily busy"),
+    });
+
+    const dailyRow = await screen.findByTestId(
+      "global-routine-row-routine-daily",
+    );
+    const toggleSwitch = within(dailyRow).getByRole("switch");
+    fireEvent.click(toggleSwitch);
+
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (toast) =>
+            toast.tone === "danger" &&
+            toast.message.includes("Revision conflict, retry"),
+        ),
+      ).toBe(true),
+    );
+    expect(toggleSwitch).not.toBeDisabled();
+
+    const runBtn = within(dailyRow).getByRole("button", { name: "Run now" });
+    fireEvent.click(runBtn);
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (toast) =>
+            toast.tone === "danger" &&
+            toast.message.includes("Runner temporarily busy"),
+        ),
+      ).toBe(true),
+    );
+    expect(runBtn).not.toBeDisabled();
+  });
+
+  it("renders safe enum fallbacks and overflow-safe mobile truncation classes for ultra-long room names", async () => {
+    const ultraLongRoomName =
+      "UltraLongWorkspaceRoomNameWithoutSpacesForNarrowMobileViewportTesting1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        ...sampleRooms()[1]!,
+        id: "room-long",
+        name: ultraLongRoomName,
+      },
+    ];
+    const routines: TeamHubRoutine[] = [
+      {
+        id: "rt-unknown-enums",
+        room_id: "room-long",
+        created_by_actor_id: "actor-human",
+        mention_actor_id: "actor-anotherme",
+        name: "Future Enum Check",
+        instruction: "Inspect unknown enums cleanly",
+        cadence: {
+          kind: "future_cadence_v99",
+          timezone: "UTC",
+        } as unknown as TeamHubRoutine["cadence"],
+        last_fire_status:
+          "unknown_fire_status_v99" as unknown as TeamHubRoutine["last_fire_status"],
+        last_fire_at: "2026-12-13T09:00:00Z",
+        watch_pr: {
+          pr_subject: "oldwinter/linger#998",
+          attempt: 1,
+          max_attempts: 3,
+          awaiting_push: false,
+          paused_reason: "unknown_pause_v99" as unknown as NonNullable<
+            TeamHubRoutine["watch_pr"]
+          >["paused_reason"],
+        },
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-10T00:00:00Z",
+        updated_at: "2026-12-10T00:00:00Z",
+      },
+    ];
+
+    renderRoutinesPage({ rooms, routines });
+    const row = await screen.findByTestId(
+      "global-routine-row-rt-unknown-enums",
+    );
+
+    expect(within(row).getByText("Custom schedule")).toBeVisible();
+    expect(within(row).queryByText(/Weekly/i)).toBeNull();
+    expect(within(row).getByText("Unknown status")).toBeVisible();
+    expect(within(row).queryByText("unknown_fire_status_v99")).toBeNull();
+    expect(within(row).getByText("(Paused)")).toBeVisible();
+    expect(within(row).queryByText("()")).toBeNull();
+
+    // Expand details and verify the Open <room> link constrains width and truncates cleanly.
+    fireEvent.click(within(row).getByRole("button", { name: "Show details" }));
+    const openLink = within(row).getByRole("link", {
+      name: `Open ${ultraLongRoomName}`,
+    });
+    expect(openLink.className).toContain("max-w-full");
+    expect(openLink.className).toContain("min-w-0");
+    const linkLabel = within(openLink).getByText(`Open ${ultraLongRoomName}`);
+    expect(linkLabel.className).toContain("truncate");
+  });
+
+  it("keeps the multi-row page header inside main content rather than portaling into Electron's 44px DesktopBarSlot", async () => {
+    const desktopBarSlot = document.createElement("div");
+    desktopBarSlot.className = "desktop-frame-bar-slot";
+    document.body.appendChild(desktopBarSlot);
+
+    try {
+      renderRoutinesPage({ desktopBarSlot });
+      expect(await screen.findByText("Morning Briefing")).toBeVisible();
+
+      // Nothing from RoutinesPage should be jammed into the 44px Electron titlebar slot.
+      expect(desktopBarSlot.childElementCount).toBe(0);
+
+      const page = screen.getByTestId("global-routines-page");
+      const header = within(page).getByTestId("routines-page-header");
+      expect(
+        within(header).getByRole("heading", { level: 1, name: "Automations" }),
+      ).toBeVisible();
+      expect(
+        within(header).getByTestId("routines-summary-stats"),
+      ).toBeVisible();
+      expect(
+        within(header).getByTestId("global-new-routine-button"),
+      ).toBeVisible();
+      expect(
+        within(header).getByText(
+          "Scheduled tasks, event watches, and app listeners across all Agents and Rooms.",
+        ),
+      ).toBeVisible();
+    } finally {
+      desktopBarSlot.remove();
+    }
   });
 });
