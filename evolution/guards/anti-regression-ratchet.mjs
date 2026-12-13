@@ -14,6 +14,12 @@ import {
   checkWindowsSpawnHideWindowParity,
 } from "./security-boundary-ratchet.mjs";
 import { checkSlimPackRuntimeParity } from "./slim-pack-contract-ratchet.mjs";
+import {
+  checkAgentPackageSecurityBoundary,
+  checkDesktopPointChatPrivacyBoundary,
+  checkGoCasefoldByteSliceSafety,
+  checkWorldRadioCspAirgapBoundary,
+} from "./v060-hardening-ratchet.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -903,6 +909,10 @@ export function runAllAntiRegressionRatchets(
     checkTaskWikiContextAuthIsolation(repoRoot),
     checkVoiceMediaLiveKitHardening(repoRoot),
     checkWindowsSpawnHideWindowParity(repoRoot),
+    checkGoCasefoldByteSliceSafety(repoRoot, baseline),
+    checkAgentPackageSecurityBoundary(repoRoot),
+    checkDesktopPointChatPrivacyBoundary(repoRoot),
+    checkWorldRadioCspAirgapBoundary(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(

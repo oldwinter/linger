@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const GUARD_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const REPO_DEFAULT = path.resolve(GUARD_ROOT, "../..");
 
-function stripGoSourceComments(src) {
+export function stripGoSourceComments(src) {
   let result = "";
   for (let idx = 0; idx < src.length; ) {
     const ch = src[idx];
@@ -69,7 +69,7 @@ function stripGoSourceComments(src) {
   return result;
 }
 
-function readGoFnBlock(strippedGo, name) {
+export function readGoFnBlock(strippedGo, name) {
   const safeName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const headerRe = new RegExp(
     `^func\\s+(?:\\([^)]*\\)\\s*)?${safeName}\\s*\\(`,
