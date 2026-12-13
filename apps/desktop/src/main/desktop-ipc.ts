@@ -63,6 +63,10 @@ import {
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
+  DESKTOP_ABOUT_EXTERNAL_URLS,
+  DESKTOP_ABOUT_LINK_TARGETS,
+} from "./upstream-attribution.js";
+import {
   hasForbiddenObjectKeys,
   rejectForbiddenKeys,
   sanitizeErrorForRenderer,
@@ -134,12 +138,6 @@ export interface DesktopAboutHost {
   readonly openExternal?: (url: string) => Promise<void>;
   readonly restartApp?: () => Promise<void>;
 }
-
-const ABOUT_EXTERNAL_URLS: Record<DesktopAboutLinkTarget, string> = {
-  repo: "https://github.com/oldwinter/linger",
-  releases: "https://github.com/oldwinter/linger/releases",
-  issues: "https://github.com/oldwinter/linger/issues",
-};
 
 const noControlChars = (value: string): boolean => !hasControlChars(value);
 
@@ -250,7 +248,7 @@ const updatePreferencesPatchInput = z
   })
   .strict();
 const aboutPathTargetInput = z.enum(["config", "logs", "localHome", "updates"]);
-const aboutLinkTargetInput = z.enum(["repo", "releases", "issues"]);
+const aboutLinkTargetInput = z.enum(DESKTOP_ABOUT_LINK_TARGETS);
 const changelogVersionInput = z
   .string()
   .trim()
@@ -1186,7 +1184,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.aboutOpenExternal, async (rawTarget) => {
       const target: DesktopAboutLinkTarget =
         aboutLinkTargetInput.parse(rawTarget);
-      const url = ABOUT_EXTERNAL_URLS[target];
+      const url = DESKTOP_ABOUT_EXTERNAL_URLS[target];
       if (this.#aboutHost?.openExternal) {
         await this.#aboutHost.openExternal(url);
         return;
