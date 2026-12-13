@@ -4023,3 +4023,227 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human consent-gated conversion of conversation excerpts into a new or reused Helper.
+  - method: GET
+    path: /v0/enterprise/sso/providers
+    operation_id: listPublicEnterpriseSSOProviders
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Unauthenticated login screen SSO provider discovery for human sign-in.
+  - method: POST
+    path: /v0/enterprise/sso/{providerSlug}/start
+    operation_id: startEnterpriseSSOLogin
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Interactive human enterprise OIDC PKCE login initiation.
+  - method: GET
+    path: /v0/enterprise/sso/{providerSlug}/callback
+    operation_id: completeEnterpriseSSOCallback
+    domain: enterprise
+    status: exempt
+    exemption_reason: inbound_webhook_or_callback
+    notes: OIDC identity provider redirect callback establishing a human session.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/status
+    operation_id: getEnterpriseStatus
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Enterprise organization status and license decision read for human governance UI.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/organization
+    operation_id: updateEnterpriseOrganization
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin governance over organization identity and fingerprint.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/license
+    operation_id: getEnterpriseLicense
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin view of offline Ed25519 license state and watermark.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/enterprise/license
+    operation_id: installEnterpriseLicense
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin installation of a signed offline .lingerx-license envelope.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/members
+    operation_id: listEnterpriseMembers
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin directory of organization RBAC memberships and seat usage.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/members/{memberId}
+    operation_id: updateEnterpriseMember
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin RBAC role and membership lifecycle mutation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/members/{memberId}/offboard
+    operation_id: offboardEnterpriseMember
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin member offboarding with session and inference token revocation.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/members/invitations
+    operation_id: listEnterpriseMemberInvitations
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin inspection of organization member invitations.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/members/invitations
+    operation_id: createEnterpriseMemberInvitation
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin issuance of seat-capped member invitations.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/members/invitations/{invitationId}
+    operation_id: revokeEnterpriseMemberInvitation
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin revocation of pending member invitations.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers
+    operation_id: listEnterpriseSSOProviders
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin management of OIDC, SAML, and LDAP identity providers.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers
+    operation_id: createEnterpriseSSOProvider
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin configuration of OIDC, SAML, or LDAP provider credentials.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers/{providerId}
+    operation_id: updateEnterpriseSSOProvider
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin update of SSO provider endpoints and secrets.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/sso/providers/{providerId}
+    operation_id: deleteEnterpriseSSOProvider
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human enterprise admin removal of an SSO identity provider.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/security-policy
+    operation_id: getEnterpriseSecurityPolicy
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Read centrally enforced enterprise security policy and locked fields.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/enterprise/security-policy
+    operation_id: updateEnterpriseSecurityPolicy
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human security admin mutation of centrally locked zero-egress and DLP policies.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/audit-events
+    operation_id: listEnterpriseAuditEvents
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human auditor and security admin inspection of append-only hash-chained audit events.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/audit-events/export
+    operation_id: exportEnterpriseAuditReport
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human auditor export of offline-verifiable tamper-evident compliance JSON reports.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes
+    operation_id: listEnterpriseInferenceNodes
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin view of shared on-premises inference pool nodes.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes
+    operation_id: createEnterpriseInferenceNode
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin registration of a shared inference pool node.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes/{nodeId}
+    operation_id: updateEnterpriseInferenceNode
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin update of a shared inference pool node.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/nodes/{nodeId}
+    operation_id: deleteEnterpriseInferenceNode
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin removal of a shared inference pool node.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/quotas
+    operation_id: listEnterpriseInferenceQuotas
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin view of shared inference pool quota rules.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/quotas
+    operation_id: upsertEnterpriseInferenceQuota
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin governance over org, role, and account inference quotas.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/quotas/{quotaId}
+    operation_id: deleteEnterpriseInferenceQuota
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin removal of a shared inference pool quota rule.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/tokens
+    operation_id: listEnterpriseInferenceTokens
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human credential management listing scoped shared inference pool tokens.
+  - method: POST
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/tokens
+    operation_id: createEnterpriseInferenceToken
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human credential issuance of a one-time scoped shared inference pool token.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/tokens/{tokenId}
+    operation_id: revokeEnterpriseInferenceToken
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human credential revocation of a scoped shared inference pool token.
+  - method: GET
+    path: /v0/tenants/{tenantId}/enterprise/inference-pool/usage
+    operation_id: listEnterpriseInferenceUsage
+    domain: enterprise
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human enterprise admin reporting of daily shared inference pool usage aggregates.
