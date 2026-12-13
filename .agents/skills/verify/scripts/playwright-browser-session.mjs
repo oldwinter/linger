@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { closeSync, existsSync, openSync, realpathSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -16,15 +16,48 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const SCRIPT_DIR = path.dirname(SCRIPT_PATH);
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "../../../..");
 const DEFAULT_TIMEOUT_MS = Number(
   process.env.AGENT_BROWSER_DEFAULT_TIMEOUT ?? "25000",
 );
+export const DEFAULT_IDLE_TTL_MS = 15 * 60 * 1000;
+export const DEFAULT_WATCHDOG_INTERVAL_MS = 15_000;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+const MAX_TIMER_MS = 2_147_483_647;
+const USAGE =
+  "Usage: playwright-browser-session.mjs (serve|exec|close) --state-file <path> [--log-file <path>] [--idle-ttl-ms <ms>] [--watchdog-interval-ms <ms>] [-- <args...>]\n";
+
+function logInfo(message) {
+  process.stderr.write(`playwright-browser-session: ${message}\n`);
+}
 
 function fail(message, code = 1) {
-  process.stderr.write(`playwright-browser-session: ${message}\n`);
+  logInfo(message);
   process.exit(code);
+}
+
+export function parseDurationMs(
+  raw,
+  fallbackMs,
+  { allowZero = true, minMs = 1 } = {},
+) {
+  if (raw === undefined || raw === null) {
+    return fallbackMs;
+  }
+  const trimmed = String(raw).trim();
+  if (trimmed === "") {
+    return fallbackMs;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return fallbackMs;
+  }
+  if (parsed === 0) {
+    return allowZero ? 0 : fallbackMs;
+  }
+  return Math.min(MAX_TIMER_MS, Math.max(minMs, Math.floor(parsed)));
 }
 
 function isPidAlive(pid) {
@@ -661,108 +694,447 @@ async function readJsonBody(request) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
 }
 
-async function cmdServe(stateFile) {
-  if (!stateFile) {
-    fail("serve requires --state-file <path>", 2);
+function writeJson(res, status, payload, extraHeaders) {
+  if (res.writableEnded || res.headersSent) {
+    return;
   }
-  const browser = await launchChromium();
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 720 },
+  res.writeHead(status, {
+    "content-type": "application/json",
+    ...extraHeaders,
   });
-  const page = await context.newPage();
+  res.end(JSON.stringify(payload));
+}
+
+async function withTimeout(promise, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise.then(
+        () => ({ timedOut: false, rejected: false }),
+        (error) => ({ timedOut: false, rejected: true, error }),
+      ),
+      new Promise((resolve) => {
+        timer = setTimeout(
+          () => resolve({ timedOut: true, rejected: false }),
+          timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function forceTerminateProcess(proc) {
+  if (!proc) return;
+  try {
+    proc.kill?.("SIGKILL");
+  } catch {
+    // ignore
+  }
+  const pid = proc.pid;
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // ignore when not a process group leader or already exited
+    }
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // ignore if already exited
+  }
+}
+
+function isStateOwnedBy(parsed, expectedPid, expectedToken) {
+  if (!parsed || typeof parsed !== "object" || parsed.pid !== expectedPid) {
+    return false;
+  }
+  if (
+    expectedToken !== undefined &&
+    typeof parsed.token === "string" &&
+    parsed.token !== expectedToken
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function removeOwnedStateFile(
+  stateFile,
+  expectedPid,
+  expectedToken,
+) {
+  const current = await readSessionState(stateFile);
+  if (!isStateOwnedBy(current, expectedPid, expectedToken)) {
+    return false;
+  }
+  await rm(stateFile, { force: true }).catch(() => undefined);
+  return true;
+}
+
+async function closeBrowserHandles(
+  browser,
+  context,
+  browserProc,
+  shutdownTimeoutMs,
+  log,
+) {
+  const contextTimeoutMs = Math.max(50, Math.floor(shutdownTimeoutMs * 0.4));
+  const browserTimeoutMs = Math.max(50, shutdownTimeoutMs - contextTimeoutMs);
+  if (context && typeof context.close === "function") {
+    await withTimeout(
+      Promise.resolve().then(() => context.close()),
+      contextTimeoutMs,
+    );
+  }
+  if (browser && typeof browser.close === "function") {
+    const res = await withTimeout(
+      Promise.resolve().then(() => browser.close()),
+      browserTimeoutMs,
+    );
+    if (res.timedOut || res.rejected) {
+      const reason = res.timedOut
+        ? `timed out after ${browserTimeoutMs}ms`
+        : `failed (${res.error instanceof Error ? res.error.message : String(res.error)})`;
+      log(`browser.close() ${reason}; force-terminating browser process`);
+      forceTerminateProcess(browserProc);
+    }
+  }
+}
+
+export async function startSessionServer(options = {}) {
+  const {
+    stateFile,
+    idleTtlMs = DEFAULT_IDLE_TTL_MS,
+    watchdogIntervalMs = DEFAULT_WATCHDOG_INTERVAL_MS,
+    shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
+    scriptPath = SCRIPT_PATH,
+    launchBrowser = launchChromium,
+    runCommand = executeCommand,
+    log = logInfo,
+    onExit = (code) => process.exit(code),
+    registerSignals = true,
+  } = options;
+  if (!stateFile) {
+    throw new Error("serve requires --state-file <path>");
+  }
+
+  const browser = await launchBrowser();
+  const browserProc =
+    typeof browser?.process === "function" ? browser.process() : null;
+  let context;
+  let page;
+  let server;
+  const tmpFile = `${stateFile}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+
+  try {
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+    });
+    page = await context.newPage();
+  } catch (error) {
+    await closeBrowserHandles(
+      browser,
+      context,
+      browserProc,
+      shutdownTimeoutMs,
+      log,
+    );
+    throw error;
+  }
+
   const token = randomBytes(24).toString("hex");
   let queue = Promise.resolve();
   let closing = false;
+  let activeCommands = 0;
+  let idleTimer = null;
+  let idleDeadlineAt = null;
+  let watchdogTimer = null;
+  let watchdogRunning = false;
+  let shutdownPromise = null;
 
-  const shutdown = async () => {
-    if (closing) return;
-    closing = true;
-    server.close();
-    await context.close().catch(() => undefined);
-    await browser.close().catch(() => undefined);
-    await rm(stateFile, { force: true }).catch(() => undefined);
-    process.exit(0);
+  const clearIdleTimer = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    idleDeadlineAt = null;
   };
 
-  const server = http.createServer((req, res) => {
+  const armIdleTimer = () => {
+    clearIdleTimer();
+    if (closing || idleTtlMs <= 0 || activeCommands > 0) return;
+    idleDeadlineAt = Date.now() + idleTtlMs;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (closing || activeCommands > 0) return;
+      log(`idle TTL expired (${idleTtlMs}ms without commands); shutting down`);
+      void shutdown("idle TTL expired");
+    }, idleTtlMs);
+    idleTimer.unref?.();
+  };
+
+  const onSigTerm = () => {
+    log("received SIGTERM; shutting down");
+    void shutdown("SIGTERM");
+  };
+  const onSigInt = () => {
+    log("received SIGINT; shutting down");
+    void shutdown("SIGINT");
+  };
+  const onBrowserDisconnected = () => {
+    if (closing) return;
+    log("browser disconnected; shutting down");
+    void shutdown("browser disconnected");
+  };
+
+  const shutdown = (reason = "shutdown") => {
+    if (shutdownPromise) return shutdownPromise;
+    closing = true;
+    clearIdleTimer();
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    if (registerSignals) {
+      process.off("SIGTERM", onSigTerm);
+      process.off("SIGINT", onSigInt);
+    }
+    browser.off?.("disconnected", onBrowserDisconnected);
+
+    shutdownPromise = (async () => {
+      const serverClosePromise =
+        server && server.listening
+          ? new Promise((resolve) => server.close(() => resolve()))
+          : Promise.resolve();
+      server?.closeIdleConnections?.();
+      await closeBrowserHandles(
+        browser,
+        context,
+        browserProc,
+        shutdownTimeoutMs,
+        log,
+      );
+      await removeOwnedStateFile(stateFile, process.pid, token);
+      server?.closeAllConnections?.();
+      await withTimeout(serverClosePromise, 500);
+      onExit(0, reason);
+    })();
+    return shutdownPromise;
+  };
+
+  const checkLiveness = async () => {
+    if (closing || watchdogRunning) return;
+    watchdogRunning = true;
+    try {
+      if (scriptPath && !existsSync(scriptPath)) {
+        log(`script path missing (${scriptPath}); shutting down`);
+        void shutdown("script path missing");
+        return;
+      }
+      const raw = await readFile(stateFile, "utf8").catch((error) => {
+        if (error && error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (raw === null) {
+        log(`state file missing (${stateFile}); shutting down`);
+        void shutdown("state file missing");
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        log(`state file invalid JSON (${stateFile}); shutting down`);
+        void shutdown("state file invalid JSON");
+        return;
+      }
+      if (!isStateOwnedBy(parsed, process.pid, token)) {
+        log(
+          `state file ownership changed (expected pid ${process.pid}, found pid ${String(parsed?.pid)}); shutting down`,
+        );
+        void shutdown("state file ownership changed");
+      }
+    } catch (error) {
+      log(
+        `liveness check failed (${error instanceof Error ? error.message : String(error)}); shutting down`,
+      );
+      void shutdown("liveness check failed");
+    } finally {
+      watchdogRunning = false;
+    }
+  };
+
+  server = http.createServer((req, res) => {
     const url = req.url ?? "/";
     if (req.method === "GET" && url === "/healthz") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          pid: process.pid,
-          url: page.url(),
-        }),
-      );
+      if (closing) {
+        writeJson(
+          res,
+          503,
+          { ok: false, error: "closing" },
+          { connection: "close" },
+        );
+        return;
+      }
+      let currentUrl = "";
+      try {
+        currentUrl = page.url();
+      } catch {
+        // page may already be closing
+      }
+      const idleRemainingMs =
+        idleTtlMs <= 0
+          ? null
+          : activeCommands > 0 || idleDeadlineAt === null
+            ? idleTtlMs
+            : Math.max(0, idleDeadlineAt - Date.now());
+      writeJson(res, 200, {
+        ok: true,
+        pid: process.pid,
+        url: currentUrl,
+        idle_ttl_ms: idleTtlMs,
+        idle_remaining_ms: idleRemainingMs,
+      });
       return;
     }
     if (req.headers.authorization !== `Bearer ${token}`) {
-      res.writeHead(401, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+      writeJson(res, 401, { ok: false, error: "unauthorized" });
       return;
     }
     if (req.method === "POST" && url === "/close") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      void shutdown();
+      closing = true;
+      clearIdleTimer();
+      let triggered = false;
+      let fallback = null;
+      const triggerShutdown = () => {
+        if (triggered) return;
+        triggered = true;
+        if (fallback) {
+          clearTimeout(fallback);
+          fallback = null;
+        }
+        void shutdown("close requested");
+      };
+      res.once("finish", triggerShutdown);
+      res.once("close", triggerShutdown);
+      writeJson(res, 200, { ok: true }, { connection: "close" });
+      fallback = setTimeout(triggerShutdown, 200);
+      fallback.unref?.();
       return;
     }
     if (req.method === "POST" && url === "/cmd") {
+      if (closing) {
+        writeJson(
+          res,
+          503,
+          { ok: false, error: "session closing" },
+          { connection: "close" },
+        );
+        return;
+      }
+      activeCommands += 1;
+      clearIdleTimer();
+      const bodyPromise = readJsonBody(req);
+      bodyPromise.catch(() => undefined);
       queue = queue
         .then(async () => {
-          const body = await readJsonBody(req);
+          const body = await bodyPromise;
+          if (closing) {
+            writeJson(
+              res,
+              503,
+              { ok: false, error: "session closing" },
+              { connection: "close" },
+            );
+            return;
+          }
           const timeout =
             Number.isFinite(body.timeoutMs) && body.timeoutMs > 0
               ? body.timeoutMs
               : DEFAULT_TIMEOUT_MS;
-          const stdout = await executeCommand(page, body.args ?? [], timeout);
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, stdout }));
+          const stdout = await runCommand(page, body.args ?? [], timeout);
+          writeJson(res, 200, { ok: true, stdout });
         })
         .catch((error) => {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              ok: false,
-              error: error instanceof Error ? error.message : String(error),
-            }),
-          );
+          writeJson(res, 400, {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
+        .finally(() => {
+          activeCommands = Math.max(0, activeCommands - 1);
+          if (activeCommands === 0 && !closing) armIdleTimer();
         });
       return;
     }
-    res.writeHead(404, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: false, error: "not found" }));
+    writeJson(res, 404, { ok: false, error: "not found" });
   });
 
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
+  let port;
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
     });
+    const address = server.address();
+    port = typeof address === "object" && address ? address.port : 0;
+    await mkdir(path.dirname(stateFile), { recursive: true });
+    await writeFile(
+      tmpFile,
+      `${JSON.stringify({ pid: process.pid, port, token, started_at: new Date().toISOString() }, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    await chmod(tmpFile, 0o600);
+    await rename(tmpFile, stateFile);
+  } catch (error) {
+    await rm(tmpFile, { force: true }).catch(() => undefined);
+    if (server.listening) {
+      server.close();
+      server.closeAllConnections?.();
+    }
+    await closeBrowserHandles(
+      browser,
+      context,
+      browserProc,
+      shutdownTimeoutMs,
+      log,
+    );
+    throw error;
+  }
+
+  browser.on?.("disconnected", onBrowserDisconnected);
+  if (registerSignals) {
+    process.on("SIGTERM", onSigTerm);
+    process.on("SIGINT", onSigInt);
+  }
+  if (activeCommands === 0 && !closing) armIdleTimer();
+  if (watchdogIntervalMs > 0) {
+    watchdogTimer = setInterval(() => void checkLiveness(), watchdogIntervalMs);
+    watchdogTimer.unref?.();
+  }
+
+  return { port, token, stateFile, shutdown };
+}
+
+async function cmdServe(stateFile, options = {}) {
+  if (!stateFile) fail("serve requires --state-file <path>", 2);
+  return await startSessionServer({
+    stateFile: path.resolve(stateFile),
+    idleTtlMs: options.idleTtlMs,
+    watchdogIntervalMs: options.watchdogIntervalMs,
   });
-
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : 0;
-  const tmpFile = `${stateFile}.tmp.${process.pid}`;
-  await mkdir(path.dirname(stateFile), { recursive: true });
-  await writeFile(
-    tmpFile,
-    `${JSON.stringify({ pid: process.pid, port, token, started_at: new Date().toISOString() }, null, 2)}\n`,
-    { mode: 0o600 },
-  );
-  await chmod(tmpFile, 0o600);
-  await rename(tmpFile, stateFile);
-
-  process.on("SIGTERM", () => void shutdown());
-  process.on("SIGINT", () => void shutdown());
 }
 
 async function readSessionState(stateFile) {
-  if (!existsSync(stateFile)) {
-    return null;
-  }
+  if (!existsSync(stateFile)) return null;
   try {
     return JSON.parse(await readFile(stateFile, "utf8"));
   } catch {
@@ -770,46 +1142,67 @@ async function readSessionState(stateFile) {
   }
 }
 
-async function probeSession(state) {
-  if (!state?.port || !isPidAlive(state.pid)) {
-    return false;
-  }
+export async function probeSession(state) {
+  if (!state?.port || !isPidAlive(state.pid)) return false;
   try {
     const response = await fetch(`http://127.0.0.1:${state.port}/healthz`, {
       signal: AbortSignal.timeout(1_500),
     });
-    return response.ok;
+    if (!response.ok) return false;
+    const payload = await response.json().catch(() => null);
+    return payload?.ok === true && payload?.pid === state.pid;
   } catch {
     return false;
   }
 }
 
-async function ensureSession(stateFile, logFile) {
-  const existing = await readSessionState(stateFile);
-  if (await probeSession(existing)) {
-    return existing;
+async function removeStaleStateFile(stateFile, staleState) {
+  if (staleState && typeof staleState === "object") {
+    await removeOwnedStateFile(stateFile, staleState.pid, staleState.token);
+    return;
   }
-  await rm(stateFile, { force: true }).catch(() => undefined);
+  if (existsSync(stateFile) && (await readSessionState(stateFile)) === null) {
+    await rm(stateFile, { force: true }).catch(() => undefined);
+  }
+}
+
+export async function ensureSession(stateFile, logFile, options = {}) {
+  const existing = await readSessionState(stateFile);
+  if (await probeSession(existing)) return existing;
+  await removeStaleStateFile(stateFile, existing);
+  const raced = await readSessionState(stateFile);
+  if (await probeSession(raced)) return raced;
+
   await mkdir(path.dirname(logFile), { recursive: true });
+  const serveArgs = [SCRIPT_PATH, "serve", "--state-file", stateFile];
+  if (options.idleTtlExplicit && options.idleTtlMs !== undefined) {
+    serveArgs.push("--idle-ttl-ms", String(options.idleTtlMs));
+  }
+  if (
+    options.watchdogIntervalExplicit &&
+    options.watchdogIntervalMs !== undefined
+  ) {
+    serveArgs.push(
+      "--watchdog-interval-ms",
+      String(options.watchdogIntervalMs),
+    );
+  }
   const fd = openSync(logFile, "a", 0o600);
   let childPid;
   try {
-    const child = spawn(
-      process.execPath,
-      [fileURLToPath(import.meta.url), "serve", "--state-file", stateFile],
-      {
-        cwd: REPO_ROOT,
-        env: process.env,
-        detached: true,
-        stdio: ["ignore", fd, fd],
-      },
-    );
+    const child = spawn(process.execPath, serveArgs, {
+      cwd: REPO_ROOT,
+      env: process.env,
+      detached: true,
+      windowsHide: true,
+      stdio: ["ignore", fd, fd],
+    });
     childPid = child.pid;
     child.unref();
   } finally {
     closeSync(fd);
   }
-  const deadline = Date.now() + 25_000;
+  const deadline = Date.now() + (options.startupTimeoutMs ?? 25_000);
   while (Date.now() < deadline) {
     if (childPid && !isPidAlive(childPid)) {
       const logTail = await readFile(logFile, "utf8").catch(() => "");
@@ -818,37 +1211,77 @@ async function ensureSession(stateFile, logFile) {
       );
     }
     const candidate = await readSessionState(stateFile);
-    if (await probeSession(candidate)) {
-      return candidate;
-    }
+    if (await probeSession(candidate)) return candidate;
     await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (childPid && isPidAlive(childPid)) {
+    try {
+      process.kill(childPid, "SIGTERM");
+    } catch {
+      // ignore
+    }
   }
   throw new Error("Timed out waiting for Playwright browser daemon");
 }
 
-async function cmdExec(stateFile, logFile, passthrough) {
+export async function cmdClose(stateFile, options = {}) {
   if (!stateFile) {
-    fail("exec requires --state-file <path>", 2);
+    throw new Error("close requires --state-file <path>");
   }
+  const resolvedStateFile = path.resolve(stateFile);
+  const existing = await readSessionState(resolvedStateFile);
+  if (!existing) {
+    await removeStaleStateFile(resolvedStateFile, null);
+    return;
+  }
+  const requestTimeoutMs = options.requestTimeoutMs ?? 3_000;
+  const exitWaitTimeoutMs = options.exitWaitTimeoutMs ?? 3_000;
+  if (await probeSession(existing)) {
+    await fetch(`http://127.0.0.1:${existing.port}/close`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${existing.token}` },
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    }).catch(() => undefined);
+
+    if (existing.pid !== process.pid) {
+      const deadline = Date.now() + exitWaitTimeoutMs;
+      let signaledTerm = false;
+      while (Date.now() < deadline && isPidAlive(existing.pid)) {
+        if (
+          !signaledTerm &&
+          Date.now() >= deadline - Math.floor(exitWaitTimeoutMs / 3)
+        ) {
+          signaledTerm = true;
+          try {
+            process.kill(existing.pid, "SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+  }
+  await removeOwnedStateFile(resolvedStateFile, existing.pid, existing.token);
+}
+
+async function cmdExec(stateFile, logFile, passthrough, options = {}) {
+  if (!stateFile) fail("exec requires --state-file <path>", 2);
+  const resolvedStateFile = path.resolve(stateFile);
   if (passthrough.length === 0) {
     fail("exec requires browser arguments after --", 2);
   }
   if (passthrough[0] === "close") {
-    const existing = await readSessionState(stateFile);
-    if (existing && (await probeSession(existing))) {
-      await fetch(`http://127.0.0.1:${existing.port}/close`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${existing.token}` },
-        signal: AbortSignal.timeout(5_000),
-      }).catch(() => undefined);
-    }
-    await rm(stateFile, { force: true }).catch(() => undefined);
+    await cmdClose(resolvedStateFile);
     return;
   }
-
+  const resolvedLogFile = logFile
+    ? path.resolve(logFile)
+    : path.join(path.dirname(resolvedStateFile), "logs/browser.log");
   const session = await ensureSession(
-    stateFile,
-    logFile ?? path.join(path.dirname(stateFile), "logs/browser.log"),
+    resolvedStateFile,
+    resolvedLogFile,
+    options,
   );
   const timeoutMs = DEFAULT_TIMEOUT_MS;
   const response = await fetch(`http://127.0.0.1:${session.port}/cmd`, {
@@ -871,49 +1304,109 @@ async function cmdExec(stateFile, logFile, passthrough) {
   }
 }
 
-async function main() {
-  const [command, ...rest] = process.argv.slice(2);
+export function parseCliArgs(argv, env = process.env) {
+  const [command, ...rest] = argv;
   if (
     !command ||
     command === "--help" ||
     command === "-h" ||
     command === "help"
   ) {
-    process.stdout.write(
-      "Usage: playwright-browser-session.mjs (serve|exec) --state-file <path> [--log-file <path>] [-- <args...>]\n",
-    );
-    return;
+    return { help: true };
   }
   const dashIndex = rest.indexOf("--");
   const head = dashIndex === -1 ? rest : rest.slice(0, dashIndex);
   const passthrough = dashIndex === -1 ? [] : rest.slice(dashIndex + 1);
-  let stateFile;
-  let logFile;
+  const flags = {
+    "--state-file": undefined,
+    "--log-file": undefined,
+    "--idle-ttl-ms": undefined,
+    "--watchdog-interval-ms": undefined,
+  };
   for (let i = 0; i < head.length; i += 1) {
-    if (head[i] === "--state-file") {
-      stateFile = head[i + 1];
+    const arg = head[i];
+    if (arg === "--help" || arg === "-h") return { help: true };
+    if (Object.hasOwn(flags, arg)) {
+      flags[arg] = head[i + 1];
       i += 1;
-    } else if (head[i] === "--log-file") {
-      logFile = head[i + 1];
-      i += 1;
-    } else if (head[i] === "--help" || head[i] === "-h") {
-      process.stdout.write(
-        "Usage: playwright-browser-session.mjs (serve|exec) --state-file <path> [--log-file <path>] [-- <args...>]\n",
-      );
-      return;
+      continue;
+    }
+    const eq = arg.indexOf("=");
+    if (eq > 0) {
+      const key = arg.slice(0, eq);
+      if (Object.hasOwn(flags, key)) flags[key] = arg.slice(eq + 1);
     }
   }
-  if (command === "serve") {
-    await cmdServe(stateFile);
-    return;
-  }
-  if (command === "exec") {
-    await cmdExec(stateFile, logFile, passthrough);
-    return;
-  }
-  fail(`Unknown command: ${String(command)}`, 2);
+  const idleTtlRaw = flags["--idle-ttl-ms"];
+  const watchdogRaw = flags["--watchdog-interval-ms"];
+  return {
+    help: false,
+    command,
+    stateFile: flags["--state-file"],
+    logFile: flags["--log-file"],
+    passthrough,
+    idleTtlMs: parseDurationMs(
+      idleTtlRaw !== undefined
+        ? idleTtlRaw
+        : env.PLAYWRIGHT_SESSION_IDLE_TTL_MS,
+      DEFAULT_IDLE_TTL_MS,
+      { allowZero: true, minMs: 1 },
+    ),
+    watchdogIntervalMs: parseDurationMs(
+      watchdogRaw !== undefined
+        ? watchdogRaw
+        : env.PLAYWRIGHT_SESSION_WATCHDOG_INTERVAL_MS,
+      DEFAULT_WATCHDOG_INTERVAL_MS,
+      { allowZero: true, minMs: 10 },
+    ),
+    idleTtlExplicit: idleTtlRaw !== undefined,
+    watchdogIntervalExplicit: watchdogRaw !== undefined,
+  };
 }
 
-void main().catch((error) => {
-  fail(error instanceof Error ? error.stack || error.message : String(error));
-});
+async function main() {
+  const parsed = parseCliArgs(process.argv.slice(2), process.env);
+  if (parsed.help) {
+    process.stdout.write(USAGE);
+    return;
+  }
+  if (parsed.command === "serve") {
+    await cmdServe(parsed.stateFile, {
+      idleTtlMs: parsed.idleTtlMs,
+      watchdogIntervalMs: parsed.watchdogIntervalMs,
+    });
+    return;
+  }
+  if (parsed.command === "exec") {
+    await cmdExec(parsed.stateFile, parsed.logFile, parsed.passthrough, {
+      idleTtlMs: parsed.idleTtlMs,
+      idleTtlExplicit: parsed.idleTtlExplicit,
+      watchdogIntervalMs: parsed.watchdogIntervalMs,
+      watchdogIntervalExplicit: parsed.watchdogIntervalExplicit,
+    });
+    return;
+  }
+  if (parsed.command === "close") {
+    if (!parsed.stateFile) fail("close requires --state-file <path>", 2);
+    await cmdClose(parsed.stateFile);
+    return;
+  }
+  fail(`Unknown command: ${String(parsed.command)}`, 2);
+}
+
+function isMainModule() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return realpathSync(SCRIPT_PATH) === realpathSync(process.argv[1]);
+  } catch {
+    return SCRIPT_PATH === path.resolve(process.argv[1]);
+  }
+}
+
+if (isMainModule()) {
+  void main().catch((error) => {
+    fail(error instanceof Error ? error.stack || error.message : String(error));
+  });
+}

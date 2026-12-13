@@ -16,6 +16,7 @@ import {
   Cancel01Icon,
   Clock01Icon,
   Delete02Icon,
+  Download01Icon,
   Folder01Icon,
   Link01Icon,
   Moon02Icon,
@@ -91,6 +92,12 @@ import {
   type RoomSnoozeChoice,
 } from "./room-snooze";
 import type { RoomSidebarCustomSection } from "./sidebar-organization/sidebar-organization-storage";
+
+const SingleAgentExportDialog = lazy(async () => ({
+  default: (
+    await import("@/features/agents/package/agent-package-export-dialog")
+  ).SingleAgentExportDialog,
+}));
 
 export interface RoomOrganizationMenuActions {
   canMoveDown: boolean;
@@ -883,6 +890,7 @@ export function AgentRowMenu({
   const { client } = useTeamHubRuntime();
   const t = useT();
   const [deleting, setDeleting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const { data: identity } = useQuery(teamHubIdentityQueryOptions(client));
   const { data: agents } = useQuery({
     ...tenantAgentsQueryOptions(client, tenantId),
@@ -894,6 +902,9 @@ export function AgentRowMenu({
   const agentItems = Array.isArray(agents?.items) ? agents.items : [];
   const registration = agentItems.find((agent) => agent.actor?.id === agentId);
   const canDelete = canDeleteTenantAgent(registration, currentActorId);
+  const canExport =
+    currentActorId !== undefined &&
+    registration?.created_by?.id === currentActorId;
   const canRename =
     Boolean(onStartRename) &&
     currentActorId !== undefined &&
@@ -964,6 +975,16 @@ export function AgentRowMenu({
             label: t(roomSurfaceMessages.copyRoomLink),
             onSelect: link.copy,
           },
+          ...(canExport
+            ? [
+                {
+                  icon: <Icon icon={Download01Icon} size={14} />,
+                  label: t(roomListMessages.exportAgent),
+                  onSelect: () => setExporting(true),
+                  voiceRisk: "never" as const,
+                },
+              ]
+            : []),
           ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
           ...roomOrganizationItems(organization, t, true),
           ...(onArchive
@@ -1015,6 +1036,19 @@ export function AgentRowMenu({
                 fallbackRoomId={anotherMeRoomId}
                 name={name}
                 onClose={() => setDeleting(false)}
+                tenantId={tenantId}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : null}
+      {exporting && agentId && registration
+        ? createPortal(
+            <Suspense fallback={null}>
+              <SingleAgentExportDialog
+                agentId={agentId}
+                agentName={name}
+                onClose={() => setExporting(false)}
                 tenantId={tenantId}
               />
             </Suspense>,

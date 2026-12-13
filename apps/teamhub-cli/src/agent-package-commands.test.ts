@@ -279,4 +279,249 @@ describe("teamhub agent package export & import commands", () => {
     );
     expect(imported.stdout).toContain("schedules=1 (disabled)");
   });
+
+  it("exports an encrypted full-machine bundle with workspace modules and redaction via --passphrase-file", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "cli-pkg-bundle-"));
+    tempDirs.push(cwd);
+    const secretPassphrase = "my-strong-migration-passphrase";
+    await writeFile(
+      path.join(cwd, "backup.pass"),
+      `${secretPassphrase}\nextra-ignored-line\n`,
+    );
+    const encBytes = Uint8Array.from([
+      0x4c, 0x47, 0x52, 0x45, 0x4e, 0x43, 0x30, 0x31, 0x01, 0x02,
+    ]);
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const req = new Request(url, init);
+      const sent = (await req.json()) as Record<string, unknown>;
+      expect(sent.bundle).toBe(true);
+      expect(sent.redact_secrets).toBe(true);
+      expect(sent.include_personal_profile).toBe(true);
+      expect(sent.include_my_rules).toBe(true);
+      expect(sent.include_account_settings).toBe(true);
+      expect(sent.include_look_around).toBe(false);
+      expect(sent.passphrase).toBe(secretPassphrase);
+      return new Response(encBytes, {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-disposition":
+            'attachment; filename="linger-migration.linger-backup.enc"',
+          "x-linger-package-sha256": "deadbeef",
+          "x-linger-package-encrypted": "true",
+          "x-linger-package-redactions-count": "2",
+        },
+      });
+    });
+
+    // Rejects --include-profile without --bundle.
+    const invalid = await runWithMock(
+      [
+        "agent",
+        "package",
+        "export",
+        "--output",
+        "bad.zip",
+        "--include-profile",
+      ],
+      fetchMock,
+      cwd,
+    );
+    expect(invalid.code).not.toBe(0);
+    expect(invalid.stderr).toContain("--bundle");
+
+    const res = await runWithMock(
+      [
+        "agent",
+        "package",
+        "export",
+        "--output",
+        "migration.linger-backup.enc",
+        "--bundle",
+        "--redact-secrets",
+        "--passphrase-file",
+        "backup.pass",
+        "--include-profile",
+        "--include-rules",
+        "--include-settings",
+        "--no-look-around",
+      ],
+      fetchMock,
+      cwd,
+    );
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("encrypted (Argon2id + AES-256-GCM)");
+    expect(res.stdout).toContain("Auto-redacted secrets: 2 location(s)");
+    // Passphrase must never leak to stdout or stderr.
+    expect(res.stdout).not.toContain(secretPassphrase);
+    expect(res.stderr).not.toContain(secretPassphrase);
+  });
+
+  it("imports a v2.0 bundle with --computer-id, --workspace-grant-id, --conflict, selective workspace flags, and --passphrase-file", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "cli-pkg-imp-v2-"));
+    tempDirs.push(cwd);
+    const encBytes = Uint8Array.from([
+      0x4c, 0x47, 0x52, 0x45, 0x4e, 0x43, 0x30, 0x31, 0xaa, 0xbb,
+    ]);
+    await writeFile(path.join(cwd, "bundle.linger-backup.enc"), encBytes);
+    await writeFile(path.join(cwd, "pass.txt"), "correct-passphrase-123\n");
+
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const req = new Request(url, init);
+      const sent = (await req.json()) as Record<string, unknown>;
+      expect(sent.computer_id).toBe("comp_mac_studio");
+      expect(sent.workspace_grant_id).toBe("grant_ws_1");
+      expect(sent.conflict_policy).toBe("overwrite");
+      expect(sent.workspace_merge_policy).toBe("replace");
+      expect(sent.passphrase).toBe("correct-passphrase-123");
+      expect(sent.import_personal_profile).toBe(true);
+      expect(sent.import_my_rules).toBe(false);
+      expect(sent.import_account_settings).toBe(true);
+      expect(sent.import_skills).toBe(false);
+      expect(sent.import_schedules).toBe(false);
+      expect(sent.import_look_around).toBe(false);
+
+      return Response.json(
+        {
+          dry_run: false,
+          blocked: false,
+          encrypted: true,
+          package_kind: "linger-agent-bundle",
+          schema_version: "2.0",
+          manifest: {
+            schema_version: "2.0",
+            package_kind: "linger-agent-bundle",
+            name: "Another Me",
+            description: "Personal twin",
+            has_memory: true,
+            memory_files: [],
+            skills: [],
+            schedules_count: 0,
+            mcp_servers_count: 1,
+          },
+          plan: {
+            comes: [],
+            stripped: [],
+            warnings: [],
+            required_connectors: ["github"],
+          },
+          findings: [],
+          agents: [
+            {
+              slug: "another-me",
+              agent_type: "anotherme",
+              conflict_detected: true,
+              effective_conflict_policy: "merge_into_another_me",
+              runtime_resolution: {
+                status: "resolved",
+                match_kind: "cross_harness_fallback",
+                runtime_type: "codex",
+                model: "gpt-5.4",
+              },
+              manifest: {
+                schema_version: "2.0",
+                package_kind: "linger-agent",
+                name: "Another Me",
+                description: "Personal twin",
+                has_memory: true,
+                memory_files: [],
+                skills: [],
+                schedules_count: 0,
+                mcp_servers_count: 1,
+              },
+              plan: {
+                comes: [],
+                stripped: [],
+                warnings: [],
+                required_connectors: ["github"],
+              },
+              imported_agent: {
+                actor_id: "actor_am_1",
+                name: "Another Me",
+                description: "Personal twin",
+                agent_type: "anotherme",
+                action: "merged",
+                direct_room_id: "room_am_1",
+                memory_imported: true,
+                skills_imported: 0,
+                schedules_imported: 0,
+                mcp_servers_imported: 1,
+              },
+            },
+          ],
+          workspace_import: {
+            personal_profile_action: "replaced",
+            voice_settings_action: "replaced",
+            shared_mcps_imported: 0,
+          },
+          post_import_checklist: [
+            {
+              category: "mcp_stdio_review",
+              severity: "action_required",
+              agent_slug: "another-me",
+              agent_name: "Another Me",
+              title: 'Review & enable stdio MCP "local-git"',
+              detail: "Supply GITHUB_TOKEN before enabling.",
+            },
+          ],
+        },
+        { status: 201 },
+      );
+    });
+
+    const invalidConflict = await runWithMock(
+      [
+        "agent",
+        "package",
+        "import",
+        "--file",
+        "bundle.linger-backup.enc",
+        "--conflict",
+        "bogus",
+      ],
+      fetchMock,
+      cwd,
+    );
+    expect(invalidConflict.code).not.toBe(0);
+    expect(invalidConflict.stderr).toContain("--conflict");
+
+    const res = await runWithMock(
+      [
+        "agent",
+        "package",
+        "import",
+        "--file",
+        "bundle.linger-backup.enc",
+        "--computer-id",
+        "comp_mac_studio",
+        "--workspace-grant-id",
+        "grant_ws_1",
+        "--conflict",
+        "overwrite",
+        "--workspace-merge",
+        "replace",
+        "--passphrase-file",
+        "pass.txt",
+        "--include-profile",
+        "--include-settings",
+        "--no-skills",
+        "--no-schedules",
+        "--no-look-around",
+      ],
+      fetchMock,
+      cwd,
+    );
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain(
+      "Imported migration bundle: 1 Agent(s) (schema 2.0, encrypted)",
+    );
+    expect(res.stdout).toContain("action=merged room=room_am_1");
+    expect(res.stdout).toContain(
+      "Workspace restore: personal_profile=replaced, voice_settings=replaced",
+    );
+    expect(res.stdout).toContain("Post-import checklist:");
+    expect(res.stdout).toContain('Review & enable stdio MCP "local-git"');
+    expect(res.stdout).not.toContain("correct-passphrase-123");
+  });
 });

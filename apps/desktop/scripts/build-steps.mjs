@@ -9,6 +9,7 @@ import path from "node:path";
 
 import { buildChangelogFeed } from "../../../scripts/ci/changelog.mjs";
 import { buildTeamhubLauncher } from "./build-daemon.mjs";
+import { resolvePackageProfile } from "./build-native-runtime.mjs";
 import { hostedDiagnosticsUploadUrl } from "./diagnostics-upload-url.mjs";
 import { stageBundledLocalmodelsKit } from "./stage-bundled-localmodels-kit.mjs";
 
@@ -215,8 +216,13 @@ export async function buildInstallerBundle({
   if (!Array.isArray(voiceTools))
     throw new Error(`${distribution}: voiceTools must be a list`);
 
+  const packageProfile = resolvePackageProfile(
+    env.LINGER_PACKAGE_PROFILE,
+    "offline-full",
+  );
+  const bundledVoiceTools = packageProfile === "slim" ? [] : voiceTools;
   const missingNative = [];
-  for (const source of [...value.nativeSources, ...voiceTools]) {
+  for (const source of [...value.nativeSources, ...bundledVoiceTools]) {
     if (source.file === undefined) continue;
     if (
       typeof source.file !== "string" ||
@@ -264,9 +270,11 @@ export async function buildInstallerBundle({
   const resolvedDistribution = {
     platform: value.platform,
     arch: value.arch,
+    packageProfile,
     localmodelsTool: value.localmodelsTool,
     nativeSources: value.nativeSources,
-    voiceTools,
+    voiceTools: bundledVoiceTools,
+    ...(value.optionalPacks ? { optionalPacks: value.optionalPacks } : {}),
   };
   await writeFile(
     path.join(targetDir, "distribution.json"),

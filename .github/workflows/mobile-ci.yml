@@ -118,6 +118,7 @@ jobs:
       - name: Verify Mobile Hybrid v2 corebridge isolation, full Go race suite & asset parity
         run: |
           bash -n mobile/scripts/build-android-core.sh
+          bash -n mobile/scripts/build-android-voice-pack.sh
           bash -n mobile/scripts/check-hybrid-v2.sh
           bash mobile/scripts/check-hybrid-v2.sh --all-go
       - name: Populate full mobile Go module cache and prune stale build entries
@@ -239,18 +240,43 @@ jobs:
             -Dorg.gradle.internal.repository.max.retries=5 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
-      - name: Verify debug & release APKs (native libs, 16 KB zipalign, signature)
+          # Package and verify the companion signed Voice Pack Split APK for the slim release APK.
+          bash ../scripts/build-android-voice-pack.sh \
+            --variant release \
+            --abi arm64-v8a \
+            --gradle-init-script "$init_script"
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug-slim.apk
+          # Verify the full offline bundle toggle (-Plinger.bundleVoiceNativeLibs=true) still packages
+          # all 3 LiveKit WebRTC native libraries cleanly.
+          ./gradlew --no-daemon --max-workers=1 --init-script "$init_script" \
+            -Dorg.gradle.internal.repository.max.retries=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            -Plinger.bundleVoiceNativeLibs=true \
+            :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug-full.apk
+          mv app/build/outputs/apk/debug/app-debug-slim.apk app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify slim & full APKs + Voice Pack Split APK (native libs, 16 KB zipalign, signature)
         run: |
           set -euo pipefail
           for apk in \
             mobile/android/app/build/outputs/apk/debug/app-debug.apk \
             mobile/android/app/build/outputs/apk/release/app-release.apk; do
             ls -lh "$apk"
-            bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a
+            bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a --expect-voice-excluded
             "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
             echo "OK: zipalign -c -P 16 4 passed ($apk)"
             "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
           done
+          full_debug_apk="mobile/android/app/build/outputs/apk/debug/app-debug-full.apk"
+          ls -lh "$full_debug_apk"
+          bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$full_debug_apk" arm64-v8a --expect-voice-bundled
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$full_debug_apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$full_debug_apk"
+          vp_apk="$(ls mobile/android/app/build/outputs/voice-pack/release/lingerx-android-voice-pack-arm64-v8a-*.apk)"
+          ls -lh "$vp_apk"
+          bash mobile/scripts/check-hybrid-v2.sh --verify-voice-pack "$vp_apk" arm64-v8a
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$vp_apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$vp_apk"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && steps.mobile-hybrid-gradle-cache.outputs.cache-hit != 'true'
         with:

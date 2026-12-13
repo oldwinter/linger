@@ -4,6 +4,7 @@ import {
   AiChipIcon,
   BeakerIcon,
   BubbleChatIcon,
+  DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
   KeyboardIcon,
@@ -63,6 +64,7 @@ function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
 
 const ROUTES_WITH_OWN_MAIN = new Set([
   "general",
+  "data",
   "computers",
   "phones",
   "channels",
@@ -222,6 +224,11 @@ export function SettingsLayout() {
               icon={<Icon icon={KeyboardIcon} size={14} />}
               label={t(settingsMessages.shortcuts)}
               to="shortcuts"
+            />
+            <SettingsLink
+              icon={<Icon icon={DatabaseSync01Icon} size={14} />}
+              label={t(settingsMessages.dataMigration)}
+              to="data"
             />
           </div>
 

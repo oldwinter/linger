@@ -56,7 +56,15 @@ func RuntimeSkillUploadCaller() skillUploadCaller {
 	}
 }
 
-func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUploadCaller, tenantID, agentID, key string, pkg skill.Package, files []storedSkillPackageFile) (idempotency.Result, bool, error) {
+// SkillPackageUploadOptions customizes config_schema and initial binding state
+// when publishing a newly created Skill package (for example during Agent package import).
+type SkillPackageUploadOptions struct {
+	ConfigSchema   json.RawMessage
+	InitialEnabled *bool
+	InitialConfig  map[string]any
+}
+
+func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUploadCaller, tenantID, agentID, key string, pkg skill.Package, files []storedSkillPackageFile, opts SkillPackageUploadOptions) (idempotency.Result, bool, error) {
 	requestHash := idempotency.HashRequest(map[string]any{"package_sha256": hex.EncodeToString(pkg.SHA256[:])})
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -140,7 +148,7 @@ func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUpl
 			Package:                pkg,
 		}, files)
 	} else {
-		record, err = s.publishNewAgentSkillPackageInTx(ctx, tx, q, authority, registration, tenantID, actorID, revision, pkg, files)
+		record, err = s.publishNewAgentSkillPackageInTx(ctx, tx, q, authority, registration, tenantID, actorID, revision, pkg, files, opts)
 	}
 	if err != nil {
 		return idempotency.Result{}, false, err
@@ -158,7 +166,7 @@ func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUpl
 	return idempotency.Result{Status: http.StatusCreated, Body: body}, true, nil
 }
 
-func (s *Service) publishNewAgentSkillPackageInTx(ctx context.Context, tx pgx.Tx, q *store.Queries, authority store.AuthorizeAgentSkillBindingWriteRow, registration store.GetSkillAgentForShareRow, tenantID, agentID string, expectedRevision int64, pkg skill.Package, files []storedSkillPackageFile) (store.AgentSkillBinding, error) {
+func (s *Service) publishNewAgentSkillPackageInTx(ctx context.Context, tx pgx.Tx, q *store.Queries, authority store.AuthorizeAgentSkillBindingWriteRow, registration store.GetSkillAgentForShareRow, tenantID, agentID string, expectedRevision int64, pkg skill.Package, files []storedSkillPackageFile, opts SkillPackageUploadOptions) (store.AgentSkillBinding, error) {
 	revision, err := NextAgentSkillBindingVersion(ctx, q, agentID, expectedRevision)
 	if err != nil {
 		return store.AgentSkillBinding{}, err
@@ -168,14 +176,29 @@ func (s *Service) publishNewAgentSkillPackageInTx(ctx context.Context, tx pgx.Tx
 	if err := createOwnedTenantSkillInTx(ctx, q, tenantID, skillID, pkg.Name, authority.CallerActorID); err != nil {
 		return store.AgentSkillBinding{}, err
 	}
+	configSchema := bytes.Clone(emptySkillConfigSchema)
+	if len(opts.ConfigSchema) > 0 {
+		if _, err := skill.ValidateManifest(opts.ConfigSchema); err != nil {
+			return store.AgentSkillBinding{}, ErrSkillInvalid
+		}
+		configSchema = bytes.Clone(opts.ConfigSchema)
+	}
 	if err := insertSkillPackageInTx(ctx, q, authority.CallerActorID, skillPackageRegistration{
 		SkillID: skillID, ManifestVersion: version, Description: pkg.Description,
-		ConfigSchema: bytes.Clone(emptySkillConfigSchema), Package: pkg,
+		ConfigSchema: configSchema, Package: pkg,
 	}, files); err != nil {
 		return store.AgentSkillBinding{}, err
 	}
+	enabled := true
+	if opts.InitialEnabled != nil {
+		enabled = *opts.InitialEnabled
+	}
+	initialConfig := map[string]any{}
+	if opts.InitialConfig != nil {
+		initialConfig = opts.InitialConfig
+	}
 	return writeAgentSkillBindingInTx(ctx, tx, q, tenantID, agentID, skillID, authority.CallerActorID, registration.AgentType, revision, httpapi.AgentSkillBindingPutRequest{
-		ExpectedBindingVersion: expectedRevision, ManifestVersion: version, Enabled: true, Config: map[string]any{},
+		ExpectedBindingVersion: expectedRevision, ManifestVersion: version, Enabled: enabled, Config: initialConfig,
 	})
 }
 
@@ -243,11 +266,17 @@ func (s *Service) AuthorizeSkillPackageUpload(ctx context.Context, accountID, te
 // to the Agent, and deletes the staged objects unless the transaction may
 // reference them.
 func (s *Service) UploadSkillPackage(ctx context.Context, caller skillUploadCaller, tenantID, agentID, key string, pkg skill.Package) (idempotency.Result, error) {
+	return s.UploadSkillPackageWithOptions(ctx, caller, tenantID, agentID, key, pkg, SkillPackageUploadOptions{})
+}
+
+// UploadSkillPackageWithOptions stages a parsed Skill package with optional
+// validated config_schema and initial binding state in one atomic transaction.
+func (s *Service) UploadSkillPackageWithOptions(ctx context.Context, caller skillUploadCaller, tenantID, agentID, key string, pkg skill.Package, opts SkillPackageUploadOptions) (idempotency.Result, error) {
 	objects, err := s.storeSkillPackageFiles(ctx, pkg)
 	if err != nil {
 		return idempotency.Result{}, internal("stage uploaded Skill files", err)
 	}
-	result, referenced, err := s.uploadAgentSkillPackageTx(ctx, caller, tenantID, agentID, key, pkg, objects)
+	result, referenced, err := s.uploadAgentSkillPackageTx(ctx, caller, tenantID, agentID, key, pkg, objects, opts)
 	if !keepSkillPackageObjects(referenced, err) {
 		s.deleteSkillPackageObjects(ctx, objects)
 	}

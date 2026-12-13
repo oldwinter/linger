@@ -57,5 +57,51 @@
       "livekitVersion": "1.13.6",
       "ffmpegVersion": "8.1.2"
     }
-  ]
+  ],
+  "optionalPacks": {
+    "defaultProfile": "slim",
+    "profiles": {
+      "slim": {
+        "bundleOptionalPacks": false
+      },
+      "offline-full": {
+        "bundleOptionalPacks": true
+      }
+    },
+    "packs": [
+      {
+        "id": "voice",
+        "label": "Voice Calls & Meeting Recorder",
+        "mode": "expert",
+        "required": false,
+        "defaultSelected": false,
+        "target": "win32-x64",
+        "format": "tar.zst",
+        "extractTo": "extensions/voice",
+        "bundledInOfflineFull": true
+      },
+      {
+        "id": "computer-use",
+        "label": "Computer-Use & Browser Agent",
+        "mode": "expert",
+        "required": false,
+        "defaultSelected": false,
+        "target": "win32-x64",
+        "format": "tar.zst",
+        "extractTo": "extensions/computer-use",
+        "bundledInOfflineFull": true
+      },
+      {
+        "id": "windows-shell",
+        "label": "Windows Expert Shell Pack",
+        "mode": "expert",
+        "required": false,
+        "defaultSelected": false,
+        "target": "win32-x64",
+        "format": "tar.zst",
+        "extractTo": "extensions/windows-shell",
+        "bundledInOfflineFull": true
+      }
+    ]
+  }
 }

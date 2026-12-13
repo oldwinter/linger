@@ -44,7 +44,12 @@ DESKTOP = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.dirname(HERE))
 from archive import sha256  # noqa: E402
 import computer_tools  # noqa: E402
-from native_bundle import check_runtime, check_seed_manifest, check_teamhub  # noqa: E402
+from native_bundle import (  # noqa: E402
+    check_runtime,
+    check_seed_manifest,
+    check_teamhub,
+    flatten_staged_native,
+)
 DAEMON = os.path.join(DESKTOP, "dist", "computer", "win32-x64", "linger-computer-daemon.exe")
 TEAMHUB_LAUNCHER = os.path.join(DESKTOP, "dist", "teamhub-cli", "teamhub.exe")
 ELECTRON_ARCHIVE_APP = "LingerX/resources/app/"
@@ -385,6 +390,7 @@ def stage_app(version, electron_version, workdir, cache):
     app_dir = os.path.join(resources, "app")
     shutil.copytree(dist, os.path.join(app_dir, "dist"),
                     ignore=shutil.ignore_patterns("*.map", "computer", "computer-tools"))
+    flatten_staged_native(os.path.join(app_dir, "dist", "installer"), "win32-x64")
     with open(os.path.join(app_dir, "package.json"), "w") as out:
         json.dump({"name": "lingerx-desktop", "productName": "LingerX", "version": version,
                    "type": "module", "main": ELECTRON_MAIN}, out, indent=2)

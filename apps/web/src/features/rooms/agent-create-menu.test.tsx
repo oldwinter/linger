@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AgentCreateMenu } from "./agent-create-menu";
 
 describe("AgentCreateMenu", () => {
-  it("offers Agent and Room creation", async () => {
+  it("offers only Create Agent and Create Room without package import clutter", async () => {
     renderMenu({});
 
     fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
@@ -16,6 +16,9 @@ describe("AgentCreateMenu", () => {
       "Create Agent",
       "Create Room",
     ]);
+    expect(
+      items.some((item) => item.textContent?.includes(".linger-agent.zip")),
+    ).toBe(false);
   });
 
   it("creates an Agent on this Computer without a placement choice", async () => {
@@ -29,30 +32,6 @@ describe("AgentCreateMenu", () => {
 
     expect(onCreateAgent).toHaveBeenCalledOnce();
     expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("places Import Package (.linger-agent.zip) right next to Create Agent when provided", async () => {
-    const onCreateAgent = vi.fn();
-    const onImportAgentPackage = vi.fn();
-    renderMenu({ onCreateAgent, onImportAgentPackage });
-
-    fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
-
-    const items = await screen.findAllByRole("menuitem");
-    expect(items.map((item) => item.textContent)).toEqual([
-      "Create Agent",
-      "Import Package (.linger-agent.zip)",
-      "Create Room",
-    ]);
-
-    fireEvent.click(
-      screen.getByRole("menuitem", {
-        name: "Import Package (.linger-agent.zip)",
-      }),
-    );
-
-    expect(onImportAgentPackage).toHaveBeenCalledOnce();
-    expect(onCreateAgent).not.toHaveBeenCalled();
   });
 });
 

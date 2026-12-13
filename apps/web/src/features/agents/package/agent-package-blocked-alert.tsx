@@ -1,5 +1,6 @@
-import { Alert02Icon } from "@hugeicons/core-free-icons";
+import { Alert02Icon, Shield01Icon } from "@hugeicons/core-free-icons";
 
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
@@ -8,53 +9,91 @@ import { agentPackageMessages as m } from "./agent-package.messages";
 
 export function AgentPackageBlockedAlert({
   mode,
+  onRedactAndExport,
+  redacting = false,
   response,
 }: {
   mode: "export" | "import";
+  onRedactAndExport?: () => void;
+  redacting?: boolean;
   response: AgentPackageBlockedResponse;
 }) {
   const t = useT();
   return (
     <div
-      className="space-y-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs"
+      className="space-y-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3.5 text-xs"
       data-testid="agent-package-blocked-alert"
       role="alert"
     >
-      <div className="flex items-start gap-2">
+      <div className="flex items-start gap-2.5">
         <Icon
           className="mt-0.5 shrink-0 text-(--app-status-danger-text)"
           icon={Alert02Icon}
           size={15}
         />
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <p className="font-semibold text-(--app-status-danger-text)">
             {t(mode === "export" ? m.blockedExportTitle : m.blockedImportTitle)}
           </p>
-          <p className="mt-0.5 text-app-body">{t(m.blockedDescription)}</p>
+          <p className="mt-0.5 leading-relaxed text-app-body">
+            {t(m.blockedDescription)}
+          </p>
         </div>
       </div>
 
       {response.findings.length > 0 ? (
-        <ul className="space-y-1 pl-5">
+        <ul className="space-y-2">
           {response.findings.map((finding, idx) => (
             <li
-              className="min-w-0 list-disc break-all font-mono text-[11px] tabular-nums text-app-ink"
+              className="space-y-1.5 rounded-lg border border-(--app-status-danger-border)/70 bg-background/80 p-2.5"
               key={`${finding.file}-${finding.line}-${finding.column}-${finding.rule}-${idx}`}
             >
-              <span>
-                {t(m.findingLocation, {
-                  file: finding.file,
-                  line: finding.line,
-                  column: finding.column,
-                  rule: finding.rule,
-                })}
-              </span>
-              <span className="ml-1.5 inline-block rounded border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-[10px] font-medium uppercase text-(--app-status-danger-text)">
-                {finding.severity}
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 break-all font-mono text-[11px] tabular-nums text-foreground">
+                  {t(m.findingLocation, {
+                    file: finding.file,
+                    line: finding.line,
+                    column: finding.column,
+                    rule: finding.rule,
+                  })}
+                </span>
+                <span className="inline-block shrink-0 rounded border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-[10px] font-medium uppercase text-(--app-status-danger-text)">
+                  {finding.severity}
+                </span>
+              </div>
+              {finding.redacted_snippet ? (
+                <pre
+                  className="overflow-x-auto rounded-md border border-border/70 bg-muted/45 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-foreground"
+                  data-testid="agent-package-redacted-snippet"
+                >
+                  {finding.redacted_snippet}
+                </pre>
+              ) : null}
             </li>
           ))}
         </ul>
+      ) : null}
+
+      {mode === "export" && onRedactAndExport ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-(--app-status-danger-border)/50 pt-2.5">
+          <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-app-body">
+            {t(m.autoRedactHint)}
+          </p>
+          <Button
+            className="shrink-0"
+            data-testid="agent-package-auto-redact-button"
+            data-voice-risk="never"
+            disabled={redacting}
+            loading={redacting}
+            onClick={onRedactAndExport}
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            <Icon icon={Shield01Icon} size={13} />
+            {t(redacting ? m.autoRedactingAction : m.autoRedactAction)}
+          </Button>
+        </div>
       ) : null}
     </div>
   );

@@ -63,15 +63,79 @@ export async function sha256File(filePath) {
   return hash.digest("hex");
 }
 
+export const SOLID_ZSTD_COMPRESSION_LEVEL = 19;
+export const SOLID_ZSTD_WINDOW_LOG = 27;
+
+/**
+ * Returns ordered Node zlib zstd parameter profiles: solid `-19 --long=27`
+ * with long-distance matching first, followed by graceful memory/capability
+ * fallbacks for constrained environments.
+ */
+export function buildZstdCompressParams({
+  level = SOLID_ZSTD_COMPRESSION_LEVEL,
+  windowLog = SOLID_ZSTD_WINDOW_LOG,
+  workers = Math.min(availableParallelism(), 4),
+} = {}) {
+  const nbWorkers = Math.max(1, workers);
+  const profiles = [];
+  if (
+    windowLog > 0 &&
+    zlib.constants.ZSTD_c_windowLog !== undefined &&
+    zlib.constants.ZSTD_c_enableLongDistanceMatching !== undefined
+  ) {
+    profiles.push({
+      [zlib.constants.ZSTD_c_compressionLevel]: level,
+      [zlib.constants.ZSTD_c_windowLog]: windowLog,
+      [zlib.constants.ZSTD_c_enableLongDistanceMatching]: 1,
+      [zlib.constants.ZSTD_c_nbWorkers]: nbWorkers,
+    });
+  }
+  profiles.push({
+    [zlib.constants.ZSTD_c_compressionLevel]: level,
+    [zlib.constants.ZSTD_c_nbWorkers]: nbWorkers,
+  });
+  if (level > 12) {
+    profiles.push({
+      [zlib.constants.ZSTD_c_compressionLevel]: 12,
+      ...(zlib.constants.ZSTD_c_windowLog !== undefined
+        ? { [zlib.constants.ZSTD_c_windowLog]: 24 }
+        : {}),
+      [zlib.constants.ZSTD_c_nbWorkers]: nbWorkers,
+    });
+  }
+  return profiles;
+}
+
+async function compressTarWithZstd(tarFile, stagedZst, options = {}) {
+  const profiles = buildZstdCompressParams(options);
+  let lastError;
+  for (const params of profiles) {
+    try {
+      await pipeline(
+        createReadStream(tarFile),
+        createZstdCompress({ params }),
+        createWriteStream(stagedZst),
+      );
+      return;
+    } catch (error) {
+      lastError = error;
+      await rm(stagedZst, { force: true }).catch(() => undefined);
+    }
+  }
+  throw lastError;
+}
+
 /**
  * Packs a directory deterministically into a `.tar.zst` archive using Node 26's
- * built-in zstd compressor and returns `{ file, artifactId, sha256, size }`.
+ * built-in zstd compressor (`-19 --long=27` solid matching with fallback) and
+ * returns `{ fileName, filePath, artifactId, sha256, size }`.
  */
 export async function packDeterministicTarZst(
   sourceDir,
   outDir,
   bundleId,
   suffix = "",
+  options = {},
 ) {
   await mkdir(outDir, { recursive: true });
   const work = await mkdtemp(path.join(tmpdir(), `linger-pack-${bundleId}-`));
@@ -100,20 +164,7 @@ export async function packDeterministicTarZst(
       await runCmd("tar", ["-cf", tarFile, "-C", sourceDir, "."]);
     }
     const stagedZst = path.join(work, `${bundleId}.tar.zst`);
-    await pipeline(
-      createReadStream(tarFile),
-      createZstdCompress({
-        params: {
-          [zlib.constants.ZSTD_c_compressionLevel]: 12,
-          [zlib.constants.ZSTD_c_windowLog]: 24,
-          [zlib.constants.ZSTD_c_nbWorkers]: Math.min(
-            availableParallelism(),
-            4,
-          ),
-        },
-      }),
-      createWriteStream(stagedZst),
-    );
+    await compressTarWithZstd(tarFile, stagedZst, options);
     const sha256 = await sha256File(stagedZst);
     const size = (await stat(stagedZst)).size;
     const artifactId = `${bundleId}${suffix ? `-${suffix}` : ""}-${sha256.slice(0, 12)}`;

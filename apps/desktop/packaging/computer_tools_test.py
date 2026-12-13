@@ -643,17 +643,100 @@ class MacSigningTest(unittest.TestCase):
         build_dmg = events.index(("build_dmg", "LingerX-1.2.3-arm64.dmg"))
         sign_dmg = events.index(("sign_dmg", "LingerX-1.2.3-arm64.dmg"))
         notarize_dmg = events.index(("notarize", "LingerX-1.2.3-arm64.dmg"))
-        pack_update = events.index(("update_archive", "LingerX-1.2.3-arm64.app.tar.gz"))
-        check_update = events.index(("check_archive", "LingerX-1.2.3-arm64.app.tar.gz", "darwin-arm64"))
+        pack_update_zst = events.index(("update_archive", "LingerX-1.2.3-arm64.app.tar.zst"))
+        check_update_zst = events.index(("check_archive", "LingerX-1.2.3-arm64.app.tar.zst", "darwin-arm64"))
+        pack_update_gz = events.index(("update_archive", "LingerX-1.2.3-arm64.app.tar.gz"))
+        check_update_gz = events.index(("check_archive", "LingerX-1.2.3-arm64.app.tar.gz", "darwin-arm64"))
 
         self.assertLess(notarize_app, build_dmg)
-        self.assertLess(notarize_app, pack_update)
+        self.assertLess(notarize_app, pack_update_zst)
+        self.assertLess(notarize_app, pack_update_gz)
         self.assertLess(build_dmg, sign_dmg)
         self.assertLess(sign_dmg, notarize_dmg)
-        self.assertLess(pack_update, check_update)
-        self.assertEqual(len(events), 6)
+        self.assertLess(pack_update_zst, check_update_zst)
+        self.assertLess(pack_update_gz, check_update_gz)
+        self.assertEqual(len(events), 8)
         self.assertTrue(os.path.isfile(os.path.join(out_dir, "LingerX-1.2.3-arm64.dmg")))
+        self.assertTrue(os.path.isfile(os.path.join(out_dir, "LingerX-1.2.3-arm64.app.tar.zst")))
         self.assertTrue(os.path.isfile(os.path.join(out_dir, "LingerX-1.2.3-arm64.app.tar.gz")))
+
+    def test_emit_outputs_supports_zst_only_update_archive_format(self):
+        root, stage, app, out_dir = self._emit_fixture()
+        events = []
+
+        def fake_build_dmg(dmg_stage, dmg_workdir, output, volume_name):
+            events.append(("build_dmg", os.path.basename(output)))
+            with open(output, "wb") as out:
+                out.write(b"dmg")
+
+        def fake_update_archive(target_app, output):
+            events.append(("update_archive", os.path.basename(output)))
+            with open(output, "wb") as out:
+                out.write(b"zst")
+
+        def fake_check_archive(archive_path, prefix, target):
+            events.append(("check_archive", os.path.basename(archive_path), target))
+
+        self._stub_emit_tools(fake_build_dmg, fake_update_archive, fake_check_archive)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.mac.emit_outputs(
+                stage,
+                app,
+                root,
+                out_dir,
+                "1.2.3",
+                "arm64",
+                self.mac.Signing("rcodesign"),
+                True,
+                update_archive_format="zst",
+            )
+        self.assertTrue(os.path.isfile(os.path.join(out_dir, "LingerX-1.2.3-arm64.app.tar.zst")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "LingerX-1.2.3-arm64.app.tar.gz")))
+        self.assertIn(("check_archive", "LingerX-1.2.3-arm64.app.tar.zst", "darwin-arm64"), events)
+
+    def test_flattened_native_machos_are_covered_by_signing_and_post_sign_check(self):
+        app = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, app)
+        pg_bin = os.path.join(app, self.mac.NATIVE, "postgres", "bin", "postgres")
+        pg_lib = os.path.join(app, self.mac.NATIVE, "postgres", "lib", "vector.so")
+        vt_bin = os.path.join(app, self.mac.NATIVE, "voice-tools", "bin", "ffmpeg")
+        vt_lib = os.path.join(app, self.mac.NATIVE, "voice-tools", "lib", "libavcodec.dylib")
+        rt_node = os.path.join(
+            app,
+            self.mac.NATIVE,
+            "runtime-darwin-arm64",
+            "runtime",
+            "node-services",
+            "node_modules",
+            "@livekit",
+            "rtc.node",
+        )
+        for path in (pg_bin, pg_lib, vt_bin, vt_lib, rt_node):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as out:
+                out.write(MACHO)
+
+        discovered = set(self.mac.macho_files(app))
+        for path in (pg_bin, pg_lib, vt_bin, vt_lib, rt_node):
+            rel = os.path.relpath(path, app).replace(os.sep, "/")
+            self.assertIn(rel, discovered)
+
+        signing = self.mac.Signing("rcodesign", developer_id="id.p12", password_file="pw")
+        args = signing.app_args(app)
+        self.assertIn(f"{os.path.relpath(pg_bin, app).replace(os.sep, '/')}:runtime", args)
+        self.assertIn(f"{os.path.relpath(vt_bin, app).replace(os.sep, '/')}:runtime", args)
+        self.assertIn(f"{os.path.relpath(vt_lib, app).replace(os.sep, '/')}:runtime", args)
+        self.assertIn(f"{os.path.relpath(rt_node, app).replace(os.sep, '/')}@0:runtime", args)
+
+        with self.assertRaises(SystemExit) as stopped:
+            self.mac.check_flattened_native_signed(app)
+        self.assertIn("flattened native/ holds 5 Mach-O files", str(stopped.exception))
+
+        signed_bytes = self.signed_macho(0x10000, b"cms")
+        for path in (pg_bin, pg_lib, vt_bin, vt_lib, rt_node):
+            with open(path, "wb") as out:
+                out.write(signed_bytes)
+        self.mac.check_flattened_native_signed(app)
 
     def test_emit_outputs_fails_closed_if_notarized_app_lacks_stapled_ticket(self):
         for label, ticket_bytes in (("missing", None), ("empty", b"")):
@@ -1396,6 +1479,140 @@ class ArchiveHelperTest(unittest.TestCase):
         plain = os.path.join(self.root, "plain.tar.gz")
         archive.tar_gz(self.root, "Linger", plain)
         self.assertEqual(archive.sha256(plain), sha256(plain))
+
+    def test_tar_zst_round_trip_symlinks_root_owner_and_verify_archive(self):
+        bundle = os.path.join(self.root, "Linger")
+        tools_dir = os.path.join(bundle, "resources", "cli", "computer-tools")
+        node_dir = os.path.join(bundle, "resources", "runtime", "bin")
+        os.makedirs(tools_dir)
+        os.makedirs(node_dir)
+        tool_file = os.path.join(tools_dir, "tool.js")
+        with open(tool_file, "wb") as out:
+            out.write(b"console.log('ok');\n")
+        manifest_path = os.path.join(tools_dir, "manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as out:
+            json.dump(
+                {
+                    "target": "linux-x64",
+                    "assets": [{"path": "tool.js", "size_bytes": os.path.getsize(tool_file)}],
+                },
+                out,
+            )
+        with open(os.path.join(node_dir, "node"), "wb") as out:
+            out.write(b"\x7fELFnode")
+        try:
+            os.symlink("tool.js", os.path.join(tools_dir, "tool-link.js"))
+        except OSError as error:
+            self.skipTest(f"cannot create a symlink here: {error}")
+
+        out_zst = os.path.join(self.root, "owned.tar.zst")
+        archive.tar_zst(self.root, "Linger", out_zst, root_owner=True)
+        self.assertTrue(os.path.isfile(out_zst))
+        with open(out_zst, "rb") as source:
+            # Zstandard frame magic bytes: 28 B5 2F FD.
+            self.assertEqual(source.read(4), b"\x28\xb5\x2f\xfd")
+
+        count = computer_tools.verify_archive(out_zst, "Linger/resources/", "linux-x64")
+        self.assertEqual(count, 1)
+
+        # Verify symlink and uid/gid=0 inside the zstd stream.
+        cmd = archive._zstd_decompress_cmd(out_zst)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            members = {m.name: m for m in tf}
+        while proc.stdout.read(65536):
+            pass
+        proc.stdout.close()
+        self.assertEqual(proc.wait(), 0)
+        self.assertEqual(members["Linger/resources/cli/computer-tools/tool.js"].uid, 0)
+        self.assertEqual(members["Linger/resources/cli/computer-tools/tool.js"].gid, 0)
+        self.assertTrue(members["Linger/resources/cli/computer-tools/tool-link.js"].issym())
+        self.assertEqual(
+            members["Linger/resources/cli/computer-tools/tool-link.js"].linkname,
+            "tool.js",
+        )
+
+    def test_tar_zst_falls_back_when_zstd_cli_is_missing_or_long_fails(self):
+        bundle = os.path.join(self.root, "App")
+        os.makedirs(bundle)
+        with open(os.path.join(bundle, "data.txt"), "wb") as out:
+            out.write(b"linger-zst-fallback\n" * 64)
+
+        # Fallback to Node's built-in zstd when zstd CLI is absent.
+        node_out = os.path.join(self.root, "node-fallback.tar.zst")
+        orig_which = shutil.which
+
+        def no_zstd(name, *args, **kwargs):
+            return None if name == "zstd" else orig_which(name, *args, **kwargs)
+
+        with mock.patch("archive.shutil.which", side_effect=no_zstd):
+            archive.tar_zst(self.root, "App", node_out, root_owner=True)
+            sizes, contents = archive.inspect_tar_zst(node_out, read_names=("App/data.txt",))
+        self.assertEqual(sizes["App/data.txt"], len(b"linger-zst-fallback\n" * 64))
+        self.assertEqual(contents["App/data.txt"], b"linger-zst-fallback\n" * 64)
+
+        # Fallback from --long=27 failure to standard zstd -19.
+        calls = []
+        orig_stream = archive._stream_tar_into_compressor
+
+        def fail_long_once(src_dir, name, root_owner, cmd, output):
+            calls.append(list(cmd))
+            if any(arg.startswith("--long=") for arg in cmd):
+                raise subprocess.CalledProcessError(1, cmd, stderr=b"long unsupported")
+            return orig_stream(src_dir, name, root_owner, cmd, output)
+
+        retry_out = os.path.join(self.root, "retry.tar.zst")
+        with mock.patch("archive._stream_tar_into_compressor", side_effect=fail_long_once):
+            archive.tar_zst(self.root, "App", retry_out)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(os.path.isfile(retry_out))
+
+    def test_extract_tar_safe_rejects_traversal_and_symlinks_and_skips_apple_double(self):
+        good_tgz = os.path.join(self.root, "good.tar.gz")
+        with tarfile.open(good_tgz, "w:gz") as tf:
+            for root_dir in (".", "./"):
+                dir_info = tarfile.TarInfo(root_dir)
+                dir_info.type = tarfile.DIRTYPE
+                dir_info.mode = 0o755
+                tf.addfile(dir_info)
+            for name, body, mode in (
+                ("./bin/tool", b"#!/bin/sh\n", 0o755),
+                ("./bin/._tool", b"appledouble", 0o644),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                info.mode = mode
+                tf.addfile(info, io.BytesIO(body))
+        dest = os.path.join(self.root, "extracted")
+        archive.extract_tar_safe(good_tgz, dest)
+        self.assertTrue(os.path.isfile(os.path.join(dest, "bin", "tool")))
+        self.assertFalse(os.path.exists(os.path.join(dest, "bin", "._tool")))
+
+        dot_file_tgz = os.path.join(self.root, "dotfile.tar.gz")
+        with tarfile.open(dot_file_tgz, "w:gz") as tf:
+            info = tarfile.TarInfo(".")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"nope"))
+        with self.assertRaises(ValueError):
+            archive.extract_tar_safe(dot_file_tgz, os.path.join(self.root, "dot-dest"))
+
+        bad_tgz = os.path.join(self.root, "escape.tar.gz")
+        with tarfile.open(bad_tgz, "w:gz") as tf:
+            info = tarfile.TarInfo("../escape.txt")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"nope"))
+        with self.assertRaises(ValueError):
+            archive.extract_tar_safe(bad_tgz, os.path.join(self.root, "bad-dest"))
+
+        sym_tgz = os.path.join(self.root, "sym.tar.gz")
+        with tarfile.open(sym_tgz, "w:gz") as tf:
+            info = tarfile.TarInfo("bin/link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "tool"
+            tf.addfile(info)
+        with self.assertRaises(ValueError):
+            archive.extract_tar_safe(sym_tgz, os.path.join(self.root, "sym-dest"))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@ import {
   BotIcon,
   PlusSignIcon,
   SparklesIcon,
-  Upload01Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
@@ -21,12 +20,10 @@ export function AgentCreateMenu({
   onCreateAgent,
   onCreateHelper,
   onCreateRoom,
-  onImportAgentPackage,
 }: {
   onCreateAgent: () => void;
   onCreateHelper?: () => void;
   onCreateRoom: () => void;
-  onImportAgentPackage?: () => void;
 }) {
   const t = useT();
   return (
@@ -51,15 +48,6 @@ export function AgentCreateMenu({
           icon: <Icon icon={BotIcon} size={14} />,
           onSelect: onCreateAgent,
         },
-        ...(onImportAgentPackage
-          ? [
-              {
-                label: t(roomListMessages.importAgentPackage),
-                icon: <Icon icon={Upload01Icon} size={14} />,
-                onSelect: onImportAgentPackage,
-              },
-            ]
-          : []),
         {
           label: t(roomListMessages.createRoom),
           icon: <Icon icon={UserGroupIcon} size={14} />,

@@ -374,7 +374,7 @@ describe("RoomSecondaryNavigation attention", () => {
     expect(screen.queryByText("/t/tenant-a/agents/new?type=local")).toBeNull();
   });
 
-  it("opens lazy-loaded Agent package import directly from the top-level Create menu", async () => {
+  it("keeps the top-level Create menu focused on Agent and Room creation without package import clutter", async () => {
     const queryClient = new QueryClient();
     const onCloseMobile = vi.fn();
     render(
@@ -397,25 +397,14 @@ describe("RoomSecondaryNavigation attention", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
-    fireEvent.click(
-      screen.getByRole("menuitem", {
-        name: "Import Package (.linger-agent.zip)",
-      }),
-    );
-
-    expect(onCloseMobile).toHaveBeenCalledOnce();
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "Create Agent",
+      "Create Room",
+    ]);
     expect(
-      await screen.findByTestId(
-        "agent-package-import-panel",
-        {},
-        { timeout: 10_000 },
-      ),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("heading", {
-        name: "Import Agent Package (.linger-agent.zip)",
-      }),
-    ).toBeVisible();
+      items.some((item) => item.textContent?.includes(".linger-agent.zip")),
+    ).toBe(false);
   });
 
   it("uses one compact badge and gives Mentions priority", () => {
