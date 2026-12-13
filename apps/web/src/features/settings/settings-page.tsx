@@ -6,6 +6,7 @@ import {
   BubbleChatIcon,
   Building03Icon,
   Clock01Icon,
+  CloudIcon,
   DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
@@ -79,6 +80,7 @@ function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
 const ROUTES_WITH_OWN_MAIN = new Set([
   "general",
   "data",
+  "companion",
   "computers",
   "phones",
   "channels",
@@ -290,6 +292,11 @@ export function SettingsLayout() {
                     icon={<Icon icon={Layers01Icon} size={14} />}
                     label={t(settingsMessages.modules)}
                     to="modules"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={CloudIcon} size={14} />}
+                    label={t(settingsMessages.companion)}
+                    to="companion"
                   />
                 </div>
 

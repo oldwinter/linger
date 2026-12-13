@@ -1,0 +1,203 @@
+import { GitMergeIcon } from "@hugeicons/core-free-icons";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import {
+  WikiMarkdownDiffView,
+  type WikiDiffViewMode,
+} from "@/features/wiki/wiki-diff-view";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
+import { useT } from "@/i18n/use-translation";
+import { formatDateTime } from "@/lib/date-format";
+
+import { companionMessages as m } from "./companion.messages";
+import {
+  invalidateCompanionQueries,
+  resolveCompanionSyncConflict,
+  type CompanionSyncConflict,
+  type ResolveCompanionSyncConflictRequest,
+} from "./companion-queries";
+
+/**
+ * Lossless side-by-side / inline diff and resolution dialog for concurrent
+ * multi-device E2EE sync conflicts.
+ */
+export function CompanionConflictDialog({
+  conflict,
+  onClose,
+  onResolved,
+  tenantId,
+}: {
+  conflict: CompanionSyncConflict;
+  onClose: () => void;
+  onResolved?: () => void;
+  tenantId: string;
+}) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+
+  const [diffMode, setDiffMode] = useState<WikiDiffViewMode>("split");
+  const [mergeMode, setMergeMode] = useState(false);
+  const [mergedText, setMergedText] = useState(conflict.local_content);
+
+  const resolveMutation = useMutation({
+    mutationFn: (body: ResolveCompanionSyncConflictRequest) =>
+      resolveCompanionSyncConflict(client, tenantId, conflict.id, body),
+    onSuccess: async () => {
+      await invalidateCompanionQueries(queryClient, tenantId);
+      onResolved?.();
+      onClose();
+    },
+  });
+
+  const busy = resolveMutation.isPending;
+
+  return (
+    <ModalDialog
+      closeOnBackdrop={!busy}
+      description={t(m.conflictDialogDescription, {
+        path: conflict.source_path,
+      })}
+      footer={
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button disabled={busy} onClick={onClose} tone="secondary">
+              {t(commonMessages.cancel)}
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => resolveMutation.mutate({ resolution: "dismiss" })}
+              size="compact"
+              tone="ghost"
+            >
+              {t(m.conflictDismissAction)}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {mergeMode ? (
+              <Button
+                loading={busy}
+                onClick={() =>
+                  resolveMutation.mutate({
+                    merged_content: mergedText,
+                    resolution: "keep_merged",
+                  })
+                }
+                size="compact"
+                tone="primary"
+              >
+                <Icon icon={GitMergeIcon} size={14} />
+                <span>{t(m.conflictSaveMergedAction)}</span>
+              </Button>
+            ) : (
+              <>
+                <Button
+                  disabled={busy}
+                  onClick={() => {
+                    setMergedText(conflict.local_content);
+                    setMergeMode(true);
+                  }}
+                  size="compact"
+                  tone="ghost"
+                >
+                  <Icon icon={GitMergeIcon} size={14} />
+                  <span>{t(m.conflictEditMergedAction)}</span>
+                </Button>
+                <Button
+                  disabled={busy}
+                  onClick={() =>
+                    resolveMutation.mutate({ resolution: "keep_remote" })
+                  }
+                  size="compact"
+                  tone="secondary"
+                >
+                  {t(m.conflictKeepRemoteAction)}
+                </Button>
+                <Button
+                  loading={busy}
+                  onClick={() =>
+                    resolveMutation.mutate({ resolution: "keep_local" })
+                  }
+                  size="compact"
+                  tone="primary"
+                >
+                  {t(m.conflictKeepLocalAction)}
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      }
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+      size="xl"
+      title={t(m.conflictDialogTitle)}
+    >
+      <div className="flex max-h-[76vh] flex-col gap-3 overflow-y-auto px-5 pt-1 pb-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-foreground">
+              {conflict.source_path}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {t(m.syncConflictPathMeta, { path: conflict.conflict_path })}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {conflict.remote_device_id ? (
+              <span>
+                {t(m.syncConflictRemoteDevice, {
+                  device: conflict.remote_device_id,
+                })}
+              </span>
+            ) : null}
+            <span>
+              {formatDateTime(conflict.created_at, undefined, formatLocale())}
+            </span>
+          </div>
+        </div>
+
+        {resolveMutation.isError ? (
+          <FormFeedback tone="danger">
+            {resolveMutation.error.message}
+          </FormFeedback>
+        ) : null}
+
+        {mergeMode ? (
+          <label className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-foreground">
+              {t(m.conflictMergedLabel)}
+            </span>
+            <textarea
+              className="min-h-[16rem] w-full rounded-lg border border-border bg-background px-3 py-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              disabled={busy}
+              onChange={(event) => setMergedText(event.target.value)}
+              rows={14}
+              value={mergedText}
+            />
+          </label>
+        ) : (
+          <div className="min-h-[16rem] flex-1 overflow-y-auto">
+            <WikiMarkdownDiffView
+              after={conflict.remote_content}
+              baseLabel={t(m.conflictLocalLabel)}
+              before={conflict.local_content}
+              mode={diffMode}
+              onModeChange={setDiffMode}
+              targetLabel={t(m.conflictRemoteLabel)}
+            />
+          </div>
+        )}
+      </div>
+    </ModalDialog>
+  );
+}

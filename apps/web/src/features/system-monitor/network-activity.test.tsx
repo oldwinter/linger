@@ -351,3 +351,34 @@ it("keeps approval and destructive controls out of voice automation", async () =
       .getAttribute("data-voice-risk"),
   ).toBe("never");
 });
+
+it("labels Companion E2EE Relay and Public Garden outbound flows transparently", async () => {
+  const at = Date.now();
+  const graph = await showPanel([
+    {
+      ...background,
+      at,
+      id: "relay-1",
+      source: "relay",
+      kind: "control",
+      boundary: "internet",
+      target: "203.0.113.10",
+      sent: 512,
+      received: 1024,
+    },
+    {
+      ...background,
+      at,
+      id: "garden-1",
+      source: "garden",
+      kind: "publish",
+      boundary: "internet",
+      target: "203.0.113.20",
+      sent: 2048,
+      received: 256,
+    },
+  ]);
+  const flows = within(graph);
+  expect(flows.getByRole("button", { name: /E2EE Relay/ })).toBeTruthy();
+  expect(flows.getByRole("button", { name: /Public Garden/ })).toBeTruthy();
+});

@@ -1,6 +1,7 @@
 import {
   Alert02Icon,
   CheckmarkCircle02Icon,
+  CloudUploadIcon,
   Copy01Icon,
   Delete02Icon,
   Download04Icon,
@@ -13,6 +14,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { Middleware } from "openapi-fetch";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -55,6 +57,12 @@ export type WikiGardenExportOutcome =
   | { readonly blocked: true; readonly response: WikiGardenBlockedResponse };
 export type WikiGardenCreateSnapshotOutcome =
   | { readonly blocked: false; readonly snapshot: WikiGardenSnapshotSummary }
+  | { readonly blocked: true; readonly response: WikiGardenBlockedResponse };
+export type WikiGardenHostedPublishOutcome =
+  | {
+      readonly blocked: false;
+      readonly garden: components["schemas"]["PublishCompanionGardenResponse"];
+    }
   | { readonly blocked: true; readonly response: WikiGardenBlockedResponse };
 
 export type WikiGardenDialogSection = "preview" | "allowlist" | "snapshots";
@@ -213,7 +221,12 @@ function extractBlockedGardenPayload(
 ): WikiGardenBlockedResponse | null {
   if (!candidate || typeof candidate !== "object") return null;
   const obj = candidate as Partial<WikiGardenBlockedResponse>;
-  if (obj.blocked === true && Array.isArray(obj.findings)) {
+  const hasBlockedFlag = obj.blocked === true;
+  const hasSecretBlockedCode =
+    obj.code === "SECRET_SCAN_BLOCKED" ||
+    obj.code === "GARDEN_SECRET_SCAN_BLOCKED" ||
+    obj.code === "COMPANION_SECRET_SCAN_BLOCKED";
+  if ((hasBlockedFlag || hasSecretBlockedCode) && Array.isArray(obj.findings)) {
     return {
       blocked: true,
       code: typeof obj.code === "string" ? obj.code : "SECRET_SCAN_BLOCKED",
@@ -348,6 +361,59 @@ export async function revokeWikiGardenSnapshot(
       params: { path: { tenantId, snapshotId } },
     },
   );
+}
+
+export async function publishWikiGardenToCompanion(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  body: components["schemas"]["PublishCompanionGardenRequest"],
+): Promise<WikiGardenHostedPublishOutcome> {
+  let captured: WikiGardenBlockedResponse | null = null;
+  const captureBlocked: Middleware = {
+    async onResponse({ response }) {
+      if (response.status === 422) {
+        try {
+          captured = extractBlockedGardenPayload(
+            await response.clone().json(),
+            "Publish blocked: potential secrets were detected.",
+          );
+        } catch {
+          captured = null;
+        }
+      }
+      return undefined;
+    },
+  };
+  try {
+    const result = await client.api.POST(
+      "/v0/tenants/{tenantId}/companion/gardens/publish",
+      {
+        body,
+        middleware: [captureBlocked],
+        params: { path: { tenantId } },
+      },
+    );
+    if (result.response.status === 422) {
+      const blocked =
+        captured ??
+        extractBlockedGardenPayload(
+          result.error,
+          "Publish blocked: potential secrets were detected.",
+        );
+      if (blocked) return { blocked: true, response: blocked };
+    }
+    if (!result.data) {
+      throw new Error("Hosted Public Garden publish returned no payload.");
+    }
+    return { blocked: false, garden: result.data };
+  } catch (error) {
+    if (captured) return { blocked: true, response: captured };
+    if (error instanceof TeamHubError && error.status === 422) {
+      const blocked = extractBlockedGardenPayload(error.details, error.message);
+      if (blocked) return { blocked: true, response: blocked };
+    }
+    throw error;
+  }
 }
 
 function triggerMarkdownDownload(
@@ -578,6 +644,13 @@ export function WikiGardenExportDialog({
   const [snapshotGuideEnabled, setSnapshotGuideEnabled] = useState(false);
   const [createdSnapshot, setCreatedSnapshot] =
     useState<WikiGardenSnapshotSummary | null>(null);
+  const [publishedHostedGarden, setPublishedHostedGarden] = useState<
+    components["schemas"]["PublishCompanionGardenResponse"] | null
+  >(null);
+  const [hostedPublishError, setHostedPublishError] = useState<string | null>(
+    null,
+  );
+  const [hostedCopyState, setHostedCopyState] = useState<CopyState>("idle");
   const [snapshotBlocked, setSnapshotBlocked] =
     useState<WikiGardenBlockedResponse | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
@@ -589,11 +662,13 @@ export function WikiGardenExportDialog({
 
   const copyTimerRef = useRef<number | undefined>(undefined);
   const snapshotCopyTimerRef = useRef<number | undefined>(undefined);
+  const hostedCopyTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(
     () => () => {
       window.clearTimeout(copyTimerRef.current);
       window.clearTimeout(snapshotCopyTimerRef.current);
+      window.clearTimeout(hostedCopyTimerRef.current);
     },
     [],
   );
@@ -694,6 +769,37 @@ export function WikiGardenExportDialog({
       setSnapshotTitle("");
       setSnapshotDescription("");
       void queryClient.invalidateQueries({ queryKey: snapshotsQueryKey });
+    },
+  });
+
+  const publishHostedMutation = useMutation({
+    mutationFn: () =>
+      publishWikiGardenToCompanion(client, tenantId, {
+        description: snapshotDescription.trim() || undefined,
+        local_only: false,
+        title: snapshotTitle.trim() || undefined,
+      }),
+    onError: (error) => {
+      setSnapshotBlocked(null);
+      setPublishedHostedGarden(null);
+      setHostedPublishError(
+        error instanceof TeamHubError && error.message
+          ? error.message
+          : t(m.gardenCompanionPublishFailed),
+      );
+    },
+    onSuccess: (outcome) => {
+      setHostedPublishError(null);
+      if (outcome.blocked) {
+        setPublishedHostedGarden(null);
+        setSnapshotBlocked(outcome.response);
+        return;
+      }
+      setSnapshotBlocked(null);
+      setPublishedHostedGarden(outcome.garden);
+      void queryClient.invalidateQueries({
+        queryKey: ["teamhub", tenantId, "companion"],
+      });
     },
   });
 
@@ -807,6 +913,21 @@ export function WikiGardenExportDialog({
     }
     snapshotCopyTimerRef.current = window.setTimeout(
       () => setSnapshotCopyState("idle"),
+      COPY_FEEDBACK_MS,
+    );
+  };
+
+  const handleCopyHostedLink = async (publicUrl: string | undefined) => {
+    if (!publicUrl) return;
+    window.clearTimeout(hostedCopyTimerRef.current);
+    try {
+      await navigator.clipboard.writeText(publicUrl);
+      setHostedCopyState("copied");
+    } catch {
+      setHostedCopyState("failed");
+    }
+    hostedCopyTimerRef.current = window.setTimeout(
+      () => setHostedCopyState("idle"),
       COPY_FEEDBACK_MS,
     );
   };
@@ -1383,6 +1504,92 @@ export function WikiGardenExportDialog({
               </div>
             ) : null}
 
+            {publishedHostedGarden ? (
+              <div
+                className="rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] p-3 text-xs text-[var(--app-status-success-text)]"
+                data-testid="garden-companion-published-banner"
+                role="status"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold">
+                    {t(m.gardenCompanionPublishedTitle)}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      className="h-auto min-h-11 sm:min-h-8"
+                      onClick={() =>
+                        void handleCopyHostedLink(
+                          publishedHostedGarden.public_url,
+                        )
+                      }
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon
+                        icon={
+                          hostedCopyState === "copied"
+                            ? CheckmarkCircle02Icon
+                            : Copy01Icon
+                        }
+                        size={13}
+                      />
+                      <span>
+                        {hostedCopyState === "copied"
+                          ? t(m.gardenCompanionCopiedLink)
+                          : hostedCopyState === "failed"
+                            ? t(m.gardenCopyFailed)
+                            : t(m.gardenCompanionCopyLink)}
+                      </span>
+                    </Button>
+                    {publishedHostedGarden.public_url ? (
+                      <a
+                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
+                        href={publishedHostedGarden.public_url}
+                        rel="noopener noreferrer"
+                        target="_blank"
+                      >
+                        <Icon icon={LinkSquare02Icon} size={13} />
+                        <span>{t(m.gardenCompanionOpenLink)}</span>
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+                <p className="mt-1 opacity-90">
+                  {t(m.gardenCompanionPublishedHint)}
+                </p>
+                {publishedHostedGarden.public_url ? (
+                  <code className="mt-2 block overflow-x-auto rounded border border-current/20 bg-app-surface px-2.5 py-1.5 font-mono text-[11px] text-app-ink">
+                    {publishedHostedGarden.public_url}
+                  </code>
+                ) : null}
+                <div className="mt-2">
+                  <RouterAwareWikiLink
+                    className="font-medium underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onBeforeNavigate={onClose}
+                    to={`/t/${encodeURIComponent(tenantId)}/settings/companion`}
+                  >
+                    {t(m.gardenCompanionManageLink)}
+                  </RouterAwareWikiLink>
+                </div>
+              </div>
+            ) : null}
+
+            {hostedPublishError ? (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
+                role="alert"
+              >
+                <span>{hostedPublishError}</span>
+                <RouterAwareWikiLink
+                  className="font-medium underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onBeforeNavigate={onClose}
+                  to={`/t/${encodeURIComponent(tenantId)}/settings/companion`}
+                >
+                  {t(m.gardenCompanionManageLink)}
+                </RouterAwareWikiLink>
+              </div>
+            ) : null}
+
             {snapshotBlocked ? (
               <GardenBlockedAlertCard
                 blockedResponse={snapshotBlocked}
@@ -1480,23 +1687,44 @@ export function WikiGardenExportDialog({
                   label={t(m.gardenSnapshotGuideToggle)}
                   onChange={setSnapshotGuideEnabled}
                 />
-                <Button
-                  className="h-auto min-h-11 sm:min-h-8"
-                  disabled={
-                    allowlistedItems.length === 0 ||
-                    createSnapshotMutation.isPending
-                  }
-                  onClick={() => createSnapshotMutation.mutate()}
-                  size="compact"
-                  tone="primary"
-                >
-                  <Icon icon={Shield01Icon} size={14} />
-                  <span>
-                    {createSnapshotMutation.isPending
-                      ? t(m.gardenSnapshotPublishing)
-                      : t(m.gardenSnapshotPublishAction)}
-                  </span>
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    className="h-auto min-h-11 sm:min-h-8"
+                    disabled={
+                      allowlistedItems.length === 0 ||
+                      publishHostedMutation.isPending ||
+                      createSnapshotMutation.isPending
+                    }
+                    onClick={() => publishHostedMutation.mutate()}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={CloudUploadIcon} size={14} />
+                    <span>
+                      {publishHostedMutation.isPending
+                        ? t(m.gardenCompanionPublishing)
+                        : t(m.gardenCompanionPublishAction)}
+                    </span>
+                  </Button>
+                  <Button
+                    className="h-auto min-h-11 sm:min-h-8"
+                    disabled={
+                      allowlistedItems.length === 0 ||
+                      createSnapshotMutation.isPending ||
+                      publishHostedMutation.isPending
+                    }
+                    onClick={() => createSnapshotMutation.mutate()}
+                    size="compact"
+                    tone="primary"
+                  >
+                    <Icon icon={Shield01Icon} size={14} />
+                    <span>
+                      {createSnapshotMutation.isPending
+                        ? t(m.gardenSnapshotPublishing)
+                        : t(m.gardenSnapshotPublishAction)}
+                    </span>
+                  </Button>
+                </div>
               </div>
             </section>
 

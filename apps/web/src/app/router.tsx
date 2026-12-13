@@ -1034,6 +1034,7 @@ function createSettingsRoute(): RouteObject {
       { index: true, loader: openGeneral },
       { lazy: lazySettingsRoute("general"), path: "general" },
       { lazy: lazySettingsRoute("data"), path: "data" },
+      { lazy: lazySettingsRoute("companion"), path: "companion" },
       { lazy: lazySettingsRoute("my-rules-review"), path: "my-rules/review" },
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
       { lazy: lazySettingsRoute("skills"), path: "skills" },
