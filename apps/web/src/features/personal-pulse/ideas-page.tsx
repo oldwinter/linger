@@ -30,6 +30,7 @@ import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { formatMomentTime } from "./moments-time";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
@@ -464,8 +465,20 @@ export function IdeasPage() {
   ];
 
   return (
-    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
+    <main
+      aria-label={t(m.ideasTitle)}
+      className={cn(
+        "workspace-scrollbar flex min-h-0 flex-1 flex-col",
+        "overflow-x-hidden overflow-y-auto bg-app-surface",
+      )}
+    >
+      <div
+        className={cn(
+          "mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-6",
+          "px-4 py-6 sm:px-8 sm:py-8",
+        )}
+        data-pulse-shell="ideas"
+      >
         <PersonalPulseNav active="ideas" tenantId={tenantId} />
 
         {/* Header */}

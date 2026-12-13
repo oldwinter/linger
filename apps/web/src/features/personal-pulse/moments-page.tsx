@@ -42,6 +42,7 @@ import {
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 import { dayKey } from "@/lib/date-format";
 
 import { EditionAudioStrip } from "./edition-audio-strip";
@@ -411,8 +412,20 @@ export function MomentsPage() {
     : editionSlotForDate(new Date());
 
   return (
-    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
+    <main
+      aria-label={t(m.momentsTitle)}
+      className={cn(
+        "workspace-scrollbar flex min-h-0 flex-1 flex-col",
+        "overflow-x-hidden overflow-y-auto bg-app-surface",
+      )}
+    >
+      <div
+        className={cn(
+          "mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-6",
+          "px-4 py-6 sm:px-8 sm:py-8",
+        )}
+        data-pulse-shell="moments"
+      >
         <PersonalPulseNav active="moments" tenantId={tenantId} />
 
         {/* Editorial Masthead */}
@@ -527,10 +540,10 @@ export function MomentsPage() {
               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
               role="alert"
             >
-              <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+              <p className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
                 <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
                 {markSeenError}
-              </span>
+              </p>
               <div className="flex shrink-0 items-center gap-2">
                 <Button
                   className="rounded-lg"
@@ -542,15 +555,17 @@ export function MomentsPage() {
                 >
                   {t(m.retry)}
                 </Button>
-                <button
+                <Button
                   aria-label={t(m.close)}
-                  className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="size-6 rounded-md p-0 text-current"
                   data-voice-close
                   onClick={() => setMarkSeenError(null)}
+                  size="compact"
+                  tone="ghost"
                   type="button"
                 >
                   <Icon icon={Cancel01Icon} size={13} />
-                </button>
+                </Button>
               </div>
             </div>
           ) : null}
