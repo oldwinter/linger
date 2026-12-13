@@ -66,6 +66,7 @@ const invalidationResources = {
   "local-tts": true,
   room: true,
   "room-run-status": true,
+  "sidebar-organization": true,
   "work-items": true,
 } satisfies Record<TeamHubInvalidationResource, true>;
 

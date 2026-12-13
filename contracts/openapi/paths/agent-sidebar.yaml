@@ -1,0 +1,311 @@
+get:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentSidebarOrganization
+    summary: Read the Sponsor's sidebar ordering, pinned rooms, and custom groups.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Sponsor's current sidebar organization with resolved Room summaries.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+createGroup:
+  post:
+    tags: [Agent Business API]
+    operationId: createAgentSidebarGroup
+    summary: Atomically create a custom sidebar group and optionally assign Rooms or Agent Direct Rooms.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarGroupCreateRequest"
+    responses:
+      "200":
+        description: Custom sidebar group created (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+renameGroup:
+  post:
+    tags: [Agent Business API]
+    operationId: renameAgentSidebarGroup
+    summary: Atomically rename an existing custom sidebar group without affecting its Rooms.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarGroupRenameRequest"
+    responses:
+      "200":
+        description: Custom sidebar group renamed (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+deleteGroup:
+  post:
+    tags: [Agent Business API]
+    operationId: deleteAgentSidebarGroup
+    summary: Remove a custom sidebar group container without deleting any Rooms.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarGroupDeleteRequest"
+    responses:
+      "200":
+        description: Custom sidebar group container removed (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+addGroupRooms:
+  post:
+    tags: [Agent Business API]
+    operationId: addAgentSidebarGroupRooms
+    summary: Add or move Rooms and Agent Direct Rooms into a custom sidebar group.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarGroupRoomsRequest"
+    responses:
+      "200":
+        description: Rooms assigned to the custom sidebar group (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+removeGroupRooms:
+  post:
+    tags: [Agent Business API]
+    operationId: removeAgentSidebarGroupRooms
+    summary: Remove Rooms and Agent Direct Rooms from a custom sidebar group without deleting the Rooms.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarGroupRoomsRequest"
+    responses:
+      "200":
+        description: Rooms removed from the custom sidebar group (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+setSort:
+  post:
+    tags: [Agent Business API]
+    operationId: setAgentSidebarSort
+    summary: Update the sidebar sort mode and optionally update manual room order.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarSortRequest"
+    responses:
+      "200":
+        description: Sidebar sort settings updated (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+setCollapse:
+  post:
+    tags: [Agent Business API]
+    operationId: setAgentSidebarCollapse
+    summary: Collapse or expand a built-in or custom sidebar section.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarCollapseRequest"
+    responses:
+      "200":
+        description: Sidebar section collapse state updated (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+setPin:
+  post:
+    tags: [Agent Business API]
+    operationId: setAgentSidebarPin
+    summary: Pin, unpin, or reorder pinned Rooms and Agent Direct Rooms in the sidebar.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarPinRequest"
+    responses:
+      "200":
+        description: Sidebar pinned state updated (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-sidebar.yaml#/components/schemas/AgentSidebarOrganizationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

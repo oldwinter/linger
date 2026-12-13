@@ -227,6 +227,7 @@ type App struct {
 	memory                         *memoryclient.Client
 	documents                      *document.Service
 	collaboration                  *collaboration.Service
+	agentSidebar                   agentSidebarService
 	sessions                       *account.Sessions
 	pairedPhones                   *pairedphone.Service
 	benchmarkHandler               *benchmark.Handler

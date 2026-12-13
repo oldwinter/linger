@@ -21,6 +21,26 @@ export type WireRoomSidebarOrganizationState =
 
 export const SIDEBAR_ORGANIZATION_SYNC_DEBOUNCE_MS = 400;
 
+const sidebarInvalidationListeners = new Set<
+  (tenantId: string | undefined) => void
+>();
+
+/** Notifies mounted sidebar-organization hooks to refetch from TeamHub. */
+export function notifySidebarOrganizationInvalidated(tenantId?: string): void {
+  for (const listener of sidebarInvalidationListeners) {
+    listener(tenantId);
+  }
+}
+
+function subscribeSidebarOrganizationInvalidation(
+  listener: (tenantId: string | undefined) => void,
+): () => void {
+  sidebarInvalidationListeners.add(listener);
+  return () => {
+    sidebarInvalidationListeners.delete(listener);
+  };
+}
+
 /** Converts the snake_case TeamHub wire payload into normalized client state. */
 export function fromWireSidebarOrganization(
   raw: WireRoomSidebarOrganization | undefined | null,
@@ -280,7 +300,64 @@ export function useSyncedRoomSidebarOrganization({
       );
     }
 
+    let unsubscribeInvalidation: (() => void) | undefined;
+    if (syncApi && accountId && tenantId) {
+      unsubscribeInvalidation = subscribeSidebarOrganizationInvalidation(
+        (invalidatedTenantId) => {
+          if (controller.signal.aborted || cloudDisabledRef.current) return;
+          if (
+            invalidatedTenantId !== undefined &&
+            invalidatedTenantId !== tenantId
+          ) {
+            return;
+          }
+          // Never overwrite an in-flight local edit; the user's debounced PUT wins.
+          if (
+            putTimerRef.current !== undefined ||
+            putAbortRef.current !== null
+          ) {
+            return;
+          }
+          const refreshVersion = localVersionRef.current;
+          void teamHubData(
+            syncApi.GET("/v0/tenants/{tenantId}/sidebar-organization", {
+              params: { path: { tenantId } },
+              signal: controller.signal,
+            }),
+          ).then(
+            (response) => {
+              if (
+                controller.signal.aborted ||
+                localVersionRef.current !== refreshVersion ||
+                putTimerRef.current !== undefined ||
+                putAbortRef.current !== null
+              ) {
+                return;
+              }
+              const hasSavedCloudState =
+                typeof response?.updated_at === "string" &&
+                response.updated_at.length > 0;
+              if (!hasSavedCloudState) return;
+              const remote = fromWireSidebarOrganization(response.organization);
+              if (!areSidebarOrganizationsEqual(latestRef.current, remote)) {
+                latestRef.current = remote;
+                setState({ accountId, value: remote });
+                writeRoomSidebarOrganization(accountId, remote);
+              }
+            },
+            (error: unknown) => {
+              if (controller.signal.aborted) return;
+              if (isUnsupportedCloudSyncError(error)) {
+                cloudDisabledRef.current = true;
+              }
+            },
+          );
+        },
+      );
+    }
+
     return () => {
+      unsubscribeInvalidation?.();
       if (putTimerRef.current !== undefined) {
         clearTimeout(putTimerRef.current);
         putTimerRef.current = undefined;

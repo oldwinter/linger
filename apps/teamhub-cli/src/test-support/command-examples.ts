@@ -580,6 +580,21 @@ export const commandExamples: Record<string, string[]> = {
     "op_scenario_1",
   ],
   resolve_crew_route: ["--scenario-key", "release_review"],
+  sidebar_organization_get: [],
+  sidebar_group_create: [
+    "Daily Life",
+    "--agent-id",
+    "actor_agent_1",
+    "--room-id",
+    "room_one",
+  ],
+  sidebar_group_rename: ["sec_life", "Life & Home"],
+  sidebar_group_delete: ["sec_life"],
+  sidebar_group_add: ["sec_life", "--room-id", "room_two"],
+  sidebar_group_remove: ["sec_life", "--room-id", "room_two"],
+  sidebar_sort: ["running-first"],
+  sidebar_collapse: ["sec_life"],
+  sidebar_organization_pin: ["--room-id", "room_one"],
 };
 
 export const fileExamples = [
@@ -957,6 +972,50 @@ export async function optionalAgentDomainMockResponse(
       crew_state_version: 1,
       single_helper_direct_preserved: true,
       role_plan: [],
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/sidebar" ||
+    endpoint.startsWith("/api/agent/v1/sidebar/")
+  ) {
+    return Response.json({
+      sort_mode: "default",
+      pinned_order: ["room_one"],
+      manual_order: [],
+      custom_sections: [
+        {
+          id: "sec_life",
+          name: "Daily Life",
+          room_ids: ["room_one"],
+          collapsed: false,
+          rooms: [
+            {
+              room_id: "room_one",
+              name: "Daily Ops",
+              kind: "group",
+              pinned: false,
+            },
+          ],
+        },
+      ],
+      collapsed_sections: {},
+      pinned_rooms: [],
+      ungrouped_rooms: [
+        {
+          room_id: "room_direct_1",
+          name: "Life Coach",
+          kind: "direct",
+          direct_agent_actor_id: "actor_agent_1",
+          pinned: false,
+        },
+      ],
+      updated_at: "2026-12-13T10:00:00Z",
+      ...(endpoint !== "/api/agent/v1/sidebar"
+        ? {
+            affected_section_id: "sec_life",
+            resolved_room_ids: ["room_one"],
+          }
+        : {}),
     });
   }
   return undefined;

@@ -1124,6 +1124,31 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     false,
 		Stage1SensitiveWrite:    true,
 	},
+
+	// Sidebar organization and custom Room groups CLI parity.
+	"sidebar_organization_get": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"sidebar_organization_update": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"sidebar_organization_pin": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
 }
 
 // LookupActionPolicy returns the declared ActionPolicy for action. Any action

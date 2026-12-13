@@ -1856,6 +1856,48 @@ func (e AgentSendTaskResponseDelivery) Valid() bool {
 	}
 }
 
+// Defines values for AgentSidebarRoomKind.
+const (
+	AgentSidebarRoomKindDirect AgentSidebarRoomKind = "direct"
+	AgentSidebarRoomKindGroup  AgentSidebarRoomKind = "group"
+	AgentSidebarRoomKindThread AgentSidebarRoomKind = "thread"
+)
+
+// Valid indicates whether the value is a known member of the AgentSidebarRoomKind enum.
+func (e AgentSidebarRoomKind) Valid() bool {
+	switch e {
+	case AgentSidebarRoomKindDirect:
+		return true
+	case AgentSidebarRoomKindGroup:
+		return true
+	case AgentSidebarRoomKindThread:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSidebarSortMode.
+const (
+	AgentSidebarSortModeDefault      AgentSidebarSortMode = "default"
+	AgentSidebarSortModeManual       AgentSidebarSortMode = "manual"
+	AgentSidebarSortModeRunningFirst AgentSidebarSortMode = "running-first"
+)
+
+// Valid indicates whether the value is a known member of the AgentSidebarSortMode enum.
+func (e AgentSidebarSortMode) Valid() bool {
+	switch e {
+	case AgentSidebarSortModeDefault:
+		return true
+	case AgentSidebarSortModeManual:
+		return true
+	case AgentSidebarSortModeRunningFirst:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentSystemStatusResponseBottleneck.
 const (
 	AgentSystemBottleneckHealthy             AgentSystemStatusResponseBottleneck = "healthy"
@@ -7389,6 +7431,108 @@ type AgentSetDocumentTitleSemanticOperation struct {
 	Title string `json:"title"`
 }
 
+// AgentSidebarCollapseRequest defines model for AgentSidebarCollapseRequest.
+type AgentSidebarCollapseRequest struct {
+	Collapsed   bool    `json:"collapsed"`
+	OperationId *string `json:"operation_id,omitempty"`
+	Section     string  `json:"section"`
+}
+
+// AgentSidebarCustomSection defines model for AgentSidebarCustomSection.
+type AgentSidebarCustomSection struct {
+	Collapsed bool                      `json:"collapsed"`
+	Id        string                    `json:"id"`
+	Name      string                    `json:"name"`
+	RoomIds   []string                  `json:"room_ids"`
+	Rooms     []AgentSidebarRoomSummary `json:"rooms"`
+}
+
+// AgentSidebarGroupCreateRequest defines model for AgentSidebarGroupCreateRequest.
+type AgentSidebarGroupCreateRequest struct {
+	AgentIds    *[]string `json:"agent_ids,omitempty"`
+	Collapsed   *bool     `json:"collapsed,omitempty"`
+	Id          *string   `json:"id,omitempty"`
+	Name        string    `json:"name"`
+	OperationId *string   `json:"operation_id,omitempty"`
+	RoomIds     *[]string `json:"room_ids,omitempty"`
+}
+
+// AgentSidebarGroupDeleteRequest defines model for AgentSidebarGroupDeleteRequest.
+type AgentSidebarGroupDeleteRequest struct {
+	Group       string  `json:"group"`
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
+// AgentSidebarGroupRenameRequest defines model for AgentSidebarGroupRenameRequest.
+type AgentSidebarGroupRenameRequest struct {
+	Group       string  `json:"group"`
+	Name        string  `json:"name"`
+	OperationId *string `json:"operation_id,omitempty"`
+}
+
+// AgentSidebarGroupRoomsRequest defines model for AgentSidebarGroupRoomsRequest.
+type AgentSidebarGroupRoomsRequest struct {
+	AgentIds    *[]string `json:"agent_ids,omitempty"`
+	Group       string    `json:"group"`
+	OperationId *string   `json:"operation_id,omitempty"`
+	RoomIds     *[]string `json:"room_ids,omitempty"`
+}
+
+// AgentSidebarOrganizationResponse Sponsor's synchronized sidebar room ordering, pinned rooms, and custom sections with resolved accessible Room metadata.
+type AgentSidebarOrganizationResponse struct {
+	AffectedSectionId *string                     `json:"affected_section_id,omitempty"`
+	CollapsedSections map[string]bool             `json:"collapsed_sections"`
+	CustomSections    []AgentSidebarCustomSection `json:"custom_sections"`
+	ManualOrder       []string                    `json:"manual_order"`
+	PinnedOrder       []string                    `json:"pinned_order"`
+	PinnedRooms       []AgentSidebarRoomSummary   `json:"pinned_rooms"`
+	Replayed          *bool                       `json:"replayed,omitempty"`
+	ResolvedRoomIds   *[]string                   `json:"resolved_room_ids,omitempty"`
+
+	// SortMode Ordering strategy for the Messages sidebar room list.
+	SortMode       AgentSidebarSortMode      `json:"sort_mode"`
+	UngroupedRooms []AgentSidebarRoomSummary `json:"ungrouped_rooms"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// AgentSidebarPinRequest defines model for AgentSidebarPinRequest.
+type AgentSidebarPinRequest struct {
+	AgentIds    *[]string `json:"agent_ids,omitempty"`
+	OperationId *string   `json:"operation_id,omitempty"`
+	OrderOnly   *bool     `json:"order_only,omitempty"`
+	Pinned      bool      `json:"pinned"`
+	RoomIds     *[]string `json:"room_ids,omitempty"`
+}
+
+// AgentSidebarRoomKind Sidebar Room category.
+type AgentSidebarRoomKind string
+
+// AgentSidebarRoomSummary defines model for AgentSidebarRoomSummary.
+type AgentSidebarRoomSummary struct {
+	DirectAgentActorId *string `json:"direct_agent_actor_id,omitempty"`
+
+	// Kind Sidebar Room category.
+	Kind   AgentSidebarRoomKind `json:"kind"`
+	Name   string               `json:"name"`
+	Pinned bool                 `json:"pinned"`
+	RoomId string               `json:"room_id"`
+}
+
+// AgentSidebarSortMode Ordering strategy for the Messages sidebar room list.
+type AgentSidebarSortMode string
+
+// AgentSidebarSortRequest defines model for AgentSidebarSortRequest.
+type AgentSidebarSortRequest struct {
+	ManualAgentIds *[]string `json:"manual_agent_ids,omitempty"`
+	ManualOrder    *[]string `json:"manual_order,omitempty"`
+	OperationId    *string   `json:"operation_id,omitempty"`
+
+	// SortMode Ordering strategy for the Messages sidebar room list.
+	SortMode AgentSidebarSortMode `json:"sort_mode"`
+}
+
 // AgentStopTaskRequest defines model for AgentStopTaskRequest.
 type AgentStopTaskRequest struct {
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
@@ -10627,6 +10771,30 @@ type UpsertAgentWatchPrRoutineJSONRequestBody = AgentWatchPrRoutineRequest
 
 // StopAgentWatchPrRoutineJSONRequestBody defines body for StopAgentWatchPrRoutine for application/json ContentType.
 type StopAgentWatchPrRoutineJSONRequestBody = AgentStopWatchPrRoutineRequest
+
+// SetAgentSidebarCollapseJSONRequestBody defines body for SetAgentSidebarCollapse for application/json ContentType.
+type SetAgentSidebarCollapseJSONRequestBody = AgentSidebarCollapseRequest
+
+// CreateAgentSidebarGroupJSONRequestBody defines body for CreateAgentSidebarGroup for application/json ContentType.
+type CreateAgentSidebarGroupJSONRequestBody = AgentSidebarGroupCreateRequest
+
+// DeleteAgentSidebarGroupJSONRequestBody defines body for DeleteAgentSidebarGroup for application/json ContentType.
+type DeleteAgentSidebarGroupJSONRequestBody = AgentSidebarGroupDeleteRequest
+
+// RenameAgentSidebarGroupJSONRequestBody defines body for RenameAgentSidebarGroup for application/json ContentType.
+type RenameAgentSidebarGroupJSONRequestBody = AgentSidebarGroupRenameRequest
+
+// AddAgentSidebarGroupRoomsJSONRequestBody defines body for AddAgentSidebarGroupRooms for application/json ContentType.
+type AddAgentSidebarGroupRoomsJSONRequestBody = AgentSidebarGroupRoomsRequest
+
+// RemoveAgentSidebarGroupRoomsJSONRequestBody defines body for RemoveAgentSidebarGroupRooms for application/json ContentType.
+type RemoveAgentSidebarGroupRoomsJSONRequestBody = AgentSidebarGroupRoomsRequest
+
+// SetAgentSidebarPinJSONRequestBody defines body for SetAgentSidebarPin for application/json ContentType.
+type SetAgentSidebarPinJSONRequestBody = AgentSidebarPinRequest
+
+// SetAgentSidebarSortJSONRequestBody defines body for SetAgentSidebarSort for application/json ContentType.
+type SetAgentSidebarSortJSONRequestBody = AgentSidebarSortRequest
 
 // CreateAgentTaskJSONRequestBody defines body for CreateAgentTask for application/json ContentType.
 type CreateAgentTaskJSONRequestBody = AgentCreateTaskRequest

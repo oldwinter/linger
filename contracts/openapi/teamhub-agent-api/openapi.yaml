@@ -1868,6 +1868,24 @@ paths:
     $ref: "../paths/agent-crew.yaml#/dryRun"
   /api/agent/v1/crew/resolve:
     $ref: "../paths/agent-crew.yaml#/resolve"
+  /api/agent/v1/sidebar:
+    $ref: "../paths/agent-sidebar.yaml#/get"
+  /api/agent/v1/sidebar/groups:
+    $ref: "../paths/agent-sidebar.yaml#/createGroup"
+  /api/agent/v1/sidebar/groups/rename:
+    $ref: "../paths/agent-sidebar.yaml#/renameGroup"
+  /api/agent/v1/sidebar/groups/delete:
+    $ref: "../paths/agent-sidebar.yaml#/deleteGroup"
+  /api/agent/v1/sidebar/groups/rooms/add:
+    $ref: "../paths/agent-sidebar.yaml#/addGroupRooms"
+  /api/agent/v1/sidebar/groups/rooms/remove:
+    $ref: "../paths/agent-sidebar.yaml#/removeGroupRooms"
+  /api/agent/v1/sidebar/sort:
+    $ref: "../paths/agent-sidebar.yaml#/setSort"
+  /api/agent/v1/sidebar/collapse:
+    $ref: "../paths/agent-sidebar.yaml#/setCollapse"
+  /api/agent/v1/sidebar/pin:
+    $ref: "../paths/agent-sidebar.yaml#/setPin"
 components:
   schemas:
     AgentMessageCommitMetadata:

@@ -163,6 +163,15 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/work-items/get", nil, a.getAgentCliWorkItem),
 		route(http.MethodPost, "/api/agent/v1/work-items/updates", nil, a.updateAgentCliWorkItem),
 		route(http.MethodPost, "/api/agent/v1/work-items/transitions", nil, a.transitionAgentCliWorkItem),
+		route(http.MethodGet, "/api/agent/v1/sidebar", nil, a.getAgentSidebarOrganization),
+		route(http.MethodPost, "/api/agent/v1/sidebar/groups", nil, a.createAgentSidebarGroup),
+		route(http.MethodPost, "/api/agent/v1/sidebar/groups/rename", nil, a.renameAgentSidebarGroup),
+		route(http.MethodPost, "/api/agent/v1/sidebar/groups/delete", nil, a.deleteAgentSidebarGroup),
+		route(http.MethodPost, "/api/agent/v1/sidebar/groups/rooms/add", nil, a.addAgentSidebarGroupRooms),
+		route(http.MethodPost, "/api/agent/v1/sidebar/groups/rooms/remove", nil, a.removeAgentSidebarGroupRooms),
+		route(http.MethodPost, "/api/agent/v1/sidebar/sort", nil, a.setAgentSidebarSort),
+		route(http.MethodPost, "/api/agent/v1/sidebar/collapse", nil, a.setAgentSidebarCollapse),
+		route(http.MethodPost, "/api/agent/v1/sidebar/pin", nil, a.setAgentSidebarPin),
 	}
 }
 

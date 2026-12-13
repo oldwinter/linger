@@ -592,7 +592,8 @@ export type TeamHubInvalidationResource =
   | "herdr-core"
   | "local-models"
   | "local-speech"
-  | "local-tts";
+  | "local-tts"
+  | "sidebar-organization";
 export interface TeamHubResourceInvalidation {
   id: string;
   resource: TeamHubInvalidationResource;

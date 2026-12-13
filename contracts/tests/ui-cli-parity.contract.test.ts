@@ -438,6 +438,30 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "wiki_garden_export",
     });
 
+    // Sidebar organization and Room pinning ship with full CLI parity.
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/sidebar-organization"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["sidebar", "show"],
+      server_action: "sidebar_organization_get",
+    });
+    expect(
+      byKey.get("PUT /v0/tenants/{tenantId}/sidebar-organization"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["sidebar", "group", "create"],
+      server_action: "sidebar_organization_update",
+    });
+    expect(byKey.get("PUT /v0/rooms/{roomId}/pin")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["sidebar", "pin"],
+      server_action: "sidebar_organization_pin",
+    });
+
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),

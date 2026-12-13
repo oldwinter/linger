@@ -15,6 +15,7 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { TeamHubEventSync } from "../event-sync";
 import { RoomSecondaryNavigation } from "../room-secondary-navigation";
 import {
   DEFAULT_SIDEBAR_ORGANIZATION,
@@ -563,6 +564,7 @@ describe("sidebar-organization-sync", () => {
     render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
+          <TeamHubEventSync />
           <MemoryRouter>
             <RoomSecondaryNavigation
               accountId={runtime.seed.identity.account.id}
@@ -601,5 +603,86 @@ describe("sidebar-organization-sync", () => {
         sort_mode: "running-first",
       },
     });
+  });
+
+  it("refetches and applies updated sidebar groups immediately on sidebar-organization SSE invalidation", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let getCount = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/sidebar-organization",
+      () => {
+        getCount += 1;
+        if (getCount === 1) {
+          return {
+            organization: {
+              collapsed_sections: {},
+              custom_sections: [],
+              manual_order: [],
+              pinned_order: [],
+              sort_mode: "default",
+            },
+            updated_at: "2026-12-13T08:00:00Z",
+          };
+        }
+        return {
+          organization: {
+            collapsed_sections: {},
+            custom_sections: [
+              {
+                id: "sec_agent_created",
+                name: "Daily Life",
+                room_ids: [runtime.seed.rooms[0]!.id],
+              },
+            ],
+            manual_order: [],
+            pinned_order: [],
+            sort_mode: "running-first",
+          },
+          updated_at: "2026-12-13T08:01:00Z",
+        };
+      },
+    );
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <TeamHubEventSync />
+          <MemoryRouter>
+            <RoomSecondaryNavigation
+              accountId={runtime.seed.identity.account.id}
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={runtime.seed.rooms}
+              tenant={runtime.seed.tenant}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(getCount).toBe(1);
+    });
+    expect(
+      screen.queryByRole("button", { name: "Daily Life" }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      runtime.events.emitSignal({
+        hint: {
+          id: runtime.seed.tenant.id,
+          resource: "sidebar-organization",
+          tenant_id: runtime.seed.tenant.id,
+        },
+        type: "resource.invalidated",
+      });
+    });
+
+    expect(
+      await screen.findByRole("button", { name: "Daily Life" }),
+    ).toBeVisible();
+    expect(getCount).toBeGreaterThanOrEqual(2);
   });
 });

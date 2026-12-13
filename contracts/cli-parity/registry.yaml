@@ -1291,10 +1291,14 @@ operations:
   - method: PUT
     path: /v0/rooms/{roomId}/pin
     operation_id: updateRoomPin
-    domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    domain: sidebar
+    status: mapped
+    tier: B
+    mapped_cli:
+      - sidebar
+      - pin
+    server_action: sidebar_organization_pin
+    notes: Atomically pins/unpins Rooms or Sponsor-owned Agents' Direct Rooms and updates synchronized pinned_order.
   - method: GET
     path: /v0/rooms/{roomId}/pins
     operation_id: listMessagePins
@@ -3385,17 +3389,26 @@ operations:
   - method: GET
     path: /v0/tenants/{tenantId}/sidebar-organization
     operation_id: getRoomSidebarOrganization
-    domain: room
-    status: exempt
-    exemption_reason: browser_ephemeral
-    notes: Human sidebar visual layout preference.
+    domain: sidebar
+    status: mapped
+    tier: A
+    mapped_cli:
+      - sidebar
+      - show
+    server_action: sidebar_organization_get
+    notes: Synchronized sidebar sort mode, pinned rooms, custom sections, and accessible Room metadata.
   - method: PUT
     path: /v0/tenants/{tenantId}/sidebar-organization
     operation_id: putRoomSidebarOrganization
-    domain: room
-    status: exempt
-    exemption_reason: browser_ephemeral
-    notes: Human sidebar visual layout preference.
+    domain: sidebar
+    status: mapped
+    tier: B
+    mapped_cli:
+      - sidebar
+      - group
+      - create
+    server_action: sidebar_organization_update
+    notes: Atomic sidebar group create/rename/delete/add/remove, sort, and collapse CLI operations mutate the shared room_sidebar_organizations store without overwriting unrelated sections.
   - method: GET
     path: /v0/tenants/{tenantId}/skill-manifests
     operation_id: listSkillManifests
