@@ -25,7 +25,8 @@ const LazyMessageReferenceCitations = lazy(async () => ({
 
 /**
  * Lightweight Room Chat slot that checks whether an Agent message carries
- * non-image file/document references and lazy-loads the citations strip only on demand.
+ * inline document citations (excluding standalone document/file/attachment
+ * cards already rendered by MessageRow) and lazy-loads the citations strip.
  */
 export function MessageReferenceCitationsSlot({
   message,
@@ -36,21 +37,9 @@ export function MessageReferenceCitationsSlot({
     typeof MessageReferenceCitations
   >["onOpenMessageFile"];
 }) {
-  const isNonImage = (mediaType: unknown) =>
-    typeof mediaType !== "string" ||
-    !mediaType.trim().toLowerCase().startsWith("image/");
-  const hasRef =
-    message.attachments?.some(
-      (attachment) =>
-        attachment?.available &&
-        Boolean(attachment.filename) &&
-        isNonImage(attachment.media_type),
-    ) ||
-    message.segments?.some(
-      (segment) =>
-        segment.type === "document" ||
-        (segment.type === "file" && isNonImage(segment.media_type)),
-    );
+  const hasRef = message.segments?.some(
+    (segment) => segment.type === "document" && segment.presentation !== "card",
+  );
   if (!hasRef) return null;
   return (
     <Suspense fallback={null}>

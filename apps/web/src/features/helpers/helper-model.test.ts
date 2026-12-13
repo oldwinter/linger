@@ -366,12 +366,23 @@ describe("helper-model", () => {
   });
 
   describe("extractMessageCitations and sidebar grouping preference", () => {
-    it("extracts deduplicated document and file citations from message segments", () => {
+    it("extracts deduplicated inline document citations without duplicating standalone document cards, file segments, or attachments", () => {
       const message = {
         id: "m-1",
         segments: [
           { type: "document", document_id: "doc-1", content: "@Care Notes" },
-          { type: "document", document_id: "doc-1", content: "@Care Notes" },
+          {
+            type: "document",
+            document_id: "doc-1",
+            content: "@Care Notes",
+            presentation: "inline",
+          },
+          {
+            type: "document",
+            document_id: "doc-card",
+            content: "Plan.md",
+            presentation: "card",
+          },
           {
             type: "file",
             document_id: "doc-2",
@@ -390,6 +401,14 @@ describe("helper-model", () => {
         ],
         attachments: [
           {
+            id: "att-txt",
+            document_id: "doc-retry",
+            document_version_id: "ver-retry",
+            filename: "retry.txt",
+            media_type: "text/plain",
+            available: true,
+          },
+          {
             id: "att-img",
             document_id: "doc-img",
             document_version_id: "ver-img",
@@ -406,12 +425,6 @@ describe("helper-model", () => {
           kind: "document",
           documentId: "doc-1",
           title: "Care Notes",
-        },
-        {
-          id: "file:doc-2:ver-1",
-          kind: "file",
-          documentId: "doc-2",
-          title: "checklist.md",
         },
       ]);
     });
