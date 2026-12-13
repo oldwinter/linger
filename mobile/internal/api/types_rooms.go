@@ -240,23 +240,39 @@ type RoomRunStatusAgentRef struct {
 
 // RoomRunStatus represents an active/completed/aborted Agent Run in a Room.
 type RoomRunStatus struct {
-	RunID           string                        `json:"run_id"`
-	RoomID          string                        `json:"room_id"`
-	Agent           RoomRunStatusAgentRef         `json:"agent"`
-	Status          string                        `json:"status"` // "active" | "completed" | "aborted"
-	Queued          *bool                         `json:"queued,omitempty"`
-	VisibilityKind  *string                       `json:"visibility_kind,omitempty"`
-	QueueAhead      *int32                        `json:"queue_ahead,omitempty"`
-	VisibilityTitle *string                       `json:"visibility_title,omitempty"`
-	EventOrdinal    int64                         `json:"event_ordinal"`
-	Replied         bool                          `json:"replied"`
-	StopReason      *string                       `json:"stop_reason,omitempty"`
-	AttemptCount    *int32                        `json:"attempt_count,omitempty"`
-	FinishedAt      *time.Time                    `json:"finished_at,omitempty"`
-	Failure         *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
-	Usage           *RoomRunUsageSummary          `json:"usage,omitempty"`
-	CreatedAt       time.Time                     `json:"created_at"`
-	UpdatedAt       time.Time                     `json:"updated_at"`
+	RunID                     string                        `json:"run_id"`
+	RoomID                    string                        `json:"room_id"`
+	Agent                     RoomRunStatusAgentRef         `json:"agent"`
+	Status                    string                        `json:"status"` // "active" | "completed" | "aborted"
+	Queued                    *bool                         `json:"queued,omitempty"`
+	VisibilityKind            *string                       `json:"visibility_kind,omitempty"`
+	QueueAhead                *int32                        `json:"queue_ahead,omitempty"`
+	VisibilityTitle           *string                       `json:"visibility_title,omitempty"`
+	EventOrdinal              int64                         `json:"event_ordinal"`
+	Replied                   bool                          `json:"replied"`
+	StopReason                *string                       `json:"stop_reason,omitempty"`
+	AttemptCount              *int32                        `json:"attempt_count,omitempty"`
+	FinishedAt                *time.Time                    `json:"finished_at,omitempty"`
+	Failure                   *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
+	Usage                     *RoomRunUsageSummary          `json:"usage,omitempty"`
+	RecoveryOrigin            *string                       `json:"recovery_origin,omitempty"`
+	ResumedFromRunID          *string                       `json:"resumed_from_run_id,omitempty"`
+	ResumeAvailable           *bool                         `json:"resume_available,omitempty"`
+	RecoverySuppressionReason *string                       `json:"recovery_suppression_reason,omitempty"`
+	RecoveryInterruptedCause  *string                       `json:"recovery_interrupted_cause,omitempty"`
+	RecoveryAttemptNumber     *int32                        `json:"recovery_attempt_number,omitempty"`
+	RecoveryMaxAttempts       *int32                        `json:"recovery_max_attempts,omitempty"`
+	CreatedAt                 time.Time                     `json:"created_at"`
+	UpdatedAt                 time.Time                     `json:"updated_at"`
+}
+
+// RoomRunResumeResult mirrors POST /v1/rooms/:roomId/runs/:runId/resume.
+type RoomRunResumeResult struct {
+	SourceRunID    string  `json:"source_run_id"`
+	Status         string  `json:"status"`
+	ResumedRunID   *string `json:"resumed_run_id,omitempty"`
+	AgentActorID   *string `json:"agent_actor_id,omitempty"`
+	RecoveryOrigin *string `json:"recovery_origin,omitempty"`
 }
 
 // RoomRunStatusList wraps GET /v0/rooms/:roomId/run-statuses.

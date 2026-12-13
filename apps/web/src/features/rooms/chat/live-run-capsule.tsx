@@ -30,6 +30,7 @@ import {
   parseRecoveryRetryInfo,
   type ParsedModelRetryInfo,
 } from "../runtime-status/runtime-tool-presentation";
+import { RestartResumeDetailsCallout } from "../runtime-status/restart-resume-pill";
 import { latestPlan, type SteerPlanStep } from "../steer-run";
 import { steerRunMessages } from "../steer-run.messages";
 import type { MessageComposition } from "./message-composer";
@@ -193,6 +194,8 @@ export function LiveRunDetailsPanel({
           retryInfo={recoveryState.retry}
         />
       </div>
+
+      <RestartResumeDetailsCallout run={run} />
 
       {steps.length > 0 ? (
         <ol

@@ -194,6 +194,7 @@
   "state.toast.all_caught_up": "全部房间已标记为已读",
   "state.toast.run_cancel_requested": "已请求停止运行",
   "state.toast.inputs_redelivered": "已重新投递未确认输入",
+  "state.toast.run_resumed": "已继续被中断的运行",
   "state.toast.recheck_requested": "已请求重新检测硬件",
   "state.toast.model_source_updated": "模型来源已切换为 {source}",
   "state.toast.host_updated": "主机设置已更新",

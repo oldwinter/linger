@@ -40,6 +40,7 @@ import type {
   TeamHubMessage,
   TeamHubMessageDocumentSegment,
   TeamHubRoomRunRedeliverResult,
+  TeamHubRoomRunResumeResult,
   TeamHubRunStatus,
   TeamHubMessageFileSegment,
   TeamHubMessageReactionId,
@@ -124,6 +125,10 @@ interface MessageTimelineProps {
   /** Messages are about to appear, so an empty Room is not a fresh start. */
   messagesArriving?: boolean;
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
+  resumeRoomRun?: (
+    runId: string,
+    requestId: string,
+  ) => Promise<TeamHubRoomRunResumeResult>;
   runStatuses?: readonly TeamHubRunStatus[];
   scopeKey?: readonly string[];
   /** Committed live reply IDs that already streamed in place via VoiceLiveReplyRow. */
@@ -204,6 +209,7 @@ export function MessageTimeline({
   messages,
   messagesArriving = false,
   redeliverRoomRun,
+  resumeRoomRun,
   runStatuses = EMPTY_RUN_STATUSES,
   scopeKey = EMPTY_SCOPE_KEY,
   settledLiveReplyMessageIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
@@ -787,6 +793,7 @@ export function MessageTimeline({
             <TerminalRunNoticeRows
               onOpenAgentActivity={onOpenAgentActivity}
               redeliverRoomRun={redeliverRoomRun}
+              resumeRoomRun={resumeRoomRun}
               rows={terminalRunNotices}
               scopeKey={scopeKey}
               t={t}

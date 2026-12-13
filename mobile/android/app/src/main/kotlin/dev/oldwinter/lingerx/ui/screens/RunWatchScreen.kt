@@ -52,11 +52,17 @@ import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomRunStatusDto
 import dev.oldwinter.lingerx.core.RunActivity
 import dev.oldwinter.lingerx.core.RunActivityFilter
+import dev.oldwinter.lingerx.core.RunCoreGateway
 import dev.oldwinter.lingerx.core.RunElapsed
 import dev.oldwinter.lingerx.core.RunPresentationFold
+import dev.oldwinter.lingerx.core.RunRecoveryBadgeKind
+import dev.oldwinter.lingerx.core.RunRecoveryCauseKind
+import dev.oldwinter.lingerx.core.RunRecoverySummary
+import dev.oldwinter.lingerx.core.RunResumePromptKind
 import dev.oldwinter.lingerx.core.RunStatus
 import dev.oldwinter.lingerx.core.RunTone
 import dev.oldwinter.lingerx.core.RunWatchController
+import dev.oldwinter.lingerx.core.dispatchManualResumeRun
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -72,9 +78,13 @@ import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.components.TurnTelemetryStrip
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.util.UUID
 
 /**
  * Live Run Watch: streamed presentation output, Execution Plan checklist,
@@ -122,11 +132,14 @@ fun RunWatchScreen(
 
     val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
     val redeliveredToast = stringResource(R.string.runwatch_redelivered_toast)
-    fun report(resp: ActionResponseDto, okMessage: String) {
+    val resumedToast = stringResource(R.string.runwatch_recovery_resumed_toast)
+    val resumeFailedToast = stringResource(R.string.runwatch_recovery_resume_failed_toast)
+    fun report(resp: ActionResponseDto, okMessage: String, fallbackError: String? = null) {
         if (resp.ok) {
             onShowToast(okMessage, false)
         } else {
-            resp.message?.takeIf { it.isNotBlank() }?.let { onShowToast(it, true) }
+            val errMsg = resp.message?.takeIf { it.isNotBlank() } ?: fallbackError
+            errMsg?.let { onShowToast(it, true) }
         }
     }
 
@@ -226,6 +239,9 @@ fun RunWatchScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (model.recovery.badgeKind != RunRecoveryBadgeKind.NONE) {
+                        RunRecoveryCallout(recovery = model.recovery)
+                    }
                     if (model.statusDetail.isNotBlank()) {
                         Text(
                             text = model.statusDetail,
@@ -233,7 +249,7 @@ fun RunWatchScreen(
                             color = colors.inkSecondary,
                         )
                     }
-                    if (model.failureCode.isNotBlank()) {
+                    if (model.failureCode.isNotBlank() && !model.recovery.canManualResume) {
                         Text(
                             text = stringResource(R.string.runwatch_failure, model.failureCode),
                             style = TownTheme.typography.meta,
@@ -245,6 +261,22 @@ fun RunWatchScreen(
                             label = stringResource(R.string.runwatch_stop_run),
                             onClick = { showStopSheet = true },
                             loading = state.stopping,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (model.recovery.canManualResume) {
+                        TownSecondaryButton(
+                            label = stringResource(
+                                if (model.recovery.isCapExhausted) {
+                                    R.string.runwatch_recovery_resume_anyway
+                                } else {
+                                    R.string.runwatch_recovery_resume
+                                },
+                            ),
+                            onClick = {
+                                controller.resumeRun { report(it, resumedToast, resumeFailedToast) }
+                            },
+                            loading = state.resuming,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -416,19 +448,30 @@ fun RunStopConfirmSheet(
 
 /**
  * Quiet one-line Room Chat banner for the room's active (or just aborted) run.
- * Renders nothing when the room has no such run.
+ * Surfaces L2 restart-resume pills for auto-resumed active runs and a quiet
+ * one-click Resume CTA for interrupted runs excluded from auto-resume.
  */
 @Composable
 fun RunWatchChatBanner(
     runs: List<RoomRunStatusDto>,
     onOpenRunWatch: (runId: String) -> Unit,
+    nativeCoreActive: Boolean = false,
+    onShowToast: (String) -> Unit = {},
+    gateway: RunCoreGateway = runCoreGateway(nativeCoreActive),
 ) {
     val run = RunPresentationFold.bannerRun(runs) ?: return
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val scope = rememberCoroutineScope()
     val name = run.agent.displayName.ifBlank { stringResource(R.string.common_default_agent) }
     val active = run.isActive
+    val recovery = remember(run) { RunPresentationFold.recoverySummary(run) }
     var now by remember(run.runId) { mutableStateOf(Instant.now()) }
+    var resuming by remember(run.runId) { mutableStateOf(false) }
+    val resumeRequestId = remember(run.runId) { "android:${UUID.randomUUID()}" }
+    val resumedToast = stringResource(R.string.runwatch_recovery_resumed_toast)
+    val resumeFailedToast = stringResource(R.string.runwatch_recovery_resume_failed_toast)
+
     LaunchedEffect(run.runId, active) {
         now = Instant.now()
         while (active) {
@@ -437,55 +480,187 @@ fun RunWatchChatBanner(
         }
     }
     val elapsed = elapsedLabel(run.createdAt, now)
-    val message = if (active) {
-        if (elapsed != null) {
+    val message = when {
+        active -> if (elapsed != null) {
             stringResource(R.string.runwatch_banner_working, name, elapsed)
         } else {
             "$name \u00B7 ${runStatusLabel("working")}"
         }
-    } else {
-        stringResource(R.string.runwatch_banner_stopped, name)
+        recovery.resumePrompt == RunResumePromptKind.CAP_EXHAUSTED ->
+            stringResource(R.string.runwatch_recovery_cap_exhausted, name)
+        recovery.resumePrompt == RunResumePromptKind.PAUSED_ON_QUIT ->
+            stringResource(R.string.runwatch_recovery_paused_on_quit, name)
+        recovery.resumePrompt == RunResumePromptKind.INTERRUPTED ->
+            stringResource(R.string.runwatch_recovery_interrupted, name)
+        else -> stringResource(R.string.runwatch_banner_stopped, name)
     }
-    Row(
+    val badgeLabel = recoveryBadgeLabel(recovery)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = TownTheme.spacing.touchTarget)
+                .clickable(role = Role.Button) {
+                    haptics?.tick()
+                    onOpenRunWatch(run.runId)
+                }
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (active) colors.infoDot else colors.warn),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = message,
+                    style = TownTheme.typography.meta,
+                    color = colors.inkSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (badgeLabel != null) {
+                    TownBadge(
+                        label = badgeLabel,
+                        dotColor = if (recovery.badgeKind == RunRecoveryBadgeKind.AUTO_RESUMED) {
+                            colors.infoDot
+                        } else {
+                            colors.inkMuted
+                        },
+                    )
+                }
+            }
+            if (recovery.canManualResume && gateway.isActive && run.roomId.isNotBlank()) {
+                val ctaLabel = when {
+                    resuming -> stringResource(R.string.runwatch_recovery_resuming)
+                    recovery.isCapExhausted -> stringResource(R.string.runwatch_recovery_resume_anyway)
+                    else -> stringResource(R.string.runwatch_recovery_resume)
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.surfaceElevated)
+                        .border(0.75.dp, colors.borderHairline, RoundedCornerShape(999.dp))
+                        .clickable(enabled = !resuming, role = Role.Button) {
+                            if (resuming) return@clickable
+                            haptics?.tick()
+                            resuming = true
+                            scope.launch(Dispatchers.IO) {
+                                val resp = dispatchManualResumeRun(
+                                    gateway = gateway,
+                                    roomId = run.roomId,
+                                    runId = run.runId,
+                                    requestId = resumeRequestId,
+                                )
+                                withContext(Dispatchers.Main) {
+                                    resuming = false
+                                    if (resp.ok) {
+                                        onShowToast(resumedToast)
+                                    } else {
+                                        onShowToast(
+                                            resp.message?.takeIf { it.isNotBlank() } ?: resumeFailedToast,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = ctaLabel,
+                        style = TownTheme.typography.badge,
+                        color = colors.ink,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Text(
+                    text = stringResource(if (active) R.string.runwatch_banner_watch else R.string.runwatch_banner_view),
+                    style = TownTheme.typography.badge,
+                    color = colors.ink,
+                    maxLines = 1,
+                )
+                TownIcon(
+                    resId = R.drawable.ic_town_chevron_right,
+                    contentDescription = null,
+                    size = 12.dp,
+                    tint = colors.inkMuted,
+                )
+            }
+        }
+        TownHairline(color = colors.borderHairline)
+    }
+}
+
+@Composable
+private fun RunRecoveryCallout(recovery: RunRecoverySummary) {
+    val colors = TownTheme.colors
+    val badge = recoveryBadgeLabel(recovery) ?: return
+    val causeText = when (recovery.causeKind) {
+        RunRecoveryCauseKind.UPDATE_INSTALL -> stringResource(R.string.runwatch_recovery_cause_update_install)
+        RunRecoveryCauseKind.HOST_RESTART -> stringResource(R.string.runwatch_recovery_cause_host_restart)
+        RunRecoveryCauseKind.MANUAL_QUIT -> stringResource(R.string.runwatch_recovery_cause_manual_quit)
+        RunRecoveryCauseKind.PROCESS_INTERRUPTED -> stringResource(R.string.runwatch_recovery_cause_process_interrupted)
+        RunRecoveryCauseKind.NONE -> null
+    }
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .clickable(role = Role.Button) {
-                haptics?.tick()
-                onOpenRunWatch(run.runId)
-            }
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.surfaceElevated)
+            .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(if (active) colors.infoDot else colors.warn),
+        TownBadge(
+            label = badge,
+            dotColor = if (recovery.badgeKind == RunRecoveryBadgeKind.AUTO_RESUMED) {
+                colors.infoDot
+            } else {
+                colors.inkMuted
+            },
         )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = colors.inkSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = stringResource(if (active) R.string.runwatch_banner_watch else R.string.runwatch_banner_view),
-            style = TownTheme.typography.badge,
-            color = colors.ink,
-            maxLines = 1,
-        )
-        TownIcon(
-            resId = R.drawable.ic_town_chevron_right,
-            contentDescription = null,
-            size = 12.dp,
-            tint = colors.inkMuted,
-        )
+        if (causeText != null) {
+            Text(
+                text = causeText,
+                style = TownTheme.typography.meta,
+                color = colors.inkSecondary,
+            )
+        }
+        if (recovery.resumedFromRunId.isNotBlank()) {
+            Text(
+                text = stringResource(
+                    R.string.runwatch_recovery_prior_run,
+                    recovery.resumedFromRunId.takeLast(10),
+                ),
+                style = TownTheme.typography.code.copy(fontSize = 11.sp),
+                color = colors.inkMuted,
+            )
+        }
     }
-    TownHairline(color = colors.borderHairline)
+}
+
+@Composable
+fun recoveryBadgeLabel(recovery: RunRecoverySummary): String? = when (recovery.badgeKind) {
+    RunRecoveryBadgeKind.AUTO_RESUMED -> if (recovery.showAttemptFraction) {
+        stringResource(
+            R.string.runwatch_recovery_auto_resumed_attempt,
+            recovery.attemptNumber,
+            recovery.maxAttempts,
+        )
+    } else {
+        stringResource(R.string.runwatch_recovery_auto_resumed)
+    }
+    RunRecoveryBadgeKind.MANUAL_RESUMED -> stringResource(R.string.runwatch_recovery_manual_resumed)
+    RunRecoveryBadgeKind.NONE -> null
 }
 
 @Composable

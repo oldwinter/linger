@@ -129,13 +129,17 @@ func (l *runStatusLog) publish(ctx context.Context, queries *store.Queries) erro
 		}
 		l.run.Replied = run.Replied
 	}
-	var recoveryOrigin, resumedFromRunID, recoverySuppressionReason string
+	var recoveryOrigin, resumedFromRunID, recoverySuppressionReason, recoveryInterruptedCause string
+	var recoveryAttemptNumber, recoveryMaxAttempts int32
 	var resumeAvailable bool
 	if proj, projErr := queries.GetRestartRecoveryProjectionForRun(ctx, run.RunID); projErr == nil {
 		recoveryOrigin = proj.RecoveryOrigin
 		resumedFromRunID = proj.ResumedFromRunID
 		resumeAvailable = proj.ResumeAvailable
 		recoverySuppressionReason = proj.RecoverySuppressionReason
+		recoveryInterruptedCause = proj.RecoveryInterruptedCause
+		recoveryAttemptNumber = proj.RecoveryAttemptNumber
+		recoveryMaxAttempts = proj.RecoveryMaxAttempts
 	} else if !isNoRows(projErr) {
 		return projErr
 	}
@@ -153,7 +157,9 @@ func (l *runStatusLog) publish(ctx context.Context, queries *store.Queries) erro
 			VisibilityKind: run.VisibilityKind, QueueAhead: OptionalQueueAhead(run.QueueAhead), VisibilityTitle: run.VisibilityTitle,
 			RecoveryOrigin: recoveryOrigin, ResumedFromRunID: resumedFromRunID,
 			ResumeAvailable: resumeAvailable, RecoverySuppressionReason: recoverySuppressionReason,
-			CreatedAt: run.CreatedAt, UpdatedAt: run.UpdatedAt,
+			RecoveryInterruptedCause: recoveryInterruptedCause, RecoveryAttemptNumber: recoveryAttemptNumber,
+			RecoveryMaxAttempts: recoveryMaxAttempts,
+			CreatedAt:           run.CreatedAt, UpdatedAt: run.UpdatedAt,
 		})},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -202,6 +208,9 @@ type RoomRunStatusFields struct {
 	ResumedFromRunID          string
 	ResumeAvailable           bool
 	RecoverySuppressionReason string
+	RecoveryInterruptedCause  string
+	RecoveryAttemptNumber     int32
+	RecoveryMaxAttempts       int32
 	CreatedAt                 pgtype.Timestamptz
 	UpdatedAt                 pgtype.Timestamptz
 }
@@ -269,6 +278,18 @@ func RoomRunStatus(fields RoomRunStatusFields) httpapi.RoomRunStatus {
 	if fields.RecoverySuppressionReason != "" {
 		reason := fields.RecoverySuppressionReason
 		status.RecoverySuppressionReason = &reason
+	}
+	if fields.RecoveryInterruptedCause != "" {
+		cause := fields.RecoveryInterruptedCause
+		status.RecoveryInterruptedCause = &cause
+	}
+	if fields.RecoveryAttemptNumber > 0 {
+		attempt := fields.RecoveryAttemptNumber
+		status.RecoveryAttemptNumber = &attempt
+	}
+	if fields.RecoveryMaxAttempts > 0 {
+		maxAttempts := fields.RecoveryMaxAttempts
+		status.RecoveryMaxAttempts = &maxAttempts
 	}
 	return status
 }

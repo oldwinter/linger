@@ -12,6 +12,14 @@ export type TeamHubRoomRunCancelResult =
   components["schemas"]["RoomRunCancelResult"];
 export type TeamHubRoomRunRedeliverResult =
   components["schemas"]["RoomRunRedeliverResult"];
+export type TeamHubRoomRunRecoveryOrigin =
+  components["schemas"]["RoomRunRecoveryOrigin"];
+export type TeamHubRoomRunResumeResult =
+  components["schemas"]["RoomRunResumeResult"];
+export type TeamHubRestartResumeSettings =
+  components["schemas"]["RestartResumeSettings"];
+export type TeamHubRestartResumeSettingsUpdateRequest =
+  components["schemas"]["RestartResumeSettingsUpdateRequest"];
 export type TeamHubRoomQueuedMessage =
   components["schemas"]["RoomQueuedMessage"];
 export type TeamHubRoomQueuedMessageList =
@@ -423,6 +431,13 @@ export interface TeamHubRunStatus {
   visibility_kind?: TeamHubRunVisibilityKind;
   queue_ahead?: number;
   visibility_title?: string;
+  recovery_origin?: TeamHubRoomRunRecoveryOrigin;
+  resumed_from_run_id?: string;
+  resume_available?: boolean;
+  recovery_suppression_reason?: string;
+  recovery_interrupted_cause?: string;
+  recovery_attempt_number?: number;
+  recovery_max_attempts?: number;
   created_at: string;
   updated_at: string;
 }

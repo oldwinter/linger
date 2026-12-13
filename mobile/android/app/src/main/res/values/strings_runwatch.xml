@@ -44,6 +44,24 @@
     <string name="runwatch_banner_watch">Watch Live</string>
     <string name="runwatch_banner_view">View Run</string>
 
+    <!-- L2 Restart-Resume recovery -->
+    <string name="runwatch_recovery_auto_resumed">Restarted \u00B7 Auto-resumed</string>
+    <string name="runwatch_recovery_auto_resumed_attempt">Restarted \u00B7 Auto-resumed (%1$d/%2$d)</string>
+    <string name="runwatch_recovery_manual_resumed">Resumed</string>
+    <string name="runwatch_recovery_cause_process_interrupted">Interrupted by unexpected restart</string>
+    <string name="runwatch_recovery_cause_update_install">Interrupted by update</string>
+    <string name="runwatch_recovery_cause_host_restart">Interrupted by host disconnect</string>
+    <string name="runwatch_recovery_cause_manual_quit">Paused when LingerX quit</string>
+    <string name="runwatch_recovery_prior_run">Continuing from run %1$s</string>
+    <string name="runwatch_recovery_interrupted">%1$s \u00B7 Interrupted by restart</string>
+    <string name="runwatch_recovery_paused_on_quit">%1$s \u00B7 Paused on quit</string>
+    <string name="runwatch_recovery_cap_exhausted">%1$s \u00B7 Auto-resume paused after repeated interruption</string>
+    <string name="runwatch_recovery_resume">Resume</string>
+    <string name="runwatch_recovery_resume_anyway">Resume anyway</string>
+    <string name="runwatch_recovery_resuming">Resuming\u2026</string>
+    <string name="runwatch_recovery_resumed_toast">Interrupted run resumed.</string>
+    <string name="runwatch_recovery_resume_failed_toast">Resume failed. Try again.</string>
+
     <!-- Live tab: runs, background tasks, snooze -->
     <string name="runwatch_live_tab_runs">Runs</string>
     <string name="runwatch_live_runs_section">Agent runs</string>

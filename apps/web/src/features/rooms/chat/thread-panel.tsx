@@ -620,6 +620,7 @@ function ThreadPanelContent({
               }
             }}
             redeliverRoomRun={conversation.dock.redeliverRoomRun}
+            resumeRoomRun={conversation.dock.resumeRoomRun}
             runStatuses={conversation.streamingRunStatuses}
             runtimePresentationEventsByRunStatusId={
               conversation.agentStreaming.runtimePresentationEventsByRunStatusId

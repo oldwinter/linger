@@ -24,6 +24,27 @@ export function runStatusView(run: TeamHubRoomRunStatus): TeamHubRunStatus {
     ...(run.visibility_title === undefined
       ? {}
       : { visibility_title: run.visibility_title }),
+    ...(run.recovery_origin === undefined
+      ? {}
+      : { recovery_origin: run.recovery_origin }),
+    ...(run.resumed_from_run_id === undefined
+      ? {}
+      : { resumed_from_run_id: run.resumed_from_run_id }),
+    ...(run.resume_available === undefined
+      ? {}
+      : { resume_available: run.resume_available }),
+    ...(run.recovery_suppression_reason === undefined
+      ? {}
+      : { recovery_suppression_reason: run.recovery_suppression_reason }),
+    ...(run.recovery_interrupted_cause === undefined
+      ? {}
+      : { recovery_interrupted_cause: run.recovery_interrupted_cause }),
+    ...(run.recovery_attempt_number === undefined
+      ? {}
+      : { recovery_attempt_number: run.recovery_attempt_number }),
+    ...(run.recovery_max_attempts === undefined
+      ? {}
+      : { recovery_max_attempts: run.recovery_max_attempts }),
     created_at: run.created_at,
     updated_at: run.updated_at,
   };

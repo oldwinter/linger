@@ -323,6 +323,13 @@ export function useRoomConversation({
           { params: { path: { roomId, runId } } },
         ),
       ),
+    resumeRoomRun: (runId, requestId) =>
+      teamHubData(
+        client.api.POST("/v1/rooms/{roomId}/runs/{runId}/resume", {
+          params: { path: { roomId, runId } },
+          body: { request_id: requestId },
+        }),
+      ),
     runStatuses: streamingRunStatuses,
     onViewActivity: (runStatusId, agent, runId) => {
       if (runId) {

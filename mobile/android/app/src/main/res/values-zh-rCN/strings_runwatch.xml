@@ -44,6 +44,24 @@
     <string name="runwatch_banner_watch">实时查看</string>
     <string name="runwatch_banner_view">查看运行</string>
 
+    <!-- L2 Restart-Resume recovery -->
+    <string name="runwatch_recovery_auto_resumed">重启后已自动恢复</string>
+    <string name="runwatch_recovery_auto_resumed_attempt">重启后已自动恢复 (%1$d/%2$d)</string>
+    <string name="runwatch_recovery_manual_resumed">已手动继续</string>
+    <string name="runwatch_recovery_cause_process_interrupted">因异常重启中断</string>
+    <string name="runwatch_recovery_cause_update_install">因更新重启中断</string>
+    <string name="runwatch_recovery_cause_host_restart">因宿主断开连接中断</string>
+    <string name="runwatch_recovery_cause_manual_quit">退出 LingerX 时暂停</string>
+    <string name="runwatch_recovery_prior_run">接续自运行 %1$s</string>
+    <string name="runwatch_recovery_interrupted">%1$s · 因重启中断</string>
+    <string name="runwatch_recovery_paused_on_quit">%1$s · 退出时暂停</string>
+    <string name="runwatch_recovery_cap_exhausted">%1$s · 多次中断后已暂停自动恢复</string>
+    <string name="runwatch_recovery_resume">继续</string>
+    <string name="runwatch_recovery_resume_anyway">仍然继续</string>
+    <string name="runwatch_recovery_resuming">正在继续…</string>
+    <string name="runwatch_recovery_resumed_toast">已继续被中断的运行。</string>
+    <string name="runwatch_recovery_resume_failed_toast">继续失败，请重试。</string>
+
     <!-- Live tab: runs, background tasks, snooze -->
     <string name="runwatch_live_tab_runs">运行</string>
     <string name="runwatch_live_runs_section">智能体运行</string>

@@ -1097,6 +1097,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("core", "run:"+p.RunID)
 		return map[string]any{"redelivered": true}, "", nil
 
+	case "runs.resume":
+		return r.handleRunsResume(ctx, payload)
+
 	case "runs.cancelTask":
 		var p struct {
 			RoomID string `json:"room_id"`

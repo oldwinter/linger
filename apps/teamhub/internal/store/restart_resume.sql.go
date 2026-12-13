@@ -376,9 +376,35 @@ SELECT run.run_id::text AS run_id,
                THEN as_source.suppression_reason
            END,
            ''
-       )::text AS recovery_suppression_reason
+       )::text AS recovery_suppression_reason,
+       COALESCE(
+           NULLIF(as_resumed.interrupted_cause, ''),
+           CASE
+               WHEN as_source.source_run_id IS NOT NULL
+                AND run.status = 'failed'
+               THEN NULLIF(as_source.interrupted_cause, '')
+           END,
+           ''
+       )::text AS recovery_interrupted_cause,
+       COALESCE(
+           CASE
+               WHEN as_resumed.recovery_origin = 'auto_restart'
+                AND as_resumed.attempt_number > 0
+               THEN as_resumed.attempt_number
+           END,
+           0
+       )::integer AS recovery_attempt_number,
+       COALESCE(
+           CASE
+               WHEN as_resumed.recovery_origin = 'auto_restart'
+                AND as_resumed.attempt_number > 0
+               THEN COALESCE(resumed_settings.max_auto_attempts, 2)
+           END,
+           0
+       )::integer AS recovery_max_attempts
 FROM agent_local_runs run
 LEFT JOIN agent_run_restart_recoveries as_resumed ON as_resumed.resumed_run_id = run.run_id
+LEFT JOIN restart_resume_settings resumed_settings ON resumed_settings.tenant_id = as_resumed.tenant_id
 LEFT JOIN agent_run_restart_recoveries as_source ON as_source.source_run_id = run.run_id
 WHERE run.run_id = $1::text
 `
@@ -389,6 +415,9 @@ type GetRestartRecoveryProjectionForRunRow struct {
 	ResumedFromRunID          string `json:"resumed_from_run_id"`
 	ResumeAvailable           bool   `json:"resume_available"`
 	RecoverySuppressionReason string `json:"recovery_suppression_reason"`
+	RecoveryInterruptedCause  string `json:"recovery_interrupted_cause"`
+	RecoveryAttemptNumber     int32  `json:"recovery_attempt_number"`
+	RecoveryMaxAttempts       int32  `json:"recovery_max_attempts"`
 }
 
 func (q *Queries) GetRestartRecoveryProjectionForRun(ctx context.Context, runID string) (GetRestartRecoveryProjectionForRunRow, error) {
@@ -400,6 +429,9 @@ func (q *Queries) GetRestartRecoveryProjectionForRun(ctx context.Context, runID 
 		&i.ResumedFromRunID,
 		&i.ResumeAvailable,
 		&i.RecoverySuppressionReason,
+		&i.RecoveryInterruptedCause,
+		&i.RecoveryAttemptNumber,
+		&i.RecoveryMaxAttempts,
 	)
 	return i, err
 }
@@ -908,10 +940,36 @@ SELECT target.run_id::text AS run_id,
                THEN as_source.suppression_reason
            END,
            ''
-       )::text AS recovery_suppression_reason
+       )::text AS recovery_suppression_reason,
+       COALESCE(
+           NULLIF(as_resumed.interrupted_cause, ''),
+           CASE
+               WHEN as_source.source_run_id IS NOT NULL
+                AND run.status = 'failed'
+               THEN NULLIF(as_source.interrupted_cause, '')
+           END,
+           ''
+       )::text AS recovery_interrupted_cause,
+       COALESCE(
+           CASE
+               WHEN as_resumed.recovery_origin = 'auto_restart'
+                AND as_resumed.attempt_number > 0
+               THEN as_resumed.attempt_number
+           END,
+           0
+       )::integer AS recovery_attempt_number,
+       COALESCE(
+           CASE
+               WHEN as_resumed.recovery_origin = 'auto_restart'
+                AND as_resumed.attempt_number > 0
+               THEN COALESCE(resumed_settings.max_auto_attempts, 2)
+           END,
+           0
+       )::integer AS recovery_max_attempts
 FROM unnest($1::text[]) AS target(run_id)
 JOIN agent_local_runs run ON run.run_id = target.run_id
 LEFT JOIN agent_run_restart_recoveries as_resumed ON as_resumed.resumed_run_id = target.run_id
+LEFT JOIN restart_resume_settings resumed_settings ON resumed_settings.tenant_id = as_resumed.tenant_id
 LEFT JOIN agent_run_restart_recoveries as_source ON as_source.source_run_id = target.run_id
 `
 
@@ -921,6 +979,9 @@ type ListRestartRecoveryProjectionsByRunIDsRow struct {
 	ResumedFromRunID          string `json:"resumed_from_run_id"`
 	ResumeAvailable           bool   `json:"resume_available"`
 	RecoverySuppressionReason string `json:"recovery_suppression_reason"`
+	RecoveryInterruptedCause  string `json:"recovery_interrupted_cause"`
+	RecoveryAttemptNumber     int32  `json:"recovery_attempt_number"`
+	RecoveryMaxAttempts       int32  `json:"recovery_max_attempts"`
 }
 
 func (q *Queries) ListRestartRecoveryProjectionsByRunIDs(ctx context.Context, runIds []string) ([]ListRestartRecoveryProjectionsByRunIDsRow, error) {
@@ -938,6 +999,9 @@ func (q *Queries) ListRestartRecoveryProjectionsByRunIDs(ctx context.Context, ru
 			&i.ResumedFromRunID,
 			&i.ResumeAvailable,
 			&i.RecoverySuppressionReason,
+			&i.RecoveryInterruptedCause,
+			&i.RecoveryAttemptNumber,
+			&i.RecoveryMaxAttempts,
 		); err != nil {
 			return nil, err
 		}

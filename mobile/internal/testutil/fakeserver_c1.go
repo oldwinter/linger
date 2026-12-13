@@ -626,6 +626,50 @@ func (f *FakeServer) serveWaveC1Route(w http.ResponseWriter, r *http.Request) bo
 		w.WriteHeader(http.StatusNoContent)
 		return true
 
+	case strings.HasPrefix(path, "/v1/rooms/") && strings.Contains(path, "/runs/") && strings.HasSuffix(path, "/resume") && r.Method == http.MethodPost:
+		roomID := extractMiddleSegment(path, "/v1/rooms/", "/runs/")
+		idx := strings.Index(path, "/runs/")
+		runID := strings.TrimSuffix(path[idx+len("/runs/"):], "/resume")
+		var body struct {
+			RequestID string `json:"request_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if strings.TrimSpace(body.RequestID) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return true
+		}
+		newRunID := "run_resumed_" + runID
+		origin := "manual_resume"
+		actorID := "agent_1"
+		f.mu.Lock()
+		for i := range f.RunStatusesByRoom[roomID] {
+			if f.RunStatusesByRoom[roomID][i].RunID == runID {
+				actorID = f.RunStatusesByRoom[roomID][i].Agent.ID
+				f.RunStatusesByRoom[roomID][i].ResumeAvailable = nil
+				f.RunStatusesByRoom[roomID] = append(f.RunStatusesByRoom[roomID], api.RoomRunStatus{
+					RunID:            newRunID,
+					RoomID:           roomID,
+					Agent:            f.RunStatusesByRoom[roomID][i].Agent,
+					Status:           "active",
+					EventOrdinal:     1,
+					RecoveryOrigin:   &origin,
+					ResumedFromRunID: &runID,
+					CreatedAt:        now,
+					UpdatedAt:        now,
+				})
+				break
+			}
+		}
+		f.mu.Unlock()
+		writeJSON(w, http.StatusOK, api.RoomRunResumeResult{
+			SourceRunID:    runID,
+			Status:         "resumed",
+			ResumedRunID:   &newRunID,
+			AgentActorID:   &actorID,
+			RecoveryOrigin: &origin,
+		})
+		return true
+
 	case strings.HasPrefix(path, "/v0/rooms/") && strings.HasSuffix(path, "/background-tasks") && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, api.RoomBackgroundTaskList{
 			Items: []api.RoomBackgroundTask{{ID: "bg_1", Title: "Audit dependency tree", Requirement: "Check licenses", CreatedAt: now}},

@@ -58,6 +58,14 @@ export function installUsageTelemetrySeedRoutes(
     .on("GET", "/v0/local/runtime-modules", () => ({
       disabled_ids: [],
     }))
+    .on("GET", "/v1/tenants/{tenantId}/restart-resume-settings", () => ({
+      enabled: true,
+      max_auto_attempts: 2,
+      max_concurrent_resumes: 2,
+      resume_after_manual_quit: false,
+      staleness_window_minutes: 20,
+      updated_at: "2026-12-14T00:00:00Z",
+    }))
     .on("PUT", "/v0/local/runtime-modules", ({ body }) => ({
       disabled_ids: Array.isArray(
         (body as { disabled_ids?: unknown[] } | null)?.disabled_ids,

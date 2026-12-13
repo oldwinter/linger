@@ -66,6 +66,13 @@ import {
   runtimeFailureLineReason,
   runtimeFailureMessage,
 } from "../runtime-status/runtime-failure-message";
+import {
+  interruptedRunNoticeCopy,
+  renderRestartResumeAction,
+  RestartResumePill,
+  resumableAbortFallback,
+  type ResumeRoomRunFn,
+} from "../runtime-status/restart-resume-button";
 import type { AgentAvatarStatus } from "../members/agent-avatar-status-context";
 import { ActorAvatar } from "../members/actor-avatar";
 import type { TenantRunningTask } from "../use-room-activity";
@@ -281,6 +288,7 @@ function resolveAgentRunStatusHistory({
     | "queue_ahead"
     | "queued"
     | "replied"
+    | "resume_available"
     | "status"
     | "visibility_kind"
     | "visibility_title"
@@ -305,12 +313,12 @@ function resolveAgentRunStatusHistory({
         stage: item.stage,
         status: item.status,
         t,
-        terminalOutcome: item.terminalOutcome,
-        failure:
-          item.failure ??
-          (index === statusItems.length - 1 && item.terminalOutcome === "failed"
-            ? runStatus.failure
-            : undefined),
+        ...resumableAbortFallback(
+          runStatus,
+          index === statusItems.length - 1,
+          item.terminalOutcome,
+          item.failure,
+        ),
         title: item.title,
         unconfirmedInputIds: item.unconfirmedInputIds,
       }),
@@ -325,6 +333,7 @@ function resolveAgentRunStatusHistory({
     }
     return [
       resolveAgentRuntimeStatusSegment({
+        ...resumableAbortFallback(runStatus, true),
         first: true,
         key: "snapshot",
         runStatus,
@@ -871,6 +880,7 @@ export function AgentTerminalRunNotices({
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
   onOpenAgentActivity,
   redeliverRoomRun,
+  resumeRoomRun,
   runStatuses = EMPTY_RUN_STATUSES,
   runtimePresentationEventsByRunStatusId = EMPTY_RUNTIME_EVENTS,
   scopeKey = EMPTY_SCOPE_KEY,
@@ -883,6 +893,7 @@ export function AgentTerminalRunNotices({
     runId?: string,
   ) => void;
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
+  resumeRoomRun?: ResumeRoomRunFn;
   runStatuses?: readonly TeamHubRunStatus[];
   runtimePresentationEventsByRunStatusId?: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
@@ -914,6 +925,7 @@ export function AgentTerminalRunNotices({
     <TerminalRunNoticeRows
       onOpenAgentActivity={onOpenAgentActivity}
       redeliverRoomRun={redeliverRoomRun}
+      resumeRoomRun={resumeRoomRun}
       rows={rows}
       scopeKey={scopeKey}
       t={t}
@@ -924,6 +936,7 @@ export function AgentTerminalRunNotices({
 export function TerminalRunNoticeRows({
   onOpenAgentActivity,
   redeliverRoomRun,
+  resumeRoomRun,
   rows,
   scopeKey,
   t,
@@ -934,6 +947,7 @@ export function TerminalRunNoticeRows({
     runId?: string,
   ) => void;
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
+  resumeRoomRun?: ResumeRoomRunFn;
   rows: readonly AgentRunStatusView[];
   scopeKey: readonly string[];
   t: Translate;
@@ -954,11 +968,14 @@ export function TerminalRunNoticeRows({
     <>
       {rows.map((row) => {
         const line = row.line;
-        const isDanger = line.tone === "danger";
-        const text = statusLineText(line, t);
+        const isResumable = Boolean(row.runStatus.resume_available);
+        const isDanger = !isResumable && line.tone === "danger";
+        const text = isResumable
+          ? interruptedRunNoticeCopy(t, row.runStatus).text
+          : statusLineText(line, t);
         const runId = row.runStatus.run_id;
         const failure = row.failure ?? row.runStatus.failure;
-        const canExpandDiagnostics = row.state === "Failed";
+        const canExpandDiagnostics = row.state === "Failed" && !isResumable;
         const expanded = canExpandDiagnostics && expandedRunIds.has(runId);
         const openActivity = onOpenAgentActivity
           ? () =>
@@ -968,6 +985,11 @@ export function TerminalRunNoticeRows({
                 row.runStatus.run_id,
               )
           : undefined;
+        const resumeButton = renderRestartResumeAction(
+          row.runStatus,
+          resumeRoomRun,
+          scopeKey,
+        );
         const resendButton =
           row.unconfirmedFollowUps && runId && redeliverRoomRun ? (
             <AgentRunResendButton
@@ -1007,8 +1029,9 @@ export function TerminalRunNoticeRows({
           </button>
         ) : null;
         const action =
-          resendButton || expandButton ? (
-            <span className="inline-flex shrink-0 items-center gap-1">
+          resumeButton || resendButton || expandButton ? (
+            <span className="inline-flex shrink-0 flex-wrap items-center gap-1">
+              {resumeButton}
               {resendButton}
               {expandButton}
             </span>
@@ -1082,6 +1105,7 @@ export interface RoomExecutionDockProps {
   liveRunControls?: AgentStreamingLiveRunControls;
   /** Resends a finished Run's unconfirmed follow-ups to its Agent. */
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
+  resumeRoomRun?: ResumeRoomRunFn;
   runStatuses?: readonly TeamHubRunStatus[];
   onViewActivity?: (
     runStatusId: string,
@@ -1921,10 +1945,10 @@ function ForegroundExecutionSection({
 
   return (
     <div>
-      <div className="flex min-h-8 max-w-full items-center gap-1">
+      <div className="flex min-h-8 max-w-full flex-wrap items-center gap-x-1 gap-y-1">
         <button
           aria-label={openActivityLabel}
-          className="flex min-h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1 text-left text-xs text-app-muted transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent"
+          className="flex min-h-7 min-w-[140px] flex-1 items-center gap-2 rounded-md px-1 text-left text-xs text-app-muted transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent"
           disabled={!shownActivity}
           onClick={openShownActivity}
           title={
@@ -1961,7 +1985,8 @@ function ForegroundExecutionSection({
             previous={line.previous}
           />
         </button>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
+          <RestartResumePill run={shownLiveRun} />
           <DockQueueAndElapsedBadges
             clockNowOverride={clockNowOverride}
             createdAt={shownLiveRun?.created_at}
@@ -2170,7 +2195,8 @@ function isHiddenByRuntimeUpdate(
 ): boolean {
   if (
     (row.state !== "Failed" && row.state !== "Stopped") ||
-    row.unconfirmedFollowUps
+    row.unconfirmedFollowUps ||
+    row.runStatus.resume_available
   ) {
     return false;
   }

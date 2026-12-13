@@ -31,6 +31,8 @@ import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.PendingDecisionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomRunStatusDto
+import dev.oldwinter.lingerx.core.RunPresentationFold
+import dev.oldwinter.lingerx.core.RunRecoveryBadgeKind
 import dev.oldwinter.lingerx.core.SnoozePreset
 import dev.oldwinter.lingerx.core.TenantRunningTaskDto
 import dev.oldwinter.lingerx.core.decodeTyped
@@ -175,6 +177,18 @@ private fun LiveRunRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            val recovery = remember(run) { RunPresentationFold.recoverySummary(run) }
+            val recoveryBadge = recoveryBadgeLabel(recovery)
+            if (recoveryBadge != null) {
+                TownBadge(
+                    label = recoveryBadge,
+                    dotColor = if (recovery.badgeKind == RunRecoveryBadgeKind.AUTO_RESUMED) {
+                        colors.infoDot
+                    } else {
+                        colors.inkMuted
+                    },
+                )
+            }
         }
         TownBadge(label = runStatusLabel(run.status), dotColor = dot)
         if (run.isActive) {
