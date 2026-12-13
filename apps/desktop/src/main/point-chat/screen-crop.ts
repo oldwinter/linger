@@ -78,10 +78,22 @@ export function computeThumbnailRequestSize(
   return { width, height };
 }
 
+function isValidPositiveBounds(bounds: PointChatBounds): boolean {
+  return (
+    Number.isFinite(bounds.x) &&
+    Number.isFinite(bounds.y) &&
+    Number.isFinite(bounds.width) &&
+    Number.isFinite(bounds.height) &&
+    bounds.width > 0 &&
+    bounds.height > 0
+  );
+}
+
 /**
  * Computes the clamped pixel crop rectangle inside `thumbSize` using the
  * actual thumbnail scale ratio (`thumb.width / display.bounds.width`), never
  * trusting `display.scaleFactor` blindly because Chromium may cap thumbnails.
+ * Returns `null` when any input coordinate or dimension is non-finite or non-positive.
  */
 export function computeThumbnailCropRect(input: {
   readonly regionDip: PointChatBounds;
@@ -92,7 +104,17 @@ export function computeThumbnailCropRect(input: {
   readonly y: number;
   readonly width: number;
   readonly height: number;
-} {
+} | null {
+  if (
+    !isValidPositiveBounds(input.regionDip) ||
+    !isValidPositiveBounds(input.displayBounds) ||
+    !Number.isFinite(input.thumbSize.width) ||
+    !Number.isFinite(input.thumbSize.height) ||
+    input.thumbSize.width <= 0 ||
+    input.thumbSize.height <= 0
+  ) {
+    return null;
+  }
   const displayWidth = Math.max(1, input.displayBounds.width);
   const displayHeight = Math.max(1, input.displayBounds.height);
   const thumbWidth = Math.max(1, Math.round(input.thumbSize.width));
@@ -159,7 +181,7 @@ export async function captureScreenRegion(
   regionDip: PointChatBounds,
   deps: ScreenCropDeps = {},
 ): Promise<CroppedScreenshot | null> {
-  if (regionDip.width <= 0 || regionDip.height <= 0) return null;
+  if (!isValidPositiveBounds(regionDip)) return null;
 
   const roundedRegion: PointChatBounds = {
     x: Math.round(regionDip.x),
@@ -173,7 +195,7 @@ export async function captureScreenRegion(
     screen.getDisplayMatching?.(roundedRegion) ??
     deps.getPrimaryDisplay?.() ??
     screen.getPrimaryDisplay?.();
-  if (!display) return null;
+  if (!display || !isValidPositiveBounds(display.bounds)) return null;
 
   const thumbnailSize = computeThumbnailRequestSize(
     display.bounds,
@@ -207,13 +229,21 @@ export async function captureScreenRegion(
   if (matchedSource.thumbnail.isEmpty?.()) return null;
 
   const thumbSize = matchedSource.thumbnail.getSize();
-  if (thumbSize.width <= 0 || thumbSize.height <= 0) return null;
+  if (
+    !Number.isFinite(thumbSize.width) ||
+    !Number.isFinite(thumbSize.height) ||
+    thumbSize.width <= 0 ||
+    thumbSize.height <= 0
+  ) {
+    return null;
+  }
 
   const cropRect = computeThumbnailCropRect({
     regionDip: roundedRegion,
     displayBounds: display.bounds,
     thumbSize,
   });
+  if (!cropRect) return null;
 
   let cropped = matchedSource.thumbnail.crop(cropRect);
   const croppedSize = cropped.getSize();

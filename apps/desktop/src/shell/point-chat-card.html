@@ -2693,7 +2693,8 @@
         const rawSummary =
           msg.captureSummary || (idx === 0 ? cardState.capture : null);
         if (!rawSummary) return null;
-        const cacheKey = `${idx}:${rawSummary.appName || ""}:${rawSummary.label || ""}`;
+        const sessionScope = cardState.sideChatId || "pending";
+        const cacheKey = `${sessionScope}:${idx}:${rawSummary.appName || ""}:${rawSummary.label || ""}`;
         const cached = cachedSummaryMedia.get(cacheKey);
         const turnFallback = idx === 0 ? cardState.capture : null;
         const appIconDataUrl =
@@ -2701,24 +2702,33 @@
           cached?.appIconDataUrl ||
           turnFallback?.appIconDataUrl ||
           undefined;
-        const screenshotDataUrl =
-          rawSummary.screenshotDataUrl ||
-          cached?.screenshotDataUrl ||
-          (rawSummary.screenshotAttached !== false
-            ? turnFallback?.screenshotDataUrl
-            : undefined) ||
-          undefined;
+        const screenshotAllowed =
+          rawSummary.screenshotAttached !== false && !rawSummary.isSecure;
+        const screenshotDataUrl = screenshotAllowed
+          ? rawSummary.screenshotDataUrl ||
+            cached?.screenshotDataUrl ||
+            (rawSummary.screenshotAttached === true ||
+            cardState.includeScreenshot !== false
+              ? turnFallback?.screenshotDataUrl
+              : undefined) ||
+            undefined
+          : undefined;
         if (appIconDataUrl || screenshotDataUrl) {
           cachedSummaryMedia.set(cacheKey, {
             appIconDataUrl,
-            screenshotDataUrl,
+            ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
           });
         }
-        return {
+        const merged = {
           ...rawSummary,
           ...(appIconDataUrl ? { appIconDataUrl } : {}),
-          ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
         };
+        if (screenshotDataUrl) {
+          merged.screenshotDataUrl = screenshotDataUrl;
+        } else {
+          delete merged.screenshotDataUrl;
+        }
+        return merged;
       };
 
       const renderChatStream = () => {
@@ -2727,6 +2737,7 @@
         if (!isChat) {
           lastRenderedStreamKey = "";
           lastRenderedMsgCount = 0;
+          cachedSummaryMedia.clear();
           return;
         }
 
@@ -3426,7 +3437,18 @@
       const applyState = (next) => {
         if (!next || typeof next !== "object") return;
         const prevStage = cardState.stage;
+        const prevSideChatId = cardState.sideChatId;
         cardState = { ...cardState, ...next };
+        if (
+          cardState.stage === "composer" ||
+          cardState.stage === "idle" ||
+          cardState.stage === "picking" ||
+          (cardState.sideChatId !== prevSideChatId &&
+            (prevSideChatId !== null || cardState.sideChatId === null))
+        ) {
+          cachedSummaryMedia.clear();
+          expandedMsgContextIds.clear();
+        }
         if (cardState.stage === "chat" && prevStage !== "chat") {
           inspectorOpen = false;
         }

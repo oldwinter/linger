@@ -35,6 +35,64 @@ const SECURE_ROLES = new Set([
   "entry_password",
 ]);
 
+const SENSITIVE_APP_EXACT_BUNDLE_IDS = new Set([
+  "com.1password",
+  "com.apple.keychainaccess",
+  "com.apple.passwords",
+  "com.apple.securityagent",
+  "com.apple.coreautha",
+  "com.apple.localauthentication",
+  "com.hicknhacksoftware.macpass",
+  "net.antelle.keeweb",
+  "com.twilio.authy",
+]);
+
+const SENSITIVE_APP_BUNDLE_PREFIXES = [
+  "com.1password.",
+  "com.agilebits.onepassword",
+  "com.bitwarden.",
+  "org.keepassxc.",
+  "org.keepassx.",
+  "com.strongboxsafe.",
+  "com.dashlane.",
+  "com.lastpass.",
+  "com.enpass.",
+  "com.nordpass.",
+  "com.keepersecurity.",
+  "com.roboform.",
+  "com.protonpass.",
+  "me.proton.pass.",
+  "com.authy.",
+  "com.yubico.",
+] as const;
+
+const SENSITIVE_APP_NAME_PATTERNS = [
+  /^1password(?:\b|[\s._-])/iu,
+  /^bitwarden(?:\b|[\s._-])/iu,
+  /^keepass(?:xc|x)?(?:\b|[\s._-])/iu,
+  /^keychain(?:\s+access)?$/iu,
+  /^passwords$/iu,
+  /^securityagent$/iu,
+  /^macpass$/iu,
+  /^keeweb$/iu,
+  /^strongbox(?:\b|[\s._-])/iu,
+  /^dashlane(?:\b|[\s._-])/iu,
+  /^lastpass(?:\b|[\s._-])/iu,
+  /^enpass(?:\b|[\s._-])/iu,
+  /^nordpass(?:\b|[\s._-])/iu,
+  /^proton\s*pass$/iu,
+  /^roboform(?:\b|[\s._-])/iu,
+  /^authy(?:\s+desktop)?$/iu,
+  /^yubico\s+authenticator$/iu,
+  /^seahorse$/iu,
+  /^kwalletmanager$/iu,
+  /^\u94a5\u5319\u4e32\u8bbf\u95ee$/u,
+  /^\u5bc6\u7801$/u,
+] as const;
+
+const PRIVATE_BROWSING_TITLE_RE =
+  /(?:^|[\s([\u2014\u2013-])(?:inprivate|incognito|private\s+browsing|\u65e0\u75d5\u6a21\u5f0f|\u65e0\u75d5\u6d4f\u89c8|\u9690\u79c1\u6d4f\u89c8|\u9690\u79c1\u7a97\u53e3|\u79c1\u4eba\u6d4f\u89c8)(?:$|[\s)\].\u2014\u2013-])|(?:[\u2014\u2013-]\s*private(?:\s+window)?|\((?:private|private\s+window)\))\s*$/iu;
+
 const SENSITIVE_URL_PARAM_RE =
   /(?:^|[_.-])(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|key|secret|client[_-]?secret|password|passwd|passphrase|auth|authorization|session|session[_-]?id|sessionid|sig|signature|code|jwt|cookie|credential|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)$/i;
 
@@ -80,15 +138,54 @@ export interface SanitizedPointChatCaptureFields {
   readonly secretPatternsRedacted: number;
 }
 
+export function isSensitivePrivacyTarget(input: {
+  readonly appName?: string;
+  readonly bundleId?: string;
+  readonly windowTitle?: string;
+}): boolean {
+  const bundleId = input.bundleId?.trim().toLowerCase() ?? "";
+  if (bundleId) {
+    if (
+      SENSITIVE_APP_EXACT_BUNDLE_IDS.has(bundleId) ||
+      SENSITIVE_APP_BUNDLE_PREFIXES.some((prefix) =>
+        bundleId.startsWith(prefix),
+      ) ||
+      bundleId.includes(".1password") ||
+      bundleId.includes(".onepassword")
+    ) {
+      return true;
+    }
+  }
+  const appName = (input.appName?.trim().toLowerCase() ?? "").replace(
+    /\.(?:app|exe)$/u,
+    "",
+  );
+  if (
+    appName &&
+    SENSITIVE_APP_NAME_PATTERNS.some((pattern) => pattern.test(appName))
+  ) {
+    return true;
+  }
+  const windowTitle = input.windowTitle?.trim() ?? "";
+  if (windowTitle && PRIVATE_BROWSING_TITLE_RE.test(windowTitle)) {
+    return true;
+  }
+  return false;
+}
+
 export function isSecureFieldIndicator(input: {
   readonly isSecure?: boolean;
   readonly role?: string;
   readonly subrole?: string;
+  readonly appName?: string;
+  readonly bundleId?: string;
+  readonly windowTitle?: string;
 }): boolean {
   if (input.isSecure === true) return true;
   const role = input.role?.trim().toLowerCase() ?? "";
   const subrole = input.subrole?.trim().toLowerCase() ?? "";
-  return SECURE_ROLES.has(role) || SECURE_ROLES.has(subrole);
+  if (SECURE_ROLES.has(role) || SECURE_ROLES.has(subrole)) return true;
+  return isSensitivePrivacyTarget(input);
 }
 
 export function truncateCodePoints(value: string, maxChars: number): string {
@@ -400,10 +497,13 @@ export function buildPointChatEnvelope(
 }
 
 function escapeCommentSequences(json: string): string {
-  // Neutralize both HTML comment close (`-->`) and open (`<!--`) sequences
-  // using valid JSON Unicode escapes so JSON.parse restores exact characters
-  // while outer HTML comment boundaries can never be broken.
-  return json.replaceAll("-->", "--\\u003E").replaceAll("<!--", "\\u003C!--");
+  // Neutralize HTML/HTML5 comment close (`-->`, `--!>`) and open (`<!--`)
+  // sequences using valid JSON Unicode escapes so JSON.parse restores exact
+  // characters while outer HTML comment boundaries can never be broken.
+  return json
+    .replaceAll("-->", "--\\u003E")
+    .replaceAll("--!>", "--!\\u003E")
+    .replaceAll("<!--", "\\u003C!--");
 }
 
 function formatEnvelopeString(envelope: PointChatEnvelopeV1): string {
@@ -702,13 +802,18 @@ export function projectCaptureForCardState(params: {
       screenshotUnavailableReason: "text_only_model",
     };
   }
+  if (capture.isSecure) {
+    return {
+      ...capture,
+      screenshotDataUrl: undefined,
+      screenshotByteLength: undefined,
+      screenshotUnavailableReason: "secure_field",
+    };
+  }
   if (!params.includeScreenshot) {
     return {
       ...capture,
-      screenshotUnavailableReason:
-        capture.isSecure && capture.mode !== "region"
-          ? "secure_field"
-          : "disabled_by_user",
+      screenshotUnavailableReason: "disabled_by_user",
     };
   }
   if (params.screenshot) {

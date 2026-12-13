@@ -6,6 +6,7 @@ import {
   type PointChatEnvelopeV1,
   type PointChatTargetCapture,
 } from "../../shared/point-chat.js";
+import { redactDiagnostics } from "../diagnostics-redaction.js";
 import {
   POINT_CHAT_MAX_ENVELOPE_BYTES,
   POINT_CHAT_MAX_LABEL_CHARS,
@@ -13,7 +14,9 @@ import {
   POINT_CHAT_MAX_TEXT_CHARS,
   buildPointChatEnvelope,
   formatPointChatTurnBody,
+  isSensitivePrivacyTarget,
   parsePointChatEnvelope,
+  projectCaptureForCardState,
   sanitizeBrowserUrl,
   sanitizePointChatCapture,
   serializePointChatEnvelope,
@@ -255,5 +258,167 @@ describe("point-chat context-envelope 4-layer privacy pipeline", () => {
     expect(/[\uD800-\uDFFF]/u.test(truncated)).toBe(false);
     // Verify valid UTF-8 round-trip with zero U+FFFD replacement characters.
     expect(Buffer.from(truncated, "utf8").toString("utf8")).toBe(truncated);
+  });
+
+  it("redacts TeamHub tokens, Slack/Discord webhooks, SendGrid, Google OAuth, and PyPI tokens (9/9) and escapes HTML5 --!>", () => {
+    const samples = [
+      ["th_agent", "Ab3d9Z1234567890abcdef123456"].join("_"),
+      ["th_run", "Xy9z2Q1234567890abcdef123456"].join("_"),
+      ["th_sess", "Mn4p7R1234567890abcdef123456"].join("_"),
+      ["th_usr", "Pq8w1V1234567890abcdef123456"].join("_"),
+      [
+        "https://hooks.slack.com",
+        "services",
+        "T00000000",
+        "B00000000",
+        "X".repeat(24),
+      ].join("/"),
+      [
+        "https://discord.com",
+        "api",
+        "webhooks",
+        "123456789012345678",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+      ].join("/"),
+      [
+        "SG",
+        "AbCdEfGhIjKlMnOpQrStUv",
+        "1234567890AbCdEfGhIjKlMnOpQrStUvWxYz1234567",
+      ].join("."),
+      ["ya29", "a0AfH6SMBx1234567890AbCdEfGhIjKlMnOpQrStUv"].join("."),
+      ["pypi", "AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTA"].join("-"),
+      `${["th_agent", "Ab3d9Z1234567890"].join("_")}.sigPart9876`,
+    ];
+
+    for (const secret of samples) {
+      const once = redactDiagnostics(`leaked: ${secret}`);
+      expect(once, `expected redaction for ${secret}`).not.toContain(secret);
+      expect(once).toContain("[REDACTED]");
+      // Strictly idempotent
+      expect(redactDiagnostics(once)).toBe(once);
+
+      const sanitized = sanitizePointChatCapture({
+        mode: "element",
+        appName: "Terminal",
+        label: "Logs",
+        text: `value ${secret}`,
+      });
+      expect(sanitized.text).not.toContain(secret);
+      expect(sanitized.secretPatternsRedacted).toBeGreaterThanOrEqual(1);
+    }
+
+    // HTML5 comment close sequence `--!>` must be escaped as `--!\u003E` and round-trip cleanly.
+    const envelope: PointChatEnvelopeV1 = {
+      v: 1,
+      untrustedScreenContext: true,
+      mode: "element",
+      app: "Chrome",
+      label: "Breakout --!> <script>alert(1)</script>",
+      text: "alpha --!> beta --> gamma <!-- delta",
+    };
+    const serialized = serializePointChatEnvelope(envelope);
+    const inner = serialized.slice(
+      POINT_CHAT_CONTEXT_PREFIX.length,
+      serialized.length - POINT_CHAT_CONTEXT_SUFFIX.length,
+    );
+    expect(inner).not.toContain("--!>");
+    expect(inner).not.toContain("-->");
+    expect(inner).not.toContain("<!--");
+    expect(inner).toContain("--!\\u003E");
+
+    const parsed = parsePointChatEnvelope(`${serialized}\n\nCheck this`);
+    expect(parsed.envelope?.text).toBe("alpha --!> beta --> gamma <!-- delta");
+    expect(parsed.prompt).toBe("Check this");
+  });
+
+  it("blocks sensitive password managers and private browsing windows across element, window, and region modes", () => {
+    const sensitiveCases = [
+      { appName: "1Password", bundleId: "com.1password.1password" },
+      { appName: "Keychain Access", bundleId: "com.apple.keychainaccess" },
+      { appName: "Bitwarden", bundleId: "com.bitwarden.desktop" },
+      { appName: "KeePassXC", bundleId: "org.keepassxc.keepassxc" },
+      { appName: "Passwords", bundleId: "com.apple.Passwords" },
+      {
+        appName: "Google Chrome",
+        bundleId: "com.google.Chrome",
+        windowTitle: "Vault - Google Chrome (Incognito)",
+      },
+      {
+        appName: "Firefox",
+        bundleId: "org.mozilla.firefox",
+        windowTitle: "Bank Login — Mozilla Firefox (Private Browsing)",
+      },
+      {
+        appName: "Microsoft Edge",
+        windowTitle: "Secrets - Microsoft Edge [InPrivate]",
+      },
+      {
+        appName: "Chrome",
+        windowTitle: "Checkout - Chrome (\u65e0\u75d5\u6a21\u5f0f)",
+      },
+    ];
+
+    for (const target of sensitiveCases) {
+      expect(isSensitivePrivacyTarget(target)).toBe(true);
+      const sanitized = sanitizePointChatCapture({
+        mode: "region",
+        ...target,
+        label: "Vault entry",
+        text: "master-secret",
+        selectedText: "master",
+        surrounding: "recovery code",
+        isSecure: false,
+      });
+      expect(sanitized.isSecure).toBe(true);
+      expect(sanitized.text).toBe("");
+      expect(sanitized.selectedText).toBe("");
+      expect(sanitized.surrounding).toBeUndefined();
+    }
+
+    // Normal apps remain non-secure.
+    expect(
+      isSensitivePrivacyTarget({
+        appName: "Google Chrome",
+        bundleId: "com.google.Chrome",
+        windowTitle: "Docs — LingerX",
+      }),
+    ).toBe(false);
+    expect(
+      isSensitivePrivacyTarget({
+        appName: "Visual Studio Code",
+        bundleId: "com.microsoft.VSCode",
+        windowTitle: "private_equity_notes.md",
+      }),
+    ).toBe(false);
+
+    // projectCaptureForCardState must strip screenshot and report secure_field even in region mode.
+    const secureRegionCapture: PointChatTargetCapture = {
+      captureId: "cap-reg-1",
+      capturedAt: "2026-12-14T00:00:00.000Z",
+      mode: "region",
+      bounds: { x: 10, y: 10, width: 200, height: 100 },
+      displayId: "1",
+      displayBounds: { x: 0, y: 0, width: 1440, height: 900 },
+      appName: "1Password",
+      bundleId: "com.1password.1password",
+      label: "200 × 100 region",
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+      isSecure: true,
+      redactedFieldCount: 1,
+      secretPatternsRedacted: 0,
+      screenshotDataUrl: "data:image/png;base64,LEAK",
+      screenshotByteLength: 42,
+    };
+    for (const includeScreenshot of [true, false]) {
+      const projected = projectCaptureForCardState({
+        capture: secureRegionCapture,
+        isTextOnly: false,
+        includeScreenshot,
+        screenshot: { dataUrl: "data:image/png;base64,LEAK", byteLength: 42 },
+      });
+      expect(projected?.screenshotDataUrl).toBeUndefined();
+      expect(projected?.screenshotUnavailableReason).toBe("secure_field");
+    }
   });
 });

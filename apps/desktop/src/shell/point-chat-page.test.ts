@@ -766,4 +766,208 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     );
     expect(repoint).toHaveBeenCalledOnce();
   });
+
+  it("#1130: isolates cachedSummaryMedia per sideChatId, clears on composer reset, and never leaks screenshots when screenshotAttached is false", async () => {
+    let stateCb: ((next: unknown) => void) | undefined;
+    const RED_PNG =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    const session1State = {
+      stage: "chat",
+      theme: "dark",
+      platform: "darwin",
+      surface: "vibrant",
+      shadowInset: 0,
+      connected: true,
+      signedIn: true,
+      airgapEnabled: false,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      screenRecordingRelaunchRequired: false,
+      voiceAvailable: true,
+      capture: {
+        captureId: "cap-s1",
+        mode: "element",
+        bounds: { x: 100, y: 100, width: 300, height: 200 },
+        appName: "Chrome",
+        label: "Billing Portal",
+        windowTitle: "Secret Billing Portal",
+        isSecure: false,
+        redactedFieldCount: 0,
+        secretPatternsRedacted: 0,
+        screenshotDataUrl: RED_PNG,
+      },
+      includeScreenshot: true,
+      includeSurrounding: true,
+      agents: [
+        {
+          actorId: "agent-cloud",
+          displayName: "Cloud Pro",
+          isAnotherMe: true,
+          modelLabel: "claude-opus-4-6",
+          isLocal: false,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-cloud",
+      sideChatId: "chat-session-1",
+      messages: [
+        {
+          id: "msg-s1-1",
+          role: "human",
+          body: "Inspect invoice",
+          createdAt: "2026-12-14T00:00:00Z",
+          captureSummary: {
+            mode: "element",
+            appName: "Chrome",
+            label: "Billing Portal",
+            windowTitle: "Secret Billing Portal",
+            screenshotAttached: true,
+            screenshotDataUrl: RED_PNG,
+          },
+        },
+      ],
+      activeRun: null,
+      error: null,
+    };
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        surface: "vibrant",
+        shadowInset: 0,
+        getState: vi.fn(async () => session1State),
+        onState: (cb: (next: unknown) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        selectAgent: vi.fn(),
+        toggleOption: vi.fn(),
+        submit: vi.fn(async () => ({ ok: true })),
+        cancelRun: vi.fn(),
+        repoint: vi.fn(),
+        openInMain: vi.fn(async () => ({ ok: true })),
+        signIn: vi.fn(),
+        openPermission: vi.fn(),
+        armDictation: vi.fn(async () => true),
+        openExternalUrl: vi.fn(async () => true),
+        transcribeWav: vi.fn(async () => ({ ok: true, text: "" })),
+        resize: vi.fn(),
+        close: vi.fn(),
+      },
+    });
+
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawCard, "en");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Session 1 renders RED_PNG inside its expanded context drawer.
+    const chip1 =
+      document.querySelector<HTMLButtonElement>(".msg-context-chip");
+    expect(chip1).not.toBeNull();
+    chip1!.click();
+    expect(
+      [...document.querySelectorAll<HTMLImageElement>("img")].some(
+        (img) => img.src === RED_PNG,
+      ),
+    ).toBe(true);
+
+    // Transition to Session 2 via stage: "composer" with screenshot disabled.
+    stateCb?.({
+      ...session1State,
+      stage: "composer",
+      sideChatId: null,
+      includeScreenshot: false,
+      capture: {
+        ...session1State.capture,
+        captureId: "cap-s2",
+        windowTitle: "New Public Page",
+        screenshotDataUrl: undefined,
+      },
+      messages: [],
+    });
+
+    // Enter Session 2 chat with matching appName/label and screenshotAttached: false.
+    stateCb?.({
+      ...session1State,
+      stage: "chat",
+      sideChatId: "chat-session-2",
+      includeScreenshot: false,
+      capture: {
+        ...session1State.capture,
+        captureId: "cap-s2",
+        windowTitle: "New Public Page",
+        screenshotDataUrl: undefined,
+      },
+      messages: [
+        {
+          id: "msg-s2-1",
+          role: "human",
+          body: "Summarize public page",
+          createdAt: "2026-12-14T00:01:00Z",
+          captureSummary: {
+            mode: "element",
+            appName: "Chrome",
+            label: "Billing Portal",
+            windowTitle: "New Public Page",
+            screenshotAttached: false,
+          },
+        },
+      ],
+    });
+
+    const chip2 =
+      document.querySelector<HTMLButtonElement>(".msg-context-chip");
+    expect(chip2).not.toBeNull();
+    chip2!.click();
+    expect(
+      [...document.querySelectorAll<HTMLImageElement>("img")].some(
+        (img) => img.src === RED_PNG,
+      ),
+    ).toBe(false);
+
+    // Direct sideChatId switch WITHOUT intermediate composer stage also isolates screenshots.
+    stateCb?.(session1State);
+    stateCb?.({
+      ...session1State,
+      sideChatId: "chat-session-3",
+      capture: {
+        ...session1State.capture,
+        captureId: "cap-s3",
+        screenshotDataUrl: undefined,
+      },
+      messages: [
+        {
+          id: "msg-s3-1",
+          role: "human",
+          body: "Direct switch check",
+          createdAt: "2026-12-14T00:02:00Z",
+          captureSummary: {
+            mode: "element",
+            appName: "Chrome",
+            label: "Billing Portal",
+            windowTitle: "Session 3",
+            screenshotAttached: false,
+          },
+        },
+      ],
+    });
+    const chip3 =
+      document.querySelector<HTMLButtonElement>(".msg-context-chip");
+    expect(chip3).not.toBeNull();
+    chip3!.click();
+    expect(
+      [...document.querySelectorAll<HTMLImageElement>("img")].some(
+        (img) => img.src === RED_PNG,
+      ),
+    ).toBe(false);
+  });
 });

@@ -37,6 +37,7 @@ import type { DesktopPermissionHost } from "../system-permissions.js";
 import type { WindowManagerModule } from "../window-manager.js";
 import {
   buildPointChatEnvelope,
+  isSecureFieldIndicator,
   sanitizePointChatCapture,
   type SanitizedPointChatCaptureFields,
 } from "./context-envelope.js";
@@ -504,7 +505,14 @@ export function buildHoverPayload(
     ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
     ...(hit.role ? { role: hit.role } : {}),
     label: hit.label || hit.appName || "Selected item",
-    isSecure: hit.isSecure,
+    isSecure: isSecureFieldIndicator({
+      isSecure: hit.isSecure,
+      ...(hit.role ? { role: hit.role } : {}),
+      ...(hit.subrole ? { subrole: hit.subrole } : {}),
+      appName: hit.appName,
+      ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+      ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+    }),
     scopeDepth: hit.scopeDepth,
     maxScopeDepth: hit.maxScopeDepth,
   };
@@ -558,6 +566,31 @@ export function sanitizeInspectedElement(params: {
     ...(inspected?.surrounding ? { surrounding: inspected.surrounding } : {}),
     isSecure,
   });
+}
+
+export function sanitizeRegionCaptureHint(
+  hint: NativePointHit | null | undefined,
+  bounds: PointChatBounds,
+): SanitizedPointChatCaptureFields {
+  return sanitizePointChatCapture({
+    mode: "region",
+    appName: hint?.appName ?? "Screen Region",
+    ...(hint?.bundleId ? { bundleId: hint.bundleId } : {}),
+    ...(hint?.windowTitle ? { windowTitle: hint.windowTitle } : {}),
+    ...(hint?.role ? { role: hint.role } : {}),
+    ...(hint?.subrole ? { subrole: hint.subrole } : {}),
+    label: `${Math.round(bounds.width)} \u00D7 ${Math.round(bounds.height)} region`,
+    isSecure: hint?.isSecure === true,
+  });
+}
+
+export function createPendingSubmitRun(): PointChatActiveRunInfo {
+  return {
+    runId: "pending",
+    status: "queued",
+    activityKind: "thinking",
+    activityLabel: "Thinking\u2026",
+  };
 }
 
 export function lockTargetOverlayWindow(
@@ -755,7 +788,7 @@ export async function captureCommitScreenshot(params: {
   readonly screenshot: CroppedScreenshot | null;
   readonly unavailableReason?: PointChatTargetCapture["screenshotUnavailableReason"];
 }> {
-  if (params.isSecure && params.mode !== "region") {
+  if (params.isSecure) {
     return { screenshot: null, unavailableReason: "secure_field" };
   }
   if (params.suppressReason) {
@@ -798,7 +831,7 @@ export function prepareSubmitPayload(params: {
     params.includeScreenshot &&
     params.selectedAgent?.supportsVision !== false &&
     shot !== null &&
-    !(params.capture?.isSecure && params.capture.mode !== "region");
+    !params.capture?.isSecure;
   const attachment: PointChatAttachmentPayload | undefined =
     attachable && shot
       ? {

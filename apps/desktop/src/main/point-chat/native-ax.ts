@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
+import { isSensitivePrivacyTarget } from "./context-envelope.js";
+
 export interface NativePointRect {
   readonly x: number;
   readonly y: number;
@@ -724,12 +726,22 @@ function isSecureMetadata(raw: Record<string, unknown>): boolean {
   if (SECURE_ROLES.has(role) || SECURE_ROLES.has(subrole)) {
     return true;
   }
-  return (
+  if (
     subrole.includes("secure") ||
     subrole.includes("password") ||
     role.includes("secure") ||
     role.includes("password")
-  );
+  ) {
+    return true;
+  }
+  const appName = readOptionalString(raw.app_name);
+  const bundleId = readOptionalNonEmptyString(raw.bundle_id);
+  const windowTitle = readOptionalNonEmptyString(raw.window_title);
+  return isSensitivePrivacyTarget({
+    ...(appName !== undefined ? { appName } : {}),
+    ...(bundleId !== undefined ? { bundleId } : {}),
+    ...(windowTitle !== undefined ? { windowTitle } : {}),
+  });
 }
 
 function parseRect(

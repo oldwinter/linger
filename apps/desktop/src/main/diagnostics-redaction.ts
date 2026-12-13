@@ -49,9 +49,12 @@ const EXTRA_KV_SECRET_RE =
 // `&`, `.`, `/`, `?`, `#`, whitespace, or EOF). Idempotent once replaced.
 const CAPABILITY_PREFIX_RE = /(\/p\/)[0-9a-f]{16,}(?![A-Za-z0-9_-])/gi;
 
-// Known API key / OAuth secret / cloud credential prefixes and JWTs.
+// Known API key / OAuth secret / cloud credential prefixes, webhooks, and JWTs.
+const WEBHOOK_URL_SECRET_RE =
+  /https?:\/\/(?:hooks\.slack(?:-gov)?\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]+|(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/\d+\/[A-Za-z0-9._-]+)/gi;
+
 const KNOWN_SECRET_PREFIX_RE =
-  /\b(?:sk[-_][A-Za-z0-9_-]{8,}|rk_(?:live|test)_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|fal_[A-Za-z0-9_-]{16,}|(?:thk|lng)_[A-Za-z0-9_-]{16,})\b/g;
+  /\b(?:sk[-_][A-Za-z0-9_-]{8,}|rk_(?:live|test)_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|fal_[A-Za-z0-9_-]{16,}|(?:th_(?:agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?|SG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)*|pypi-[A-Za-z0-9_-]{16,})\b/g;
 
 const JWT_RE =
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g;
@@ -80,6 +83,7 @@ export function redactDiagnostics(text: string): string {
     .replace(CLI_SECRET_FLAG_RE, "$1[REDACTED]")
     .replace(EXTRA_KV_SECRET_RE, "$1[REDACTED]")
     .replace(CAPABILITY_PREFIX_RE, "$1[REDACTED]")
+    .replace(WEBHOOK_URL_SECRET_RE, "[REDACTED]")
     .replace(KNOWN_SECRET_PREFIX_RE, "[REDACTED]")
     .replace(JWT_RE, "[REDACTED]");
   return redact(preRedacted).replace(AUTH_SCHEME_RE, "$1 [REDACTED]");

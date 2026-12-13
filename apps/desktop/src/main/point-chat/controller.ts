@@ -36,7 +36,6 @@ import {
   buildOptimisticTurnMessage,
   buildTargetCaptureRecord,
   projectCaptureForCardState,
-  sanitizePointChatCapture,
   type SanitizedPointChatCaptureFields,
 } from "./context-envelope.js";
 import * as ch from "./controller-helpers.js";
@@ -128,6 +127,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #stage: PointChatStage = "idle";
   #sessionGen = 0;
   #commitInFlight = false;
+  #submitInFlight = false;
+  #submitSeq = 0;
   #repointing = false;
   #preRepointStage: "composer" | "chat" = "composer";
 
@@ -395,6 +396,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
     this.#sessionGen += 1;
     this.#commitInFlight = false;
+    this.#submitInFlight = false;
     this.#repointing = false;
     ch.hideQuickPanelWindows(this.#ctx);
     this.#stopWatching();
@@ -416,6 +418,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   cancelSession(): void {
     this.#sessionGen += 1;
     this.#commitInFlight = false;
+    this.#submitInFlight = false;
     this.#repointing = false;
     this.#stopWatching();
     this.#destroyAllOverlays();
@@ -489,6 +492,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#sideChatId = null;
     this.#parentRoomId = null;
     this.#sideChatAgentActorId = null;
+    this.#submitInFlight = false;
     this.#repointing = false;
     this.#clearHoverState();
     this.#pendingRunSinceMs = null;
@@ -714,14 +718,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
       if (gen !== this.#sessionGen || this.#stopping) {
         return { ok: false, error: "Session cancelled." };
       }
-      const sanitized = sanitizePointChatCapture({
-        mode: "region",
-        appName: hint?.appName ?? "Screen Region",
-        ...(hint?.bundleId ? { bundleId: hint.bundleId } : {}),
-        ...(hint?.windowTitle ? { windowTitle: hint.windowTitle } : {}),
-        label: `${Math.round(input.bounds.width)} \u00D7 ${Math.round(input.bounds.height)} region`,
-        isSecure: false,
-      });
+      const sanitized = ch.sanitizeRegionCaptureHint(hint, input.bounds);
       const appIconDataUrl = await this.#iconCache.getIconDataUrl(
         hint?.appPath,
       );
@@ -914,7 +911,10 @@ export class PointChatController implements Module, PointChatDesktopHost {
   }
 
   #unbindActiveSideChat(incrementGen: boolean): void {
-    if (incrementGen) this.#sessionGen += 1;
+    if (incrementGen) {
+      this.#sessionGen += 1;
+      this.#submitInFlight = false;
+    }
     this.#stopWatching();
     this.#sideChatId = null;
     this.#parentRoomId = null;
@@ -975,7 +975,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         this.#includeScreenshot &&
         !this.#pendingScreenshot &&
         this.#capture &&
-        !(this.#capture.isSecure && this.#capture.mode !== "region")
+        !this.#capture.isSecure
       ) {
         await this.#captureScreenshotOnDemand(gen);
         if (this.#stopping || gen !== this.#sessionGen) return;
@@ -1034,8 +1034,15 @@ export class PointChatController implements Module, PointChatDesktopHost {
     if (!this.#service) {
       return { ok: false, error: "Point & Chat service is unavailable." };
     }
+    if (this.#stopping || this.#submitInFlight) {
+      return {
+        ok: false,
+        error: "A message is already being sent. Please wait.",
+      };
+    }
 
     const gen = this.#sessionGen;
+    const submitSeq = ++this.#submitSeq;
     const selected = this.#selectedAgent();
     if (this.#isAirgapEnabled() && (!selected || selected.blockedByAirgap)) {
       const msg =
@@ -1045,155 +1052,163 @@ export class PointChatController implements Module, PointChatDesktopHost {
       return { ok: false, error: msg };
     }
 
-    const canonicalSelectedId = this.#resolveCanonicalActorId(
-      this.#selectedAgentActorId,
-    );
-    if (
-      this.#sideChatId &&
-      this.#sideChatAgentActorId !== null &&
-      canonicalSelectedId !== this.#sideChatAgentActorId
-    ) {
-      this.#unbindActiveSideChat(false);
-    }
+    this.#submitInFlight = true;
+    const isStaleSubmit = (): boolean =>
+      this.#stopping ||
+      gen !== this.#sessionGen ||
+      submitSeq !== this.#submitSeq;
 
-    const captureSnapshot = this.#capture;
-    const { attachment, screenshotPreviewUrl, envelope } =
-      ch.prepareSubmitPayload({
-        capture: captureSnapshot,
-        includeScreenshot: this.#includeScreenshot,
-        includeSurrounding: this.#includeSurrounding,
-        selectedAgent: selected,
-        pendingScreenshot: this.#pendingScreenshot,
-      });
+    try {
+      const canonicalSelectedId = this.#resolveCanonicalActorId(
+        this.#selectedAgentActorId,
+      );
+      if (
+        this.#sideChatId &&
+        this.#sideChatAgentActorId !== null &&
+        canonicalSelectedId !== this.#sideChatAgentActorId
+      ) {
+        this.#unbindActiveSideChat(false);
+      }
 
-    const prevStage = this.#stage;
-    const prevMessages = this.#messages;
-    const prevPendingTurnCapture = this.#pendingTurnCapture;
-    const prevPendingRunSinceMs = this.#pendingRunSinceMs;
-    const prevPendingRunMinAgentMsgs = this.#pendingRunMinAgentMsgs;
-    const wasComposer = prevStage === "composer";
+      const captureSnapshot = this.#capture;
+      const { attachment, screenshotPreviewUrl, envelope } =
+        ch.prepareSubmitPayload({
+          capture: captureSnapshot,
+          includeScreenshot: this.#includeScreenshot,
+          includeSurrounding: this.#includeSurrounding,
+          selectedAgent: selected,
+          pendingScreenshot: this.#pendingScreenshot,
+        });
 
-    if (wasComposer) {
-      this.#stage = "chat";
-      this.#morphCardToExpanded();
-    }
-
-    const rollbackSubmit = (
-      code: string,
-      message: string,
-    ): { readonly ok: false; readonly error: string } => {
-      this.#messages = prevMessages;
-      this.#pendingTurnCapture = prevPendingTurnCapture;
-      this.#pendingRunSinceMs = prevPendingRunSinceMs;
-      this.#pendingRunMinAgentMsgs = prevPendingRunMinAgentMsgs;
-      this.#activeRun = null;
+      const prev = {
+        stage: this.#stage,
+        messages: this.#messages,
+        pendingTurnCapture: this.#pendingTurnCapture,
+        pendingRunSinceMs: this.#pendingRunSinceMs,
+        pendingRunMinAgentMsgs: this.#pendingRunMinAgentMsgs,
+      };
+      const wasComposer = prev.stage === "composer";
       if (wasComposer) {
-        this.#stage = "composer";
-        this.#applyCardMorph(
-          "composer",
-          POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
-          POINT_CHAT_CARD_COMPACT_WIDTH,
-        );
+        this.#stage = "chat";
+        this.#morphCardToExpanded();
       }
-      this.#error = { code, message };
+
+      const rollbackSubmit = (
+        code: string,
+        message: string,
+      ): { readonly ok: false; readonly error: string } => {
+        if (isStaleSubmit()) return { ok: false, error: "Session cancelled." };
+        this.#messages = prev.messages;
+        this.#pendingTurnCapture = prev.pendingTurnCapture;
+        this.#pendingRunSinceMs = prev.pendingRunSinceMs;
+        this.#pendingRunMinAgentMsgs = prev.pendingRunMinAgentMsgs;
+        this.#activeRun = null;
+        if (wasComposer) {
+          this.#stage = "composer";
+          this.#applyCardMorph(
+            "composer",
+            POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
+            POINT_CHAT_CARD_COMPACT_WIDTH,
+          );
+        }
+        this.#error = { code, message };
+        this.#pushCardState();
+        return { ok: false, error: message };
+      };
+
+      this.#error = null;
+      this.#pendingRunSinceMs = this.#now();
+      this.#pendingRunMinAgentMsgs = prev.messages.filter(
+        (m) => m.role === "agent",
+      ).length;
+      this.#activeRun = ch.createPendingSubmitRun();
+      this.#messages = [
+        ...this.#messages,
+        buildOptimisticTurnMessage({
+          id: `local-${this.#uuid()}`,
+          createdAt: new Date(this.#now()).toISOString(),
+          prompt,
+          capture: captureSnapshot,
+          includeCaptureSummary: this.#pendingTurnCapture,
+          ...(screenshotPreviewUrl
+            ? { screenshotDataUrl: screenshotPreviewUrl }
+            : {}),
+        }),
+      ];
       this.#pushCardState();
-      return { ok: false, error: message };
-    };
 
-    this.#error = null;
-    this.#pendingRunSinceMs = this.#now();
-    this.#pendingRunMinAgentMsgs = prevMessages.filter(
-      (m) => m.role === "agent",
-    ).length;
-    this.#activeRun = {
-      runId: "pending",
-      status: "queued",
-      activityKind: "thinking",
-      activityLabel: "Thinking\u2026",
-    };
-    this.#messages = [
-      ...this.#messages,
-      buildOptimisticTurnMessage({
-        id: `local-${this.#uuid()}`,
-        createdAt: new Date(this.#now()).toISOString(),
-        prompt,
-        capture: captureSnapshot,
-        includeCaptureSummary: this.#pendingTurnCapture,
-        ...(screenshotPreviewUrl
-          ? { screenshotDataUrl: screenshotPreviewUrl }
-          : {}),
-      }),
-    ];
-    this.#pushCardState();
-
-    if (!this.#sideChatId) {
-      if (!envelope) {
-        return rollbackSubmit("NO_CAPTURE", "Select a target on screen first.");
+      if (!this.#sideChatId) {
+        if (!envelope) {
+          return rollbackSubmit(
+            "NO_CAPTURE",
+            "Select a target on screen first.",
+          );
+        }
+        const res = await this.#service.startSideChatTurn({
+          actorId: this.#selectedAgentActorId,
+          prompt,
+          envelope,
+          ...(attachment ? { attachment } : {}),
+          ...(captureSnapshot
+            ? { title: `${captureSnapshot.appName}: ${captureSnapshot.label}` }
+            : {}),
+        });
+        if (isStaleSubmit()) return { ok: false, error: "Session cancelled." };
+        if (!res.ok || !res.sideChatId) {
+          return rollbackSubmit(
+            res.code ?? "SUBMIT_FAILED",
+            res.error ?? "Failed to send message.",
+          );
+        }
+        this.#sideChatId = res.sideChatId;
+        this.#parentRoomId = res.parentRoomId ?? null;
+        this.#sideChatAgentActorId =
+          res.resolvedActorId ?? selected?.actorId ?? canonicalSelectedId;
+        this.#pendingTurnCapture = false;
+        this.#pendingScreenshot = null;
+        this.#recordLocalPreview(
+          captureSnapshot,
+          prompt,
+          screenshotPreviewUrl,
+          res.messageId,
+        );
+        this.#startWatching(res.sideChatId, gen);
+        this.#pushCardState();
+        return { ok: true };
       }
-      const res = await this.#service.startSideChatTurn({
+
+      const followUp = await this.#service.sendFollowUpTurn({
+        sideChatId: this.#sideChatId,
         actorId: this.#selectedAgentActorId,
         prompt,
-        envelope,
-        ...(attachment ? { attachment } : {}),
-        ...(captureSnapshot
-          ? { title: `${captureSnapshot.appName}: ${captureSnapshot.label}` }
-          : {}),
+        ...(prev.pendingTurnCapture && envelope ? { envelope } : {}),
+        ...(prev.pendingTurnCapture && attachment ? { attachment } : {}),
       });
-      if (this.#stopping || gen !== this.#sessionGen) {
-        return { ok: false, error: "Session cancelled." };
-      }
-      if (!res.ok || !res.sideChatId) {
+      if (isStaleSubmit()) return { ok: false, error: "Session cancelled." };
+      if (!followUp.ok) {
         return rollbackSubmit(
-          res.code ?? "SUBMIT_FAILED",
-          res.error ?? "Failed to send message.",
+          followUp.code ?? "FOLLOWUP_FAILED",
+          followUp.error ?? "Failed to send follow-up.",
         );
       }
-      this.#sideChatId = res.sideChatId;
-      this.#parentRoomId = res.parentRoomId ?? null;
-      this.#sideChatAgentActorId =
-        res.resolvedActorId ?? selected?.actorId ?? canonicalSelectedId;
+      if (prev.pendingTurnCapture) {
+        this.#pendingScreenshot = null;
+        this.#recordLocalPreview(
+          captureSnapshot,
+          prompt,
+          screenshotPreviewUrl,
+          followUp.messageId,
+        );
+      }
       this.#pendingTurnCapture = false;
-      this.#pendingScreenshot = null;
-      this.#recordLocalPreview(
-        captureSnapshot,
-        prompt,
-        screenshotPreviewUrl,
-        res.messageId,
-      );
-      this.#startWatching(res.sideChatId, gen);
+      this.#startWatching(this.#sideChatId, gen);
       this.#pushCardState();
       return { ok: true };
+    } finally {
+      if (gen === this.#sessionGen && submitSeq === this.#submitSeq) {
+        this.#submitInFlight = false;
+      }
     }
-
-    const followUp = await this.#service.sendFollowUpTurn({
-      sideChatId: this.#sideChatId,
-      actorId: this.#selectedAgentActorId,
-      prompt,
-      ...(prevPendingTurnCapture && envelope ? { envelope } : {}),
-      ...(prevPendingTurnCapture && attachment ? { attachment } : {}),
-    });
-    if (this.#stopping || gen !== this.#sessionGen) {
-      return { ok: false, error: "Session cancelled." };
-    }
-    if (!followUp.ok) {
-      return rollbackSubmit(
-        followUp.code ?? "FOLLOWUP_FAILED",
-        followUp.error ?? "Failed to send follow-up.",
-      );
-    }
-    if (prevPendingTurnCapture) {
-      this.#pendingScreenshot = null;
-      this.#recordLocalPreview(
-        captureSnapshot,
-        prompt,
-        screenshotPreviewUrl,
-        followUp.messageId,
-      );
-    }
-    this.#pendingTurnCapture = false;
-    this.#startWatching(this.#sideChatId, gen);
-    this.#pushCardState();
-    return { ok: true };
   }
 
   async #handleCancelRun(): Promise<void> {
@@ -1243,6 +1258,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#repointing = hadCard;
     this.#sessionGen += 1;
     this.#commitInFlight = false;
+    this.#submitInFlight = false;
     this.#clearHoverState();
     this.#destroyAllOverlays();
     if (this.#cardWindow && !this.#cardWindow.isDestroyed()) {
