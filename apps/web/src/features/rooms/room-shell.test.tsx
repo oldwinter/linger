@@ -500,7 +500,7 @@ describe("Room shell Account menu", () => {
     }
   });
 
-  it("opens Action Center over any route without changing the URL when Desktop sends window.onNavigate('/__action-center')", async () => {
+  it("returns to the Rooms workbench with Live Center active when Desktop sends window.onNavigate('/__action-center') from another route", async () => {
     let navListener: ((path: string) => void) | undefined;
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
       window: {
@@ -525,17 +525,15 @@ describe("Room shell Account menu", () => {
       ).toBeVisible();
 
       act(() => navListener?.("/__action-center"));
-      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+      expect(await screen.findByTestId("live-center-panel")).toBeVisible();
       expect(screen.queryByRole("dialog", { name: "Search" })).toBeNull();
-      expect(router.state.location.pathname).toBe(
-        "/t/tenant-northstar/settings/account",
-      );
+      expect(router.state.location.pathname).toContain("/rooms/");
 
-      // Desktop tray running shortcut passes ?tab=running and lands directly on the Running tab.
+      // Desktop tray running shortcut passes ?tab=running and lands directly on the Live tab.
       act(() => navListener?.("/__action-center?tab=running"));
-      const drawer = await screen.findByTestId("action-center-drawer");
+      const activePanel = await screen.findByTestId("live-center-panel");
       expect(
-        within(drawer).getByRole("tab", { name: /Running/ }),
+        within(activePanel).getByRole("tab", { name: /Live/ }),
       ).toHaveAttribute("aria-selected", "true");
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
@@ -547,7 +545,7 @@ describe("Room shell Account menu", () => {
       initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
     });
 
-    expect(screen.queryByTestId("action-center-drawer")).toBeNull();
+    expect(screen.queryByTestId("live-center-panel")).toBeNull();
 
     act(() => {
       window.dispatchEvent(
@@ -556,10 +554,11 @@ describe("Room shell Account menu", () => {
         }),
       );
     });
-    const drawer = await screen.findByTestId("action-center-drawer");
-    expect(
-      within(drawer).getByRole("tab", { name: /Running/ }),
-    ).toHaveAttribute("aria-selected", "true");
+    const panel = await screen.findByTestId("live-center-panel");
+    expect(within(panel).getByRole("tab", { name: /Live/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
     act(() => {
       window.dispatchEvent(
@@ -569,7 +568,7 @@ describe("Room shell Account menu", () => {
       );
     });
     expect(
-      within(drawer).getByRole("tab", { name: /Needs you/ }),
+      within(panel).getByRole("tab", { name: /Needs you/ }),
     ).toHaveAttribute("aria-selected", "true");
   });
 

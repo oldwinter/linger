@@ -68,3 +68,13 @@ func TestRoutineErrorsNameAnUnavailableTemplateAgent(t *testing.T) {
 		}
 	})
 }
+
+func TestListTenantRoutinesRejectsCrossTenantSpace(t *testing.T) {
+	a := &App{}
+	c, recorder := spaceTestContext("/v0/tenants/tenant_other/routines")
+	c.Params = gin.Params{{Key: "tenantId", Value: "tenant_other"}}
+	a.listTenantRoutines(c)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant status = %d %s, want 404", recorder.Code, recorder.Body.String())
+	}
+}

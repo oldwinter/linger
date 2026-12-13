@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -108,6 +108,7 @@ export function RoutineDialog({
   mentionOptions,
   onClose,
   onSaved,
+  roomContext,
   roomId,
   routine,
 }: {
@@ -119,6 +120,8 @@ export function RoutineDialog({
   mentionOptions: TeamHubActorRef[];
   onClose: () => void;
   onSaved: (saved?: TeamHubRoutine) => Promise<void>;
+  /** Optional header strip identifying the target Bot or Room when opened globally. */
+  roomContext?: ReactNode;
   roomId: string;
   routine?: TeamHubScheduledRoutine;
 }) {
@@ -376,6 +379,11 @@ export function RoutineDialog({
         }}
       >
         <fieldset className="flex min-w-0 flex-col gap-4" disabled={busy}>
+          {roomContext ? (
+            <div className="rounded-lg border border-border bg-app-surface-soft px-3 py-2">
+              {roomContext}
+            </div>
+          ) : null}
           {meetingRoom && (
             <p className="rounded-lg bg-muted p-3 text-xs text-muted-foreground">
               {t(modeMessages.scope, { room: meetingRoom })}

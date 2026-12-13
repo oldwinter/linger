@@ -1,9 +1,15 @@
 import { SparklesIcon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useCallback, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import {
+  type FormEvent,
+  useCallback,
+  useContext,
+  useRef,
+  useState,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
-import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubNeedsYouDecisionItem } from "@/features/teamhub/teamhub-types";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -40,22 +46,25 @@ export function AgentTaskDecisionCard({
   onResolved,
   tenantId,
 }: AgentTaskDecisionCardProps) {
-  const { client } = useTeamHubRuntime();
-  const queryClient = useQueryClient();
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useContext(QueryClientContext);
 
   const handleDecision = useCallback(
     async (action: RoomCardDecision) => {
+      if (!runtime) return;
       const controller = createRoomCardDecisionController({
-        client,
+        client: runtime.client,
         onResolved: async () => {
-          await Promise.all([
-            queryClient.invalidateQueries({
-              queryKey: needsYouInboxQueryKey(tenantId),
-            }),
-            queryClient.invalidateQueries({
-              queryKey: ["teamhub", tenantId, "work-items"],
-            }),
-          ]);
+          if (queryClient) {
+            await Promise.all([
+              queryClient.invalidateQueries({
+                queryKey: needsYouInboxQueryKey(tenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey: ["teamhub", tenantId, "work-items"],
+              }),
+            ]);
+          }
           onResolved?.();
         },
         roomId: decision.room_id,
@@ -63,7 +72,7 @@ export function AgentTaskDecisionCard({
       });
       await controller.decide(action);
     },
-    [client, decision.room_id, onResolved, queryClient, tenantId],
+    [decision.room_id, onResolved, queryClient, runtime, tenantId],
   );
 
   if (decision.card.kind === "question") {

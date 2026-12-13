@@ -1,0 +1,1405 @@
+import {
+  Cancel01Icon,
+  LayoutGridIcon,
+  ListFilterIcon,
+  MoreHorizontalIcon,
+  PlusSignIcon,
+  Pulse01Icon,
+  RefreshIcon,
+  Search01Icon,
+  Shield01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import {
+  QueryClient,
+  QueryClientContext,
+  useQuery,
+} from "@tanstack/react-query";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
+} from "react";
+import { useNavigate } from "react-router";
+
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import { Icon } from "@/components/ui/icon";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubNeedsYouHerdrTerminalItem,
+  TeamHubRoomListItem,
+  TeamHubTenantAgent,
+  TeamHubWorkItem,
+} from "@/features/teamhub/teamhub-types";
+import { dashboardPath } from "@/features/work-items/work-item-routes";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
+
+import { tenantAgentsQueryOptions } from "../room-queries";
+import { openFailedRunActivityTab } from "../runtime-status/failure-diagnostics-card";
+import {
+  AgentTaskItemDetail,
+  AgentTaskStandaloneDecisionDetail,
+} from "../task-sidebar/agent-task-sidebar/agent-task-item-detail";
+import {
+  AGENT_SIDEBAR_GROUP_ORDER,
+  type AgentSidebarGroupId,
+} from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
+import { openPanelTab } from "../task-sidebar/panel-tab-store";
+import { PANEL_COLLECTION_TAB_TITLES } from "../task-sidebar/panel-tab-types";
+import type {
+  TenantFailedRoomRun,
+  TenantRunningTask,
+} from "../use-room-activity";
+import { useWorkingClock } from "../working-duration";
+import {
+  ACTION_CENTER_COMPLETED_TTL_MS,
+  type RecentlyCompletedTask,
+} from "../working-now";
+import type { ActionCenterTab } from "./action-center-summary";
+import { actionCenterMessages as m } from "./action-center.messages";
+import { LiveCenterAutomationsSection } from "./live-center-automations";
+import {
+  FILTER_KIND_OPTIONS,
+  LiveCenterEmptyState,
+  LiveCenterErrorState,
+  LiveCenterFilterPopover,
+  LiveCenterLoadingSkeleton,
+  LiveCenterRecentlyCompletedSection,
+} from "./live-center-controls";
+import {
+  GROUP_LABEL_MESSAGES,
+  LiveCenterInProgressGroup,
+  LiveCenterNeedsYouGroup,
+  LiveCenterSnoozedExtrasGroup,
+  LiveCenterWorkGroup,
+} from "./live-center-feed-groups";
+import {
+  buildLiveCenterModel,
+  DEFAULT_LIVE_CENTER_FILTER,
+  isLiveCenterFilterActive,
+  type LiveCenterFilterState,
+  type LiveCenterView,
+  liveCenterWorkItemsQueryKey,
+  liveCenterWorkItemsQueryOptions,
+  resolveLiveCenterTargetForTab,
+} from "./live-center-model";
+import { LiveCenterNetworkStrip } from "./live-center-network-strip";
+import {
+  LiveCenterFilterChip,
+  LiveCenterWorkItemRow,
+} from "./live-center-rows";
+import {
+  LIVE_CENTER_LIVE_DOT,
+  LIVE_CENTER_TOOLBAR_ICON_BTN,
+  liveCenterRoomChatPath,
+  sidebarMessages as tm,
+  useDesktopComputer,
+} from "./live-center-ui";
+import { LiveCenterUpNextSection } from "./live-center-up-next";
+import { useLiveCenterActions } from "./use-live-center-actions";
+import { useNeedsYouInbox } from "./use-needs-you-inbox";
+import { useRecentlyCompletedTasks } from "./use-recently-completed-tasks";
+
+const LazyHerdrCoreComputerDialog = lazy(() =>
+  import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
+    default: module.HerdrCoreComputerDialog,
+  })),
+);
+
+const LazyWorkItemCreateDialog = lazy(() =>
+  import("@/features/work-items/work-item-create-dialog").then((module) => ({
+    default: module.WorkItemCreateDialog,
+  })),
+);
+
+const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
+const EMPTY_WORK_ITEMS: readonly TeamHubWorkItem[] = [];
+const EMPTY_AGENTS: readonly TeamHubTenantAgent[] = [];
+const RELATIVE_TIME_TICK_MS = 30_000;
+const INITIAL_CLOSED_LIMIT = 6;
+const CLOSED_PAGE_STEP = 10;
+
+const detachedQueryClient = new QueryClient({
+  defaultOptions: { queries: { enabled: false, retry: false } },
+});
+
+export interface ActionCenterTabRequest {
+  seq: number;
+  tab?: ActionCenterTab;
+}
+
+export interface LiveCenterPanelProps {
+  accountId?: string;
+  activeRoomId?: string;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
+  currentActorId?: string;
+  failedRoomIds: readonly string[];
+  failedRoomsByRoomId?: ReadonlyMap<string, TenantFailedRoomRun>;
+  initialTab?: ActionCenterTab;
+  mode?: "sidebar" | "overlay";
+  onClose?: () => void;
+  onCollapse?: () => void;
+  onNavigate?: () => void;
+  onTaskCanceled?: (taskId: string) => void;
+  onTaskCancelFailed?: (taskId: string) => void;
+  recentlyCompletedTasks?: readonly RecentlyCompletedTask[];
+  rooms: readonly TeamHubRoomListItem[];
+  runningRoomIds: readonly string[];
+  runningTasks?: readonly TenantRunningTask[];
+  tabRequest?: ActionCenterTabRequest;
+  tenantId: string;
+  titleId?: string;
+}
+
+/**
+ * Orca Bot Activity-aligned cross-agent Live Center sidebar panel.
+ * Mounts directly inside the left secondary sidebar (keeping middle chat and
+ * right sidebar completely intact) or inside the Simple Mode overlay drawer.
+ */
+export function LiveCenterPanel({
+  accountId,
+  activeRoomId,
+  closeButtonRef,
+  currentActorId,
+  failedRoomIds,
+  failedRoomsByRoomId,
+  initialTab,
+  mode = "sidebar",
+  onClose,
+  onCollapse,
+  onNavigate,
+  onTaskCanceled,
+  onTaskCancelFailed,
+  recentlyCompletedTasks,
+  rooms,
+  runningRoomIds,
+  runningTasks = EMPTY_RUNNING_TASKS,
+  tabRequest,
+  tenantId,
+  titleId: externalTitleId,
+}: LiveCenterPanelProps) {
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const navigate = useNavigate();
+  const generatedTitleId = useId();
+  const titleId = externalTitleId ?? generatedTitleId;
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useContext(QueryClientContext);
+  const desktopComputer = useDesktopComputer();
+  const canFetch = Boolean(
+    runtime &&
+    queryClient &&
+    typeof runtime.client.api?.GET === "function" &&
+    tenantId,
+  );
+
+  const requestedSeq = tabRequest?.seq ?? 0;
+  const requestedTab = tabRequest?.tab ?? initialTab;
+  const initialTarget = resolveLiveCenterTargetForTab(requestedTab);
+
+  const [view, setView] = useState<LiveCenterView>(initialTarget.view);
+  const [filter, setFilter] = useState<LiveCenterFilterState>(
+    initialTarget.filter,
+  );
+  const [appliedSeq, setAppliedSeq] = useState(requestedSeq);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [selectedWorkItemId, setSelectedWorkItemId] = useState<string | null>(
+    null,
+  );
+  const [selectedDecisionId, setSelectedDecisionId] = useState<string | null>(
+    null,
+  );
+  const [collapsedGroups, setCollapsedGroups] = useState<
+    ReadonlySet<AgentSidebarGroupId>
+  >(() => new Set<AgentSidebarGroupId>(["closed"]));
+  const [closedLimit, setClosedLimit] = useState(INITIAL_CLOSED_LIMIT);
+  const [completedExpanded, setCompletedExpanded] = useState(true);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [activeTerminal, setActiveTerminal] =
+    useState<TeamHubNeedsYouHerdrTerminalItem | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now);
+
+  const filterPopoverRef = useRef<HTMLDivElement>(null);
+  const filterTriggerRef = useRef<HTMLButtonElement>(null);
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const rowRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const lastOpenedItemIdRef = useRef<string | null>(null);
+
+  if (requestedSeq !== appliedSeq) {
+    const next = resolveLiveCenterTargetForTab(requestedTab);
+    setAppliedSeq(requestedSeq);
+    setView(next.view);
+    setFilter(next.filter);
+    setSelectedWorkItemId(null);
+    setSelectedDecisionId(null);
+  }
+
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setNowMs(Date.now()),
+      RELATIVE_TIME_TICK_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!filterOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposition(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setFilterOpen(false);
+        filterTriggerRef.current?.focus();
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        !filterPopoverRef.current?.contains(target) &&
+        !filterTriggerRef.current?.contains(target)
+      ) {
+        setFilterOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+      document.removeEventListener("pointerdown", handlePointerDown);
+    };
+  }, [filterOpen]);
+
+  const workItemsQuery = useQuery(
+    {
+      enabled: canFetch,
+      queryFn: async (context): Promise<TeamHubWorkItem[]> => {
+        if (!canFetch || !runtime) return [];
+        const options = liveCenterWorkItemsQueryOptions(
+          runtime.client,
+          tenantId,
+        );
+        return typeof options.queryFn === "function"
+          ? await options.queryFn(context)
+          : [];
+      },
+      queryKey: liveCenterWorkItemsQueryKey(tenantId),
+      refetchInterval: 30_000,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: true,
+      retry: false,
+      staleTime: 10_000,
+    },
+    queryClient ?? detachedQueryClient,
+  );
+
+  const agentsQuery = useQuery(
+    {
+      enabled: canFetch,
+      queryFn: async (context) => {
+        if (!canFetch || !runtime) {
+          return {
+            items: [] as TeamHubTenantAgent[],
+            page: { has_more: false },
+          };
+        }
+        const options = tenantAgentsQueryOptions(runtime.client, tenantId);
+        return typeof options.queryFn === "function"
+          ? await options.queryFn(context)
+          : {
+              items: [] as TeamHubTenantAgent[],
+              page: { has_more: false },
+            };
+      },
+      queryKey: ["teamhub", tenantId, "agents"] as const,
+      retry: false,
+      staleTime: 60_000,
+    },
+    queryClient ?? detachedQueryClient,
+  );
+
+  const inbox = useNeedsYouInbox(tenantId, true);
+
+  const localCompleted = useRecentlyCompletedTasks({
+    enabled: recentlyCompletedTasks === undefined,
+    runningTasks,
+    tenantId,
+    ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
+  });
+  const effectiveRecentlyCompleted =
+    recentlyCompletedTasks ?? localCompleted.items;
+
+  const actions = useLiveCenterActions({
+    canFetch,
+    inbox,
+    markIgnoredTask: localCompleted.markIgnoredTask,
+    onTaskCanceled,
+    onTaskCancelFailed,
+    queryClient,
+    refetchWorkItems: workItemsQuery.refetch,
+    runtime,
+    tenantId,
+    unignoreTask: localCompleted.unignoreTask,
+  });
+
+  const clockTrackedIds = useMemo(
+    () => [
+      ...runningRoomIds,
+      ...runningTasks.map((task) => task.task_id),
+      ...effectiveRecentlyCompleted.map((task) => `done:${task.taskId}`),
+    ],
+    [effectiveRecentlyCompleted, runningRoomIds, runningTasks],
+  );
+  const workingClock = useWorkingClock(clockTrackedIds);
+
+  const roomsById = useMemo(
+    () => new Map(rooms.map((room) => [room.id, room] as const)),
+    [rooms],
+  );
+
+  const model = useMemo(
+    () =>
+      buildLiveCenterModel({
+        agents: agentsQuery.data?.items ?? EMPTY_AGENTS,
+        failedRoomIds,
+        failedRoomsByRoomId,
+        filter,
+        inbox: inbox.data,
+        nowMs,
+        rooms,
+        runningRoomIds,
+        runningTasks,
+        workItems: workItemsQuery.data ?? EMPTY_WORK_ITEMS,
+      }),
+    [
+      agentsQuery.data?.items,
+      failedRoomIds,
+      failedRoomsByRoomId,
+      filter,
+      inbox.data,
+      nowMs,
+      rooms,
+      runningRoomIds,
+      runningTasks,
+      workItemsQuery.data,
+    ],
+  );
+
+  const filterActive = isLiveCenterFilterActive(filter);
+  const selectedAgentOption = filter.agentActorId
+    ? model.agentOptions.find((agent) => agent.actorId === filter.agentActorId)
+    : undefined;
+
+  const selectedEntryIndex = selectedWorkItemId
+    ? model.allWorkItems.findIndex((entry) => entry.id === selectedWorkItemId)
+    : -1;
+  const fallbackRawItem =
+    selectedWorkItemId && selectedEntryIndex < 0
+      ? (workItemsQuery.data ?? EMPTY_WORK_ITEMS).find(
+          (item) => item.id === selectedWorkItemId,
+        )
+      : undefined;
+  const selectedWorkEntry =
+    selectedEntryIndex >= 0
+      ? model.allWorkItems[selectedEntryIndex]
+      : fallbackRawItem
+        ? {
+            decisions: [],
+            group: "planned" as const,
+            id: fallbackRawItem.id,
+            item: fallbackRawItem,
+            snoozed: false,
+            snoozedUntil: null,
+          }
+        : undefined;
+
+  const selectedDecision = selectedDecisionId
+    ? [...model.unattachedDecisions, ...model.snoozedDecisions].find(
+        (decision) => decision.decision_id === selectedDecisionId,
+      )
+    : undefined;
+
+  const handleOpenItem = useCallback((workItemId: string) => {
+    lastOpenedItemIdRef.current = workItemId;
+    setSelectedDecisionId(null);
+    setSelectedWorkItemId(workItemId);
+  }, []);
+
+  const handleBackToList = useCallback(() => {
+    setSelectedWorkItemId(null);
+    setSelectedDecisionId(null);
+    const restoreId = lastOpenedItemIdRef.current;
+    if (restoreId) {
+      requestAnimationFrame(() => {
+        rowRefs.current.get(restoreId)?.focus();
+      });
+    }
+  }, []);
+
+  const handleStepItem = useCallback(
+    (delta: -1 | 1) => {
+      if (selectedEntryIndex < 0) return;
+      const next = model.allWorkItems[selectedEntryIndex + delta];
+      if (!next) return;
+      lastOpenedItemIdRef.current = next.id;
+      setSelectedWorkItemId(next.id);
+    },
+    [model.allWorkItems, selectedEntryIndex],
+  );
+
+  const handleExplicitJump = useCallback(() => {
+    onNavigate?.();
+    if (mode === "overlay" && !onNavigate) {
+      onClose?.();
+    }
+  }, [mode, onClose, onNavigate]);
+
+  const handleJumpToRoom = useCallback(
+    (roomId: string) => {
+      handleExplicitJump();
+      void navigate(liveCenterRoomChatPath(tenantId, roomId));
+    },
+    [handleExplicitJump, navigate, tenantId],
+  );
+
+  const handleOpenRoomTerminals = useCallback(
+    (roomId: string) => {
+      if (!accountId) return;
+      openPanelTab(
+        { accountId, roomId, tenantId },
+        {
+          kind: "terminals",
+          title: PANEL_COLLECTION_TAB_TITLES.terminals,
+        },
+      );
+    },
+    [accountId, tenantId],
+  );
+
+  const handleOpenFailedRunLogs = useCallback(
+    (failedRun: TenantFailedRoomRun, targetHref?: string) => {
+      if (accountId) {
+        openFailedRunActivityTab({ accountId, failedRun, tenantId });
+      }
+      handleExplicitJump();
+      if (targetHref) {
+        void navigate(targetHref);
+      }
+    },
+    [accountId, handleExplicitJump, navigate, tenantId],
+  );
+
+  const toggleGroupCollapsed = useCallback((groupId: AgentSidebarGroupId) => {
+    setCollapsedGroups((current) => {
+      const next = new Set(current);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  }, []);
+
+  const visibleRowOrder = useMemo(() => {
+    const ids: string[] = [];
+    for (const groupId of AGENT_SIDEBAR_GROUP_ORDER) {
+      const effectiveCollapsed =
+        groupId === "closed" && filter.status === "closed"
+          ? false
+          : collapsedGroups.has(groupId);
+      if (effectiveCollapsed) continue;
+      const entries = model.groups[groupId];
+      const shown =
+        groupId === "closed" ? entries.slice(0, closedLimit) : entries;
+      for (const entry of shown) {
+        ids.push(entry.id);
+      }
+    }
+    return ids;
+  }, [closedLimit, collapsedGroups, filter.status, model.groups]);
+
+  const handleRowKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>, itemId: string) => {
+      if (isImeComposition(event)) return;
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      const idx = visibleRowOrder.indexOf(itemId);
+      if (idx < 0) return;
+      const targetIdx =
+        event.key === "ArrowDown"
+          ? Math.min(visibleRowOrder.length - 1, idx + 1)
+          : Math.max(0, idx - 1);
+      const targetId = visibleRowOrder[targetIdx];
+      if (targetId && targetId !== itemId) {
+        event.preventDefault();
+        rowRefs.current.get(targetId)?.focus();
+      }
+    },
+    [visibleRowOrder],
+  );
+
+  const tabs: ReadonlyArray<{
+    count?: number;
+    id: LiveCenterView;
+    label: string;
+    liveDot?: boolean;
+  }> = [
+    { count: model.counts.totalOpen, id: "all", label: t(m.viewAll) },
+    { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
+    {
+      count: model.counts.live,
+      id: "live",
+      label: t(m.viewLive),
+      liveDot: model.summary.runningCount > 0,
+    },
+    { id: "schedule", label: t(m.viewSchedule) },
+  ];
+
+  const handleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft")
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const nextTab = tabs[nextIndex];
+    if (!nextTab) return;
+    setView(nextTab.id);
+    const button = tabButtonRefs.current[nextIndex];
+    button?.focus();
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+
+  const subtitleText =
+    model.counts.needsYou > 0 && model.counts.live > 0
+      ? t(m.liveSummarySubtitle, {
+          needsYou: model.counts.needsYou,
+          running: model.counts.live,
+        })
+      : model.counts.needsYou > 0
+        ? t(m.liveNeedsYouOnlySubtitle, { needsYou: model.counts.needsYou })
+        : model.counts.live > 0
+          ? t(m.liveRunningOnlySubtitle, { running: model.counts.live })
+          : t(m.allClearSubtitle);
+
+  const moreMenuItems: ActionMenuItem[] = [
+    ...(canFetch
+      ? [
+          {
+            icon: <Icon icon={PlusSignIcon} size={14} />,
+            label: t(m.newWorkItem),
+            onSelect: () => setCreateDialogOpen(true),
+          },
+        ]
+      : []),
+    {
+      icon: <Icon icon={LayoutGridIcon} size={14} />,
+      label: t(m.openWorkItemsBoard),
+      onSelect: () => {
+        handleExplicitJump();
+        void navigate(dashboardPath(tenantId));
+      },
+    },
+    {
+      icon: <Icon icon={Shield01Icon} size={14} />,
+      label: t(m.networkPrivacyMenu),
+      onSelect: () => {
+        handleExplicitJump();
+        void navigate(
+          `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`,
+        );
+      },
+      separatorBefore: true,
+    },
+  ];
+
+  const hasNeedsYouContent =
+    model.unattachedDecisions.length > 0 ||
+    model.groups.needs_you.length > 0 ||
+    model.blockedTerminals.length > 0 ||
+    model.dueTrackingItems.length > 0 ||
+    model.attentionEntries.length > 0;
+  const hasSnoozedExtras =
+    (view === "needs-you" || filter.snoozedOnly) &&
+    (model.snoozedDecisions.length > 0 || model.snoozedTerminals.length > 0);
+  const hasInProgressContent =
+    model.runningTasks.length > 0 ||
+    model.activeRoomRuns.length > 0 ||
+    model.groups.in_progress.length > 0;
+  const hasOpenAllViewContent =
+    hasNeedsYouContent ||
+    hasSnoozedExtras ||
+    hasInProgressContent ||
+    model.groups.waiting.length > 0 ||
+    model.groups.planned.length > 0;
+  const hasAllViewContent =
+    hasOpenAllViewContent || model.groups.closed.length > 0;
+  const hasLiveViewContent =
+    hasInProgressContent || effectiveRecentlyCompleted.length > 0;
+
+  const showInitialSkeleton =
+    (inbox.isLoading &&
+      ((view === "needs-you" && !hasNeedsYouContent) ||
+        (view === "all" && !hasOpenAllViewContent))) ||
+    (canFetch &&
+      workItemsQuery.isPending &&
+      !hasAllViewContent &&
+      view !== "schedule");
+  const showDedicatedInboxError =
+    Boolean(inbox.error) &&
+    ((view === "needs-you" && !hasNeedsYouContent) ||
+      (view === "all" && !hasOpenAllViewContent));
+
+  const toolbarActions = (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <button
+        aria-label={t(m.refreshAll)}
+        className={cn(LIVE_CENTER_TOOLBAR_ICON_BTN, "disabled:opacity-50")}
+        data-testid="live-center-refresh-button"
+        disabled={actions.refreshing || inbox.isRefreshing}
+        onClick={() => void actions.handleRefreshAll()}
+        title={t(m.refreshAll)}
+        type="button"
+      >
+        <Icon
+          className={cn(
+            (actions.refreshing || inbox.isRefreshing) &&
+              "motion-safe:animate-spin",
+          )}
+          icon={RefreshIcon}
+          size={14}
+        />
+      </button>
+
+      <div className="relative">
+        <button
+          aria-expanded={filterOpen}
+          aria-haspopup="dialog"
+          aria-label={t(filterActive ? m.filterButtonActive : m.filterButton)}
+          className={cn(
+            LIVE_CENTER_TOOLBAR_ICON_BTN,
+            (filterOpen || filterActive) && "bg-accent text-foreground",
+          )}
+          data-testid="live-center-filter-button"
+          onClick={() => setFilterOpen((open) => !open)}
+          ref={filterTriggerRef}
+          title={t(m.filterButton)}
+          type="button"
+        >
+          <Icon icon={ListFilterIcon} size={14} />
+          {filterActive ? (
+            <span
+              aria-hidden="true"
+              className="absolute top-1 right-1 size-1.5 rounded-full bg-foreground"
+            />
+          ) : null}
+        </button>
+
+        {filterOpen ? (
+          <LiveCenterFilterPopover
+            agentOptions={model.agentOptions}
+            counts={model.counts}
+            filter={filter}
+            filterActive={filterActive}
+            popoverRef={filterPopoverRef}
+            setFilter={setFilter}
+          />
+        ) : null}
+      </div>
+
+      <ActionMenu
+        buttonClassName={LIVE_CENTER_TOOLBAR_ICON_BTN}
+        items={moreMenuItems}
+        label={t(m.moreActions)}
+        placement="bottom-end"
+        trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
+      />
+
+      {mode === "overlay" && onClose ? (
+        <button
+          aria-label={t(m.closeDrawer)}
+          className={cn(LIVE_CENTER_TOOLBAR_ICON_BTN, "ml-0.5")}
+          data-voice-close="true"
+          onClick={onClose}
+          ref={closeButtonRef}
+          title={t(m.closeDrawer)}
+          type="button"
+        >
+          <Icon icon={Cancel01Icon} size={14} />
+        </button>
+      ) : null}
+    </div>
+  );
+
+  const renderWorkItemRow = (entry: (typeof model.allWorkItems)[number]) => (
+    <LiveCenterWorkItemRow
+      currentActorId={currentActorId}
+      entry={entry}
+      key={entry.id}
+      locale={locale}
+      nowMs={nowMs}
+      onCloseItem={
+        runtime
+          ? () =>
+              void actions.handleQuickTransition(
+                entry.item,
+                "resolved",
+                "not_planned",
+              )
+          : undefined
+      }
+      onDecisionSubmitted={actions.handleDecisionSubmitted}
+      onDoneItem={
+        runtime
+          ? () =>
+              void actions.handleQuickTransition(
+                entry.item,
+                "resolved",
+                "completed",
+              )
+          : undefined
+      }
+      onJumpToRoom={handleJumpToRoom}
+      onKeyDown={(event) => handleRowKeyDown(event, entry.id)}
+      onOpen={() => handleOpenItem(entry.id)}
+      onResume={
+        runtime
+          ? () => void actions.handleQuickTransition(entry.item, "in_progress")
+          : undefined
+      }
+      onSnooze={
+        runtime
+          ? (preset, clear) =>
+              void actions.handleQuickSnoozeWorkItem(entry.item, preset, clear)
+          : undefined
+      }
+      pending={actions.busyWorkItemIds.has(entry.id)}
+      registerRef={(node) => {
+        rowRefs.current.set(entry.id, node);
+      }}
+      tenantId={tenantId}
+    />
+  );
+
+  const handleInspectDecision = useCallback((decisionId: string) => {
+    setSelectedWorkItemId(null);
+    setSelectedDecisionId(decisionId);
+  }, []);
+
+  const renderNeedsYouBlock = () => (
+    <LiveCenterNeedsYouGroup
+      actions={actions}
+      collapsed={collapsedGroups.has("needs_you")}
+      currentActorId={currentActorId}
+      desktopComputerId={desktopComputer?.status?.computerId}
+      inbox={inbox}
+      locale={locale}
+      model={model}
+      onExplicitJump={handleExplicitJump}
+      onInspectDecision={handleInspectDecision}
+      onOpenFailedRunLogs={handleOpenFailedRunLogs}
+      onOpenRoomTerminals={handleOpenRoomTerminals}
+      onOpenTerminal={setActiveTerminal}
+      onToggleCollapse={() => toggleGroupCollapsed("needs_you")}
+      queryClient={queryClient}
+      renderWorkItemRow={renderWorkItemRow}
+      roomsById={roomsById}
+      runtime={runtime}
+      tenantId={tenantId}
+    />
+  );
+
+  const renderSnoozedExtrasBlock = () =>
+    hasSnoozedExtras ? (
+      <LiveCenterSnoozedExtrasGroup
+        actions={actions}
+        currentActorId={currentActorId}
+        inbox={inbox}
+        locale={locale}
+        model={model}
+        onExplicitJump={handleExplicitJump}
+        onInspectDecision={handleInspectDecision}
+        onOpenRoomTerminals={handleOpenRoomTerminals}
+        roomsById={roomsById}
+        tenantId={tenantId}
+      />
+    ) : null;
+
+  const renderInProgressBlock = () =>
+    hasInProgressContent ? (
+      <LiveCenterInProgressGroup
+        canFetch={canFetch}
+        collapsed={collapsedGroups.has("in_progress")}
+        model={model}
+        now={workingClock.now}
+        onExplicitJump={handleExplicitJump}
+        onInspectWorkItem={handleOpenItem}
+        onStopBackgroundTask={
+          runtime ? actions.handleStopBackgroundTask : undefined
+        }
+        onStopRoomRuns={
+          runtime ? (id) => void actions.handleStopRoomRuns(id) : undefined
+        }
+        onToggleCollapse={() => toggleGroupCollapsed("in_progress")}
+        renderWorkItemRow={renderWorkItemRow}
+        roomsById={roomsById}
+        sinceByRoomId={workingClock.since}
+        stoppingRoomIds={actions.stoppingRoomIds}
+        stoppingTaskIds={actions.stoppingTaskIds}
+        tenantId={tenantId}
+      />
+    ) : null;
+
+  const renderWorkGroupBlock = (groupId: "waiting" | "planned" | "closed") => (
+    <LiveCenterWorkGroup
+      closedLimit={closedLimit}
+      collapsed={
+        groupId === "closed" && filter.status === "closed"
+          ? false
+          : collapsedGroups.has(groupId)
+      }
+      entries={model.groups[groupId]}
+      groupId={groupId}
+      onShowMoreClosed={() =>
+        setClosedLimit((current) => current + CLOSED_PAGE_STEP)
+      }
+      onToggleCollapse={() => toggleGroupCollapsed(groupId)}
+      renderWorkItemRow={renderWorkItemRow}
+    />
+  );
+
+  const desktopDetailChrome =
+    mode === "sidebar" && onCollapse ? (
+      <header
+        aria-label={t(m.title)}
+        className="app-secondary-navigation-header room-secondary-navigation-header relative z-40 flex h-(--app-header-height) shrink-0 items-center gap-1 pl-px pr-3"
+        role="toolbar"
+      >
+        <span
+          aria-hidden="true"
+          className="hidden size-8 shrink-0 md:inline-block"
+          data-chat-list-toggle-slot=""
+          data-desktop-no-drag=""
+        />
+      </header>
+    ) : null;
+
+  const panelBody =
+    selectedWorkEntry && canFetch ? (
+      <div
+        className="flex min-h-0 flex-1 flex-col"
+        data-testid="live-center-detail-pane"
+      >
+        {desktopDetailChrome}
+        <AgentTaskItemDetail
+          alwaysShowJumpToRoom
+          currentActorId={currentActorId}
+          entry={selectedWorkEntry}
+          index={selectedEntryIndex}
+          nowMs={nowMs}
+          onBack={handleBackToList}
+          onJumpToRoom={handleJumpToRoom}
+          onOpenItem={handleOpenItem}
+          onStep={handleStepItem}
+          roomId={
+            selectedWorkEntry.item.origin_room_id ??
+            selectedWorkEntry.item.work_room_id ??
+            activeRoomId ??
+            rooms[0]?.id ??
+            ""
+          }
+          tenantId={tenantId}
+          total={model.allWorkItems.length}
+        />
+      </div>
+    ) : selectedDecision && canFetch ? (
+      <div
+        className="flex min-h-0 flex-1 flex-col"
+        data-testid="live-center-detail-pane"
+      >
+        {desktopDetailChrome}
+        <AgentTaskStandaloneDecisionDetail
+          agentName={selectedDecision.card.requester.display_name}
+          currentActorId={currentActorId}
+          decision={selectedDecision}
+          onBack={handleBackToList}
+          onJumpToRoom={handleJumpToRoom}
+          tenantId={tenantId}
+        />
+      </div>
+    ) : (
+      <>
+        {mode === "sidebar" && onCollapse ? (
+          <>
+            <header
+              aria-label={t(m.title)}
+              className="app-secondary-navigation-header room-secondary-navigation-header relative z-40 flex h-(--app-header-height) shrink-0 items-center gap-1 pl-px pr-3"
+              role="toolbar"
+            >
+              <span
+                aria-hidden="true"
+                className="hidden size-8 shrink-0 md:inline-block"
+                data-chat-list-toggle-slot=""
+                data-desktop-no-drag=""
+              />
+              <div className="ml-auto flex shrink-0 items-center">
+                {toolbarActions}
+              </div>
+            </header>
+            <div className="flex shrink-0 items-center gap-2 px-3 pb-2">
+              <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-app-surface-soft text-foreground">
+                <Icon icon={Pulse01Icon} size={14} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <h2
+                  className="truncate text-sm leading-5 font-semibold text-foreground"
+                  id={titleId}
+                >
+                  {t(m.title)}
+                </h2>
+                <p className="truncate text-[11px] leading-4 text-muted-foreground">
+                  {subtitleText}
+                </p>
+              </div>
+            </div>
+          </>
+        ) : (
+          <header className="flex shrink-0 items-center gap-2 px-3 pt-3 pb-2">
+            <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-app-surface-soft text-foreground">
+              <Icon icon={Pulse01Icon} size={15} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <h2
+                className="truncate text-sm leading-5 font-semibold text-foreground"
+                id={titleId}
+              >
+                {t(m.title)}
+              </h2>
+              <p className="truncate text-[11px] leading-4 text-muted-foreground">
+                {subtitleText}
+              </p>
+            </div>
+            {toolbarActions}
+          </header>
+        )}
+
+        <div className="flex shrink-0 flex-col gap-2 border-b border-border/75 px-3 pb-2.5">
+          <div className="relative">
+            <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground">
+              <Icon icon={Search01Icon} size={13} />
+            </span>
+            <input
+              aria-label={t(m.searchLabel)}
+              className="h-8 w-full rounded-lg border border-border/80 bg-app-surface-soft/75 pr-7 pl-7.5 text-xs text-foreground placeholder:text-app-placeholder transition-colors focus:border-ring focus:bg-background focus:outline-none"
+              data-testid="live-center-search"
+              onChange={(event) =>
+                setFilter((current) => ({
+                  ...current,
+                  query: event.target.value,
+                }))
+              }
+              placeholder={t(m.searchPlaceholder)}
+              type="text"
+              value={filter.query}
+            />
+            {filter.query ? (
+              <button
+                aria-label={t(m.clearSearch)}
+                className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                onClick={() =>
+                  setFilter((current) => ({ ...current, query: "" }))
+                }
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={11} />
+              </button>
+            ) : null}
+          </div>
+
+          <div
+            aria-label={t(m.tabsLabel)}
+            className="grid grid-cols-4 gap-0.5 rounded-lg bg-app-surface-soft p-0.5"
+            role="tablist"
+          >
+            {tabs.map((tab, index) => {
+              const selected = view === tab.id;
+              return (
+                <button
+                  aria-selected={selected}
+                  className={cn(
+                    "inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    selected
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  data-testid={`live-center-tab-${tab.id}`}
+                  id={`${titleId}-tab-${tab.id}`}
+                  key={tab.id}
+                  onClick={() => setView(tab.id)}
+                  onKeyDown={(event) => handleTabKeyDown(event, index)}
+                  ref={(node) => {
+                    tabButtonRefs.current[index] = node;
+                  }}
+                  role="tab"
+                  tabIndex={selected ? 0 : -1}
+                  type="button"
+                >
+                  {tab.liveDot ? (
+                    <span aria-hidden="true" className={LIVE_CENTER_LIVE_DOT} />
+                  ) : null}
+                  <span className="truncate">{tab.label}</span>
+                  {tab.count !== undefined && tab.count > 0 ? (
+                    <span
+                      className={cn(
+                        "shrink-0 text-[10px] tabular-nums",
+                        selected
+                          ? "text-muted-foreground"
+                          : "text-muted-foreground/75",
+                      )}
+                    >
+                      {tab.count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+
+          {filterActive ? (
+            <div className="flex flex-wrap items-center gap-1">
+              {filter.status !== "all" ? (
+                <LiveCenterFilterChip
+                  label={t(GROUP_LABEL_MESSAGES[filter.status])}
+                  onRemove={() =>
+                    setFilter((current) => ({ ...current, status: "all" }))
+                  }
+                />
+              ) : null}
+              {selectedAgentOption ? (
+                <LiveCenterFilterChip
+                  label={selectedAgentOption.displayName}
+                  onRemove={() =>
+                    setFilter((current) => ({ ...current, agentActorId: null }))
+                  }
+                />
+              ) : null}
+              {filter.kind !== "all" ? (
+                <LiveCenterFilterChip
+                  label={t(
+                    FILTER_KIND_OPTIONS.find((opt) => opt.id === filter.kind)!
+                      .label,
+                  )}
+                  onRemove={() =>
+                    setFilter((current) => ({ ...current, kind: "all" }))
+                  }
+                />
+              ) : null}
+              {filter.snoozedOnly ? (
+                <LiveCenterFilterChip
+                  label={t(m.filterSnoozedOnly)}
+                  onRemove={() =>
+                    setFilter((current) => ({ ...current, snoozedOnly: false }))
+                  }
+                />
+              ) : null}
+              {!filter.showSnoozed ? (
+                <LiveCenterFilterChip
+                  label={t(tm.filterShowSnoozed)}
+                  onRemove={() =>
+                    setFilter((current) => ({ ...current, showSnoozed: true }))
+                  }
+                />
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <div
+          aria-labelledby={`${titleId}-tab-${view}`}
+          className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-2.5"
+          data-testid="live-center-feed"
+          role="tabpanel"
+        >
+          {actions.actionError ? (
+            <p
+              className="mb-2.5 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-2 text-xs text-(--app-status-danger-text)"
+              role="alert"
+            >
+              {actions.actionError}
+            </p>
+          ) : null}
+
+          {actions.actionStatus ? (
+            <p
+              className="mb-2.5 flex items-center gap-1.5 rounded-lg border border-border bg-app-surface-soft px-2.5 py-1.5 text-xs font-medium text-foreground"
+              role="status"
+            >
+              <Icon
+                className="shrink-0 text-app-success"
+                icon={Tick02Icon}
+                size={13}
+              />
+              <span>{actions.actionStatus}</span>
+            </p>
+          ) : null}
+
+          {inbox.error && !showDedicatedInboxError ? (
+            <div
+              className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-2.5 py-2 text-xs text-muted-foreground"
+              role="alert"
+            >
+              <span>{t(m.loadFailed)}</span>
+              <button
+                className="shrink-0 rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground hover:bg-accent"
+                onClick={() => void inbox.refresh()}
+                type="button"
+              >
+                {t(commonMessages.retry)}
+              </button>
+            </div>
+          ) : null}
+
+          {showInitialSkeleton ? (
+            <LiveCenterLoadingSkeleton />
+          ) : showDedicatedInboxError ? (
+            <LiveCenterErrorState
+              onRetry={() => void inbox.refresh()}
+              retrying={inbox.isRefreshing}
+            />
+          ) : view === "all" ? (
+            <div className="flex flex-col gap-3.5">
+              {renderNeedsYouBlock()}
+              {renderInProgressBlock()}
+              {renderWorkGroupBlock("waiting")}
+              {renderWorkGroupBlock("planned")}
+              {renderSnoozedExtrasBlock()}
+
+              {!hasAllViewContent ? (
+                <LiveCenterEmptyState
+                  description={
+                    filterActive
+                      ? t(m.emptyFilteredDescription)
+                      : t(m.emptyDescription)
+                  }
+                  onClearFilter={
+                    filterActive
+                      ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
+                      : undefined
+                  }
+                  title={
+                    filterActive ? t(m.emptyFilteredTitle) : t(m.emptyTitle)
+                  }
+                />
+              ) : null}
+
+              <LiveCenterAutomationsSection
+                agentActorId={filter.agentActorId}
+                compact
+                nowMs={nowMs}
+                onJumpToRoom={handleJumpToRoom}
+                query={filter.query}
+                rooms={rooms}
+                tenantId={tenantId}
+              />
+
+              <LiveCenterUpNextSection
+                agentActorId={filter.agentActorId}
+                agentOptions={model.agentOptions}
+                compact
+                onPromoted={handleOpenItem}
+                query={filter.query}
+                tenantId={tenantId}
+              />
+
+              {renderWorkGroupBlock("closed")}
+
+              <LiveCenterNetworkStrip
+                onNavigate={handleExplicitJump}
+                tenantId={tenantId}
+              />
+            </div>
+          ) : view === "needs-you" ? (
+            <div className="flex flex-col gap-3.5">
+              {renderNeedsYouBlock()}
+              {renderSnoozedExtrasBlock()}
+              {!hasNeedsYouContent && !hasSnoozedExtras ? (
+                <LiveCenterEmptyState
+                  actionLabel={
+                    model.counts.live > 0 && !filterActive
+                      ? t(m.viewRunningTab)
+                      : undefined
+                  }
+                  description={
+                    filterActive
+                      ? t(m.emptyFilteredDescription)
+                      : model.counts.live > 0
+                        ? t(m.emptyNeedsYouRunningDescription, {
+                            count: model.counts.live,
+                          })
+                        : t(m.emptyDescription)
+                  }
+                  onAction={
+                    model.counts.live > 0 && !filterActive
+                      ? () => setView("live")
+                      : undefined
+                  }
+                  onClearFilter={
+                    filterActive
+                      ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
+                      : undefined
+                  }
+                  title={
+                    filterActive
+                      ? t(m.emptyFilteredTitle)
+                      : t(m.emptyNeedsYouTitle)
+                  }
+                />
+              ) : null}
+            </div>
+          ) : view === "live" ? (
+            <div className="flex flex-col gap-3.5">
+              {renderInProgressBlock()}
+
+              {effectiveRecentlyCompleted.length > 0 ? (
+                <LiveCenterRecentlyCompletedSection
+                  expanded={completedExpanded}
+                  items={effectiveRecentlyCompleted}
+                  now={workingClock.now}
+                  onInspectWorkItem={canFetch ? handleOpenItem : undefined}
+                  onNavigate={handleExplicitJump}
+                  onToggle={() => setCompletedExpanded((open) => !open)}
+                  roomsById={roomsById}
+                  tenantId={tenantId}
+                />
+              ) : null}
+
+              {!hasLiveViewContent ? (
+                <LiveCenterEmptyState
+                  description={
+                    filterActive
+                      ? t(m.emptyFilteredDescription)
+                      : t(m.emptyRunningDescription)
+                  }
+                  onClearFilter={
+                    filterActive
+                      ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
+                      : undefined
+                  }
+                  title={
+                    filterActive
+                      ? t(m.emptyFilteredTitle)
+                      : t(m.emptyRunningTitle)
+                  }
+                />
+              ) : null}
+
+              <LiveCenterNetworkStrip
+                alwaysShow
+                onNavigate={handleExplicitJump}
+                tenantId={tenantId}
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col gap-4">
+              <LiveCenterAutomationsSection
+                agentActorId={filter.agentActorId}
+                nowMs={nowMs}
+                onJumpToRoom={handleJumpToRoom}
+                query={filter.query}
+                rooms={rooms}
+                tenantId={tenantId}
+              />
+              <LiveCenterUpNextSection
+                agentActorId={filter.agentActorId}
+                agentOptions={model.agentOptions}
+                onPromoted={handleOpenItem}
+                query={filter.query}
+                tenantId={tenantId}
+              />
+            </div>
+          )}
+        </div>
+      </>
+    );
+
+  const dialogs = (
+    <>
+      {createDialogOpen && canFetch ? (
+        <Suspense fallback={null}>
+          <LazyWorkItemCreateDialog
+            assigneeActorIds={
+              filter.agentActorId ? [filter.agentActorId] : undefined
+            }
+            initial={{
+              description: "",
+              originRoomId: activeRoomId ?? rooms[0]?.id ?? "",
+              title: "",
+            }}
+            onClose={() => setCreateDialogOpen(false)}
+            onCreated={(created) => {
+              handleOpenItem(created.id);
+            }}
+            rooms={[...rooms]}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
+
+      {activeTerminal ? (
+        <Suspense fallback={null}>
+          <LazyHerdrCoreComputerDialog
+            computerId={activeTerminal.computer_id}
+            computerName={activeTerminal.computer_name}
+            initialAddress={activeTerminal.address}
+            isDesktopLocalComputer={Boolean(
+              desktopComputer?.status?.computerId &&
+              desktopComputer.status.computerId === activeTerminal.computer_id,
+            )}
+            onClose={() => setActiveTerminal(null)}
+            teamHubApi={runtime?.client.api}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
+    </>
+  );
+
+  if (mode === "overlay") {
+    return (
+      <div
+        className="relative flex h-full min-h-0 flex-col bg-card"
+        data-testid="live-center-panel"
+      >
+        {panelBody}
+        {dialogs}
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-label={t(m.title)}
+      className="app-secondary-navigation relative flex h-full w-[var(--sidebar-width)] min-w-0 flex-col bg-card"
+      data-testid="live-center-panel"
+      data-voice-area="sidebar"
+    >
+      {panelBody}
+      {dialogs}
+    </section>
+  );
+}

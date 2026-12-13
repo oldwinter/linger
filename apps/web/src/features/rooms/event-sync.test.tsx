@@ -19,9 +19,11 @@ import { artifactPreviewCache } from "./files/artifact-preview-cache";
 import {
   roomMembersQueryKey,
   roomQueryKey,
+  roomRoutinesQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
+  tenantRoutinesQueryKey,
 } from "./room-queries";
 
 describe("TeamHub event signals", () => {
@@ -369,6 +371,51 @@ describe("TeamHub event signals", () => {
 
     privacy.stop();
     otherTenantPrivacy.stop();
+  });
+
+  it("refreshes tenant and room routines on routine.changed events and room invalidation hints", async () => {
+    const queryClient = new QueryClient();
+    const tenantRoutines = observe(
+      queryClient,
+      tenantRoutinesQueryKey("tenant-a"),
+    );
+    const otherTenantRoutines = observe(
+      queryClient,
+      tenantRoutinesQueryKey("tenant-b"),
+    );
+    const roomRoutines = observe(
+      queryClient,
+      roomRoutinesQueryKey("tenant-a", "room-1"),
+    );
+    await vi.waitFor(() => expect(tenantRoutines.fetch).toHaveBeenCalledOnce());
+    await vi.waitFor(() =>
+      expect(otherTenantRoutines.fetch).toHaveBeenCalledOnce(),
+    );
+    await vi.waitFor(() => expect(roomRoutines.fetch).toHaveBeenCalledOnce());
+
+    await applyTeamHubEventSignal(queryClient, {
+      event: roomEvent("routine.changed"),
+      type: "room.event",
+    });
+    await vi.waitFor(() =>
+      expect(tenantRoutines.fetch).toHaveBeenCalledTimes(2),
+    );
+    await vi.waitFor(() => expect(roomRoutines.fetch).toHaveBeenCalledTimes(2));
+    expect(otherTenantRoutines.fetch).toHaveBeenCalledOnce();
+
+    await applyTeamHubEventSignal(queryClient, {
+      hint: { id: "room-1", resource: "room", tenant_id: "tenant-a" },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() =>
+      expect(tenantRoutines.fetch).toHaveBeenCalledTimes(3),
+    );
+    await vi.waitFor(() => expect(roomRoutines.fetch).toHaveBeenCalledTimes(3));
+    expect(otherTenantRoutines.fetch).toHaveBeenCalledOnce();
+
+    tenantRoutines.stop();
+    otherTenantRoutines.stop();
+    roomRoutines.stop();
   });
 });
 

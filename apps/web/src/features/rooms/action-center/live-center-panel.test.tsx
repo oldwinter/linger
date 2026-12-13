@@ -1,0 +1,455 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubRoomListItem,
+  TeamHubWorkItem,
+} from "@/features/teamhub/teamhub-types";
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { LiveCenterPanel } from "./live-center-panel";
+
+function LocationEcho() {
+  const location = useLocation();
+  return <div data-testid="current-location">{location.pathname}</div>;
+}
+
+describe("LiveCenterPanel", () => {
+  it("renders cross-agent Orca status groups, expands inline detail without interrupting chat, and supports explicit Open chat jump", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const codexActor = {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const atlasActor = {
+      display_name: "Atlas",
+      id: "actor-atlas",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        direct_peer: codexActor,
+        id: "room-codex",
+        kind: "direct",
+        latest_room_seq: 5,
+        name: "Codex",
+        read_through_room_seq: 5,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        direct_peer: atlasActor,
+        id: "room-atlas",
+        kind: "direct",
+        latest_room_seq: 5,
+        name: "Atlas",
+        read_through_room_seq: 5,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+    ];
+
+    const workItems: TeamHubWorkItem[] = [
+      {
+        assignees: [
+          {
+            actor: codexActor,
+            assigned_at: "2026-12-12T09:00:00Z",
+            assigned_by: ownerActor,
+          },
+        ],
+        created_at: "2026-12-12T09:00:00Z",
+        created_by: ownerActor,
+        description: "Verify migration script before staging deploy.",
+        explicit_access_grants: [],
+        external_links: [],
+        id: "wi-live-1",
+        kind: "task",
+        number: 41,
+        origin_room_id: "room-codex",
+        origin_room_name: "Codex",
+        priority: "high",
+        referenced_actors: [],
+        state: "in_progress",
+        tenant_id: tenantId,
+        title: "Verify staging migration",
+        updated_at: "2026-12-12T11:30:00Z",
+        updated_by: codexActor,
+        version: 1,
+      },
+      {
+        assignees: [
+          {
+            actor: atlasActor,
+            assigned_at: "2026-12-12T09:00:00Z",
+            assigned_by: ownerActor,
+          },
+        ],
+        created_at: "2026-12-12T09:00:00Z",
+        created_by: ownerActor,
+        description: "Wait for partner webhook.",
+        explicit_access_grants: [],
+        external_links: [],
+        id: "wi-wait-2",
+        kind: "task",
+        number: 42,
+        origin_room_id: "room-atlas",
+        origin_room_name: "Atlas",
+        priority: "medium",
+        referenced_actors: [],
+        state: "waiting",
+        tenant_id: tenantId,
+        title: "Await webhook callback",
+        updated_at: "2026-12-12T11:00:00Z",
+        updated_by: atlasActor,
+        version: 1,
+        wait_reason: "Waiting for partner callback",
+      },
+      {
+        assignees: [
+          {
+            actor: codexActor,
+            assigned_at: "2026-12-12T09:00:00Z",
+            assigned_by: ownerActor,
+          },
+        ],
+        created_at: "2026-12-12T08:00:00Z",
+        created_by: ownerActor,
+        description: "Completed earlier today.",
+        explicit_access_grants: [],
+        external_links: [],
+        id: "wi-closed-3",
+        kind: "task",
+        number: 40,
+        origin_room_id: "room-codex",
+        origin_room_name: "Codex",
+        priority: "medium",
+        referenced_actors: [],
+        resolution: "completed",
+        state: "resolved",
+        tenant_id: tenantId,
+        title: "Shipped release notes",
+        updated_at: "2026-12-12T08:30:00Z",
+        updated_by: codexActor,
+        version: 2,
+      },
+    ];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: workItems,
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/work-items/{workItemId}", ({ params }) => {
+        return workItems.find((item) => item.id === params.workItemId)!;
+      })
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [{ actor: codexActor }, { actor: atlasActor }],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+
+    const onNavigate = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${tenantId}/rooms/room-active/chat`]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <LiveCenterPanel
+                      activeRoomId="room-active"
+                      currentActorId={ownerActor.id}
+                      failedRoomIds={[]}
+                      mode="sidebar"
+                      onNavigate={onNavigate}
+                      rooms={rooms}
+                      runningRoomIds={[]}
+                      tenantId={tenantId}
+                    />
+                    <LocationEcho />
+                  </>
+                }
+                path="*"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Cross-agent work items render under their status groups; Closed starts collapsed.
+    expect(await screen.findByText("Verify staging migration")).toBeVisible();
+    expect(screen.getByText("Await webhook callback")).toBeVisible();
+    expect(screen.queryByText("Shipped release notes")).toBeNull();
+
+    // Expand Closed group reveals historical item.
+    const closedSection = screen.getByTestId("live-center-group-closed");
+    fireEvent.click(
+      within(closedSection).getByRole("button", { name: /Closed/ }),
+    );
+    expect(screen.getByText("Shipped release notes")).toBeVisible();
+
+    // Filter popover filters by Agent ("Atlas") and restores on Clear.
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    const filterPopover = screen.getByTestId("live-center-filter-popover");
+    fireEvent.click(
+      within(filterPopover).getByRole("button", { name: /Atlas/ }),
+    );
+    expect(screen.getByText("Await webhook callback")).toBeVisible();
+    expect(screen.queryByText("Verify staging migration")).toBeNull();
+    fireEvent.click(
+      within(filterPopover).getByRole("button", { name: "Clear filters" }),
+    );
+    expect(screen.getByText("Verify staging migration")).toBeVisible();
+
+    // Clicking a Work Item row opens inline detail WITHOUT navigating away from the active chat!
+    fireEvent.click(screen.getByText("Verify staging migration"));
+    const detailPane = await screen.findByTestId("live-center-detail-pane");
+    expect(detailPane).toBeVisible();
+    expect(screen.getByTestId("current-location")).toHaveTextContent(
+      `/t/${tenantId}/rooms/room-active/chat`,
+    );
+    expect(onNavigate).not.toHaveBeenCalled();
+
+    // Returning via Back keeps current chat unchanged.
+    fireEvent.click(within(detailPane).getByRole("button", { name: "Back" }));
+    expect(screen.queryByTestId("live-center-detail-pane")).toBeNull();
+    expect(screen.getByTestId("current-location")).toHaveTextContent(
+      `/t/${tenantId}/rooms/room-active/chat`,
+    );
+
+    // Explicitly clicking Open chat inside inline detail jumps to that item's room.
+    fireEvent.click(screen.getByText("Verify staging migration"));
+    const reopenedDetail = await screen.findByTestId("live-center-detail-pane");
+    fireEvent.click(
+      within(reopenedDetail).getByRole("button", { name: /Open Codex/i }),
+    );
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("current-location")).toHaveTextContent(
+      `/t/${tenantId}/rooms/room-codex/chat`,
+    );
+  });
+
+  it("renders cross-agent Automations & Up Next in Schedule view and supports Start, Dismiss, and zh-CN localization", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const codexActor = {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        direct_peer: codexActor,
+        id: "room-codex",
+        kind: "direct",
+        latest_room_seq: 5,
+        name: "Codex",
+        read_through_room_seq: 5,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+    ];
+
+    const dismissed: string[] = [];
+    const promoted: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [{ actor: codexActor }],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [
+          {
+            cadence: { kind: "daily", time_of_day: "09:00" },
+            created_at: "2026-12-01T00:00:00Z",
+            created_by_actor_id: ownerActor.id,
+            enabled: true,
+            id: "rt-1",
+            instruction: "Summarize PR status",
+            name: "Morning PR digest",
+            next_run_at: "2026-12-13T09:00:00Z",
+            revision: 1,
+            room_id: "room-codex",
+            tenant_id: tenantId,
+            timezone: "UTC",
+            updated_at: "2026-12-12T00:00:00Z",
+          },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        enabled: true,
+        interval_minutes: 60,
+        last_status: "idle",
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        () => ({
+          items: [
+            {
+              created_at: "2026-12-12T10:00:00Z",
+              id: "sug-1",
+              status: "open",
+              summary: "Two failing checks on PR #891 need triage.",
+              title: "Triage flaky E2E test",
+            },
+            {
+              created_at: "2026-12-12T10:05:00Z",
+              id: "sug-2",
+              status: "open",
+              summary: "Unused dependency warning.",
+              title: "Prune unused package",
+            },
+          ],
+          page: { has_more: false },
+        }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss",
+        ({ params }) => {
+          dismissed.push(params.suggestionId!);
+          return { status: "dismissed" };
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote",
+        ({ params }) => {
+          promoted.push(params.suggestionId!);
+          return { work_item_id: "wi-promoted-1" };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={rooms}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+
+    expect(await screen.findByText("Morning PR digest")).toBeVisible();
+    expect(await screen.findByText("Triage flaky E2E test")).toBeVisible();
+
+    const suggestionCard = screen.getByTestId("live-center-suggestion-sug-2");
+    fireEvent.click(
+      within(suggestionCard).getByRole("button", { name: /Dismiss/ }),
+    );
+    await waitFor(() => expect(dismissed).toEqual(["sug-2"]));
+
+    const promoteCard = screen.getByTestId("live-center-suggestion-sug-1");
+    fireEvent.click(within(promoteCard).getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(promoted).toEqual(["sug-1"]));
+
+    try {
+      await setLanguage("zh-CN");
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <LiveCenterPanel
+                currentActorId={ownerActor.id}
+                failedRoomIds={[]}
+                mode="sidebar"
+                rooms={rooms}
+                runningRoomIds={[]}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(screen.getByText(zhCN.actionCenter.title)).toBeVisible();
+      expect(screen.getByText(zhCN.actionCenter.viewSchedule)).toBeVisible();
+      expect(
+        screen.getByText(zhCN.actionCenter.automationsSectionTitle),
+      ).toBeVisible();
+    } finally {
+      await setLanguage("en");
+    }
+  });
+});
