@@ -4,7 +4,7 @@
 .PHONY: check-computer check-computer-go check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
 .PHONY: check-teamhub check-teamhub-tooling check-teamhub-integration check-relay check-companion-cloud
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
-.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-scripts-heavy check-docs check-repository check-repository-gate
+.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-scripts-heavy check-docs check-repository check-repository-gate check-tear
 .PHONY: check-web-build check-node-services-build check-build check-voice-runtime-build
 .PHONY: check-release-cache-core check-release-cache
 .PHONY: check-container-web check-container-node-services check-container-other check-containers
@@ -217,6 +217,9 @@ check-computer-release:
 
 check-voice-runtime:
 	pnpm --filter @linger/voice-runtime check
+
+check-tear:
+	pnpm test:tear
 
 check-teamhub:
 	@$(PRUNE_GO_CACHE_AUTO)

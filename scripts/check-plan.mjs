@@ -217,6 +217,26 @@ export const TARGETS = [
     paths: COMPUTER_GO_PATHS,
   },
   {
+    target: "check-tear",
+    lane: "fast",
+    ci: "tear",
+    local: false,
+    packages: [
+      "apps/chrome-extension",
+      "apps/desktop",
+      "apps/node-services",
+      "apps/voice-runtime",
+      "apps/web",
+    ],
+    paths: [
+      "packages/",
+      "contracts/generated/typescript/",
+      "contracts/fixtures/",
+      "evolution/guards/run-tear-suite.mjs",
+    ],
+    suffixes: [".tear.ts", ".tear.tsx", ".system.ts"],
+  },
+  {
     // CI-only job with no Make target: applies every TeamHub migration to an
     // empty PostgreSQL. The paths are the migrations and what applies them.
     target: "teamhub-fresh-migration",
@@ -354,8 +374,11 @@ export function planChecks(changed, workspace) {
       continue;
     }
     const prefixes = targetPrefixes(entry, workspace);
-    const match = files.find((file) =>
-      prefixes.some((prefix) => file.startsWith(prefix)),
+    const suffixes = entry.suffixes ?? [];
+    const match = files.find(
+      (file) =>
+        prefixes.some((prefix) => file.startsWith(prefix)) ||
+        suffixes.some((suffix) => file.endsWith(suffix)),
     );
     if (match) selected.push({ ...entry, match });
     else skipped.push(entry);

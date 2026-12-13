@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,8 @@ import {
   checkTearModelInventory,
   discoverTearModels,
   normalizeTearJsonToFormalSummary,
+  parseArgs,
+  resolveTearInvocation,
 } from "./run-tear-suite.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -65,23 +67,160 @@ describe("evolution/guards Tear recursive discovery and inventory ratchet", () =
     assert.equal(parsed.models.length, parsed.count);
   });
 
-  test("discovers arbitrary nesting depth while skipping node_modules and dist", () => {
+  test("discovers arbitrary nesting depth (>= 5) in deterministic order while skipping build and VCS directories", () => {
     withTempDir(
       {
-        "apps/a/b/c/d/e/f/deep.tear.ts":
+        "apps/z/top.tear.ts": 'import { test } from "@anomaly/tear/mbt";',
+        "apps/a/b/c/d/depth5.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
+        "apps/a/b/c/d/e/f/depth7.tear.tsx":
           'import { test } from "@anomaly/tear/mbt";',
         "apps/a/b/top.system.ts": 'import { system } from "@anomaly/tear/mbt";',
+        ".git/hooks/ignored.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
         "node_modules/pkg/ignored.tear.ts":
           'import { test } from "@anomaly/tear/mbt";',
         "apps/web/dist/ignored.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
+        "apps/web/build/ignored.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
+        "apps/web/out/ignored.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
+        "apps/web/.turbo/ignored.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
+        "apps/web/coverage/ignored.tear.ts":
           'import { test } from "@anomaly/tear/mbt";',
       },
       (dir) => {
         const models = discoverTearModels(dir);
         assert.deepEqual(models, [
-          "apps/a/b/c/d/e/f/deep.tear.ts",
+          "apps/a/b/c/d/depth5.tear.ts",
+          "apps/a/b/c/d/e/f/depth7.tear.tsx",
           "apps/a/b/top.system.ts",
+          "apps/z/top.tear.ts",
         ]);
+      },
+    );
+  });
+
+  test("package.json test:tear routes through recursive run-tear-suite.mjs instead of shallow tear test (#1058)", () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+    );
+    assert.match(
+      pkg.scripts["test:tear"] ?? "",
+      /^node evolution\/guards\/run-tear-suite\.mjs\b.*--runs\s+200\b/,
+    );
+  });
+
+  test("resolveTearInvocation prefers @anomaly/tear/bin/tear.mjs via node execPath for cross-platform safety", () => {
+    withTempDir(
+      {
+        "node_modules/@anomaly/tear/bin/tear.mjs": "#!/usr/bin/env node\n",
+      },
+      (dir) => {
+        const inv = resolveTearInvocation(dir, "win32", "C:\\node.exe");
+        assert.equal(inv.command, "C:\\node.exe");
+        assert.deepEqual(inv.prefixArgs, [
+          path.join(dir, "node_modules", "@anomaly", "tear", "bin", "tear.mjs"),
+        ]);
+        assert.equal(inv.shell, false);
+      },
+    );
+
+    withTempDir({}, (dir) => {
+      const winFallback = resolveTearInvocation(dir, "win32");
+      assert.equal(winFallback.command, "tear.cmd");
+      assert.equal(winFallback.shell, true);
+
+      const posixFallback = resolveTearInvocation(dir, "linux");
+      assert.equal(posixFallback.command, "tear");
+      assert.equal(posixFallback.shell, false);
+    });
+  });
+
+  test("parseArgs supports -- separator, overriding --runs, invalid --runs rejection, and positional targets", () => {
+    const overridden = parseArgs(["--runs", "200", "--", "--runs", "50"]);
+    assert.equal(overridden.runs, 50);
+    assert.deepEqual(overridden.targets, []);
+
+    const targeted = parseArgs([
+      "--runs",
+      "200",
+      "--",
+      "apps/voice-runtime/src/turn-controller.tear.ts",
+    ]);
+    assert.equal(targeted.runs, 200);
+    assert.deepEqual(targeted.targets, [
+      "apps/voice-runtime/src/turn-controller.tear.ts",
+    ]);
+
+    const invalid = parseArgs(["--runs", "abc"]);
+    assert.equal(Number.isNaN(invalid.runs), true);
+  });
+
+  test("CLI passes all deep (>= 5) discovered models to Tear and fails closed on incomplete execution", () => {
+    const stubScript = `
+const args = process.argv.slice(2);
+const models = args.slice(args.indexOf("--json") + 1);
+const dropOne = process.env.STUB_DROP_ONE === "1";
+const executed = dropOne ? models.slice(0, -1) : models;
+const payload = {
+  status: "pass",
+  tests: executed.map((target) => ({
+    test: target,
+    status: "pass",
+    report: {
+      testId: target,
+      target,
+      runs: 25,
+      passed: 25,
+      failedRuns: 0,
+      masked: false,
+      status: "pass",
+    },
+  })),
+};
+process.stdout.write(JSON.stringify(payload));
+`;
+    withTempDir(
+      {
+        "node_modules/@anomaly/tear/bin/tear.mjs": stubScript,
+        "apps/shallow.tear.ts": 'import { test } from "@anomaly/tear/mbt";',
+        "apps/a/b/c/d/depth5.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
+        "apps/a/b/c/d/e/depth6.tear.ts":
+          'import { test } from "@anomaly/tear/mbt";',
+      },
+      (dir) => {
+        const ok = spawnSync(
+          process.execPath,
+          [RUNNER_PATH, "--repo-root", dir, "--runs", "25", "--json"],
+          { encoding: "utf8" },
+        );
+        assert.equal(ok.status, 0, ok.stderr);
+        const summary = JSON.parse(ok.stdout);
+        assert.equal(summary.discovered_models, 3);
+        assert.equal(summary.executed_models, 3);
+        assert.deepEqual(
+          summary.results.map((r) => r.target),
+          [
+            "apps/a/b/c/d/depth5.tear.ts",
+            "apps/a/b/c/d/e/depth6.tear.ts",
+            "apps/shallow.tear.ts",
+          ],
+        );
+
+        const incomplete = spawnSync(
+          process.execPath,
+          [RUNNER_PATH, "--repo-root", dir, "--runs", "25"],
+          {
+            encoding: "utf8",
+            env: { ...process.env, STUB_DROP_ONE: "1" },
+          },
+        );
+        assert.equal(incomplete.status, 1);
+        assert.match(incomplete.stderr, /executed 2 of 3 discovered model/);
       },
     );
   });

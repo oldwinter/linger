@@ -130,6 +130,16 @@ describe("CI outputs", () => {
       "apps/teamhub/go.mod",
       ".github/workflows/ci.yml",
     ],
+    tear: [
+      "apps/chrome-extension/src/connection-broker.tear.ts",
+      "apps/desktop/src/main/companion/pairing.tear.ts",
+      "apps/node-services/src/agent/runner-gateway/local-mcp-relay.tear.ts",
+      "apps/voice-runtime/src/turn-controller.tear.ts",
+      "apps/web/src/features/rooms/chat/voice-mode/voice-mode-controller.tear.ts",
+      "packages/local-installation/src/download.tear.ts",
+      "evolution/guards/run-tear-suite.mjs",
+      "apps/computer/src/nested/deep/model.tear.ts",
+    ],
   };
   const nodeEverything = [
     "package.json",
@@ -154,6 +164,7 @@ describe("CI outputs", () => {
     "installer",
     "desktop",
     "contracts",
+    "tear",
   ];
 
   it("lists the CI output keys", () => {
@@ -327,8 +338,9 @@ describe("local plan", () => {
     }
   });
 
-  it("never runs the CI-only computer Go target locally", () => {
+  it("never runs the CI-only computer Go or tear targets locally", () => {
     expect(allLocal).not.toContain("check-computer-go");
+    expect(allLocal).not.toContain("check-tear");
     expect(local(["apps/computer/local-daemon/go.mod"])).toContain(
       "check-computer",
     );
