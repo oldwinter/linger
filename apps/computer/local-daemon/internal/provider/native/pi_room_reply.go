@@ -36,29 +36,69 @@ func (t *piTurn) canDraftRoomReply() bool {
 func (t *piTurn) intentionallySilent() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return piExplicitSilence(t.output)
+}
+
+func piExplicitSilence(output string) bool {
 	var result struct {
 		Action  string `json:"action"`
 		NoReply bool   `json:"no_reply"`
 	}
-	return strings.TrimSpace(t.output) == "NO_REPLY" || (json.Unmarshal([]byte(t.output), &result) == nil && (result.NoReply || result.Action == "NO_REPLY"))
+	return strings.TrimSpace(output) == "NO_REPLY" || (json.Unmarshal([]byte(output), &result) == nil && (result.NoReply || result.Action == "NO_REPLY"))
 }
 
 const roomReplySchema = `{"type":"object","properties":{"action":{"type":"string","enum":["send_message","NO_REPLY"]},"content":{"type":"string"}},"required":["action","content"],"additionalProperties":false}`
-const roomReplyInstructions = `Compose a public chat reply to this Human. Answer the request concisely in their language using only the facts in their message. The opening @mention addresses you. Omit it from your answer. You have no tools or private context. Never claim you performed an action. Ask for clarification if needed. Output JSON with action "send_message" and content containing only the finished public Markdown reply, without internal reasoning, logs or tool calls. If no reply is wanted, use action "NO_REPLY" and empty content.`
+const roomReplyInstructions = `Write the finished public chat reply in the user's language. For questions and requests to write, organize, transform or reason about the supplied text, give the answer directly. Describing actions in text does not perform them. Use the information given and flag any uncertainty. Only ask for clarification when essential information is missing. You cannot take external actions or verify outside facts. Never claim to have done so.
+Return JSON with action "send_message" and the concise Markdown answer in content. Exclude reasoning, logs and tool calls. Use action "NO_REPLY" with empty content only when the user requests silence.`
+
+const (
+	piReplySilent           = "explicit_silence"
+	piReplyEmpty            = "empty_draft"
+	piReplyInvalidStructure = "invalid_structure"
+	piReplyInvalidContent   = "invalid_content"
+)
 
 var piReplyID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var piReplyControl = regexp.MustCompile(`(?i)</?(think|thinking|analysis|reasoning|tool_call|tool_response)\b`)
 
-func piPublicReply(output string) string {
-	var result map[string]string
-	if json.Unmarshal([]byte(output), &result) != nil || len(result) != 2 || result["action"] != "send_message" {
-		return ""
+// Decode exactly two string fields. Unmarshalling to a map would silently
+// overwrite duplicate keys, including an earlier NO_REPLY action.
+func piPublicReply(output string) (body, reason string) {
+	if strings.TrimSpace(output) == "" {
+		return "", piReplyEmpty
 	}
-	body := strings.TrimSpace(result["content"])
+	if piExplicitSilence(output) {
+		return "", piReplySilent
+	}
+	if !json.Valid([]byte(output)) {
+		return "", piReplyInvalidStructure
+	}
+	decoder := json.NewDecoder(strings.NewReader(output))
+	if first, _ := decoder.Token(); first != json.Delim('{') {
+		return "", piReplyInvalidStructure
+	}
+	fields := make(map[string]string, 2)
+	for decoder.More() {
+		key, _ := decoder.Token()
+		value, _ := decoder.Token()
+		name, _ := key.(string)
+		text, ok := value.(string)
+		if _, duplicate := fields[name]; duplicate || !ok || (name != "action" && name != "content") {
+			return "", piReplyInvalidStructure
+		}
+		fields[name] = text
+	}
+	if len(fields) != 2 || fields["action"] != "send_message" {
+		return "", piReplyInvalidStructure
+	}
+	body = strings.TrimSpace(fields["content"])
+	if body == "" {
+		return "", piReplyEmpty
+	}
 	if len(body) > 50000 || piFilterMarkup(body) != body || piReplyControl.MatchString(body) {
-		return ""
+		return "", piReplyInvalidContent
 	}
-	return body
+	return body, ""
 }
 
 // Spend the guard's single continuation on a fresh, tool-free structured
@@ -69,35 +109,61 @@ func (t *piTurn) replyToRoom(source piRoomQuestion) {
 	}
 	ctx, cancel := context.WithTimeout(t.runCtx, 60*time.Second)
 	defer cancel()
-	scratch, err := os.MkdirTemp(t.profile.TempBase, "pi-room-reply-")
-	if err != nil {
-		return
-	}
-	defer os.RemoveAll(scratch)
-	extension, err := writePiStructuredOutputExtension(scratch, json.RawMessage(roomReplySchema), []map[string]string{
-		{"role": "system", "content": roomReplyInstructions},
-		{"role": "user", "content": source.Body},
-	})
-	if err != nil {
-		return
-	}
 	model := t.proc.modelID()
 	provider, _ := piSplitProviderModel("", model, "")
 	endpoint := t.proc.providerEndpoints[provider]
-	t.timing("pi.room_reply_draft")
-	// Only the extension supplies the public request. If it cannot be
-	// loaded, the unmodified Pi request does not ask for a send action.
-	outcome, _, err := invokePiModelStreaming(ctx, *t.profile, scratch, scratch, "Return only NO_REPLY.", extension, model, "NO_REPLY", "off", nil, &endpoint)
-	if err != nil || outcome.Status != statusCompleted || !outcome.ExitConfirmed || ctx.Err() != nil {
-		t.timing("pi.room_reply_draft_failed", "status", outcome.Status)
-		return
+	body := t.draftRoomReply(ctx, source.Body, func(scratch, extension string) (Outcome, error) {
+		// Without the extension, the unmodified request asks for silence.
+		outcome, _, err := invokePiModelStreaming(ctx, *t.profile, scratch, scratch, "Return only NO_REPLY.", extension, model, "NO_REPLY", "off", nil, &endpoint)
+		return outcome, err
+	})
+	if body != "" {
+		t.sendRoomReply(ctx, source.MessageID, body)
 	}
-	body := piPublicReply(outcome.Output)
-	if body == "" {
-		t.timing("pi.room_reply_skipped")
-		return
+}
+
+// Only an empty generation can be retried, once within the same deadline.
+// Neither attempt receives earlier output. Only the final action can write.
+func (t *piTurn) draftRoomReply(ctx context.Context, question string, invoke func(scratch, extension string) (Outcome, error)) string {
+	instructions := roomReplyInstructions
+	for attempt := 1; attempt <= 2; attempt++ {
+		t.mu.Lock()
+		interrupted := t.aborted || t.steering != nil
+		t.mu.Unlock()
+		if interrupted || ctx.Err() != nil || !t.proc.alive() {
+			return ""
+		}
+		// The extension publishes its files exclusively, once per attempt.
+		scratch, err := os.MkdirTemp(t.profile.TempBase, "pi-room-reply-")
+		if err != nil {
+			return ""
+		}
+		defer os.RemoveAll(scratch)
+		extension, err := writePiStructuredOutputExtension(scratch, json.RawMessage(roomReplySchema), []map[string]string{
+			{"role": "system", "content": instructions},
+			{"role": "user", "content": question},
+		})
+		if err != nil || ctx.Err() != nil {
+			return ""
+		}
+		t.timing("pi.room_reply_draft", "attempt", attempt)
+		outcome, err := invoke(scratch, extension)
+		if err != nil || outcome.Status != statusCompleted || !outcome.ExitConfirmed || ctx.Err() != nil {
+			t.timing("pi.room_reply_draft_failed", "status", outcome.Status, "attempt", attempt)
+			return ""
+		}
+		body, reason := piPublicReply(outcome.Output)
+		if reason == piReplyEmpty && attempt == 1 {
+			t.timing("pi.room_reply_retry", "reason", reason)
+			instructions += "\nFor send_message, put the full answer in content. It must not be blank."
+			continue
+		}
+		if reason != "" {
+			t.timing("pi.room_reply_skipped", "reason", reason, "attempt", attempt)
+		}
+		return body
 	}
-	t.sendRoomReply(ctx, source.MessageID, body)
+	return ""
 }
 
 func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) {

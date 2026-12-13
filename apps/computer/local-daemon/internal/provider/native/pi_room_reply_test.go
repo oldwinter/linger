@@ -12,21 +12,28 @@ import (
 )
 
 func TestPiPublicReplyRequiresExplicitAction(t *testing.T) {
-	for _, invalid := range []string{
-		"private answer", "NO_REPLY",
-		`{"action":"NO_REPLY","content":"internal"}`,
-		`{"action":"send_message","content":"   "}`,
-		`{"action":"send_message","content":"ok","analysis":"private"}`,
-		`{"action":"send_message","content":"<think>private</think>answer"}`,
-		`{"action":"send_message","content":"<tool_call>private"}`,
-		`{"action":"send_message","content":"ok"}trailing`,
+	for _, tc := range []struct{ output, reason string }{
+		{"NO_REPLY", "explicit_silence"},
+		{`{"action":"NO_REPLY","content":"internal"}`, "explicit_silence"},
+		{`{"no_reply":true}`, "explicit_silence"},
+		{"  ", "empty_draft"},
+		{`{"action":"send_message","content":"   "}`, "empty_draft"},
+		{"private answer", "invalid_structure"},
+		{`{"action":"send_message","content":null}`, "invalid_structure"},
+		{`{"action":"send_message","content":"ok","analysis":"private"}`, "invalid_structure"},
+		{`{"action":"send_message","content":"ok"}trailing`, "invalid_structure"},
+		{`{"action":"NO_REPLY","action":"send_message","content":"internal"}`, "invalid_structure"},
+		{`{"action":"send_message","content":"internal","content":"other"}`, "invalid_structure"},
+		{`{"action":"send_message","content":"<think>private</think>answer"}`, "invalid_content"},
+		{`{"action":"send_message","content":"<tool_call>private"}`, "invalid_content"},
+		{`{"action":"send_message","content":"` + strings.Repeat("x", 50001) + `"}`, "invalid_content"},
 	} {
-		if piPublicReply(invalid) != "" {
-			t.Fatalf("accepted %q", invalid)
+		if body, reason := piPublicReply(tc.output); body != "" || reason != tc.reason {
+			t.Fatalf("got %q, %q; want no public text and %q", body, reason, tc.reason)
 		}
 	}
-	if got := piPublicReply(`{"action":"send_message","content":" **Answer** "}`); got != "**Answer**" {
-		t.Fatalf("public reply = %q", got)
+	if got, reason := piPublicReply(`{"content":" **Answer** ","action":"send_message"}`); got != "**Answer**" || reason != "" {
+		t.Fatalf("public reply = %q, %q", got, reason)
 	}
 	for _, output := range []string{"NO_REPLY", `{"action":"NO_REPLY"}`, `{"no_reply":true}`} {
 		turn := &piTurn{}
@@ -34,6 +41,87 @@ func TestPiPublicReplyRequiresExplicitAction(t *testing.T) {
 		if !turn.intentionallySilent() {
 			t.Fatal("ignored intentional silence")
 		}
+	}
+}
+
+func TestPiDraftRoomReplyOnlyRetriesEmptyOnce(t *testing.T) {
+	const valid = `{"action":"send_message","content":"Answer"}`
+	const empty = `{"action":"send_message","content":" "}`
+	const silent = `{"action":"NO_REPLY","content":""}`
+	for _, tc := range []struct {
+		name, first, second, want, reason string
+	}{
+		{"immediate", valid, "", "Answer", ""},
+		{"empty then valid", empty, valid, "Answer", ""},
+		{"no text then valid", "", valid, "Answer", ""},
+		{"still empty", empty, empty, "", "empty_draft"},
+		{"silent on retry", empty, silent, "", "explicit_silence"},
+		{"silent", silent, "", "", "explicit_silence"},
+		{"malformed", "private-marker", "", "", "invalid_structure"},
+		{"unsafe", `{"action":"send_message","content":"<think>private-marker</think>"}`, "", "", "invalid_content"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log strings.Builder
+			turn := &piTurn{proc: &piProcess{}, profile: &Profile{TempBase: t.TempDir()}, logger: slog.New(slog.NewTextHandler(&log, nil))}
+			turn.output = "private-marker"
+			attempts := []string{tc.first}
+			if tc.second != "" {
+				attempts = append(attempts, tc.second)
+			}
+			got := turn.draftRoomReply(t.Context(), "public question", func(scratch, extension string) (Outcome, error) {
+				var config struct{ Messages []map[string]string }
+				data, err := os.ReadFile(filepath.Join(scratch, "schema.json"))
+				if err != nil || json.Unmarshal(data, &config) != nil || len(config.Messages) != 2 ||
+					config.Messages[0]["role"] != "system" || config.Messages[1]["role"] != "user" ||
+					config.Messages[1]["content"] != "public question" || filepath.Dir(extension) != scratch {
+					t.Fatal("incorrect draft request")
+				}
+				if len(attempts) == 0 || strings.Contains(string(data), turn.output) {
+					t.Fatal("extra attempt or private output included")
+				}
+				output := attempts[0]
+				attempts = attempts[1:]
+				return Outcome{Output: output, Status: statusCompleted, ExitConfirmed: true}, nil
+			})
+			FlushTimings()
+			if got != tc.want || len(attempts) != 0 || strings.Contains(log.String(), turn.output) {
+				t.Fatalf("got %q with %d attempts left or leaked diagnostics", got, len(attempts))
+			}
+			if strings.Contains(log.String(), "pi.room_reply_skipped") != (tc.reason != "") ||
+				(tc.reason != "" && !strings.Contains(log.String(), "reason="+tc.reason)) ||
+				strings.Contains(log.String(), "pi.room_reply_retry") != (tc.second != "") {
+				t.Fatalf("unexpected events: %s", log.String())
+			}
+		})
+	}
+}
+
+func TestPiDraftRoomReplyStopsOnInterruption(t *testing.T) {
+	for _, stop := range []string{"cancel", "abort", "unconfirmed", "failed"} {
+		t.Run(stop, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			turn := &piTurn{proc: &piProcess{}, profile: &Profile{TempBase: t.TempDir()}}
+			attempts := 0
+			body := turn.draftRoomReply(ctx, "question", func(string, string) (Outcome, error) {
+				attempts++
+				outcome := Outcome{Status: statusCompleted, ExitConfirmed: true}
+				switch stop {
+				case "cancel":
+					cancel()
+				case "abort":
+					turn.aborted = true
+				case "unconfirmed":
+					outcome.ExitConfirmed = false
+				case "failed":
+					outcome.Status = statusFailed
+				}
+				return outcome, nil
+			})
+			if body != "" || attempts != 1 {
+				t.Fatalf("got %q in %d attempts", body, attempts)
+			}
+		})
 	}
 }
 

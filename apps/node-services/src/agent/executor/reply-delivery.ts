@@ -184,7 +184,17 @@ export function firstRoomQuestion(
             entry.resourceReferences.length))
       )
         return;
-      question = { messageId: entry.id, body: entry.body };
+      // Direct Rooms can prefix the Human's text with the addressee. Use
+      // the display name frozen with this input, never a guessed @handle.
+      const name = message.notificationRender?.agentName;
+      const address = name && `@${name}`;
+      const body =
+        address &&
+        (entry.body === address || entry.body.startsWith(address + " "))
+          ? entry.body.slice(address.length).trimStart()
+          : entry.body;
+      if (!body.trim()) return;
+      question = { messageId: entry.id, body };
     }
   }
   return question;

@@ -87,7 +87,9 @@ func (t *piTurn) drive(prompt string) {
 				break
 			}
 			if request.CanDraftRoomReply && decision.RoomReply != nil {
-				if !t.intentionallySilent() {
+				if t.intentionallySilent() {
+					t.timing("pi.room_reply_skipped", "reason", piReplySilent, "attempt", 0)
+				} else {
 					t.replyToRoom(*decision.RoomReply)
 				}
 				break

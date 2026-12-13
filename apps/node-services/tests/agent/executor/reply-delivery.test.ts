@@ -18,6 +18,7 @@ function inboxMessage(
     readonly authorType: "agent" | "user";
     readonly messageKind: string;
     readonly mentioned: boolean;
+    readonly body?: string;
   },
   inboxId = "room:room-1",
 ): Message {
@@ -153,6 +154,29 @@ describe("ReplyDelivery", () => {
       expect(delivery.draftBlocked).toBe(true);
     },
   );
+
+  it.each([
+    ["@My Agent Reformat @Other's paragraph", "Reformat @Other's paragraph"],
+    ["@My Agent @My Agent quoted", "@My Agent quoted"],
+    ["@My AgentSmith hello", "@My AgentSmith hello"],
+    ["@Other hello", "@Other hello"],
+    ["Ask @My Agent tomorrow", "Ask @My Agent tomorrow"],
+    ["@My Agent   ", undefined],
+    ["@My Agent", undefined],
+  ])("removes only the direct Agent's address in %s", (body, expected) => {
+    const input = inboxMessage("input", {
+      authorType: "user",
+      messageKind: "conversation",
+      mentioned: true,
+      body,
+    });
+    const addressed = {
+      ...input,
+      notificationRender: { agentName: "My Agent", triggeredAt: "" },
+    };
+    expect(firstRoomQuestion([addressed], "room-1")?.body).toBe(expected);
+    expect(firstRoomQuestion([input], "room-1")?.body).toBe(body);
+  });
 
   it("requires exactly one public Human question in the current Room", () => {
     expect(firstRoomQuestion([humanMention()], "room-1")).toEqual({
