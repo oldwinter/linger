@@ -84,6 +84,7 @@ export function ModalDialog({
   headerActions,
   onCancel,
   onClose,
+  open = true,
   returnFocusTo,
   size,
   title,
@@ -102,6 +103,8 @@ export function ModalDialog({
   /** Overrides Escape handling when a dialog has an inner editing stage to exit first. */
   onCancel?: () => void;
   onClose: () => void;
+  /** Keep-alive visibility toggle: `false` closes `<dialog>` without unmounting children. */
+  open?: boolean;
   /** Fallback focus target when the element that opened this dialog unmounted. */
   returnFocusTo?: RefObject<HTMLElement | null> | (() => HTMLElement | null);
   /** One of four standard widths; omit for a full-screen or custom frame. */
@@ -132,6 +135,15 @@ export function ModalDialog({
     const dialog = dialogRef.current;
 
     if (!dialog) {
+      return;
+    }
+
+    if (!open) {
+      if (dialog.open && typeof dialog.close === "function") {
+        dialog.close();
+      } else {
+        dialog.removeAttribute("open");
+      }
       return;
     }
 
@@ -190,9 +202,9 @@ export function ModalDialog({
       if (focusWasInside) {
         const fallback = resolveReturnFocus();
         // Defer past StrictMode's synchronous effect replay so only a real
-        // unmount restores focus, without stomping explicit caller focus.
+        // close or unmount restores focus, without stomping explicit caller focus.
         queueMicrotask(() => {
-          if (dialog.isConnected) return;
+          if (dialog.isConnected && dialog.open) return;
           const active = document.activeElement;
           if (
             active !== null &&
@@ -217,12 +229,12 @@ export function ModalDialog({
         });
       }
     };
-  }, [initialOpener]);
+  }, [initialOpener, open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
 
-    if (!dialog || !closeOnBackdrop) {
+    if (!dialog || !closeOnBackdrop || !open) {
       return;
     }
 
@@ -231,14 +243,16 @@ export function ModalDialog({
     };
     dialog.addEventListener("click", handleBackdropClick);
     return () => dialog.removeEventListener("click", handleBackdropClick);
-  }, [closeOnBackdrop]);
+  }, [closeOnBackdrop, open]);
 
   return createPortal(
     <dialog
       aria-label={standard ? undefined : ariaLabel}
       aria-labelledby={standard ? headingId : undefined}
       className={`app-dialog ${standard ? "app-dialog-standard" : ""} ${className}`}
+      data-modal="true"
       data-size={size}
+      hidden={!open}
       onCancel={(event) => {
         if (event.target !== event.currentTarget) return;
         event.preventDefault();

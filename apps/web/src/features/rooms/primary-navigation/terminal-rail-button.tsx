@@ -10,6 +10,10 @@ import {
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import {
+  hasNestedOpenModalDialog,
+  hasOpenModalDialog,
+} from "@/lib/modal-presence";
 import { navigationMessages } from "../room-navigation.messages";
 
 const railButton =
@@ -45,12 +49,16 @@ export function TerminalRailButton({
   pending?: { computer_id: string; address: string };
 }) {
   const t = useT();
+  const [hasOpened, setHasOpened] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [target, setTarget] = useState<TerminalTarget>();
   const openTerminals = useCallback(
     (destination?: TerminalTarget) => {
-      setTarget(destination);
+      if (destination !== undefined) {
+        setTarget(destination);
+      }
       onCloseMobile();
+      setHasOpened(true);
       setTerminalOpen(true);
     },
     [onCloseMobile],
@@ -69,8 +77,9 @@ export function TerminalRailButton({
         event.shiftKey
       )
         return;
-      if (window.document.querySelector("dialog:modal") && !terminalOpen)
-        return;
+      if (!terminalOpen && hasOpenModalDialog()) return;
+      // Do not close the terminal workspace when a nested modal (e.g. LaunchTerminalDialog) is open.
+      if (terminalOpen && hasNestedOpenModalDialog()) return;
       event.preventDefault();
       event.stopPropagation();
       if (terminalOpen) setTerminalOpen(false);
@@ -83,50 +92,52 @@ export function TerminalRailButton({
       window.removeEventListener("keydown", onKey, true);
     };
   }, [inert, openTerminals, terminalOpen]);
+  const triggerLabel = pending
+    ? `${t(navigationMessages.terminal)} — ${t(navigationMessages.terminalWaiting)}`
+    : t(navigationMessages.terminal);
   return (
     <>
       <button
         aria-keyshortcuts="Control+`"
-        aria-label={t(navigationMessages.terminal)}
+        aria-label={triggerLabel}
         className={railButton}
-        onClick={() => openTerminals()}
-        title={t(navigationMessages.terminalShortcut)}
+        onClick={() =>
+          pending
+            ? openTerminals({
+                computerId: pending.computer_id,
+                address: pending.address,
+              })
+            : openTerminals()
+        }
+        title={
+          pending
+            ? t(navigationMessages.terminalWaiting)
+            : t(navigationMessages.terminalShortcut)
+        }
         type="button"
       >
-        <RoomRailGlyph icon={ComputerTerminal01Icon} />
+        <span className="relative inline-flex shrink-0">
+          <RoomRailGlyph icon={ComputerTerminal01Icon} />
+          {pending ? (
+            <span
+              aria-hidden="true"
+              className="absolute -top-1 -right-1 grid size-3.5 place-items-center rounded-full bg-[var(--app-status-warning-surface)] text-[9px] font-bold text-app-warning ring-1 ring-app-sidebar"
+              data-testid="terminal-waiting-badge"
+            >
+              !
+            </span>
+          ) : null}
+        </span>
         <span className="primary-navigation-label truncate">
           {t(navigationMessages.terminal)}
         </span>
       </button>
-      {pending ? (
-        <button
-          type="button"
-          className={railButton}
-          title={t(navigationMessages.terminalWaiting)}
-          aria-label={t(navigationMessages.terminalWaiting)}
-          onClick={() =>
-            openTerminals({
-              computerId: pending.computer_id,
-              address: pending.address,
-            })
-          }
-        >
-          <span
-            aria-hidden="true"
-            className="room-rail-glyph grid size-5 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-surface)] text-sm font-semibold text-app-warning"
-          >
-            !
-          </span>
-          <span className="primary-navigation-label truncate">
-            {t(navigationMessages.terminalWaiting)}
-          </span>
-        </button>
-      ) : null}
-      {terminalOpen ? (
+      {hasOpened ? (
         <Suspense fallback={null}>
           <ProjectTerminalDialog
             accountId={accountId}
-            key={JSON.stringify([accountId, tenantId, roomId, target])}
+            key={JSON.stringify([accountId, tenantId])}
+            open={terminalOpen}
             target={target}
             tenantId={tenantId}
             roomId={target?.roomId ?? roomId}

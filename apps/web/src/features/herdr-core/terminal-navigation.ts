@@ -1,5 +1,5 @@
 export type TerminalTarget =
-  | { computerId: string; address: string; workItemId?: never; roomId?: never }
+  | { computerId: string; address: string; roomId?: string; workItemId?: never }
   | {
       workItemId: string;
       roomId?: string;
@@ -31,5 +31,8 @@ export function desktopTerminalTarget(path: string, tenantId: string) {
   const query = new URLSearchParams(path.slice(prefix.length));
   const computerId = query.get("computerId");
   const address = query.get("address");
-  if (computerId && address) return { computerId, address };
+  const roomId = query.get("roomId") || undefined;
+  if (computerId && address) {
+    return roomId ? { computerId, address, roomId } : { computerId, address };
+  }
 }

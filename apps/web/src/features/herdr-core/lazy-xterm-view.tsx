@@ -40,6 +40,10 @@ interface XtermLike {
   options?: { theme?: unknown };
   textarea?: HTMLTextAreaElement;
   buffer?: { active: { baseY: number; viewportY: number } };
+  attachCustomKeyEventHandler?(
+    handler: (event: KeyboardEvent) => boolean,
+  ): void;
+  clear?(): void;
   onScroll?(callback: () => void): { dispose(): void };
   onWriteParsed?(callback: () => void): { dispose(): void };
   scrollToLine?(line: number): void;
@@ -60,6 +64,8 @@ export interface LazyXtermViewProps {
   readonly client: HerdrCoreClient;
   readonly address: string;
   readonly toolbar?: (writable: boolean) => ReactNode;
+  readonly toolbarTrailing?: (writable: boolean) => ReactNode;
+  readonly onEscapeFocus?: () => void;
   readonly compact?: boolean;
   readonly scrollKey?: string;
   readonly interactive?: boolean;
@@ -90,6 +96,8 @@ export function LazyXtermView({
   address,
   compact = false,
   toolbar,
+  toolbarTrailing,
+  onEscapeFocus,
   scrollKey,
   interactive = false,
   focused = true,
@@ -107,9 +115,21 @@ export function LazyXtermView({
   const fitRef = useRef<FitAddonLike | null>(null);
   const observeRef = useRef(!interactive);
   const focusRef = useRef(focused);
+  const onEscapeFocusRef = useRef(onEscapeFocus);
+  useEffect(() => {
+    onEscapeFocusRef.current = onEscapeFocus;
+  }, [onEscapeFocus]);
   useEffect(() => {
     focusRef.current = focused;
-    if (focused && !observeRef.current) termRef.current?.focus();
+    const activeEl =
+      typeof document !== "undefined" ? document.activeElement : null;
+    if (
+      focused &&
+      !observeRef.current &&
+      !(activeEl instanceof Element && activeEl.closest("[data-pane-toolbar]"))
+    ) {
+      termRef.current?.focus();
+    }
   }, [focused]);
   const dragDepthRef = useRef(0);
   const initialSizeRef = useRef({ cols: initialCols, rows: initialRows });
@@ -246,6 +266,7 @@ export function LazyXtermView({
         fitRef,
         observeRef,
         focusRef,
+        onEscapeFocusRef,
         scrollKey,
         onStatusRef,
         setObserve,
@@ -349,6 +370,7 @@ export function LazyXtermView({
             ? "gap-1 overflow-x-auto"
             : "flex-wrap gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5",
         )}
+        data-pane-toolbar
       >
         {toolbar?.(!observe && phase === "connected")}
         <div
@@ -447,6 +469,7 @@ export function LazyXtermView({
               {observe ? t(m.takeOverAction) : t(m.returnObserveAction)}
             </span>
           </Button>
+          {toolbarTrailing?.(!observe && phase === "connected")}
         </div>
       </div>
 
@@ -573,6 +596,7 @@ interface StartXtermAttachSessionOptions {
   readonly fitRef: RefObject<FitAddonLike | null>;
   readonly scrollKey?: string;
   readonly focusRef: RefObject<boolean>;
+  readonly onEscapeFocusRef: RefObject<(() => void) | undefined>;
   readonly observeRef: RefObject<boolean>;
   readonly onStatusRef: RefObject<
     ((message: HerdrCoreAttachServerMessage) => void) | undefined
@@ -599,6 +623,7 @@ function startXtermAttachSession(
     fitRef,
     observeRef,
     focusRef,
+    onEscapeFocusRef,
     scrollKey,
     onStatusRef,
     setObserve,
@@ -620,6 +645,7 @@ function startXtermAttachSession(
   let focusHandler: (() => void) | null = null;
   let blurHandler: (() => void) | null = null;
   let hostClickHandler: (() => void) | null = null;
+  let hostKeyDownHandler: ((event: KeyboardEvent) => void) | null = null;
   const hostEl = hostRef.current;
   let attempt = 0;
   let term: XtermLike | null = null;
@@ -798,6 +824,38 @@ function startXtermAttachSession(
       const fit = new FitAddon() as unknown as FitAddonLike;
       instance.loadAddon(fit);
       instance.loadAddon(new WebLinksAddon());
+      instance.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
+        if (event.type !== "keydown") return true;
+        // WCAG 2.1.2 keyboard-trap escape: move focus out of xterm to pane toolbar.
+        if ((event.shiftKey && event.key === "Escape") || event.key === "F6") {
+          event.preventDefault();
+          onEscapeFocusRef.current?.();
+          return false;
+        }
+        // macOS Cmd+K clears the local xterm viewport without opening global search.
+        if (
+          event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          event.key.toLowerCase() === "k"
+        ) {
+          event.preventDefault();
+          instance.clear?.();
+          return false;
+        }
+        // Let Ctrl+` bubble up to toggle the terminal workspace drawer.
+        if (
+          event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          event.code === "Backquote"
+        ) {
+          return false;
+        }
+        return true;
+      });
 
       if (hostRef.current) {
         instance.open(hostRef.current);
@@ -823,8 +881,10 @@ function startXtermAttachSession(
             const buffer = instance.buffer?.active;
             if (!buffer?.baseY) return;
             instance.scrollToLine?.(Math.min(buffer.baseY, restoring - 1));
-            restoring = 0;
-            writeSub?.dispose();
+            if (buffer.baseY >= restoring - 1) {
+              restoring = 0;
+              writeSub?.dispose();
+            }
           });
       }
       fitAddon = fit;
@@ -895,7 +955,18 @@ function startXtermAttachSession(
             termRef.current?.focus();
           }
         };
+        hostKeyDownHandler = (event: KeyboardEvent) => {
+          if (
+            (event.shiftKey && event.key === "Escape") ||
+            event.key === "F6"
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            onEscapeFocusRef.current?.();
+          }
+        };
         hostEl.addEventListener("click", hostClickHandler);
+        hostEl.addEventListener("keydown", hostKeyDownHandler);
       }
 
       onDataSub = instance.onData((data) => {
@@ -964,6 +1035,9 @@ function startXtermAttachSession(
     }
     if (hostEl && hostClickHandler) {
       hostEl.removeEventListener("click", hostClickHandler);
+    }
+    if (hostEl && hostKeyDownHandler) {
+      hostEl.removeEventListener("keydown", hostKeyDownHandler);
     }
     if (term?.textarea) {
       if (focusHandler)

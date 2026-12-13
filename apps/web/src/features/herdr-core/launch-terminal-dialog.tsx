@@ -25,6 +25,14 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { herdrCoreMessages as m } from "./herdr-core.messages";
+import {
+  isUncOrDevicePath,
+  isWindowsLikePlatform,
+  normalizeLaunchCwdInput,
+  normalizePathKey,
+  pathsEqual,
+  validateLaunchCwd,
+} from "./terminal-paths";
 import { isMachineConnected, isMachineNeedsLogin } from "./tree";
 import type {
   HerdrCoreLaunchRequest,
@@ -160,20 +168,29 @@ export function LaunchTerminalDialog({
     staleTime: 60_000,
   });
 
+  const isLocalMachine = machine === "local";
+  const worktreeActive = createWorktree && isLocalMachine;
+  const projectDirectoryRequired = projectLaunch && isLocalMachine;
+  const windowsPlatform = isWindowsLikePlatform();
+  const normalizedCwd = normalizeLaunchCwdInput(cwd);
+
   const directorySuggestions = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
     const add = (candidate?: string | null) => {
-      const trimmed = candidate?.trim();
-      if (!trimmed || seen.has(trimmed)) return;
-      seen.add(trimmed);
-      out.push(trimmed);
+      const cleaned = candidate ? normalizeLaunchCwdInput(candidate) : "";
+      if (!cleaned) return;
+      if (worktreeActive && isUncOrDevicePath(cleaned)) return;
+      const key = normalizePathKey(cleaned);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push(cleaned);
     };
     add(defaultCwd);
     for (const dir of recentCwds) add(dir);
     for (const grant of desktopWorkspacesQuery.data ?? []) add(grant.path);
     return out.slice(0, 6);
-  }, [defaultCwd, desktopWorkspacesQuery.data, recentCwds]);
+  }, [defaultCwd, desktopWorkspacesQuery.data, recentCwds, worktreeActive]);
 
   const fallbackTenantsQuery = useQuery({
     enabled: Boolean(teamHubApi) && !explicitTenantId,
@@ -234,14 +251,19 @@ export function LaunchTerminalDialog({
       .slice(0, 8);
   }, [activeWorkItems, workItemQuery]);
 
-  const isLocalMachine = machine === "local";
-  const worktreeActive = createWorktree && isLocalMachine;
-  const projectDirectoryRequired = projectLaunch && isLocalMachine;
-  const worktreeCwdMissing = worktreeActive && cwd.trim().length === 0;
-  const projectCwdMissing =
-    projectDirectoryRequired && !worktreeActive && cwd.trim().length === 0;
+  const cwdValidation = validateLaunchCwd(cwd, {
+    worktree: worktreeActive,
+    required: projectDirectoryRequired,
+  });
+  const worktreeCwdMissing = cwdValidation === "worktree_missing";
+  const worktreeUncBlocked = cwdValidation === "worktree_unc";
+  const cwdFormatInvalid =
+    cwdValidation === "drive_relative" || cwdValidation === "root_relative";
+  const projectCwdMissing = cwdValidation === "missing";
+  const cwdHasBlockingError =
+    worktreeCwdMissing || worktreeUncBlocked || cwdFormatInvalid;
 
-  const launchDisabled = pending || worktreeCwdMissing || projectCwdMissing;
+  const launchDisabled = pending || cwdValidation !== null;
 
   async function handleBrowseFolder() {
     const pick = getDesktopWorkspaceBridge()?.pick;
@@ -282,14 +304,14 @@ export function LaunchTerminalDialog({
           ? { line: commandLine.trim() }
           : {}),
       ...(name.trim() ? { name: name.trim() } : {}),
-      ...(cwd.trim() && !worktreeActive ? { cwd: cwd.trim() } : {}),
+      ...(normalizedCwd && !worktreeActive ? { cwd: normalizedCwd } : {}),
       ...(machine && machine !== "local" ? { on: machine } : {}),
       ...(keep ? { keep: true } : {}),
       ...(Object.keys(labels).length > 0 ? { labels } : {}),
       ...(worktreeActive
         ? {
             worktree: {
-              repo_path: cwd.trim(),
+              repo_path: normalizedCwd,
               ...(worktreeBaseRef.trim()
                 ? { base_ref: worktreeBaseRef.trim() }
                 : {}),
@@ -344,6 +366,31 @@ export function LaunchTerminalDialog({
     if (!pending) onClose();
   }
 
+  function handleCancel() {
+    if (workItemDropdownOpen) {
+      setWorkItemDropdownOpen(false);
+      return;
+    }
+    requestClose();
+  }
+
+  function formatWorkItemState(state: string): string {
+    switch (state) {
+      case "open":
+        return t(m.workItemStateOpen);
+      case "in_progress":
+        return t(m.workItemStateInProgress);
+      case "waiting":
+        return t(m.workItemStateWaiting);
+      case "resolved":
+        return t(m.workItemStateResolved);
+      case "closed":
+        return t(m.workItemStateClosed);
+      default:
+        return state;
+    }
+  }
+
   const resolvedFormId = inline ? formId : "herdr-launch-form";
 
   const cwdSection = (
@@ -366,18 +413,33 @@ export function LaunchTerminalDialog({
       <div className="flex items-center gap-2">
         <input
           aria-describedby={
-            worktreeCwdMissing || projectCwdMissing ? cwdErrorId : cwdHintId
+            cwdHasBlockingError || projectCwdMissing ? cwdErrorId : cwdHintId
           }
-          aria-invalid={worktreeCwdMissing || undefined}
+          aria-invalid={cwdHasBlockingError || undefined}
           className={cn(
             "h-9 min-w-0 flex-1 rounded-lg border bg-card px-2.5 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            worktreeCwdMissing
+            cwdHasBlockingError
               ? "border-[var(--app-status-danger-border)]"
               : "border-border",
           )}
           id={cwdFieldId}
-          onChange={(event) => setCwd(event.target.value)}
-          placeholder={defaultCwd || t(m.launchCwdPlaceholder)}
+          onChange={(event) => {
+            const raw = event.target.value;
+            // Auto-strip matching outer quotes pasted from Windows Explorer ("C:\...").
+            const stripped =
+              raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')
+                ? normalizeLaunchCwdInput(raw)
+                : raw;
+            setCwd(stripped);
+          }}
+          placeholder={
+            defaultCwd ||
+            t(
+              windowsPlatform
+                ? m.launchCwdPlaceholderWindows
+                : m.launchCwdPlaceholder,
+            )
+          }
           required={projectDirectoryRequired || worktreeActive}
           type="text"
           value={cwd}
@@ -407,6 +469,28 @@ export function LaunchTerminalDialog({
         >
           {t(m.launchWorktreeCwdRequired)}
         </p>
+      ) : worktreeUncBlocked ? (
+        <p
+          className="text-[11px] text-[var(--app-status-danger-text)]"
+          data-testid="launch-worktree-unc-error"
+          id={cwdErrorId}
+          role="alert"
+        >
+          {t(m.launchWorktreeUncUnsupported)}
+        </p>
+      ) : cwdFormatInvalid ? (
+        <p
+          className="text-[11px] text-[var(--app-status-danger-text)]"
+          data-testid="launch-cwd-format-error"
+          id={cwdErrorId}
+          role="alert"
+        >
+          {t(
+            cwdValidation === "drive_relative"
+              ? m.launchCwdDriveRelativeError
+              : m.launchCwdRootRelativeError,
+          )}
+        </p>
       ) : projectCwdMissing ? (
         <p
           className="text-[11px] text-muted-foreground"
@@ -417,7 +501,13 @@ export function LaunchTerminalDialog({
         </p>
       ) : (
         <p className="text-[11px] text-muted-foreground" id={cwdHintId}>
-          {t(projectDirectoryRequired ? m.bindProjectHint : m.launchCwdHint)}
+          {t(
+            projectDirectoryRequired
+              ? m.bindProjectHint
+              : windowsPlatform
+                ? m.launchCwdHintWindows
+                : m.launchCwdHint,
+          )}
         </p>
       )}
 
@@ -430,7 +520,7 @@ export function LaunchTerminalDialog({
             <button
               className={cn(
                 "inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
-                cwd.trim() === dir
+                pathsEqual(cwd, dir)
                   ? "border-foreground/50 bg-muted text-foreground"
                   : "border-border bg-muted/30 text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
@@ -589,6 +679,13 @@ export function LaunchTerminalDialog({
                   setWorkItemDropdownOpen(true);
                 }
               }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && workItemDropdownOpen) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setWorkItemDropdownOpen(false);
+                }
+              }}
               placeholder={t(m.launchWorkItemPlaceholder)}
               role={allWorkItems.length > 0 ? "combobox" : undefined}
               type="text"
@@ -661,7 +758,7 @@ export function LaunchTerminalDialog({
                         <span>{item.title}</span>
                       </span>
                       <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                        {item.state}
+                        {formatWorkItemState(item.state)}
                       </span>
                     </button>
                   );
@@ -902,6 +999,7 @@ export function LaunchTerminalDialog({
           </div>
         </div>
       }
+      onCancel={handleCancel}
       onClose={requestClose}
       size="md"
       title={t(m.launchDialogTitle)}

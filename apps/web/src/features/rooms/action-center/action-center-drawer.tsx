@@ -9,6 +9,7 @@ import {
 import { createPortal } from "react-dom";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { getOpenModalDialogs } from "@/lib/modal-presence";
 
 import { requestPocketNoteClose } from "../pocket-notes/pocket-note-hold";
 import type {
@@ -84,7 +85,7 @@ function isVisiblePopupElement(element: HTMLElement): boolean {
 }
 
 function hasOpenNestedDismissible(dialog: HTMLElement | null): boolean {
-  if (document.querySelector("dialog[open]")) return true;
+  if (getOpenModalDialogs().some((modal) => modal !== dialog)) return true;
   if (dialog?.querySelector('[data-snooze-preset-open="true"]')) return true;
   if (dialog?.querySelector('[data-testid="live-center-filter-popover"]')) {
     return true;

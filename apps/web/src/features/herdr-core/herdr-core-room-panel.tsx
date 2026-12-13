@@ -2,7 +2,7 @@ import { useNavigate } from "react-router";
 import { workItemStoryPath } from "@/features/work-items/work-item-story";
 import type { TerminalTarget } from "./terminal-navigation";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { Select, SelectItem } from "@/components/ui/select";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -12,6 +12,8 @@ import { localComputersQueryOptions } from "@/features/local-computer/local-comp
 import { useRoomOutletContext } from "@/features/rooms/room-connectivity";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+
+import { isInsideXterm } from "@/lib/modal-presence";
 
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import {
@@ -28,20 +30,22 @@ export interface HerdrCoreRoomPanelProps {
   readonly directOpen?: boolean;
   readonly target?: TerminalTarget;
   readonly onDismiss?: () => void;
+  readonly onRegisterCancelHandler?: (handler: (() => boolean) | null) => void;
   readonly hidden?: boolean;
 }
 
 /**
- * Lazy-loaded Room right-panel entry for the `herdr-core` Terminal Workbench.
- * Resolves the Tenant's Local Computers and prefers the desktop app's own
- * Computer or the first online Computer, scoping the default filter to `roomId`.
+ * Lazy-loaded Room right-panel and global dialog entry for the unified
+ * `TerminalWorkspace` engine. Persists workspace layouts per Account & Tenant
+ * (independent of active Room) so switching Rooms preserves active terminals.
  */
 export function HerdrCoreRoomPanel({
   tenantId,
   accountId,
-  directOpen,
+  directOpen = true,
   target,
   onDismiss,
+  onRegisterCancelHandler,
   roomId,
   hidden = false,
 }: HerdrCoreRoomPanelProps) {
@@ -51,7 +55,7 @@ export function HerdrCoreRoomPanel({
   const { insertComposerDraft } = useRoomOutletContext();
   const desktop = useDesktopComputer();
   const scope = accountId
-    ? terminalProjectScope(accountId, tenantId, roomId)
+    ? terminalProjectScope(accountId, tenantId)
     : undefined;
   const [chosenComputerId, setChosenComputerId] = useState(() =>
     readPreference(scope),
@@ -148,17 +152,16 @@ export function HerdrCoreRoomPanel({
           preferredComputer.computer_id === desktopComputerId
         }
         key={JSON.stringify([scope, preferredComputer.computer_id])}
-        directOpen={directOpen && !target}
+        directOpen={directOpen}
         initialAddress={target?.address}
         defaultWorkItemId={target?.workItemId}
         onOpenWorkItem={(id) => {
           onDismiss?.();
           void navigate(workItemStoryPath(tenantId, id));
         }}
+        onRegisterCancelHandler={onRegisterCancelHandler}
         projectKey={
-          !target && scope
-            ? scope + "." + preferredComputer.computer_id
-            : undefined
+          scope ? scope + "." + preferredComputer.computer_id : undefined
         }
         onSendToRoomChat={insertComposerDraft}
         roomId={roomId}
@@ -171,17 +174,47 @@ export function HerdrCoreRoomPanel({
 
 export function ProjectTerminalDialog({
   onClose,
+  open = true,
   ...props
-}: HerdrCoreRoomPanelProps & { onClose: () => void }) {
+}: HerdrCoreRoomPanelProps & {
+  readonly onClose: () => void;
+  readonly open?: boolean;
+}) {
   const t = useT();
+  const cancelHandlerRef = useRef<(() => boolean) | null>(null);
+  const registerCancelHandler = useCallback(
+    (handler: (() => boolean) | null) => {
+      cancelHandlerRef.current = handler;
+    },
+    [],
+  );
+
+  const handleCancel = useCallback(() => {
+    if (cancelHandlerRef.current?.()) return;
+    if (
+      typeof document !== "undefined" &&
+      isInsideXterm(document.activeElement)
+    ) {
+      return;
+    }
+    onClose();
+  }, [onClose]);
+
   return (
     <ModalDialog
       title={t(m.workbenchTitle)}
+      onCancel={handleCancel}
       onClose={onClose}
+      open={open}
       className="w-[min(1180px,96vw)] max-w-none !max-h-[96dvh]"
     >
-      <div className="h-[min(760px,calc(92dvh-88px))] min-h-0 px-3">
-        <HerdrCoreRoomPanel {...props} directOpen onDismiss={onClose} />
+      <div className="h-[min(760px,calc(92dvh-88px))] min-h-0 px-3 pb-3">
+        <HerdrCoreRoomPanel
+          {...props}
+          directOpen
+          onDismiss={onClose}
+          onRegisterCancelHandler={registerCancelHandler}
+        />
       </div>
     </ModalDialog>
   );

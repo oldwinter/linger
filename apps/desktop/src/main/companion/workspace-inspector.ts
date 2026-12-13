@@ -219,12 +219,12 @@ const LANGUAGE_BY_EXT: Record<string, string> = {
   ".dockerfile": "dockerfile",
 };
 
-export function workspaceIdForRealPath(realPath: string): string {
-  const digest = createHash("sha256")
-    .update(realPath, "utf8")
-    .digest("hex")
-    .slice(0, 16);
-  return `ws_${digest}`;
+export function workspaceIdForRealPath(
+  realPath: string,
+  platform = process.platform,
+): string {
+  const key = platform === "win32" ? realPath.toLowerCase() : realPath;
+  return `ws_${createHash("sha256").update(key, "utf8").digest("hex").slice(0, 16)}`;
 }
 
 export function hasGitInternalSegment(relPath: string): boolean {
@@ -929,8 +929,7 @@ export async function discoverWorkspaceRoots(options: {
       continue;
     }
 
-    // For herdr terminal subdirectories, elevate to git toplevel when inside a git repo,
-    // and never auto-expose $HOME, filesystem root /, tmpdir, credential dirs, or OS directories.
+    // Elevate herdr subdirectories to git toplevel while keeping sensitive roots excluded.
     const rootReal =
       spec.source === "herdr"
         ? ((await resolveGitTopLevel(candidateReal)) ?? candidateReal)
@@ -940,10 +939,11 @@ export async function discoverWorkspaceRoots(options: {
       continue;
     }
 
-    if (seen.has(rootReal)) continue;
+    const id = workspaceIdForRealPath(rootReal);
+    if (seen.has(id)) continue;
     const base = path.basename(rootReal) || rootReal;
-    seen.set(rootReal, {
-      id: workspaceIdForRealPath(rootReal),
+    seen.set(id, {
+      id,
       name: spec.name?.trim() || base,
       rootReal,
       rootBasename: base,

@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useLayoutEffect } from "react";
+import { hasOpenModalDialog, isInsideXterm } from "@/lib/modal-presence";
 
 export function isMacLikePlatform() {
   if (typeof navigator === "undefined") return false;
@@ -19,6 +20,8 @@ export function isGlobalSearchShortcut(event: KeyboardEvent) {
     return false;
   }
   if (event.isComposing) return false;
+  // Let terminal shells own Ctrl+K (kill to EOL) and Cmd+K (clear buffer).
+  if (isInsideXterm(event.target)) return false;
   return event.key.toLowerCase() === "k";
 }
 
@@ -70,13 +73,10 @@ export function isRoomSearchShortcut(event: KeyboardEvent) {
 }
 
 function keystrokeHasOwner(target: EventTarget | null) {
-  if (
-    document.querySelector(
-      "dialog[open], [role='dialog']:not(dialog), [role='alertdialog']:not(dialog)",
-    )
-  ) {
+  if (hasOpenModalDialog()) {
     return true;
   }
+  if (isInsideXterm(target)) return true;
   if (!(target instanceof Element)) return false;
   return (
     target.closest(

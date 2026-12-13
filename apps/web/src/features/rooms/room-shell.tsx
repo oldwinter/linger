@@ -66,6 +66,7 @@ import type {
 import { useGlobalSearchShortcut } from "@/features/search/search-shortcut";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { getOpenModalDialogs, hasOpenModalDialog } from "@/lib/modal-presence";
 import { safeDecodeURIComponent } from "@/lib/safe-decode-uri-component";
 import type {
   TeamHubCurrentIdentity,
@@ -1462,16 +1463,12 @@ function RoomShellContent({
   );
 }
 
-const OPEN_MODAL_SELECTOR = 'dialog[open], [role="dialog"][aria-modal="true"]';
-
 function hasOpenModal() {
-  return document.querySelector(OPEN_MODAL_SELECTOR) !== null;
+  return hasOpenModalDialog();
 }
 
 function hasOtherOpenModal(exemptSelector: string) {
-  return Array.from(document.querySelectorAll(OPEN_MODAL_SELECTOR)).some(
-    (modal) => !modal.matches(exemptSelector),
-  );
+  return getOpenModalDialogs().some((modal) => !modal.matches(exemptSelector));
 }
 
 function isEditableEventTarget(target: EventTarget | null) {

@@ -5,6 +5,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isInsideXterm } from "@/lib/modal-presence";
 
 import type { HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -53,6 +54,15 @@ export function HerdrCoreComputerDialog({
           {t(m.closePanel)}
         </Button>
       }
+      onCancel={() => {
+        if (
+          typeof document !== "undefined" &&
+          isInsideXterm(document.activeElement)
+        ) {
+          return;
+        }
+        onClose();
+      }}
       onClose={onClose}
       size={fullscreen ? undefined : "xl"}
       title={t(m.workbenchTitle)}

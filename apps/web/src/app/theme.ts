@@ -36,13 +36,17 @@ function isThemePreference(value: unknown): value is ThemePreference {
   );
 }
 
-function readStoredPreference(): ThemePreference {
+export function readStoredThemePreference(): ThemePreference {
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
     return isThemePreference(stored) ? stored : "system";
   } catch {
     return "system";
   }
+}
+
+function readStoredPreference(): ThemePreference {
+  return readStoredThemePreference();
 }
 
 function readSystemTheme(): ResolvedTheme {

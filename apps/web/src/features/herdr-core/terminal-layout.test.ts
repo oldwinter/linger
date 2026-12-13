@@ -35,7 +35,7 @@ describe("local terminal workspace", () => {
     expect(left.active).toBe(third.id);
     expect(detachPane(one, first.id).projects[0]?.tabs).toEqual([]);
   });
-  it("reselects existing panes without duplication and separates projects, Rooms and accounts", () => {
+  it("reselects existing panes without duplication and isolates scopes by account and tenant while sharing across Rooms", () => {
     const layout = addPane(split, {
       ...third,
       id: "other",
@@ -49,9 +49,9 @@ describe("local terminal workspace", () => {
     expect(addPane(one, second).projects[0]?.tabs).toHaveLength(2);
     expect(
       new Set([
-        terminalProjectScope("a", "t", "r"),
-        terminalProjectScope("b", "t", "r"),
-        terminalProjectScope("a", "t", "r2"),
+        terminalProjectScope("a", "t"),
+        terminalProjectScope("b", "t"),
+        terminalProjectScope("a", "t2"),
       ]).size,
     ).toBe(3);
   });
