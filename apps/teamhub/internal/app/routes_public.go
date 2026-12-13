@@ -10,7 +10,7 @@ import (
 func (a *App) publicRoutes() []contractRoute {
 	session := a.requireSession()
 	idempotencyKeyRequired := a.requireValidIdempotencyKey
-	return []contractRoute{
+	routes := []contractRoute{
 		route(http.MethodGet, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
@@ -513,4 +513,5 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.deletePersonalGoal),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId/spawn-work-item", nil, session, a.spawnPersonalGoalWorkItem),
 	}
+	return append(routes, a.enterpriseRoutes()...)
 }

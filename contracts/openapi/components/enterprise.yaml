@@ -1,0 +1,1627 @@
+components:
+  schemas:
+    EnterpriseEdition:
+      type: string
+      enum: [community, team, enterprise, airgap_enterprise]
+      x-enum-varnames:
+        - EnterpriseEditionCommunity
+        - EnterpriseEditionTeam
+        - EnterpriseEditionEnterprise
+        - EnterpriseEditionAirgapEnterprise
+      description: Licensed product tier for an on-premises enterprise deployment.
+
+    EnterpriseLicenseState:
+      type: string
+      enum: [unlicensed, active, grace, expired_readonly]
+      x-enum-varnames:
+        - EnterpriseLicenseStateUnlicensed
+        - EnterpriseLicenseStateActive
+        - EnterpriseLicenseStateGrace
+        - EnterpriseLicenseStateExpiredReadOnly
+      description: >-
+        Four-state graceful-degradation license status. unlicensed uses community
+        tier defaults; active and grace allow normal operation; expired_readonly
+        preserves historical reads, security policy locks, and compliance audit
+        exports while blocking new admin mutations and shared inference calls.
+
+    EnterpriseRole:
+      type: string
+      enum: [owner, admin, security_admin, auditor, member]
+      x-enum-varnames:
+        - EnterpriseRoleOwner
+        - EnterpriseRoleAdmin
+        - EnterpriseRoleSecurityAdmin
+        - EnterpriseRoleAuditor
+        - EnterpriseRoleMember
+      description: Organization RBAC role assigned to a Human Account.
+
+    EnterpriseMembershipStatus:
+      type: string
+      enum: [active, invited, suspended, offboarded]
+      x-enum-varnames:
+        - EnterpriseMembershipStatusActive
+        - EnterpriseMembershipStatusInvited
+        - EnterpriseMembershipStatusSuspended
+        - EnterpriseMembershipStatusOffboarded
+
+    EnterpriseInvitationStatus:
+      type: string
+      enum: [pending, accepted, revoked, expired]
+      x-enum-varnames:
+        - EnterpriseInvitationStatusPending
+        - EnterpriseInvitationStatusAccepted
+        - EnterpriseInvitationStatusRevoked
+        - EnterpriseInvitationStatusExpired
+
+    EnterpriseSSOProtocol:
+      type: string
+      enum: [oidc, saml, ldap]
+      x-enum-varnames:
+        - EnterpriseSSOProtocolOIDC
+        - EnterpriseSSOProtocolSAML
+        - EnterpriseSSOProtocolLDAP
+
+    EnterpriseAuditCategory:
+      type: string
+      enum: [auth, rbac, license, policy, inference, audit, session, system]
+      x-enum-varnames:
+        - EnterpriseAuditCategoryAuth
+        - EnterpriseAuditCategoryRBAC
+        - EnterpriseAuditCategoryLicense
+        - EnterpriseAuditCategoryPolicy
+        - EnterpriseAuditCategoryInference
+        - EnterpriseAuditCategoryAudit
+        - EnterpriseAuditCategorySession
+        - EnterpriseAuditCategorySystem
+
+    EnterpriseAuditOutcome:
+      type: string
+      enum: [success, denied, failure, warning]
+      x-enum-varnames:
+        - EnterpriseAuditOutcomeSuccess
+        - EnterpriseAuditOutcomeDenied
+        - EnterpriseAuditOutcomeFailure
+        - EnterpriseAuditOutcomeWarning
+
+    EnterpriseAuditSeverity:
+      type: string
+      enum: [info, warning, high, critical]
+      x-enum-varnames:
+        - EnterpriseAuditSeverityInfo
+        - EnterpriseAuditSeverityWarning
+        - EnterpriseAuditSeverityHigh
+        - EnterpriseAuditSeverityCritical
+
+    EnterpriseInferenceProviderKind:
+      type: string
+      enum: [vllm, sglang, ollama, omlx, openai_compatible, custom]
+      x-enum-varnames:
+        - EnterpriseInferenceProviderVLLM
+        - EnterpriseInferenceProviderSGLang
+        - EnterpriseInferenceProviderOllama
+        - EnterpriseInferenceProviderOMLX
+        - EnterpriseInferenceProviderOpenAICompatible
+        - EnterpriseInferenceProviderCustom
+
+    EnterpriseInferenceNodeStatus:
+      type: string
+      enum: [active, draining, disabled, unhealthy]
+      x-enum-varnames:
+        - EnterpriseInferenceNodeStatusActive
+        - EnterpriseInferenceNodeStatusDraining
+        - EnterpriseInferenceNodeStatusDisabled
+        - EnterpriseInferenceNodeStatusUnhealthy
+
+    EnterpriseInferenceHealthStatus:
+      type: string
+      enum: [unknown, healthy, degraded, unhealthy]
+      x-enum-varnames:
+        - EnterpriseInferenceHealthUnknown
+        - EnterpriseInferenceHealthHealthy
+        - EnterpriseInferenceHealthDegraded
+        - EnterpriseInferenceHealthUnhealthy
+
+    EnterpriseInferenceQuotaScope:
+      type: string
+      enum: [org, role, account]
+      x-enum-varnames:
+        - EnterpriseInferenceQuotaScopeOrg
+        - EnterpriseInferenceQuotaScopeRole
+        - EnterpriseInferenceQuotaScopeAccount
+
+    EnterpriseErrorCode:
+      type: string
+      enum:
+        - ENTERPRISE_MODE_DISABLED
+        - ENTERPRISE_MODULE_NOT_LICENSED
+        - ENTERPRISE_LICENSE_EXPIRED_READONLY
+        - ENTERPRISE_LICENSE_INVALID
+        - ENTERPRISE_SEAT_CAP_EXCEEDED
+        - ENTERPRISE_INFERENCE_NODE_CAP_EXCEEDED
+        - ENTERPRISE_INFERENCE_QUOTA_EXCEEDED
+        - ENTERPRISE_POLICY_LOCKED
+        - ENTERPRISE_ROLE_FORBIDDEN
+        - ENTERPRISE_SSO_STATE_INVALID
+        - ENTERPRISE_NOT_IMPLEMENTED
+      x-enum-varnames:
+        - EnterpriseErrorCodeModeDisabled
+        - EnterpriseErrorCodeModuleNotLicensed
+        - EnterpriseErrorCodeLicenseExpiredReadOnly
+        - EnterpriseErrorCodeLicenseInvalid
+        - EnterpriseErrorCodeSeatCapExceeded
+        - EnterpriseErrorCodeInferenceNodeCapExceeded
+        - EnterpriseErrorCodeInferenceQuotaExceeded
+        - EnterpriseErrorCodePolicyLocked
+        - EnterpriseErrorCodeRoleForbidden
+        - EnterpriseErrorCodeSSOStateInvalid
+        - EnterpriseErrorCodeNotImplemented
+
+    EnterpriseLicenseModules:
+      type: object
+      additionalProperties: false
+      required:
+        - sso
+        - rbac
+        - policy_lock
+        - audit_export
+        - shared_inference_pool
+        - ldap
+      properties:
+        sso:
+          type: boolean
+        rbac:
+          type: boolean
+        policy_lock:
+          type: boolean
+        audit_export:
+          type: boolean
+        shared_inference_pool:
+          type: boolean
+        ldap:
+          type: boolean
+
+    EnterpriseLicenseEnvelope:
+      type: object
+      additionalProperties: false
+      required:
+        - envelope_version
+        - key_id
+        - payload_b64
+        - signature_b64
+      properties:
+        envelope_version:
+          type: string
+          enum: ["lingerx.license/v1"]
+          x-enum-varnames:
+            - EnterpriseLicenseEnvelopeVersionV1
+        key_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        payload_b64:
+          type: string
+          minLength: 1
+        signature_b64:
+          type: string
+          minLength: 1
+
+    EnterpriseLicenseDecision:
+      type: object
+      additionalProperties: false
+      required:
+        - state
+        - edition
+        - effective_seat_cap
+        - effective_max_inference_nodes
+        - effective_modules
+        - grace_days_remaining
+        - allow_historical_read
+        - allow_admin_write
+        - allow_shared_inference
+        - allow_audit_export
+        - enforce_security_policy_lock
+        - allow_license_install
+        - observed_at
+        - next_high_water_mark
+        - clock_rollback_detected
+        - clock_rollback_seconds
+        - warnings
+      properties:
+        state:
+          $ref: "#/components/schemas/EnterpriseLicenseState"
+        edition:
+          $ref: "#/components/schemas/EnterpriseEdition"
+        effective_seat_cap:
+          type: integer
+          minimum: 1
+        effective_max_inference_nodes:
+          type: integer
+          minimum: 0
+        effective_modules:
+          $ref: "#/components/schemas/EnterpriseLicenseModules"
+        license_id:
+          type: string
+          maxLength: 128
+        customer_name:
+          type: string
+          maxLength: 200
+        customer_org_id:
+          type: string
+          maxLength: 128
+        key_id:
+          type: string
+          maxLength: 128
+        not_before:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        grace_ends_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        grace_days_remaining:
+          type: integer
+          minimum: 0
+        allow_historical_read:
+          type: boolean
+        allow_admin_write:
+          type: boolean
+        allow_shared_inference:
+          type: boolean
+        allow_audit_export:
+          type: boolean
+        enforce_security_policy_lock:
+          type: boolean
+        allow_license_install:
+          type: boolean
+        observed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        next_high_water_mark:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        clock_rollback_detected:
+          type: boolean
+        clock_rollback_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        warnings:
+          type: array
+          items:
+            type: string
+
+    EnterpriseOrganization:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - slug
+        - display_name
+        - deployment_fingerprint
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        slug:
+          type: string
+          minLength: 2
+          maxLength: 63
+          pattern: "^[a-z0-9][a-z0-9_-]{1,62}$"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        deployment_fingerprint:
+          type: string
+          maxLength: 128
+        status:
+          type: string
+          enum: [active, suspended]
+          x-enum-varnames:
+            - EnterpriseOrgStatusActive
+            - EnterpriseOrgStatusSuspended
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    UpdateEnterpriseOrganizationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        slug:
+          type: string
+          minLength: 2
+          maxLength: 63
+          pattern: "^[a-z0-9][a-z0-9_-]{1,62}$"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        deployment_fingerprint:
+          type: string
+          maxLength: 128
+
+    EnterpriseStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - enterprise_mode
+        - strict_airgap
+        - occupied_seats
+        - license
+      properties:
+        enterprise_mode:
+          type: boolean
+        strict_airgap:
+          type: boolean
+        organization:
+          $ref: "#/components/schemas/EnterpriseOrganization"
+        caller_role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        occupied_seats:
+          type: integer
+          minimum: 0
+        license:
+          $ref: "#/components/schemas/EnterpriseLicenseDecision"
+
+    EnterpriseLicenseResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - occupied_seats
+        - decision
+      properties:
+        occupied_seats:
+          type: integer
+          minimum: 0
+        decision:
+          $ref: "#/components/schemas/EnterpriseLicenseDecision"
+
+    InstallEnterpriseLicenseRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - envelope
+      properties:
+        envelope:
+          $ref: "#/components/schemas/EnterpriseLicenseEnvelope"
+
+    EnterpriseMember:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - tenant_id
+        - account_id
+        - email
+        - role
+        - status
+        - seat_occupied
+        - department
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        account_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        email:
+          type: string
+          format: email
+          maxLength: 320
+        role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        status:
+          $ref: "#/components/schemas/EnterpriseMembershipStatus"
+        seat_occupied:
+          type: boolean
+        sso_provider_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        department:
+          type: string
+          maxLength: 120
+        joined_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        offboarded_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        offboard_reason:
+          type: string
+          maxLength: 500
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    EnterpriseMemberListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - members
+        - occupied_seats
+        - seat_cap
+      properties:
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseMember"
+        occupied_seats:
+          type: integer
+          minimum: 0
+        seat_cap:
+          type: integer
+          minimum: 1
+
+    UpdateEnterpriseMemberRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        status:
+          $ref: "#/components/schemas/EnterpriseMembershipStatus"
+        seat_occupied:
+          type: boolean
+        department:
+          type: string
+          maxLength: 120
+
+    OffboardEnterpriseMemberRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+
+    OffboardEnterpriseMemberResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - member
+        - revoked_sessions_count
+        - revoked_inference_tokens_count
+      properties:
+        member:
+          $ref: "#/components/schemas/EnterpriseMember"
+        revoked_sessions_count:
+          type: integer
+          format: int64
+          minimum: 0
+        revoked_inference_tokens_count:
+          type: integer
+          format: int64
+          minimum: 0
+
+    EnterpriseMemberInvitation:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - tenant_id
+        - email
+        - role
+        - status
+        - invited_by_account_id
+        - expires_at
+        - created_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        email:
+          type: string
+          format: email
+          maxLength: 320
+        role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        status:
+          $ref: "#/components/schemas/EnterpriseInvitationStatus"
+        invited_by_account_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        accepted_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        revoked_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    CreateEnterpriseMemberInvitationRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - role
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 320
+        role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+          default: 168
+
+    CreateEnterpriseMemberInvitationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - invitation
+        - invite_token
+      properties:
+        invitation:
+          $ref: "#/components/schemas/EnterpriseMemberInvitation"
+        invite_token:
+          type: string
+          minLength: 16
+          description: One-time invitation secret returned only on creation.
+
+    EnterpriseMemberInvitationListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - invitations
+      properties:
+        invitations:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseMemberInvitation"
+
+    PublicEnterpriseSSOProvider:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - slug
+        - display_name
+        - protocol
+        - enforce_sso_only
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        slug:
+          type: string
+          minLength: 2
+          maxLength: 63
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        protocol:
+          $ref: "#/components/schemas/EnterpriseSSOProtocol"
+        enforce_sso_only:
+          type: boolean
+
+    PublicEnterpriseSSOProviderListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - enterprise_mode
+        - providers
+      properties:
+        enterprise_mode:
+          type: boolean
+        providers:
+          type: array
+          items:
+            $ref: "#/components/schemas/PublicEnterpriseSSOProvider"
+
+    StartEnterpriseSSOLoginRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        redirect_uri:
+          type: string
+          maxLength: 2048
+        post_login_path:
+          type: string
+          maxLength: 1024
+
+    StartEnterpriseSSOLoginResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - authorization_url
+        - state
+        - expires_at
+      properties:
+        authorization_url:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        state:
+          type: string
+          minLength: 16
+          maxLength: 256
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    EnterpriseSSOProvider:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - tenant_id
+        - slug
+        - display_name
+        - protocol
+        - enabled
+        - issuer_url
+        - authorization_endpoint
+        - token_endpoint
+        - userinfo_endpoint
+        - jwks_uri
+        - client_id
+        - has_client_secret
+        - scopes
+        - allowed_email_domains
+        - default_role
+        - role_claim_name
+        - role_mapping
+        - jit_provisioning_enabled
+        - enforce_sso_only
+        - extra_config
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        slug:
+          type: string
+          minLength: 2
+          maxLength: 63
+          pattern: "^[a-z0-9][a-z0-9_-]{1,62}$"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        protocol:
+          $ref: "#/components/schemas/EnterpriseSSOProtocol"
+        enabled:
+          type: boolean
+        issuer_url:
+          type: string
+          maxLength: 2048
+        authorization_endpoint:
+          type: string
+          maxLength: 2048
+        token_endpoint:
+          type: string
+          maxLength: 2048
+        userinfo_endpoint:
+          type: string
+          maxLength: 2048
+        jwks_uri:
+          type: string
+          maxLength: 2048
+        client_id:
+          type: string
+          maxLength: 512
+        has_client_secret:
+          type: boolean
+        scopes:
+          type: array
+          items:
+            type: string
+        allowed_email_domains:
+          type: array
+          items:
+            type: string
+        default_role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        role_claim_name:
+          type: string
+          maxLength: 128
+        role_mapping:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/EnterpriseRole"
+        jit_provisioning_enabled:
+          type: boolean
+        enforce_sso_only:
+          type: boolean
+        extra_config:
+          type: object
+          additionalProperties: true
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    EnterpriseSSOProviderListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - providers
+      properties:
+        providers:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseSSOProvider"
+
+    CreateEnterpriseSSOProviderRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - slug
+        - display_name
+        - protocol
+      properties:
+        slug:
+          type: string
+          minLength: 2
+          maxLength: 63
+          pattern: "^[a-z0-9][a-z0-9_-]{1,62}$"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        protocol:
+          $ref: "#/components/schemas/EnterpriseSSOProtocol"
+        enabled:
+          type: boolean
+          default: false
+        issuer_url:
+          type: string
+          maxLength: 2048
+        authorization_endpoint:
+          type: string
+          maxLength: 2048
+        token_endpoint:
+          type: string
+          maxLength: 2048
+        userinfo_endpoint:
+          type: string
+          maxLength: 2048
+        jwks_uri:
+          type: string
+          maxLength: 2048
+        client_id:
+          type: string
+          maxLength: 512
+        client_secret:
+          type: string
+          maxLength: 4096
+        scopes:
+          type: array
+          items:
+            type: string
+        allowed_email_domains:
+          type: array
+          items:
+            type: string
+        default_role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        role_claim_name:
+          type: string
+          maxLength: 128
+        role_mapping:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/EnterpriseRole"
+        jit_provisioning_enabled:
+          type: boolean
+        enforce_sso_only:
+          type: boolean
+        extra_config:
+          type: object
+          additionalProperties: true
+
+    UpdateEnterpriseSSOProviderRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        enabled:
+          type: boolean
+        issuer_url:
+          type: string
+          maxLength: 2048
+        authorization_endpoint:
+          type: string
+          maxLength: 2048
+        token_endpoint:
+          type: string
+          maxLength: 2048
+        userinfo_endpoint:
+          type: string
+          maxLength: 2048
+        jwks_uri:
+          type: string
+          maxLength: 2048
+        client_id:
+          type: string
+          maxLength: 512
+        client_secret:
+          type: string
+          maxLength: 4096
+        scopes:
+          type: array
+          items:
+            type: string
+        allowed_email_domains:
+          type: array
+          items:
+            type: string
+        default_role:
+          $ref: "#/components/schemas/EnterpriseRole"
+        role_claim_name:
+          type: string
+          maxLength: 128
+        role_mapping:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/EnterpriseRole"
+        jit_provisioning_enabled:
+          type: boolean
+        enforce_sso_only:
+          type: boolean
+        extra_config:
+          type: object
+          additionalProperties: true
+
+    EnterpriseSecurityPolicy:
+      type: object
+      additionalProperties: false
+      required:
+        - org_id
+        - tenant_id
+        - policy_version
+        - airgap_zero_egress
+        - block_public_cloud_models
+        - allowed_model_providers
+        - allowed_egress_cidrs
+        - allow_external_mcp
+        - allowed_mcp_servers
+        - allow_web_search
+        - allow_mobile_relay
+        - allow_skill_external_install
+        - require_sso_login
+        - max_session_ttl_hours
+        - audit_retention_days
+        - dlp_redact_secrets
+        - custom_rules
+        - locked_fields
+        - updated_at
+      properties:
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        policy_version:
+          type: integer
+          format: int64
+          minimum: 1
+        airgap_zero_egress:
+          type: boolean
+        block_public_cloud_models:
+          type: boolean
+        allowed_model_providers:
+          type: array
+          items:
+            type: string
+        allowed_egress_cidrs:
+          type: array
+          items:
+            type: string
+        allow_external_mcp:
+          type: boolean
+        allowed_mcp_servers:
+          type: array
+          items:
+            type: string
+        allow_web_search:
+          type: boolean
+        allow_mobile_relay:
+          type: boolean
+        allow_skill_external_install:
+          type: boolean
+        require_sso_login:
+          type: boolean
+        max_session_ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 8760
+        audit_retention_days:
+          type: integer
+          minimum: 30
+          maximum: 3650
+        dlp_redact_secrets:
+          type: boolean
+        custom_rules:
+          type: object
+          additionalProperties: true
+        locked_fields:
+          type: array
+          items:
+            type: string
+        updated_by_account_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    UpdateEnterpriseSecurityPolicyRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - airgap_zero_egress
+        - block_public_cloud_models
+        - allowed_model_providers
+        - allowed_egress_cidrs
+        - allow_external_mcp
+        - allowed_mcp_servers
+        - allow_web_search
+        - allow_mobile_relay
+        - allow_skill_external_install
+        - require_sso_login
+        - max_session_ttl_hours
+        - audit_retention_days
+        - dlp_redact_secrets
+        - locked_fields
+      properties:
+        airgap_zero_egress:
+          type: boolean
+        block_public_cloud_models:
+          type: boolean
+        allowed_model_providers:
+          type: array
+          items:
+            type: string
+        allowed_egress_cidrs:
+          type: array
+          items:
+            type: string
+        allow_external_mcp:
+          type: boolean
+        allowed_mcp_servers:
+          type: array
+          items:
+            type: string
+        allow_web_search:
+          type: boolean
+        allow_mobile_relay:
+          type: boolean
+        allow_skill_external_install:
+          type: boolean
+        require_sso_login:
+          type: boolean
+        max_session_ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 8760
+        audit_retention_days:
+          type: integer
+          minimum: 30
+          maximum: 3650
+        dlp_redact_secrets:
+          type: boolean
+        custom_rules:
+          type: object
+          additionalProperties: true
+        locked_fields:
+          type: array
+          items:
+            type: string
+
+    EnterpriseAuditEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - tenant_id
+        - chain_seq
+        - occurred_at
+        - category
+        - action
+        - outcome
+        - severity
+        - prev_hash
+        - event_hash
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        chain_seq:
+          type: integer
+          format: int64
+          minimum: 1
+        occurred_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        category:
+          $ref: "#/components/schemas/EnterpriseAuditCategory"
+        action:
+          type: string
+          minLength: 1
+          maxLength: 128
+        outcome:
+          $ref: "#/components/schemas/EnterpriseAuditOutcome"
+        severity:
+          $ref: "#/components/schemas/EnterpriseAuditSeverity"
+        actor_account_id:
+          type: string
+          maxLength: 128
+        actor_actor_id:
+          type: string
+          maxLength: 128
+        actor_email:
+          type: string
+          maxLength: 320
+        actor_role:
+          type: string
+          maxLength: 64
+        target_type:
+          type: string
+          maxLength: 64
+        target_id:
+          type: string
+          maxLength: 128
+        request_id:
+          type: string
+          maxLength: 128
+        client_ip:
+          type: string
+          maxLength: 128
+        user_agent:
+          type: string
+          maxLength: 512
+        metadata:
+          type: object
+          additionalProperties: true
+        prev_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        event_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+
+    EnterpriseAuditEventListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - events
+        - has_more
+      properties:
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseAuditEvent"
+        next_before_seq:
+          type: integer
+          format: int64
+          minimum: 1
+        has_more:
+          type: boolean
+
+    ExportEnterpriseAuditReportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        from_seq:
+          type: integer
+          format: int64
+          minimum: 1
+          default: 1
+        to_seq:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 0
+        max_events:
+          type: integer
+          minimum: 1
+          maximum: 50000
+          default: 10000
+
+    EnterpriseAuditExportReport:
+      type: object
+      additionalProperties: false
+      required:
+        - schema
+        - org_id
+        - tenant_id
+        - exported_at
+        - from_seq
+        - to_seq
+        - event_count
+        - start_prev_hash
+        - head_event_hash
+        - report_sha256
+        - events
+      properties:
+        schema:
+          type: string
+          enum: ["lingerx.audit.export/v1"]
+          x-enum-varnames:
+            - EnterpriseAuditExportSchemaV1
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        exported_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        from_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        to_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        event_count:
+          type: integer
+          minimum: 0
+        start_prev_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        head_event_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        report_sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseAuditEvent"
+
+    EnterpriseInferenceNode:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - tenant_id
+        - name
+        - endpoint_url
+        - provider_kind
+        - has_api_key
+        - models
+        - weight
+        - max_concurrency
+        - status
+        - health_status
+        - last_error
+        - hardware_info
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        endpoint_url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        provider_kind:
+          $ref: "#/components/schemas/EnterpriseInferenceProviderKind"
+        has_api_key:
+          type: boolean
+        models:
+          type: array
+          items:
+            type: string
+        weight:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        max_concurrency:
+          type: integer
+          minimum: 1
+          maximum: 4096
+        status:
+          $ref: "#/components/schemas/EnterpriseInferenceNodeStatus"
+        health_status:
+          $ref: "#/components/schemas/EnterpriseInferenceHealthStatus"
+        last_health_check_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_latency_ms:
+          type: integer
+          minimum: 0
+        last_error:
+          type: string
+          maxLength: 1000
+        hardware_info:
+          type: object
+          additionalProperties: true
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    EnterpriseInferenceNodeListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - nodes
+        - max_inference_nodes
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseInferenceNode"
+        max_inference_nodes:
+          type: integer
+          minimum: 0
+
+    CreateEnterpriseInferenceNodeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - endpoint_url
+        - provider_kind
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        endpoint_url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        provider_kind:
+          $ref: "#/components/schemas/EnterpriseInferenceProviderKind"
+        api_key:
+          type: string
+          maxLength: 4096
+        models:
+          type: array
+          items:
+            type: string
+        weight:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+        max_concurrency:
+          type: integer
+          minimum: 1
+          maximum: 4096
+          default: 16
+        status:
+          $ref: "#/components/schemas/EnterpriseInferenceNodeStatus"
+        hardware_info:
+          type: object
+          additionalProperties: true
+
+    UpdateEnterpriseInferenceNodeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        endpoint_url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        provider_kind:
+          $ref: "#/components/schemas/EnterpriseInferenceProviderKind"
+        api_key:
+          type: string
+          maxLength: 4096
+        models:
+          type: array
+          items:
+            type: string
+        weight:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        max_concurrency:
+          type: integer
+          minimum: 1
+          maximum: 4096
+        status:
+          $ref: "#/components/schemas/EnterpriseInferenceNodeStatus"
+        hardware_info:
+          type: object
+          additionalProperties: true
+
+    EnterpriseInferenceQuota:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - tenant_id
+        - scope_type
+        - scope_id
+        - daily_token_limit
+        - monthly_token_limit
+        - daily_request_limit
+        - max_concurrent_requests
+        - allowed_models
+        - enabled
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scope_type:
+          $ref: "#/components/schemas/EnterpriseInferenceQuotaScope"
+        scope_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        daily_token_limit:
+          type: integer
+          format: int64
+          minimum: 0
+        monthly_token_limit:
+          type: integer
+          format: int64
+          minimum: 0
+        daily_request_limit:
+          type: integer
+          minimum: 0
+        max_concurrent_requests:
+          type: integer
+          minimum: 1
+          maximum: 1024
+        allowed_models:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    EnterpriseInferenceQuotaListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - quotas
+      properties:
+        quotas:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseInferenceQuota"
+
+    UpsertEnterpriseInferenceQuotaRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - scope_type
+        - scope_id
+      properties:
+        scope_type:
+          $ref: "#/components/schemas/EnterpriseInferenceQuotaScope"
+        scope_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        daily_token_limit:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 0
+        monthly_token_limit:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 0
+        daily_request_limit:
+          type: integer
+          minimum: 0
+          default: 0
+        max_concurrent_requests:
+          type: integer
+          minimum: 1
+          maximum: 1024
+          default: 4
+        allowed_models:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+          default: true
+
+    EnterpriseInferenceToken:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - tenant_id
+        - account_id
+        - label
+        - token_prefix
+        - allowed_models
+        - created_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        account_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        token_prefix:
+          type: string
+          minLength: 4
+          maxLength: 32
+        allowed_models:
+          type: array
+          items:
+            type: string
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_used_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        revoked_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        revoked_reason:
+          type: string
+          maxLength: 64
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    EnterpriseInferenceTokenListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - tokens
+      properties:
+        tokens:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseInferenceToken"
+
+    CreateEnterpriseInferenceTokenRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - label
+      properties:
+        account_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        allowed_models:
+          type: array
+          items:
+            type: string
+        expires_in_days:
+          type: integer
+          minimum: 1
+          maximum: 365
+
+    CreateEnterpriseInferenceTokenResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - token
+        - raw_token
+      properties:
+        token:
+          $ref: "#/components/schemas/EnterpriseInferenceToken"
+        raw_token:
+          type: string
+          minLength: 16
+          description: Plaintext inference pool bearer token returned only once on creation.
+
+    EnterpriseInferenceUsageDailyRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - org_id
+        - tenant_id
+        - usage_date
+        - account_id
+        - node_id
+        - model
+        - request_count
+        - error_count
+        - prompt_tokens
+        - completion_tokens
+        - total_tokens
+        - total_latency_ms
+        - updated_at
+      properties:
+        org_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        usage_date:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        account_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        node_id:
+          type: string
+          maxLength: 128
+        model:
+          type: string
+          minLength: 1
+          maxLength: 256
+        request_count:
+          type: integer
+          format: int64
+          minimum: 0
+        error_count:
+          type: integer
+          format: int64
+          minimum: 0
+        prompt_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        completion_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        total_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        total_latency_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    EnterpriseInferenceUsageResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - records
+      properties:
+        records:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnterpriseInferenceUsageDailyRecord"
