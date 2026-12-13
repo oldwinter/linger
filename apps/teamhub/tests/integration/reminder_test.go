@@ -1203,3 +1203,192 @@ func TestRoutineIntervalGridAndSkipRule(t *testing.T) {
 		}
 	})
 }
+
+func TestTenantRoutinesListSecurityFiltersAndPagination(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice := newWorkItemAgentEnv(t)
+	bob := seedPeerHuman(t, env)
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	roomShared := env.createRoom(alice, acmeTenant, "Shared Routines "+suffix, "shared-routines-"+suffix)
+	roomAliceOnly := env.createRoom(alice, acmeTenant, "Alice Private "+suffix, "alice-private-"+suffix)
+	roomArchived := env.createRoom(alice, acmeTenant, "Archived Routines "+suffix, "archived-routines-"+suffix)
+	roomDeleted := env.createRoom(alice, acmeTenant, "Deleted Routines "+suffix, "deleted-routines-"+suffix)
+	roomLeft := env.createRoom(alice, acmeTenant, "Left Routines "+suffix, "left-routines-"+suffix)
+
+	if status, body := putRoomMember(t, env, alice, roomShared, "actor_acme_bob", "member"); status != http.StatusOK {
+		t.Fatalf("add bob to shared room: %d %s", status, body)
+	}
+	if status, body := putRoomMember(t, env, alice, roomArchived, "actor_acme_bob", "member"); status != http.StatusOK {
+		t.Fatalf("add bob to archived room: %d %s", status, body)
+	}
+	if status, body := putRoomMember(t, env, alice, roomLeft, "actor_acme_bob", "member"); status != http.StatusOK {
+		t.Fatalf("add bob to left room: %d %s", status, body)
+	}
+	if status, body := putRoomMember(t, env, alice, roomShared, "actor_acme_official", "member"); status != http.StatusOK {
+		t.Fatalf("add agent to shared room: %d %s", status, body)
+	}
+
+	createRoutine := func(roomID, name string, enabled bool, mention string) reminder.Reminder {
+		t.Helper()
+		payload := map[string]any{
+			"name":        name,
+			"instruction": name + " instruction",
+			"enabled":     enabled,
+			"cadence":     map[string]any{"kind": "daily", "timezone": "UTC", "hour": 9, "minute": 0},
+		}
+		if mention != "" {
+			payload["mention_actor_id"] = mention
+		}
+		code, _, raw := env.request(alice, http.MethodPost, "/v0/rooms/"+roomID+"/routines", payload, "tenant-list-"+name+"-"+suffix)
+		if code != http.StatusCreated {
+			t.Fatalf("create routine %s: %d %s", name, code, raw)
+		}
+		var created reminder.Reminder
+		decode(t, raw, &created)
+		return created
+	}
+
+	rSharedActive := createRoutine(roomShared, "Shared Active", true, "actor_acme_official")
+	rSharedPaused := createRoutine(roomShared, "Shared Paused", false, "")
+	rAliceOnly := createRoutine(roomAliceOnly, "Alice Secret", true, "")
+	rArchived := createRoutine(roomArchived, "Archived Check", true, "")
+	rDeleted := createRoutine(roomDeleted, "Deleted Check", true, "")
+	rLeft := createRoutine(roomLeft, "Left Room Check", true, "")
+
+	// Force deterministic distinct created_at timestamps so ordering and cursor
+	// pagination are strictly testable without clock ties.
+	baseTime := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	for i, id := range []string{rSharedActive.ID, rSharedPaused.ID, rAliceOnly.ID, rArchived.ID, rDeleted.ID, rLeft.ID} {
+		if _, err := env.pool.Exec(t.Context(), `UPDATE room_reminders SET created_at=$2 WHERE id=$1`, id, baseTime.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("stamp created_at for %s: %v", id, err)
+		}
+	}
+
+	// Archive roomArchived, soft-delete roomDeleted, and have bob leave roomLeft.
+	if code, _, raw := env.request(alice, http.MethodPut, "/v0/rooms/"+roomArchived+"/archive", map[string]any{"archived": true}, ""); code != http.StatusOK {
+		t.Fatalf("archive room: %d %s", code, raw)
+	}
+	if _, err := env.pool.Exec(t.Context(), `UPDATE rooms SET deletion_started_at=now(),deletion_started_by_actor_id='actor_acme_alice',deleted_at=now(),deleted_by_actor_id='actor_acme_alice' WHERE id=$1`, roomDeleted); err != nil {
+		t.Fatalf("soft-delete room: %v", err)
+	}
+	if code, _, raw := env.request(bob, http.MethodPut, "/v0/rooms/"+roomLeft+"/participation", map[string]any{"status": "left"}, ""); code != http.StatusOK {
+		t.Fatalf("bob leave room: %d %s", code, raw)
+	}
+
+	type routinePage struct {
+		Items []reminder.Reminder `json:"items"`
+		Page  struct {
+			HasMore    bool   `json:"has_more"`
+			NextCursor string `json:"next_cursor"`
+		} `json:"page"`
+	}
+
+	// Cross-tenant isolation: another tenant ID returns 404.
+	if code, _, raw := env.request(alice, http.MethodGet, "/v0/tenants/tenant_missing/routines", nil, ""); code != http.StatusNotFound {
+		t.Fatalf("cross-tenant status=%d %s, want 404", code, raw)
+	}
+
+	// Invalid cursor returns 400.
+	if code, _, raw := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?cursor=bad-cursor", nil, ""); code != http.StatusBadRequest {
+		t.Fatalf("invalid cursor status=%d %s, want 400", code, raw)
+	}
+
+	// Bob sees only routines in rooms he actively participates in (shared + archived),
+	// never Alice's private room, never deleted rooms, never rooms Bob left.
+	code, _, raw := env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines", nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("bob list tenant routines: %d %s", code, raw)
+	}
+	var bobPage routinePage
+	decode(t, raw, &bobPage)
+	bobIDs := make([]string, 0, len(bobPage.Items))
+	for _, item := range bobPage.Items {
+		bobIDs = append(bobIDs, item.ID)
+	}
+	wantBobIDs := []string{rArchived.ID, rSharedPaused.ID, rSharedActive.ID}
+	if !slices.Equal(bobIDs, wantBobIDs) {
+		t.Fatalf("bob routines = %v, want %v (must exclude private/deleted/left rooms and order newest first)", bobIDs, wantBobIDs)
+	}
+	// Verify full Routine contract fields are populated on the global list.
+	if bobPage.Items[2].MentionActorID == nil || *bobPage.Items[2].MentionActorID != "actor_acme_official" || bobPage.Items[2].NextRunAt == nil || bobPage.Items[2].Cadence.Kind != "daily" {
+		t.Fatalf("expected full routine metadata on tenant list item: %+v", bobPage.Items[2])
+	}
+
+	// Filtering by an inaccessible room returns an empty list rather than leaking existence.
+	code, _, raw = env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?room_id="+roomAliceOnly, nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("bob filter unauthorized room: %d %s", code, raw)
+	}
+	var hiddenFilterPage routinePage
+	decode(t, raw, &hiddenFilterPage)
+	if len(hiddenFilterPage.Items) != 0 {
+		t.Fatalf("bob saw unauthorized room routines: %+v", hiddenFilterPage.Items)
+	}
+
+	// Filter by room_id and enabled state.
+	code, _, raw = env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?room_id="+roomShared+"&enabled=true", nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("bob filter room+enabled: %d %s", code, raw)
+	}
+	var filteredPage routinePage
+	decode(t, raw, &filteredPage)
+	if len(filteredPage.Items) != 1 || filteredPage.Items[0].ID != rSharedActive.ID {
+		t.Fatalf("filtered room+enabled = %+v, want [%s]", filteredPage.Items, rSharedActive.ID)
+	}
+
+	code, _, raw = env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?enabled=false", nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("bob filter disabled: %d %s", code, raw)
+	}
+	var pausedPage routinePage
+	decode(t, raw, &pausedPage)
+	if len(pausedPage.Items) != 1 || pausedPage.Items[0].ID != rSharedPaused.ID {
+		t.Fatalf("filtered disabled = %+v, want [%s]", pausedPage.Items, rSharedPaused.ID)
+	}
+
+	// Deterministic cursor pagination with limit=2 across Bob's 3 visible routines.
+	code, _, raw = env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?limit=2", nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("bob page 1: %d %s", code, raw)
+	}
+	var page1 routinePage
+	decode(t, raw, &page1)
+	if len(page1.Items) != 2 || !page1.Page.HasMore || page1.Page.NextCursor == "" {
+		t.Fatalf("page1 = %+v, want 2 items with next cursor", page1)
+	}
+	code, _, raw = env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?limit=2&cursor="+page1.Page.NextCursor, nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("bob page 2: %d %s", code, raw)
+	}
+	var page2 routinePage
+	decode(t, raw, &page2)
+	if len(page2.Items) != 1 || page2.Page.HasMore {
+		t.Fatalf("page2 = %+v, want 1 item and has_more=false", page2)
+	}
+	paginatedIDs := []string{page1.Items[0].ID, page1.Items[1].ID, page2.Items[0].ID}
+	if !slices.Equal(paginatedIDs, wantBobIDs) {
+		t.Fatalf("paginated IDs = %v, want %v", paginatedIDs, wantBobIDs)
+	}
+
+	// Alice sees her private room and left room (which she still participates in),
+	// still excludes deleted rooms.
+	code, _, raw = env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines", nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("alice list tenant routines: %d %s", code, raw)
+	}
+	var alicePage routinePage
+	decode(t, raw, &alicePage)
+	aliceSeen := make(map[string]bool, len(alicePage.Items))
+	for _, item := range alicePage.Items {
+		aliceSeen[item.ID] = true
+	}
+	for _, expected := range []string{rSharedActive.ID, rSharedPaused.ID, rAliceOnly.ID, rArchived.ID, rLeft.ID} {
+		if !aliceSeen[expected] {
+			t.Fatalf("alice missing expected routine %s in %v", expected, aliceSeen)
+		}
+	}
+	if aliceSeen[rDeleted.ID] {
+		t.Fatalf("alice saw routine %s from soft-deleted room", rDeleted.ID)
+	}
+}

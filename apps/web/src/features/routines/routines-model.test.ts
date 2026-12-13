@@ -1,0 +1,325 @@
+import { describe, expect, it } from "vitest";
+
+import type {
+  TeamHubRoomListItem,
+  TeamHubRoutine,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
+
+import {
+  compareUpcomingRoutines,
+  computeRoutineStats,
+  filterRoutines,
+  groupRoutinesByRoom,
+  isRoutineDone,
+  resolveRoutineRoomContext,
+  selectableCreationRooms,
+} from "./routines-model";
+
+const NOW_MS = Date.parse("2026-12-13T10:00:00Z");
+
+function makeRoom(
+  overrides: Partial<TeamHubRoomListItem> = {},
+): TeamHubRoomListItem {
+  return {
+    id: "room-1",
+    tenant_id: "tenant-1",
+    name: "Engineering",
+    description: "",
+    kind: "room",
+    created_by: {
+      id: "actor-human",
+      tenant_id: "tenant-1",
+      kind: "human",
+      display_name: "Alice",
+    },
+    latest_room_seq: 1,
+    read_through_room_seq: 1,
+    unread_mention_count: 0,
+    unread_message_count: 0,
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeRoutine(overrides: Partial<TeamHubRoutine> = {}): TeamHubRoutine {
+  return {
+    id: "routine-1",
+    room_id: "room-1",
+    created_by_actor_id: "actor-human",
+    name: "Daily Standup",
+    instruction: "Post a concise status update",
+    cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+    enabled: true,
+    next_run_at: "2026-12-13T12:00:00Z",
+    revision: 1,
+    created_at: "2026-12-10T00:00:00Z",
+    updated_at: "2026-12-10T00:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("routines-model", () => {
+  it("computes accurate stats across active, paused, event_wait, listener, and done buckets", () => {
+    const routines: TeamHubRoutine[] = [
+      makeRoutine({ id: "r-active", enabled: true }),
+      makeRoutine({ id: "r-paused", enabled: false, next_run_at: undefined }),
+      makeRoutine({
+        id: "r-wait",
+        enabled: true,
+        cadence: {
+          kind: "once_wait",
+          timezone: "UTC",
+          wait_event_source: "github",
+          wait_event_key: "oldwinter/linger#42",
+          run_at: "2026-12-14T10:00:00Z",
+        },
+        next_run_at: "2026-12-14T10:00:00Z",
+      }),
+      makeRoutine({
+        id: "r-listener",
+        cadence: undefined,
+        listener: { app: "gmail" },
+        enabled: true,
+        next_run_at: undefined,
+      }),
+      makeRoutine({
+        id: "r-done",
+        enabled: false,
+        cadence: {
+          kind: "once",
+          timezone: "UTC",
+          run_at: "2026-12-12T08:00:00Z",
+        },
+        next_run_at: undefined,
+      }),
+    ];
+
+    expect(isRoutineDone(routines[4]!, NOW_MS)).toBe(true);
+    expect(isRoutineDone(routines[1]!, NOW_MS)).toBe(false);
+    expect(computeRoutineStats(routines, NOW_MS)).toEqual({
+      total: 5,
+      active: 3,
+      paused: 1,
+      eventWait: 1,
+      listeners: 1,
+      done: 1,
+    });
+  });
+
+  it("filters by status, room, and search query across name, instruction, cron, PR watch, model, and room name", () => {
+    const roomsById = new Map<string, TeamHubRoomListItem>([
+      [
+        "room-bot",
+        makeRoom({
+          id: "room-bot",
+          kind: "direct",
+          name: "DM",
+          direct_peer: {
+            id: "actor-bot",
+            tenant_id: "tenant-1",
+            kind: "agent",
+            display_name: "Code Reviewer",
+          },
+        }),
+      ],
+      ["room-ops", makeRoom({ id: "room-ops", name: "Release Ops" })],
+    ]);
+    const agentsByActorId = new Map<string, TeamHubTenantAgent>();
+
+    const rCron = makeRoutine({
+      id: "r-cron",
+      room_id: "room-ops",
+      name: "Nightly Audit",
+      instruction: "Verify backup checksums",
+      cadence: {
+        kind: "cron",
+        timezone: "UTC",
+        cron_expression: "30 2 * * *",
+      },
+      model_override: "claude-sonnet",
+      precheck_command: "test -f /tmp/ready",
+    });
+    const rWatch = makeRoutine({
+      id: "r-watch",
+      room_id: "room-bot",
+      name: "Watch PR #900",
+      instruction: "Fix CI if red",
+      cadence: {
+        kind: "once_wait",
+        timezone: "UTC",
+        wait_event_source: "github",
+        wait_event_key: "oldwinter/linger#900",
+        run_at: "2026-12-14T10:00:00Z",
+      },
+      watch_pr: {
+        pr_subject: "oldwinter/linger#900",
+        attempt: 1,
+        max_attempts: 2,
+        awaiting_push: false,
+      },
+    });
+    const all = [rCron, rWatch];
+
+    expect(
+      filterRoutines({
+        agentsByActorId,
+        nowMs: NOW_MS,
+        roomFilter: "all",
+        roomsById,
+        routines: all,
+        searchQuery: "code reviewer",
+        statusFilter: "all",
+      }).map((r) => r.id),
+    ).toEqual(["r-watch"]);
+
+    expect(
+      filterRoutines({
+        agentsByActorId,
+        nowMs: NOW_MS,
+        roomFilter: "all",
+        roomsById,
+        routines: all,
+        searchQuery: "claude-sonnet",
+        statusFilter: "all",
+      }).map((r) => r.id),
+    ).toEqual(["r-cron"]);
+
+    expect(
+      filterRoutines({
+        agentsByActorId,
+        nowMs: NOW_MS,
+        roomFilter: "room-ops",
+        roomsById,
+        routines: all,
+        searchQuery: "",
+        statusFilter: "active",
+      }).map((r) => r.id),
+    ).toEqual(["r-cron"]);
+
+    expect(
+      filterRoutines({
+        agentsByActorId,
+        nowMs: NOW_MS,
+        roomFilter: "all",
+        roomsById,
+        routines: all,
+        searchQuery: "",
+        statusFilter: "event_wait",
+      }).map((r) => r.id),
+    ).toEqual(["r-watch"]);
+  });
+
+  it("orders chronological list soonest-first and places archived rooms last in grouped view", () => {
+    const roomsById = new Map<string, TeamHubRoomListItem>([
+      ["room-soon", makeRoom({ id: "room-soon", name: "Beta" })],
+      ["room-later", makeRoom({ id: "room-later", name: "Alpha" })],
+      [
+        "room-arch",
+        makeRoom({
+          id: "room-arch",
+          name: "AAA Archived",
+          archived_at: "2026-12-11T00:00:00Z",
+        }),
+      ],
+    ]);
+
+    const rLater = makeRoutine({
+      id: "r-later",
+      room_id: "room-later",
+      next_run_at: "2026-12-13T16:00:00Z",
+    });
+    const rSoon = makeRoutine({
+      id: "r-soon",
+      room_id: "room-soon",
+      next_run_at: "2026-12-13T10:30:00Z",
+    });
+    const rPaused = makeRoutine({
+      id: "r-paused",
+      room_id: "room-soon",
+      enabled: false,
+      next_run_at: undefined,
+    });
+    const rArch = makeRoutine({
+      id: "r-arch",
+      room_id: "room-arch",
+      next_run_at: "2026-12-13T10:05:00Z",
+    });
+
+    const sorted = [rArch, rPaused, rLater, rSoon].sort((a, b) =>
+      compareUpcomingRoutines(a, b, NOW_MS, roomsById),
+    );
+    expect(sorted.map((r) => r.id)).toEqual([
+      "r-soon",
+      "r-later",
+      "r-paused",
+      "r-arch",
+    ]);
+
+    const groups = groupRoutinesByRoom(
+      [rArch, rPaused, rLater, rSoon],
+      roomsById,
+      NOW_MS,
+    );
+    expect(groups.map((g) => g.roomId)).toEqual([
+      "room-soon",
+      "room-later",
+      "room-arch",
+    ]);
+    expect(groups[2]!.isArchived).toBe(true);
+  });
+
+  it("resolves direct peer name and filters creation rooms to active non-thread participating rooms", () => {
+    const directActive = makeRoom({
+      id: "dm-1",
+      kind: "direct",
+      name: "Direct",
+      direct_peer: {
+        id: "actor-agent",
+        tenant_id: "tenant-1",
+        kind: "agent",
+        display_name: "Another Me",
+      },
+      direct_peer_active: true,
+    });
+    const groupActive = makeRoom({ id: "grp-1", name: "Ops" });
+    const archived = makeRoom({
+      id: "arch-1",
+      name: "Old",
+      archived_at: "2026-12-01T00:00:00Z",
+    });
+    const thread = makeRoom({ id: "thr-1", kind: "thread", name: "Thread" });
+    const leftRoom = makeRoom({
+      id: "left-1",
+      name: "Left",
+      participation: "left",
+    });
+    const inactiveDirect = makeRoom({
+      id: "dm-dead",
+      kind: "direct",
+      name: "Old Bot",
+      direct_peer_active: false,
+    });
+
+    expect(
+      selectableCreationRooms([
+        groupActive,
+        archived,
+        thread,
+        leftRoom,
+        inactiveDirect,
+        directActive,
+      ]).map((r) => r.id),
+    ).toEqual(["dm-1", "grp-1"]);
+
+    const ctx = resolveRoutineRoomContext(
+      makeRoutine({ room_id: "dm-1", mention_actor_id: "actor-agent" }),
+      new Map([[directActive.id, directActive]]),
+      new Map(),
+    );
+    expect(ctx.roomName).toBe("Another Me");
+    expect(ctx.wakeTargetName).toBe("Another Me");
+    expect(ctx.isDirect).toBe(true);
+  });
+});

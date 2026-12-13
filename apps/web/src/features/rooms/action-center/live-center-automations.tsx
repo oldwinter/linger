@@ -27,6 +27,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  invalidateRoutineQueries,
   roomRoutinesQueryKey,
   roomRoutinesQueryOptions,
 } from "../room-queries";
@@ -157,9 +158,7 @@ function LiveCenterAutomationsSectionConnected({
     },
     onSettled: () => setBusyRoutineId(null),
     onSuccess: async (_data, entry) => {
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, entry.room.id),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, entry.room.id);
     },
   });
 
@@ -176,9 +175,7 @@ function LiveCenterAutomationsSectionConnected({
     onSettled: () => setBusyRoutineId(null),
     onSuccess: async (_data, entry) => {
       showToast({ message: t(tm.routineRunQueued), tone: "neutral" });
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, entry.room.id),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, entry.room.id);
     },
   });
 
@@ -397,9 +394,11 @@ function LiveCenterAutomationsSectionConnected({
           mentionOptions={[]}
           onClose={() => setEditingEntry(null)}
           onSaved={async () => {
-            await queryClient.invalidateQueries({
-              queryKey: roomRoutinesQueryKey(tenantId, editingEntry.room.id),
-            });
+            await invalidateRoutineQueries(
+              queryClient,
+              tenantId,
+              editingEntry.room.id,
+            );
             setEditingEntry(null);
           }}
           roomId={editingEntry.room.id}

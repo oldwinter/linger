@@ -25248,6 +25248,18 @@ type ListRoomsParams struct {
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListTenantRoutinesParams defines parameters for ListTenantRoutines.
+type ListTenantRoutinesParams struct {
+	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// RoomId Narrows results to Routines in this Room. A Room the caller cannot participate in returns an empty items array.
+	RoomId *Id `form:"room_id,omitempty" json:"room_id,omitempty"`
+
+	// Enabled Filter Routines by enabled state.
+	Enabled *bool `form:"enabled,omitempty" json:"enabled,omitempty"`
+}
+
 // ListTenantSideChatsParams defines parameters for ListTenantSideChats.
 type ListTenantSideChatsParams struct {
 	IncludeArchived *bool                    `form:"include_archived,omitempty" json:"include_archived,omitempty"`

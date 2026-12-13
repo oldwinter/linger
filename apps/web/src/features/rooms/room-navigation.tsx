@@ -426,6 +426,9 @@ export function RoomNavigation({
     effectivePathname === `${tenantPrefix}/dashboard` ||
     effectivePathname.startsWith(`${tenantPrefix}/dashboard/`) ||
     effectivePathname.startsWith(`${tenantPrefix}/work-items`);
+  const routinesVisible =
+    effectivePathname === `${tenantPrefix}/routines` ||
+    effectivePathname.startsWith(`${tenantPrefix}/routines/`);
   const briefingVisible =
     effectivePathname === `${tenantPrefix}/briefing` ||
     effectivePathname.startsWith(`${tenantPrefix}/briefing/`);
@@ -462,13 +465,15 @@ export function RoomNavigation({
           ? "wiki"
           : dashboardVisible
             ? "dashboard"
-            : briefingVisible
-              ? "briefing"
-              : studioVisible
-                ? "studio"
-                : connectorsVisible
-                  ? "connectors"
-                  : null;
+            : routinesVisible
+              ? "routines"
+              : briefingVisible
+                ? "briefing"
+                : studioVisible
+                  ? "studio"
+                  : connectorsVisible
+                    ? "connectors"
+                    : null;
 
   const activeSidebarModule:
     | "messages"
@@ -694,6 +699,8 @@ export function RoomNavigation({
           return `/t/${tenant.id}/library/wiki`;
         case "dashboard":
           return dashboardPath(tenant.id);
+        case "routines":
+          return `/t/${tenant.id}/routines`;
         case "briefing":
           return `/t/${tenant.id}/briefing`;
         case "studio":
