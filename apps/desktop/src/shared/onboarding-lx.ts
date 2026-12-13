@@ -2,6 +2,7 @@
 // (`onboarding-lx`) and the main window Web renderer (`window.lingerDesktop.onboardingLx`).
 
 export type OnboardingLxOpenMode = "first_run" | "revisit";
+export type OnboardingLxOpenSurface = "guide" | "pair_phone";
 export type OnboardingLxStep = 1 | 2;
 export type OnboardingLxRadarRoute = "local" | "existing" | "browse";
 
@@ -171,6 +172,49 @@ export interface OnboardingLxShortcutState {
 export interface OnboardingLxOpenRequest {
   readonly mode?: OnboardingLxOpenMode;
   readonly step?: OnboardingLxStep;
+  readonly surface?: OnboardingLxOpenSurface;
+}
+
+export type OnboardingLxQuickPhonePairingStatus =
+  | "idle"
+  | "starting"
+  | "ready"
+  | "paired"
+  | "unavailable"
+  | "error";
+
+export interface OnboardingLxQuickPhonePairingWindow {
+  readonly pairId: string;
+  readonly pin: string;
+  readonly pairingUri: string;
+  readonly qrSvg: string;
+  readonly expiresAt: number;
+}
+
+export interface OnboardingLxQuickPhonePairedDevice {
+  readonly deviceId?: string;
+  readonly deviceName?: string;
+  readonly at: number;
+}
+
+export interface OnboardingLxQuickPhonePairingState {
+  readonly status: OnboardingLxQuickPhonePairingStatus;
+  readonly active: boolean;
+  readonly temporaryActivation: boolean;
+  readonly originallyEnabled: boolean;
+  readonly gatewayRunning: boolean;
+  readonly mdnsActive: boolean;
+  readonly hostName: string;
+  readonly reachableUrls: readonly string[];
+  readonly shortFingerprint: string;
+  readonly tls: boolean;
+  readonly lanAvailable: boolean;
+  readonly relaySupported: boolean;
+  readonly pairedDeviceCount: number;
+  readonly autoCloseAt?: number;
+  readonly pairing?: OnboardingLxQuickPhonePairingWindow;
+  readonly lastPairedDevice?: OnboardingLxQuickPhonePairedDevice;
+  readonly error?: string;
 }
 
 export interface OnboardingLxStatePatch {
@@ -194,6 +238,7 @@ export interface OnboardingLxDesktopState {
   readonly skippedAt?: string;
   readonly checklistDismissed: boolean;
   readonly milestones: OnboardingLxMilestones;
+  readonly quickPhonePairing?: OnboardingLxQuickPhonePairingState;
 }
 
 export interface OnboardingLxPickFolderResult {
@@ -216,4 +261,7 @@ export interface DesktopOnboardingLxApi {
   pickReadOnlyFolder(): Promise<OnboardingLxPickFolderResult>;
   updateState(patch: OnboardingLxStatePatch): Promise<OnboardingLxDesktopState>;
   cancelBackgroundDownload(): Promise<OnboardingLxDesktopState>;
+  startQuickPhonePairing(): Promise<OnboardingLxQuickPhonePairingState>;
+  stopQuickPhonePairing(): Promise<OnboardingLxQuickPhonePairingState>;
+  getQuickPhonePairingState(): Promise<OnboardingLxQuickPhonePairingState>;
 }

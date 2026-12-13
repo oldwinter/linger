@@ -212,6 +212,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "Dynamic Island HUD",
       "Privacy & Network",
       "Terminal Workspace",
+      "Pair Phone…",
       "Devices & Tools",
       "About LingerX",
       "Evolution Atlas",

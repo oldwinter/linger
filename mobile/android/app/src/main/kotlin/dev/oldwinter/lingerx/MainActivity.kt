@@ -99,6 +99,8 @@ import dev.oldwinter.lingerx.ui.screens.ConnectScreen
 import dev.oldwinter.lingerx.ui.screens.DocumentReaderScreen
 import dev.oldwinter.lingerx.ui.screens.HelpersRouteHost
 import dev.oldwinter.lingerx.ui.screens.HelpersTwoPaneHost
+import dev.oldwinter.lingerx.core.enablePushAlertsAfterPermission
+import dev.oldwinter.lingerx.ui.components.NotificationOnboardingBannerHost
 import dev.oldwinter.lingerx.ui.screens.RenderRoomsWithHelpers
 import dev.oldwinter.lingerx.ui.screens.helpersRouteContentKey
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
@@ -1431,6 +1433,8 @@ private fun RenderRoomChatDestination(
         },
         showBackButton = showBackButton,
         helpersController = viewModel.helpers,
+        onOpenQuickTalk = { viewModel.openQuickTalk() },
+        topBanner = { NotificationOnboardingBannerHost(state.core, viewModel::enablePushAlertsAfterPermission, viewModel::showToast) },
     )
 }
 
