@@ -366,6 +366,11 @@ describe("Helper archive lifecycle and prompt context", () => {
         [storedKey, 2],
         [siblingKey, 1],
       ]),
+      heldWakes: new Map([
+        [storedKey, new Set(["message"])],
+        [metaOnlyKey, new Set(["message"])],
+        [siblingKey, new Set(["message"])],
+      ]),
       bootstrapHints: new Map([
         [storedKey, { hint: "archived" }],
         [metaOnlyKey, { hint: "meta-only" }],
@@ -404,12 +409,14 @@ describe("Helper archive lifecycle and prompt context", () => {
       expect(runtime.preparationContextKeys.has(key)).toBe(false);
       expect(runtime.terminalContextKeys.has(key)).toBe(false);
       expect(runtime.unboundStopAttempts.has(key)).toBe(false);
+      expect(runtime.heldWakes?.has(key)).toBe(false);
     }
     expect(runtime.bootstrapHints.has(siblingKey)).toBe(true);
     expect(runtime.lazyRestoreReasons.has(siblingKey)).toBe(true);
     expect(runtime.preparationContextKeys.has(siblingKey)).toBe(true);
     expect(runtime.terminalContextKeys.has(siblingKey)).toBe(true);
     expect(runtime.unboundStopAttempts.has(siblingKey)).toBe(true);
+    expect(runtime.heldWakes?.has(siblingKey)).toBe(true);
 
     // Duplicate archive is safe and reports not_found once already evicted.
     const second = await runAgentSuspendTeardown(runtime, archivedAgentId, {});
@@ -686,6 +693,197 @@ describe("Helper archive lifecycle and prompt context", () => {
     } finally {
       await manager.close();
       await contextStore.close();
+    }
+  });
+
+  it("clears deactivateInactiveAgent deduplication state on error and serializes concurrent deleteAgent against in-flight suspend", async () => {
+    vi.stubEnv("AGENT_LOG_LEVEL", "off");
+
+    const agentId = "agent_helper_dedup_race";
+    let ghostPresent = true;
+    let getDeletionGate: Promise<void> | null = null;
+    const removeByAgent = vi.fn(async () => 0);
+    const evictByAgent = vi.fn(async () => 0);
+
+    const ghost: Ghost<LocalRuntimeSettings> = {
+      agentId,
+      actorId: "actor_helper_race",
+      tenantId: "tenant_1",
+      revision: "1",
+      agent: { name: "Race Helper", instructions: "Help." },
+      runtime: parseRuntime(),
+      resources: { skills: [], mcpServers: [] },
+    };
+
+    const ghostStore = {
+      get: vi.fn(async (id: string) =>
+        id === agentId && ghostPresent ? ghost : null,
+      ),
+      getDeletionIdentity: vi.fn(async () => {
+        if (getDeletionGate) {
+          await getDeletionGate;
+        }
+        return null;
+      }),
+      list: vi.fn(async () => (ghostPresent ? [ghost] : [])),
+      insert: vi.fn(async () => {
+        throw new Error("unused");
+      }),
+      setActorId: vi.fn(async () => "not_found" as const),
+      remove: vi.fn(async (id: string) => {
+        if (id !== agentId || !ghostPresent) return "not_found" as const;
+        ghostPresent = false;
+        return "removed" as const;
+      }),
+      close: vi.fn(async () => undefined),
+    };
+
+    const contextStore = {
+      ensure: vi.fn(async () => {
+        throw new Error("unused");
+      }),
+      get: vi.fn(async () => null),
+      list: vi.fn(async () => []),
+      listByAgent: vi.fn(async () => []),
+      setTargetResidency: vi.fn(async () => "not_found" as const),
+      remove: vi.fn(async () => "not_found" as const),
+      removeByAgent,
+      evictByAgent,
+      close: vi.fn(async () => undefined),
+    };
+
+    const logger: AgentLogger = {
+      log: () => undefined,
+      child: () => logger,
+    };
+    const manager = new ExecutorRegistry<LocalRuntimeSettings>({
+      ghostStore,
+      contextStore,
+      identityResolver: {
+        async resolveIdentity() {
+          return {
+            actorId: "actor_helper_race",
+            agentType: "general",
+            sponsor: { actorId: "actor_alice", displayName: "Alice" },
+          };
+        },
+      },
+      executorServices: {
+        activator: {
+          activate: vi.fn(async () => {
+            throw new Error("unused");
+          }),
+        },
+        stateFactory: () => {
+          throw new Error("unused");
+        },
+      },
+      features: createBuiltinAgentFeatures({
+        services: { logger },
+      }),
+    });
+
+    try {
+      // 1) Concurrent deactivateInactiveAgent calls deduplicate and clean up on error.
+      let releaseFailure!: () => void;
+      const failureGate = new Promise<void>((resolve) => {
+        releaseFailure = resolve;
+      });
+      const failingBeforeRemoval = vi.fn(async () => {
+        await failureGate;
+        throw new Error("transient runner finalize failure");
+      });
+
+      const fail1 = manager.deactivateInactiveAgent(agentId, {
+        beforeIdentityRemoval: failingBeforeRemoval,
+      });
+      const fail2 = manager.deactivateInactiveAgent(agentId, {
+        beforeIdentityRemoval: failingBeforeRemoval,
+      });
+      await nextTurn();
+      releaseFailure();
+
+      await expect(fail1).rejects.toThrow("transient runner finalize failure");
+      await expect(fail2).rejects.toThrow("transient runner finalize failure");
+      expect(failingBeforeRemoval).toHaveBeenCalledTimes(1);
+
+      // A subsequent attempt must not replay the rejected promise.
+      expect(await manager.deactivateInactiveAgent(agentId, {})).toBe(
+        "suspended",
+      );
+
+      // 2) Concurrent deleteAgent waits for an in-flight suspend teardown rather than overlapping.
+      ghostPresent = true;
+      const timeline: string[] = [];
+      let releaseSuspend!: () => void;
+      const suspendGate = new Promise<void>((resolve) => {
+        releaseSuspend = resolve;
+      });
+
+      const suspendPromise = manager.deactivateInactiveAgent(agentId, {
+        beforeIdentityRemoval: async () => {
+          timeline.push("suspend:start");
+          await suspendGate;
+          timeline.push("suspend:end");
+        },
+      });
+      await nextTurn();
+      expect(timeline).toEqual(["suspend:start"]);
+
+      const deletePromise = manager.deleteAgent(agentId, {
+        beforeIdentityRemoval: async () => {
+          timeline.push("delete:start");
+        },
+      });
+      await nextTurn();
+      // deleteAgent must wait until the in-flight suspend teardown completes.
+      expect(timeline).toEqual(["suspend:start"]);
+      expect(removeByAgent).not.toHaveBeenCalled();
+
+      releaseSuspend();
+      const [suspendResult, deleteResult] = await Promise.all([
+        suspendPromise,
+        deletePromise,
+      ]);
+      expect(suspendResult).toBe("suspended");
+      expect(deleteResult).toBe("not_found");
+      expect(timeline).toEqual(["suspend:start", "suspend:end"]);
+      expect(removeByAgent).toHaveBeenCalledWith(agentId);
+
+      // 3) If deleteAgent starts while deactivateInactiveAgent is awaiting getDeletionIdentity,
+      // deactivateInactiveAgent coalesces onto the concurrent deletion without running suspend.
+      ghostPresent = true;
+      evictByAgent.mockClear();
+      let releaseDeletionLookup!: () => void;
+      getDeletionGate = new Promise<void>((resolve) => {
+        releaseDeletionLookup = resolve;
+      });
+      let releaseDelete!: () => void;
+      const deleteGate = new Promise<void>((resolve) => {
+        releaseDelete = resolve;
+      });
+
+      const pendingDeactivate = manager.deactivateInactiveAgent(agentId, {});
+      await nextTurn();
+      const concurrentDelete = manager.deleteAgent(agentId, {
+        beforeIdentityRemoval: async () => {
+          await deleteGate;
+        },
+      });
+      await nextTurn();
+      releaseDeletionLookup();
+      await nextTurn();
+      releaseDelete();
+
+      const [deactivateOutcome, deleteOutcome] = await Promise.all([
+        pendingDeactivate,
+        concurrentDelete,
+      ]);
+      expect(deleteOutcome).toBe("deleted");
+      expect(deactivateOutcome).toBe("deleted");
+      expect(evictByAgent).not.toHaveBeenCalled();
+    } finally {
+      await manager.close();
     }
   });
 });

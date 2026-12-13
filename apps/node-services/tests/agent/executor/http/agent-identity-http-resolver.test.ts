@@ -554,6 +554,8 @@ describe("Agent identity HTTP resolver", () => {
     const wikiKey512 = `wiki/${"📘".repeat(507)}`; // 512 runes, 1019 UTF-16 code units
     const helperRule2000 = "🚀".repeat(2_000); // 2000 runes, 4000 UTF-16 code units
     const excerpt2000 = "📘".repeat(2_000); // 2000 runes, 4000 UTF-16 code units
+    const vaultName200 = "📚".repeat(200); // 200 runes, 400 UTF-16 code units
+    const writableSubpath240 = `inbox/${"📁".repeat(234)}`; // 240 runes, 474 UTF-16 code units
 
     const resolver = createAgentIdentityHttpResolver({
       baseUrl: "https://teamhub.example.test",
@@ -596,6 +598,19 @@ describe("Agent identity HTTP resolver", () => {
               title: "Max boundary wiki page",
               wiki_page_key: wikiKey512,
             },
+            {
+              id: "aks_u5",
+              source_kind: "local_vault",
+              title: "Unicode vault",
+              local_computer_id: "comp_1",
+              local_vault_id: "lvlt_unicode1234",
+              local_vault_meta: {
+                is_obsidian_vault: true,
+                vault_name: vaultName200,
+                access_mode: "append_inbox",
+                writable_subpath: writableSubpath240,
+              },
+            },
           ],
         }),
       ),
@@ -623,6 +638,15 @@ describe("Agent identity HTTP resolver", () => {
         {
           id: "aks_u4",
           wikiPageKey: wikiKey512,
+        },
+        {
+          id: "aks_u5",
+          localVaultMeta: {
+            isObsidianVault: true,
+            vaultName: vaultName200,
+            accessMode: "append_inbox",
+            writableSubpath: writableSubpath240,
+          },
         },
       ],
     });
@@ -683,6 +707,40 @@ describe("Agent identity HTTP resolver", () => {
             source_kind: "note",
             title: "Overlong excerpt",
             excerpt: "📘".repeat(2_001),
+          },
+        ],
+      },
+    ],
+    [
+      "non-BMP local_vault_meta.vault_name exceeding 200 runes",
+      {
+        knowledge_sources: [
+          {
+            id: "aks_over_vault_name",
+            source_kind: "local_vault",
+            title: "Overlong vault name",
+            local_computer_id: "comp_1",
+            local_vault_id: "lvlt_unicode1234",
+            local_vault_meta: {
+              vault_name: "📚".repeat(201),
+            },
+          },
+        ],
+      },
+    ],
+    [
+      "non-BMP local_vault_meta.writable_subpath exceeding 240 runes",
+      {
+        knowledge_sources: [
+          {
+            id: "aks_over_subpath",
+            source_kind: "local_vault",
+            title: "Overlong vault subpath",
+            local_computer_id: "comp_1",
+            local_vault_id: "lvlt_unicode1234",
+            local_vault_meta: {
+              writable_subpath: `inbox/${"📁".repeat(235)}`,
+            },
           },
         ],
       },
