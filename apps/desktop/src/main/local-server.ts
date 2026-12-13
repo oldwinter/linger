@@ -28,7 +28,6 @@ import { createInterface } from "node:readline";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { createZstdDecompress } from "node:zlib";
 
 import { asError } from "@linger/service-kit";
 import {
@@ -128,6 +127,10 @@ import {
   resolveIsolatedNodeSpawn,
   type IsolatedSpawnSpec,
 } from "./isolated-spawn.js";
+import {
+  createDesktopZstdDecompress,
+  nativeSourceAvailable,
+} from "./archive-extract.js";
 import {
   pruneStaleToolArtifacts,
   readDistributionArtifactKeys,
@@ -339,19 +342,8 @@ export function hasNativePostgres(
   target: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  // A bundled archive (Windows) must also be there; it is named relative to
-  // the installer, or absolute in the environment.
   const covers = (sources: unknown) =>
-    Array.isArray(sources) &&
-    sources.some((source) => {
-      const value = source as { target?: unknown; file?: unknown } | null;
-      return (
-        value?.target === target &&
-        (value.file === undefined ||
-          (typeof value.file === "string" &&
-            existsSync(path.resolve(installerDirectory, value.file))))
-      );
-    });
+    nativeSourceAvailable(sources, target, installerDirectory);
   try {
     const raw = environment.LINGER_NATIVE_DEPENDENCIES_JSON;
     if (raw) return covers(JSON.parse(raw));
@@ -9528,7 +9520,7 @@ export async function unpackArchive(
     if (file.endsWith(".zst")) {
       if (!shouldVerify) {
         const source = createReadStream(file, { signal });
-        const decompressor = createZstdDecompress();
+        const decompressor = createDesktopZstdDecompress();
         source.on("error", (err) => {
           if (!decompressor.destroyed) decompressor.destroy(err);
         });
@@ -9564,7 +9556,7 @@ export async function unpackArchive(
           callback();
         },
       });
-      const decompressor = createZstdDecompress();
+      const decompressor = createDesktopZstdDecompress();
       source.on("error", (err) => {
         if (!meter.destroyed) meter.destroy(err);
         if (!decompressor.destroyed) decompressor.destroy(err);

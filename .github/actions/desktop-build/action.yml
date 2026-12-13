@@ -176,15 +176,19 @@ runs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin ||
             echo "::warning::Could not log in to ghcr.io; packaging will build Docker images locally if pull fails."
         fi
-    # pigz unlocks multi-core gzip compression in apps/desktop/packaging/archive.py
-    # for the 300-400 MB macOS update and Linux archives.
-    - name: Install pigz
-      if: inputs.target != 'win32-x64'
+    # zstd unlocks solid -19 --long=27 packing/flattening in apps/desktop/packaging/archive.py,
+    # and pigz unlocks multi-core gzip compression for legacy v0.5.0 compat archives.
+    - name: Install zstd and pigz
       shell: bash
       run: |
-        if ! command -v pigz >/dev/null; then
+        pkgs=()
+        command -v zstd >/dev/null || pkgs+=(zstd)
+        if [ "${{ inputs.target }}" != "win32-x64" ]; then
+          command -v pigz >/dev/null || pkgs+=(pigz)
+        fi
+        if [ "${#pkgs[@]}" -gt 0 ]; then
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update -q &&
-            sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -q pigz
+            sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -q "${pkgs[@]}"
         fi
     - name: Install rcodesign
       if: inputs.target == 'darwin-arm64'
@@ -283,13 +287,21 @@ runs:
       shell: bash
       run: |
         cd "$RELEASE_OUT/assets"
-        sha256sum "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz" > macos-arm64.sha256
+        files=("LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz")
+        if [ -f "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst" ]; then
+          files+=("LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst")
+        fi
+        sha256sum "${files[@]}" > macos-arm64.sha256
     - name: Record Linux package digest
       if: inputs.target == 'linux-x64'
       shell: bash
       run: |
         cd "$RELEASE_OUT/assets"
-        sha256sum "LingerX-$DESKTOP_VERSION-linux-x64.tar.gz" > linux-x64.sha256
+        files=("LingerX-$DESKTOP_VERSION-linux-x64.tar.gz")
+        if [ -f "LingerX-$DESKTOP_VERSION-linux-x64.tar.zst" ]; then
+          files+=("LingerX-$DESKTOP_VERSION-linux-x64.tar.zst")
+        fi
+        sha256sum "${files[@]}" > linux-x64.sha256
     - name: Record Windows Setup digest
       if: inputs.target == 'win32-x64'
       shell: bash
@@ -320,6 +332,13 @@ runs:
     - uses: actions/upload-artifact@v7
       if: inputs.upload-artifacts == 'true' && inputs.target == 'darwin-arm64'
       with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.zst
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.target == 'darwin-arm64'
+      with:
         path: ${{ env.RELEASE_OUT }}/assets/macos-arm64.sha256
         archive: false
         if-no-files-found: error
@@ -328,6 +347,13 @@ runs:
       if: inputs.upload-artifacts == 'true' && inputs.target == 'linux-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-linux-x64.tar.gz
+        archive: false
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: inputs.upload-artifacts == 'true' && inputs.target == 'linux-x64'
+      with:
+        path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-linux-x64.tar.zst
         archive: false
         if-no-files-found: error
         retention-days: 14
