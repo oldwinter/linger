@@ -24,8 +24,6 @@ import {
 import {
   lazy,
   Suspense,
-  type CSSProperties,
-  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -45,6 +43,13 @@ import {
   useSearchParams,
 } from "react-router";
 
+import type { HelperPurpose } from "@/features/helpers/profile";
+import {
+  buildRoomHeaderHelperActions,
+  RoomHelperSnippetDialogSlot,
+  RoomHelperWorkspaceSlot,
+  useRoomHelperSurface,
+} from "@/features/helpers/room-helper-host";
 import { OnboardingLxChecklistPill } from "@/features/onboarding-lx/checklist-pill";
 import { RecentChats } from "./interface-mode/mode-controls";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
@@ -75,10 +80,9 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import {
-  roomOffersVoiceMaterials,
-  VoiceMaterialsProvider,
-} from "./chat/voice-mode/voice-materials-context";
-import { useOptionalVoiceModeSession } from "./chat/voice-mode/voice-mode-session";
+  RoomCollaborationScope,
+  RoomPanelSidebarFallback,
+} from "./room-surface-slots";
 import { RoomRealtimeSync } from "./chat/room-realtime-sync";
 import { PinnedMessagesControl } from "./chat/message-pins/pinned-messages-control";
 import { handOffPath } from "./hand-off";
@@ -125,10 +129,7 @@ import {
   readAgentTaskSidebarPinned,
   writeAgentTaskSidebarPinned,
 } from "./task-sidebar/agent-task-sidebar/agent-task-sidebar-storage";
-import {
-  PANEL_SIDEBAR_OVERLAY_BREAKPOINT,
-  readPanelSidebarWidth,
-} from "./task-sidebar/panel-width";
+import { PANEL_SIDEBAR_OVERLAY_BREAKPOINT } from "./task-sidebar/panel-width";
 import { AuthenticatedRouteLoading } from "./route-loading-surface";
 import { RoomPresentationBoundary } from "./room-presentation-boundary";
 import { MobileNavigationButton } from "./mobile-navigation";
@@ -423,6 +424,14 @@ function RoomSurfaceContent({
   const directAgent = isDirectRoom
     ? tenantAgentItems.find((agent) => agent.actor.id === room.direct_peer?.id)
     : undefined;
+  const helperSurface = useRoomHelperSurface({
+    currentActorId,
+    directAgent,
+    isMainDirectRoom,
+    room,
+    tenantAgentItems,
+    tenantId,
+  });
   const directAgentSnapshot = directAgent
     ? availabilityItems.find(
         (snapshot) => snapshot.actor_id === directAgent.actor.id,
@@ -582,6 +591,7 @@ function RoomSurfaceContent({
   const canDeleteDeletedAgentRoom =
     isMainDirectRoom &&
     room.direct_peer_active === false &&
+    !room.direct_peer_archived &&
     currentActorIsOwner;
 
   useEffect(() => {
@@ -815,6 +825,15 @@ function RoomSurfaceContent({
       ...(isMainDirectRoom && canCreateSideChat
         ? { onForkToSideChat: handleForkToSideChat }
         : {}),
+      ...(helperSurface.isHelperArchived
+        ? {
+            onRequestRestoreHelper: () =>
+              helperSurface.setHelperRestoreOpen(true),
+          }
+        : {}),
+      ...(!room.archived_at && !room.direct_peer_archived
+        ? { onSaveHelperSnippet: helperSurface.handleSaveHelperSnippet }
+        : {}),
       ...(canOpenBtwCabin
         ? {
             openBtwCabin,
@@ -831,6 +850,7 @@ function RoomSurfaceContent({
       canOpenBtwCabin,
       focusMessageId,
       handleForkToSideChat,
+      helperSurface,
       insertComposerDraft,
       isMainDirectRoom,
       lastAppliedRoomSeq,
@@ -843,6 +863,8 @@ function RoomSurfaceContent({
       recordMessagePresentation,
       registerComposerDraftInserter,
       reportMainRunSteerable,
+      room.archived_at,
+      room.direct_peer_archived,
     ],
   );
 
@@ -887,12 +909,23 @@ function RoomSurfaceContent({
                 directAgent={directAgent}
                 directAgentAvailability={directAgentAvailability}
                 directAgentComputer={directAgentComputer}
+                helperCanArchive={Boolean(
+                  helperSurface.directHelperProfile?.canArchive ||
+                  helperSurface.isHelperArchived,
+                )}
+                helperCanEdit={Boolean(
+                  helperSurface.directHelperProfile?.canEdit,
+                )}
+                helperPurpose={helperSurface.directHelperProfile?.purpose}
                 initialRoomSeq={initialRoomSeq}
                 pendingBootstrap={pendingBootstrap}
                 isChatView={isChatView}
                 members={members.items}
                 onAppliedRoomSeq={setLastAppliedRoomSeq}
+                onArchiveHelper={() => helperSurface.setHelperArchiveOpen(true)}
+                onEditHelper={() => helperSurface.setHelperEditOpen(true)}
                 onOpenSearch={shell?.openRoomSearch}
+                onRestoreHelper={() => helperSurface.setHelperRestoreOpen(true)}
                 onMessageCreated={openDeliveredMessageFile}
                 onTeamMdPublished={() => {
                   if (!mode?.simple) openCollaboration();
@@ -946,6 +979,24 @@ function RoomSurfaceContent({
                   tenantId={tenantId}
                 />
               ) : null}
+
+              <RoomHelperWorkspaceSlot
+                accountId={identity.account.id}
+                currentActorId={currentActorId}
+                directAgent={directAgent}
+                isRunning={runningRoomIds.includes(roomId)}
+                onOpenRoutines={() =>
+                  openPanelTabFromRoom({
+                    kind: "routines",
+                    title: PANEL_COLLECTION_TAB_TITLES.routines,
+                  })
+                }
+                onOpenTaskPanel={toggleTaskPanel}
+                room={presentationRoom}
+                state={helperSurface}
+                tenantAgentItems={tenantAgentItems}
+                tenantId={tenantId}
+              />
 
               {/* A layout-neutral wrapper; the desktop app draws it as a card. */}
               <div className="room-surface-card flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1020,7 +1071,10 @@ function RoomSurfaceContent({
                   }
                   panelTabRevision={panelTabRevision}
                   panelVisible={panelVisible}
-                  roomArchived={Boolean(room.archived_at)}
+                  roomArchived={
+                    Boolean(room.archived_at) ||
+                    Boolean(room.direct_peer_archived)
+                  }
                   roomId={roomId}
                   roomName={roomTitle}
                   directPeer={
@@ -1042,48 +1096,15 @@ function RoomSurfaceContent({
                 />
               </Suspense>
             ) : null}
+            <RoomHelperSnippetDialogSlot
+              directAgent={directAgent}
+              state={helperSurface}
+              tenantId={tenantId}
+            />
           </div>
         </div>
       </RoomCollaborationScope>
     </RoomChromeProvider>
-  );
-}
-
-/** Chat and its kept-alive panels share one account/Room-scoped collaboration state. */
-function RoomCollaborationScope({
-  accountId,
-  room,
-  tenantId,
-  voiceEnabled,
-  children,
-}: {
-  accountId: string;
-  room: TeamHubRoom;
-  tenantId: string;
-  voiceEnabled: boolean;
-  children: ReactNode;
-}) {
-  const voice = useOptionalVoiceModeSession();
-  const voiceRoomId = voice?.session?.target.roomId;
-  // While Voice Mode runs for another Room, Message text selected here is
-  // collected for that Room's next turn.
-  const remote =
-    voiceRoomId !== undefined &&
-    voiceRoomId !== room.id &&
-    voice?.session?.target.tenantId === tenantId;
-  const targetRoomId = remote ? voiceRoomId : room.id;
-  const scope = useMemo(
-    () => ({ accountId, roomId: targetRoomId, tenantId }),
-    [accountId, targetRoomId, tenantId],
-  );
-  return (
-    <VoiceMaterialsProvider
-      scope={scope}
-      enabled={voiceEnabled && (remote || roomOffersVoiceMaterials(room))}
-      remote={remote}
-    >
-      {children}
-    </VoiceMaterialsProvider>
   );
 }
 
@@ -1114,57 +1135,6 @@ function roomProfileSearchParams(current: URLSearchParams, actorId?: string) {
   return next;
 }
 
-function RoomPanelSidebarFallback({
-  accountId,
-  onClose,
-  onReveal,
-}: {
-  accountId: string;
-  onClose: () => void;
-  onReveal: () => void;
-}) {
-  const t = useT();
-  useLayoutEffect(onReveal, [onReveal]);
-  return (
-    <aside
-      aria-busy="true"
-      aria-label={t(roomSurfaceMessages.loadingPanelSidebar)}
-      className="panel-sidebar relative h-full min-h-0 shrink-0 bg-app-sidebar"
-      data-open="true"
-      data-voice-area="sidebar"
-      style={
-        {
-          "--panel-sidebar-width": `${readPanelSidebarWidth(accountId)}px`,
-        } as CSSProperties
-      }
-    >
-      <div className="panel-sidebar-body flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden px-1 pb-1">
-        <div className="flex h-11 shrink-0 items-center gap-2 px-1">
-          <span className="text-xs text-app-muted">
-            {t(roomSurfaceMessages.sidebar)}
-          </span>
-          <Button
-            data-voice-close
-            aria-label={t(roomSurfaceMessages.hideSidebar)}
-            className="ml-auto !rounded-lg border-0 text-app-muted"
-            onClick={onClose}
-            size="compactIcon"
-            tone="ghost"
-          >
-            <Icon icon={SidebarRightIcon} size={16} />
-          </Button>
-        </div>
-        <div
-          className="flex min-h-0 flex-1 items-center justify-center rounded-xl bg-card/60 text-sm text-app-muted"
-          role="status"
-        >
-          {t(roomSurfaceMessages.loadingSidebar)}
-        </div>
-      </div>
-    </aside>
-  );
-}
-
 function RoomHeader({
   activePanelTabId,
   canCreateSideChat,
@@ -1175,13 +1145,19 @@ function RoomHeader({
   directAgent,
   directAgentAvailability,
   directAgentComputer,
+  helperCanArchive = false,
+  helperCanEdit = false,
+  helperPurpose,
   initialRoomSeq,
   pendingBootstrap,
   isChatView,
   members,
   onAppliedRoomSeq,
+  onArchiveHelper,
   onCreateSideChat,
+  onEditHelper,
   onMessageCreated,
+  onRestoreHelper,
   onTeamMdPublished,
   onJumpToPinnedMessage,
   onOpenAgent,
@@ -1209,13 +1185,19 @@ function RoomHeader({
   directAgent?: TeamHubTenantAgent;
   directAgentAvailability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
   directAgentComputer?: AgentComputerIdentity;
+  helperCanArchive?: boolean;
+  helperCanEdit?: boolean;
+  helperPurpose?: HelperPurpose;
   initialRoomSeq: number;
   pendingBootstrap?: Promise<{ initialRoomSeq: number }>;
   isChatView: boolean;
   members: TeamHubRoomMember[];
   onAppliedRoomSeq: (roomSeq: number) => void;
+  onArchiveHelper?: () => void;
   onCreateSideChat: () => void;
+  onEditHelper?: () => void;
   onMessageCreated: (message: TeamHubMessage) => void;
+  onRestoreHelper?: () => void;
   onTeamMdPublished: () => void;
   onJumpToPinnedMessage: (messageId: string) => void;
   onOpenAgent: (actorId: string) => void;
@@ -1282,8 +1264,19 @@ function RoomHeader({
           },
         ]
       : [];
-  const isArchived = Boolean(room.archived_at);
-  const canManageArchive = currentActorIsOwner && isArchivableRoom(room);
+  const isArchived = Boolean(room.archived_at || room.direct_peer_archived);
+  const canManageArchive =
+    currentActorIsOwner && isArchivableRoom(room) && !room.direct_peer_archived;
+  const helperMenuActions = buildRoomHeaderHelperActions({
+    canManageArchive,
+    helperCanArchive,
+    helperCanEdit,
+    isArchived,
+    onArchiveHelper,
+    onEditHelper,
+    onRestoreHelper,
+    t,
+  });
   const headerPeer =
     room.direct_peer?.kind === "agent" ? room.direct_peer : undefined;
   const headerRef = useRef<HTMLElement>(null);
@@ -1414,13 +1407,17 @@ function RoomHeader({
               directAgentAvailability={directAgentAvailability}
               directAgentComputer={directAgentComputer}
               headerPeer={headerPeer}
+              helperPurpose={helperPurpose}
               members={members}
+              onEditHelper={helperCanEdit ? onEditHelper : undefined}
               onOpenAgent={onOpenAgent}
               onOpenSettings={onOpenSettings}
               onTogglePanel={onTogglePanel}
               roomName={room.name}
             />
-            {isDirectRoom && room.direct_peer_active === false ? (
+            {isDirectRoom &&
+            room.direct_peer_active === false &&
+            !room.direct_peer_archived ? (
               <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
                 {t(roomSurfaceMessages.roomDeleted)}
               </span>
@@ -1570,7 +1567,9 @@ function RoomHeader({
                 ]
               : []),
             ...roomActions,
+            ...helperMenuActions.editActions,
             ...archivedSideChatsMenuAction,
+            ...helperMenuActions.lifecycleActions,
             ...(canManageArchive
               ? [
                   {

@@ -1,0 +1,252 @@
+import {
+  Archive02Icon,
+  ArchiveRestoreIcon,
+  ArrowRight01Icon,
+  Search01Icon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { roomChatPath } from "@/features/rooms/room-routes";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+
+import {
+  archivedHelpersQueryOptions,
+  fromWireHelperPurpose,
+} from "./helper-contract";
+import type { HelperProfileSummary } from "./helper-model";
+import {
+  HELPER_PURPOSE_META,
+  HelperPurposeIconTile,
+} from "./helper-purpose-badge";
+import { helperChatMsg as cm } from "./chat.messages";
+import { helperUiMsg as sm } from "./ui.messages";
+import { helpersMessages as m } from "./helpers.messages";
+
+export interface ArchivedHelperListEntry {
+  readonly actorId?: string;
+  readonly roomId: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly expectation?: string;
+  readonly purpose?: HelperProfileSummary["purpose"];
+  readonly archivedAt?: string;
+  readonly configurationRevision?: number;
+  readonly canRestore: boolean;
+}
+
+const EMPTY_ARCHIVED_AGENTS: readonly TeamHubTenantAgent[] = [];
+
+function ArchivedAgentsSync({
+  client,
+  onLoaded,
+  tenantId,
+}: {
+  readonly client: TeamHubClient;
+  readonly onLoaded: (agents: readonly TeamHubTenantAgent[]) => void;
+  readonly tenantId: string;
+}) {
+  const query = useQuery({
+    ...archivedHelpersQueryOptions(client, tenantId),
+    enabled: typeof client.api?.GET === "function",
+    retry: false,
+  });
+  const agents = query.data?.items ?? EMPTY_ARCHIVED_AGENTS;
+  useEffect(() => {
+    onLoaded(agents);
+  }, [agents, onLoaded]);
+  return null;
+}
+
+/**
+ * Raycast-styled Archived Helpers browser accessible in both Simple and Expert
+ * modes. Lists archived helpers as searchable, read-only records with Restore
+ * and Reuse-Experience actions.
+ */
+export function HelperArchivedDialog({
+  items,
+  onClose,
+  onRequestRestore,
+  onRequestReuse,
+  tenantId,
+}: {
+  readonly items: readonly ArchivedHelperListEntry[];
+  readonly onClose: () => void;
+  readonly onRequestRestore?: (entry: ArchivedHelperListEntry) => void;
+  readonly onRequestReuse?: (entry: ArchivedHelperListEntry) => void;
+  readonly tenantId: string;
+}) {
+  const t = useT();
+  const navigate = useNavigate();
+  const runtime = useOptionalTeamHubRuntime();
+  const [query, setQuery] = useState("");
+  const [serverArchivedAgents, setServerArchivedAgents] = useState<
+    readonly TeamHubTenantAgent[]
+  >(EMPTY_ARCHIVED_AGENTS);
+
+  const mergedItems = useMemo(() => {
+    const byKey = new Map<string, ArchivedHelperListEntry>();
+    for (const item of items) {
+      byKey.set(item.actorId ?? item.roomId, item);
+    }
+    for (const agent of serverArchivedAgents) {
+      if (!agent?.actor?.id) continue;
+      const existing = byKey.get(agent.actor.id);
+      byKey.set(agent.actor.id, {
+        actorId: agent.actor.id,
+        archivedAt: agent.archived_at ?? existing?.archivedAt,
+        canRestore: true,
+        configurationRevision: agent.configuration_revision,
+        description: agent.description ?? existing?.description,
+        expectation: agent.helper_rule ?? existing?.expectation,
+        name: agent.actor.display_name,
+        purpose:
+          fromWireHelperPurpose(agent.helper_purpose) ?? existing?.purpose,
+        roomId: agent.direct_room_id ?? existing?.roomId ?? "",
+      });
+    }
+    return [...byKey.values()];
+  }, [items, serverArchivedAgents]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLocaleLowerCase();
+    if (!q) return mergedItems;
+    return mergedItems.filter((item) =>
+      [item.name, item.description ?? "", item.expectation ?? ""].some(
+        (field) => field.toLocaleLowerCase().includes(q),
+      ),
+    );
+  }, [mergedItems, query]);
+
+  return (
+    <ModalDialog
+      closeOnBackdrop
+      onClose={onClose}
+      size="md"
+      title={t(sm.archivedHelpersTitle)}
+    >
+      <div
+        className="space-y-3.5 px-5 py-4"
+        data-testid="archived-helpers-dialog"
+      >
+        {runtime ? (
+          <ArchivedAgentsSync
+            client={runtime.client}
+            onLoaded={setServerArchivedAgents}
+            tenantId={tenantId}
+          />
+        ) : null}
+        <p className="text-xs leading-5 text-app-muted">
+          {t(cm.archivedHelpersHint)}
+        </p>
+
+        {mergedItems.length > 0 ? (
+          <label className="relative flex items-center">
+            <span className="pointer-events-none absolute left-3 text-app-muted">
+              <Icon icon={Search01Icon} size={14} />
+            </span>
+            <input
+              aria-label={t(m.searchHelpers)}
+              className="w-full rounded-xl border border-input bg-card py-2 pr-3 pl-9 text-sm text-foreground placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              maxLength={80}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={t(m.searchHelpersPlaceholder)}
+              type="search"
+              value={query}
+            />
+          </label>
+        ) : null}
+
+        {filtered.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-muted/30 px-4 py-8 text-center">
+            <Icon className="text-app-muted" icon={Archive02Icon} size={20} />
+            <p className="text-xs text-app-muted">
+              {mergedItems.length === 0
+                ? t(m.archivedHelpersEmpty)
+                : t(m.searchHelpersEmpty)}
+            </p>
+          </div>
+        ) : (
+          <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+            {filtered.map((item) => {
+              const purposeLabel = item.purpose
+                ? t(HELPER_PURPOSE_META[item.purpose].label)
+                : t(sm.archived);
+              return (
+                <li
+                  className="flex flex-wrap items-center gap-3 px-3.5 py-3 transition-colors hover:bg-app-hover/60"
+                  key={item.actorId ?? item.roomId}
+                >
+                  <HelperPurposeIconTile
+                    archived
+                    purpose={item.purpose}
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-foreground">
+                      {item.name}
+                    </p>
+                    <p className="mt-0.5 truncate text-xs text-app-muted">
+                      {item.expectation || item.description
+                        ? `${purposeLabel} · ${item.expectation || item.description}`
+                        : purposeLabel}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {onRequestReuse ? (
+                      <Button
+                        onClick={() => {
+                          onClose();
+                          onRequestReuse(item);
+                        }}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={SparklesIcon} size={13} />
+                        {t(m.reuseExperienceAction)}
+                      </Button>
+                    ) : null}
+                    {item.canRestore && onRequestRestore ? (
+                      <Button
+                        onClick={() => onRequestRestore(item)}
+                        size="compact"
+                        tone="secondary"
+                        type="button"
+                      >
+                        <Icon icon={ArchiveRestoreIcon} size={13} />
+                        {t(cm.restoreHelperAction)}
+                      </Button>
+                    ) : null}
+                    {item.roomId ? (
+                      <Button
+                        onClick={() => {
+                          onClose();
+                          void navigate(roomChatPath(tenantId, item.roomId));
+                        }}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        {t(m.archivedOpenAction)}
+                        <Icon icon={ArrowRight01Icon} size={13} />
+                      </Button>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </ModalDialog>
+  );
+}

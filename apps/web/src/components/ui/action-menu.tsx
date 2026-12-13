@@ -31,6 +31,8 @@ export interface ActionMenuItem {
   descriptionTone?: "danger";
   disabled?: boolean;
   icon?: ReactNode;
+  /** Optional stable, non-displayed React key when item labels can collide. */
+  id?: string;
   /** Stays open after selection, for an action that can fail and be retried. */
   keepOpen?: boolean;
   label: string;
@@ -420,7 +422,7 @@ export function ActionMenu({
                       hasIcons={hasIcons}
                       iconClassName={iconClassName}
                       item={item}
-                      key={item.label}
+                      key={item.id ?? item.label}
                       onHoverFocus={focusHoveredItem}
                       onOpenSubmenu={(focusFirstChild) => {
                         setActiveSubmenu(index);
@@ -752,7 +754,7 @@ function ActionSubmenu({
       style={position}
     >
       {items.map((child) => (
-        <div key={child.label}>
+        <div key={child.id ?? child.label}>
           {child.separatorBefore ? (
             <div
               className="-mx-1 my-1 border-t border-border"

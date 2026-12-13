@@ -687,3 +687,39 @@ export type TeamHubNeedsYouItemKind =
   components["schemas"]["NeedsYouInboxItemKind"];
 export type TeamHubNeedsYouSnoozeResponse =
   components["schemas"]["NeedsYouInboxSnoozeResponse"];
+export type TeamHubHelperPurpose = components["schemas"]["HelperPurpose"];
+export type TeamHubTenantAgentStatus =
+  components["schemas"]["TenantAgentStatus"];
+export type TeamHubHelperOverview = components["schemas"]["HelperOverview"];
+export type TeamHubHelperGoalSummary =
+  components["schemas"]["HelperGoalSummary"];
+export type TeamHubHelperPendingDecision =
+  components["schemas"]["HelperPendingDecision"];
+export type TeamHubHelperKnowledgeSource =
+  components["schemas"]["HelperKnowledgeSource"];
+export type TeamHubHelperKnowledgeSourceCreateRequest =
+  components["schemas"]["HelperKnowledgeSourceCreateRequest"];
+export type TeamHubAgentArchivePreview =
+  components["schemas"]["AgentArchivePreview"];
+export type TeamHubAgentArchiveRequest =
+  components["schemas"]["AgentArchiveRequest"];
+export type TeamHubAgentArchiveResponse =
+  components["schemas"]["AgentArchiveResponse"];
+export type TeamHubAgentRestoreResponse =
+  components["schemas"]["AgentRestoreResponse"];
+export type TeamHubHelperGoalCompleteResponse =
+  components["schemas"]["HelperGoalCompleteResponse"];
+export type TeamHubHelperHandoffPreview =
+  components["schemas"]["HelperHandoffPreview"];
+export type TeamHubHelperHandoffItemInput =
+  components["schemas"]["HelperHandoffItemInput"];
+export type TeamHubHelperHandoffCommitRequest =
+  components["schemas"]["HelperHandoffCommitRequest"];
+export type TeamHubHelperHandoffCommitResponse =
+  components["schemas"]["HelperHandoffCommitResponse"];
+export type TeamHubHelperIntakePlanResponse =
+  components["schemas"]["HelperIntakePlanResponse"];
+export type TeamHubHelperFromConversationRequest =
+  components["schemas"]["HelperFromConversationRequest"];
+export type TeamHubHelperFromConversationResponse =
+  components["schemas"]["HelperFromConversationResponse"];

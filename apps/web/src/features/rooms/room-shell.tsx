@@ -137,6 +137,10 @@ import {
   teamHubIdentityQueryOptions,
   tenantRoomsQueryOptions,
 } from "./room-queries";
+import {
+  RoomShellHelpersHost,
+  useRoomShellHelpers,
+} from "@/features/helpers/room-shell-helpers-host";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
 const VoiceModeMiniWindow = lazy(
@@ -294,7 +298,12 @@ function RoomShellReady({
   const resolveRoomReturnPath = useCallback(() => {
     const items = roomsQuery.data?.items ?? EMPTY_ROOMS;
     const nonArchivedRoomIds = items
-      .filter((room) => !room.archived_at && room.kind !== "thread")
+      .filter(
+        (room) =>
+          !room.archived_at &&
+          !room.direct_peer_archived &&
+          room.kind !== "thread",
+      )
       .map((room) => room.id);
     const inMemoryRoomId =
       lastRoomRef.current?.tenantId === tenantId
@@ -645,6 +654,8 @@ function RoomShellContent({
   const [webTopBarHost, setWebTopBarHost] = useState<HTMLElement | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
+  const shellHelpers = useRoomShellHelpers({ rooms, tenantId });
+  const { openCreateHelper } = shellHelpers;
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<"search" | "jump">("search");
   // What a spoken search asked for; the shortcut opens an empty search.
@@ -790,6 +801,15 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/about`);
           return;
         }
+        if (path === "/helpers/new") {
+          if (inert) return;
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setAccountMenuOpen(false);
+          setMobileNavigationOpen(false);
+          openCreateHelper();
+          return;
+        }
         if (path === "/evolution") {
           void navigate(`/t/${encodeURIComponent(tenantId)}/evolution`);
           return;
@@ -874,6 +894,7 @@ function RoomShellContent({
       inert,
       navigate,
       onOpenActionCenter,
+      openCreateHelper,
       queryClient,
       tenantId,
     ],
@@ -903,10 +924,21 @@ function RoomShellContent({
       setMobileNavigationOpen(false);
       setCreateRoomOpen(true);
     };
+    const handleNewHelperCommand = () => {
+      if (inert) return;
+      requestPocketNoteClose();
+      closeGlobalSearch();
+      setAccountMenuOpen(false);
+      setMobileNavigationOpen(false);
+      openCreateHelper();
+    };
     window.addEventListener("linger:new-room", handleNewRoomCommand);
-    return () =>
+    window.addEventListener("linger:new-helper", handleNewHelperCommand);
+    return () => {
       window.removeEventListener("linger:new-room", handleNewRoomCommand);
-  }, [closeGlobalSearch, inert]);
+      window.removeEventListener("linger:new-helper", handleNewHelperCommand);
+    };
+  }, [closeGlobalSearch, inert, openCreateHelper]);
   useEffect(() => {
     if (inert) return;
     function onAltRoomSwitch(event: KeyboardEvent) {
@@ -1247,6 +1279,11 @@ function RoomShellContent({
                 />
               </Suspense>
             ) : null}
+            <RoomShellHelpersHost
+              accountId={safeIdentity.account.id}
+              controller={shellHelpers}
+              tenantId={tenantId}
+            />
             {searchOpen ? (
               <Suspense fallback={null}>
                 <GlobalSearchDialog
@@ -1277,11 +1314,15 @@ function RoomShellContent({
           onOpenActionCenter(needsYouCount ? "needs-you" : undefined),
         openSettings: () => void navigate(`/t/${tenantId}/settings/general`),
         createRoom: () => setCreateRoomOpen(true),
+        createHelper: shellHelpers.openCreateHelper,
+        openArchivedHelpers: shellHelpers.openArchivedHelpers,
+        archivedHelpersCount: shellHelpers.archivedHelpersCount,
         busy:
           inert ||
           actionCenterOpen ||
           needsYouCount > 0 ||
           createRoomOpen ||
+          shellHelpers.busy ||
           searchOpen ||
           accountMenuOpen ||
           rightPanelOpen,

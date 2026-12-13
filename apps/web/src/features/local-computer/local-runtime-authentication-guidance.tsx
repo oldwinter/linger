@@ -50,3 +50,15 @@ export function LocalRuntimeAuthenticationGuidance({
     </>
   );
 }
+
+export function LocalRuntimeAuthSection(props: {
+  runtimeType: TeamHubLocalRuntimeType;
+  computerName: string;
+  computer?: SignInComputer;
+}) {
+  return (
+    <div className="text-xs text-app-muted" role="status">
+      <LocalRuntimeAuthenticationGuidance {...props} />
+    </div>
+  );
+}

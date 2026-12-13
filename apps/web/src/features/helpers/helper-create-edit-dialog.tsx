@@ -1,0 +1,922 @@
+import {
+  AlertCircleIcon,
+  ArrowRight01Icon,
+  SparklesIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type FormEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useNavigate } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { showToast } from "@/components/ui/toast-store";
+import {
+  LocalComputerPlacementSection,
+  useLocalComputerPlacement,
+} from "@/features/local-computer/local-computer-placement-section";
+import { writeRoomComposerDraft } from "@/features/rooms/room-drafts";
+import {
+  tenantAgentsQueryOptions,
+  tenantRoomsQueryOptions,
+} from "@/features/rooms/room-queries";
+import { roomChatPath } from "@/features/rooms/room-routes";
+import { TeamHubError } from "@/features/teamhub/teamhub-client";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import {
+  buildHelperDirectory,
+  commitReuseExperienceHandoff,
+  createHelperWithPlacement,
+  helperOverviewQueryOptions,
+  previewHelperHandoff,
+  updateHelperProfile,
+} from "./helper-contract";
+import {
+  buildReuseExperienceDraft,
+  computePurposeChangeImpact,
+  describeDistinctHelperOptions,
+  findSimilarHelpers,
+  HELPER_PURPOSES,
+  recommendHelperPurpose,
+  type DistinctHelperOption,
+  type HelperProfileSummary,
+  type HelperPurpose,
+} from "./helper-model";
+import {
+  HELPER_PURPOSE_META,
+  HelperPurposeIconTile,
+} from "./helper-purpose-badge";
+import { HELPER_INPUT_CLASS, HELPER_TEXTAREA_CLASS } from "./helper-ui-styles";
+import { helpersMessages as m } from "./helpers.messages";
+import { helperUiMsg as sm } from "./ui.messages";
+
+const PURPOSE_DIALOG_COPY = {
+  goal: {
+    description: m.purposeGoalDesc,
+    followUpLabel: m.followUpGoalLabel,
+    followUpPlaceholder: m.followUpGoalPlaceholder,
+  },
+  ongoing: {
+    description: m.purposeOngoingDesc,
+    followUpLabel: m.followUpOngoingLabel,
+    followUpPlaceholder: m.followUpOngoingPlaceholder,
+  },
+  reference: {
+    description: m.purposeReferenceDesc,
+    followUpLabel: m.followUpReferenceLabel,
+    followUpPlaceholder: m.followUpReferencePlaceholder,
+  },
+} as const;
+
+export interface HelperEditTarget {
+  readonly actorId: string;
+  readonly name: string;
+  readonly description: string;
+  readonly purpose?: HelperPurpose;
+  readonly expectation?: string;
+  readonly instructions: string;
+  readonly configurationRevision: number;
+  readonly isWorking?: boolean;
+  readonly enabledRoutines?: readonly TeamHubRoutine[];
+}
+
+export interface HelperReuseSource {
+  readonly actorId: string;
+  readonly name: string;
+  readonly experienceCandidates: readonly string[];
+}
+
+export function HelperCreateEditDialog({
+  accountId,
+  editTarget,
+  existingHelpers = [],
+  mode,
+  onClose,
+  onOpenAdvancedTemplates,
+  onSaved,
+  reuseSource,
+  tenantId,
+}: {
+  readonly accountId?: string;
+  readonly editTarget?: HelperEditTarget;
+  readonly existingHelpers?: readonly HelperProfileSummary[];
+  readonly mode: "create" | "edit" | "reuse";
+  readonly onClose: () => void;
+  readonly onOpenAdvancedTemplates?: () => void;
+  readonly onSaved?: (result: { actorId: string; roomId?: string }) => void;
+  readonly reuseSource?: HelperReuseSource;
+  readonly tenantId: string;
+}) {
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const t = useT();
+  const formId = useId();
+  const intentInputRef = useRef<HTMLTextAreaElement>(null);
+
+  const isEdit = mode === "edit" && Boolean(editTarget);
+  const isReuse = mode === "reuse" && Boolean(reuseSource);
+  const needsPlacement = !isEdit;
+
+  const [intent, setIntent] = useState(() =>
+    isEdit ? (editTarget?.description ?? "") : "",
+  );
+  const [purpose, setPurpose] = useState<HelperPurpose>(() =>
+    isEdit ? (editTarget?.purpose ?? "goal") : "goal",
+  );
+  const [manualPurpose, setManualPurpose] = useState<boolean>(
+    isEdit || isReuse,
+  );
+  const [name, setName] = useState(() =>
+    isEdit ? (editTarget?.name ?? "") : "",
+  );
+  const [nameManuallyEdited, setNameManuallyEdited] = useState<boolean>(isEdit);
+  const [expectationsByPurpose, setExpectationsByPurpose] = useState<
+    Record<HelperPurpose, string>
+  >(() => ({
+    goal:
+      isEdit && (editTarget?.purpose ?? "goal") === "goal"
+        ? (editTarget?.expectation ?? "")
+        : "",
+    ongoing:
+      isEdit && editTarget?.purpose === "ongoing"
+        ? (editTarget?.expectation ?? "")
+        : "",
+    reference:
+      isEdit && editTarget?.purpose === "reference"
+        ? (editTarget?.expectation ?? "")
+        : "",
+  }));
+
+  // Hydrate authoritative routines in edit mode if the caller did not pass them
+  // (e.g., opened from the sidebar before entering the helper's room).
+  const editOverviewQuery = useQuery({
+    ...helperOverviewQueryOptions(client, tenantId, editTarget?.actorId ?? ""),
+    enabled:
+      isEdit &&
+      Boolean(editTarget?.actorId) &&
+      editTarget?.enabledRoutines === undefined &&
+      typeof client.api?.GET === "function",
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const resolvedEnabledRoutines = useMemo(() => {
+    const source =
+      editTarget?.enabledRoutines ?? editOverviewQuery.data?.routines ?? [];
+    return source.filter((item) => item.enabled);
+  }, [editOverviewQuery.data?.routines, editTarget?.enabledRoutines]);
+
+  const reusePreviewQuery = useQuery({
+    queryKey: [
+      "teamhub",
+      tenantId,
+      "agent",
+      reuseSource?.actorId ?? "",
+      "handoff-preview-new",
+    ],
+    queryFn: () =>
+      previewHelperHandoff(client, {
+        mode: "to_new_helper",
+        sourceAgentActorId: reuseSource!.actorId,
+        tenantId,
+      }),
+    enabled:
+      isReuse &&
+      Boolean(reuseSource?.actorId) &&
+      typeof client.api?.POST === "function",
+    retry: false,
+    staleTime: 30_000,
+  });
+
+  // Reuse mode: explicit user-selected experience entries (none carried silently)
+  const reuseCandidates = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const raw of reuseSource?.experienceCandidates ?? []) {
+      const trimmed = raw.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        list.push(trimmed);
+      }
+    }
+    for (const candidate of reusePreviewQuery.data?.candidate_items ?? []) {
+      const label = candidate.content.trim()
+        ? `${candidate.title.trim()}: ${candidate.content.trim()}`
+        : candidate.title.trim();
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        list.push(label);
+      }
+    }
+    return list;
+  }, [reusePreviewQuery.data?.candidate_items, reuseSource]);
+
+  const [selectedExperiences, setSelectedExperiences] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [customExperience, setCustomExperience] = useState("");
+
+  // Purpose change confirmation step for Edit mode; defaults to pausing reminders
+  // whenever leaving Ongoing help so nothing keeps firing unexpectedly.
+  const [confirmConversion, setConfirmConversion] = useState(false);
+  const [pauseRemindersOnConvert, setPauseRemindersOnConvert] = useState(true);
+
+  const placementState = useLocalComputerPlacement({
+    client,
+    enabled: needsPlacement,
+    tenantId,
+  });
+
+  useEffect(() => {
+    if (!isEdit) {
+      intentInputRef.current?.focus();
+    }
+  }, [isEdit]);
+
+  const shouldFetchDirectory =
+    mode === "create" &&
+    existingHelpers.length === 0 &&
+    typeof client.api?.GET === "function";
+  const directoryAgentsQuery = useQuery({
+    ...tenantAgentsQueryOptions(client, tenantId),
+    enabled: shouldFetchDirectory,
+    retry: false,
+  });
+  const directoryRoomsQuery = useQuery({
+    ...tenantRoomsQueryOptions(client, tenantId),
+    enabled: shouldFetchDirectory,
+    retry: false,
+  });
+  const resolvedExistingHelpers = useMemo(() => {
+    if (existingHelpers.length > 0) return existingHelpers;
+    return buildHelperDirectory({
+      agents: directoryAgentsQuery.data?.items ?? [],
+      rooms: directoryRoomsQuery.data?.items ?? [],
+    });
+  }, [
+    directoryAgentsQuery.data?.items,
+    directoryRoomsQuery.data?.items,
+    existingHelpers,
+  ]);
+
+  const existingHelperOptionById = useMemo(
+    () =>
+      new Map(
+        describeDistinctHelperOptions(resolvedExistingHelpers, (p) =>
+          t(HELPER_PURPOSE_META[p].label),
+        ).map((item) => [item.helper.actorId, item]),
+      ),
+    [resolvedExistingHelpers, t],
+  );
+  const similarHelpers = useMemo(
+    () =>
+      mode === "create"
+        ? findSimilarHelpers(intent, resolvedExistingHelpers, 2)
+        : [],
+    [intent, mode, resolvedExistingHelpers],
+  );
+  const hasAmbiguousSimilarHelper = similarHelpers.some(
+    ({ helper }) => existingHelperOptionById.get(helper.actorId)?.ambiguous,
+  );
+
+  const leavingOngoing = Boolean(
+    isEdit &&
+    editTarget &&
+    editTarget.purpose === "ongoing" &&
+    purpose !== "ongoing",
+  );
+
+  const conversionImpact = useMemo(() => {
+    if (!isEdit || !editTarget) return null;
+    if (editTarget.purpose === purpose) return null;
+    return computePurposeChangeImpact({
+      currentPurpose: editTarget.purpose,
+      enabledRoutinesCount: resolvedEnabledRoutines.length,
+      isWorking: Boolean(editTarget.isWorking),
+      nextPurpose: purpose,
+    });
+  }, [editTarget, isEdit, purpose, resolvedEnabledRoutines.length]);
+
+  const currentExpectation = expectationsByPurpose[purpose] ?? "";
+  const cadenceChangedWithRoutines = Boolean(
+    isEdit &&
+    editTarget &&
+    editTarget.purpose === "ongoing" &&
+    purpose === "ongoing" &&
+    (editTarget.expectation ?? "").trim() !== currentExpectation.trim() &&
+    resolvedEnabledRoutines.length > 0,
+  );
+
+  const confirmedReuseExperiences = useMemo(() => {
+    const entries = [...selectedExperiences];
+    if (customExperience.trim()) {
+      entries.push(customExperience.trim());
+    }
+    return entries;
+  }, [customExperience, selectedExperiences]);
+
+  const mutation = useMutation({
+    mutationFn: async () => {
+      if (isEdit && editTarget) {
+        // Leaving Ongoing help defaults to pausing reminders (`true`) unless the
+        // user explicitly unchecks it while switching to a non-reference purpose.
+        const shouldPauseOnPurposeChange = leavingOngoing
+          ? purpose === "reference"
+            ? true
+            : pauseRemindersOnConvert
+          : undefined;
+        await updateHelperProfile(client, queryClient, {
+          agentId: editTarget.actorId,
+          description: intent.trim(),
+          existingInstructions: editTarget.instructions,
+          expectation: currentExpectation.trim(),
+          expectedConfigurationRevision: editTarget.configurationRevision,
+          name: name.trim(),
+          pauseEnabledRoutines: cadenceChangedWithRoutines
+            ? resolvedEnabledRoutines
+            : undefined,
+          pauseRoutinesOnPurposeChange: shouldPauseOnPurposeChange,
+          purpose,
+          tenantId,
+        });
+        return { actorId: editTarget.actorId, roomId: undefined };
+      }
+
+      const placementInput = placementState.resolvedPlacement;
+      if (!placementInput) {
+        throw new Error(t(m.deviceSetupNeeded));
+      }
+
+      if (isReuse && reuseSource) {
+        const reuseDraft = buildReuseExperienceDraft({
+          completionCriteria: currentExpectation,
+          goalPrompt: intent,
+          selectedExperiences: confirmedReuseExperiences,
+          sourceHelperActorId: reuseSource.actorId,
+          sourceHelperName: reuseSource.name,
+        });
+        const committed = await commitReuseExperienceHandoff(
+          client,
+          queryClient,
+          {
+            description: intent.trim(),
+            expectation: currentExpectation.trim(),
+            name: name.trim(),
+            placement: placementInput,
+            purpose,
+            selectedItems: reuseDraft.confirmedExperiences.map((line) => ({
+              content: line,
+              source_kind: "custom" as const,
+              title: line.slice(0, 80),
+            })),
+            sourceAgentActorId: reuseSource.actorId,
+            tenantId,
+          },
+        );
+        return { actorId: committed.actorId, roomId: committed.roomId };
+      }
+
+      return await createHelperWithPlacement(client, queryClient, {
+        description: intent.trim(),
+        expectation: currentExpectation.trim(),
+        name: name.trim(),
+        placement: placementInput,
+        purpose,
+        tenantId,
+      });
+    },
+    onSuccess: async (result) => {
+      onSaved?.(result);
+      onClose();
+      if (result.roomId) {
+        await navigate(roomChatPath(tenantId, result.roomId), {
+          state: { focusComposer: true },
+        });
+      }
+    },
+  });
+
+  function handleIntentChange(nextValue: string) {
+    setIntent(nextValue);
+    if (mode === "create") {
+      const rec = recommendHelperPurpose(nextValue);
+      if (!manualPurpose) {
+        setPurpose(rec.purpose);
+      }
+      if (!nameManuallyEdited) {
+        setName(rec.suggestedName);
+      }
+    }
+  }
+
+  function handleUseExistingHelper(
+    helper: HelperProfileSummary,
+    option?: DistinctHelperOption,
+  ) {
+    if (!helper.roomId) return;
+    const trimmed = intent.trim();
+    if (trimmed && accountId && !option?.ambiguous) {
+      writeRoomComposerDraft(
+        { accountId, roomId: helper.roomId, tenantId },
+        {
+          body: trimmed,
+          documentContexts: [],
+          documentReferences: [],
+          mentions: [],
+          skillReferences: [],
+        },
+      );
+    }
+    onClose();
+    if (!option?.ambiguous) {
+      showToast({
+        message: t(m.reusedHelperToast, {
+          name: option?.label ?? helper.name,
+        }),
+        tone: "neutral",
+      });
+    }
+    void navigate(roomChatPath(tenantId, helper.roomId), {
+      state: { focusComposer: !option?.ambiguous },
+    });
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSubmit || mutation.isPending) return;
+    if (isEdit && editTarget?.isWorking) return;
+    if (
+      isEdit &&
+      (conversionImpact || cadenceChangedWithRoutines) &&
+      !confirmConversion
+    ) {
+      setPauseRemindersOnConvert(true);
+      setConfirmConversion(true);
+      return;
+    }
+    mutation.mutate();
+  }
+
+  const canSubmit =
+    name.trim().length > 0 &&
+    intent.trim().length > 0 &&
+    placementState.placementReady &&
+    !(isEdit && editTarget?.isWorking) &&
+    (!isReuse || confirmedReuseExperiences.length > 0);
+
+  const errorMessage = mutation.error
+    ? mutation.error instanceof TeamHubError && mutation.error.message
+      ? mutation.error.message
+      : t(isEdit ? m.saveFailed : m.createFailed)
+    : null;
+
+  const title = isEdit
+    ? t(m.editHelperTitle)
+    : isReuse
+      ? t(m.reuseHelperTitle)
+      : t(sm.createHelperTitle);
+
+  // Purpose / schedule conversion confirmation step inside Edit mode
+  if (
+    confirmConversion &&
+    isEdit &&
+    editTarget &&
+    (conversionImpact || cadenceChangedWithRoutines)
+  ) {
+    const fromLabel = editTarget.purpose
+      ? t(HELPER_PURPOSE_META[editTarget.purpose].label)
+      : t(sm.purposeUnclassified);
+    const toLabel = t(HELPER_PURPOSE_META[purpose].label);
+    const showPauseToggle =
+      leavingOngoing &&
+      resolvedEnabledRoutines.length > 0 &&
+      purpose !== "reference";
+    const willPauseReminders = Boolean(
+      conversionImpact?.willPauseRoutines ||
+      cadenceChangedWithRoutines ||
+      (leavingOngoing && pauseRemindersOnConvert),
+    );
+    return (
+      <ModalDialog
+        onClose={() => {
+          if (!mutation.isPending) setConfirmConversion(false);
+        }}
+        size="sm"
+        title={t(m.convertPurposeTitle)}
+        footer={
+          <>
+            <Button
+              disabled={mutation.isPending}
+              onClick={() => setConfirmConversion(false)}
+              tone="ghost"
+              type="button"
+            >
+              {t(commonMessages.cancel)}
+            </Button>
+            <Button
+              loading={mutation.isPending}
+              onClick={() => mutation.mutate()}
+              tone="primary"
+              type="button"
+            >
+              {t(m.convertPurposeConfirm)}
+            </Button>
+          </>
+        }
+      >
+        <div
+          className="space-y-3 px-5 py-4 text-sm text-app-body"
+          data-testid="helper-convert-confirm-dialog"
+        >
+          <p>
+            {t(m.convertPurposeBody, {
+              from: fromLabel,
+              name: editTarget.name,
+              to: toLabel,
+            })}
+          </p>
+          <div className="space-y-2 rounded-xl border border-border bg-muted/45 px-3.5 py-3 text-xs leading-5 text-app-muted">
+            <p>{t(m.convertPurposeNoteKeep)}</p>
+            {showPauseToggle ? (
+              <label
+                className="flex cursor-pointer items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-foreground"
+                htmlFor={`${formId}-pause-reminders`}
+              >
+                <input
+                  checked={pauseRemindersOnConvert}
+                  className="mt-0.5 size-4 shrink-0 accent-primary"
+                  data-testid="helper-convert-pause-reminders-checkbox"
+                  id={`${formId}-pause-reminders`}
+                  onChange={(event) =>
+                    setPauseRemindersOnConvert(event.target.checked)
+                  }
+                  type="checkbox"
+                />
+                <span className="min-w-0 flex-1 font-medium">
+                  {t(m.convertPurposePauseToggleLabel, {
+                    count: resolvedEnabledRoutines.length,
+                  })}
+                  <span className="mt-0.5 block text-2xs font-normal text-app-muted">
+                    {t(m.convertPurposePauseDefaultHint)}
+                  </span>
+                </span>
+              </label>
+            ) : null}
+            {willPauseReminders ? (
+              <p className="font-medium text-(--app-status-warning-text)">
+                {t(m.convertPurposeNotePauseReminders)}
+              </p>
+            ) : null}
+          </div>
+          {errorMessage ? (
+            <p className="text-xs text-app-danger" role="alert">
+              {errorMessage}
+            </p>
+          ) : null}
+        </div>
+      </ModalDialog>
+    );
+  }
+
+  const purposeMeta = PURPOSE_DIALOG_COPY[purpose];
+
+  return (
+    <ModalDialog
+      onClose={() => {
+        if (!mutation.isPending) onClose();
+      }}
+      size="md"
+      title={title}
+      footer={
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          {mode === "create" && onOpenAdvancedTemplates ? (
+            <button
+              className="text-xs text-app-muted transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => {
+                onClose();
+                onOpenAdvancedTemplates();
+              }}
+              type="button"
+            >
+              {t(m.advancedTemplatesLink)}
+            </button>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center gap-2">
+            <Button
+              disabled={mutation.isPending}
+              onClick={onClose}
+              tone="ghost"
+              type="button"
+            >
+              {t(commonMessages.cancel)}
+            </Button>
+            <Button
+              disabled={!canSubmit}
+              form={formId}
+              loading={mutation.isPending}
+              tone="primary"
+              type="submit"
+            >
+              {mutation.isPending
+                ? t(isEdit ? m.savingHelper : m.creatingHelper)
+                : t(
+                    isEdit
+                      ? m.saveChangesSubmit
+                      : isReuse
+                        ? m.reuseCreateSubmit
+                        : m.createHelperSubmit,
+                  )}
+            </Button>
+          </div>
+        </div>
+      }
+    >
+      <form
+        className="space-y-4 px-5 py-4"
+        data-testid="helper-create-edit-form"
+        id={formId}
+        onSubmit={handleSubmit}
+      >
+        {isEdit && editTarget?.isWorking ? (
+          <div
+            className="flex items-start gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3.5 py-2.5 text-xs text-(--app-status-warning-text)"
+            role="status"
+          >
+            <Icon
+              className="mt-0.5 shrink-0"
+              icon={AlertCircleIcon}
+              size={14}
+            />
+            <span>{t(m.editBlockedRunning)}</span>
+          </div>
+        ) : null}
+
+        {isReuse && reuseSource ? (
+          <section
+            aria-label={t(m.reuseCarryBannerTitle)}
+            className="space-y-2.5 rounded-xl border border-border bg-muted/40 px-3.5 py-3"
+          >
+            <div className="flex items-start gap-2">
+              <Icon
+                className="mt-0.5 shrink-0 text-app-muted"
+                icon={SparklesIcon}
+                size={15}
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium text-app-ink">
+                  {t(m.reuseCarryBannerTitle)}
+                </p>
+                <p className="mt-0.5 text-xs text-app-muted">
+                  {t(m.reuseCarryBannerHint)}
+                </p>
+              </div>
+            </div>
+            {reuseCandidates.length > 0 ? (
+              <div className="space-y-1.5 pt-1">
+                <p className="text-2xs font-medium text-app-muted">
+                  {t(m.reuseSelectHeading)}
+                </p>
+                {reuseCandidates.map((entry) => {
+                  const checked = selectedExperiences.has(entry);
+                  return (
+                    <label
+                      className="flex cursor-pointer items-start gap-2 rounded-lg border border-border/70 bg-card px-2.5 py-2 text-xs text-app-body transition-colors hover:bg-app-hover"
+                      key={entry}
+                    >
+                      <input
+                        checked={checked}
+                        className="mt-0.5 size-4 shrink-0 accent-primary"
+                        onChange={(event) => {
+                          setSelectedExperiences((current) => {
+                            const next = new Set(current);
+                            if (event.target.checked) next.add(entry);
+                            else next.delete(entry);
+                            return next;
+                          });
+                        }}
+                        type="checkbox"
+                      />
+                      <span className="min-w-0 flex-1 leading-5">{entry}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <label className="block space-y-1 pt-1">
+                <span className="block text-xs font-medium text-app-ink">
+                  {t(m.reuseCustomEntryLabel)}
+                </span>
+                <input
+                  className={HELPER_INPUT_CLASS}
+                  maxLength={200}
+                  onChange={(event) => setCustomExperience(event.target.value)}
+                  placeholder={t(m.reuseCustomEntryPlaceholder)}
+                  type="text"
+                  value={customExperience}
+                />
+              </label>
+            )}
+          </section>
+        ) : null}
+
+        <label className="block space-y-1.5">
+          <span className="block text-xs font-medium text-app-ink">
+            {t(m.intentLabel)}
+          </span>
+          <textarea
+            className={HELPER_TEXTAREA_CLASS}
+            maxLength={240}
+            onChange={(event) => handleIntentChange(event.target.value)}
+            placeholder={t(m.intentPlaceholder)}
+            ref={intentInputRef}
+            rows={2}
+            value={intent}
+          />
+        </label>
+
+        <section className="space-y-2" aria-label={t(m.howToHelpHeading)}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-app-ink">
+              {t(m.howToHelpHeading)}
+            </span>
+            <span className="text-2xs text-app-muted">
+              {manualPurpose
+                ? t(m.manuallyChosenBadge)
+                : intent.trim() && mode === "create"
+                  ? t(m.recommendedBadge)
+                  : t(m.changeableHint)}
+            </span>
+          </div>
+          <div
+            className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            role="group"
+            aria-label={t(m.howToHelpHeading)}
+          >
+            {HELPER_PURPOSES.map((candidate) => {
+              const meta = HELPER_PURPOSE_META[candidate];
+              const selected = candidate === purpose;
+              return (
+                <button
+                  aria-pressed={selected}
+                  className={cn(
+                    "relative flex flex-row items-center gap-2 rounded-xl border px-3 py-2.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:flex-col sm:items-start",
+                    selected
+                      ? "border-foreground/30 bg-accent shadow-xs"
+                      : "border-border bg-card hover:border-border-hover hover:bg-app-hover",
+                  )}
+                  data-helper-purpose={candidate}
+                  key={candidate}
+                  onClick={() => {
+                    setPurpose(candidate);
+                    setManualPurpose(true);
+                  }}
+                  type="button"
+                >
+                  <HelperPurposeIconTile purpose={candidate} size="sm" />
+                  <span className="min-w-0 flex-1 text-xs font-medium text-foreground">
+                    {t(meta.label)}
+                  </span>
+                  {selected ? (
+                    <span
+                      aria-hidden="true"
+                      className="top-2 right-2 text-foreground sm:absolute"
+                    >
+                      <Icon icon={Tick02Icon} size={13} />
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-xs leading-5 text-app-muted">
+            {t(purposeMeta.description)}
+          </p>
+        </section>
+
+        <label className="block space-y-1.5">
+          <span className="block text-xs font-medium text-app-ink">
+            {t(purposeMeta.followUpLabel)}
+          </span>
+          <input
+            className={HELPER_INPUT_CLASS}
+            maxLength={140}
+            onChange={(event) =>
+              setExpectationsByPurpose((current) => ({
+                ...current,
+                [purpose]: event.target.value,
+              }))
+            }
+            placeholder={t(purposeMeta.followUpPlaceholder)}
+            type="text"
+            value={currentExpectation}
+          />
+        </label>
+
+        <label className="block space-y-1.5">
+          <span className="block text-xs font-medium text-app-ink">
+            {t(m.nicknameLabel)}
+          </span>
+          <input
+            className={HELPER_INPUT_CLASS}
+            maxLength={40}
+            onChange={(event) => {
+              setName(event.target.value);
+              setNameManuallyEdited(true);
+            }}
+            placeholder={t(m.nicknamePlaceholder)}
+            type="text"
+            value={name}
+          />
+        </label>
+
+        {similarHelpers.length > 0 ? (
+          <div
+            className="space-y-1.5"
+            data-testid="similar-helpers-suggestions"
+          >
+            {hasAmbiguousSimilarHelper ? (
+              <div
+                className="flex items-start gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs leading-5 text-(--app-status-warning-text)"
+                data-testid="reuse-ambiguous-helper-warning"
+                role="alert"
+              >
+                <Icon
+                  className="mt-0.5 shrink-0"
+                  icon={AlertCircleIcon}
+                  size={14}
+                />
+                <span>{t(m.ambiguousReuseWarning)}</span>
+              </div>
+            ) : null}
+            {similarHelpers.map(({ helper }) => {
+              const option = existingHelperOptionById.get(helper.actorId);
+              return (
+                <button
+                  className="flex w-full items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  key={helper.actorId}
+                  onClick={() => handleUseExistingHelper(helper, option)}
+                  type="button"
+                >
+                  <HelperPurposeIconTile purpose={helper.purpose} size="sm" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block break-words text-xs font-medium text-foreground">
+                      {t(m.similarHelperHeading, {
+                        name: option?.label ?? helper.name,
+                      })}
+                    </span>
+                    <span className="block break-words text-2xs text-app-muted">
+                      {option?.ambiguous
+                        ? t(m.ambiguousReuseHint)
+                        : t(m.similarHelperHint)}
+                    </span>
+                  </span>
+                  <Icon
+                    className="shrink-0 text-app-muted"
+                    icon={ArrowRight01Icon}
+                    size={14}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {needsPlacement ? (
+          <LocalComputerPlacementSection
+            hideLabel={t(m.deviceSummaryHide)}
+            onNavigateAway={onClose}
+            setupNeededLabel={t(m.deviceSetupNeeded)}
+            showLabel={t(m.deviceSummaryConfigure)}
+            state={placementState}
+            summaryLabel={(computer, model) =>
+              t(m.deviceSummaryLabel, { computer, model })
+            }
+            tenantId={tenantId}
+          />
+        ) : null}
+
+        {errorMessage ? (
+          <p className="text-xs text-app-danger" role="alert">
+            {errorMessage}
+          </p>
+        ) : null}
+      </form>
+    </ModalDialog>
+  );
+}

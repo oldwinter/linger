@@ -1,0 +1,277 @@
+import {
+  Archive02Icon,
+  ArchiveRestoreIcon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
+import { useQueryClient } from "@tanstack/react-query";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
+
+import type { ActionMenuItem } from "@/components/ui/action-menu";
+import { Icon } from "@/components/ui/icon";
+import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
+import type {
+  TeamHubRoom,
+  TeamHubRoomListItem,
+  TeamHubRoomPage,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
+import type { Translate } from "@/i18n/language";
+
+import { helperChatMsg } from "./chat.messages";
+import type { HelperSnippetDraft } from "./helper-selection-control";
+import { buildHelperDirectory, resolveHelperProfile } from "./profile";
+import { helperUiMsg } from "./ui.messages";
+
+const LazyHelperRoomWorkspace = lazy(async () => ({
+  default: (await import("./helper-room-workspace")).HelperRoomWorkspace,
+}));
+const LazyHelperSaveSnippetDialog = lazy(async () => ({
+  default: (await import("./helper-snippet-saver")).HelperSaveSnippetDialog,
+}));
+
+const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
+
+/**
+ * Room-level state coordinator for Direct Helper workspaces, archive/restore
+ * triggers, and conversation snippet saving (kept outside `room-surface.tsx`).
+ */
+export function useRoomHelperSurface({
+  currentActorId,
+  directAgent,
+  isMainDirectRoom,
+  room,
+  tenantAgentItems,
+  tenantId,
+}: {
+  readonly currentActorId?: string;
+  readonly directAgent?: TeamHubTenantAgent;
+  readonly isMainDirectRoom: boolean;
+  readonly room: TeamHubRoom;
+  readonly tenantAgentItems: readonly TeamHubTenantAgent[];
+  readonly tenantId: string;
+}) {
+  const queryClient = useQueryClient();
+  const [helperEditOpen, setHelperEditOpen] = useState(false);
+  const [helperArchiveOpen, setHelperArchiveOpen] = useState(false);
+  const [helperRestoreOpen, setHelperRestoreOpen] = useState(false);
+  const [snippetDraft, setSnippetDraft] = useState<HelperSnippetDraft | null>(
+    null,
+  );
+
+  const cachedRooms =
+    queryClient.getQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId))
+      ?.items ?? EMPTY_ROOMS;
+
+  const directHelperProfile = useMemo(
+    () =>
+      isMainDirectRoom && directAgent && directAgent.agent_type !== "anotherme"
+        ? resolveHelperProfile({
+            agent: directAgent,
+            currentActorId,
+            directRoom: {
+              ...room,
+              latest_room_seq: 0,
+              read_through_room_seq: 0,
+              unread_mention_count: 0,
+              unread_message_count: 0,
+            },
+          })
+        : undefined,
+    [currentActorId, directAgent, isMainDirectRoom, room],
+  );
+
+  const helperDirectory = useMemo(
+    () =>
+      snippetDraft
+        ? buildHelperDirectory({
+            agents: tenantAgentItems,
+            currentActorId,
+            rooms: cachedRooms,
+          })
+        : [],
+    [cachedRooms, currentActorId, snippetDraft, tenantAgentItems],
+  );
+
+  const isHelperArchived = Boolean(
+    isMainDirectRoom &&
+    room.direct_peer_archived &&
+    room.direct_peer?.kind === "agent",
+  );
+  const directHelperActorId =
+    directAgent?.agent_type !== "anotherme"
+      ? (directAgent?.actor.id ??
+        (isHelperArchived ? room.direct_peer?.id : undefined))
+      : undefined;
+  const mountHelperWorkspace = Boolean(
+    isMainDirectRoom &&
+    directHelperActorId &&
+    (isHelperArchived ||
+      directHelperProfile?.purpose ||
+      directHelperProfile?.archived ||
+      helperEditOpen ||
+      helperArchiveOpen ||
+      helperRestoreOpen),
+  );
+  const handleSaveHelperSnippet = useCallback((draft: HelperSnippetDraft) => {
+    setSnippetDraft(draft);
+  }, []);
+
+  return {
+    cachedRooms,
+    directHelperActorId,
+    directHelperProfile,
+    handleSaveHelperSnippet,
+    helperArchiveOpen,
+    helperDirectory,
+    helperEditOpen,
+    helperRestoreOpen,
+    isHelperArchived,
+    mountHelperWorkspace,
+    setHelperArchiveOpen,
+    setHelperEditOpen,
+    setHelperRestoreOpen,
+    setSnippetDraft,
+    snippetDraft,
+  };
+}
+
+export type RoomHelperSurfaceState = ReturnType<typeof useRoomHelperSurface>;
+
+/** Lazy-loaded helper workspace strip & lifecycle dialogs for a Direct Helper Room. */
+export function RoomHelperWorkspaceSlot({
+  accountId,
+  currentActorId,
+  directAgent,
+  isRunning,
+  onOpenRoutines,
+  onOpenTaskPanel,
+  room,
+  state,
+  tenantAgentItems,
+  tenantId,
+}: {
+  readonly accountId: string;
+  readonly currentActorId?: string;
+  readonly directAgent?: TeamHubTenantAgent;
+  readonly isRunning: boolean;
+  readonly onOpenRoutines: () => void;
+  readonly onOpenTaskPanel: () => void;
+  readonly room: TeamHubRoom;
+  readonly state: RoomHelperSurfaceState;
+  readonly tenantAgentItems: readonly TeamHubTenantAgent[];
+  readonly tenantId: string;
+}) {
+  if (!state.mountHelperWorkspace || !state.directHelperActorId) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyHelperRoomWorkspace
+        accountId={accountId}
+        agentActorId={state.directHelperActorId}
+        archiveOpen={state.helperArchiveOpen}
+        currentActorId={currentActorId}
+        directAgent={directAgent}
+        editOpen={state.helperEditOpen}
+        isRunning={isRunning}
+        onCloseArchive={() => state.setHelperArchiveOpen(false)}
+        onCloseEdit={() => state.setHelperEditOpen(false)}
+        onCloseRestore={() => state.setHelperRestoreOpen(false)}
+        onOpenRestore={() => state.setHelperRestoreOpen(true)}
+        onOpenRoutines={onOpenRoutines}
+        onOpenTaskPanel={onOpenTaskPanel}
+        restoreOpen={state.helperRestoreOpen}
+        room={room}
+        rooms={state.cachedRooms}
+        tenantAgents={tenantAgentItems}
+        tenantId={tenantId}
+      />
+    </Suspense>
+  );
+}
+
+/** Lazy-loaded snippet save/create dialog triggered from message selection or overflow. */
+export function RoomHelperSnippetDialogSlot({
+  directAgent,
+  state,
+  tenantId,
+}: {
+  readonly directAgent?: TeamHubTenantAgent;
+  readonly state: RoomHelperSurfaceState;
+  readonly tenantId: string;
+}) {
+  if (!state.snippetDraft) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyHelperSaveSnippetDialog
+        defaultTargetActorId={
+          directAgent?.agent_type !== "anotherme"
+            ? directAgent?.actor.id
+            : undefined
+        }
+        draft={state.snippetDraft}
+        helpers={state.helperDirectory}
+        onClose={() => state.setSnippetDraft(null)}
+        tenantId={tenantId}
+      />
+    </Suspense>
+  );
+}
+
+/** Builds overflow menu items for adjusting, archiving, or restoring a Direct Helper. */
+export function buildRoomHeaderHelperActions({
+  canManageArchive,
+  helperCanArchive,
+  helperCanEdit,
+  isArchived,
+  onArchiveHelper,
+  onEditHelper,
+  onRestoreHelper,
+  t,
+}: {
+  readonly canManageArchive: boolean;
+  readonly helperCanArchive?: boolean;
+  readonly helperCanEdit?: boolean;
+  readonly isArchived: boolean;
+  readonly onArchiveHelper?: () => void;
+  readonly onEditHelper?: () => void;
+  readonly onRestoreHelper?: () => void;
+  readonly t: Translate;
+}): {
+  readonly editActions: ActionMenuItem[];
+  readonly lifecycleActions: ActionMenuItem[];
+} {
+  const editActions: ActionMenuItem[] =
+    helperCanEdit && onEditHelper
+      ? [
+          {
+            icon: <Icon icon={SparklesIcon} size={14} />,
+            label: t(helperUiMsg.adjustHelperAction),
+            onSelect: onEditHelper,
+          },
+        ]
+      : [];
+  const lifecycleActions: ActionMenuItem[] =
+    !canManageArchive && helperCanArchive
+      ? [
+          {
+            icon: (
+              <Icon
+                icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
+                size={14}
+              />
+            ),
+            label: t(
+              isArchived
+                ? helperChatMsg.restoreHelperAction
+                : helperUiMsg.archiveHelperAction,
+            ),
+            onSelect: () => {
+              if (isArchived) onRestoreHelper?.();
+              else onArchiveHelper?.();
+            },
+            separatorBefore: true,
+            voiceRisk: "never" as const,
+          },
+        ]
+      : [];
+  return { editActions, lifecycleActions };
+}

@@ -11,6 +11,7 @@ import {
   subscribePreferenceChange,
 } from "@/lib/local-preference-keys";
 
+import type { HelperPurpose } from "@/features/helpers/profile";
 import {
   GLOBAL_SEARCH_RECENT_PREFIX as storagePrefix,
   SEARCH_HISTORY_CHANGED,
@@ -56,6 +57,10 @@ export type SearchTarget =
       description: string;
       agentType: string;
       avatarKey?: string;
+      archived?: boolean;
+      helperArchived?: boolean;
+      directRoomArchived?: boolean;
+      helperPurpose?: HelperPurpose;
     }
   | {
       kind: "room";
@@ -81,6 +86,7 @@ export type SearchTarget =
       id: string;
       action?:
         | "cycle-theme"
+        | "new-helper"
         | "new-room"
         | "open-action-center"
         | "toggle-airgap"

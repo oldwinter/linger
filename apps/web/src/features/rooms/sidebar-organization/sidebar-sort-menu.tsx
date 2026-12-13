@@ -18,6 +18,8 @@ import { createPortal } from "react-dom";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { suppressFollowUpClick as suppressMenuOutsideClick } from "@/components/ui/suppress-follow-up-click";
+import type { HelperSidebarGrouping } from "@/features/helpers/profile";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -81,6 +83,18 @@ const SORT_MODES: readonly {
   { label: m.sortModeDefault, mode: "default" },
   { label: m.sortModeRunningFirst, mode: "running-first" },
   { label: m.sortModeManual, mode: "manual" },
+];
+
+const HELPER_GROUPINGS: readonly {
+  readonly grouping: HelperSidebarGrouping;
+  readonly label:
+    | typeof helperUiMsg.groupByDefault
+    | typeof helperUiMsg.groupByPurpose
+    | typeof helperUiMsg.groupByComputer;
+}[] = [
+  { grouping: "default", label: helperUiMsg.groupByDefault },
+  { grouping: "purpose", label: helperUiMsg.groupByPurpose },
+  { grouping: "computer", label: helperUiMsg.groupByComputer },
 ];
 
 const SHORTCUT_TO_FILTER: Readonly<Record<string, RoomFilterMode>> = {
@@ -323,7 +337,9 @@ function useFilterSortPopover({
 export function SidebarFilterSortMenu({
   counts,
   filterMode,
+  helperGrouping = "default",
   onChangeFilterMode,
+  onChangeHelperGrouping,
   onChangeSortMode,
   onCreateSection,
   onOpenChange,
@@ -332,7 +348,9 @@ export function SidebarFilterSortMenu({
 }: {
   counts: SidebarFilterCounts;
   filterMode: RoomFilterMode;
+  helperGrouping?: HelperSidebarGrouping;
   onChangeFilterMode: (mode: RoomFilterMode) => void;
+  onChangeHelperGrouping?: (grouping: HelperSidebarGrouping) => void;
   onChangeSortMode: (mode: RoomSidebarSortMode) => void;
   onCreateSection: () => void;
   onOpenChange?: (open: boolean) => void;
@@ -360,7 +378,10 @@ export function SidebarFilterSortMenu({
     filter: t(activeFilterOption.label),
     sort: t(activeSortOption.label),
   });
-  const isModified = filterMode !== "all" || sortMode !== "default";
+  const isModified =
+    filterMode !== "all" ||
+    sortMode !== "default" ||
+    helperGrouping !== "default";
   const signalDotTone: "running" | "unread" | null =
     filterMode === "all"
       ? counts.running > 0
@@ -511,6 +532,7 @@ export function SidebarFilterSortMenu({
                 <SidebarFilterSortPopoverContent
                   counts={counts}
                   filterMode={filterMode}
+                  helperGrouping={helperGrouping}
                   onCreateSection={() => {
                     closeMenu({ restoreFocus: true });
                     onCreateSection();
@@ -520,6 +542,14 @@ export function SidebarFilterSortMenu({
                     onChangeFilterMode(mode);
                     closeMenu({ restoreFocus: true });
                   }}
+                  onSelectHelperGrouping={
+                    onChangeHelperGrouping
+                      ? (grouping) => {
+                          onChangeHelperGrouping(grouping);
+                          closeMenu({ restoreFocus: true });
+                        }
+                      : undefined
+                  }
                   onSelectSort={(mode) => {
                     onChangeSortMode(mode);
                     closeMenu({ restoreFocus: true });
@@ -535,20 +565,71 @@ export function SidebarFilterSortMenu({
   );
 }
 
+function SidebarPopoverRadioOption({
+  dataAttr,
+  label,
+  onHoverFocus,
+  onSelect,
+  selected,
+}: {
+  dataAttr: Record<string, string>;
+  label: string;
+  onHoverFocus: (target: HTMLButtonElement) => void;
+  onSelect: () => void;
+  selected: boolean;
+}) {
+  return (
+    <button
+      aria-checked={selected}
+      className={cn(
+        "room-nav-action-item text-foreground",
+        selected && "bg-foreground/[0.06] font-medium",
+      )}
+      {...dataAttr}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onSelect();
+      }}
+      onPointerEnter={(event) => {
+        if (event.pointerType !== "touch") {
+          onHoverFocus(event.currentTarget);
+        }
+      }}
+      role="menuitemradio"
+      tabIndex={-1}
+      type="button"
+    >
+      <span className="flex size-3.5 shrink-0 items-center justify-center text-foreground">
+        {selected ? (
+          <Icon icon={Tick02Icon} size={14} />
+        ) : (
+          <span aria-hidden="true" className="size-3.5" />
+        )}
+      </span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+    </button>
+  );
+}
+
 function SidebarFilterSortPopoverContent({
   counts,
   filterMode,
+  helperGrouping,
   onCreateSection,
   onHoverFocus,
   onSelectFilter,
+  onSelectHelperGrouping,
   onSelectSort,
   sortMode,
 }: {
   counts: SidebarFilterCounts;
   filterMode: RoomFilterMode;
+  helperGrouping: HelperSidebarGrouping;
   onCreateSection: () => void;
   onHoverFocus: (target: HTMLButtonElement) => void;
   onSelectFilter: (mode: RoomFilterMode) => void;
+  onSelectHelperGrouping?: (grouping: HelperSidebarGrouping) => void;
   onSelectSort: (mode: RoomSidebarSortMode) => void;
   sortMode: RoomSidebarSortMode;
 }) {
@@ -658,43 +739,39 @@ function SidebarFilterSortPopoverContent({
         >
           {t(m.sortSectionLabel)}
         </div>
-        {SORT_MODES.map((option) => {
-          const selected = option.mode === sortMode;
-          return (
-            <button
-              aria-checked={selected}
-              className={cn(
-                "room-nav-action-item text-foreground",
-                selected && "bg-foreground/[0.06] font-medium",
-              )}
-              data-sort-mode={option.mode}
-              key={option.mode}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onSelectSort(option.mode);
-              }}
-              onPointerEnter={(event) => {
-                if (event.pointerType !== "touch") {
-                  onHoverFocus(event.currentTarget);
-                }
-              }}
-              role="menuitemradio"
-              tabIndex={-1}
-              type="button"
-            >
-              <span className="flex size-3.5 shrink-0 items-center justify-center text-foreground">
-                {selected ? (
-                  <Icon icon={Tick02Icon} size={14} />
-                ) : (
-                  <span aria-hidden="true" className="size-3.5" />
-                )}
-              </span>
-              <span className="min-w-0 flex-1 truncate">{t(option.label)}</span>
-            </button>
-          );
-        })}
+        {SORT_MODES.map((option) => (
+          <SidebarPopoverRadioOption
+            dataAttr={{ "data-sort-mode": option.mode }}
+            key={option.mode}
+            label={t(option.label)}
+            onHoverFocus={onHoverFocus}
+            onSelect={() => onSelectSort(option.mode)}
+            selected={option.mode === sortMode}
+          />
+        ))}
       </div>
+
+      {onSelectHelperGrouping ? (
+        <>
+          <hr className="-mx-1 my-1 border-0 border-t border-border/75" />
+          <div
+            aria-label={t(helperUiMsg.viewGroupingLabel)}
+            className="space-y-0.5"
+            role="group"
+          >
+            {HELPER_GROUPINGS.map((option) => (
+              <SidebarPopoverRadioOption
+                dataAttr={{ "data-helper-grouping": option.grouping }}
+                key={option.grouping}
+                label={t(option.label)}
+                onHoverFocus={onHoverFocus}
+                onSelect={() => onSelectHelperGrouping(option.grouping)}
+                selected={option.grouping === helperGrouping}
+              />
+            ))}
+          </div>
+        </>
+      ) : null}
 
       <hr className="-mx-1 my-1 border-0 border-t border-border/75" />
 

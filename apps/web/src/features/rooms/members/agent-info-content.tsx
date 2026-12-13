@@ -493,7 +493,10 @@ function AgentRoutines({
         agentActorId={actor.id}
         includeMessageOnly={isDirectRoomWithAgent}
         mentionOptions={[actor]}
-        roomArchived={Boolean(roomQuery.data?.archived_at)}
+        roomArchived={
+          Boolean(roomQuery.data?.archived_at) ||
+          Boolean(roomQuery.data?.direct_peer_archived)
+        }
         roomId={roomId}
         tenantId={tenantId}
       />

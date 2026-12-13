@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { MessageComposer } from "../chat/message-composer";
 import { activeDay, localDay, modeKey, readDiscovery } from "./discovery";
 import { InterfaceContext } from "./workspace-context";
@@ -10,6 +12,7 @@ import {
   ModeCommands,
   PreviewBar,
   ComposerTools,
+  RecentChats,
 } from "./mode-controls";
 
 const account = "mode-test";
@@ -175,5 +178,249 @@ describe("Conversation workspace", () => {
       screen.getByRole("menuitem", { name: "Create a group chat" }),
     );
     expect(createRoom).toHaveBeenCalledOnce();
+  });
+
+  it("keys RecentChats by stable non-displayed room id across same-name helpers, action label collisions, and reorders", () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    const consoleWarn = vi
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+    const onSearch = vi.fn();
+    const createHelper = vi.fn();
+    const openArchivedHelpers = vi.fn();
+
+    function makeDirectHelperRoom(
+      id: string,
+      displayName: string,
+      lastActivityAt: string,
+    ): TeamHubRoomListItem {
+      return {
+        created_at: "2026-07-24T09:00:00Z",
+        created_by: {
+          display_name: "Jenny",
+          id: "actor-jenny",
+          kind: "human",
+          tenant_id: "t-1",
+        },
+        direct_peer: {
+          display_name: displayName,
+          id: `agent-${id}`,
+          kind: "agent",
+          tenant_id: "t-1",
+        },
+        id,
+        kind: "direct",
+        latest_message: {
+          author: {
+            display_name: displayName,
+            id: `agent-${id}`,
+            kind: "agent",
+            tenant_id: "t-1",
+          },
+          created_at: lastActivityAt,
+          id: `msg-${id}`,
+          raw_message: "Ready",
+          room_seq: 1,
+        },
+        latest_room_seq: 1,
+        name: displayName,
+        read_through_room_seq: 1,
+        tenant_id: "t-1",
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: lastActivityAt,
+      };
+    }
+
+    function LocationReadout() {
+      const location = useLocation();
+      return <output data-testid="current-path">{location.pathname}</output>;
+    }
+
+    function RecentHarness({ rooms }: { rooms: TeamHubRoomListItem[] }) {
+      const preferences = useInterfacePreferences(account);
+      return (
+        <InterfaceContext
+          value={{
+            ...preferences,
+            ComposerTools,
+            Invitation,
+            archivedHelpersCount: 1,
+            busy: false,
+            createHelper,
+            createRoom,
+            direct: true,
+            inChat: true,
+            openActions: close,
+            openArchivedHelpers,
+            openSearch: onSearch,
+            openSettings: close,
+            pending: 0,
+            rooms,
+          }}
+        >
+          <RecentChats
+            activity={{
+              failedRoomIds: [],
+              failedRooms: [],
+              failedRoomsByRoomId: new Map(),
+              isHealthy: true,
+              runningRoomIds: [],
+              runningTasks: [],
+              runningTasksByRoom: new Map(),
+            }}
+            onActions={close}
+            onSearch={onSearch}
+            pending={0}
+            rooms={rooms}
+            tenantId="t-1"
+          />
+          <LocationReadout />
+        </InterfaceContext>
+      );
+    }
+
+    const initialRooms = [
+      makeDirectHelperRoom(
+        "room-kitchen",
+        "Home Helper",
+        "2026-07-24T12:00:00Z",
+      ),
+      makeDirectHelperRoom(
+        "room-living",
+        "Home Helper",
+        "2026-07-24T11:00:00Z",
+      ),
+      makeDirectHelperRoom(
+        "room-search-twin",
+        "Search chats and tools",
+        "2026-07-24T10:00:00Z",
+      ),
+      makeDirectHelperRoom(
+        "room-new-helper-twin",
+        "New helper",
+        "2026-07-24T09:00:00Z",
+      ),
+    ];
+
+    try {
+      const { rerender } = render(
+        <MemoryRouter initialEntries={["/t/t-1/rooms/room-initial/chat"]}>
+          <RecentHarness rooms={initialRooms} />
+        </MemoryRouter>,
+      );
+
+      const trigger = screen.getByRole("button", { name: "Recent chats" });
+      fireEvent.click(trigger);
+
+      const menu = screen.getByRole("menu", { name: "Recent chats" });
+      expect(menu.textContent).not.toContain("room-kitchen");
+      expect(menu.textContent).not.toContain("room-living");
+      expect(menu.textContent).not.toContain("recent-room:");
+      expect(menu.textContent).not.toContain("action:");
+
+      // Verify preserved voice-risk marker on the archived helpers action.
+      expect(
+        screen.getByRole("menuitem", { name: /Archived helpers/ }),
+      ).toHaveAttribute("data-voice-risk", "never");
+
+      // Both same-name helpers render distinctly and target their own rooms.
+      const beforeDuplicates = screen.getAllByRole("menuitem", {
+        name: "Home Helper",
+      });
+      expect(beforeDuplicates).toHaveLength(2);
+
+      // Reorder the two same-name helpers while the menu is open: DOM nodes
+      // must follow each stable room id rather than staying pinned by index.
+      const reorderedRooms = [
+        makeDirectHelperRoom(
+          "room-kitchen",
+          "Home Helper",
+          "2026-07-24T10:30:00Z",
+        ),
+        makeDirectHelperRoom(
+          "room-living",
+          "Home Helper",
+          "2026-07-24T13:00:00Z",
+        ),
+        initialRooms[2]!,
+        initialRooms[3]!,
+      ];
+      rerender(
+        <MemoryRouter initialEntries={["/t/t-1/rooms/room-initial/chat"]}>
+          <RecentHarness rooms={reorderedRooms} />
+        </MemoryRouter>,
+      );
+
+      const afterDuplicates = screen.getAllByRole("menuitem", {
+        name: "Home Helper",
+      });
+      expect(afterDuplicates).toHaveLength(2);
+      expect(afterDuplicates[0]).toBe(beforeDuplicates[1]);
+      expect(afterDuplicates[1]).toBe(beforeDuplicates[0]);
+
+      // Clicking the first same-name item after reorder opens room-living.
+      fireEvent.click(afterDuplicates[0]!);
+      expect(screen.getByTestId("current-path")).toHaveTextContent(
+        "/t/t-1/rooms/room-living/chat",
+      );
+
+      // Reopen and click the second same-name item -> opens room-kitchen.
+      fireEvent.click(trigger);
+      const secondPassDuplicates = screen.getAllByRole("menuitem", {
+        name: "Home Helper",
+      });
+      fireEvent.click(secondPassDuplicates[1]!);
+      expect(screen.getByTestId("current-path")).toHaveTextContent(
+        "/t/t-1/rooms/room-kitchen/chat",
+      );
+
+      // Verify action/room name collisions ("Search chats and tools" and
+      // "New helper") do not warn and each invokes its own handler cleanly.
+      fireEvent.click(trigger);
+      const searchItems = screen.getAllByRole("menuitem", {
+        name: "Search chats and tools",
+      });
+      expect(searchItems).toHaveLength(2);
+      fireEvent.click(searchItems[0]!);
+      expect(onSearch).toHaveBeenCalledOnce();
+      expect(screen.getByTestId("current-path")).toHaveTextContent(
+        "/t/t-1/rooms/room-kitchen/chat",
+      );
+
+      fireEvent.click(trigger);
+      const searchItemsSecond = screen.getAllByRole("menuitem", {
+        name: "Search chats and tools",
+      });
+      fireEvent.click(searchItemsSecond[1]!);
+      expect(screen.getByTestId("current-path")).toHaveTextContent(
+        "/t/t-1/rooms/room-search-twin/chat",
+      );
+
+      fireEvent.click(trigger);
+      const newHelperItems = screen.getAllByRole("menuitem", {
+        name: "New helper",
+      });
+      expect(newHelperItems).toHaveLength(2);
+      fireEvent.click(newHelperItems[0]!);
+      expect(createHelper).toHaveBeenCalledOnce();
+
+      fireEvent.click(trigger);
+      const newHelperItemsSecond = screen.getAllByRole("menuitem", {
+        name: "New helper",
+      });
+      fireEvent.click(newHelperItemsSecond[1]!);
+      expect(screen.getByTestId("current-path")).toHaveTextContent(
+        "/t/t-1/rooms/room-new-helper-twin/chat",
+      );
+
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(consoleWarn).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+      consoleWarn.mockRestore();
+    }
   });
 });
