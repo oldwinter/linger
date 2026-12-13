@@ -10,6 +10,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { modeKey } from "./interface-mode/discovery";
@@ -125,7 +126,21 @@ describe("RoomShell Live Center state preservation", () => {
       expect(draftInput.value).toBe("Keep this unsent draft intact");
       expect(screen.getByTestId("right-sidebar-fixture")).toBe(rightSidebar);
 
-      // Switch back to Messages: middle chat & right sidebar remain untouched.
+      // Re-clicking the active Action Center rail toggle closes Live Center and restores Room list.
+      fireEvent.click(actionCenterBtn);
+      await waitFor(() =>
+        expect(screen.queryByTestId("live-center-panel")).toBeNull(),
+      );
+      expect(actionCenterBtn).toHaveAttribute("aria-pressed", "false");
+      expect(
+        await screen.findByRole("navigation", { name: "Room navigation" }),
+      ).toBeVisible();
+      expect(screen.getByTestId("unsent-draft-input")).toBe(draftInput);
+      expect(draftInput.value).toBe("Keep this unsent draft intact");
+
+      // Re-open Live Center and verify switching back via Messages still works.
+      fireEvent.click(actionCenterBtn);
+      expect(await screen.findByTestId("live-center-panel")).toBeVisible();
       const messagesLink = within(primary).getByRole("link", {
         name: "Messages",
       });
@@ -149,6 +164,90 @@ describe("RoomShell Live Center state preservation", () => {
       expect(router.state.location.pathname).toBe(
         "/t/tenant-northstar/rooms/room-all/chat",
       );
+    } finally {
+      localStorage.removeItem(modeStorageKey);
+    }
+  });
+
+  it("opens the mobile navigation drawer when Live Center is triggered via event on a narrow viewport", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const accountId = runtime.seed.identity.account.id;
+    const modeStorageKey = modeKey(accountId);
+    localStorage.setItem(
+      modeStorageKey,
+      JSON.stringify({
+        actions: {},
+        days: [],
+        explored: false,
+        mode: "expert",
+        quiet: true,
+      }),
+    );
+
+    defineGlobalProperty(window, "matchMedia", {
+      value: vi.fn((query: string) => ({
+        matches: query.includes("48rem"),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(() => false),
+      })),
+      writable: true,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { gcTime: Infinity, retry: false, staleTime: Infinity },
+      },
+    });
+    const tenant = runtime.seed.tenant;
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      runtime.seed.identity,
+    );
+    queryClient.setQueryData(
+      teamHubTenantQueryOptions(runtime.client, tenant.id).queryKey,
+      tenant,
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/t/:tenantId",
+          element: <RoomShell />,
+          children: [{ path: "*", element: <div>Mobile route</div> }],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library"] },
+    );
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText("Mobile route");
+      window.dispatchEvent(new CustomEvent("linger:open-action-center"));
+
+      await waitFor(() => {
+        expect(router.state.location.pathname).toMatch(
+          /^\/t\/tenant-northstar\/rooms/,
+        );
+        const sidebar = document.querySelector<HTMLElement>(
+          "aside.app-navigation",
+        );
+        expect(sidebar).not.toBeNull();
+        expect(within(sidebar!).getByTestId("live-center-panel")).toBeVisible();
+        expect(sidebar!.className).toContain("visible");
+        expect(sidebar!.className).toContain("translate-x-0");
+      });
     } finally {
       localStorage.removeItem(modeStorageKey);
     }

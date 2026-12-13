@@ -23,6 +23,7 @@ import {
   type OnboardingLxContextValue,
 } from "./bridge";
 import {
+  hasExistingOnboardingEvidence,
   mergeOnboardingLxStates,
   ONBOARDING_LX_MILESTONE_IDS,
   readOnboardingLxState,
@@ -58,6 +59,8 @@ export function OnboardingLxProvider({
   activeRoomId,
   anotherMeRoomId,
   roomCount,
+  roomsLoaded = true,
+  hasChatHistory = false,
   inChat,
   inert,
   children,
@@ -67,6 +70,8 @@ export function OnboardingLxProvider({
   readonly activeRoomId?: string;
   readonly anotherMeRoomId?: string;
   readonly roomCount: number;
+  readonly roomsLoaded?: boolean;
+  readonly hasChatHistory?: boolean;
   readonly inChat: boolean;
   readonly inert: boolean;
   readonly children: ReactNode;
@@ -101,6 +106,7 @@ export function OnboardingLxProvider({
   const [checklistOpen, setChecklistOpen] = useState(false);
   const [phonePairingOpen, setPhonePairingOpen] = useState(false);
   const autoOpenedRef = useRef(false);
+  const existingCompletionSyncedRef = useRef(false);
   const composerRef = useRef<OnboardingLxComposerHook | null>(null);
 
   const mergedState = useMemo(
@@ -175,18 +181,68 @@ export function OnboardingLxProvider({
     };
   }, [desktopApi]);
 
+  // Backfill durable Desktop completion state whenever an existing user is
+  // detected (e.g. upgraded from pre-onboarding builds or after localhost port
+  // drift), so subsequent origin shifts never re-trigger first-run onboarding.
+  const hasDurableHistory = useMemo(
+    () =>
+      hasExistingOnboardingEvidence(localState, desktopState) ||
+      (roomsLoaded && (roomCount > 1 || hasChatHistory)) ||
+      !simple,
+    [desktopState, hasChatHistory, localState, roomCount, roomsLoaded, simple],
+  );
+  useEffect(() => {
+    if (
+      !desktopApi ||
+      !desktopLoaded ||
+      !roomsLoaded ||
+      existingCompletionSyncedRef.current
+    ) {
+      return;
+    }
+    if (desktopState?.completedAt || desktopState?.skippedAt) {
+      existingCompletionSyncedRef.current = true;
+      return;
+    }
+    if (!hasDurableHistory) return;
+    existingCompletionSyncedRef.current = true;
+    const nowIso = new Date().toISOString();
+    void desktopApi
+      .updateState({ completedAt: localState.completedAt ?? nowIso })
+      .then(setDesktopState)
+      .catch(() => undefined);
+  }, [
+    desktopApi,
+    desktopLoaded,
+    desktopState?.completedAt,
+    desktopState?.skippedAt,
+    hasDurableHistory,
+    localState.completedAt,
+    roomsLoaded,
+  ]);
+
   // Auto-open ONCE only for brand-new users landing in their Another Me Simple
-  // Mode chat (zero upgrade interruption for existing or multi-room users).
+  // Mode chat (zero upgrade or port-drift interruption for existing users).
   useEffect(() => {
     if (autoOpenedRef.current) return;
-    if (!eligibleAtMount || !desktopLoaded || !inChat || inert || !simple) {
+    if (
+      !eligibleAtMount ||
+      !desktopLoaded ||
+      !roomsLoaded ||
+      !inChat ||
+      inert ||
+      !simple
+    ) {
       return;
     }
     const onAnotherMeRoom =
       Boolean(anotherMeRoomId) && activeRoomId === anotherMeRoomId;
-    const isFreshSpace = roomCount <= 1 || isDesktop;
-    if (!onAnotherMeRoom || !isFreshSpace) return;
-    if (mergedState.completedAt || mergedState.skippedAt) {
+    const isFreshSpace = roomCount <= 1 && !hasChatHistory;
+    if (!onAnotherMeRoom) return;
+    if (
+      !isFreshSpace ||
+      hasExistingOnboardingEvidence(localState, desktopState)
+    ) {
       autoOpenedRef.current = true;
       return;
     }
@@ -198,13 +254,15 @@ export function OnboardingLxProvider({
     activeRoomId,
     anotherMeRoomId,
     desktopLoaded,
+    desktopState,
     eligibleAtMount,
+    hasChatHistory,
     inChat,
     inert,
     isDesktop,
-    mergedState.completedAt,
-    mergedState.skippedAt,
+    localState,
     roomCount,
+    roomsLoaded,
     simple,
   ]);
 

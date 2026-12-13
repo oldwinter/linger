@@ -476,6 +476,7 @@ function RoomShellReady({
               rooms={
                 navigationPending ? EMPTY_ROOMS : (rooms?.items ?? EMPTY_ROOMS)
               }
+              roomsLoaded={!navigationPending}
               navigationStatus={
                 navigationPending ? (
                   <>
@@ -583,6 +584,7 @@ function RoomShellContent({
   anotherMeRoomId,
   navigationStatus,
   rooms,
+  roomsLoaded,
   tenantId,
 }: {
   actionCenterOpen: boolean;
@@ -596,6 +598,7 @@ function RoomShellContent({
   anotherMeActorId?: string;
   anotherMeRoomId?: string;
   rooms: TeamHubRoomListItem[];
+  roomsLoaded: boolean;
   navigationStatus?: ReactNode;
   tenantId: string;
 }) {
@@ -790,6 +793,17 @@ function RoomShellContent({
       enabled: !inert,
     },
   );
+  const syncMobileDrawerForActionCenter = useCallback(() => {
+    if (simpleChat) {
+      setMobileNavigationOpen(false);
+    } else if (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(width < 48rem)").matches
+    ) {
+      setMobileNavigationOpen(true);
+    }
+  }, [simpleChat]);
   useActionCenterShortcut(
     () => {
       if (actionCenterOpen) {
@@ -797,6 +811,7 @@ function RoomShellContent({
       } else {
         requestPocketNoteClose();
         closeGlobalSearch();
+        syncMobileDrawerForActionCenter();
         onOpenActionCenter();
       }
     },
@@ -891,7 +906,7 @@ function RoomShellContent({
           if (inert) return;
           requestPocketNoteClose();
           closeGlobalSearch();
-          setMobileNavigationOpen(false);
+          syncMobileDrawerForActionCenter();
           onOpenActionCenter(actionCenterTarget.tab);
           return;
         }
@@ -921,6 +936,7 @@ function RoomShellContent({
       onOpenActionCenter,
       openCreateHelper,
       queryClient,
+      syncMobileDrawerForActionCenter,
       tenantId,
     ],
   );
@@ -930,7 +946,7 @@ function RoomShellContent({
       const detail = (event as CustomEvent<OpenActionCenterEventDetail>).detail;
       requestPocketNoteClose();
       closeGlobalSearch();
-      setMobileNavigationOpen(false);
+      syncMobileDrawerForActionCenter();
       onOpenActionCenter(parseActionCenterTab(detail?.tab));
     };
     window.addEventListener(OPEN_ACTION_CENTER_EVENT, handleOpenActionCenter);
@@ -939,7 +955,12 @@ function RoomShellContent({
         OPEN_ACTION_CENTER_EVENT,
         handleOpenActionCenter,
       );
-  }, [closeGlobalSearch, inert, onOpenActionCenter]);
+  }, [
+    closeGlobalSearch,
+    inert,
+    onOpenActionCenter,
+    syncMobileDrawerForActionCenter,
+  ]);
   useEffect(() => {
     const handleNewRoomCommand = () => {
       if (inert) return;
@@ -1403,11 +1424,18 @@ function RoomShellContent({
           accountId={safeIdentity.account.id}
           activeRoomId={activeRoom}
           anotherMeRoomId={anotherMeRoomId}
+          hasChatHistory={rooms.some(
+            (r) =>
+              !r.archived_at &&
+              (r.latest_room_seq >= 2 ||
+                r.latest_message?.author?.kind === "human"),
+          )}
           inChat={inChat}
           inert={inert}
           roomCount={
             rooms.filter((r) => !r.archived_at && r.kind !== "thread").length
           }
+          roomsLoaded={roomsLoaded}
           tenantId={tenantId}
         >
           {shell}

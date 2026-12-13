@@ -3279,7 +3279,7 @@ function AnotherMeCard({
               <span
                 className={cn(
                   "another-me-card-title min-w-0 truncate text-sm leading-[18px] font-medium text-app-ink",
-                  computerIdentity ? "shrink-0 max-w-[68%]" : "flex-1",
+                  computerIdentity ? "shrink" : "flex-1",
                 )}
               >
                 {name}

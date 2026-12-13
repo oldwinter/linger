@@ -44,6 +44,19 @@ export function hasPreviousUse(account: string) {
   );
 }
 
+export function hasStoredInterfaceMode(account: string): boolean {
+  try {
+    const stored = localStorage.getItem(modeKey(account));
+    if (stored) {
+      const value = JSON.parse(stored) as { mode?: unknown };
+      if (value?.mode === "expert" || value?.mode === "simple") return true;
+    }
+    return hasPreviousUse(account);
+  } catch {
+    return false;
+  }
+}
+
 export function readDiscovery(account: string): Discovery {
   const empty: Discovery = {
     mode: "simple",

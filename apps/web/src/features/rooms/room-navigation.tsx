@@ -80,6 +80,10 @@ import {
   normalizeNeedsYouInbox,
   useNeedsYouInbox,
 } from "./action-center/use-needs-you-inbox";
+import {
+  LiveCenterErrorBoundary,
+  LiveCenterSidebarFallback,
+} from "./action-center/live-center-boundary";
 import { useRecentlyCompletedTasks } from "./action-center/use-recently-completed-tasks";
 import {
   chatListToggleShortcutLabel,
@@ -131,8 +135,9 @@ const ActionCenterDrawer = lazy(async () => ({
     .ActionCenterDrawer,
 }));
 
+const loadLiveCenterPanel = () => import("./action-center/live-center-panel");
 const LiveCenterPanel = lazy(async () => ({
-  default: (await import("./action-center/live-center-panel")).LiveCenterPanel,
+  default: (await loadLiveCenterPanel()).LiveCenterPanel,
 }));
 
 const PrimaryNavCustomizerDialog = lazy(async () => ({
@@ -293,9 +298,10 @@ export function RoomNavigation({
   const effectiveRoomId =
     roomIdFromPath(effectivePathname, tenant.id) ?? roomId;
   const tenantPrefix = `/t/${tenant.id}`;
-  const roomNavigationVisible = effectivePathname.startsWith(
-    `${tenantPrefix}/rooms`,
-  );
+  const encodedTenantPrefix = `/t/${encodeURIComponent(tenant.id)}`;
+  const roomNavigationVisible =
+    effectivePathname.startsWith(`${tenantPrefix}/rooms`) ||
+    effectivePathname.startsWith(`${encodedTenantPrefix}/rooms`);
   const canCollapseRoomList = desktopShell || Boolean(webTopBarHost);
   const inlineActionCenter =
     actionCenterOpen && roomNavigationVisible && !simpleChat;
@@ -311,7 +317,7 @@ export function RoomNavigation({
   ]);
   const openActionCenter = useCallback(
     (tab?: ActionCenterTab) => {
-      if (simpleChat || !roomNavigationVisible) {
+      if (simpleChat || (!roomNavigationVisible && !onOpenActionCenter)) {
         onCloseMobile();
       } else {
         expandLeftSidebar();
@@ -738,9 +744,8 @@ export function RoomNavigation({
 
   const handleActionCenterRailClick = useCallback(() => {
     if (inlineActionCenter) {
-      if (effectiveListCollapsed) {
-        expandLeftSidebar();
-      }
+      if (effectiveListCollapsed) expandLeftSidebar();
+      else closeActionCenter();
       return;
     }
     if (overlayActionCenter) {
@@ -1058,6 +1063,7 @@ export function RoomNavigation({
           onDragOver={(event) => handleItemDragOver(event, id, zone)}
           onDragStart={(event) => handleItemDragStart(event, id)}
           onDrop={(event) => handleItemDrop(event, id, zone)}
+          onPrefetch={() => void loadLiveCenterPanel()}
           ref={actionCenterButtonRef}
           runningCount={actionCenterSummary.runningCount}
         />
@@ -1665,7 +1671,7 @@ export function RoomNavigation({
 
         {secondaryMounted ? (
           <div
-            className="secondary-navigation-viewport"
+            className="secondary-navigation-viewport min-w-0 flex-1 overflow-x-clip md:flex-initial"
             data-open={secondaryExpanded ? "true" : "false"}
             inert={!secondaryNavigationVisible || undefined}
             onTransitionEnd={(event) => {
@@ -1677,28 +1683,39 @@ export function RoomNavigation({
               }
             }}
           >
-            <Suspense fallback={null}>
+            <Suspense
+              fallback={
+                inlineActionCenter ? (
+                  <LiveCenterSidebarFallback desktopHeader={desktopShell} />
+                ) : null
+              }
+            >
               {inlineActionCenter ? (
-                <LiveCenterPanel
-                  accountId={accountId}
-                  activeRoomId={effectiveRoomId}
-                  currentActorId={actorId}
-                  failedRoomIds={failedRoomIds}
-                  failedRoomsByRoomId={failedRoomsByRoomId}
-                  mode="sidebar"
-                  onCollapse={
-                    desktopShell ? () => setListCollapsed(true) : undefined
-                  }
-                  onNavigate={onCloseMobile}
-                  onTaskCanceled={recentlyCompleted.markIgnoredTask}
-                  onTaskCancelFailed={recentlyCompleted.unignoreTask}
-                  recentlyCompletedTasks={recentlyCompleted.items}
-                  rooms={rooms}
-                  runningRoomIds={runningRoomIds}
-                  runningTasks={runningTasks}
-                  tabRequest={effectiveActionCenterTabRequest}
-                  tenantId={tenant.id}
-                />
+                <LiveCenterErrorBoundary
+                  desktopHeader={desktopShell}
+                  resetKey={`${tenant.id}:${effectiveActionCenterTabRequest?.seq ?? 0}`}
+                >
+                  <LiveCenterPanel
+                    accountId={accountId}
+                    activeRoomId={effectiveRoomId}
+                    currentActorId={actorId}
+                    failedRoomIds={failedRoomIds}
+                    failedRoomsByRoomId={failedRoomsByRoomId}
+                    mode="sidebar"
+                    onCollapse={
+                      desktopShell ? () => setListCollapsed(true) : undefined
+                    }
+                    onNavigate={onCloseMobile}
+                    onTaskCanceled={recentlyCompleted.markIgnoredTask}
+                    onTaskCancelFailed={recentlyCompleted.unignoreTask}
+                    recentlyCompletedTasks={recentlyCompleted.items}
+                    rooms={rooms}
+                    runningRoomIds={runningRoomIds}
+                    runningTasks={runningTasks}
+                    tabRequest={effectiveActionCenterTabRequest}
+                    tenantId={tenant.id}
+                  />
+                </LiveCenterErrorBoundary>
               ) : (
                 <RoomSecondaryNavigation
                   accountId={accountId}

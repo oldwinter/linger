@@ -300,6 +300,8 @@ function createHarness(initialConfig: Partial<DesktopConfig> = {}) {
     mod,
     ctx,
     bus,
+    userData,
+    home,
     sentEvents,
     showWindow,
     showQuickNote,
@@ -390,13 +392,29 @@ describe("OnboardingLxModule headless native capability service", () => {
       "2026-12-13T10:00:00.000Z",
     );
 
-    // State patch updates completedAt / checklistDismissed
+    // State patch updates completedAt / checklistDismissed / interfaceMode
     const patched = (await handlers.get(IPC.onboardingLxUpdateState)!({
       completedAt: "2026-12-13T10:05:00.000Z",
       checklistDismissed: true,
+      interfaceMode: "expert",
     })) as ReturnType<OnboardingLxModule["getState"]>;
     expect(patched.completedAt).toBe("2026-12-13T10:05:00.000Z");
     expect(patched.checklistDismissed).toBe(true);
+    expect(patched.interfaceMode).toBe("expert");
+
+    // Reloading OnboardingLxModule from disk preserves completedAt and interfaceMode across restarts / port shifts.
+    await h.mod.stop();
+    const reloaded = new OnboardingLxModule({
+      userData: h.userData,
+      version: "0.21.0",
+      home: h.home,
+      loginItem: { get: () => false, set: () => {} },
+      scanRadar: async () => sampleRadar(),
+      now: () => Date.parse("2026-12-13T10:10:00.000Z"),
+    });
+    expect(reloaded.getState().completedAt).toBe("2026-12-13T10:05:00.000Z");
+    expect(reloaded.getState().interfaceMode).toBe("expert");
+    await h.mod.start(h.ctx);
 
     // Rejects invalid IPC input payloads
     expect(() =>
@@ -404,6 +422,9 @@ describe("OnboardingLxModule headless native capability service", () => {
     ).toThrow();
     expect(() =>
       handlers.get(IPC.onboardingLxUpdateState)!({ unknownField: 123 }),
+    ).toThrow();
+    expect(() =>
+      handlers.get(IPC.onboardingLxUpdateState)!({ interfaceMode: "invalid" }),
     ).toThrow();
 
     await h.mod.stop();

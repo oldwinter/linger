@@ -415,4 +415,66 @@ describe("live-center-model", () => {
     );
     expect(resolveLiveCenterTargetForTab(undefined).view).toBe("all");
   });
+
+  it("tolerates Go null slices and missing nested actors without throwing", () => {
+    const nullishWorkItem = {
+      ...makeWorkItem("wi-null", 77, { state: "in_progress" }),
+      assignees: null,
+    } as unknown as TeamHubWorkItem;
+    const nullishInbox = {
+      counts: { needs_you: 1, snoozed: 0, waiting: 1 },
+      decisions: [
+        {
+          card: {
+            card_type: "personal_notice",
+            decision_id: "dec-null-req",
+            intent: "decision_requested",
+            kind: "question",
+            requester: undefined,
+            status: "pending",
+            title: "Missing requester",
+            version: 1,
+          },
+          created_at: "2026-12-12T11:30:00Z",
+          decision_id: "dec-null-req",
+          message_id: "msg-null",
+          room_id: "room-codex",
+          room_kind: "direct",
+          room_member_decision_allowed: false,
+          room_name: "Codex",
+          snoozed: false,
+        },
+      ],
+      generated_at: "2026-12-12T12:00:00Z",
+      herdr_terminals: null,
+      waiting_work_items: [
+        {
+          pending_decision_ids: null,
+          work_item: makeWorkItem("wi-wait-null", 78, { state: "waiting" }),
+        },
+      ],
+    } as unknown as TeamHubNeedsYouInbox;
+
+    const model = buildLiveCenterModel({
+      agents: [{ actor: null } as unknown as TeamHubTenantAgent],
+      failedRoomIds: [],
+      filter: { ...DEFAULT_LIVE_CENTER_FILTER, agentActorId: codexActor.id },
+      inbox: nullishInbox,
+      nowMs: NOW_MS,
+      rooms,
+      runningRoomIds: [],
+      runningTasks: [],
+      workItems: [nullishWorkItem],
+    });
+
+    expect(model.groups.in_progress.map((entry) => entry.id)).toEqual([
+      "wi-null",
+    ]);
+    expect(model.groups.waiting.map((entry) => entry.id)).toEqual([
+      "wi-wait-null",
+    ]);
+    expect(model.unattachedDecisions.map((d) => d.decision_id)).toEqual([
+      "dec-null-req",
+    ]);
+  });
 });

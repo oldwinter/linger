@@ -854,9 +854,13 @@ it("shows the first rows of each card and lets the next one peek in, out of reac
   expect(peekingDay).toHaveAttribute("aria-hidden", "true");
   expect(screen.queryByText("Summary 2026-09-01")).toBeNull();
 
-  expect(
-    screen.getAllByRole("link", { name: /Atlas|Beacon|Comet|Delta/ }),
-  ).toHaveLength(3);
+  const topicLinks = screen.getAllByRole("link", {
+    name: /Atlas|Beacon|Comet|Delta/,
+  });
+  expect(topicLinks).toHaveLength(3);
+  for (const link of topicLinks) {
+    expect(link).toHaveClass("wiki-card-row", "min-w-0");
+  }
   const peekingPage = screen.getByText("Delta").closest("[inert]");
   expect(peekingPage).toHaveAttribute("aria-hidden", "true");
   expect(

@@ -96,13 +96,18 @@ export function mergeOnboardingLxStates(
   const mergedMilestones: Partial<
     Record<DesktopOnboardingLxMilestoneId, string>
   > = { ...local.milestones };
+  const desktopMilestones = desktop.milestones;
   for (const id of ONBOARDING_LX_MILESTONE_IDS) {
-    const deskVal = desktop.milestones[id];
+    const deskVal = desktopMilestones?.[id];
     if (deskVal && !mergedMilestones[id]) {
       mergedMilestones[id] = deskVal;
     }
   }
-  if (desktop.grantedFolders.length > 0 && !mergedMilestones.folder_grant) {
+  if (
+    Array.isArray(desktop.grantedFolders) &&
+    desktop.grantedFolders.length > 0 &&
+    !mergedMilestones.folder_grant
+  ) {
     mergedMilestones.folder_grant =
       desktop.completedAt ?? new Date().toISOString();
   }
@@ -114,9 +119,42 @@ export function mergeOnboardingLxStates(
     ...(local.skippedAt || desktop.skippedAt
       ? { skippedAt: local.skippedAt ?? desktop.skippedAt }
       : {}),
-    checklistDismissed: local.checklistDismissed || desktop.checklistDismissed,
+    checklistDismissed:
+      local.checklistDismissed || desktop.checklistDismissed === true,
     milestones: mergedMilestones,
   };
+}
+
+export function hasExistingOnboardingEvidence(
+  localState: OnboardingLxLocalState,
+  desktopState?: DesktopOnboardingLxState | null,
+): boolean {
+  if (
+    localState.completedAt ||
+    localState.skippedAt ||
+    localState.checklistDismissed
+  ) {
+    return true;
+  }
+  if (Object.keys(localState.milestones ?? {}).length > 0) {
+    return true;
+  }
+  if (!desktopState) return false;
+  if (
+    desktopState.completedAt ||
+    desktopState.skippedAt ||
+    desktopState.checklistDismissed === true ||
+    desktopState.interfaceMode === "expert"
+  ) {
+    return true;
+  }
+  if (Object.keys(desktopState.milestones ?? {}).length > 0) {
+    return true;
+  }
+  return (
+    Array.isArray(desktopState.grantedFolders) &&
+    desktopState.grantedFolders.length > 0
+  );
 }
 
 function hasPriorInterfaceHistory(account: string): boolean {
@@ -146,12 +184,15 @@ export function shouldAutoOpenOnboardingLx(input: {
   readonly simple: boolean;
   readonly localState: OnboardingLxLocalState;
   readonly desktopState?: DesktopOnboardingLxState | null;
+  readonly roomCount?: number;
+  readonly hasChatHistory?: boolean;
 }): boolean {
   if (!input.simple) return false;
-  if (input.localState.completedAt || input.localState.skippedAt) return false;
-  if (input.desktopState?.completedAt || input.desktopState?.skippedAt) {
+  if (hasExistingOnboardingEvidence(input.localState, input.desktopState)) {
     return false;
   }
+  if (input.roomCount !== undefined && input.roomCount > 1) return false;
+  if (input.hasChatHistory) return false;
   try {
     if (hasPreviousUse(input.account)) return false;
     if (hasPriorInterfaceHistory(input.account)) return false;

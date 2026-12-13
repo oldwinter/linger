@@ -23,6 +23,7 @@ export function RailActionCenterButton({
   onDragOver,
   onDragStart,
   onDrop,
+  onPrefetch,
   ref,
   runningCount,
 }: {
@@ -37,6 +38,7 @@ export function RailActionCenterButton({
   onDragOver?: (event: DragEvent<HTMLButtonElement>) => void;
   onDragStart?: (event: DragEvent<HTMLButtonElement>) => void;
   onDrop?: (event: DragEvent<HTMLButtonElement>) => void;
+  onPrefetch?: () => void;
   ref?: Ref<HTMLButtonElement>;
   runningCount: number;
 }) {
@@ -66,6 +68,8 @@ export function RailActionCenterButton({
       onDragOver={onDragOver}
       onDragStart={onDragStart}
       onDrop={onDrop}
+      onFocus={onPrefetch}
+      onPointerEnter={onPrefetch}
       ref={ref}
       title={ariaLabel}
       type="button"

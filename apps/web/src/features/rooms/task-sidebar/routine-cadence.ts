@@ -51,7 +51,9 @@ export function isScheduled(
   return (
     routine != null &&
     routine.cadence != null &&
-    typeof routine.cadence === "object"
+    typeof routine.cadence === "object" &&
+    typeof routine.cadence.kind === "string" &&
+    routine.cadence.kind.length > 0
   );
 }
 
