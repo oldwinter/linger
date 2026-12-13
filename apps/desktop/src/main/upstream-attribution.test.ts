@@ -2,15 +2,18 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+  DESKTOP_ABOUT_EXTERNAL_URLS,
+  DESKTOP_ABOUT_LINK_TARGETS,
   UPSTREAM_LINGER_ATTRIBUTION_COPYRIGHT,
   UPSTREAM_LINGER_COPYRIGHT,
   UPSTREAM_LINGER_CREDITS,
   UPSTREAM_LINGER_LICENSE_URL,
   UPSTREAM_LINGER_NOTICE_URL,
   UPSTREAM_LINGER_REPO_URL,
+  applyDesktopAboutPanelOptions,
   buildDesktopAboutPanelOptions,
 } from "./upstream-attribution.js";
 
@@ -33,18 +36,32 @@ describe("Desktop upstream Linger attribution (Modified Apache 2.0 Section 1(b))
     expect(options.copyright).toContain(UPSTREAM_LINGER_COPYRIGHT);
     expect(options.credits).toContain(UPSTREAM_LINGER_REPO_URL);
     expect(options.credits).toContain("Modified Apache License 2.0");
-    expect(UPSTREAM_LINGER_LICENSE_URL).toContain("/LICENSE");
-    expect(UPSTREAM_LINGER_NOTICE_URL).toContain("/NOTICE");
+    expect(DESKTOP_ABOUT_LINK_TARGETS).toEqual([
+      "repo",
+      "releases",
+      "issues",
+      "upstream",
+      "license",
+      "notice",
+    ]);
+    expect(DESKTOP_ABOUT_EXTERNAL_URLS.upstream).toBe(UPSTREAM_LINGER_REPO_URL);
+    expect(DESKTOP_ABOUT_EXTERNAL_URLS.license).toBe(
+      UPSTREAM_LINGER_LICENSE_URL,
+    );
+    expect(DESKTOP_ABOUT_EXTERNAL_URLS.notice).toBe(UPSTREAM_LINGER_NOTICE_URL);
+
+    const setAboutPanelOptions = vi.fn();
+    applyDesktopAboutPanelOptions({ setAboutPanelOptions }, "0.16.20");
+    expect(setAboutPanelOptions).toHaveBeenCalledWith(options);
+    expect(() => applyDesktopAboutPanelOptions({}, "0.16.20")).not.toThrow();
   });
 
-  it("wires setAboutPanelOptions in main process entry and preserves copyright in desktop packaging", () => {
+  it("wires applyDesktopAboutPanelOptions in main process entry and preserves copyright in desktop packaging", () => {
     const mainIndex = readFileSync(
       path.join(DESKTOP_ROOT, "src/main/index.ts"),
       "utf8",
     );
-    expect(mainIndex).toContain(
-      "app.setAboutPanelOptions(buildDesktopAboutPanelOptions(VERSION))",
-    );
+    expect(mainIndex).toContain("applyDesktopAboutPanelOptions(app, VERSION)");
 
     const macPkg = readFileSync(
       path.join(DESKTOP_ROOT, "packaging/mac/package.py"),

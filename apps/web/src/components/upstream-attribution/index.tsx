@@ -3,13 +3,13 @@ import { useNavigate } from "react-router";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { upstreamAttributionMessages as m } from "./attribution.messages";
 import {
   UPSTREAM_LINGER_COPYRIGHT,
   UPSTREAM_LINGER_LICENSE_URL,
   UPSTREAM_LINGER_LOGO_SRC,
   UPSTREAM_LINGER_NAME,
-} from "./upstream-attribution.constants";
-import { upstreamAttributionMessages as m } from "./upstream-attribution.messages";
+} from "./constants";
 
 /** Renders the unmodified original upstream Linger mark (dark tile + amber dot). */
 export function UpstreamLingerMark({

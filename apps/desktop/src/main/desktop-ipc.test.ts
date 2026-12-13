@@ -9,6 +9,7 @@ import type { ChangelogReader } from "./changelog.js";
 import { ConfigStore, type DesktopConfig } from "./config.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { UpdateState } from "./updater.js";
+import { DESKTOP_ABOUT_EXTERNAL_URLS } from "./upstream-attribution.js";
 
 const handlers = vi.hoisted(
   () => new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
@@ -2202,26 +2203,13 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       f.invoke(IPC.aboutRevealPath, SERVER, "/etc/passwd"),
     ).rejects.toThrow();
 
-    await f.invoke(IPC.aboutOpenExternal, SERVER, "issues");
-    expect(openExternal).toHaveBeenCalledWith(
-      "https://github.com/oldwinter/linger/issues",
-    );
-    await f.invoke(IPC.aboutOpenExternal, SERVER, "upstream");
-    expect(openExternal).toHaveBeenCalledWith(
-      "https://github.com/simplexai-labs/linger",
-    );
-    await f.invoke(IPC.aboutOpenExternal, SERVER, "license");
-    expect(openExternal).toHaveBeenCalledWith(
-      "https://github.com/oldwinter/linger/blob/main/LICENSE",
-    );
-    await f.invoke(IPC.aboutOpenExternal, SERVER, "notice");
-    expect(openExternal).toHaveBeenCalledWith(
-      "https://github.com/oldwinter/linger/blob/main/NOTICE",
-    );
+    for (const [target, url] of Object.entries(DESKTOP_ABOUT_EXTERNAL_URLS)) {
+      await f.invoke(IPC.aboutOpenExternal, SERVER, target);
+      expect(openExternal).toHaveBeenCalledWith(url);
+    }
     await expect(
       f.invoke(IPC.aboutOpenExternal, SERVER, "https://evil.example.com"),
     ).rejects.toThrow();
-
     await f.invoke(IPC.aboutRestartApp, SERVER);
     expect(restartApp).toHaveBeenCalledOnce();
 

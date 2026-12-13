@@ -15,8 +15,8 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
-import { UpstreamAttributionAboutCard } from "@/components/upstream-attribution/upstream-attribution-about-card";
-import { UpstreamAttributionInline } from "@/components/upstream-attribution/upstream-linger-mark";
+import { UpstreamAttributionInline } from "@/components/upstream-attribution";
+import { UpstreamAttributionAboutCard } from "@/components/upstream-attribution/about-card";
 import type {
   DesktopAboutApi,
   DesktopAboutInfo,

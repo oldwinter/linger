@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 
-import { UpstreamAttributionFooter } from "@/components/upstream-attribution/upstream-linger-mark";
+import { UpstreamAttributionFooter } from "@/components/upstream-attribution";
 import { LANGUAGES, setLanguage, type Language } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";

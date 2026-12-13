@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
-import { UpstreamAttributionFooter } from "@/components/upstream-attribution/upstream-linger-mark";
+import { UpstreamAttributionFooter } from "@/components/upstream-attribution";
 import { useT } from "@/i18n/use-translation";
 
 import { authMessages as m } from "./auth.messages";

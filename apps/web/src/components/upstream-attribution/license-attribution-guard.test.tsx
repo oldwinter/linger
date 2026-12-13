@@ -23,8 +23,8 @@ import {
   UPSTREAM_LINGER_LOGO_SRC,
   UPSTREAM_LINGER_NOTICE_URL,
   UPSTREAM_LINGER_REPO_URL,
-} from "./upstream-attribution.constants";
-import { UpstreamAttributionRailItem } from "./upstream-linger-mark";
+} from "./constants";
+import { UpstreamAttributionRailItem } from "./index";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
