@@ -423,16 +423,15 @@ describe("searchBm25f fielded BM25F, union-top-2 abstention, and temporal rankin
     expect(dateNowSpy).not.toHaveBeenCalled();
     expect(randomSpy).not.toHaveBeenCalled();
 
-    // Static determinism guard on production source file.
-    const bm25fSourcePath = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "../../src/bm25f.ts",
-    );
-    const source = await fs.readFile(bm25fSourcePath, "utf8");
-    expect(source).not.toMatch(/\bDate\s*\.\s*now\s*\(/u);
-    expect(source).not.toMatch(/\bnew\s+Date\s*\(\s*\)/u);
-    expect(source).not.toMatch(/\bperformance\s*\.\s*now\s*\(/u);
-    expect(source).not.toMatch(/\bMath\s*\.\s*random\s*\(/u);
+    // Static determinism guard on production source files.
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    for (const rel of ["../../src/bm25f.ts", "../../src/bm25f-tokenizer.ts"]) {
+      const source = await fs.readFile(path.resolve(testDir, rel), "utf8");
+      expect(source).not.toMatch(/\bDate\s*\.\s*now\s*\(/u);
+      expect(source).not.toMatch(/\bnew\s+Date\s*\(\s*\)/u);
+      expect(source).not.toMatch(/\bperformance\s*\.\s*now\s*\(/u);
+      expect(source).not.toMatch(/\bMath\s*\.\s*random\s*\(/u);
+    }
   });
 
   it("gracefully degrades on plain-text documents and handles empty, punctuation, stopword, and long queries", () => {
