@@ -9,6 +9,7 @@
 
 export const PRIMARY_NAV_ITEM_IDS = [
   "messages",
+  "action-center",
   "library",
   "pulse",
   "wiki",
@@ -16,7 +17,6 @@ export const PRIMARY_NAV_ITEM_IDS = [
   "connectors",
   "briefing",
   "studio",
-  "action-center",
 ] as const;
 
 export type PrimaryNavItemId = (typeof PRIMARY_NAV_ITEM_IDS)[number];
@@ -26,7 +26,7 @@ type LegacyPulseNavItemId = (typeof LEGACY_PULSE_NAV_ITEM_IDS)[number];
 
 export type PrimaryNavPlacement = "primary" | "utility" | "hidden";
 
-export type PrimaryNavItemKind = "route" | "drawer";
+export type PrimaryNavItemKind = "route" | "panel";
 
 export interface PrimaryNavItemDefinition {
   readonly id: PrimaryNavItemId;
@@ -89,8 +89,8 @@ const DEFINITION_BY_ID: Readonly<
   },
   "action-center": {
     id: "action-center",
-    kind: "drawer",
-    defaultPlacement: "utility",
+    kind: "panel",
+    defaultPlacement: "primary",
     lockedVisible: false,
   },
 };
@@ -177,14 +177,61 @@ function uniqueValidOrderIds(raw: unknown): PrimaryNavItemId[] {
   return result;
 }
 
+const LEGACY_DEFAULT_ORDERS: readonly (readonly PrimaryNavItemId[])[] = [
+  [
+    "messages",
+    "library",
+    "pulse",
+    "wiki",
+    "dashboard",
+    "connectors",
+    "briefing",
+    "studio",
+    "action-center",
+  ],
+  [
+    "messages",
+    "library",
+    "pulse",
+    "wiki",
+    "dashboard",
+    "briefing",
+    "studio",
+    "connectors",
+    "action-center",
+  ],
+];
+const LEGACY_DEFAULT_UTILITY_IDS: readonly PrimaryNavItemId[] = [
+  "action-center",
+];
+const LEGACY_DEFAULT_HIDDEN_IDS: readonly PrimaryNavItemId[] = [
+  "briefing",
+  "studio",
+];
+
+function isLegacyDefaultSnapshot(
+  order: readonly PrimaryNavItemId[],
+  utilityIds: readonly PrimaryNavItemId[],
+  hiddenIds: readonly PrimaryNavItemId[],
+): boolean {
+  return (
+    LEGACY_DEFAULT_ORDERS.some((legacyOrder) =>
+      sameIdList(order, legacyOrder),
+    ) &&
+    sameIdList(utilityIds, LEGACY_DEFAULT_UTILITY_IDS) &&
+    sameIdList(hiddenIds, LEGACY_DEFAULT_HIDDEN_IDS)
+  );
+}
+
 /**
  * Validates and normalizes untrusted stored preferences.
  *
  * Unknown IDs from future releases are dropped safely, legacy Personal Pulse
  * entries (`moments`, `ideas`, `goals`) migrate into the unified `pulse` item
- * at the first encountered position, and any newly introduced registry items
- * missing from an older saved `order` are appended using their registry default
- * placement.
+ * at the first encountered position, untouched legacy default snapshots promote
+ * `action-center` into slot 2 beside Messages, and any newly introduced
+ * registry items missing from an older saved `order` are appended using their
+ * registry default placement.
  */
 export function normalizePrimaryNavPreferences(
   raw: unknown,
@@ -269,6 +316,17 @@ export function normalizePrimaryNavPreferences(
   // Respect canonical `order` inside `utilityIds` and `hiddenIds` for stability.
   const hiddenIds = order.filter((id) => hiddenSet.has(id));
   const utilityIds = order.filter((id) => utilitySet.has(id));
+
+  // Promote an untouched legacy default snapshot to the current default so
+  // users who never reordered the rail automatically get Live Center at #2.
+  if (isLegacyDefaultSnapshot(order, utilityIds, hiddenIds)) {
+    return {
+      version: 1,
+      order: [...DEFAULT_PRIMARY_NAV_PREFERENCES.order],
+      utilityIds: [...DEFAULT_PRIMARY_NAV_PREFERENCES.utilityIds],
+      hiddenIds: [...DEFAULT_PRIMARY_NAV_PREFERENCES.hiddenIds],
+    };
+  }
 
   return {
     version: 1,
