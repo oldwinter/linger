@@ -939,12 +939,20 @@ func evalR06ReasoningBloat(in EvalInput) (plannedFinding, bool) {
 
 func buildPiCompactionChange(modelID, beforeComp, afterComp string, targetReserve, targetKeep int) (ParamDiff, MutationStep) {
 	kComp := KnobPiCompactionPrefix + modelID
-	return ParamDiff{
-		KnobKey: kComp, Layer: LayerDaemon, TargetID: ptrString(modelID),
-		BeforeValue: beforeComp, AfterValue: afterComp,
-	}, MutationStep{
-		KnobKey: kComp, Layer: LayerDaemon, TargetID: modelID,
-		BeforeValue: beforeComp, AfterValue: afterComp,
-		Payload: map[string]any{"model_id": modelID, "reserve_tokens": targetReserve, "keep_recent_tokens": targetKeep},
+	diff := ParamDiff{
+		KnobKey:     kComp,
+		Layer:       LayerDaemon,
+		TargetID:    ptrString(modelID),
+		BeforeValue: beforeComp,
+		AfterValue:  afterComp,
 	}
+	step := MutationStep{
+		KnobKey:     kComp,
+		Layer:       LayerDaemon,
+		TargetID:    modelID,
+		BeforeValue: beforeComp,
+		AfterValue:  afterComp,
+		Payload:     map[string]any{"model_id": modelID, "reserve_tokens": targetReserve, "keep_recent_tokens": targetKeep},
+	}
+	return diff, step
 }
