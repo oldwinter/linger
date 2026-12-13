@@ -286,12 +286,9 @@ func (s *Service) CreateOrReuseHelperFromConversation(
 			if tidErr != nil {
 				return idempotency.Result{}, tidErr
 			}
-			_, targetReg, _, targetErr := loadSponsorHelperInTx(ctx, queries, accountID, tenantID, tid, false)
-			if targetErr != nil {
-				return idempotency.Result{}, targetErr
-			}
-			if targetReg.AgentType != "general" {
-				return idempotency.Result{}, ErrAgentUpdateUnavailable
+			lockedRow, lockErr := lockActiveGeneralHelperInTx(ctx, queries, accountID, tenantID, caller.ID, tid)
+			if lockErr != nil {
+				return idempotency.Result{}, lockErr
 			}
 			targetActorID = tid
 			reuseMode := httpapi.HelperReuseModeAddKnowledgeNote
@@ -336,10 +333,6 @@ func (s *Service) CreateOrReuseHelperFromConversation(
 				needSendBrief = true
 			default:
 				return idempotency.Result{}, ErrHelperInvalidInput
-			}
-			lockedRow, lockErr := lockAgentRegistrationRow(ctx, queries, tenantID, tid)
-			if lockErr != nil {
-				return idempotency.Result{}, lockErr
 			}
 			agentModel, err = buildTenantAgentModelInTx(ctx, queries, tenantID, caller.ID, lockedRow)
 			if err != nil {
@@ -681,4 +674,53 @@ func overlapScore(a, b map[string]struct{}) int {
 		}
 	}
 	return score
+}
+
+// lockActiveGeneralHelperInTx verifies sponsor access to an active general
+// Helper, acquires SELECT ... FOR UPDATE on its registration row, and rechecks
+// the locked row so concurrent archive or revocation cannot slip past the
+// initial read.
+func lockActiveGeneralHelperInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID, callerActorID, targetActorID string,
+) (store.GetAgentRegistrationForUpdateRow, error) {
+	_, targetReg, _, targetErr := loadSponsorHelperInTx(ctx, queries, accountID, tenantID, targetActorID, false)
+	if targetErr != nil {
+		return store.GetAgentRegistrationForUpdateRow{}, targetErr
+	}
+	if targetReg.AgentType != "general" {
+		return store.GetAgentRegistrationForUpdateRow{}, ErrAgentUpdateUnavailable
+	}
+	lockedRow, lockErr := lockAgentRegistrationRow(ctx, queries, tenantID, targetActorID)
+	if err := validateLockedActiveGeneralHelper(lockedRow, lockErr, callerActorID); err != nil {
+		return store.GetAgentRegistrationForUpdateRow{}, err
+	}
+	return lockedRow, nil
+}
+
+// validateLockedActiveGeneralHelper rechecks Helper registration state after
+// acquiring SELECT ... FOR UPDATE so concurrent archive/revocation cannot slip
+// past the initial non-locking read.
+func validateLockedActiveGeneralHelper(
+	lockedRow store.GetAgentRegistrationForUpdateRow,
+	lockErr error,
+	callerActorID string,
+) error {
+	if errors.Is(lockErr, pgx.ErrNoRows) {
+		return ErrHelperNotFound
+	}
+	if lockErr != nil {
+		return lockErr
+	}
+	if lockedRow.Status == "revoked" {
+		return ErrHelperNotFound
+	}
+	if lockedRow.CreatedByActorID != callerActorID {
+		return collaboration.ErrAgentSponsorRequired
+	}
+	if lockedRow.Status != "active" || lockedRow.AgentType != "general" {
+		return ErrAgentUpdateUnavailable
+	}
+	return nil
 }

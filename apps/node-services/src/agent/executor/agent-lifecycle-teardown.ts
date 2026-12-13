@@ -27,6 +27,7 @@ export interface AgentTeardownRuntime<TRuntimeSettings> {
   readonly contexts: Map<string, TeardownManagedContext>;
   readonly unboundContextKeys?: Set<string>;
   readonly unboundStopAttempts: Map<string, unknown>;
+  readonly heldWakes?: Map<string, unknown>;
   readonly bootstrapHints: Map<string, unknown>;
   readonly lazyRestoreReasons: Map<string, unknown>;
   readonly preparationContextKeys: Set<string>;
@@ -77,6 +78,7 @@ function collectAgentContextRefs<TRuntimeSettings>(
     runtime.unboundStopAttempts.keys(),
     runtime.terminalContextStops.keys(),
     ...(runtime.unboundContextKeys ? [runtime.unboundContextKeys] : []),
+    ...(runtime.heldWakes ? [runtime.heldWakes.keys()] : []),
   ];
   for (const source of keySources) {
     for (const key of source) {
@@ -129,6 +131,7 @@ async function stopAndClearAgentContexts<TRuntimeSettings>(
     runtime.contexts.delete(key);
     runtime.unboundContextKeys?.delete(key);
     runtime.unboundStopAttempts.delete(key);
+    runtime.heldWakes?.delete(key);
     runtime.bootstrapHints.delete(key);
     runtime.lazyRestoreReasons.delete(key);
     runtime.preparationContextKeys.delete(key);
@@ -179,19 +182,34 @@ export async function runAgentDeleteTeardown<TRuntimeSettings>(
         throw new Error("Agent deletion identity has changed Contexts");
       }
     }
-    for (const record of storedRecords) {
-      runtime.clearRestoreRetry(record.ref);
+    const initialRefs = collectAgentContextRefs(
+      runtime,
+      agentId,
+      storedRecords,
+    );
+    for (const ref of initialRefs.values()) {
+      runtime.clearRestoreRetry(ref);
     }
+    runtime.clearRestoreRetriesForAgent?.(agentId);
     await Promise.allSettled(
       [...runtime.contextPromises.values()]
         .filter((pending) => pending.agentId === agentId)
         .map(({ promise }) => promise),
     );
+    const settledRefs = collectAgentContextRefs(
+      runtime,
+      agentId,
+      storedRecords,
+    );
+    for (const [key, ref] of settledRefs) {
+      if (!initialRefs.has(key)) {
+        runtime.clearRestoreRetry(ref);
+      }
+    }
+    runtime.clearRestoreRetriesForAgent?.(agentId);
     await Promise.allSettled(
-      storedRecords.flatMap((record) => {
-        const operation = runtime.terminalContextStops.get(
-          encodeExecutionContextRef(record.ref),
-        );
+      [...settledRefs.keys()].flatMap((key) => {
+        const operation = runtime.terminalContextStops.get(key);
         return operation ? [operation] : [];
       }),
     );
@@ -203,7 +221,7 @@ export async function runAgentDeleteTeardown<TRuntimeSettings>(
       agentId,
       "deletion",
       contexts,
-      storedRecords.map((record) => encodeExecutionContextRef(record.ref)),
+      [...settledRefs.keys()],
       cleanupIdentity ? options.beforeIdentityRemoval : undefined,
       async () => {
         await runtime.contextStore.removeByAgent(agentId);
@@ -229,6 +247,7 @@ function hasAnyLocalContextState<TRuntimeSettings>(
       runtime.contexts.has(key) ||
       runtime.unboundContextKeys?.has(key) ||
       runtime.unboundStopAttempts.has(key) ||
+      runtime.heldWakes?.has(key) ||
       runtime.bootstrapHints.has(key) ||
       runtime.lazyRestoreReasons.has(key) ||
       runtime.preparationContextKeys.has(key) ||
@@ -310,5 +329,82 @@ export async function runAgentSuspendTeardown<TRuntimeSettings>(
     return "suspended";
   } finally {
     runtime.deletingAgents.delete(agentId);
+  }
+}
+
+export class AgentTeardownCoordinator {
+  readonly #deletionPromises = new Map<
+    AgentId,
+    Promise<"deleted" | "not_found">
+  >();
+  readonly #deactivationPromises = new Map<
+    AgentId,
+    Promise<"deleted" | "suspended" | "not_found">
+  >();
+  readonly #suspendPromises = new Map<
+    AgentId,
+    Promise<"suspended" | "not_found">
+  >();
+
+  async deleteAgent(
+    agentId: AgentId,
+    runDelete: () => Promise<"deleted" | "not_found">,
+  ): Promise<"deleted" | "not_found"> {
+    const current = this.#deletionPromises.get(agentId);
+    if (current) return current;
+    const deletion = (async (): Promise<"deleted" | "not_found"> => {
+      const activeSuspend = this.#suspendPromises.get(agentId);
+      if (activeSuspend) {
+        await Promise.allSettled([activeSuspend]);
+      }
+      return runDelete();
+    })();
+    this.#deletionPromises.set(agentId, deletion);
+    try {
+      return await deletion;
+    } finally {
+      if (this.#deletionPromises.get(agentId) === deletion) {
+        this.#deletionPromises.delete(agentId);
+      }
+    }
+  }
+
+  async deactivateInactiveAgent(
+    agentId: AgentId,
+    checkDeletionIdentity: () => Promise<unknown>,
+    runDelete: () => Promise<"deleted" | "not_found">,
+    runSuspend: () => Promise<"suspended" | "not_found">,
+  ): Promise<"deleted" | "suspended" | "not_found"> {
+    const activeDeletion = this.#deletionPromises.get(agentId);
+    if (activeDeletion) return activeDeletion;
+    const current = this.#deactivationPromises.get(agentId);
+    if (current) return current;
+    const deactivation = (async (): Promise<
+      "deleted" | "suspended" | "not_found"
+    > => {
+      const deletionIdentity = await checkDeletionIdentity();
+      const concurrentDeletion = this.#deletionPromises.get(agentId);
+      if (concurrentDeletion) return concurrentDeletion;
+      if (deletionIdentity) {
+        return this.deleteAgent(agentId, runDelete);
+      }
+      const suspend = runSuspend();
+      this.#suspendPromises.set(agentId, suspend);
+      try {
+        return await suspend;
+      } finally {
+        if (this.#suspendPromises.get(agentId) === suspend) {
+          this.#suspendPromises.delete(agentId);
+        }
+      }
+    })();
+    this.#deactivationPromises.set(agentId, deactivation);
+    try {
+      return await deactivation;
+    } finally {
+      if (this.#deactivationPromises.get(agentId) === deactivation) {
+        this.#deactivationPromises.delete(agentId);
+      }
+    }
   }
 }

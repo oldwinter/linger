@@ -243,23 +243,16 @@ func (s *Service) CommitHelperHandoff(
 
 		if request.Mode == httpapi.HelperHandoffModeToExistingHelper {
 			tid := *targetActorIDPtr
-			_, targetReg, targetActor, targetErr := loadSponsorHelperInTx(ctx, queries, accountID, tenantID, tid, false)
+			lockedRow, targetErr := lockActiveGeneralHelperInTx(ctx, queries, accountID, tenantID, caller.ID, tid)
 			if targetErr != nil {
 				return idempotency.Result{}, targetErr
 			}
-			if targetReg.AgentType != "general" {
-				return idempotency.Result{}, ErrAgentUpdateUnavailable
-			}
 			targetActorID = tid
-			targetAgentName = targetActor.DisplayName
-			lockedRow, lockErr := lockAgentRegistrationRow(ctx, queries, tenantID, tid)
-			if lockErr != nil {
-				return idempotency.Result{}, lockErr
-			}
 			targetAgent, err = buildTenantAgentModelInTx(ctx, queries, tenantID, caller.ID, lockedRow)
 			if err != nil {
 				return idempotency.Result{}, err
 			}
+			targetAgentName = targetAgent.Actor.DisplayName
 		} else {
 			spec := request.NewHelper
 			if err := lockAgentSponsorAdvisory(ctx, queries, caller.ID); err != nil {

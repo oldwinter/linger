@@ -8,6 +8,7 @@ import {
   type AgentLogger,
 } from "../observability/agent-log.js";
 import {
+  AgentTeardownCoordinator,
   runAgentDeleteTeardown,
   runAgentSuspendTeardown,
   type AgentTeardownRuntime,
@@ -234,14 +235,7 @@ export class ExecutorRegistry<
     ReturnType<typeof setTimeout>
   >();
   readonly #deletingAgents = new Set<AgentId>();
-  readonly #deletionPromises = new Map<
-    AgentId,
-    Promise<"deleted" | "not_found">
-  >();
-  readonly #deactivationPromises = new Map<
-    AgentId,
-    Promise<"deleted" | "suspended" | "not_found">
-  >();
+  readonly #teardownCoordinator = new AgentTeardownCoordinator();
   readonly #agentLifecycle = new AgentLifecycleCoordinator();
   readonly #operations = new Set<Promise<unknown>>();
   readonly #deferredContextRestores = new Map<
@@ -1080,48 +1074,25 @@ export class ExecutorRegistry<
     agentId: AgentId,
     options: AgentDeletionOptions = {},
   ): Promise<"deleted" | "not_found"> {
-    return this.#duringOpen(async () => {
-      const current = this.#deletionPromises.get(agentId);
-      if (current) return current;
-      const deletion = this.#deleteAgent(agentId, options);
-      this.#deletionPromises.set(agentId, deletion);
-      try {
-        return await deletion;
-      } finally {
-        if (this.#deletionPromises.get(agentId) === deletion) {
-          this.#deletionPromises.delete(agentId);
-        }
-      }
-    });
+    return this.#duringOpen(() =>
+      this.#teardownCoordinator.deleteAgent(agentId, () =>
+        this.#deleteAgent(agentId, options),
+      ),
+    );
   }
 
   async deactivateInactiveAgent(
     agentId: AgentId,
     options: AgentDeletionOptions = {},
   ): Promise<"deleted" | "suspended" | "not_found"> {
-    return this.#duringOpen(async () => {
-      const activeDeletion = this.#deletionPromises.get(agentId);
-      if (activeDeletion) return activeDeletion;
-      const current = this.#deactivationPromises.get(agentId);
-      if (current) return current;
-      const deactivation = (async (): Promise<
-        "deleted" | "suspended" | "not_found"
-      > => {
-        const deletionIdentity =
-          await this.#ghostStore.getDeletionIdentity?.(agentId);
-        return deletionIdentity
-          ? this.deleteAgent(agentId, options)
-          : this.#suspendAgent(agentId, options);
-      })();
-      this.#deactivationPromises.set(agentId, deactivation);
-      try {
-        return await deactivation;
-      } finally {
-        if (this.#deactivationPromises.get(agentId) === deactivation) {
-          this.#deactivationPromises.delete(agentId);
-        }
-      }
-    });
+    return this.#duringOpen(() =>
+      this.#teardownCoordinator.deactivateInactiveAgent(
+        agentId,
+        async () => this.#ghostStore.getDeletionIdentity?.(agentId),
+        () => this.#deleteAgent(agentId, options),
+        () => this.#suspendAgent(agentId, options),
+      ),
+    );
   }
 
   close(options: { readonly runGracePeriodMs?: number } = {}): Promise<void> {
@@ -2718,6 +2689,7 @@ export class ExecutorRegistry<
       contexts: this.#contexts,
       unboundContextKeys: this.#unboundContextKeys,
       unboundStopAttempts: this.#unboundStopAttempts,
+      heldWakes: this.#heldWakes,
       bootstrapHints: this.#bootstrapHints,
       lazyRestoreReasons: this.#lazyRestoreReasons,
       preparationContextKeys: this.#preparationContextKeys,
