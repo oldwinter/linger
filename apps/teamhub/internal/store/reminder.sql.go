@@ -899,6 +899,30 @@ WHERE reminder.tenant_id = $1::text
   AND reminder.enabled
   AND reminder.wait_event_source = 'quota_reset'
   AND ($2::text = '' OR reminder.wait_event_key = $2::text)
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
+  )
 ORDER BY reminder.next_run_at ASC NULLS LAST, reminder.id ASC
 LIMIT 100
 `
@@ -1127,6 +1151,30 @@ WHERE reminder.tenant_id = $1::text
       WHERE member.room_id = reminder.room_id
         AND member.tenant_id = reminder.tenant_id
         AND member.actor_id = $4::text
+  )
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
   )
 ORDER BY reminder.created_at ASC, reminder.id ASC
 `
@@ -1382,6 +1430,41 @@ WHERE reminder.tenant_id=$2::text
     OR reminder.room_id=$3::text
   )
   AND (
+    $3::text IS NOT NULL
+    OR (
+      (
+        room.direct_agent_actor_id IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM agent_registrations peer
+          WHERE peer.actor_id=room.direct_agent_actor_id
+            AND peer.tenant_id=room.tenant_id
+            AND peer.status='active'
+        )
+      )
+      AND (
+        reminder.template_agent_actor_id IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM agent_registrations template_agent
+          WHERE template_agent.actor_id=reminder.template_agent_actor_id
+            AND template_agent.tenant_id=reminder.tenant_id
+            AND template_agent.status='active'
+        )
+      )
+      AND (
+        reminder.mention_actor_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1
+          FROM agent_registrations mentioned
+          WHERE mentioned.actor_id=reminder.mention_actor_id
+            AND mentioned.tenant_id=reminder.tenant_id
+            AND mentioned.status<>'active'
+        )
+      )
+    )
+  )
+  AND (
     $4::boolean IS NULL
     OR reminder.enabled=$4::boolean
   )
@@ -1479,6 +1562,30 @@ WHERE reminder.id = $1::text
   AND reminder.tenant_id = $2::text
   AND reminder.cadence_kind = 'once_wait'
   AND reminder.enabled
+  AND (
+      room.direct_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room.direct_agent_actor_id
+            AND reg.tenant_id = room.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.template_agent_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      reminder.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = reminder.mention_actor_id
+            AND reg.tenant_id = reminder.tenant_id
+            AND reg.status <> 'active'
+      )
+  )
 FOR UPDATE OF reminder
 `
 
@@ -2146,10 +2253,34 @@ WHERE id=$19::text
   AND tenant_id=$20::text
   AND room_id=$21::text
   AND revision=$22::bigint
-  AND (NOT $17::boolean OR template_agent_actor_id IS NULL OR EXISTS (
-      SELECT 1 FROM agent_registrations registration
-      WHERE registration.actor_id=room_reminders.template_agent_actor_id AND registration.status='active'
-  ))
+  AND (
+    NOT $17::boolean
+    OR (
+      (
+        template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations registration
+          WHERE registration.actor_id=room_reminders.template_agent_actor_id AND registration.status='active'
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM rooms room
+        JOIN agent_registrations registration
+          ON registration.actor_id=room.direct_agent_actor_id
+         AND registration.tenant_id=room.tenant_id
+        WHERE room.id=room_reminders.room_id
+          AND room.direct_agent_actor_id IS NOT NULL
+          AND registration.status<>'active'
+      )
+      AND (
+        $3::text IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations registration
+          WHERE registration.actor_id=$3::text
+            AND registration.tenant_id=room_reminders.tenant_id
+            AND registration.status<>'active'
+        )
+      )
+    )
+  )
 RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
@@ -2284,6 +2415,30 @@ WHERE id = $6::text
         AND room.tenant_id = room_reminders.tenant_id
         AND room.deleted_at IS NULL
         AND room.archived_at IS NULL
+        AND (
+            room.direct_agent_actor_id IS NULL OR EXISTS (
+                SELECT 1 FROM agent_registrations reg
+                WHERE reg.actor_id = room.direct_agent_actor_id
+                  AND reg.tenant_id = room.tenant_id
+                  AND reg.status = 'active'
+            )
+        )
+  )
+  AND (
+      room_reminders.template_agent_actor_id IS NULL OR EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room_reminders.template_agent_actor_id
+            AND reg.tenant_id = room_reminders.tenant_id
+            AND reg.status = 'active'
+      )
+  )
+  AND (
+      room_reminders.mention_actor_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_registrations reg
+          WHERE reg.actor_id = room_reminders.mention_actor_id
+            AND reg.tenant_id = room_reminders.tenant_id
+            AND reg.status <> 'active'
+      )
   )
   AND EXISTS (
       SELECT 1

@@ -59,27 +59,9 @@ func (s *Service) executeTenantAgentDeletionAttempt(
 	if err != nil {
 		return idempotency.Result{}, err
 	}
-	roomIDs, err := lockAgentRoomMembershipsForPendingDecisionCheck(ctx, queries, tenantID, actorID)
+	roomIDs, err := lockAgentRoomsAndAuthority(ctx, queries, tenantID, actorID)
 	if err != nil {
 		return idempotency.Result{}, err
-	}
-	// Admissions take Room locks before the Agent lock, so the Agent lock
-	// follows the scan. An admission that held it first has committed a Room
-	// the scan missed; that Room cannot be locked now without inverting the
-	// order, so the deletion starts over and scans it.
-	if err := tenantmembership.LockAgent(ctx, queries, actorID); err != nil {
-		return idempotency.Result{}, err
-	}
-	currentRoomIDs, err := queries.ListAgentRoomIDsForPendingDecisionCheck(ctx, store.ListAgentRoomIDsForPendingDecisionCheckParams{
-		TenantID: tenantID, ActorID: actorID,
-	})
-	if err != nil {
-		return idempotency.Result{}, err
-	}
-	for _, roomID := range currentRoomIDs {
-		if !slices.Contains(roomIDs, roomID) {
-			return idempotency.Result{}, errAgentRoomsChanged
-		}
 	}
 	// The registration row is locked later, after the membership rows, in the
 	// order Room reception and deletion take them.
@@ -163,7 +145,7 @@ func (s *Service) revokeTenantAgentInTx(ctx context.Context, tx pgx.Tx, tenantID
 	if err != nil {
 		return err
 	}
-	if registration.Status != "active" {
+	if registration.Status != "active" && registration.Status != "archived" {
 		return ErrAgentDeletionUnavailable
 	}
 	affectedRoomIDs := append(append([]string(nil), roomIDs...), deletingDirectRoomID)
@@ -224,6 +206,37 @@ func lockAgentRoomMembershipsForDeletion(
 	}
 	if err := roomcreation.LockMemberships(ctx, queries, roomIDs...); err != nil {
 		return nil, err
+	}
+	return roomIDs, nil
+}
+
+func lockAgentRoomsAndAuthority(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	actorID string,
+) ([]string, error) {
+	roomIDs, err := lockAgentRoomMembershipsForPendingDecisionCheck(ctx, queries, tenantID, actorID)
+	if err != nil {
+		return nil, err
+	}
+	// Admissions take Room locks before the Agent lock, so the Agent lock
+	// follows the scan. An admission that held it first has committed a Room
+	// the scan missed; that Room cannot be locked now without inverting the
+	// order, so the caller retries and scans it.
+	if err := tenantmembership.LockAgent(ctx, queries, actorID); err != nil {
+		return nil, err
+	}
+	currentRoomIDs, err := queries.ListAgentRoomIDsForPendingDecisionCheck(ctx, store.ListAgentRoomIDsForPendingDecisionCheckParams{
+		TenantID: tenantID, ActorID: actorID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, roomID := range currentRoomIDs {
+		if !slices.Contains(roomIDs, roomID) {
+			return nil, errAgentRoomsChanged
+		}
 	}
 	return roomIDs, nil
 }

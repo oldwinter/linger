@@ -55,20 +55,21 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 		return httpapi.Room{}, ErrRoomOwnerRequired
 	}
 	var (
-		directPeer       *store.Actor
-		directPeerActive bool
+		directPeer         *store.Actor
+		directPeerActive   bool
+		directPeerArchived bool
 	)
 	if isDirect, err := queries.IsDirectRoom(ctx, roomID); err != nil {
 		return httpapi.Room{}, err
 	} else if isDirect {
-		// Mirror Room deletion policy: active Direct Rooms and Human-Human Direct
-		// Rooms remain immutable; an owner may archive an inactive Direct Room
-		// whose peer Agent has been deleted.
-		peerActive, peerErr := queries.DirectRoomPeerIsActive(ctx, roomID)
+		// Mirror Room deletion policy: active and archived Direct Rooms, plus
+		// Human-Human Direct Rooms, remain immutable; an owner may archive an
+		// inactive Direct Room only after its peer Agent is permanently revoked.
+		peerNotRevoked, peerErr := queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
 		if peerErr != nil {
 			return httpapi.Room{}, peerErr
 		}
-		if peerActive {
+		if peerNotRevoked {
 			return httpapi.Room{}, ErrDirectRoomImmutable
 		}
 		if room.SideChatOfRoomID.Valid {
@@ -84,6 +85,7 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 			}
 			directPeer = &actor
 			directPeerActive = peer.Active
+			directPeerArchived = peer.Archived
 		} else {
 			peer, peerErr := queries.GetDirectRoomPeerForAccount(ctx, store.GetDirectRoomPeerForAccountParams{
 				RoomID: roomID, AccountID: accountID,
@@ -97,6 +99,7 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 			}
 			directPeer = &actor
 			directPeerActive = peer.Active
+			directPeerArchived = peer.Archived
 		}
 	}
 	if managed, err := queries.HasWorkRoomLink(ctx, roomID); err != nil {
@@ -112,9 +115,9 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 		}
 		if directPeer != nil {
 			if current.SideChatOfRoomID.Valid {
-				return sideChatRoomModel(current, creator, *directPeer, directPeerActive), nil
+				return sideChatRoomModel(current, creator, *directPeer, directPeerActive, directPeerArchived), nil
 			}
-			return directRoomModel(current, creator, *directPeer, directPeerActive), nil
+			return directRoomModel(current, creator, *directPeer, directPeerActive, directPeerArchived), nil
 		}
 		return roomModel(current, creator), nil
 	}

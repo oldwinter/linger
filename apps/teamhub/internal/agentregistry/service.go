@@ -8,6 +8,7 @@
 package agentregistry
 
 import (
+	"context"
 	"log/slog"
 	"regexp"
 
@@ -17,10 +18,19 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
 
 // localComputerIDPattern matches Local Computer and workspace grant IDs.
 var localComputerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// HelperWorkItemService provides the Work Item commands Helper workflows reuse.
+type HelperWorkItemService interface {
+	CreateForHuman(ctx context.Context, accountID, tenantID, key string, input workitem.CreateInput) (workitem.Result[workitem.Item], error)
+	TransitionForHuman(ctx context.Context, accountID, workItemID, key string, input workitem.TransitionInput) (workitem.Result[workitem.Item], error)
+	UpdateForHuman(ctx context.Context, accountID, workItemID, key string, input workitem.UpdateInput) (workitem.Result[workitem.Item], error)
+	CreateCommentForHuman(ctx context.Context, accountID, workItemID, key string, input workitem.CommentInput) (workitem.Result[workitem.Comment], error)
+}
 
 // Service runs Agent registration commands and reads.
 type Service struct {
@@ -29,6 +39,7 @@ type Service struct {
 	artifacts       artifactstore.ObjectStore
 	collaboration   *collaboration.Service
 	agentManagement roomagent.AgentManagement
+	workItems       HelperWorkItemService
 	logger          *slog.Logger
 	anotherMeState  anotherMePlacementState
 }
@@ -40,6 +51,12 @@ func New(pool *pgxpool.Pool, artifacts artifactstore.ObjectStore, rooms *collabo
 		pool: pool, queries: store.New(pool), artifacts: artifacts,
 		collaboration: rooms, agentManagement: agentManagement, logger: logger,
 	}
+}
+
+// SetWorkItemService attaches the Work Item service used by Helper goal
+// completion, handoffs, and conversation-to-helper reuse workflows.
+func (s *Service) SetWorkItemService(workItems HelperWorkItemService) {
+	s.workItems = workItems
 }
 
 func textValue(value string) pgtype.Text {

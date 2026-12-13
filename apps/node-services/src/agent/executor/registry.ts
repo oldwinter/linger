@@ -8,6 +8,11 @@ import {
   type AgentLogger,
 } from "../observability/agent-log.js";
 import {
+  runAgentDeleteTeardown,
+  runAgentSuspendTeardown,
+  type AgentTeardownRuntime,
+} from "./agent-lifecycle-teardown.js";
+import {
   AgentIdentityResolutionError,
   AgentManagerError,
   isActivationPending,
@@ -1083,6 +1088,20 @@ export class ExecutorRegistry<
           this.#deletionPromises.delete(agentId);
         }
       }
+    });
+  }
+
+  async deactivateInactiveAgent(
+    agentId: AgentId,
+    options: AgentDeletionOptions = {},
+  ): Promise<"deleted" | "suspended" | "not_found"> {
+    return this.#duringOpen(async () => {
+      const deletionIdentity =
+        await this.#ghostStore.getDeletionIdentity?.(agentId);
+      if (deletionIdentity) {
+        return this.deleteAgent(agentId, options);
+      }
+      return this.#suspendAgent(agentId, options);
     });
   }
 
@@ -2645,108 +2664,43 @@ export class ExecutorRegistry<
     }
   }
 
-  async #deleteAgent(
+  #deleteAgent(
     agentId: AgentId,
     options: AgentDeletionOptions,
   ): Promise<"deleted" | "not_found"> {
-    const ghost = await this.#ghostStore.get(agentId);
-    const deletionIdentity = ghost
-      ? null
-      : await this.#ghostStore.getDeletionIdentity?.(agentId);
-    const cleanupIdentity = ghost ?? deletionIdentity;
+    return runAgentDeleteTeardown(this.#teardownRuntime(), agentId, options);
+  }
 
-    this.#deletingAgents.add(agentId);
-    try {
-      this.#clearIdentityRetryTimer(agentId);
-      this.#clearDetachedMaintenanceTimersForAgent(agentId);
-      const storedRecords = await this.#contextStore.listByAgent(agentId);
-      if (deletionIdentity) {
-        const expectedKeys = new Set(
-          deletionIdentity.contextRefs.map(encodeExecutionContextRef),
-        );
-        if (
-          deletionIdentity.agentId !== agentId ||
-          expectedKeys.size !== storedRecords.length ||
-          storedRecords.some(
-            ({ ref }) => !expectedKeys.has(encodeExecutionContextRef(ref)),
-          )
-        )
-          throw new Error("Agent deletion identity has changed Contexts");
-      }
-      for (const record of storedRecords) {
-        this.#clearRestoreRetry(record.ref);
-      }
-      await Promise.allSettled(
-        [...this.#contextPromises.values()]
-          .filter((pending) => pending.agentId === agentId)
-          .map(({ promise }) => promise),
-      );
-      await Promise.allSettled(
-        storedRecords.flatMap((record) => {
-          const operation = this.#terminalContextStops.get(
-            encodeExecutionContextRef(record.ref),
-          );
-          return operation ? [operation] : [];
-        }),
-      );
-      const contexts = [...this.#contexts.values()].filter(
-        (context) => context.ref.agentId === agentId,
-      );
-      // Commit Runner cleanup before deactivation can need an offline Computer.
-      if (cleanupIdentity) await options.beforeIdentityRemoval?.();
+  #suspendAgent(
+    agentId: AgentId,
+    options: AgentDeletionOptions,
+  ): Promise<"suspended" | "not_found"> {
+    return runAgentSuspendTeardown(this.#teardownRuntime(), agentId, options);
+  }
 
-      const behaviorStops = await Promise.allSettled(
-        contexts.map((context) => context.releaseFeatures()),
-      );
-      const shellStops = await Promise.allSettled(
-        contexts.map((context) => context.requestPermanentStop()),
-      );
-      const failures = [...behaviorStops, ...shellStops].flatMap((result) =>
-        result.status === "rejected" ? [result.reason] : [],
-      );
-      if (failures.length > 0) {
-        throw new AggregateError(
-          failures,
-          `Agent "${agentId}" deletion failed to stop all Execution Contexts`,
-        );
-      }
-      for (const context of contexts) context.stopForwardingTurnTerminals();
-
-      await this.#contextStore.removeByAgent(agentId);
-      for (const context of contexts) {
-        const key = encodeExecutionContextRef(context.ref);
-        this.#contexts.delete(key);
-        this.#unboundStopAttempts.delete(key);
-        this.#bootstrapHints.delete(key);
-      }
-      for (const record of storedRecords) {
-        const key = encodeExecutionContextRef(record.ref);
-        this.#unboundStopAttempts.delete(key);
-        this.#bootstrapHints.delete(key);
-        this.#lazyRestoreReasons.delete(key);
-        this.#preparationContextKeys.delete(key);
-        this.#terminalContextKeys.delete(key);
-        this.#terminalContextStops.delete(key);
-      }
-
-      await Promise.allSettled(
-        this.#identityPromises.has(agentId)
-          ? [this.#identityPromises.get(agentId)!]
-          : [],
-      );
-      this.#identityPromises.delete(agentId);
-      this.#resolvedIdentities.delete(agentId);
-      this.#identityRetryAttempts.delete(agentId);
-      this.#identityResolutionStartedAt.delete(agentId);
-      this.#identityTerminalFailures.delete(agentId);
-      if (!cleanupIdentity) return "not_found";
-      return (await this.#ghostStore.remove(agentId)) === "removed" ||
-        deletionIdentity
-        ? "deleted"
-        : "not_found";
-    } finally {
-      this.#deletingAgents.delete(agentId);
-    }
+  #teardownRuntime(): AgentTeardownRuntime<TRuntimeSettings> {
+    return {
+      deletingAgents: this.#deletingAgents,
+      ghostStore: this.#ghostStore,
+      contextStore: this.#contextStore,
+      contextPromises: this.#contextPromises,
+      contexts: this.#contexts,
+      unboundStopAttempts: this.#unboundStopAttempts,
+      bootstrapHints: this.#bootstrapHints,
+      lazyRestoreReasons: this.#lazyRestoreReasons,
+      preparationContextKeys: this.#preparationContextKeys,
+      terminalContextKeys: this.#terminalContextKeys,
+      terminalContextStops: this.#terminalContextStops,
+      identityPromises: this.#identityPromises,
+      resolvedIdentities: this.#resolvedIdentities,
+      identityRetryAttempts: this.#identityRetryAttempts,
+      identityResolutionStartedAt: this.#identityResolutionStartedAt,
+      identityTerminalFailures: this.#identityTerminalFailures,
+      clearIdentityRetryTimer: (id) => this.#clearIdentityRetryTimer(id),
+      clearDetachedMaintenanceTimers: (id) =>
+        this.#clearDetachedMaintenanceTimersForAgent(id),
+      clearRestoreRetry: (ref) => this.#clearRestoreRetry(ref),
+    };
   }
 
   async #requireIdentityResolvedGhost(

@@ -223,6 +223,48 @@ func TerminateContextsForAgentRevocation(
 	return nil
 }
 
+// SuspendContextsForAgentArchive suspends every open Execution Context of an
+// archived Agent without marking terminal_reason, cancels unfinished Local Runs,
+// and settles waiting steering inputs so the Agent stops executing cleanly
+// while remaining restorable.
+func SuspendContextsForAgentArchive(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentActorID string,
+) ([]string, error) {
+	if queries == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
+		return nil, ErrInvalid
+	}
+	contextKeys, err := queries.SuspendOpenAgentExecutionContextsForArchive(ctx, store.SuspendOpenAgentExecutionContextsForArchiveParams{
+		TenantID: tenantID, AgentActorID: agentActorID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var canceledRunIDs []string
+	for _, contextKey := range contextKeys {
+		runIDs, err := queries.ListUnfinishedAgentContextLocalRuns(ctx, contextKey)
+		if err != nil {
+			return nil, err
+		}
+		terminated, err := TerminateLocalRuns(ctx, queries, runIDs, json.RawMessage(`{"type":"canceled","reason":"agent_archived"}`))
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range terminated {
+			canceledRunIDs = append(canceledRunIDs, item.RunID)
+		}
+		if _, err := queries.SettleAgentContextInputsForAgentArchive(ctx, contextKey); err != nil {
+			return nil, err
+		}
+		if err := scheduleAgentLocalWorkSettledAfterTx(ctx, queries, contextKey, terminated); err != nil {
+			return nil, err
+		}
+	}
+	return canceledRunIDs, nil
+}
+
 // terminateContextRuntimeForDeletion runs the Runtime side of a context that was
 // just marked context_deleted: cancel its Local Runs and settle its waiting
 // inputs.

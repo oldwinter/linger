@@ -71,16 +71,16 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 			}
 		}
 		if direct || channel {
-			// A Direct or Channel Room is immutable while its peer Agent is live.
-			// Once its peer Agent is gone the Room can never carry another
-			// message, and its owner is left with a dead entry no action could
-			// clear, so let them retire it. A live peer, and a Direct Room
-			// between two Humans, stay immutable.
-			peerActive, peerErr := queries.DirectRoomPeerIsActive(ctx, roomID)
+			// A Direct or Channel Room is immutable while its peer Agent is active or
+			// archived (restorable). Once its peer Agent is permanently revoked the
+			// Room can never carry another message, so its owner may retire it. A
+			// live or archived peer, and a Direct Room between two Humans, stay
+			// immutable.
+			peerNotRevoked, peerErr := queries.DirectRoomPeerIsNotRevoked(ctx, roomID)
 			if peerErr != nil {
 				return peerErr
 			}
-			if peerActive {
+			if peerNotRevoked {
 				return ErrDirectRoomImmutable
 			}
 		}

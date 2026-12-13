@@ -14,36 +14,92 @@ import (
 const agentRegistrationCursorExists = `-- name: AgentRegistrationCursorExists :one
 SELECT EXISTS (
   SELECT 1 FROM agent_registrations registration
+  JOIN actors agent
+    ON agent.id=registration.actor_id AND agent.tenant_id=registration.tenant_id
   JOIN actors caller
     ON caller.tenant_id=registration.tenant_id
    AND caller.account_id=$1::text
    AND caller.kind='human'
   WHERE registration.actor_id=$2::text
     AND registration.tenant_id=$3::text
-    AND registration.status='active'
     AND (
-      registration.visibility_scope='workspace' OR
-      registration.created_by_actor_id=caller.id OR
-      EXISTS (
-        SELECT 1
-        FROM active_room_members caller_membership
-        JOIN active_room_members agent_membership
-          ON agent_membership.room_id=caller_membership.room_id
-         AND agent_membership.actor_id=registration.actor_id
-        WHERE caller_membership.actor_id=caller.id
+      (
+        $4::text IN ('', 'active')
+        AND registration.status='active'
+        AND (
+          registration.visibility_scope='workspace' OR
+          registration.created_by_actor_id=caller.id OR
+          EXISTS (
+            SELECT 1
+            FROM active_room_members caller_membership
+            JOIN active_room_members agent_membership
+              ON agent_membership.room_id=caller_membership.room_id
+             AND agent_membership.actor_id=registration.actor_id
+            WHERE caller_membership.actor_id=caller.id
+          )
+        )
       )
+      OR (
+        $4::text='archived'
+        AND registration.status='archived'
+        AND registration.created_by_actor_id=caller.id
+      )
+      OR (
+        $4::text='all'
+        AND (
+          (
+            registration.status='active'
+            AND (
+              registration.visibility_scope='workspace' OR
+              registration.created_by_actor_id=caller.id OR
+              EXISTS (
+                SELECT 1
+                FROM active_room_members caller_membership
+                JOIN active_room_members agent_membership
+                  ON agent_membership.room_id=caller_membership.room_id
+                 AND agent_membership.actor_id=registration.actor_id
+                WHERE caller_membership.actor_id=caller.id
+              )
+            )
+          )
+          OR (
+            registration.status='archived'
+            AND registration.created_by_actor_id=caller.id
+          )
+        )
+      )
+    )
+    AND (
+      $5::text='' OR
+      registration.helper_purpose=$5::text
+    )
+    AND (
+      $6::text='' OR
+      strpos(lower(agent.display_name), lower($6::text))>0 OR
+      strpos(lower(registration.description), lower($6::text))>0 OR
+      strpos(lower(coalesce(agent.handle, '')), lower($6::text))>0
     )
 )
 `
 
 type AgentRegistrationCursorExistsParams struct {
-	AccountID string `json:"account_id"`
-	ActorID   string `json:"actor_id"`
-	TenantID  string `json:"tenant_id"`
+	AccountID     string `json:"account_id"`
+	ActorID       string `json:"actor_id"`
+	TenantID      string `json:"tenant_id"`
+	StatusFilter  string `json:"status_filter"`
+	PurposeFilter string `json:"purpose_filter"`
+	SearchQuery   string `json:"search_query"`
 }
 
 func (q *Queries) AgentRegistrationCursorExists(ctx context.Context, arg AgentRegistrationCursorExistsParams) (bool, error) {
-	row := q.db.QueryRow(ctx, agentRegistrationCursorExists, arg.AccountID, arg.ActorID, arg.TenantID)
+	row := q.db.QueryRow(ctx, agentRegistrationCursorExists,
+		arg.AccountID,
+		arg.ActorID,
+		arg.TenantID,
+		arg.StatusFilter,
+		arg.PurposeFilter,
+		arg.SearchQuery,
+	)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -63,13 +119,15 @@ SET description=$1::text,runtime_model=$2::text,
     configuration_revision=$7::bigint,
     runtime_configuration_revision=$7::bigint,
     instructions=$8::text,
-    follows_another_me_runtime=$9::boolean,
+    helper_purpose=$9::text,
+    helper_rule=$10::text,
+    follows_another_me_runtime=$11::boolean,
     pending_runtime_type=NULL,
     pending_runtime_model=NULL,
     pending_runtime_reasoning_effort=NULL,
     updated_at=now()
-WHERE actor_id=$10::text AND tenant_id=$11::text AND status='active'
-  AND configuration_revision=$12::bigint
+WHERE actor_id=$12::text AND tenant_id=$13::text AND status='active'
+  AND configuration_revision=$14::bigint
 `
 
 type ApplyAgentConfigurationUpdateParams struct {
@@ -81,6 +139,8 @@ type ApplyAgentConfigurationUpdateParams struct {
 	WorkspaceGrantID        string      `json:"workspace_grant_id"`
 	NextRevision            int64       `json:"next_revision"`
 	Instructions            string      `json:"instructions"`
+	HelperPurpose           pgtype.Text `json:"helper_purpose"`
+	HelperRule              string      `json:"helper_rule"`
 	FollowsAnotherMeRuntime bool        `json:"follows_another_me_runtime"`
 	ActorID                 string      `json:"actor_id"`
 	TenantID                string      `json:"tenant_id"`
@@ -101,6 +161,8 @@ func (q *Queries) ApplyAgentConfigurationUpdate(ctx context.Context, arg ApplyAg
 		arg.WorkspaceGrantID,
 		arg.NextRevision,
 		arg.Instructions,
+		arg.HelperPurpose,
+		arg.HelperRule,
 		arg.FollowsAnotherMeRuntime,
 		arg.ActorID,
 		arg.TenantID,
@@ -116,20 +178,24 @@ const applyAgentProfileUpdate = `-- name: ApplyAgentProfileUpdate :execrows
 UPDATE agent_registrations
 SET instructions=$1::text,
     description=$2::text,
+    helper_purpose=$3::text,
+    helper_rule=$4::text,
     configuration_revision=configuration_revision+1,
     updated_at=now()
-WHERE actor_id=$3::text
-  AND tenant_id=$4::text
+WHERE actor_id=$5::text
+  AND tenant_id=$6::text
   AND status='active'
-  AND configuration_revision=$5::bigint
+  AND configuration_revision=$7::bigint
 `
 
 type ApplyAgentProfileUpdateParams struct {
-	Instructions     string `json:"instructions"`
-	Description      string `json:"description"`
-	ActorID          string `json:"actor_id"`
-	TenantID         string `json:"tenant_id"`
-	ExpectedRevision int64  `json:"expected_revision"`
+	Instructions     string      `json:"instructions"`
+	Description      string      `json:"description"`
+	HelperPurpose    pgtype.Text `json:"helper_purpose"`
+	HelperRule       string      `json:"helper_rule"`
+	ActorID          string      `json:"actor_id"`
+	TenantID         string      `json:"tenant_id"`
+	ExpectedRevision int64       `json:"expected_revision"`
 }
 
 // A profile-only change: it advances the revision without
@@ -138,6 +204,8 @@ func (q *Queries) ApplyAgentProfileUpdate(ctx context.Context, arg ApplyAgentPro
 	result, err := q.db.Exec(ctx, applyAgentProfileUpdate,
 		arg.Instructions,
 		arg.Description,
+		arg.HelperPurpose,
+		arg.HelperRule,
 		arg.ActorID,
 		arg.TenantID,
 		arg.ExpectedRevision,
@@ -248,7 +316,7 @@ INSERT INTO agent_registrations(
     actor_id,tenant_id,agent_management_id,status,description,avatar_key,instructions,
     runtime_model,runtime_reasoning_effort,computer_id,local_runtime_type,workspace_grant_id,
     created_by_actor_id,visibility_scope,agent_type,represented_human_actor_id,receives_all_messages,
-    follows_another_me_runtime
+    follows_another_me_runtime,helper_purpose,helper_rule
 )
 VALUES(
     $1::text,$2::text,$3::text,'active',
@@ -257,14 +325,16 @@ VALUES(
     $9::text,$10::text,$11::text,
     $12::text,$13::text,$14::text,
     $15::text,$16::boolean,
-    $17::boolean
+    $17::boolean,
+    $18::text,$19::text
 )
 ON CONFLICT (actor_id) DO NOTHING
 RETURNING actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,created_by_actor_id,
           created_at,updated_at,computer_id,local_runtime_type,workspace_grant_id,visibility_scope,
           description,configuration_revision,agent_type,represented_human_actor_id,
           user_artifact_owner_actor_id,runtime_reasoning_effort,avatar_key,
-          runtime_configuration_revision,assignment_revision,follows_another_me_runtime
+          runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+          archived_at,archived_by_actor_id,helper_purpose,helper_rule
 `
 
 type CreateAgentRegistrationParams struct {
@@ -285,6 +355,8 @@ type CreateAgentRegistrationParams struct {
 	RepresentedHumanActorID pgtype.Text `json:"represented_human_actor_id"`
 	ReceivesAllMessages     bool        `json:"receives_all_messages"`
 	FollowsAnotherMeRuntime bool        `json:"follows_another_me_runtime"`
+	HelperPurpose           pgtype.Text `json:"helper_purpose"`
+	HelperRule              string      `json:"helper_rule"`
 }
 
 type CreateAgentRegistrationRow struct {
@@ -311,6 +383,10 @@ type CreateAgentRegistrationRow struct {
 	RuntimeConfigurationRevision int64              `json:"runtime_configuration_revision"`
 	AssignmentRevision           int64              `json:"assignment_revision"`
 	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
+	ArchivedAt                   pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID            pgtype.Text        `json:"archived_by_actor_id"`
+	HelperPurpose                pgtype.Text        `json:"helper_purpose"`
+	HelperRule                   string             `json:"helper_rule"`
 }
 
 // Registration reads name their columns so the avatar image and template
@@ -334,6 +410,8 @@ func (q *Queries) CreateAgentRegistration(ctx context.Context, arg CreateAgentRe
 		arg.RepresentedHumanActorID,
 		arg.ReceivesAllMessages,
 		arg.FollowsAnotherMeRuntime,
+		arg.HelperPurpose,
+		arg.HelperRule,
 	)
 	var i CreateAgentRegistrationRow
 	err := row.Scan(
@@ -360,6 +438,10 @@ func (q *Queries) CreateAgentRegistration(ctx context.Context, arg CreateAgentRe
 		&i.RuntimeConfigurationRevision,
 		&i.AssignmentRevision,
 		&i.FollowsAnotherMeRuntime,
+		&i.ArchivedAt,
+		&i.ArchivedByActorID,
+		&i.HelperPurpose,
+		&i.HelperRule,
 	)
 	return i, err
 }
@@ -529,7 +611,8 @@ SELECT actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,
        created_at,updated_at,computer_id,local_runtime_type,workspace_grant_id,visibility_scope,
        description,configuration_revision,agent_type,represented_human_actor_id,
        user_artifact_owner_actor_id,runtime_reasoning_effort,avatar_key,
-       runtime_configuration_revision,assignment_revision,follows_another_me_runtime
+       runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=$1::text AND tenant_id=$2::text
 `
@@ -563,6 +646,10 @@ type GetAgentRegistrationRow struct {
 	RuntimeConfigurationRevision int64              `json:"runtime_configuration_revision"`
 	AssignmentRevision           int64              `json:"assignment_revision"`
 	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
+	ArchivedAt                   pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID            pgtype.Text        `json:"archived_by_actor_id"`
+	HelperPurpose                pgtype.Text        `json:"helper_purpose"`
+	HelperRule                   string             `json:"helper_rule"`
 }
 
 func (q *Queries) GetAgentRegistration(ctx context.Context, arg GetAgentRegistrationParams) (GetAgentRegistrationRow, error) {
@@ -592,6 +679,10 @@ func (q *Queries) GetAgentRegistration(ctx context.Context, arg GetAgentRegistra
 		&i.RuntimeConfigurationRevision,
 		&i.AssignmentRevision,
 		&i.FollowsAnotherMeRuntime,
+		&i.ArchivedAt,
+		&i.ArchivedByActorID,
+		&i.HelperPurpose,
+		&i.HelperRule,
 	)
 	return i, err
 }
@@ -599,7 +690,8 @@ func (q *Queries) GetAgentRegistration(ctx context.Context, arg GetAgentRegistra
 const getAgentRegistrationByActor = `-- name: GetAgentRegistrationByActor :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,follows_another_me_runtime
+       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,follows_another_me_runtime,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2
 `
@@ -629,6 +721,10 @@ type GetAgentRegistrationByActorRow struct {
 	CreatedAt               pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
 	FollowsAnotherMeRuntime bool               `json:"follows_another_me_runtime"`
+	ArchivedAt              pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID       pgtype.Text        `json:"archived_by_actor_id"`
+	HelperPurpose           pgtype.Text        `json:"helper_purpose"`
+	HelperRule              string             `json:"helper_rule"`
 }
 
 func (q *Queries) GetAgentRegistrationByActor(ctx context.Context, arg GetAgentRegistrationByActorParams) (GetAgentRegistrationByActorRow, error) {
@@ -654,6 +750,10 @@ func (q *Queries) GetAgentRegistrationByActor(ctx context.Context, arg GetAgentR
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.FollowsAnotherMeRuntime,
+		&i.ArchivedAt,
+		&i.ArchivedByActorID,
+		&i.HelperPurpose,
+		&i.HelperRule,
 	)
 	return i, err
 }
@@ -661,7 +761,8 @@ func (q *Queries) GetAgentRegistrationByActor(ctx context.Context, arg GetAgentR
 const getAgentRegistrationForDeletion = `-- name: GetAgentRegistrationForDeletion :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at
+       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2
 FOR UPDATE
@@ -691,6 +792,10 @@ type GetAgentRegistrationForDeletionRow struct {
 	AgentType              string             `json:"agent_type"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	ArchivedAt             pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID      pgtype.Text        `json:"archived_by_actor_id"`
+	HelperPurpose          pgtype.Text        `json:"helper_purpose"`
+	HelperRule             string             `json:"helper_rule"`
 }
 
 func (q *Queries) GetAgentRegistrationForDeletion(ctx context.Context, arg GetAgentRegistrationForDeletionParams) (GetAgentRegistrationForDeletionRow, error) {
@@ -715,6 +820,10 @@ func (q *Queries) GetAgentRegistrationForDeletion(ctx context.Context, arg GetAg
 		&i.AgentType,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ArchivedAt,
+		&i.ArchivedByActorID,
+		&i.HelperPurpose,
+		&i.HelperRule,
 	)
 	return i, err
 }
@@ -724,7 +833,8 @@ SELECT actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,
        created_at,updated_at,computer_id,local_runtime_type,workspace_grant_id,visibility_scope,
        description,configuration_revision,agent_type,represented_human_actor_id,
        user_artifact_owner_actor_id,runtime_reasoning_effort,avatar_key,
-       runtime_configuration_revision,assignment_revision,follows_another_me_runtime
+       runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE agent_management_id=$1 AND status='active'
 `
@@ -753,6 +863,10 @@ type GetAgentRegistrationForIdentityByExternalIDRow struct {
 	RuntimeConfigurationRevision int64              `json:"runtime_configuration_revision"`
 	AssignmentRevision           int64              `json:"assignment_revision"`
 	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
+	ArchivedAt                   pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID            pgtype.Text        `json:"archived_by_actor_id"`
+	HelperPurpose                pgtype.Text        `json:"helper_purpose"`
+	HelperRule                   string             `json:"helper_rule"`
 }
 
 func (q *Queries) GetAgentRegistrationForIdentityByExternalID(ctx context.Context, agentManagementID pgtype.Text) (GetAgentRegistrationForIdentityByExternalIDRow, error) {
@@ -782,6 +896,10 @@ func (q *Queries) GetAgentRegistrationForIdentityByExternalID(ctx context.Contex
 		&i.RuntimeConfigurationRevision,
 		&i.AssignmentRevision,
 		&i.FollowsAnotherMeRuntime,
+		&i.ArchivedAt,
+		&i.ArchivedByActorID,
+		&i.HelperPurpose,
+		&i.HelperRule,
 	)
 	return i, err
 }
@@ -791,7 +909,8 @@ SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,conf
        computer_id,local_runtime_type,workspace_grant_id,
        created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
        runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
-       pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort
+       pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2
 FOR UPDATE
@@ -827,6 +946,10 @@ type GetAgentRegistrationForUpdateRow struct {
 	PendingRuntimeType            pgtype.Text        `json:"pending_runtime_type"`
 	PendingRuntimeModel           pgtype.Text        `json:"pending_runtime_model"`
 	PendingRuntimeReasoningEffort pgtype.Text        `json:"pending_runtime_reasoning_effort"`
+	ArchivedAt                    pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID             pgtype.Text        `json:"archived_by_actor_id"`
+	HelperPurpose                 pgtype.Text        `json:"helper_purpose"`
+	HelperRule                    string             `json:"helper_rule"`
 }
 
 func (q *Queries) GetAgentRegistrationForUpdate(ctx context.Context, arg GetAgentRegistrationForUpdateParams) (GetAgentRegistrationForUpdateRow, error) {
@@ -857,6 +980,10 @@ func (q *Queries) GetAgentRegistrationForUpdate(ctx context.Context, arg GetAgen
 		&i.PendingRuntimeType,
 		&i.PendingRuntimeModel,
 		&i.PendingRuntimeReasoningEffort,
+		&i.ArchivedAt,
+		&i.ArchivedByActorID,
+		&i.HelperPurpose,
+		&i.HelperRule,
 	)
 	return i, err
 }
@@ -914,17 +1041,35 @@ JOIN actors caller
 WHERE registration.tenant_id=$2::text
   AND registration.actor_id=$3::text
   AND registration.avatar_image IS NOT NULL
-  AND registration.status='active'
   AND (
-    registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=caller.id OR
-    EXISTS (
-      SELECT 1
-      FROM active_room_members caller_membership
-      JOIN active_room_members agent_membership
-        ON agent_membership.room_id=caller_membership.room_id
-       AND agent_membership.actor_id=registration.actor_id
-      WHERE caller_membership.actor_id=caller.id
+    (
+      registration.status='active'
+      AND (
+        registration.visibility_scope='workspace' OR
+        registration.created_by_actor_id=caller.id OR
+        EXISTS (
+          SELECT 1
+          FROM active_room_members caller_membership
+          JOIN active_room_members agent_membership
+            ON agent_membership.room_id=caller_membership.room_id
+           AND agent_membership.actor_id=registration.actor_id
+          WHERE caller_membership.actor_id=caller.id
+        )
+      )
+    )
+    OR (
+      registration.status='archived'
+      AND (
+        registration.created_by_actor_id=caller.id OR
+        EXISTS (
+          SELECT 1
+          FROM active_room_members caller_membership
+          JOIN active_room_members agent_membership
+            ON agent_membership.room_id=caller_membership.room_id
+           AND agent_membership.actor_id=registration.actor_id
+          WHERE caller_membership.actor_id=caller.id
+        )
+      )
     )
   )
 `
@@ -1406,7 +1551,6 @@ SELECT registration.actor_id,
        registration.avatar_key,
        registration.configuration_revision,
        registration.instructions,
-       
        registration.runtime_model,
        registration.runtime_reasoning_effort,
        registration.computer_id,
@@ -1417,6 +1561,10 @@ SELECT registration.actor_id,
        registration.agent_type,
        registration.created_at,
        registration.updated_at,
+       registration.archived_at,
+       registration.helper_purpose,
+       registration.helper_rule,
+       coalesce(direct_room.id, '')::text AS direct_room_id,
        agent.kind AS agent_kind,
        agent.display_name AS agent_display_name,
        agent.account_id AS agent_account_id,
@@ -1437,6 +1585,12 @@ JOIN actors caller
   ON caller.tenant_id=registration.tenant_id
  AND caller.account_id=$1::text
  AND caller.kind='human'
+LEFT JOIN rooms direct_room
+  ON direct_room.tenant_id=registration.tenant_id
+ AND direct_room.direct_human_actor_id=caller.id
+ AND direct_room.direct_agent_actor_id=registration.actor_id
+ AND direct_room.deletion_started_at IS NULL
+ AND direct_room.deleted_at IS NULL
 LEFT JOIN LATERAL (
   SELECT count(*)::bigint AS count
   FROM task_execution_participants participant
@@ -1448,36 +1602,83 @@ LEFT JOIN LATERAL (
     AND item.task_execution_status='running'
 ) active_tasks ON true
 WHERE registration.tenant_id=$2::text
-  AND registration.status='active'
   AND (
-    registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=caller.id OR
-    EXISTS (
-      SELECT 1
-      FROM active_room_members caller_membership
-      JOIN active_room_members agent_membership
-        ON agent_membership.room_id=caller_membership.room_id
-       AND agent_membership.actor_id=registration.actor_id
-      WHERE caller_membership.actor_id=caller.id
+    (
+      $3::text IN ('', 'active')
+      AND registration.status='active'
+      AND (
+        registration.visibility_scope='workspace' OR
+        registration.created_by_actor_id=caller.id OR
+        EXISTS (
+          SELECT 1
+          FROM active_room_members caller_membership
+          JOIN active_room_members agent_membership
+            ON agent_membership.room_id=caller_membership.room_id
+           AND agent_membership.actor_id=registration.actor_id
+          WHERE caller_membership.actor_id=caller.id
+        )
+      )
+    )
+    OR (
+      $3::text='archived'
+      AND registration.status='archived'
+      AND registration.created_by_actor_id=caller.id
+    )
+    OR (
+      $3::text='all'
+      AND (
+        (
+          registration.status='active'
+          AND (
+            registration.visibility_scope='workspace' OR
+            registration.created_by_actor_id=caller.id OR
+            EXISTS (
+              SELECT 1
+              FROM active_room_members caller_membership
+              JOIN active_room_members agent_membership
+                ON agent_membership.room_id=caller_membership.room_id
+               AND agent_membership.actor_id=registration.actor_id
+              WHERE caller_membership.actor_id=caller.id
+            )
+          )
+        )
+        OR (
+          registration.status='archived'
+          AND registration.created_by_actor_id=caller.id
+        )
+      )
     )
   )
   AND (
-    $3::text='' OR
+    $4::text='' OR
+    registration.helper_purpose=$4::text
+  )
+  AND (
+    $5::text='' OR
+    strpos(lower(agent.display_name), lower($5::text))>0 OR
+    strpos(lower(registration.description), lower($5::text))>0 OR
+    strpos(lower(coalesce(agent.handle, '')), lower($5::text))>0
+  )
+  AND (
+    $6::text='' OR
     (registration.created_at,registration.actor_id)>(
       SELECT created_at,actor_id
       FROM agent_registrations
-      WHERE actor_id=$3::text AND tenant_id=$2::text
+      WHERE actor_id=$6::text AND tenant_id=$2::text
     )
   )
 ORDER BY registration.created_at,registration.actor_id
-LIMIT $4::int
+LIMIT $7::int
 `
 
 type ListTenantAgentsForAccountParams struct {
-	AccountID string `json:"account_id"`
-	TenantID  string `json:"tenant_id"`
-	Cursor    string `json:"cursor"`
-	PageLimit int32  `json:"page_limit"`
+	AccountID     string `json:"account_id"`
+	TenantID      string `json:"tenant_id"`
+	StatusFilter  string `json:"status_filter"`
+	PurposeFilter string `json:"purpose_filter"`
+	SearchQuery   string `json:"search_query"`
+	Cursor        string `json:"cursor"`
+	PageLimit     int32  `json:"page_limit"`
 }
 
 type ListTenantAgentsForAccountRow struct {
@@ -1499,6 +1700,10 @@ type ListTenantAgentsForAccountRow struct {
 	AgentType              string             `json:"agent_type"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	ArchivedAt             pgtype.Timestamptz `json:"archived_at"`
+	HelperPurpose          pgtype.Text        `json:"helper_purpose"`
+	HelperRule             string             `json:"helper_rule"`
+	DirectRoomID           string             `json:"direct_room_id"`
 	AgentKind              string             `json:"agent_kind"`
 	AgentDisplayName       string             `json:"agent_display_name"`
 	AgentAccountID         pgtype.Text        `json:"agent_account_id"`
@@ -1516,6 +1721,9 @@ func (q *Queries) ListTenantAgentsForAccount(ctx context.Context, arg ListTenant
 	rows, err := q.db.Query(ctx, listTenantAgentsForAccount,
 		arg.AccountID,
 		arg.TenantID,
+		arg.StatusFilter,
+		arg.PurposeFilter,
+		arg.SearchQuery,
 		arg.Cursor,
 		arg.PageLimit,
 	)
@@ -1545,6 +1753,10 @@ func (q *Queries) ListTenantAgentsForAccount(ctx context.Context, arg ListTenant
 			&i.AgentType,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ArchivedAt,
+			&i.HelperPurpose,
+			&i.HelperRule,
+			&i.DirectRoomID,
 			&i.AgentKind,
 			&i.AgentDisplayName,
 			&i.AgentAccountID,
@@ -1585,8 +1797,8 @@ func (q *Queries) ResetAgentRegistrationAvatar(ctx context.Context, arg ResetAge
 
 const revokeAgentRegistration = `-- name: RevokeAgentRegistration :execrows
 UPDATE agent_registrations
-SET status='revoked',updated_at=now()
-WHERE actor_id=$1 AND tenant_id=$2 AND status='active'
+SET status='revoked',archived_at=NULL,archived_by_actor_id=NULL,updated_at=now()
+WHERE actor_id=$1 AND tenant_id=$2 AND status IN ('active','archived')
 `
 
 type RevokeAgentRegistrationParams struct {

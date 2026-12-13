@@ -11,7 +11,7 @@ INSERT INTO agent_registrations(
     actor_id,tenant_id,agent_management_id,status,description,avatar_key,instructions,
     runtime_model,runtime_reasoning_effort,computer_id,local_runtime_type,workspace_grant_id,
     created_by_actor_id,visibility_scope,agent_type,represented_human_actor_id,receives_all_messages,
-    follows_another_me_runtime
+    follows_another_me_runtime,helper_purpose,helper_rule
 )
 VALUES(
     sqlc.arg(actor_id)::text,sqlc.arg(tenant_id)::text,sqlc.arg(agent_management_id)::text,'active',
@@ -20,7 +20,8 @@ VALUES(
     sqlc.arg(computer_id)::text,sqlc.arg(local_runtime_type)::text,sqlc.arg(workspace_grant_id)::text,
     sqlc.arg(created_by_actor_id)::text,sqlc.arg(visibility_scope)::text,sqlc.arg(agent_type)::text,
     sqlc.narg(represented_human_actor_id)::text,sqlc.arg(receives_all_messages)::boolean,
-    sqlc.arg(follows_another_me_runtime)::boolean
+    sqlc.arg(follows_another_me_runtime)::boolean,
+    sqlc.narg(helper_purpose)::text,sqlc.arg(helper_rule)::text
 )
 ON CONFLICT (actor_id) DO NOTHING
 -- Registration reads name their columns so the avatar image and template
@@ -29,36 +30,40 @@ RETURNING actor_id,tenant_id,agent_management_id,status,instructions,runtime_mod
           created_at,updated_at,computer_id,local_runtime_type,workspace_grant_id,visibility_scope,
           description,configuration_revision,agent_type,represented_human_actor_id,
           user_artifact_owner_actor_id,runtime_reasoning_effort,avatar_key,
-          runtime_configuration_revision,assignment_revision,follows_another_me_runtime;
+          runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+          archived_at,archived_by_actor_id,helper_purpose,helper_rule;
 
 -- name: GetAgentRegistration :one
 SELECT actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,created_by_actor_id,
        created_at,updated_at,computer_id,local_runtime_type,workspace_grant_id,visibility_scope,
        description,configuration_revision,agent_type,represented_human_actor_id,
        user_artifact_owner_actor_id,runtime_reasoning_effort,avatar_key,
-       runtime_configuration_revision,assignment_revision,follows_another_me_runtime
+       runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=sqlc.arg(actor_id)::text AND tenant_id=sqlc.arg(tenant_id)::text;
 
 -- name: GetAgentRegistrationByActor :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,follows_another_me_runtime
+       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,follows_another_me_runtime,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2;
 
 -- name: GetAgentRegistrationForDeletion :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at
+       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2
 FOR UPDATE;
 
 -- name: RevokeAgentRegistration :execrows
 UPDATE agent_registrations
-SET status='revoked',updated_at=now()
-WHERE actor_id=$1 AND tenant_id=$2 AND status='active';
+SET status='revoked',archived_at=NULL,archived_by_actor_id=NULL,updated_at=now()
+WHERE actor_id=$1 AND tenant_id=$2 AND status IN ('active','archived');
 
 -- name: HasPendingAgentLocalWork :one
 -- Work a Computer holds: running Runs and their steers. Queued Runs belong to
@@ -114,7 +119,8 @@ SELECT actor_id,tenant_id,agent_management_id,status,instructions,runtime_model,
        created_at,updated_at,computer_id,local_runtime_type,workspace_grant_id,visibility_scope,
        description,configuration_revision,agent_type,represented_human_actor_id,
        user_artifact_owner_actor_id,runtime_reasoning_effort,avatar_key,
-       runtime_configuration_revision,assignment_revision,follows_another_me_runtime
+       runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE agent_management_id=$1 AND status='active';
 
@@ -144,24 +150,70 @@ WHERE registration.agent_management_id=$1
 -- name: AgentRegistrationCursorExists :one
 SELECT EXISTS (
   SELECT 1 FROM agent_registrations registration
+  JOIN actors agent
+    ON agent.id=registration.actor_id AND agent.tenant_id=registration.tenant_id
   JOIN actors caller
     ON caller.tenant_id=registration.tenant_id
    AND caller.account_id=sqlc.arg(account_id)::text
    AND caller.kind='human'
   WHERE registration.actor_id=sqlc.arg(actor_id)::text
     AND registration.tenant_id=sqlc.arg(tenant_id)::text
-    AND registration.status='active'
     AND (
-      registration.visibility_scope='workspace' OR
-      registration.created_by_actor_id=caller.id OR
-      EXISTS (
-        SELECT 1
-        FROM active_room_members caller_membership
-        JOIN active_room_members agent_membership
-          ON agent_membership.room_id=caller_membership.room_id
-         AND agent_membership.actor_id=registration.actor_id
-        WHERE caller_membership.actor_id=caller.id
+      (
+        sqlc.arg(status_filter)::text IN ('', 'active')
+        AND registration.status='active'
+        AND (
+          registration.visibility_scope='workspace' OR
+          registration.created_by_actor_id=caller.id OR
+          EXISTS (
+            SELECT 1
+            FROM active_room_members caller_membership
+            JOIN active_room_members agent_membership
+              ON agent_membership.room_id=caller_membership.room_id
+             AND agent_membership.actor_id=registration.actor_id
+            WHERE caller_membership.actor_id=caller.id
+          )
+        )
       )
+      OR (
+        sqlc.arg(status_filter)::text='archived'
+        AND registration.status='archived'
+        AND registration.created_by_actor_id=caller.id
+      )
+      OR (
+        sqlc.arg(status_filter)::text='all'
+        AND (
+          (
+            registration.status='active'
+            AND (
+              registration.visibility_scope='workspace' OR
+              registration.created_by_actor_id=caller.id OR
+              EXISTS (
+                SELECT 1
+                FROM active_room_members caller_membership
+                JOIN active_room_members agent_membership
+                  ON agent_membership.room_id=caller_membership.room_id
+                 AND agent_membership.actor_id=registration.actor_id
+                WHERE caller_membership.actor_id=caller.id
+              )
+            )
+          )
+          OR (
+            registration.status='archived'
+            AND registration.created_by_actor_id=caller.id
+          )
+        )
+      )
+    )
+    AND (
+      sqlc.arg(purpose_filter)::text='' OR
+      registration.helper_purpose=sqlc.arg(purpose_filter)::text
+    )
+    AND (
+      sqlc.arg(search_query)::text='' OR
+      strpos(lower(agent.display_name), lower(sqlc.arg(search_query)::text))>0 OR
+      strpos(lower(registration.description), lower(sqlc.arg(search_query)::text))>0 OR
+      strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0
     )
 );
 
@@ -174,7 +226,6 @@ SELECT registration.actor_id,
        registration.avatar_key,
        registration.configuration_revision,
        registration.instructions,
-       
        registration.runtime_model,
        registration.runtime_reasoning_effort,
        registration.computer_id,
@@ -185,6 +236,10 @@ SELECT registration.actor_id,
        registration.agent_type,
        registration.created_at,
        registration.updated_at,
+       registration.archived_at,
+       registration.helper_purpose,
+       registration.helper_rule,
+       coalesce(direct_room.id, '')::text AS direct_room_id,
        agent.kind AS agent_kind,
        agent.display_name AS agent_display_name,
        agent.account_id AS agent_account_id,
@@ -205,6 +260,12 @@ JOIN actors caller
   ON caller.tenant_id=registration.tenant_id
  AND caller.account_id=sqlc.arg(account_id)::text
  AND caller.kind='human'
+LEFT JOIN rooms direct_room
+  ON direct_room.tenant_id=registration.tenant_id
+ AND direct_room.direct_human_actor_id=caller.id
+ AND direct_room.direct_agent_actor_id=registration.actor_id
+ AND direct_room.deletion_started_at IS NULL
+ AND direct_room.deleted_at IS NULL
 LEFT JOIN LATERAL (
   SELECT count(*)::bigint AS count
   FROM task_execution_participants participant
@@ -216,18 +277,62 @@ LEFT JOIN LATERAL (
     AND item.task_execution_status='running'
 ) active_tasks ON true
 WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
-  AND registration.status='active'
   AND (
-    registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=caller.id OR
-    EXISTS (
-      SELECT 1
-      FROM active_room_members caller_membership
-      JOIN active_room_members agent_membership
-        ON agent_membership.room_id=caller_membership.room_id
-       AND agent_membership.actor_id=registration.actor_id
-      WHERE caller_membership.actor_id=caller.id
+    (
+      sqlc.arg(status_filter)::text IN ('', 'active')
+      AND registration.status='active'
+      AND (
+        registration.visibility_scope='workspace' OR
+        registration.created_by_actor_id=caller.id OR
+        EXISTS (
+          SELECT 1
+          FROM active_room_members caller_membership
+          JOIN active_room_members agent_membership
+            ON agent_membership.room_id=caller_membership.room_id
+           AND agent_membership.actor_id=registration.actor_id
+          WHERE caller_membership.actor_id=caller.id
+        )
+      )
     )
+    OR (
+      sqlc.arg(status_filter)::text='archived'
+      AND registration.status='archived'
+      AND registration.created_by_actor_id=caller.id
+    )
+    OR (
+      sqlc.arg(status_filter)::text='all'
+      AND (
+        (
+          registration.status='active'
+          AND (
+            registration.visibility_scope='workspace' OR
+            registration.created_by_actor_id=caller.id OR
+            EXISTS (
+              SELECT 1
+              FROM active_room_members caller_membership
+              JOIN active_room_members agent_membership
+                ON agent_membership.room_id=caller_membership.room_id
+               AND agent_membership.actor_id=registration.actor_id
+              WHERE caller_membership.actor_id=caller.id
+            )
+          )
+        )
+        OR (
+          registration.status='archived'
+          AND registration.created_by_actor_id=caller.id
+        )
+      )
+    )
+  )
+  AND (
+    sqlc.arg(purpose_filter)::text='' OR
+    registration.helper_purpose=sqlc.arg(purpose_filter)::text
+  )
+  AND (
+    sqlc.arg(search_query)::text='' OR
+    strpos(lower(agent.display_name), lower(sqlc.arg(search_query)::text))>0 OR
+    strpos(lower(registration.description), lower(sqlc.arg(search_query)::text))>0 OR
+    strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0
   )
   AND (
     sqlc.arg(cursor)::text='' OR
@@ -245,7 +350,8 @@ SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,conf
        computer_id,local_runtime_type,workspace_grant_id,
        created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
        runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
-       pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort
+       pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort,
+       archived_at,archived_by_actor_id,helper_purpose,helper_rule
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2
 FOR UPDATE;
@@ -260,6 +366,8 @@ WHERE id=$1 AND tenant_id=$2 AND kind='agent';
 UPDATE agent_registrations
 SET instructions=sqlc.arg(instructions)::text,
     description=sqlc.arg(description)::text,
+    helper_purpose=sqlc.narg(helper_purpose)::text,
+    helper_rule=sqlc.arg(helper_rule)::text,
     configuration_revision=configuration_revision+1,
     updated_at=now()
 WHERE actor_id=sqlc.arg(actor_id)::text
@@ -316,6 +424,8 @@ SET description=sqlc.arg(description)::text,runtime_model=sqlc.arg(runtime_model
     configuration_revision=sqlc.arg(next_revision)::bigint,
     runtime_configuration_revision=sqlc.arg(next_revision)::bigint,
     instructions=sqlc.arg(instructions)::text,
+    helper_purpose=sqlc.narg(helper_purpose)::text,
+    helper_rule=sqlc.arg(helper_rule)::text,
     follows_another_me_runtime=sqlc.arg(follows_another_me_runtime)::boolean,
     pending_runtime_type=NULL,
     pending_runtime_model=NULL,
@@ -434,17 +544,35 @@ JOIN actors caller
 WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
   AND registration.actor_id=sqlc.arg(actor_id)::text
   AND registration.avatar_image IS NOT NULL
-  AND registration.status='active'
   AND (
-    registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=caller.id OR
-    EXISTS (
-      SELECT 1
-      FROM active_room_members caller_membership
-      JOIN active_room_members agent_membership
-        ON agent_membership.room_id=caller_membership.room_id
-       AND agent_membership.actor_id=registration.actor_id
-      WHERE caller_membership.actor_id=caller.id
+    (
+      registration.status='active'
+      AND (
+        registration.visibility_scope='workspace' OR
+        registration.created_by_actor_id=caller.id OR
+        EXISTS (
+          SELECT 1
+          FROM active_room_members caller_membership
+          JOIN active_room_members agent_membership
+            ON agent_membership.room_id=caller_membership.room_id
+           AND agent_membership.actor_id=registration.actor_id
+          WHERE caller_membership.actor_id=caller.id
+        )
+      )
+    )
+    OR (
+      registration.status='archived'
+      AND (
+        registration.created_by_actor_id=caller.id OR
+        EXISTS (
+          SELECT 1
+          FROM active_room_members caller_membership
+          JOIN active_room_members agent_membership
+            ON agent_membership.room_id=caller_membership.room_id
+           AND agent_membership.actor_id=registration.actor_id
+          WHERE caller_membership.actor_id=caller.id
+        )
+      )
     )
   );
 

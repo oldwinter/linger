@@ -8,6 +8,11 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+// FromRecord projects a stored RoomReminder row into the domain Reminder value.
+func FromRecord(record store.RoomReminder) Reminder {
+	return reminderFromRecord(record)
+}
+
 func reminderFromRecord(record store.RoomReminder) Reminder {
 	value := Reminder{
 		ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,

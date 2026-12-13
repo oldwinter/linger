@@ -218,7 +218,8 @@ func (q *Queries) GetRoomReasoningEffortOverride(ctx context.Context, roomID str
 const getSideChatDirectPeerForAccount = `-- name: GetSideChatDirectPeerForAccount :one
 SELECT peer.id, peer.tenant_id, peer.kind, peer.display_name,
        peer.account_id, peer.handle, peer.created_at,
-       (registration.status = 'active')::boolean AS active
+       (registration.status = 'active')::boolean AS active,
+       (registration.status = 'archived')::boolean AS archived
 FROM rooms side_chat
 JOIN rooms parent
   ON parent.id = side_chat.side_chat_of_room_id
@@ -268,6 +269,7 @@ type GetSideChatDirectPeerForAccountRow struct {
 	Handle      pgtype.Text        `json:"handle"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	Active      bool               `json:"active"`
+	Archived    bool               `json:"archived"`
 }
 
 func (q *Queries) GetSideChatDirectPeerForAccount(ctx context.Context, arg GetSideChatDirectPeerForAccountParams) (GetSideChatDirectPeerForAccountRow, error) {
@@ -282,6 +284,7 @@ func (q *Queries) GetSideChatDirectPeerForAccount(ctx context.Context, arg GetSi
 		&i.Handle,
 		&i.CreatedAt,
 		&i.Active,
+		&i.Archived,
 	)
 	return i, err
 }

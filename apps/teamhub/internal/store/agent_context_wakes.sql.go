@@ -21,6 +21,10 @@ FROM (
       AND input.selection_result->>'selected' IN ('trusted_inbox_notification','runtime_response')
 ) waiting
 JOIN agent_execution_contexts context ON context.context_key=waiting.context_key AND context.terminal_reason IS NULL
+JOIN agent_registrations registration
+  ON registration.actor_id=context.agent_actor_id
+ AND registration.tenant_id=context.tenant_id
+ AND registration.status='active'
 ORDER BY 1
 LIMIT 1000
 `

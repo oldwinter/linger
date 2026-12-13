@@ -2,6 +2,7 @@ package agentregistry
 
 import (
 	"context"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
@@ -13,11 +14,14 @@ import (
 // AgentProfileChange is a profile-only change. Nil fields are kept.
 type AgentProfileChange struct {
 	Name, Description, Instructions *string
+	HelperPurpose                   *httpapi.HelperPurpose
+	HelperRule                      *string
 }
 
 // Empty reports a change that names no field.
 func (change AgentProfileChange) Empty() bool {
-	return change.Name == nil && change.Description == nil && change.Instructions == nil
+	return change.Name == nil && change.Description == nil && change.Instructions == nil &&
+		change.HelperPurpose == nil && change.HelperRule == nil
 }
 
 // executeTenantAgentProfileUpdate applies a Sponsor's change of only name,
@@ -53,14 +57,19 @@ func (s *Service) ExecuteTenantAgentProfileUpdate(
 	case row.CreatedByActorID != creator.ID:
 		return httpapi.TenantAgent{}, collaboration.ErrAgentSponsorRequired
 	case row.Status != "active",
-		// Another Me keeps its system description and instructions; only its name changes.
-		row.AgentType == "anotherme" && (request.Description != nil || request.Instructions != nil):
+		// Another Me keeps its system description, instructions, and purpose; only its name changes.
+		isAnotherMeImmutableFieldEdited(row, request):
 		return httpapi.TenantAgent{}, ErrAgentUpdateUnavailable
 	case row.ConfigurationRevision != request.ExpectedConfigurationRevision:
 		return httpapi.TenantAgent{}, ErrAgentConfigurationConflict
 	}
+	err = pauseRoutinesForEdit(ctx, queries, creator.ID, row, request)
+	if err != nil {
+		return httpapi.TenantAgent{}, err
+	}
 	if _, err := ApplyAgentProfileChange(ctx, tx, queries, row, AgentProfileChange{
 		Name: request.Name, Description: request.Description, Instructions: request.Instructions,
+		HelperPurpose: request.HelperPurpose, HelperRule: request.HelperRule,
 	}); err != nil {
 		return httpapi.TenantAgent{}, err
 	}
@@ -83,14 +92,22 @@ func ApplyAgentProfileChange(
 	change AgentProfileChange,
 ) (int64, error) {
 	instructions, description := row.Instructions, row.Description
+	helperPurpose, helperRule := row.HelperPurpose, row.HelperRule
 	if change.Instructions != nil {
 		instructions = *change.Instructions
 	}
 	if change.Description != nil {
 		description = *change.Description
 	}
+	if change.HelperPurpose != nil {
+		helperPurpose = optionalHelperPurpose(change.HelperPurpose)
+	}
+	if change.HelperRule != nil {
+		helperRule = strings.TrimSpace(*change.HelperRule)
+	}
 	changed, err := queries.ApplyAgentProfileUpdate(ctx, store.ApplyAgentProfileUpdateParams{
 		Instructions: instructions, Description: description,
+		HelperPurpose: helperPurpose, HelperRule: helperRule,
 		ActorID: row.ActorID, TenantID: row.TenantID, ExpectedRevision: row.ConfigurationRevision,
 	})
 	if err != nil {

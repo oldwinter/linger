@@ -47,6 +47,15 @@ export const createContextInstructionsFeature = (): FeatureDeclaration =>
             agentType: view.identity.agentType,
             representedHuman: view.identity.representedHuman,
             sponsor: view.identity.sponsor,
+            ...(view.identity.helperPurpose !== undefined
+              ? { helperPurpose: view.identity.helperPurpose }
+              : {}),
+            ...(view.identity.helperRule !== undefined
+              ? { helperRule: view.identity.helperRule }
+              : {}),
+            ...(view.identity.knowledgeSources !== undefined
+              ? { knowledgeSources: view.identity.knowledgeSources }
+              : {}),
             connectedApps: facts.connectedApps,
             connectedAppKeys: facts.connectedAppKeys,
             connectableAppKeys: facts.connectableAppKeys,
