@@ -213,7 +213,8 @@ type HandoffCandidateItem struct {
 	ID         string `json:"id"`
 	Title      string `json:"title"`
 	Detail     string `json:"detail"`
-	SourceKind string `json:"source_kind"` // "lesson" | "summary" | "note"
+	SourceKind string `json:"source_kind"` // server HelperHandoffItemSourceKind or local fallback
+	SourceRef  string `json:"source_ref,omitempty"`
 	Selected   bool   `json:"selected"`
 }
 
@@ -233,6 +234,8 @@ type CompletionHandoffPreview struct {
 	Recap           string                 `json:"recap"`
 	CanComplete     bool                   `json:"can_complete"`
 	BlockedReason   string                 `json:"blocked_reason,omitempty"`
+	PreviewSource   string                 `json:"preview_source,omitempty"` // "server" | "local"
+	PreviewToken    string                 `json:"preview_token,omitempty"`
 	Items           []HandoffCandidateItem `json:"items"`
 	Targets         []HandoffTarget        `json:"targets"`
 	StaysActiveNote bool                   `json:"stays_active_note"`

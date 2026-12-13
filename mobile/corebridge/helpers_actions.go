@@ -6,11 +6,69 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
 	"github.com/oldwinter/linger/mobile/internal/state"
 )
+
+type pendingHelperCreateAttempt struct {
+	tenantID     string
+	name         string
+	kind         helpers.Kind
+	createdAgent api.TenantAgent
+	agentID      string
+	directRoomID string
+	goalCreated  bool
+	reminderDone bool
+	sourceDone   bool
+	updatedAt    time.Time
+}
+
+func (r *Runtime) lookupCreateAttempt(key, tenantID, name string, kind helpers.Kind) *pendingHelperCreateAttempt {
+	if key == "" {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	att := r.createAttempts[key]
+	if att == nil {
+		return nil
+	}
+	if att.tenantID != tenantID || att.name != name || att.kind != kind {
+		return nil
+	}
+	cp := *att
+	return &cp
+}
+
+func (r *Runtime) saveCreateAttempt(key string, att pendingHelperCreateAttempt) {
+	if key == "" {
+		return
+	}
+	att.updatedAt = time.Now().UTC()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.createAttempts == nil {
+		r.createAttempts = make(map[string]*pendingHelperCreateAttempt, 8)
+	}
+	if len(r.createAttempts) >= 64 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range r.createAttempts {
+			if oldestKey == "" || v.updatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.updatedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(r.createAttempts, oldestKey)
+		}
+	}
+	cp := att
+	r.createAttempts[key] = &cp
+}
 
 // HelperDetailDTO is returned by helpers.detail.
 type HelperDetailDTO struct {
@@ -323,7 +381,7 @@ func (r *Runtime) handleHelpersFromConversationPlan(ctx context.Context, payload
 		"recommendation":            localRec,
 		"conversation_extracts":     []api.HelperConversationExtract{},
 		"similar_helpers":           []api.HelperSimilarMatch{},
-		"default_runtime_available": true,
+		"default_runtime_available": resolveDefaultHelperRuntime(ctx, nil, snap.TenantID, snap, "", "") != nil,
 		"consent_required":          true,
 	}, "", nil
 }
@@ -345,6 +403,8 @@ func (r *Runtime) handleHelpersFromConversationCommit(ctx context.Context, paylo
 		ReuseMode         string   `json:"reuse_mode,omitempty"`
 		GoalTitle         string   `json:"goal_title,omitempty"`
 		NoteTitle         string   `json:"note_title,omitempty"`
+		ComputerID        string   `json:"computer_id,omitempty"`
+		Model             string   `json:"model,omitempty"`
 		IdempotencyKey    string   `json:"idempotency_key,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
@@ -390,6 +450,7 @@ func (r *Runtime) handleHelpersFromConversationCommit(ctx context.Context, paylo
 			kind = helpers.KindGoal
 		}
 		req.HelperPurpose = kind.WirePurpose()
+		req.Runtime = resolveDefaultHelperRuntime(ctx, client, tenantID, r.store.Snapshot(), p.ComputerID, p.Model)
 	} else {
 		tid := strings.TrimSpace(p.TargetHelperID)
 		if tid == "" {
@@ -467,6 +528,8 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 		SourceHelperID    string   `json:"source_helper_id,omitempty"`
 		ReusedLessons     []string `json:"reused_lessons,omitempty"`
 		AvatarKey         string   `json:"avatar_key,omitempty"`
+		ComputerID        string   `json:"computer_id,omitempty"`
+		Model             string   `json:"model,omitempty"`
 		IdempotencyKey    string   `json:"idempotency_key,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
@@ -527,6 +590,7 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 						HelperRule:       strings.TrimSpace(p.Rule),
 						Instructions:     buildHelperInstructions(kind, p.Description, p.Rule, p.FollowUpAnswer, draft.ConfirmedLessons),
 						AvatarKey:        strings.TrimSpace(p.AvatarKey),
+						Runtime:          resolveDefaultHelperRuntime(ctx, client, tenantID, snap, p.ComputerID, p.Model),
 						InitialGoalTitle: goalTitle,
 						OpenDirectRoom:   &openDM,
 					},
@@ -568,57 +632,84 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 		}
 	}
 
-	// Standard creation via CreateTenantAgent (sends v1 helper_purpose, helper_rule, open_direct_room).
-	instructions := buildHelperInstructions(kind, p.Description, p.Rule, p.FollowUpAnswer, p.ReusedLessons)
-	body := map[string]any{
-		"name":             name,
-		"description":      strings.TrimSpace(p.Description),
-		"instructions":     instructions,
-		"helper_purpose":   kind.WirePurpose(),
-		"open_direct_room": true,
+	baseKey := strings.TrimSpace(p.IdempotencyKey)
+	if baseKey == "" {
+		baseKey = newDocIdempotencyKey("hlpcreate_")
 	}
-	if rule := strings.TrimSpace(p.Rule); rule != "" {
-		body["helper_rule"] = rule
-	}
-	if avatarKey := strings.TrimSpace(p.AvatarKey); avatarKey != "" && IsValidAgentAvatarKey(avatarKey) {
-		body["avatar_key"] = avatarKey
-	}
+	goalKey := baseKey + ":initial_goal"
+	sourceKey := baseKey + ":initial_source"
 
-	createdAgent, err := client.CreateTenantAgent(ctx, tenantID, body)
-	if err != nil {
-		// Graceful fallback if older server rejects new helper_* fields with 400.
-		var apiErr *api.APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == 400 {
-			delete(body, "helper_purpose")
-			delete(body, "helper_rule")
-			delete(body, "open_direct_room")
-			createdAgent, err = client.CreateTenantAgent(ctx, tenantID, body)
+	// Standard creation via CreateTenantAgent requires a valid local runtime placement
+	// and model satisfying TeamHub's agent registration contract. Never silently switch
+	// to cloud placement or strip helper_* fields on an arbitrary HTTP 400.
+	// On partial-failure retries sharing the same idempotency_key, resume from the
+	// already-created helper so retries NEVER duplicate the helper or its initial goal.
+	var att pendingHelperCreateAttempt
+	if prevAtt := r.lookupCreateAttempt(baseKey, tenantID, name, kind); prevAtt != nil {
+		att = *prevAtt
+	} else {
+		rtCfg := resolveDefaultHelperRuntime(ctx, client, tenantID, r.store.Snapshot(), p.ComputerID, p.Model)
+		if rtCfg == nil {
+			return nil, "RUNTIME_PLACEMENT_REQUIRED", ErrRuntimePlacementRequired
 		}
+		instructions := buildHelperInstructions(kind, p.Description, p.Rule, p.FollowUpAnswer, p.ReusedLessons)
+		body := map[string]any{
+			"name":             name,
+			"description":      strings.TrimSpace(p.Description),
+			"instructions":     instructions,
+			"runtime":          rtCfg,
+			"helper_purpose":   kind.WirePurpose(),
+			"open_direct_room": true,
+		}
+		if rule := strings.TrimSpace(p.Rule); rule != "" {
+			body["helper_rule"] = rule
+		}
+		if avatarKey := strings.TrimSpace(p.AvatarKey); avatarKey != "" && IsValidAgentAvatarKey(avatarKey) {
+			body["avatar_key"] = avatarKey
+		}
+
+		createdAgent, err := client.CreateTenantAgent(ctx, tenantID, body)
 		if err != nil {
 			return nil, classifyHelperAPIError(err), err
 		}
-	}
 
-	agentID := strings.TrimSpace(createdAgent.Actor.ID)
-	directRoomID := ""
-	if createdAgent.DirectRoomID != nil {
-		directRoomID = strings.TrimSpace(*createdAgent.DirectRoomID)
-	}
-	if directRoomID == "" && agentID != "" {
-		if rm, rmErr := client.OpenDirectRoom(ctx, tenantID, agentID); rmErr == nil && rm.ID != "" {
-			directRoomID = rm.ID
+		agentID := strings.TrimSpace(createdAgent.Actor.ID)
+		directRoomID := ""
+		if createdAgent.DirectRoomID != nil {
+			directRoomID = strings.TrimSpace(*createdAgent.DirectRoomID)
 		}
+		if directRoomID == "" && agentID != "" {
+			if rm, rmErr := client.OpenDirectRoom(ctx, tenantID, agentID); rmErr == nil && rm.ID != "" {
+				directRoomID = rm.ID
+			}
+		}
+		att = pendingHelperCreateAttempt{
+			tenantID:     tenantID,
+			name:         name,
+			kind:         kind,
+			createdAgent: createdAgent,
+			agentID:      agentID,
+			directRoomID: directRoomID,
+		}
+		r.saveCreateAttempt(baseKey, att)
 	}
 
-	// Create initial goal if requested for a goal helper.
+	createdAgent := att.createdAgent
+	agentID := att.agentID
+	directRoomID := att.directRoomID
+
+	// Create initial goal using kind="issue" (TeamHub CreateForHuman rejects kind="task" with 503).
+	// Never swallow errors; report partial failure cleanly and make retries idempotent via goalKey.
 	goalTitle := strings.TrimSpace(p.InitialGoal)
 	if kind == helpers.KindGoal && goalTitle == "" && strings.TrimSpace(p.Description) != "" {
 		goalTitle = strings.TrimSpace(p.Description)
 	}
-	if kind == helpers.KindGoal && goalTitle != "" && agentID != "" {
+	if goalTitle != "" && agentID != "" && !att.goalCreated {
+		pri := "medium"
 		wiIn := api.WorkItemCreateInput{
-			Kind:             "task",
+			Kind:             "issue",
 			Title:            goalTitle,
+			Priority:         &pri,
 			AssigneeActorIDs: []string{agentID},
 		}
 		if fa := strings.TrimSpace(p.FollowUpAnswer); fa != "" {
@@ -627,11 +718,25 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 		if directRoomID != "" {
 			wiIn.OriginRoomID = &directRoomID
 		}
-		_, _ = client.CreateWorkItemIdempotent(ctx, tenantID, wiIn, strings.TrimSpace(p.IdempotencyKey))
+		if _, wiErr := client.CreateWorkItemIdempotent(ctx, tenantID, wiIn, goalKey); wiErr != nil {
+			_ = r.store.RefreshActiveHost(ctx)
+			r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
+			return map[string]any{
+				"helper_created":  true,
+				"helper_id":       agentID,
+				"room_id":         directRoomID,
+				"goal_created":    false,
+				"retryable":       true,
+				"idempotency_key": baseKey,
+				"underlying_code": classifyHelperAPIError(wiErr),
+			}, "HELPER_CREATED_INITIAL_GOAL_FAILED", fmt.Errorf("corebridge: helper created, but creating initial goal failed: %w", wiErr)
+		}
+		att.goalCreated = true
+		r.saveCreateAttempt(baseKey, att)
 	}
 
 	// Ongoing reminder: ONLY enabled when explicitly requested AND confirmed.
-	if kind == helpers.KindOngoing && p.EnableReminder && p.ReminderConfirmed && directRoomID != "" && agentID != "" {
+	if kind == helpers.KindOngoing && p.EnableReminder && p.ReminderConfirmed && directRoomID != "" && agentID != "" && !att.reminderDone {
 		enabled := true
 		cadence := buildRoutineCadence(p.ReminderCadence, p.ReminderHour, p.ReminderMinute, nil, p.ReminderTimezone)
 		instr := strings.TrimSpace(p.Rule)
@@ -641,17 +746,31 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 		if instr == "" {
 			instr = name
 		}
-		_, _ = client.CreateRoomRoutineTyped(ctx, directRoomID, api.RoutineCreateInput{
+		if _, remErr := client.CreateRoomRoutineTyped(ctx, directRoomID, api.RoutineCreateInput{
 			Name:           name,
 			Instruction:    instr,
 			Cadence:        cadence,
 			Enabled:        &enabled,
 			MentionActorID: &agentID,
-		})
+		}); remErr != nil {
+			_ = r.store.RefreshActiveHost(ctx)
+			r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
+			return map[string]any{
+				"helper_created":  true,
+				"helper_id":       agentID,
+				"room_id":         directRoomID,
+				"goal_created":    att.goalCreated,
+				"retryable":       true,
+				"idempotency_key": baseKey,
+				"underlying_code": classifyHelperAPIError(remErr),
+			}, "HELPER_CREATED_SETUP_FAILED", fmt.Errorf("corebridge: helper created, but enabling reminder failed: %w", remErr)
+		}
+		att.reminderDone = true
+		r.saveCreateAttempt(baseKey, att)
 	}
 
 	// Reference initial material note (v1 knowledge-sources first, fallback to Document).
-	if strings.TrimSpace(p.SourceNoteContent) != "" && agentID != "" {
+	if strings.TrimSpace(p.SourceNoteContent) != "" && agentID != "" && !att.sourceDone {
 		noteTitle := strings.TrimSpace(p.SourceNoteTitle)
 		if noteTitle == "" {
 			noteTitle = name + " Notes"
@@ -660,9 +779,37 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 			SourceKind: "note",
 			Title:      noteTitle,
 			Content:    strings.TrimSpace(p.SourceNoteContent),
-		}, ""); ksErr != nil && api.IsHelperEndpointNotSupported(ksErr) {
-			_, _ = uploadHelperNoteDocument(ctx, client, tenantID, noteTitle, p.SourceNoteContent, "", "")
+		}, sourceKey); ksErr != nil {
+			if api.IsHelperEndpointNotSupported(ksErr) {
+				if _, docErr := uploadHelperNoteDocument(ctx, client, tenantID, noteTitle, p.SourceNoteContent, "", sourceKey); docErr != nil {
+					_ = r.store.RefreshActiveHost(ctx)
+					r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
+					return map[string]any{
+						"helper_created":  true,
+						"helper_id":       agentID,
+						"room_id":         directRoomID,
+						"goal_created":    att.goalCreated,
+						"retryable":       true,
+						"idempotency_key": baseKey,
+						"underlying_code": classifyHelperAPIError(docErr),
+					}, "HELPER_CREATED_SETUP_FAILED", fmt.Errorf("corebridge: helper created, but saving initial note failed: %w", docErr)
+				}
+			} else {
+				_ = r.store.RefreshActiveHost(ctx)
+				r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
+				return map[string]any{
+					"helper_created":  true,
+					"helper_id":       agentID,
+					"room_id":         directRoomID,
+					"goal_created":    att.goalCreated,
+					"retryable":       true,
+					"idempotency_key": baseKey,
+					"underlying_code": classifyHelperAPIError(ksErr),
+				}, "HELPER_CREATED_SETUP_FAILED", fmt.Errorf("corebridge: helper created, but saving initial note failed: %w", ksErr)
+			}
 		}
+		att.sourceDone = true
+		r.saveCreateAttempt(baseKey, att)
 	}
 
 	_ = r.store.RefreshActiveHost(ctx)
@@ -774,16 +921,7 @@ func (r *Runtime) handleHelpersUpdate(ctx context.Context, payload json.RawMessa
 		"pause_routines_on_purpose_change": true,
 	}
 	if _, err := client.UpdateTenantAgent(ctx, tenantID, cur.AgentID, body); err != nil {
-		var apiErr *api.APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == 400 {
-			delete(body, "helper_purpose")
-			delete(body, "helper_rule")
-			delete(body, "pause_routines_on_purpose_change")
-			_, err = client.UpdateTenantAgent(ctx, tenantID, cur.AgentID, body)
-		}
-		if err != nil {
-			return nil, classifyHelperAPIError(err), err
-		}
+		return nil, classifyHelperAPIError(err), err
 	}
 	_ = r.store.RefreshActiveHost(ctx)
 	r.coalescer.MarkDirty("helpers", "library", "rooms")

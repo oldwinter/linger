@@ -62,7 +62,23 @@ class HelpersController(
     }
 
     fun clearPreviews() {
-        _state.update { it.copy(completionPreview = null, archiveImpact = null, recommendation = null) }
+        _state.update { it.copy(completionPreview = null, archiveImpact = null, recommendation = null, error = null) }
+    }
+
+    private fun friendlyHelperError(code: String?, message: String?): String = when (code?.trim()?.uppercase()) {
+        "RUNTIME_PLACEMENT_REQUIRED", "HELPER_RUNTIME_UNAVAILABLE" ->
+            strings(R.string.helpers_error_runtime_required)
+        "HELPER_CREATED_INITIAL_GOAL_FAILED" ->
+            strings(R.string.helpers_error_initial_goal_partial)
+        "HELPER_CREATED_SETUP_FAILED" ->
+            strings(R.string.helpers_error_create_setup_partial)
+        "HANDOFF_PREVIEW_STALE" ->
+            strings(R.string.helpers_error_handoff_stale)
+        "GOAL_COMPLETED_HANDOFF_FAILED" ->
+            strings(R.string.helpers_error_handoff_partial)
+        "HANDOFF_COUNT_MISMATCH" ->
+            strings(R.string.helpers_error_handoff_mismatch)
+        else -> message.orEmpty().ifBlank { strings(R.string.helpers_error_load) }
     }
 
     fun applySnapshotScope(dto: HelpersScopeDto) {
@@ -129,7 +145,7 @@ class HelpersController(
         }
     }
 
-    fun loadDetail(helperId: String, refresh: Boolean = false) {
+    fun loadDetail(helperId: String, refresh: Boolean = false, preserveError: Boolean = false) {
         val cleanId = helperId.trim()
         if (cleanId.isEmpty()) return
         _state.update { prev ->
@@ -148,7 +164,11 @@ class HelpersController(
             } else {
                 null
             }
-            prev.copy(detailLoading = true, activeDetail = seedDetail, error = null)
+            prev.copy(
+                detailLoading = true,
+                activeDetail = seedDetail,
+                error = if (preserveError) prev.error else null,
+            )
         }
         scope.launch {
             val payload = buildJsonObject {
@@ -160,7 +180,13 @@ class HelpersController(
                 if (resp.ok && resp.data != null) {
                     val decoded = runCatching { CoreBridgeJson.decodeFromJsonElement<HelperDetailDto>(resp.data) }.getOrNull()
                     if (decoded != null) {
-                        _state.update { it.copy(activeDetail = decoded, detailLoading = false, error = null) }
+                        _state.update {
+                            it.copy(
+                                activeDetail = decoded,
+                                detailLoading = false,
+                                error = if (preserveError) it.error else null,
+                            )
+                        }
                     } else {
                         _state.update { it.copy(detailLoading = false) }
                     }
@@ -210,9 +236,13 @@ class HelpersController(
         sourceNoteContent: String = "",
         sourceHelperId: String = "",
         reusedLessons: List<String> = emptyList(),
+        idempotencyKey: String? = null,
         onCreated: (HelperDto) -> Unit = {},
     ) {
         if (name.isBlank()) return
+        val effectiveKey = idempotencyKey?.trim().orEmpty().ifBlank {
+            "mob_hlp_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        }
         _state.update { it.copy(busyAction = "create", error = null) }
         scope.launch {
             val payload = buildJsonObject {
@@ -235,7 +265,7 @@ class HelpersController(
                 if (reusedLessons.isNotEmpty()) {
                     put("reused_lessons", buildJsonArray { reusedLessons.forEach { add(JsonPrimitive(it)) } })
                 }
-                put("idempotency_key", "mob_hlp_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+                put("idempotency_key", effectiveKey)
             }
             val resp = withContext(ioDispatcher) { dispatch("helpers.create", payload) }
             withContext(callbackDispatcher) {
@@ -250,9 +280,13 @@ class HelpersController(
                         onCreated(created)
                     }
                 } else {
-                    val err = resp.message.orEmpty().ifBlank { strings(R.string.helpers_error_load) }
+                    val err = friendlyHelperError(resp.code, resp.message)
                     _state.update { it.copy(error = err) }
                     showToast(err, true)
+                    val codeUpper = resp.code?.trim()?.uppercase()
+                    if (codeUpper == "HELPER_CREATED_INITIAL_GOAL_FAILED" || codeUpper == "HELPER_CREATED_SETUP_FAILED") {
+                        refreshScopes(listOf("helpers", "rooms", "work", "library"))
+                    }
                 }
             }
         }
@@ -286,7 +320,7 @@ class HelpersController(
                     loadHelpers(refresh = false)
                     onSaved()
                 } else {
-                    val err = resp.message.orEmpty().ifBlank { strings(R.string.helpers_error_load) }
+                    val err = friendlyHelperError(resp.code, resp.message)
                     _state.update { it.copy(error = err) }
                     showToast(err, true)
                 }
@@ -359,24 +393,32 @@ class HelpersController(
         resolutionSummary: String,
         handoffTargetHelperId: String?,
         selectedItemIds: List<String>,
+        previewToken: String = "",
+        idempotencyKey: String? = null,
         onCompleted: () -> Unit = {},
     ) {
+        val cleanIds = selectedItemIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val effectiveKey = idempotencyKey?.trim().orEmpty().ifBlank {
+            "mob_done_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        }
         _state.update { it.copy(busyAction = "complete_goal", error = null) }
         scope.launch {
             val payload = buildJsonObject {
                 put("helper_id", helperId)
                 put("goal_id", goalId)
                 if (resolutionSummary.isNotBlank()) put("resolution_summary", resolutionSummary.trim())
-                if (!handoffTargetHelperId.isNullOrBlank() && selectedItemIds.isNotEmpty()) {
+                if (previewToken.isNotBlank()) put("preview_token", previewToken.trim())
+                put("expected_handoff_count", cleanIds.size)
+                if (!handoffTargetHelperId.isNullOrBlank() && cleanIds.isNotEmpty()) {
                     put("handoff_target_helper_id", handoffTargetHelperId)
-                    put("selected_item_ids", buildJsonArray { selectedItemIds.forEach { add(JsonPrimitive(it)) } })
+                    put("selected_item_ids", buildJsonArray { cleanIds.forEach { add(JsonPrimitive(it)) } })
                 }
-                put("idempotency_key", "mob_done_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+                put("idempotency_key", effectiveKey)
             }
             val resp = withContext(ioDispatcher) { dispatch("helpers.goal.complete", payload) }
             withContext(callbackDispatcher) {
-                _state.update { it.copy(busyAction = null, completionPreview = null) }
                 if (resp.ok) {
+                    _state.update { it.copy(busyAction = null, completionPreview = null, error = null) }
                     val handedOff = ((resp.data as? JsonObject)?.get("handed_off_count") as? JsonPrimitive)?.intOrNull ?: 0
                     val msg = if (handedOff > 0) {
                         strings(R.string.helpers_complete_handoff_done_toast).format(handedOff)
@@ -388,8 +430,16 @@ class HelpersController(
                     loadDetail(helperId, refresh = false)
                     onCompleted()
                 } else {
-                    val err = resp.message.orEmpty().ifBlank { strings(R.string.helpers_error_load) }
+                    val err = friendlyHelperError(resp.code, resp.message)
+                    val codeUpper = resp.code?.trim()?.uppercase()
+                    // Keep the sheet open with preview intact so user can refresh stale items
+                    // or retry partial handoff failure using the same idempotency key.
+                    _state.update { it.copy(busyAction = null, error = err) }
                     showToast(err, true)
+                    if (codeUpper == "GOAL_COMPLETED_HANDOFF_FAILED" || codeUpper == "HANDOFF_COUNT_MISMATCH") {
+                        refreshScopes(listOf("helpers", "work", "rooms"))
+                        loadDetail(helperId, refresh = false, preserveError = true)
+                    }
                 }
             }
         }

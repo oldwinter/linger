@@ -53,6 +53,7 @@ import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSolidDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import java.util.UUID
 
 @Composable
 internal fun helperKindLabel(kind: HelperKind): String = when (kind) {
@@ -74,6 +75,7 @@ fun HelperEditorSheet(
     editingHelper: HelperDto?,
     recommendation: HelperRecommendationDto?,
     busy: Boolean,
+    errorMessage: String? = null,
     onRecommend: (input: String, kindOverride: HelperKind?) -> Unit,
     onReuseExisting: (helperId: String) -> Unit,
     onCreate: (
@@ -84,6 +86,7 @@ fun HelperEditorSheet(
         followUp: String,
         rule: String,
         sourceNoteContent: String,
+        idempotencyKey: String,
     ) -> Unit,
     onUpdate: (
         helperId: String,
@@ -106,6 +109,9 @@ fun HelperEditorSheet(
     var rule by remember(editingHelper?.id) { mutableStateOf(editingHelper?.rule.orEmpty()) }
     var followUp by remember(editingHelper?.id) { mutableStateOf("") }
     var confirmPauseReminders by remember(editingHelper?.id) { mutableStateOf(false) }
+    val createAttemptKey = remember(editingHelper?.id, name, selectedKind, oneSentence, followUp) {
+        "mob_hlp_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    }
 
     LaunchedEffect(oneSentence, manualKindChosen, selectedKind) {
         if (!isEdit && oneSentence.trim().length >= 2) {
@@ -135,6 +141,13 @@ fun HelperEditorSheet(
         scrollable = true,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (!errorMessage.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = errorMessage,
+                    isError = true,
+                    isWarning = false,
+                )
+            }
             if (!isEdit) {
                 TownTextField(
                     value = oneSentence,
@@ -354,7 +367,7 @@ fun HelperEditorSheet(
                             val goalVal = if (selectedKind == HelperKind.GOAL) descVal.ifBlank { name } else ""
                             val ruleVal = if (selectedKind == HelperKind.ONGOING) followUp else rule
                             val sourceVal = if (selectedKind == HelperKind.REFERENCE) followUp else ""
-                            onCreate(name, selectedKind, descVal, goalVal, followUp, ruleVal, sourceVal)
+                            onCreate(name, selectedKind, descVal, goalVal, followUp, ruleVal, sourceVal, createAttemptKey)
                         }
                     },
                     modifier = Modifier.weight(1f),
@@ -370,15 +383,22 @@ fun CompleteGoalSheet(
     helper: HelperDto,
     preview: HelperCompletionPreviewDto,
     busy: Boolean,
-    onConfirm: (summary: String, targetHelperId: String?, selectedItemIds: List<String>) -> Unit,
+    errorMessage: String? = null,
+    onRefreshPreview: () -> Unit = {},
+    onConfirm: (summary: String, targetHelperId: String?, selectedItemIds: List<String>, idempotencyKey: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = TownTheme.colors
     var summary by remember(preview.goalId) { mutableStateOf("") }
     // Strict opt-in invariant: every candidate starts UNCHECKED by default!
-    var selectedIds by remember(preview.goalId) { mutableStateOf<Set<String>>(emptySet()) }
-    var targetHelperId by remember(preview.goalId) {
+    var selectedIds by remember(preview.goalId, preview.previewToken) { mutableStateOf<Set<String>>(emptySet()) }
+    var targetHelperId by remember(preview.goalId, preview.previewToken) {
         mutableStateOf(preview.targets.firstOrNull { it.permitted }?.helperId)
+    }
+    // Stable attempt key across retries of the exact same selection/target so retrying a
+    // partial handoff failure never duplicates goal completion or handoff entries.
+    val attemptKey = remember(preview.goalId, preview.previewToken, targetHelperId, selectedIds) {
+        "mob_done_${UUID.randomUUID().toString().replace("-", "").take(16)}"
     }
 
     TownModalSheet(
@@ -388,6 +408,14 @@ fun CompleteGoalSheet(
         scrollable = true,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (!errorMessage.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = errorMessage,
+                    isError = true,
+                    actionLabel = stringResource(R.string.helpers_complete_refresh_preview),
+                    onAction = onRefreshPreview,
+                )
+            }
             TownNoticeBanner(
                 message = stringResource(R.string.helpers_complete_stays_active, helper.name),
                 isError = false,
@@ -532,6 +560,7 @@ fun CompleteGoalSheet(
                             summary,
                             if (selectedIds.isNotEmpty()) targetHelperId else null,
                             selectedIds.toList(),
+                            attemptKey,
                         )
                     },
                     modifier = Modifier.weight(1f),

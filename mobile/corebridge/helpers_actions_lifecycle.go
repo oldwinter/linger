@@ -5,12 +5,73 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
+	"github.com/oldwinter/linger/mobile/internal/state"
 )
+
+type pendingGoalHandoffAttempt struct {
+	helperID         string
+	goalID           string
+	workItemID       string
+	targetAgentID    string
+	wantedIDs        []string
+	selectedItems    []helpers.HandoffCandidateItem
+	hoPrev           api.HelperHandoffPreview
+	useLegacyHandoff bool
+	legacyTargetRoom string
+	goalCompleted    bool
+	resolved         api.WorkItem
+	updatedAt        time.Time
+}
+
+func (r *Runtime) lookupHandoffAttempt(key, helperID, goalID, targetAgentID string, wantedIDs []string) *pendingGoalHandoffAttempt {
+	if key == "" {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	att := r.handoffAttempts[key]
+	if att == nil {
+		return nil
+	}
+	if att.helperID != helperID || att.goalID != goalID || att.targetAgentID != targetAgentID || !slices.Equal(att.wantedIDs, wantedIDs) {
+		return nil
+	}
+	cp := *att
+	return &cp
+}
+
+func (r *Runtime) saveHandoffAttempt(key string, att pendingGoalHandoffAttempt) {
+	if key == "" {
+		return
+	}
+	att.updatedAt = time.Now().UTC()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.handoffAttempts == nil {
+		r.handoffAttempts = make(map[string]*pendingGoalHandoffAttempt, 8)
+	}
+	if len(r.handoffAttempts) >= 64 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range r.handoffAttempts {
+			if oldestKey == "" || v.updatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.updatedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(r.handoffAttempts, oldestKey)
+		}
+	}
+	cp := att
+	r.handoffAttempts[key] = &cp
+}
 
 func (r *Runtime) handleHelpersGoalCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
@@ -56,9 +117,11 @@ func (r *Runtime) handleHelpersGoalCreate(ctx context.Context, payload json.RawM
 			descParts = append(descParts, "Confirmed lessons:\n"+strings.Join(clean, "\n"))
 		}
 	}
+	pri := "medium"
 	wiIn := api.WorkItemCreateInput{
-		Kind:             "task",
+		Kind:             "issue",
 		Title:            title,
+		Priority:         &pri,
 		AssigneeActorIDs: []string{h.AgentID},
 	}
 	if len(descParts) > 0 {
@@ -68,7 +131,11 @@ func (r *Runtime) handleHelpersGoalCreate(ctx context.Context, payload json.RawM
 	if h.RoomID != "" {
 		wiIn.OriginRoomID = &h.RoomID
 	}
-	created, err := client.CreateWorkItemIdempotent(ctx, tenantID, wiIn, strings.TrimSpace(p.IdempotencyKey))
+	idemKey := strings.TrimSpace(p.IdempotencyKey)
+	if idemKey == "" {
+		idemKey = newDocIdempotencyKey("hlpgoal_")
+	}
+	created, err := client.CreateWorkItemIdempotent(ctx, tenantID, wiIn, idemKey)
 	if err != nil {
 		return nil, classifyHelperAPIError(err), err
 	}
@@ -110,19 +177,32 @@ func (r *Runtime) handleHelpersGoalCompletePreview(ctx context.Context, payload 
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: goal %q not found", gid)
 	}
 
-	preview := helpers.BuildCompletionHandoff(h, *targetGoal, snap.Helpers, nil)
+	preview, code, pErr := r.buildGoalCompletionPreview(ctx, snap, h, *targetGoal)
+	if pErr != nil {
+		return nil, code, pErr
+	}
+	return preview, "", nil
+}
 
-	// Enrich candidates from authoritative server handoff preview when available,
-	// while strictly enforcing Selected=false by default on every candidate item.
+func (r *Runtime) buildGoalCompletionPreview(
+	ctx context.Context,
+	snap state.Snapshot,
+	h helpers.Helper,
+	targetGoal helpers.Goal,
+) (helpers.CompletionHandoffPreview, string, error) {
+	preview := helpers.BuildCompletionHandoff(h, targetGoal, snap.Helpers, nil)
+	// Use the authoritative server handoff preview whenever supported by TeamHub,
+	// forcing Selected=false on every candidate to preserve strict opt-in semantics.
 	if client, tenantID := r.optionalHelpersClient(snap); client != nil {
 		wiID := targetGoal.WorkItemID
 		if wiID == "" {
 			wiID = targetGoal.ID
 		}
-		if hoPrev, err := client.PreviewHelperHandoff(ctx, tenantID, h.AgentID, api.HelperHandoffPreviewRequest{
+		hoPrev, err := client.PreviewHelperHandoff(ctx, tenantID, h.AgentID, api.HelperHandoffPreviewRequest{
 			Mode:       "to_new_helper",
 			WorkItemID: &wiID,
-		}); err == nil && len(hoPrev.CandidateItems) > 0 {
+		})
+		if err == nil {
 			serverItems := make([]helpers.HandoffCandidateItem, 0, len(hoPrev.CandidateItems))
 			for _, cand := range hoPrev.CandidateItems {
 				serverItems = append(serverItems, helpers.HandoffCandidateItem{
@@ -130,10 +210,17 @@ func (r *Runtime) handleHelpersGoalCompletePreview(ctx context.Context, payload 
 					Title:      cand.Title,
 					Detail:     cand.Content,
 					SourceKind: cand.SourceKind,
+					SourceRef:  cand.SourceRef,
 					Selected:   false, // Always unchecked by default!
 				})
 			}
 			preview.Items = serverItems
+			preview.PreviewSource = "server"
+			preview.PreviewToken = helpers.ComputeCompletionPreviewToken(targetGoal.ID, serverItems)
+			return preview, "", nil
+		}
+		if !api.IsHelperEndpointNotSupported(err) {
+			return helpers.CompletionHandoffPreview{}, classifyHelperAPIError(err), err
 		}
 	}
 	return preview, "", nil
@@ -148,6 +235,8 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 		ForceReason           string   `json:"force_reason,omitempty"`
 		HandoffTargetHelperID string   `json:"handoff_target_helper_id,omitempty"`
 		SelectedItemIDs       []string `json:"selected_item_ids,omitempty"`
+		PreviewToken          string   `json:"preview_token,omitempty"`
+		ExpectedHandoffCount  *int     `json:"expected_handoff_count,omitempty"`
 		IdempotencyKey        string   `json:"idempotency_key,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
@@ -183,24 +272,124 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 		return nil, "NOT_FOUND", fmt.Errorf("corebridge: goal %q not found", gid)
 	}
 
-	preview := helpers.BuildCompletionHandoff(h, *targetGoal, snap.Helpers, nil)
-	selectedItems, targetHelper, vErr := helpers.ValidateHandoffSelection(preview, p.SelectedItemIDs, p.HandoffTargetHelperID)
-	if vErr != nil {
-		code := "INVALID_PAYLOAD"
-		if errors.Is(vErr, helpers.ErrHandoffTargetNotPermitted) {
-			code = "HANDOFF_TARGET_NOT_ALLOWED"
+	// Deduplicate non-blank requested candidate IDs and detect count mismatch up front.
+	wantedIDs := make([]string, 0, len(p.SelectedItemIDs))
+	wantedSeen := make(map[string]bool, len(p.SelectedItemIDs))
+	for _, rawID := range p.SelectedItemIDs {
+		if trimmed := strings.TrimSpace(rawID); trimmed != "" && !wantedSeen[trimmed] {
+			wantedSeen[trimmed] = true
+			wantedIDs = append(wantedIDs, trimmed)
 		}
-		return nil, code, vErr
 	}
+	if p.ExpectedHandoffCount != nil && *p.ExpectedHandoffCount != len(wantedIDs) {
+		return nil, "HANDOFF_COUNT_MISMATCH", helpers.ErrHandoffCountMismatch
+	}
+	intentionalNoHandoff := len(wantedIDs) == 0
 
-	expectedVersion := int64(1)
 	workItemID := targetGoal.WorkItemID
 	if workItemID == "" {
 		workItemID = targetGoal.ID
 	}
+
+	baseKey := strings.TrimSpace(p.IdempotencyKey)
+	if baseKey == "" {
+		baseKey = newDocIdempotencyKey("hlpdone_")
+	}
+	completeKey := baseKey + ":complete"
+	handoffKey := baseKey + ":handoff"
+
+	var (
+		selectedItems    []helpers.HandoffCandidateItem
+		targetHelper     *helpers.HandoffTarget
+		hoPrev           api.HelperHandoffPreview
+		useLegacyHandoff bool
+		legacyTargetRoom string
+		resumedAttempt   *pendingGoalHandoffAttempt
+	)
+	if !intentionalNoHandoff {
+		// If retrying or replaying an already-validated attempt with the same idempotency_key
+		// (e.g., after CompleteHelperGoal succeeded and added a summary deliverable that shifts
+		// server candidate indices), reuse the exact validated preflight payload so retry never
+		// fails spuriously or delivers a shifted item.
+		if prevAtt := r.lookupHandoffAttempt(baseKey, h.ID, targetGoal.ID, strings.TrimSpace(p.HandoffTargetHelperID), wantedIDs); prevAtt != nil {
+			resumedAttempt = prevAtt
+			selectedItems = prevAtt.selectedItems
+			targetHelper = &helpers.HandoffTarget{HelperID: prevAtt.targetAgentID, Permitted: true}
+			hoPrev = prevAtt.hoPrev
+			useLegacyHandoff = prevAtt.useLegacyHandoff
+			legacyTargetRoom = prevAtt.legacyTargetRoom
+		} else {
+			preview, pCode, pErr := r.buildGoalCompletionPreview(ctx, snap, h, *targetGoal)
+			if pErr != nil {
+				return nil, pCode, pErr
+			}
+			if tok := strings.TrimSpace(p.PreviewToken); tok != "" && preview.PreviewToken != "" && tok != preview.PreviewToken {
+				return nil, "HANDOFF_PREVIEW_STALE", helpers.ErrHandoffPreviewStale
+			}
+			var vErr error
+			selectedItems, targetHelper, vErr = helpers.ValidateHandoffSelection(preview, wantedIDs, p.HandoffTargetHelperID)
+			if vErr != nil {
+				code := "INVALID_PAYLOAD"
+				switch {
+				case errors.Is(vErr, helpers.ErrHandoffTargetNotPermitted):
+					code = "HANDOFF_TARGET_NOT_ALLOWED"
+				case errors.Is(vErr, helpers.ErrHandoffPreviewStale):
+					code = "HANDOFF_PREVIEW_STALE"
+				case errors.Is(vErr, helpers.ErrHandoffCountMismatch):
+					code = "HANDOFF_COUNT_MISMATCH"
+				}
+				return nil, code, vErr
+			}
+			if len(selectedItems) != len(wantedIDs) || targetHelper == nil {
+				return nil, "HANDOFF_PREVIEW_STALE", helpers.ErrHandoffPreviewStale
+			}
+
+			handoffItems := make([]api.HelperHandoffItemInput, 0, len(selectedItems))
+			for _, it := range selectedItems {
+				handoffItems = append(handoffItems, api.HelperHandoffItemInput{
+					Title:      it.Title,
+					Content:    it.Detail,
+					SourceKind: normalizeHandoffSourceKind(it.SourceKind),
+					SourceRef:  strings.TrimSpace(it.SourceRef),
+				})
+			}
+			targetAgentID := targetHelper.HelperID
+			// Preflight the exact selected items and target permission BEFORE completing the goal.
+			var prevErr error
+			hoPrev, prevErr = client.PreviewHelperHandoff(ctx, tenantID, h.AgentID, api.HelperHandoffPreviewRequest{
+				Mode:               "to_existing_helper",
+				TargetAgentActorID: &targetAgentID,
+				WorkItemID:         &workItemID,
+				SelectedItems:      handoffItems,
+			})
+			if prevErr == nil {
+				if len(hoPrev.ConfirmedItems) != len(selectedItems) || strings.TrimSpace(hoPrev.PayloadSHA256) == "" {
+					return nil, "HANDOFF_COUNT_MISMATCH", fmt.Errorf(
+						"corebridge: server handoff preview confirmed %d of %d selected item(s)",
+						len(hoPrev.ConfirmedItems), len(selectedItems),
+					)
+				}
+			} else if api.IsHelperEndpointNotSupported(prevErr) {
+				targetFull, found := findHelperInSnapshot(snap, targetHelper.HelperID)
+				if !found || targetFull.IsArchived() || targetFull.RoomID == "" {
+					return nil, "HANDOFF_TARGET_NOT_ALLOWED", helpers.ErrHandoffTargetNotPermitted
+				}
+				useLegacyHandoff = true
+				legacyTargetRoom = targetFull.RoomID
+			} else {
+				return nil, classifyHelperAPIError(prevErr), prevErr
+			}
+		}
+	}
+
+	expectedVersion := int64(1)
+	var existingWorkItem api.WorkItem
 	for _, wi := range snap.WorkItems {
-		if wi.ID == workItemID && wi.Version > 0 {
-			expectedVersion = wi.Version
+		if wi.ID == workItemID {
+			existingWorkItem = wi
+			if wi.Version > 0 {
+				expectedVersion = wi.Version
+			}
 			break
 		}
 	}
@@ -214,95 +403,149 @@ func (r *Runtime) handleHelpersGoalComplete(ctx context.Context, payload json.Ra
 		forceReasonPtr = &fr
 	}
 
-	var resolved api.WorkItem
-	compResp, err := client.CompleteHelperGoal(ctx, tenantID, h.AgentID, workItemID, api.HelperGoalCompleteRequest{
-		ExpectedVersion: expectedVersion,
-		Summary:         summaryPtr,
-		Force:           p.Force,
-		ForceReason:     forceReasonPtr,
-	}, strings.TrimSpace(p.IdempotencyKey))
-	if err == nil {
-		resolved = compResp.WorkItem
-	} else if api.IsHelperEndpointNotSupported(err) {
-		resText := "completed"
-		if summaryPtr != nil {
-			resText = *summaryPtr
-		}
-		resolved, err = client.TransitionWorkItemIdempotent(ctx, workItemID, "resolved", &resText, expectedVersion, strings.TrimSpace(p.IdempotencyKey))
-		if err != nil {
-			return nil, classifyHelperAPIError(err), err
-		}
-	} else {
-		return nil, classifyHelperAPIError(err), err
+	// Step 1: Complete goal (skipped if already completed on a retry after partial handoff failure).
+	resolved := existingWorkItem
+	alreadyCompleted := targetGoal.IsCompleted() || (resumedAttempt != nil && resumedAttempt.goalCompleted)
+	if resumedAttempt != nil && resumedAttempt.resolved.ID != "" {
+		resolved = resumedAttempt.resolved
 	}
-
-	// Deliver ONLY explicitly selected handoff entries to the permitted active target.
-	handedOffCount := 0
-	if len(selectedItems) > 0 && targetHelper != nil {
-		handoffItems := make([]api.HelperHandoffItemInput, 0, len(selectedItems))
-		for _, it := range selectedItems {
-			sk := it.SourceKind
-			if sk == "" || sk == "lesson" || sk == "summary" || sk == "note" {
-				sk = "work_item_summary"
+	if !alreadyCompleted {
+		compResp, compErr := client.CompleteHelperGoal(ctx, tenantID, h.AgentID, workItemID, api.HelperGoalCompleteRequest{
+			ExpectedVersion: expectedVersion,
+			Summary:         summaryPtr,
+			Force:           p.Force,
+			ForceReason:     forceReasonPtr,
+		}, completeKey)
+		if compErr == nil {
+			resolved = compResp.WorkItem
+		} else if api.IsHelperEndpointNotSupported(compErr) {
+			resText := "completed"
+			if summaryPtr != nil {
+				resText = *summaryPtr
 			}
-			handoffItems = append(handoffItems, api.HelperHandoffItemInput{
-				Title:      it.Title,
-				Content:    it.Detail,
-				SourceKind: sk,
-			})
-		}
-		targetAgentID := targetHelper.HelperID
-		hoPrev, pErr := client.PreviewHelperHandoff(ctx, tenantID, h.AgentID, api.HelperHandoffPreviewRequest{
-			Mode:               "to_existing_helper",
-			TargetAgentActorID: &targetAgentID,
-			WorkItemID:         &workItemID,
-			SelectedItems:      handoffItems,
-		})
-		if pErr == nil {
-			handoffKey := strings.TrimSpace(p.IdempotencyKey)
-			if handoffKey != "" {
-				handoffKey += "_handoff"
-			}
-			_, cErr := client.CommitHelperHandoff(ctx, tenantID, h.AgentID, api.HelperHandoffCommitRequest{
-				Mode:                   "to_existing_helper",
-				ConfirmedPayloadSHA256: hoPrev.PayloadSHA256,
-				ConfirmedItems:         hoPrev.ConfirmedItems,
-				WorkItemID:             &workItemID,
-				TargetAgentActorID:     &targetAgentID,
-			}, handoffKey)
-			if cErr != nil {
-				return nil, classifyHelperAPIError(cErr), cErr
-			}
-			handedOffCount = len(selectedItems)
-		} else if api.IsHelperEndpointNotSupported(pErr) {
-			var lines []string
-			lines = append(lines, fmt.Sprintf("Handoff from %s (%s):", h.Name, targetGoal.Title))
-			for _, it := range selectedItems {
-				lines = append(lines, fmt.Sprintf("- %s: %s", it.Title, it.Detail))
-			}
-			if targetFull, found := findHelperInSnapshot(snap, targetHelper.HelperID); found && targetFull.RoomID != "" && !targetFull.IsArchived() {
-				handoffKey := strings.TrimSpace(p.IdempotencyKey)
-				if handoffKey != "" {
-					handoffKey += "_handoff"
-				}
-				if _, mErr := client.CreateMessage(ctx, targetFull.RoomID, api.CreateMessageRequest{
-					RawMessage: strings.Join(lines, "\n"),
-				}, handoffKey); mErr != nil {
-					return nil, classifyHelperAPIError(mErr), mErr
-				}
-				handedOffCount = len(selectedItems)
+			resolved, compErr = client.TransitionWorkItemIdempotent(ctx, workItemID, "resolved", &resText, expectedVersion, completeKey)
+			if compErr != nil {
+				return nil, classifyHelperAPIError(compErr), compErr
 			}
 		} else {
-			return nil, classifyHelperAPIError(pErr), pErr
+			return nil, classifyHelperAPIError(compErr), compErr
 		}
+	}
+
+	// Persist validated preflight attempt keyed by baseKey once goal completion succeeds
+	// so partial-failure retries and duplicate replays reuse the exact confirmed payload.
+	if !intentionalNoHandoff && targetHelper != nil {
+		r.saveHandoffAttempt(baseKey, pendingGoalHandoffAttempt{
+			helperID:         h.ID,
+			goalID:           targetGoal.ID,
+			workItemID:       workItemID,
+			targetAgentID:    targetHelper.HelperID,
+			wantedIDs:        append([]string(nil), wantedIDs...),
+			selectedItems:    append([]helpers.HandoffCandidateItem(nil), selectedItems...),
+			hoPrev:           hoPrev,
+			useLegacyHandoff: useLegacyHandoff,
+			legacyTargetRoom: legacyTargetRoom,
+			goalCompleted:    true,
+			resolved:         resolved,
+		})
+	}
+
+	// Intentional 0-selection: complete goal cleanly without handoff.
+	if intentionalNoHandoff {
+		_ = r.store.RefreshActiveHost(ctx)
+		r.coalescer.MarkDirty("helpers", "work", "rooms")
+		return map[string]any{
+			"work_item":              resolved,
+			"goal_completed":         true,
+			"handoff_status":         "skipped_by_user",
+			"handed_off_count":       0,
+			"expected_handoff_count": 0,
+			"idempotency_key":        baseKey,
+			"helpers":                nonNilSlice(r.store.Helpers()),
+		}, "", nil
+	}
+
+	// Step 2: Deliver ONLY explicitly selected items to the permitted active target (idempotent retry safe).
+	handedOffCount := 0
+	handoffID := ""
+	if !useLegacyHandoff {
+		targetAgentID := targetHelper.HelperID
+		commitResp, cErr := client.CommitHelperHandoff(ctx, tenantID, h.AgentID, api.HelperHandoffCommitRequest{
+			Mode:                   "to_existing_helper",
+			ConfirmedPayloadSHA256: hoPrev.PayloadSHA256,
+			ConfirmedItems:         hoPrev.ConfirmedItems,
+			WorkItemID:             &workItemID,
+			TargetAgentActorID:     &targetAgentID,
+		}, handoffKey)
+		if cErr != nil {
+			_ = r.store.RefreshActiveHost(ctx)
+			r.coalescer.MarkDirty("helpers", "work", "rooms")
+			return map[string]any{
+				"work_item":              resolved,
+				"goal_completed":         true,
+				"retryable":              true,
+				"handoff_status":         "failed",
+				"handed_off_count":       0,
+				"expected_handoff_count": len(selectedItems),
+				"idempotency_key":        baseKey,
+				"underlying_code":        classifyHelperAPIError(cErr),
+			}, "GOAL_COMPLETED_HANDOFF_FAILED", fmt.Errorf("corebridge: goal completed, but handoff failed: %w", cErr)
+		}
+		handoffID = strings.TrimSpace(commitResp.Handoff.ID)
+		handedOffCount = len(commitResp.Handoff.Items)
+		createdCount := len(commitResp.CreatedKnowledgeSources)
+		if handedOffCount != len(selectedItems) || (createdCount > 0 && createdCount != len(selectedItems)) {
+			_ = r.store.RefreshActiveHost(ctx)
+			r.coalescer.MarkDirty("helpers", "work", "rooms")
+			return map[string]any{
+				"work_item":              resolved,
+				"goal_completed":         true,
+				"handoff_status":         "count_mismatch",
+				"handoff_id":             handoffID,
+				"handed_off_count":       handedOffCount,
+				"expected_handoff_count": len(selectedItems),
+				"idempotency_key":        baseKey,
+			}, "HANDOFF_COUNT_MISMATCH", fmt.Errorf(
+				"corebridge: goal completed, but handoff delivered %d of %d selected item(s)",
+				handedOffCount, len(selectedItems),
+			)
+		}
+	} else {
+		var lines []string
+		lines = append(lines, fmt.Sprintf("Handoff from %s (%s):", h.Name, targetGoal.Title))
+		for _, it := range selectedItems {
+			lines = append(lines, fmt.Sprintf("- %s: %s", it.Title, it.Detail))
+		}
+		if _, mErr := client.CreateMessage(ctx, legacyTargetRoom, api.CreateMessageRequest{
+			RawMessage: strings.Join(lines, "\n"),
+		}, handoffKey); mErr != nil {
+			_ = r.store.RefreshActiveHost(ctx)
+			r.coalescer.MarkDirty("helpers", "work", "rooms")
+			return map[string]any{
+				"work_item":              resolved,
+				"goal_completed":         true,
+				"retryable":              true,
+				"handoff_status":         "failed",
+				"handed_off_count":       0,
+				"expected_handoff_count": len(selectedItems),
+				"idempotency_key":        baseKey,
+				"underlying_code":        classifyHelperAPIError(mErr),
+			}, "GOAL_COMPLETED_HANDOFF_FAILED", fmt.Errorf("corebridge: goal completed, but handoff failed: %w", mErr)
+		}
+		handedOffCount = len(selectedItems)
 	}
 
 	_ = r.store.RefreshActiveHost(ctx)
 	r.coalescer.MarkDirty("helpers", "work", "rooms")
 	return map[string]any{
-		"work_item":        resolved,
-		"handed_off_count": handedOffCount,
-		"helpers":          nonNilSlice(r.store.Helpers()),
+		"work_item":              resolved,
+		"goal_completed":         true,
+		"handoff_status":         "committed",
+		"handoff_id":             handoffID,
+		"handed_off_count":       handedOffCount,
+		"expected_handoff_count": len(selectedItems),
+		"idempotency_key":        baseKey,
+		"helpers":                nonNilSlice(r.store.Helpers()),
 	}, "", nil
 }
 

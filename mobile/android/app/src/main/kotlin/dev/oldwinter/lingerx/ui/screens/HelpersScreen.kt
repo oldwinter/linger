@@ -414,12 +414,13 @@ fun HelpersScreen(
             editingHelper = null,
             recommendation = ui.recommendation,
             busy = ui.busyAction == "create",
+            errorMessage = ui.error,
             onRecommend = { input, override -> controller.recommend(input, override) },
             onReuseExisting = { helperId ->
                 showCreateSheet = false
                 onOpenHelper(helperId)
             },
-            onCreate = { name, kind, description, initialGoal, followUp, rule, sourceNoteContent ->
+            onCreate = { name, kind, description, initialGoal, followUp, rule, sourceNoteContent, attemptKey ->
                 controller.createHelper(
                     name = name,
                     kind = kind,
@@ -428,6 +429,7 @@ fun HelpersScreen(
                     followUpAnswer = followUp,
                     rule = rule,
                     sourceNoteContent = sourceNoteContent,
+                    idempotencyKey = attemptKey,
                 ) { created ->
                     showCreateSheet = false
                     if (created.id.isNotBlank()) {

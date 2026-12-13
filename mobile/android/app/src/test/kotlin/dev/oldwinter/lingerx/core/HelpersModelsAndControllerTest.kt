@@ -210,4 +210,110 @@ class HelpersModelsAndControllerTest {
         assertNull(controller.state.value.activeDetail)
         assertNull(controller.state.value.archiveImpact)
     }
+
+    @Test
+    fun controllerPreservesPreviewAndStableIdempotencyKeyAcrossPartialFailureAndGuidesRuntimeError() = runBlocking {
+        val dispatcher = Dispatchers.Unconfined
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val calls = mutableListOf<Pair<String, JsonElement?>>()
+        var failCompleteOnce = true
+
+        val controller = HelpersController(
+            scope = testScope,
+            currentState = { LingerUiState(nativeCoreActive = true) },
+            refreshScopes = {},
+            showToast = { _, _ -> },
+            strings = { id ->
+                when (id) {
+                    dev.oldwinter.lingerx.R.string.helpers_error_runtime_required -> "RUNTIME_GUIDANCE"
+                    dev.oldwinter.lingerx.R.string.helpers_error_handoff_partial -> "PARTIAL_RETRY_GUIDANCE"
+                    else -> "str_$id"
+                }
+            },
+            dispatch = { type, payload ->
+                calls += (type to payload)
+                when (type) {
+                    "helpers.create" -> ActionResponseDto(
+                        ok = false,
+                        code = "RUNTIME_PLACEMENT_REQUIRED",
+                        message = "missing local runtime",
+                    )
+                    "helpers.goal.completePreview" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            HelperCompletionPreviewDto(
+                                helperId = "h_1",
+                                goalId = "g_1",
+                                goalTitle = "Audit bills",
+                                previewSource = "server",
+                                previewToken = "tok_abc",
+                                items = listOf(
+                                    HelperHandoffCandidateItemDto(id = "note_2", title = "Tip", detail = "Check due date"),
+                                ),
+                                targets = listOf(
+                                    HelperHandoffTargetDto(helperId = "h_2", name = "Docs", kind = "reference", permitted = true),
+                                ),
+                            ),
+                        ),
+                    )
+                    "helpers.goal.complete" -> {
+                        if (failCompleteOnce) {
+                            failCompleteOnce = false
+                            ActionResponseDto(
+                                ok = false,
+                                code = "GOAL_COMPLETED_HANDOFF_FAILED",
+                                message = "handoff failed",
+                            )
+                        } else {
+                            ActionResponseDto(
+                                ok = true,
+                                data = buildJsonObject {
+                                    put("handoff_status", "committed")
+                                    put("handed_off_count", 1)
+                                },
+                            )
+                        }
+                    }
+                    else -> ActionResponseDto(ok = true, data = buildJsonObject {})
+                }
+            },
+            ioDispatcher = dispatcher,
+            callbackDispatcher = dispatcher,
+        )
+
+        // Missing runtime surfaces clear guidance instead of silent fallback.
+        controller.createHelper(name = "Blocked", kind = HelperKind.GOAL, description = "Test")
+        assertEquals("RUNTIME_GUIDANCE", controller.state.value.error)
+
+        // Load preview, attempt selective handoff -> partial failure preserves preview + shows guidance.
+        controller.loadCompletionPreview("h_1", "g_1")
+        controller.completeGoal(
+            helperId = "h_1",
+            goalId = "g_1",
+            resolutionSummary = "Done",
+            handoffTargetHelperId = "h_2",
+            selectedItemIds = listOf("note_2"),
+            previewToken = "tok_abc",
+            idempotencyKey = "stable_key_1",
+        )
+        assertEquals("PARTIAL_RETRY_GUIDANCE", controller.state.value.error)
+        assertNotNull(controller.state.value.completionPreview)
+
+        // Retry with the exact same stable idempotency key succeeds and clears preview.
+        controller.completeGoal(
+            helperId = "h_1",
+            goalId = "g_1",
+            resolutionSummary = "Done",
+            handoffTargetHelperId = "h_2",
+            selectedItemIds = listOf("note_2"),
+            previewToken = "tok_abc",
+            idempotencyKey = "stable_key_1",
+        )
+        val completeCalls = calls.filter { it.first == "helpers.goal.complete" }
+        assertEquals(2, completeCalls.size)
+        val keys = completeCalls.map { (it.second as JsonObject)["idempotency_key"]?.let { p -> (p as JsonPrimitive).contentOrNull } }
+        assertEquals(listOf("stable_key_1", "stable_key_1"), keys)
+        assertNull(controller.state.value.completionPreview)
+        assertNull(controller.state.value.error)
+    }
 }

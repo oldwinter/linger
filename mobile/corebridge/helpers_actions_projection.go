@@ -243,6 +243,324 @@ func helperAvatarsForSnapshot(snap state.Snapshot) map[string]ResolvedAvatar {
 	return BuildActorAvatarMap(snap.Agents, snap.Actors, snap.Rooms, nil)
 }
 
+// ErrRuntimePlacementRequired indicates that no local computer with a ready
+// runtime, model, and workspace grant is available to host a new helper.
+var ErrRuntimePlacementRequired = errors.New("corebridge: connect a computer with a configured runtime, model, and workspace access before creating a helper")
+
+func validLocalRuntimeType(rt string) bool {
+	return validOpsModelSourceRuntime(strings.ToLower(strings.TrimSpace(rt)))
+}
+
+// resolveDefaultHelperRuntime reuses the existing local device and model selection
+// (configured ModelSource / LocalModels, sponsor's anotherme or active agent, or
+// an enrolled LocalComputer with workspace grant and configured model) to satisfy
+// TeamHub's agent registration contract. It never silently switches to cloud
+// placement or fabricates an unconfigured model.
+func resolveDefaultHelperRuntime(
+	ctx context.Context,
+	client *api.Client,
+	tenantID string,
+	snap state.Snapshot,
+	preferredComputerID string,
+	preferredModel string,
+) *api.AgentRuntimeConfig {
+	prefComp := strings.TrimSpace(preferredComputerID)
+	prefModel := strings.TrimSpace(preferredModel)
+
+	computers := snap.Computers
+	if !hasComputerWithGrant(computers) && client != nil && tenantID != "" {
+		if listed, err := client.ListLocalComputers(ctx, tenantID); err == nil && len(listed) > 0 {
+			computers = listed
+		}
+	}
+
+	// 1. Honor explicit computer/model preference or active ModelSource device selection.
+	if prefComp != "" {
+		if cfg := runtimeForComputerID(computers, prefComp, "", prefModel); cfg != nil {
+			return cfg
+		}
+	}
+	if snap.ModelSource != nil && strings.TrimSpace(snap.ModelSource.ComputerID) != "" {
+		msRuntime := ""
+		msModel := prefModel
+		if snap.ModelSource.Status != nil {
+			msRuntime = strings.TrimSpace(snap.ModelSource.Status.Runtime)
+			if msModel == "" {
+				msModel = strings.TrimSpace(snap.ModelSource.Status.RuntimeModel)
+			}
+		}
+		if cfg := runtimeForComputerID(computers, snap.ModelSource.ComputerID, msRuntime, msModel); cfg != nil {
+			return cfg
+		}
+	}
+	if snap.LocalModels != nil && strings.TrimSpace(snap.LocalModels.Computer.ComputerID) != "" {
+		loadedModel := prefModel
+		if loadedModel == "" {
+			for _, m := range snap.LocalModels.Models {
+				if strings.EqualFold(strings.TrimSpace(m.Model.State), "loaded") && strings.TrimSpace(m.Model.ID) != "" {
+					loadedModel = strings.TrimSpace(m.Model.ID)
+					break
+				}
+			}
+		}
+		if cfg := runtimeForComputerID(computers, snap.LocalModels.Computer.ComputerID, "", loadedModel); cfg != nil {
+			return cfg
+		}
+	}
+
+	// 2. Reuse sponsor's anotherme agent placement first, then any active agent with valid local placement.
+	for _, ag := range snap.Agents {
+		if strings.EqualFold(strings.TrimSpace(ag.AgentType), "anotherme") && ag.ArchivedAt == nil {
+			if cfg := validCompleteRuntime(ag.Runtime); cfg != nil {
+				if prefModel != "" && len(prefModel) <= 120 {
+					cfg.Model = prefModel
+				}
+				return cfg
+			}
+		}
+	}
+	for _, ag := range snap.Agents {
+		if ag.ArchivedAt != nil || strings.EqualFold(strings.TrimSpace(ag.Status), "archived") {
+			continue
+		}
+		if cfg := validCompleteRuntime(ag.Runtime); cfg != nil {
+			if prefModel != "" && len(prefModel) <= 120 {
+				cfg.Model = prefModel
+			}
+			return cfg
+		}
+	}
+
+	// 3. Select from enrolled local computers (online first, then configured offline).
+	if cfg := runtimeFromComputers(computers, true, prefModel); cfg != nil {
+		return cfg
+	}
+	return runtimeFromComputers(computers, false, prefModel)
+}
+
+func hasComputerWithGrant(computers []api.LocalComputer) bool {
+	for _, c := range computers {
+		for _, g := range c.WorkspaceGrants {
+			if strings.TrimSpace(g.GrantID) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validCompleteRuntime(rt api.AgentRuntimeConfig) *api.AgentRuntimeConfig {
+	model := strings.TrimSpace(rt.Model)
+	if model == "" || len(model) > 120 || rt.Placement == nil || rt.Placement.ComputerID == nil || rt.Placement.WorkspaceGrantID == nil {
+		return nil
+	}
+	ptype := strings.ToLower(strings.TrimSpace(rt.Placement.Type))
+	if ptype != "" && ptype != "local" {
+		return nil
+	}
+	cid := strings.TrimSpace(*rt.Placement.ComputerID)
+	rtype := strings.ToLower(strings.TrimSpace(rt.Placement.RuntimeType))
+	gid := strings.TrimSpace(*rt.Placement.WorkspaceGrantID)
+	if cid == "" || gid == "" || !validLocalRuntimeType(rtype) {
+		return nil
+	}
+	return &api.AgentRuntimeConfig{
+		Model:           model,
+		ReasoningEffort: rt.ReasoningEffort,
+		Placement: &api.AgentRuntimePlacement{
+			Type:             "local",
+			ComputerID:       &cid,
+			RuntimeType:      rtype,
+			WorkspaceGrantID: &gid,
+		},
+	}
+}
+
+func runtimeForComputerID(computers []api.LocalComputer, computerID, preferredRuntime, preferredModel string) *api.AgentRuntimeConfig {
+	targetID := strings.TrimSpace(computerID)
+	if targetID == "" {
+		return nil
+	}
+	for _, comp := range computers {
+		if strings.TrimSpace(comp.ComputerID) == targetID {
+			return runtimeFromSingleComputer(comp, preferredRuntime, preferredModel)
+		}
+	}
+	return nil
+}
+
+func runtimeFromComputers(computers []api.LocalComputer, requireOnline bool, preferredModel string) *api.AgentRuntimeConfig {
+	for _, comp := range computers {
+		if requireOnline && !strings.EqualFold(strings.TrimSpace(comp.Status), "online") {
+			continue
+		}
+		if cfg := runtimeFromSingleComputer(comp, "", preferredModel); cfg != nil {
+			return cfg
+		}
+	}
+	return nil
+}
+
+func runtimeFromSingleComputer(comp api.LocalComputer, preferredRuntime, preferredModel string) *api.AgentRuntimeConfig {
+	cid := strings.TrimSpace(comp.ComputerID)
+	if cid == "" {
+		return nil
+	}
+	grantID := ""
+	for _, g := range comp.WorkspaceGrants {
+		if id := strings.TrimSpace(g.GrantID); id != "" {
+			grantID = id
+			break
+		}
+	}
+	if grantID == "" {
+		return nil
+	}
+
+	prefRT := strings.ToLower(strings.TrimSpace(preferredRuntime))
+	prefModel := strings.TrimSpace(preferredModel)
+	var chosen *api.LocalComputerRuntime
+	for i := range comp.Runtimes {
+		rt := &comp.Runtimes[i]
+		rtype := strings.ToLower(strings.TrimSpace(rt.Type))
+		if !validLocalRuntimeType(rtype) {
+			continue
+		}
+		if prefRT != "" && rtype == prefRT {
+			chosen = rt
+			break
+		}
+		if strings.EqualFold(strings.TrimSpace(rt.Status), "ready") {
+			if chosen == nil || !strings.EqualFold(strings.TrimSpace(chosen.Status), "ready") {
+				chosen = rt
+			}
+			continue
+		}
+		if chosen == nil {
+			chosen = rt
+		}
+	}
+	if chosen == nil {
+		if validLocalRuntimeType(prefRT) && prefModel != "" && len(prefModel) <= 120 {
+			cidCopy, gidCopy := cid, grantID
+			return &api.AgentRuntimeConfig{
+				Model: prefModel,
+				Placement: &api.AgentRuntimePlacement{
+					Type:             "local",
+					ComputerID:       &cidCopy,
+					RuntimeType:      prefRT,
+					WorkspaceGrantID: &gidCopy,
+				},
+			}
+		}
+		return nil
+	}
+
+	model := pickRuntimeModel(chosen.Models, prefModel)
+	if model == "" {
+		return nil
+	}
+	rtype := strings.ToLower(strings.TrimSpace(chosen.Type))
+	cidCopy, gidCopy := cid, grantID
+	return &api.AgentRuntimeConfig{
+		Model: model,
+		Placement: &api.AgentRuntimePlacement{
+			Type:             "local",
+			ComputerID:       &cidCopy,
+			RuntimeType:      rtype,
+			WorkspaceGrantID: &gidCopy,
+		},
+	}
+}
+
+func pickRuntimeModel(models []api.AgentModel, preferredModel string) string {
+	pref := strings.TrimSpace(preferredModel)
+	if pref != "" && len(pref) <= 120 {
+		for _, m := range models {
+			if strings.TrimSpace(m.ID) == pref {
+				return pref
+			}
+		}
+		return pref
+	}
+	for _, m := range models {
+		id := strings.TrimSpace(m.ID)
+		if m.IsDefault != nil && *m.IsDefault && id != "" && len(id) <= 120 {
+			return id
+		}
+	}
+	for _, m := range models {
+		id := strings.TrimSpace(m.ID)
+		if id != "" && len(id) <= 120 {
+			return id
+		}
+	}
+	return ""
+}
+
+func normalizeHandoffSourceKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "work_item_summary", "summary":
+		return "work_item_summary"
+	case "deliverable":
+		return "deliverable"
+	case "knowledge_note", "note":
+		return "knowledge_note"
+	case "memory_summary":
+		return "memory_summary"
+	case "helper_rule":
+		return "helper_rule"
+	default:
+		return "custom"
+	}
+}
+
+// filterGlobalRoutinesForActiveHelpers excludes routines belonging to archived
+// Helpers from Global Routines views (matching TeamHub GET /v0/tenants/:id/routines),
+// while per-room and archived-helper detail views remain intact.
+func filterGlobalRoutinesForActiveHelpers(snap state.Snapshot, routines []api.Routine) []api.Routine {
+	if len(routines) == 0 {
+		return routines
+	}
+	archivedAgents := map[string]bool{}
+	archivedRooms := map[string]bool{}
+	for _, h := range snap.Helpers {
+		if h.IsArchived() {
+			if h.AgentID != "" {
+				archivedAgents[h.AgentID] = true
+			}
+			if h.ID != "" {
+				archivedAgents[h.ID] = true
+			}
+			if h.RoomID != "" {
+				archivedRooms[h.RoomID] = true
+			}
+		}
+	}
+	for _, rm := range snap.Rooms {
+		if rm.DirectPeerArchived != nil && *rm.DirectPeerArchived && rm.ID != "" {
+			archivedRooms[rm.ID] = true
+			if rm.DirectPeer != nil && rm.DirectPeer.ID != "" {
+				archivedAgents[rm.DirectPeer.ID] = true
+			}
+		}
+	}
+	if len(archivedAgents) == 0 && len(archivedRooms) == 0 {
+		return routines
+	}
+	out := make([]api.Routine, 0, len(routines))
+	for _, rt := range routines {
+		if archivedRooms[rt.RoomID] {
+			continue
+		}
+		if rt.MentionActorID != nil && archivedAgents[strings.TrimSpace(*rt.MentionActorID)] {
+			continue
+		}
+		out = append(out, rt)
+	}
+	return out
+}
+
 func findHelperInSnapshot(snap state.Snapshot, helperID string) (helpers.Helper, bool) {
 	for _, h := range snap.Helpers {
 		if h.ID == helperID || h.AgentID == helperID {

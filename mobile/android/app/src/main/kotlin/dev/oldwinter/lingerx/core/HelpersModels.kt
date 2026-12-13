@@ -185,6 +185,7 @@ data class HelperHandoffCandidateItemDto(
     val title: String = "",
     val detail: String = "",
     @SerialName("source_kind") val sourceKind: String = "summary",
+    @SerialName("source_ref") val sourceRef: String = "",
     val selected: Boolean = false,
 )
 
@@ -204,6 +205,8 @@ data class HelperCompletionPreviewDto(
     val recap: String = "",
     @SerialName("can_complete") val canComplete: Boolean = true,
     @SerialName("blocked_reason") val blockedReason: String = "",
+    @SerialName("preview_source") val previewSource: String = "",
+    @SerialName("preview_token") val previewToken: String = "",
     val items: List<HelperHandoffCandidateItemDto> = emptyList(),
     val targets: List<HelperHandoffTargetDto> = emptyList(),
     @SerialName("stays_active_note") val staysActiveNote: Boolean = true,

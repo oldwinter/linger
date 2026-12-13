@@ -19,6 +19,13 @@
     <string name="helpers_empty_search_title">没有匹配的助手</string>
     <string name="helpers_empty_search_body">换个关键词试试，或查看下方的已归档记录。</string>
     <string name="helpers_error_load">暂时无法刷新助手</string>
+    <string name="helpers_error_runtime_required">创建助手前，请先在「电脑」中连接一台已配置模型与工作区权限的设备。</string>
+    <string name="helpers_error_initial_goal_partial">助手已创建，但添加初始目标失败。可直接重试以补建目标，不会重复创建助手。</string>
+    <string name="helpers_error_create_setup_partial">助手已创建，但完成初始配置失败。可直接重试，不会重复创建助手。</string>
+    <string name="helpers_error_handoff_stale">交接预览已过期或内容有变化，请刷新预览后重新勾选要交接的条目。</string>
+    <string name="helpers_error_handoff_partial">目标已完成，但所选条目交接失败。可直接重试以完成交接，不会重复创建。</string>
+    <string name="helpers_error_handoff_mismatch">实际交接条目数量与已勾选数量不一致，请刷新预览并核对目标助手。</string>
+    <string name="helpers_complete_refresh_preview">刷新预览</string>
     <string name="helpers_retry">重试</string>
 
     <!-- 用途分组（仅新手友好术语） -->

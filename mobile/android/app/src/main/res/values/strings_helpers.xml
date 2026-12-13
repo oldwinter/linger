@@ -19,6 +19,13 @@
     <string name="helpers_empty_search_title">No matching helpers</string>
     <string name="helpers_empty_search_body">Try another word or check archived helpers below.</string>
     <string name="helpers_error_load">Could not refresh helpers</string>
+    <string name="helpers_error_runtime_required">Connect a computer with a ready model and workspace access in Computers before creating a helper.</string>
+    <string name="helpers_error_initial_goal_partial">The helper was created, but adding the initial goal failed. Tap create again to finish without duplicating the helper.</string>
+    <string name="helpers_error_create_setup_partial">The helper was created, but finishing its initial setup failed. Tap create again to retry without duplicating.</string>
+    <string name="helpers_error_handoff_stale">The handoff preview changed or expired. Refresh the preview and re-select the items you want to hand off.</string>
+    <string name="helpers_error_handoff_partial">The goal was completed, but handing off the selected items failed. Tap confirm again to retry without duplicating.</string>
+    <string name="helpers_error_handoff_mismatch">The handoff item count did not match your selection. Refresh the preview and check the target helper.</string>
+    <string name="helpers_complete_refresh_preview">Refresh preview</string>
     <string name="helpers_retry">Retry</string>
 
     <!-- Purpose Groups (Novice Vocabulary Only) -->

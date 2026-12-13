@@ -8,8 +8,10 @@ import (
 // --- Agents, Skills, Templates, Local Computers, Local Models & BYOK ---
 
 type AgentRuntimePlacement struct {
-	ComputerID  *string `json:"computer_id,omitempty"`
-	RuntimeType string  `json:"runtime_type,omitempty"`
+	Type             string  `json:"type,omitempty"`
+	ComputerID       *string `json:"computer_id,omitempty"`
+	RuntimeType      string  `json:"runtime_type,omitempty"`
+	WorkspaceGrantID *string `json:"workspace_grant_id,omitempty"`
 }
 
 type AgentRuntimeConfig struct {
@@ -116,8 +118,10 @@ type LocalComputerRuntime struct {
 }
 
 type LocalComputerWorkspaceGrant struct {
-	Path string `json:"path"`
-	Mode string `json:"mode,omitempty"`
+	GrantID string `json:"grant_id,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Mode    string `json:"mode,omitempty"`
 }
 
 type LocalComputer struct {

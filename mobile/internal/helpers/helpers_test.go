@@ -178,6 +178,21 @@ func TestCompletionHandoffDefaultsUncheckedAndFiltersPermittedActiveTargets(t *t
 	if err != nil || len(items) != 1 || !items[0].Selected || target == nil || target.HelperID != "h_ref_ok" {
 		t.Fatalf("valid handoff failed: items=%+v target=%+v err=%v", items, target, err)
 	}
+	// Unknown/expired candidate IDs must fail with ErrHandoffPreviewStale instead of silently handing off 0 items.
+	if _, _, err := ValidateHandoffSelection(preview, []string{"note_expired_99"}, "h_ref_ok"); !errors.Is(err, ErrHandoffPreviewStale) {
+		t.Fatalf("expected ErrHandoffPreviewStale for expired ID, got %v", err)
+	}
+	if _, _, err := ValidateHandoffSelection(preview, []string{preview.Items[0].ID, "note_expired_99"}, "h_ref_ok"); !errors.Is(err, ErrHandoffPreviewStale) {
+		t.Fatalf("expected ErrHandoffPreviewStale for partially expired selection, got %v", err)
+	}
+	// Preview token changes deterministically when candidate content changes.
+	tok1 := ComputeCompletionPreviewToken(goal.ID, preview.Items)
+	mutated := append([]HandoffCandidateItem(nil), preview.Items...)
+	mutated[0].Detail += " (updated)"
+	tok2 := ComputeCompletionPreviewToken(goal.ID, mutated)
+	if tok1 == "" || tok1 == tok2 {
+		t.Fatalf("expected distinct preview tokens after candidate change: %q vs %q", tok1, tok2)
+	}
 }
 
 func TestReuseDraftAndRestoreGuardrails(t *testing.T) {

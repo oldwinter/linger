@@ -742,9 +742,10 @@ fun HelperDetailScreen(
             editingHelper = helper,
             recommendation = null,
             busy = ui.busyAction == "update",
+            errorMessage = ui.error,
             onRecommend = { _, _ -> },
             onReuseExisting = {},
-            onCreate = { _, _, _, _, _, _, _ -> },
+            onCreate = { _, _, _, _, _, _, _, _ -> },
             onUpdate = { id, name, desc, rule, kind, confirmKindChange ->
                 controller.updateHelper(id, name, desc, rule, kind, confirmKindChange) {
                     showEditSheet = false
@@ -799,13 +800,17 @@ fun HelperDetailScreen(
             helper = helper,
             preview = preview,
             busy = ui.busyAction == "complete_goal",
-            onConfirm = { summary, targetId, selectedIds ->
+            errorMessage = ui.error,
+            onRefreshPreview = { controller.loadCompletionPreview(helper.id, preview.goalId) },
+            onConfirm = { summary, targetId, selectedIds, attemptKey ->
                 controller.completeGoal(
                     helperId = helper.id,
                     goalId = preview.goalId,
                     resolutionSummary = summary,
                     handoffTargetHelperId = targetId,
                     selectedItemIds = selectedIds,
+                    previewToken = preview.previewToken,
+                    idempotencyKey = attemptKey,
                 ) { completingGoal = null }
             },
             onDismiss = {

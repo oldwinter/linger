@@ -1,6 +1,9 @@
 package helpers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -15,6 +18,10 @@ var (
 	ErrRunningWorkRequiresChoice = errors.New("helpers: running work cannot be silently interrupted")
 	// ErrHandoffTargetNotPermitted indicates the selected handoff target is missing, archived, or unpermitted.
 	ErrHandoffTargetNotPermitted = errors.New("helpers: handoff target is not permitted")
+	// ErrHandoffPreviewStale indicates one or more selected candidate IDs are missing or expired from the authoritative preview.
+	ErrHandoffPreviewStale = errors.New("helpers: handoff preview is stale or selected items are no longer available")
+	// ErrHandoffCountMismatch indicates the submitted or committed handoff item count does not match the user's selection.
+	ErrHandoffCountMismatch = errors.New("helpers: handoff item count does not match selection")
 	// ErrNoConfirmedLessons indicates lesson reuse requires at least one user-confirmed lesson.
 	ErrNoConfirmedLessons = errors.New("helpers: at least one confirmed lesson is required")
 )
@@ -223,15 +230,49 @@ func BuildCompletionHandoff(
 		Recap:           recap,
 		CanComplete:     canComplete,
 		BlockedReason:   blockedReason,
+		PreviewSource:   "local",
+		PreviewToken:    ComputeCompletionPreviewToken(goal.ID, items),
 		Items:           items,
 		Targets:         targets,
 		StaysActiveNote: true,
 	}
 }
 
-// ValidateHandoffSelection checks that any explicitly chosen handoff items go
-// strictly to an active, permitted target. When selectedIDs is empty, no handoff
-// is performed and nil target is returned cleanly.
+// ComputeCompletionPreviewToken hashes the goal ID and ordered candidate items
+// so stale previews can be detected before mutating goal or handoff state.
+func ComputeCompletionPreviewToken(goalID string, items []HandoffCandidateItem) string {
+	type sigItem struct {
+		ID         string `json:"id"`
+		Title      string `json:"title"`
+		Detail     string `json:"detail"`
+		SourceKind string `json:"source_kind"`
+		SourceRef  string `json:"source_ref"`
+	}
+	payload := struct {
+		GoalID string    `json:"goal_id"`
+		Items  []sigItem `json:"items"`
+	}{
+		GoalID: strings.TrimSpace(goalID),
+		Items:  make([]sigItem, 0, len(items)),
+	}
+	for _, it := range items {
+		payload.Items = append(payload.Items, sigItem{
+			ID:         strings.TrimSpace(it.ID),
+			Title:      strings.TrimSpace(it.Title),
+			Detail:     strings.TrimSpace(it.Detail),
+			SourceKind: strings.TrimSpace(it.SourceKind),
+			SourceRef:  strings.TrimSpace(it.SourceRef),
+		})
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// ValidateHandoffSelection checks that any explicitly chosen handoff items match
+// the authoritative preview exactly and go strictly to an active, permitted target.
+// When selectedIDs contains no non-empty IDs, it signals intentional 0-selection.
+// Missing or expired IDs return ErrHandoffPreviewStale rather than silently handing off 0 items.
 func ValidateHandoffSelection(
 	preview CompletionHandoffPreview,
 	selectedIDs []string,
@@ -240,26 +281,30 @@ func ValidateHandoffSelection(
 	if len(selectedIDs) == 0 {
 		return nil, nil, nil
 	}
-	wanted := make(map[string]bool, len(selectedIDs))
+	wantedOrder := make([]string, 0, len(selectedIDs))
+	wantedSeen := make(map[string]bool, len(selectedIDs))
 	for _, id := range selectedIDs {
 		trimmed := strings.TrimSpace(id)
-		if trimmed != "" {
-			wanted[trimmed] = true
+		if trimmed != "" && !wantedSeen[trimmed] {
+			wantedSeen[trimmed] = true
+			wantedOrder = append(wantedOrder, trimmed)
 		}
 	}
-	if len(wanted) == 0 {
+	if len(wantedOrder) == 0 {
 		return nil, nil, nil
 	}
-	chosen := make([]HandoffCandidateItem, 0, len(wanted))
+	byID := make(map[string]HandoffCandidateItem, len(preview.Items))
 	for _, item := range preview.Items {
-		if wanted[item.ID] {
-			cp := item
-			cp.Selected = true
-			chosen = append(chosen, cp)
-		}
+		byID[strings.TrimSpace(item.ID)] = item
 	}
-	if len(chosen) == 0 {
-		return nil, nil, nil
+	chosen := make([]HandoffCandidateItem, 0, len(wantedOrder))
+	for _, id := range wantedOrder {
+		item, exists := byID[id]
+		if !exists {
+			return nil, nil, ErrHandoffPreviewStale
+		}
+		item.Selected = true
+		chosen = append(chosen, item)
 	}
 	targetID := strings.TrimSpace(targetHelperID)
 	for i := range preview.Targets {

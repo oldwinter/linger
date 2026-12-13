@@ -47,15 +47,17 @@ type Runtime struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu         sync.RWMutex
-	closed     bool
-	inflight   sync.WaitGroup
-	systemDark bool
-	osLocale   string
-	httpClient *http.Client
-	demo       *demoState
-	work       *workActionState
-	stopOnce   sync.Once
+	mu              sync.RWMutex
+	closed          bool
+	inflight        sync.WaitGroup
+	systemDark      bool
+	osLocale        string
+	httpClient      *http.Client
+	demo            *demoState
+	work            *workActionState
+	createAttempts  map[string]*pendingHelperCreateAttempt
+	handoffAttempts map[string]*pendingGoalHandoffAttempt
+	stopOnce        sync.Once
 }
 
 // Start boots the Linger shared Go core from JSON StartConfig and attaches host.
@@ -327,7 +329,7 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 		if code == "" {
 			code = classifyErrorCode(err)
 		}
-		return r.encodeActionErr(req.ID, code, err.Error()), err
+		return r.encodeActionErr(req.ID, code, err.Error(), data), err
 	}
 	rev := r.coalescer.Rev()
 	out, mErr := json.Marshal(ActionResponse{
@@ -1587,7 +1589,7 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 		case sc == "work":
 			data["work"] = WorkScopeDTO{
 				WorkItems:   nonNilSlice(snap.WorkItems),
-				Routines:    nonNilSlice(snap.Routines),
+				Routines:    nonNilSlice(filterGlobalRoutinesForActiveHelpers(snap, snap.Routines)),
 				PocketNotes: nonNilSlice(snap.PocketNotes),
 			}
 
@@ -1840,19 +1842,16 @@ func (r *Runtime) demoSendMessage(roomID, text string) (api.Message, bool, error
 	return msg, true, err
 }
 
-func (r *Runtime) encodeActionErr(id, code, message string) []byte {
+func (r *Runtime) encodeActionErr(id, code, message string, data ...any) []byte {
 	var rev uint64
 	if r != nil && r.coalescer != nil {
 		rev = r.coalescer.Rev()
 	}
-	raw, _ := json.Marshal(ActionResponse{
-		V:       SchemaVersion,
-		ID:      id,
-		OK:      false,
-		Rev:     rev,
-		Code:    code,
-		Message: message,
-	})
+	var payload any
+	if len(data) > 0 {
+		payload = data[0]
+	}
+	raw, _ := json.Marshal(ActionResponse{V: SchemaVersion, ID: id, OK: false, Rev: rev, Code: code, Message: message, Data: payload})
 	return raw
 }
 
