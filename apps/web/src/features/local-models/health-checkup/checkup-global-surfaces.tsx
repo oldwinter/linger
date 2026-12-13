@@ -37,8 +37,11 @@ import {
   selectAmbientTargetComputer,
   shouldBreakThroughSnooze,
 } from "./checkup-rules";
-import { LocalModelCheckupStrip } from "./checkup-strip";
 import { checkupMessages as m } from "./local-model-checkup.messages";
+
+const LazyLocalModelCheckupStrip = lazy(async () => ({
+  default: (await import("./checkup-strip")).LocalModelCheckupStrip,
+}));
 
 const LazyLocalModelCheckupModal = lazy(async () => ({
   default: (await import("./checkup-modal")).LocalModelCheckupModal,
@@ -491,12 +494,14 @@ export function LocalModelCheckupSlot({
   const inRouter = useInRouterContext();
   if (!inRouter) {
     return (
-      <LocalModelCheckupStrip
-        client={client}
-        computerId={computerId}
-        offline={offline}
-        tenantId={tenantId}
-      />
+      <Suspense fallback={null}>
+        <LazyLocalModelCheckupStrip
+          client={client}
+          computerId={computerId}
+          offline={offline}
+          tenantId={tenantId}
+        />
+      </Suspense>
     );
   }
   return (
@@ -542,14 +547,16 @@ function LocalModelCheckupSlotWithParams({
   }
 
   return (
-    <LocalModelCheckupStrip
-      client={client}
-      computerId={computerId}
-      controlledOpen={open}
-      offline={offline}
-      onControlledOpenChange={handleOpenChange}
-      tenantId={tenantId}
-    />
+    <Suspense fallback={null}>
+      <LazyLocalModelCheckupStrip
+        client={client}
+        computerId={computerId}
+        controlledOpen={open}
+        offline={offline}
+        onControlledOpenChange={handleOpenChange}
+        tenantId={tenantId}
+      />
+    </Suspense>
   );
 }
 

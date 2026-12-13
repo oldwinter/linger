@@ -4,6 +4,7 @@ import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 
 import { panelUrlPreviewPlugin } from "./panel-url-preview.mjs";
 import { probeTeamHubHealth } from "./static-host.mjs";
+import { hugeiconsPerIconImports } from "./vitest.hugeicons-imports";
 
 const appRoot = fileURLToPath(new URL(".", import.meta.url));
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -227,12 +228,15 @@ export default defineConfig(({ command, mode }) => {
                 priority: 75,
                 test: /[\\/]node_modules[\\/](react-markdown|remark-|rehype-|micromark|mdast-|hast-|unist-|vfile|property-information|comma-separated-tokens|space-separated-tokens|html-url-attributes|devlop|decode-named-character-reference|character-entities|ccount|escape-string-regexp|markdown-table|longest-streak|trim-lines|estree-|zwitch|stringify-entities|bail|is-plain-obj|trough)/,
               },
-              // Consolidate lazy HugeIcons into one cacheable chunk (eliminates
-              // 100+ tiny < 2 kB per-icon micro-chunks across all routes).
+              // Consolidate lazy HugeIcons into cacheable chunks while keeping
+              // non-chat route icons out of Room Chat's static closure.
               {
                 includeDependenciesRecursively: false,
                 minSize: 0,
-                name: "icons",
+                name: (moduleId, ctx) =>
+                  roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                    ? "room-chat-icons"
+                    : "icons",
                 priority: 74,
                 test: /[\\/]node_modules[\\/]@hugeicons[\\/]/,
               },
@@ -355,6 +359,10 @@ export default defineConfig(({ command, mode }) => {
     },
     plugins: [
       react(),
+      {
+        ...hugeiconsPerIconImports(),
+        apply: "build",
+      },
       {
         name: "commute-editor-url",
         apply: "build",
