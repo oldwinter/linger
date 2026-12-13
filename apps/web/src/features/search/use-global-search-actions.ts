@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useNavigate } from "react-router";
 
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { registerVoiceSearch } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
 import { OPEN_ACTION_CENTER_EVENT } from "@/features/rooms/action-center/action-center-events";
@@ -73,6 +74,10 @@ export function useOpenResult({
     if (target.kind !== "agent") return target.path;
     const known = directRoomIdByPeer.get(target.id);
     if (known) return roomChatPath(tenantId, known);
+    if (target.path) return target.path;
+    if (target.helperArchived) {
+      throw new Error(t(helperUiMsg.archivedCannotDispatch));
+    }
     const { id: roomId } = await teamHubData(
       client.api.POST("/v0/tenants/{tenantId}/direct-rooms", {
         params: { path: { tenantId } },
@@ -100,6 +105,11 @@ export function useOpenResult({
         onClose();
         return;
       }
+      if (result.command.action === "new-helper") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:new-helper"));
+        return;
+      }
       if (result.command.action === "new-room") {
         onClose();
         window.dispatchEvent(new CustomEvent("linger:new-room"));
@@ -113,6 +123,21 @@ export function useOpenResult({
       if (result.command.action === "toggle-sidebar") {
         onClose();
         window.dispatchEvent(new CustomEvent("linger:toggle-sidebar"));
+        return;
+      }
+      if (result.command.action === "world-radio-roam") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:world-radio-roam"));
+        return;
+      }
+      if (result.command.action === "world-radio-toggle") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:world-radio-toggle"));
+        return;
+      }
+      if (result.command.action === "toggle-airgap") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:toggle-airgap"));
         return;
       }
       if (result.command.path) {

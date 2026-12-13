@@ -27,6 +27,8 @@ export const jumpMessages = defineMessages("jump", {
   placeWikiTitle: "Wiki",
   placeWikiDetail: "Personal knowledge",
   placeBriefingDetail: "Companion radio & daily briefing",
+  placeWorldRadioTitle: "World Radio",
+  placeWorldRadioDetail: "Live shortwave globe & 5-min break stage",
   placeStudioDetail: "Micro-office & overnight timelapse",
   placeConnectorsTitle: "Connectors",
   placeConnectorsDetail: "External integrations",

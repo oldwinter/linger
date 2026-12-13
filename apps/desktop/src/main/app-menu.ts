@@ -40,6 +40,7 @@ export interface AppMenuActions {
   readonly openEvolutionAtlas?: () => void;
   readonly openSettings?: () => void;
   readonly openActionCenter?: () => void;
+  readonly newHelper?: () => void;
   readonly showMainWindow?: () => void;
   readonly checkForUpdates: () => void;
   readonly installUpdate: () => void;
@@ -231,6 +232,14 @@ export function buildMacAppMenuTemplate({
         },
         ...updateMenuItems(update, actions, t),
         { type: "separator" },
+        ...(actions.newHelper
+          ? [
+              {
+                label: t(am.newHelper),
+                click: () => actions.newHelper?.(),
+              },
+            ]
+          : []),
         ...(actions.quickAsk
           ? [
               {
@@ -477,6 +486,10 @@ export class AppMenuModule implements Module {
     this.#navigate(ACTION_CENTER_NAVIGATE_PATH);
   }
 
+  #openNewHelper(): void {
+    this.#navigate("/helpers/new");
+  }
+
   #refresh(precomputedUpdate?: TrayUpdateState): void {
     const ctx = this.#ctx;
     if (!ctx) return;
@@ -515,6 +528,7 @@ export class AppMenuModule implements Module {
         openEvolutionAtlas: () => this.#openEvolutionAtlas(),
         openSettings: () => this.#openSettings(),
         openActionCenter: () => this.#openActionCenter(),
+        newHelper: () => this.#openNewHelper(),
         showMainWindow: () => this.#showMainWindow(),
         checkForUpdates: () => {
           void updater.check();

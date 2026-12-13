@@ -15,6 +15,7 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/companion"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
@@ -63,6 +64,8 @@ type Snapshot struct {
 	ActiveEndpoint             string
 	RelayEncrypted             bool
 	RelayPendingCode           string
+	RouteDiagnostics           relaytransport.RouteDiagnostics
+	CompanionCloudStatus       *companion.ReadOnlySummary
 	PushStatus                 pushbridge.Status
 	NeedsYouAvailable          bool
 	NeedsYouCounts             api.NeedsYouInboxCounts
@@ -140,6 +143,7 @@ type Options struct {
 	OnHTTPClientReady       func(client *http.Client)
 	OnPocketSync            func(context.Context)
 	OnHapticsChanged        func(enabled bool)
+	OnRouteEvent            func(relaytransport.RouteEvent)
 	CacheOpener             cache.Opener
 	ThemeOverride           *config.ThemePreference
 	LanguageOverride        *config.LanguagePreference
@@ -162,59 +166,64 @@ type AppStore struct {
 	onHTTPClientReady func(client *http.Client)
 	onPocketSync      func(context.Context)
 	onHapticsChanged  func(enabled bool)
+	onRouteEvent      func(relaytransport.RouteEvent)
 	cacheOpener       cache.Opener
 	onThemeChanged    func(config.ThemePreference)
 	onLanguageChanged func(config.LanguagePreference)
 
 	platformFields
 
-	mu                 sync.RWMutex
-	sessionTheme       *config.ThemePreference
-	sessionLang        *config.LanguagePreference
-	connGen            uint64
-	connectCancel      context.CancelFunc
-	connSessionCtx     context.Context
-	connSessionCancel  context.CancelFunc
-	refreshRunning     bool
-	refreshPending     bool
-	pendingRoutines    routineRooms
-	routineSession     *routineSession
-	streamSeen         bool
-	uiPending          []func()
-	activeTab          int
-	phase              ConnectionPhase
-	sseState           realtime.StreamState
-	online             bool
-	suspended          bool
-	biometricLocked    bool
-	rttMs              int
-	rttPinned          bool
-	activeVia          string
-	activeRouteTier    string
-	activeEndpoint     string
-	relayEncrypted     bool
-	relayPendingCode   string
-	pushStatus         pushbridge.Status
-	needsYouAvailable  bool
-	needsYouCounts     api.NeedsYouInboxCounts
-	blockedTerminals   []api.NeedsYouInboxHerdrTerminalItem
-	waitingWorkItems   []api.NeedsYouInboxWorkItemEntry
-	needsYouDecisions  []PendingDecisionItem
-	snoozedDecisions   []PendingDecisionItem
-	snoozedWorkItems   []api.NeedsYouInboxWorkItemEntry
-	snoozedTerminals   []api.NeedsYouInboxHerdrTerminalItem
-	lastHB             time.Time
-	statusMessage      string
-	transientError     string
-	pendingPairURI     string
-	pendingDeepLink    string
-	liveHandoff        *pushbridge.LiveHandoffState
-	pendingQuickAsks   int
-	memQuickAsks       []quickAskMemJob
-	onQuickAskFlushed  func(count int)
-	messageDrainMu     sync.Mutex
-	edgeHandoffDrainMu sync.Mutex
-	quickAskDrainMu    sync.Mutex
+	mu                   sync.RWMutex
+	sessionTheme         *config.ThemePreference
+	sessionLang          *config.LanguagePreference
+	connGen              uint64
+	connectCancel        context.CancelFunc
+	connSessionCtx       context.Context
+	connSessionCancel    context.CancelFunc
+	refreshRunning       bool
+	refreshPending       bool
+	refreshSeq           uint64
+	appliedRefreshSeq    uint64
+	pendingRoutines      routineRooms
+	routineSession       *routineSession
+	streamSeen           bool
+	uiPending            []func()
+	activeTab            int
+	phase                ConnectionPhase
+	sseState             realtime.StreamState
+	online               bool
+	suspended            bool
+	biometricLocked      bool
+	rttMs                int
+	rttPinned            bool
+	activeVia            string
+	activeRouteTier      string
+	activeEndpoint       string
+	relayEncrypted       bool
+	relayPendingCode     string
+	routeDiag            relaytransport.RouteDiagnostics
+	companionCloudStatus *companion.ReadOnlySummary
+	pushStatus           pushbridge.Status
+	needsYouAvailable    bool
+	needsYouCounts       api.NeedsYouInboxCounts
+	blockedTerminals     []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems     []api.NeedsYouInboxWorkItemEntry
+	needsYouDecisions    []PendingDecisionItem
+	snoozedDecisions     []PendingDecisionItem
+	snoozedWorkItems     []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals     []api.NeedsYouInboxHerdrTerminalItem
+	lastHB               time.Time
+	statusMessage        string
+	transientError       string
+	pendingPairURI       string
+	pendingDeepLink      string
+	liveHandoff          *pushbridge.LiveHandoffState
+	pendingQuickAsks     int
+	memQuickAsks         []quickAskMemJob
+	onQuickAskFlushed    func(count int)
+	messageDrainMu       sync.Mutex
+	edgeHandoffDrainMu   sync.Mutex
+	quickAskDrainMu      sync.Mutex
 
 	client              *api.Client
 	stream              *realtime.StreamManager
@@ -344,6 +353,7 @@ func NewAppStore(opts Options) *AppStore {
 		onHTTPClientReady:     opts.OnHTTPClientReady,
 		onPocketSync:          opts.OnPocketSync,
 		onHapticsChanged:      opts.OnHapticsChanged,
+		onRouteEvent:          opts.OnRouteEvent,
 		cacheOpener:           opts.CacheOpener,
 		sessionTheme:          sessTheme,
 		sessionLang:           sessLang,
@@ -467,6 +477,22 @@ func (s *AppStore) SetUpdatePreferences(u config.UpdatePreferences) error {
 	return s.UpdatePreferences(p)
 }
 
+// WorldRadioPreferences returns normalized World Radio preferences.
+func (s *AppStore) WorldRadioPreferences() config.WorldRadioPreferences {
+	return s.cfg.WorldRadioPreferences()
+}
+
+// UpdateWorldRadioPreferences atomically mutates and persists World Radio preferences
+// and notifies listeners when updated.
+func (s *AppStore) UpdateWorldRadioPreferences(mutate func(*config.WorldRadioPreferences) error) (config.WorldRadioPreferences, error) {
+	updated, err := s.cfg.UpdateWorldRadioPreferences(mutate)
+	if err != nil {
+		return config.WorldRadioPreferences{}, err
+	}
+	s.notify()
+	return updated, nil
+}
+
 func (s *AppStore) notify() {
 	s.mu.RLock()
 	fn := s.onNotify
@@ -504,11 +530,13 @@ func (s *AppStore) Snapshot() Snapshot {
 
 	s.mu.RLock()
 	upd := s.updaterMgr
+	clientRef := s.client
 	s.mu.RUnlock()
 	var updateSnap updater.Snapshot
 	if upd != nil {
 		updateSnap = upd.Snapshot()
 	}
+	liveDiag := snapshotClientRouteDiagnostics(clientRef)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -570,6 +598,7 @@ func (s *AppStore) Snapshot() Snapshot {
 		liveHandoffCopy = &lh
 	}
 
+	routeDiagCopy, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveDiag)
 	return Snapshot{
 		ActiveTab:                  s.activeTab,
 		Hosts:                      hosts,
@@ -580,12 +609,14 @@ func (s *AppStore) Snapshot() Snapshot {
 		Online:                     s.online,
 		Suspended:                  s.suspended,
 		BiometricLocked:            s.biometricLocked,
-		RTTMs:                      s.rttMs,
+		RTTMs:                      rttMs,
 		ActiveVia:                  s.activeVia,
 		ActiveRouteTier:            s.activeRouteTier,
 		ActiveEndpoint:             s.activeEndpoint,
 		RelayEncrypted:             s.relayEncrypted,
 		RelayPendingCode:           s.relayPendingCode,
+		RouteDiagnostics:           routeDiagCopy,
+		CompanionCloudStatus:       cloudStatusCopy,
 		PushStatus:                 s.pushStatus,
 		NeedsYouAvailable:          s.needsYouAvailable,
 		NeedsYouCounts:             s.needsYouCounts,
@@ -841,11 +872,11 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	s.mu.Lock()
 	prev := s.effectivePreferencesLocked()
 	prevDisk := s.cfg.Preferences()
-	if prefs == prev && i18n.ActivePreference() == prefs.Language {
+	if prefs.Equal(prev) && i18n.ActivePreference() == prefs.Language {
 		s.mu.Unlock()
 		return nil
 	}
-	disk := prefs
+	disk := prefs.Clone()
 	themeChanged := prefs.Theme != prev.Theme
 	langChanged := prefs.Language != prev.Language
 	if themeChanged {
@@ -862,7 +893,7 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	onLang := s.onLanguageChanged
 	s.mu.Unlock()
 
-	if disk != prevDisk {
+	if !disk.Equal(prevDisk) {
 		if err := s.cfg.SetPreferences(disk); err != nil {
 			return err
 		}
@@ -1088,6 +1119,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.transientError = ""
 	s.companionHealth = nil
 	s.companionDevices = nil
+	s.companionCloudStatus = nil
+	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.mu.Unlock()
 
 	invokeCancelFuncs(orgCancels)
@@ -1139,24 +1172,31 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		mode = api.AuthModeRelay
 	}
 	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:         profile.PrimaryURL,
-		FallbackURL:     profile.TailscaleURL,
-		RelayURL:        profile.RelayURL,
-		RelayURLs:       profile.RelayURLs,
-		RelaySPKIPins:   profile.RelaySPKIPins,
-		LANNoiseURLs:    profile.LANNoiseURLs,
-		HostPublicKey:   profile.HostPublicKey,
-		PhonePrivateKey: noisePriv,
-		PreferredRoute:  profile.EffectivePreferredRoute(),
-		Mode:            mode,
-		Token:           token,
-		TLSFingerprint:  profile.TLSFingerprint,
-		AllowPlainHTTP:  profile.AllowPlainHTTP,
+		BaseURL:               profile.PrimaryURL,
+		FallbackURL:           profile.TailscaleURL,
+		RelayURL:              profile.RelayURL,
+		RelayURLs:             profile.RelayURLs,
+		RelaySPKIPins:         profile.RelaySPKIPins,
+		RelayStaticPublicKeys: profile.RelayStaticPublicKeys,
+		LANNoiseURLs:          profile.LANNoiseURLs,
+		HostPublicKey:         profile.HostPublicKey,
+		PhonePrivateKey:       noisePriv,
+		PreferredRoute:        profile.EffectivePreferredRoute(),
+		Mode:                  mode,
+		Token:                 token,
+		TLSFingerprint:        profile.TLSFingerprint,
+		AllowPlainHTTP:        profile.AllowPlainHTTP,
 		OnTokenChanged: func(newToken string) {
 			_ = s.cfg.SaveSecret(hostID, newToken)
 		},
 		OnRouteChanged: func(via, ep string) {
 			s.handleRouteChanged(myGen, via, ep)
+		},
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			s.handleRouteEvent(myGen, ev)
+		},
+		OnRTTUpdated: func(rtt time.Duration) {
+			s.handleRTTUpdated(myGen, rtt)
 		},
 		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
 			s.mergeRelayWelcome(hostID, w)
@@ -1185,10 +1225,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		if res, probeErr := client.ProbeAndSelectEndpoint(connCtx, discovery.DefaultLANProbeTimeout); probeErr == nil {
 			s.mu.Lock()
 			if s.connGen == myGen {
-				s.activeVia = client.ActiveVia()
-				s.activeRouteTier = client.ActiveRouteTier()
-				s.activeEndpoint = client.ActiveEndpoint()
-				s.relayEncrypted = client.IsRelayEncrypted()
+				s.syncClientRouteLocked(client)
 				if !s.rttPinned {
 					s.rttMs = int(res.RTT.Milliseconds())
 				}
@@ -1205,10 +1242,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		return context.Canceled
 	}
 	s.client = client
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
+	s.syncClientRouteLocked(client)
 	s.mu.Unlock()
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
@@ -1227,10 +1261,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		if !s.rttPinned {
 			s.rttMs = profile.LastRTTMs
 		}
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
+		s.syncClientRouteLocked(client)
 		s.transientError = ""
 		s.mu.Unlock()
 		s.notify()
@@ -1335,10 +1366,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	if !s.rttPinned {
 		s.rttMs = profile.LastRTTMs
 	}
-	s.activeVia = client.ActiveVia()
-	s.activeRouteTier = client.ActiveRouteTier()
-	s.activeEndpoint = client.ActiveEndpoint()
-	s.relayEncrypted = client.IsRelayEncrypted()
+	s.syncClientRouteLocked(client)
 	s.transientError = ""
 	s.mu.Unlock()
 	s.notify()
@@ -1416,6 +1444,8 @@ func (s *AppStore) Disconnect() {
 	s.workingRoomIDs = map[string]bool{}
 	s.companionHealth = nil
 	s.companionDevices = nil
+	s.companionCloudStatus = nil
+	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
 	s.needsYouAvailable = false
@@ -1448,363 +1478,6 @@ func (s *AppStore) Disconnect() {
 	}
 	s.notifyHTTPClientReady(nil)
 	s.notify()
-}
-
-// RefreshActiveHost fetches identity, companion status, rooms, work items,
-// routines, pocket notes, documents, computers, and updates SQLite cache.
-func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
-	return s.refreshActiveHost(ctx, nil)
-}
-
-func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) error {
-	client, connGen := s.activeClientAndGen()
-	if client == nil {
-		return errors.New(i18n.T("state.err.not_connected"))
-	}
-
-	me, err := client.GetMe(ctx)
-	if err != nil {
-		return err
-	}
-
-	tenants, tenantErr := client.ListTenants(ctx)
-	tenantID := ""
-	if len(tenants) > 0 {
-		tenantID = tenants[0].ID
-	} else if len(me.Actors) > 0 {
-		tenantID = me.Actors[0].TenantID
-	}
-	if tenantErr != nil && tenantID == "" && !routineAccessLost(tenantErr) {
-		// Without an actor fallback a transient error cannot establish that
-		// the previous tenant is gone.
-		return tenantErr
-	}
-
-	var compStatus *api.CompanionStatus
-	if client.Mode() == api.AuthModeCompanion {
-		if st, stErr := client.GetCompanionStatus(ctx); stErr == nil {
-			compStatus = &st
-		}
-	}
-
-	var rooms []api.RoomListItem
-	var activeRuns []api.RoomRunStatus
-	var runningTasks []api.TenantRunningTask
-	runningRoomSet := map[string]bool{}
-	var workItems []api.WorkItem
-	var roomsLoaded, directoryComplete bool
-	var notes []api.PocketNote
-	var docs []api.Document
-	var computers []api.LocalComputer
-	var localModels *api.LocalModelsView
-	var modelSource *api.ModelSourceView
-	var actors []api.Actor
-	var agents []api.TenantAgent
-	var allAgents []api.TenantAgent
-	var avail []api.TenantAgentAvailabilitySnapshot
-	var skills []api.SkillManifest
-	var needsYouAvailable bool
-	var needsYouCounts api.NeedsYouInboxCounts
-	var blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
-	var snoozedTerminals []api.NeedsYouInboxHerdrTerminalItem
-	var waitingWorkItems []api.NeedsYouInboxWorkItemEntry
-	var snoozedWorkItems []api.NeedsYouInboxWorkItemEntry
-	var needsYouDecisions []PendingDecisionItem
-	var snoozedDecisions []PendingDecisionItem
-	var studioSnap *api.LiveStudioSnapshotResponse
-	var studioSyncedAt time.Time
-	var pinnedList *api.PinnedWidgetListResponse
-	var pinnedSyncedAt time.Time
-	var backendHelpers []helpers.Helper
-	var backendHelpersLoaded bool
-	s.mu.RLock()
-	pinnedStartGen := s.pinnedWidgetsMutGen
-	helperBackend := s.helperBackend
-	s.mu.RUnlock()
-
-	if tenantID != "" {
-		const maxRefreshConcurrency = 6
-		sem := make(chan struct{}, maxRefreshConcurrency)
-		var wg sync.WaitGroup
-		runBounded := func(fn func()) {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					return
-				}
-				fn()
-			}()
-		}
-
-		runBounded(func() {
-			if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
-				needsYouAvailable = true
-				needsYouCounts = ny.Counts
-				needsYouDecisions, snoozedDecisions = partitionNeedsYouDecisions(ny.Decisions)
-				waitingWorkItems, snoozedWorkItems = partitionNeedsYouWorkItems(ny.WaitingWorkItems)
-				blockedTerminals, snoozedTerminals = partitionNeedsYouTerminals(ny.HerdrTerminals)
-			}
-		})
-		runBounded(func() {
-			if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
-				rooms = rp.Items
-				roomsLoaded = true
-				directoryComplete = !rp.Page.HasMore && (rp.Page.NextCursor == nil || *rp.Page.NextCursor == "")
-			} else if routineAccessLost(rErr) {
-				roomsLoaded, directoryComplete = true, true
-			}
-		})
-		runBounded(func() {
-			if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
-				runningTasks = NormalizeRunningTasks(act.RunningTasks)
-				for _, rid := range act.RunningRoomIDs {
-					if rid == "" {
-						continue
-					}
-					runningRoomSet[rid] = true
-					if runs, rsErr := client.ListRoomRunStatuses(ctx, rid); rsErr == nil {
-						activeRuns = append(activeRuns, runs...)
-					}
-				}
-			}
-		})
-		runBounded(func() {
-			if ap, aErr := client.ListActors(ctx, tenantID, 100, ""); aErr == nil {
-				actors = ap.Items
-			}
-		})
-		runBounded(func() {
-			if ag, aErr := client.ListTenantAgentsFiltered(ctx, tenantID, "all", "", ""); aErr == nil {
-				allAgents = ag.Items
-				activeOnly := make([]api.TenantAgent, 0, len(ag.Items))
-				for _, item := range ag.Items {
-					if !strings.EqualFold(strings.TrimSpace(item.Status), "archived") && item.ArchivedAt == nil {
-						activeOnly = append(activeOnly, item)
-					}
-				}
-				agents = activeOnly
-			} else if ag, fallbackErr := client.ListTenantAgents(ctx, tenantID); fallbackErr == nil {
-				agents = ag.Items
-				allAgents = ag.Items
-			}
-		})
-		runBounded(func() {
-			if av, aErr := client.ListTenantAgentAvailability(ctx, tenantID); aErr == nil {
-				avail = av
-			}
-		})
-		runBounded(func() {
-			if sk, sErr := client.ListSkillManifests(ctx, tenantID); sErr == nil {
-				skills = sk.Items
-			}
-		})
-		runBounded(func() {
-			if wp, wErr := client.ListWorkItems(ctx, tenantID, "", 50, ""); wErr == nil {
-				workItems = wp.Items
-			}
-		})
-		runBounded(func() {
-			if np, nErr := client.ListPocketNotes(ctx, tenantID, 14, ""); nErr == nil {
-				notes = np.Items
-			}
-		})
-		runBounded(func() {
-			if cs, cErr := client.ListLocalComputers(ctx, tenantID); cErr == nil {
-				computers = cs
-				if len(cs) > 0 {
-					if lm, lmErr := client.GetLocalComputerModels(ctx, tenantID, cs[0].ComputerID); lmErr == nil {
-						localModels = &lm
-					}
-					if ms, msErr := client.GetLocalComputerModelSource(ctx, tenantID, cs[0].ComputerID); msErr == nil {
-						modelSource = &ms
-					}
-				}
-			}
-		})
-		runBounded(func() {
-			if stSnap, stErr := client.GetLiveStudioSnapshot(ctx, tenantID); stErr == nil {
-				studioSnap = cloneStudioSnapshot(&stSnap)
-				studioSyncedAt = time.Now().UTC()
-			}
-		})
-		runBounded(func() {
-			if pwList, pwErr := client.ListPinnedWidgets(ctx, tenantID); pwErr == nil {
-				cp := pwList
-				pinnedList = &cp
-				pinnedSyncedAt = time.Now().UTC()
-			}
-		})
-		runBounded(func() {
-			if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
-				docs = dp.Items
-			}
-		})
-		if helperBackend != nil {
-			runBounded(func() {
-				if hs, supported, hErr := helperBackend.ListHelpers(ctx, client, tenantID); hErr == nil && supported {
-					backendHelpers = hs
-					backendHelpersLoaded = true
-				}
-			})
-		}
-		wg.Wait()
-	} else {
-		if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
-			docs = dp.Items
-		}
-	}
-
-	// Reconcile membership even on directory or unrelated invalidations.
-	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
-		return err
-	}
-
-	// Legacy fallback: only scan the first 12 rooms when connected to an older host
-	// that does not expose /v0/tenants/{tenantId}/inbox/needs-you.
-	scannedMsgs := map[string][]api.Message{}
-	if !needsYouAvailable {
-		for i, rm := range rooms {
-			if i >= 12 {
-				break
-			}
-			if mp, mErr := client.ListMessages(ctx, rm.ID, 30, ""); mErr == nil {
-				scannedMsgs[rm.ID] = mp.Items
-			}
-		}
-	}
-
-	s.mu.Lock()
-	if s.connGen != connGen || s.client != client {
-		s.mu.Unlock()
-		return context.Canceled
-	}
-	// Pairing may select another profile before it replaces this client.
-	// Only persist the identity for the host bound to this generation.
-	current, err := s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, tenantID)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	if !current {
-		s.mu.Unlock()
-		return context.Canceled
-	}
-	s.identity = &me
-	s.tenants = tenants
-	if !roomsLoaded && tenantID == s.tenantID {
-		rooms = append([]api.RoomListItem(nil), s.rooms...)
-	}
-	s.tenantID = tenantID
-	s.companionStatus = compStatus
-	// Clone slices so post-unlock cache upserts cannot race with store mutations.
-	s.rooms = append([]api.RoomListItem(nil), rooms...)
-	s.activeRuns = activeRuns
-	s.runningTasks = runningTasks
-	s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
-	s.actors = actors
-	s.agents = agents
-	s.allHelperAgents = allAgents
-	s.agentAvailability = make(map[string]api.TenantAgentAvailabilitySnapshot, len(avail))
-	for _, av := range avail {
-		s.agentAvailability[av.ActorID] = av
-	}
-	s.skillManifests = skills
-	s.needsYouAvailable = needsYouAvailable
-	s.needsYouCounts = needsYouCounts
-	s.blockedTerminals = blockedTerminals
-	s.snoozedTerminals = snoozedTerminals
-	s.waitingWorkItems = waitingWorkItems
-	s.snoozedWorkItems = snoozedWorkItems
-	s.needsYouDecisions = needsYouDecisions
-	s.snoozedDecisions = snoozedDecisions
-	if studioSnap != nil {
-		s.studioSnapshot = studioSnap
-		s.studioErr = ""
-		s.studioLastSyncedAt = studioSyncedAt
-	}
-	if pinnedList != nil && s.pinnedWidgetsMutGen == pinnedStartGen {
-		s.applyPinnedWidgetListLocked(*pinnedList, pinnedSyncedAt)
-	}
-	s.workItems = append([]api.WorkItem(nil), workItems...)
-	s.pocketNotes = append([]api.PocketNote(nil), notes...)
-	s.documents = append([]api.Document(nil), docs...)
-	s.computers = computers
-	if localModels != nil {
-		lmCopy := *localModels
-		s.localModels = &lmCopy
-	} else {
-		s.localModels = nil
-	}
-	s.modelSource = modelSource
-	s.workingRoomIDs = make(map[string]bool)
-	for rid := range runningRoomSet {
-		s.workingRoomIDs[rid] = true
-	}
-	for _, run := range activeRuns {
-		if run.Status == "active" && !run.Replied {
-			s.workingRoomIDs[run.RoomID] = true
-		}
-	}
-	for roomID, msgs := range scannedMsgs {
-		// The legacy inbox scan can finish after a newer detail page.
-		if roomID != s.roomBodies.current {
-			s.roomMessages[roomID] = msgs
-		}
-	}
-	s.rebuildPendingDecisionsLocked()
-	var freshHelpers []helpers.Helper
-	if backendHelpersLoaded {
-		s.helpers = cloneHelpers(backendHelpers)
-		s.attachRecoveredDraftsLocked()
-		freshHelpers = cloneHelpers(s.helpers)
-	} else {
-		freshHelpers = s.rebuildHelpersFromStateLocked()
-	}
-	if !s.rttPinned {
-		s.rttMs = int(client.LastRTT().Milliseconds())
-	}
-	s.offlineViewingCache = false
-	s.transientError = ""
-	cs := s.cacheStore
-	s.mu.Unlock()
-
-	if tenantID != "" {
-		s.triggerRoomOrgCloudSync(client, connGen, tenantID)
-	}
-
-	if cs != nil && ctx.Err() == nil {
-		// Re-verify generation before touching SQLite cache so a concurrent
-		// Disconnect() cannot race with cache writes or stats updates.
-		s.mu.RLock()
-		stillCurrent := s.connGen == connGen && s.client == client && s.cacheStore == cs
-		s.mu.RUnlock()
-		if !stillCurrent {
-			return context.Canceled
-		}
-		_ = cs.UpsertRooms(ctx, rooms)
-		_ = cs.UpsertWorkItems(ctx, workItems)
-		if tenantID != "" {
-			_ = cs.UpsertPocketNotes(ctx, tenantID, notes)
-			_ = cs.ReplaceHelpers(ctx, tenantID, freshHelpers)
-		}
-		_ = cs.UpsertDocuments(ctx, docs)
-		if localModels != nil {
-			_ = cs.SaveLocalModelsSnapshot(ctx, localModels.Computer.ComputerID, *localModels)
-		}
-		if st, err := cs.Stats(ctx); err == nil {
-			s.mu.Lock()
-			if s.connGen == connGen && s.client == client {
-				s.cacheStats = st
-			}
-			s.mu.Unlock()
-		}
-	}
-	s.notify()
-	return nil
 }
 
 // RotateActiveToken calls POST /companion/v1/token/rotate and persists the new secret.
@@ -1901,6 +1574,7 @@ func (s *AppStore) DiagnosticsText() string {
 			"via":   snap.ActiveVia,
 			"rtt":   snap.RTTMs,
 		}) + "\n")
+		appendRouteTransparencyDiagnostics(&b, snap.RouteDiagnostics)
 	} else {
 		b.WriteString(i18n.T("state.diag.active_host_none") + "\n")
 	}

@@ -1,12 +1,13 @@
+import { resolveHelperProfile } from "@/features/helpers/profile";
 import type {
   TeamHubActor,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 
 /**
- * The Agents TeamHub lets this Human add to a Room: Workspace Agents and the
- * Human's own. TeamHub admits an Agent whatever its availability, so one
- * whose Computer is offline or not ready stays a candidate.
+ * The Agents TeamHub lets this Human add to a Room: active Workspace Agents
+ * and the Human's own active helpers. Archived helpers are excluded from new
+ * dispatches and room invitations.
  */
 export function eligibleRoomAgents({
   agents,
@@ -20,6 +21,7 @@ export function eligibleRoomAgents({
   return agents
     .filter(
       (agent) =>
+        !resolveHelperProfile({ agent }).archived &&
         (agent.visibility_scope === "workspace" ||
           agent.created_by.id === sponsorActorId) &&
         !roomMemberIds.has(agent.actor.id),

@@ -120,6 +120,16 @@ export function roomLabelFor(
   return room.name.trim() || fallbackId;
 }
 
+export function isRoutineTargetArchived(
+  room: TeamHubRoomListItem | undefined,
+): boolean {
+  return Boolean(
+    room?.archived_at ||
+    room?.direct_peer_archived ||
+    (room?.kind === "direct" && room.direct_peer_active === false),
+  );
+}
+
 export function resolveRoutineRoomContext(
   routine: TeamHubRoutine,
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
@@ -128,7 +138,7 @@ export function resolveRoutineRoomContext(
   const room = roomsById.get(routine.room_id);
   const roomName = roomLabelFor(room, routine.room_id);
   const isDirect = room?.kind === "direct";
-  const isArchived = Boolean(room?.archived_at);
+  const isArchived = isRoutineTargetArchived(room);
 
   let wakeTargetName: string | undefined;
   if (routine.mention_actor_id) {
@@ -262,8 +272,8 @@ export function compareUpcomingRoutines(
   nowMs: number,
   roomsById?: ReadonlyMap<string, TeamHubRoomListItem>,
 ): number {
-  const leftArchived = Boolean(roomsById?.get(left.room_id)?.archived_at);
-  const rightArchived = Boolean(roomsById?.get(right.room_id)?.archived_at);
+  const leftArchived = isRoutineTargetArchived(roomsById?.get(left.room_id));
+  const rightArchived = isRoutineTargetArchived(roomsById?.get(right.room_id));
   const leftRank = rankRoutineBucket(left, nowMs, leftArchived);
   const rightRank = rankRoutineBucket(right, nowMs, rightArchived);
   if (leftRank !== rightRank) return leftRank - rightRank;
@@ -308,7 +318,7 @@ export function groupRoutinesByRoom(
       room,
       roomName: roomLabelFor(room, roomId),
       isDirect: room?.kind === "direct",
-      isArchived: Boolean(room?.archived_at),
+      isArchived: isRoutineTargetArchived(room),
       activeCount,
       routines: sortedItems,
     });
@@ -344,10 +354,9 @@ export function selectableCreationRooms(
   return rooms
     .filter(
       (room) =>
-        !room.archived_at &&
+        !isRoutineTargetArchived(room) &&
         room.kind !== "thread" &&
-        room.participation !== "left" &&
-        (room.kind !== "direct" || room.direct_peer_active !== false),
+        room.participation !== "left",
     )
     .sort((left, right) => {
       const leftDirect = left.kind === "direct" ? 0 : 1;

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 
+import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import type { TeamHubArtifactContentLocation } from "@/features/teamhub/teamhub-types";
 
 import {
@@ -100,6 +101,7 @@ export function resetMeetingPlaybackSession() {
 /** Accepts ownership only within the player's Session; newer audio replaces it. */
 export function carryMeeting(meeting: CarriedMeeting, session: symbol) {
   if (session !== playbackSession) return false;
+  pauseBotFmForExclusiveAudio();
   carried?.dispose();
   carried = meeting;
   emit();

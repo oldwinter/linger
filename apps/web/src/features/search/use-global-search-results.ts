@@ -8,6 +8,12 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { useAirgap } from "@/features/airgap/airgap-context";
+import { useCoreModules } from "@/features/core-modules/core-modules-context";
+import { archivedHelpersQueryOptions } from "@/features/helpers/helper-contract";
+import { HELPER_PURPOSE_META } from "@/features/helpers/helper-purpose-badge";
+import { resolveHelperProfile } from "@/features/helpers/profile";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
@@ -120,6 +126,8 @@ export function useSearchGroups({
 }) {
   const t = useT();
   const labs = useExperimentalFeaturesControl();
+  const coreModules = useCoreModules();
+  const airgap = useAirgap();
   const backendQuery =
     debouncedQuery.length >= MIN_BACKEND_QUERY_LENGTH ? debouncedQuery : "";
   const roomScoped = roomId !== undefined;
@@ -128,6 +136,11 @@ export function useSearchGroups({
 
   const queryClient = useQueryClient();
   const agents = useQuery(tenantAgentsQueryOptions(client, tenantId));
+  const archivedAgents = useQuery({
+    ...archivedHelpersQueryOptions(client, tenantId),
+    enabled: typeof client.api?.GET === "function",
+    retry: false,
+  });
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   // Reuse meetings already in cache without opening a polling query from search.
   const cachedMeetings =
@@ -186,10 +199,67 @@ export function useSearchGroups({
     () => (Array.isArray(rooms.data?.items) ? rooms.data.items : []),
     [rooms.data?.items],
   );
-  const agentItems = useMemo(
-    () => (Array.isArray(agents.data?.items) ? agents.data.items : []),
-    [agents.data?.items],
+  const archivedHelperPeerIds = useMemo(
+    () =>
+      new Set(
+        roomItems.flatMap((room) =>
+          room?.kind === "direct" &&
+          room.direct_peer_archived &&
+          room.direct_peer?.id
+            ? [room.direct_peer.id]
+            : [],
+        ),
+      ),
+    [roomItems],
   );
+  const archivedHelperRoomIds = useMemo(
+    () =>
+      new Set(
+        roomItems.flatMap((room) =>
+          room?.kind === "direct" && room.direct_peer_archived && room.id
+            ? [room.id]
+            : [],
+        ),
+      ),
+    [roomItems],
+  );
+  const archivedDirectRoomPeerIds = useMemo(
+    () =>
+      new Set(
+        roomItems.flatMap((room) =>
+          room?.kind === "direct" &&
+          room.archived_at &&
+          !room.direct_peer_archived &&
+          room.direct_peer?.id
+            ? [room.direct_peer.id]
+            : [],
+        ),
+      ),
+    [roomItems],
+  );
+  const agentItems = useMemo(() => {
+    const activeList = Array.isArray(agents.data?.items)
+      ? agents.data.items
+      : [];
+    const archivedList = Array.isArray(archivedAgents.data?.items)
+      ? archivedAgents.data.items
+      : [];
+    const seen = new Set<string>();
+    const combined = [];
+    for (const agent of activeList) {
+      if (!agent?.actor?.id || seen.has(agent.actor.id)) continue;
+      seen.add(agent.actor.id);
+      combined.push(agent);
+    }
+    for (const agent of archivedList) {
+      if (!agent?.actor?.id || seen.has(agent.actor.id)) continue;
+      seen.add(agent.actor.id);
+      combined.push(
+        agent.status ? agent : { ...agent, status: "archived" as const },
+      );
+    }
+    return combined;
+  }, [agents.data?.items, archivedAgents.data?.items]);
   const { agentComputerByActorId } = useAgentComputerDirectory({
     agents: agentItems,
     client,
@@ -215,25 +285,43 @@ export function useSearchGroups({
       ),
     [roomItems, t],
   );
-  const directRoomIdByPeer = useMemo(
-    () =>
-      new Map(
-        roomItems.flatMap((room) =>
-          room?.kind === "direct" && room.direct_peer?.id
-            ? [[room.direct_peer.id, room.id] as const]
-            : [],
-        ),
-      ),
-    [roomItems],
-  );
+  const directRoomIdByPeer = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const room of roomItems) {
+      if (room?.kind === "direct" && room.direct_peer?.id && room.id) {
+        map.set(room.direct_peer.id, room.id);
+      }
+    }
+    for (const agent of agentItems) {
+      if (
+        agent?.actor?.id &&
+        agent.direct_room_id &&
+        !map.has(agent.actor.id)
+      ) {
+        map.set(agent.actor.id, agent.direct_room_id);
+      }
+    }
+    return map;
+  }, [agentItems, roomItems]);
   const targetContext = useMemo<TargetContext>(
     () => ({
       agentComputerByActorId,
+      archivedDirectRoomPeerIds,
+      archivedHelperPeerIds,
+      archivedHelperRoomIds,
       directRoomIdByPeer,
       roomNames,
       tenantId,
     }),
-    [agentComputerByActorId, directRoomIdByPeer, roomNames, tenantId],
+    [
+      agentComputerByActorId,
+      archivedDirectRoomPeerIds,
+      archivedHelperPeerIds,
+      archivedHelperRoomIds,
+      directRoomIdByPeer,
+      roomNames,
+      tenantId,
+    ],
   );
 
   const groups = useMemo<ResultGroup[]>(() => {
@@ -245,20 +333,34 @@ export function useSearchGroups({
     // with it, so Direct Rooms are not listed twice.
     const people = [
       ...agentItems
-        .filter(
-          (agent) =>
-            Boolean(agent?.actor?.id) &&
-            matches([
-              agent.actor.display_name,
-              agent.actor.handle,
-              agent.description,
-              actorDisplayName(agent.actor, t),
-              agentDisplayDescription(agent, t),
-            ]),
-        )
+        .filter((agent) => {
+          if (!agent?.actor?.id) return false;
+          const profile = resolveHelperProfile({ agent });
+          const helperArchived =
+            profile.archived || archivedHelperPeerIds.has(agent.actor.id);
+          const directRoomArchived =
+            !helperArchived && archivedDirectRoomPeerIds.has(agent.actor.id);
+          return matches([
+            agent.actor.display_name,
+            agent.actor.handle,
+            agent.description,
+            actorDisplayName(agent.actor, t),
+            agentDisplayDescription(agent, t),
+            profile.purpose
+              ? t(HELPER_PURPOSE_META[profile.purpose].label)
+              : "",
+            profile.expectation,
+            helperArchived || directRoomArchived ? t(helperUiMsg.archived) : "",
+            helperArchived ? t(helperUiMsg.archivedReadOnlyBadge) : "",
+          ]);
+        })
         .map((agent) => {
           const displayName = actorDisplayName(agent.actor, t);
+          const helperArchived =
+            resolveHelperProfile({ agent }).archived ||
+            archivedHelperPeerIds.has(agent.actor.id);
           return {
+            helperArchived,
             name: displayName,
             rank: Math.min(
               matchRank(debouncedQuery, agent.actor.display_name ?? ""),
@@ -274,7 +376,9 @@ export function useSearchGroups({
     ]
       .sort(
         (left, right) =>
-          left.rank - right.rank || left.name.localeCompare(right.name),
+          left.rank - right.rank ||
+          Number(left.helperArchived) - Number(right.helperArchived) ||
+          left.name.localeCompare(right.name),
       )
       .map((entry) => entry.result);
     const roomHits = roomItems
@@ -315,6 +419,7 @@ export function useSearchGroups({
       .filter(
         (place) =>
           labs.isJumpPlaceVisible(place.id) &&
+          coreModules.isJumpPlaceVisible(place.id) &&
           matches([place.title, place.detail, ...(place.keywords ?? [])]),
       )
       .map((place, index) => ({
@@ -327,9 +432,16 @@ export function useSearchGroups({
         },
       }));
     const commandOffset = placeEntries.length;
-    const commandEntries = buildSearchCommands(tenantId, t)
-      .filter((command) =>
-        matches([command.title, command.detail, ...(command.keywords ?? [])]),
+    const commandEntries = buildSearchCommands(tenantId, t, {
+      airgapAvailable: airgap.available,
+      airgapEnabled: airgap.enabled,
+    })
+      .filter(
+        (command) =>
+          coreModules.isSearchCommandVisible(command.id) &&
+          (!command.experimentalFeatureId ||
+            labs.isEffectiveEnabled(command.experimentalFeatureId)) &&
+          matches([command.title, command.detail, ...(command.keywords ?? [])]),
       )
       .map((command, index) => ({
         index: commandOffset + index,
@@ -361,7 +473,12 @@ export function useSearchGroups({
     return GROUP_ORDER.map((groupTab) => byTab[groupTab]);
   }, [
     agentItems,
+    airgap.available,
+    airgap.enabled,
+    archivedDirectRoomPeerIds,
+    archivedHelperPeerIds,
     cachedMeetings,
+    coreModules,
     debouncedQuery,
     documentSearch.data,
     labs,
@@ -420,6 +537,7 @@ export function useResultSections({
   tenantId: string;
 }) {
   const t = useT();
+  const coreModules = useCoreModules();
   const showingStart = debouncedQuery === "" && tab === "all";
   const sections = useMemo<ResultSection[]>(() => {
     if (showingStart) {
@@ -461,32 +579,42 @@ export function useResultSections({
           tenantId,
           t,
         );
-        startSections.push({
-          items: navigation.map(
-            (command): SearchResult => ({
-              command,
-              id: `start-nav:${command.id}`,
-              kind: "command",
-              startView: true,
-            }),
-          ),
-          key: "quick-navigation",
-          label: t(m.quickNavigation),
-          layout: "chips",
-        });
-        startSections.push({
-          items: actions.map(
-            (command): SearchResult => ({
-              command,
-              id: `start-action:${command.id}`,
-              kind: "command",
-              startView: true,
-            }),
-          ),
-          key: "quick-actions",
-          label: t(m.quickActions),
-          layout: "rows",
-        });
+        const visibleNavigation = navigation.filter((command) =>
+          coreModules.isSearchCommandVisible(command.id),
+        );
+        const visibleActions = actions.filter((command) =>
+          coreModules.isSearchCommandVisible(command.id),
+        );
+        if (visibleNavigation.length > 0) {
+          startSections.push({
+            items: visibleNavigation.map(
+              (command): SearchResult => ({
+                command,
+                id: `start-nav:${command.id}`,
+                kind: "command",
+                startView: true,
+              }),
+            ),
+            key: "quick-navigation",
+            label: t(m.quickNavigation),
+            layout: "chips",
+          });
+        }
+        if (visibleActions.length > 0) {
+          startSections.push({
+            items: visibleActions.map(
+              (command): SearchResult => ({
+                command,
+                id: `start-action:${command.id}`,
+                kind: "command",
+                startView: true,
+              }),
+            ),
+            key: "quick-actions",
+            label: t(m.quickActions),
+            layout: "rows",
+          });
+        }
       }
       return startSections;
     }
@@ -501,6 +629,7 @@ export function useResultSections({
       label: scopeText(SCOPES[section.key as GroupTab].label, t),
     }));
   }, [
+    coreModules,
     docsLoading,
     groups,
     kind,

@@ -78,8 +78,8 @@ func (q *Queries) CountAgentPausedDirectAndTemplateRoutines(ctx context.Context,
 const createAgentKnowledgeSource = `-- name: CreateAgentKnowledgeSource :one
 INSERT INTO agent_knowledge_sources (
     id, tenant_id, agent_actor_id, source_kind, title, content,
-    document_id, wiki_page_key, provenance_label,
-    source_handoff_id, source_agent_actor_id, source_work_item_id,
+    document_id, wiki_page_key, local_computer_id, local_vault_id, local_vault_meta,
+    provenance_label, source_handoff_id, source_agent_actor_id, source_work_item_id,
     created_by_actor_id
 ) VALUES (
     $1::text,
@@ -92,11 +92,14 @@ INSERT INTO agent_knowledge_sources (
     $8::text,
     $9::text,
     $10::text,
-    $11::text,
+    coalesce($11::jsonb, '{}'::jsonb),
     $12::text,
-    $13::text
+    $13::text,
+    $14::text,
+    $15::text,
+    $16::text
 )
-RETURNING id, tenant_id, agent_actor_id, source_kind, title, content, document_id, wiki_page_key, provenance_label, source_handoff_id, source_agent_actor_id, source_work_item_id, created_by_actor_id, created_at, updated_at
+RETURNING id, tenant_id, agent_actor_id, source_kind, title, content, document_id, wiki_page_key, provenance_label, source_handoff_id, source_agent_actor_id, source_work_item_id, created_by_actor_id, created_at, updated_at, local_computer_id, local_vault_id, local_vault_meta
 `
 
 type CreateAgentKnowledgeSourceParams struct {
@@ -108,6 +111,9 @@ type CreateAgentKnowledgeSourceParams struct {
 	Content            string      `json:"content"`
 	DocumentID         pgtype.Text `json:"document_id"`
 	WikiPageKey        pgtype.Text `json:"wiki_page_key"`
+	LocalComputerID    pgtype.Text `json:"local_computer_id"`
+	LocalVaultID       pgtype.Text `json:"local_vault_id"`
+	LocalVaultMeta     []byte      `json:"local_vault_meta"`
 	ProvenanceLabel    string      `json:"provenance_label"`
 	SourceHandoffID    pgtype.Text `json:"source_handoff_id"`
 	SourceAgentActorID pgtype.Text `json:"source_agent_actor_id"`
@@ -125,6 +131,9 @@ func (q *Queries) CreateAgentKnowledgeSource(ctx context.Context, arg CreateAgen
 		arg.Content,
 		arg.DocumentID,
 		arg.WikiPageKey,
+		arg.LocalComputerID,
+		arg.LocalVaultID,
+		arg.LocalVaultMeta,
 		arg.ProvenanceLabel,
 		arg.SourceHandoffID,
 		arg.SourceAgentActorID,
@@ -148,6 +157,9 @@ func (q *Queries) CreateAgentKnowledgeSource(ctx context.Context, arg CreateAgen
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LocalComputerID,
+		&i.LocalVaultID,
+		&i.LocalVaultMeta,
 	)
 	return i, err
 }
@@ -256,7 +268,10 @@ SELECT id,
        source_work_item_id,
        created_by_actor_id,
        created_at,
-       updated_at
+       updated_at,
+       local_computer_id,
+       local_vault_id,
+       local_vault_meta
 FROM agent_knowledge_sources
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -288,6 +303,9 @@ func (q *Queries) GetAgentKnowledgeSource(ctx context.Context, arg GetAgentKnowl
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LocalComputerID,
+		&i.LocalVaultID,
+		&i.LocalVaultMeta,
 	)
 	return i, err
 }
@@ -503,6 +521,35 @@ func (q *Queries) GetSponsorAnotherMePlacement(ctx context.Context, arg GetSpons
 	return i, err
 }
 
+const getSponsorLocalComputerForHelperKnowledge = `-- name: GetSponsorLocalComputerForHelperKnowledge :one
+SELECT computer_id,
+       display_name
+FROM local_computers
+WHERE computer_id = $1::text
+  AND owner_tenant_id = $2::text
+  AND owner_actor_id = $3::text
+  AND removed_at IS NULL
+  AND status <> 'removed'
+`
+
+type GetSponsorLocalComputerForHelperKnowledgeParams struct {
+	ComputerID   string `json:"computer_id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+type GetSponsorLocalComputerForHelperKnowledgeRow struct {
+	ComputerID  string `json:"computer_id"`
+	DisplayName string `json:"display_name"`
+}
+
+func (q *Queries) GetSponsorLocalComputerForHelperKnowledge(ctx context.Context, arg GetSponsorLocalComputerForHelperKnowledgeParams) (GetSponsorLocalComputerForHelperKnowledgeRow, error) {
+	row := q.db.QueryRow(ctx, getSponsorLocalComputerForHelperKnowledge, arg.ComputerID, arg.TenantID, arg.OwnerActorID)
+	var i GetSponsorLocalComputerForHelperKnowledgeRow
+	err := row.Scan(&i.ComputerID, &i.DisplayName)
+	return i, err
+}
+
 const getSponsorWikiPageForHelperKnowledge = `-- name: GetSponsorWikiPageForHelperKnowledge :one
 SELECT page.page_key,
        doc.title
@@ -614,7 +661,10 @@ SELECT id,
        source_work_item_id,
        created_by_actor_id,
        created_at,
-       updated_at
+       updated_at,
+       local_computer_id,
+       local_vault_id,
+       local_vault_meta
 FROM agent_knowledge_sources
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
@@ -653,6 +703,9 @@ func (q *Queries) ListAgentKnowledgeSources(ctx context.Context, arg ListAgentKn
 			&i.CreatedByActorID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.LocalComputerID,
+			&i.LocalVaultID,
+			&i.LocalVaultMeta,
 		); err != nil {
 			return nil, err
 		}

@@ -6,6 +6,9 @@ import {
   supportsFramelessVoiceIsland,
   type ComputerStatus,
   type DeferredBackgroundUpgradeState,
+  type DesktopAirgapState,
+  type DesktopCoreModulesState,
+  type DesktopDeepLinkEvent,
   type DesktopDriverInstallState,
   type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
@@ -22,6 +25,10 @@ import type {
   OnboardingLxOpenRequest,
 } from "../shared/onboarding-lx.js";
 import type { TailscaleMeshState } from "../shared/tailscale-mesh.js";
+import type {
+  WorldRadioCommand,
+  WorldRadioPowerEvent,
+} from "../shared/world-radio.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -264,6 +271,35 @@ const api: LingerDesktopApi = {
     },
     run: (command) => ipcRenderer.invoke(IPC.tailscaleMeshRun, command),
   },
+  airgap: {
+    getState: () => ipcRenderer.invoke(IPC.airgapState),
+    setEnabled: (enabled, source) =>
+      ipcRenderer.invoke(IPC.airgapSet, { enabled, source }),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: DesktopAirgapState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.airgapStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.airgapStateEvent, listener);
+      };
+    },
+  },
+  coreModules: {
+    getState: () => ipcRenderer.invoke(IPC.coreModulesState),
+    setEnabled: (moduleId, enabled) =>
+      ipcRenderer.invoke(IPC.coreModulesSet, { moduleId, enabled }),
+    resetDefaults: () => ipcRenderer.invoke(IPC.coreModulesReset),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DesktopCoreModulesState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.coreModulesStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.coreModulesStateEvent, listener);
+      };
+    },
+  },
   diagnostics: {
     save: () => ipcRenderer.invoke(IPC.diagnosticsSave),
   },
@@ -349,6 +385,33 @@ const api: LingerDesktopApi = {
     updateSettings: (patch) =>
       ipcRenderer.invoke(IPC.companionUpdateSettings, patch),
   },
+  localVaults: {
+    list: () => ipcRenderer.invoke(IPC.localVaultsList),
+    pickAndMount: (options) =>
+      ipcRenderer.invoke(IPC.localVaultsPickAndMount, options),
+    unmount: (vaultId) => ipcRenderer.invoke(IPC.localVaultsUnmount, vaultId),
+    updateAccess: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsUpdateAccess, request),
+    reindex: (request) => ipcRenderer.invoke(IPC.localVaultsReindex, request),
+    search: (request) => ipcRenderer.invoke(IPC.localVaultsSearch, request),
+    openInObsidian: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsOpenInObsidian, request),
+    revealFile: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsRevealFile, request),
+    getCliStatus: () => ipcRenderer.invoke(IPC.localVaultsCliStatus),
+    installCli: () => ipcRenderer.invoke(IPC.localVaultsCliInstall),
+  },
+  deepLink: {
+    consumePending: () => ipcRenderer.invoke(IPC.deepLinkConsumePending),
+    onEvent: (callback) => {
+      const listener = (_event: unknown, payload: DesktopDeepLinkEvent): void =>
+        callback(payload);
+      ipcRenderer.on(IPC.deepLinkEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.deepLinkEvent, listener);
+      };
+    },
+  },
   pinnedCards: {
     list: () => ipcRenderer.invoke(IPC.pinnedCardsList),
     open: (request) => ipcRenderer.invoke(IPC.pinnedCardsOpen, request),
@@ -430,6 +493,28 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStop),
     getQuickPhonePairingState: () =>
       ipcRenderer.invoke(IPC.onboardingLxQuickPhoneState),
+  },
+  worldRadio: {
+    getBridge: () => ipcRenderer.invoke(IPC.worldRadioGetBridge),
+    syncState: (state) => ipcRenderer.invoke(IPC.worldRadioSyncState, state),
+    notifyBreakRecall: (payload) =>
+      ipcRenderer.invoke(IPC.worldRadioNotifyRecall, payload),
+    onCommand: (callback) => {
+      const listener = (_event: unknown, command: WorldRadioCommand): void =>
+        callback(command);
+      ipcRenderer.on(IPC.worldRadioCommandEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.worldRadioCommandEvent, listener);
+      };
+    },
+    onPowerEvent: (callback) => {
+      const listener = (_event: unknown, event: WorldRadioPowerEvent): void =>
+        callback(event);
+      ipcRenderer.on(IPC.worldRadioPowerEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.worldRadioPowerEvent, listener);
+      };
+    },
   },
 };
 

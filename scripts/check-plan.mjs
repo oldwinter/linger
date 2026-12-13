@@ -83,6 +83,12 @@ export const TARGETS = [
     ],
   },
   {
+    target: "check-companion-cloud",
+    lane: "fast",
+    ci: "companion-cloud",
+    paths: ["services/companion-cloud/"],
+  },
+  {
     target: "check-teamhub-cli",
     lane: "fast",
     ci: "teamhub-cli",

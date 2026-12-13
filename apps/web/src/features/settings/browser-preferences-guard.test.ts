@@ -21,6 +21,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Resized sidebar widths, per-Tenant layout state.",
   "features/auth/desktop-local-account.ts":
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
+  "features/core-modules/core-modules-store.ts":
+    "Account-scoped built-in Core Modules switches (`linger.core-modules.v1:*`), owned by Settings -> Core Modules; clearing browser caches must not re-enable explicitly turned-off modules.",
   "features/desktop-update/release-unbox-model.ts":
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
   "features/evolution-atlas/evolution-atlas-storage.ts":
@@ -81,6 +83,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Briefing workspace Live Meeting Coach sidebar toggle (`linger.briefing.meeting_coach`), toggled inline in the Briefing header.",
   "features/wiki/wiki-display-state.ts":
     "Per-page wiki display choices, layout state owned by the wiki view.",
+  "features/world-radio/world-radio-storage.ts":
+    "Account-scoped World Radio favorites, exploration footprint, and tuner preferences (`linger.world-radio.v1:*`); clearing browser caches must not wipe saved stations or explored countries.",
   "features/work-items/work-item-view-mode.ts":
     "Dashboard List/Board view mode preference (`linger:dashboard:view-mode`), layout state toggled inline in the Dashboard header.",
   "i18n/language.ts":

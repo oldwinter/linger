@@ -60,12 +60,13 @@ type Manager struct {
 	options      Options
 	uiFeatures   computerconfig.UIFeatures
 	// goos overrides runtime.GOOS in tests.
-	goos               string
-	env                []string
-	journal            *actionJournal
-	mu                 sync.Mutex
-	cuaLaunch          sync.Mutex
-	cuaInputGeneration atomic.Uint64
+	goos                       string
+	env                        []string
+	journal                    *actionJournal
+	mu                         sync.Mutex
+	cuaLaunch                  sync.Mutex
+	cuaInputGeneration         atomic.Uint64
+	computerAutomationDisabled atomic.Bool
 	// cuaEmbedded* tracks the daemon-hosted macOS embedded `cua-driver` child
 	// when CuaEmbedded is true and CuaSocket is empty. Guarded by cuaEmbeddedMu.
 	cuaEmbeddedMu      sync.Mutex
@@ -381,17 +382,20 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if runtime.GOOS == "darwin" && !m.localLinux() {
 		computerResolveTarget = op.guardTarget(op.resolveAppTarget)
 	}
-	for _, binding := range []struct {
+	type localToolBinding struct {
 		name          string
 		tools         []tool
 		call          func(context.Context, string, json.RawMessage) (json.RawMessage, error)
 		evidence      func(context.Context, string, json.RawMessage) *permission.Evidence
 		allowed       func(string, json.RawMessage) bool
 		resolveTarget func(context.Context, string, json.RawMessage) *permission.Desktop
-	}{
-		{"computer", computerTools, computerCall, op.computerEvidence, nil, computerResolveTarget},
-		{"browser", browserTools, browserCall, op.browserEvidence, op.browserAllowed, nil},
-	} {
+	}
+	bindings := make([]localToolBinding, 0, 2)
+	if !m.computerAutomationDisabled.Load() {
+		bindings = append(bindings, localToolBinding{"computer", computerTools, computerCall, op.computerEvidence, nil, computerResolveTarget})
+	}
+	bindings = append(bindings, localToolBinding{"browser", browserTools, browserCall, op.browserEvidence, op.browserAllowed, nil})
+	for _, binding := range bindings {
 		server, err := openToolServerWithOptions(opCtx, identity, binding.tools, op.wrap(binding.call), mcpproxy.LocalToolTimeout, op.pauseGate, op.outputGuard)
 		if err != nil {
 			return errors.Join(err, op.close())
@@ -540,7 +544,9 @@ func (m *Manager) toolCatalog(ctx context.Context, op *operation) (*toolCatalog,
 // server bound with the reason; browser and file tools still work.
 func (m *Manager) discoverCatalog(ctx context.Context, op *operation) (*toolCatalog, error) {
 	var computerTools []tool
-	if m.localLinux() {
+	if m.computerAutomationDisabled.Load() {
+		computerTools = nil
+	} else if m.localLinux() {
 		if _, op.computerErr = op.ensureLinux(ctx); op.computerErr == nil {
 			computerTools = nativeLinuxTools()
 		} else {
@@ -580,6 +586,9 @@ func (m *Manager) discoverCatalog(ctx context.Context, op *operation) (*toolCata
 // closes its client; if that cleanup is unconfirmed, the client stays in
 // op.cua for op.close and later calls fail instead of opening a second one.
 func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
+	if op.manager.computerAutomationDisabled.Load() {
+		return nil, errors.New("computer-automation core module is disabled")
+	}
 	// Close any replaced window-share watcher after releasing cuaMu so its
 	// readLoop callback cannot deadlock with StopComputerUseApp/StopAllComputerUse.
 	var oldWatcher *windowShareWatcher

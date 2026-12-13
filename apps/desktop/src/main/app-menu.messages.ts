@@ -4,6 +4,7 @@ import { defineMessages } from "@linger/service-kit/messages";
 export const appMenuMessages = defineMessages("appMenu", {
   about: "About LingerX",
   evolutionAtlas: "Evolution Atlas",
+  newHelper: "New Helper…",
   settings: "Settings…",
   services: "Services",
   hide: "Hide LingerX",

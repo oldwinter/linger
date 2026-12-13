@@ -196,6 +196,9 @@ type AgentKnowledgeSource struct {
 	CreatedByActorID   string             `json:"created_by_actor_id"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	LocalComputerID    pgtype.Text        `json:"local_computer_id"`
+	LocalVaultID       pgtype.Text        `json:"local_vault_id"`
+	LocalVaultMeta     []byte             `json:"local_vault_meta"`
 }
 
 type AgentLiveHandoverReceipt struct {

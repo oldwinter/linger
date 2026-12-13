@@ -13,6 +13,7 @@ import {
   DashboardSquare01Icon,
   Flag01Icon,
   FlashIcon,
+  Globe02Icon,
   HeadphonesIcon,
   Idea01Icon,
   InformationCircleIcon,
@@ -32,11 +33,15 @@ import {
   SparklesIcon,
   Sun03Icon,
 } from "@hugeicons/core-free-icons";
+import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
+import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import type { CSSProperties, ReactNode } from "react";
 
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkspaceFileIcon } from "@/features/library/workspace-file-icon";
+import { HelperPurposeBadge } from "@/features/helpers/helper-purpose-badge";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { AgentHostTag } from "@/features/rooms/agent-computer-badge";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { RoomAvatar } from "@/features/rooms/members/room-avatar";
@@ -331,11 +336,23 @@ function TargetRowContent({
             </span>
           ) : null}
           {target.kind === "agent" ? <AgentTag /> : null}
+          {target.kind === "agent" && target.helperPurpose ? (
+            <HelperPurposeBadge purpose={target.helperPurpose} />
+          ) : null}
           {target.kind === "agent" && agentComputer ? (
             <AgentHostTag identity={agentComputer} />
           ) : null}
-          {(target.kind === "message" || target.kind === "room") &&
-          target.archived ? (
+          {target.kind === "agent" && target.helperArchived ? (
+            <span
+              className="shrink-0 rounded-full border border-border bg-muted px-1.5 py-0.5 text-2xs font-medium leading-none text-muted-foreground"
+              data-testid="search-archived-helper-badge"
+            >
+              {t(helperUiMsg.archivedReadOnlyBadge)}
+            </span>
+          ) : (target.kind === "message" ||
+              target.kind === "room" ||
+              target.kind === "agent") &&
+            target.archived ? (
             <ArchivedTag />
           ) : null}
         </span>
@@ -392,6 +409,13 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "meetings" || id.startsWith("meeting-")) return Mic01Icon;
   if (id === "wiki" || id.startsWith("wiki-")) return BookOpen01Icon;
   if (id === "briefing") return HeadphonesIcon;
+  if (
+    id === "radio" ||
+    id === "world-radio-roam" ||
+    id === "world-radio-toggle" ||
+    id === "world-radio-break-5m"
+  )
+    return Globe02Icon;
   if (id === "studio") return Building02Icon;
   if (id === "connectors") return Plug01Icon;
   if (id === "messages") return Message01Icon;
@@ -412,6 +436,7 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "catch-up") return SparklesIcon;
   if (id === "surprise-room") return ShuffleIcon;
   if (id === "cycle-theme") return Sun03Icon;
+  if (id === "new-helper") return SparklesIcon;
   if (id === "new-room") return Message01Icon;
   if (id === "new-work-item") return DashboardSquare01Icon;
   if (id === "new-document") return LibrariesIcon;
@@ -419,6 +444,8 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "new-goal") return Flag01Icon;
   if (id === "open-action-center") return Pulse01Icon;
   if (id === "toggle-sidebar") return Compass01Icon;
+  if (id === "toggle-airgap") return LockIcon;
+  if (id === "core-modules") return Layers01Icon;
   return Compass01Icon;
 }
 

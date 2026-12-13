@@ -20,6 +20,7 @@ import {
   buildLiveTrayActivity,
   DEFAULT_AGENT_LABEL,
   EMPTY_NETWORK_PRIVACY,
+  fetchLocalModelCheckupSummary,
   findUncoveredRunningRoomIds,
   isLoopbackServerUrl,
   mergeLiveTerminals,
@@ -30,7 +31,10 @@ import {
   sanitizeLiveActivityLabel,
   sanitizeTextLine,
   sanitizeTrayText,
+  summarizeLocalModelCheckup,
   summarizeNetworkPrivacy,
+  type LiveLocalModelCheckupSeverity,
+  type LiveLocalModelCheckupSummary,
   type LiveNeedsYouDecisionPreview,
   type LiveNeedsYouFailedRoomPreview,
   type LiveNeedsYouPreviewItem,
@@ -45,9 +49,16 @@ import {
   type LiveTrayActivitySnapshot,
 } from "./live-tray-activity.js";
 
-export { sanitizeAvatarKey, sanitizeLiveActivityLabel, sanitizeTrayText };
+export {
+  sanitizeAvatarKey,
+  sanitizeLiveActivityLabel,
+  sanitizeTrayText,
+  summarizeLocalModelCheckup,
+};
 
 export type {
+  LiveLocalModelCheckupSeverity,
+  LiveLocalModelCheckupSummary,
   LiveNeedsYouDecisionPreview,
   LiveNeedsYouFailedRoomPreview,
   LiveNeedsYouPreviewItem,
@@ -508,6 +519,7 @@ export class PocketHandoffModule implements Module {
   #anotherMeRoomId: string | undefined;
   #anotherMeName: string | undefined;
   #networkPrivacy: LiveNetworkPrivacySummary = EMPTY_NETWORK_PRIVACY;
+  #localModelCheckup: LiveLocalModelCheckupSummary | undefined;
   #dropTargets: HudDropTarget[] = [];
 
   // Session burst progress tracking for active runs.
@@ -595,6 +607,7 @@ export class PocketHandoffModule implements Module {
         this.#anotherMeRoomId = undefined;
         this.#anotherMeName = undefined;
         this.#networkPrivacy = EMPTY_NETWORK_PRIVACY;
+        this.#localModelCheckup = undefined;
         this.#emitUpdated();
         this.#schedulePoll();
         if (this.#canQueryServer()) {
@@ -702,6 +715,7 @@ export class PocketHandoffModule implements Module {
       waitingWorkItemsCount: this.#waitingWorkItemsCount,
       anotherMeName: this.#anotherMeName,
       networkPrivacy: this.#networkPrivacy,
+      localModelCheckup: this.#localModelCheckup,
     });
   }
 
@@ -1034,26 +1048,30 @@ export class PocketHandoffModule implements Module {
       });
 
     const isLocalServer = isLoopbackServerUrl(serverUrl);
-    const [inboxSettled, activitySettled, networkSettled, daemonNetwork] =
-      await Promise.all([
-        fetchJson(`/v0/tenants/${encodedTenant}/inbox/needs-you`).then(
-          (res) => ({ ok: true as const, res }),
-          (error: unknown) => ({ ok: false as const, error }),
-        ),
-        fetchJson(`/v0/tenants/${encodedTenant}/room-activity`).then(
-          (res) => ({ ok: true as const, res }),
-          (error: unknown) => ({ ok: false as const, error }),
-        ),
-        isLocalServer
-          ? fetchJson("/v0/local/network-activity").then(
-              (res) => ({ ok: true as const, res }),
-              (error: unknown) => ({ ok: false as const, error }),
-            )
-          : Promise.resolve(undefined),
-        isLocalServer
-          ? this.#readDaemonNetworkSnapshot()
-          : Promise.resolve(null),
-      ]);
+    const [
+      inboxSettled,
+      activitySettled,
+      networkSettled,
+      daemonNetwork,
+      localCheckup,
+    ] = await Promise.all([
+      fetchJson(`/v0/tenants/${encodedTenant}/inbox/needs-you`).then(
+        (res) => ({ ok: true as const, res }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+      fetchJson(`/v0/tenants/${encodedTenant}/room-activity`).then(
+        (res) => ({ ok: true as const, res }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+      isLocalServer
+        ? fetchJson("/v0/local/network-activity").then(
+            (res) => ({ ok: true as const, res }),
+            (error: unknown) => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(undefined),
+      isLocalServer ? this.#readDaemonNetworkSnapshot() : Promise.resolve(null),
+      fetchLocalModelCheckupSummary(fetchJson, encodedTenant, this.#now()),
+    ]);
     if (this.#stopped) return;
 
     if (
@@ -1147,6 +1165,7 @@ export class PocketHandoffModule implements Module {
     } else {
       this.#networkPrivacy = EMPTY_NETWORK_PRIVACY;
     }
+    this.#localModelCheckup = localCheckup;
 
     if (syncedAny) {
       this.#lastInboxSyncAt = this.#now();

@@ -74,6 +74,14 @@ const AgentSkillsManager = lazy(() =>
   })),
 );
 
+const HelperLocalVaultsSection = lazy(() =>
+  import("@/features/local-vaults/helper-local-vaults-section").then(
+    (module) => ({
+      default: module.HelperLocalVaultsSection,
+    }),
+  ),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["tasks", agentInfoMessages.tabTasks],
@@ -356,6 +364,14 @@ export function AgentInfoContent({
           </section>
         ) : null}
         {detailsActions}
+        <Suspense fallback={null}>
+          <HelperLocalVaultsSection
+            agentActorId={actor.id}
+            agentHandle={actor.handle}
+            canEdit={canEditIdentity}
+            tenantId={tenantId}
+          />
+        </Suspense>
       </div>
       {tab === "tasks" ? (
         <div
@@ -477,7 +493,10 @@ function AgentRoutines({
         agentActorId={actor.id}
         includeMessageOnly={isDirectRoomWithAgent}
         mentionOptions={[actor]}
-        roomArchived={Boolean(roomQuery.data?.archived_at)}
+        roomArchived={
+          Boolean(roomQuery.data?.archived_at) ||
+          Boolean(roomQuery.data?.direct_peer_archived)
+        }
         roomId={roomId}
         tenantId={tenantId}
       />

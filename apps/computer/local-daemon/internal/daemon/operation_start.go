@@ -149,10 +149,16 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	cancel := func() {
 		cancelOperation()
 		if prepared != nil {
+			prepared.suppressReceipt()
 			prepared.cancelFrom("operation_lifecycle")
 		}
 	}
-	active := &activeOperation{identity: identity, ctx: operationCtx, cancel: cancel}
+	active := &activeOperation{
+		identity:    identity,
+		ctx:         operationCtx,
+		cancel:      cancel,
+		queueWaitMs: d.extractQueueWaitMs(command.Payload),
+	}
 	emitEvent := d.operationEventEmitter(command, identity, active)
 	var preparedCLI lingercontext.PreparedRunCLI
 	if spec.OperationKind == "run.start" {
@@ -166,8 +172,8 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		preparedCLI, prepErr = lingercontext.PrepareRunCLIWithContext(ctx, spec.ContextWorkspaceDir(), command.TenantID, command.AgentID,
 			credentials, command.Payload)
 		if prepErr != nil {
-			cancel()
 			d.discardPreparedOperationAsync(prepared, "cli_run_context_failure")
+			cancel()
 			return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, prepErr.Error())
 		}
 	}
@@ -175,8 +181,8 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	accepted, err := d.ledger.Append(ctx, identity, operationAcceptedEvent(command))
 	acceptedAppendMs := time.Since(acceptedAppendStartedAt).Milliseconds()
 	if err != nil {
-		cancel()
 		d.discardPreparedOperationAsync(prepared, "admission_failure")
+		cancel()
 		return err
 	}
 	if prepared != nil {

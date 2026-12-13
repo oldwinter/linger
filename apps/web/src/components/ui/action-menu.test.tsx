@@ -715,4 +715,94 @@ describe("ActionMenu", () => {
     expect(screen.queryByRole("menu", { name: "More" })).toBeNull();
     expect(trigger).toHaveFocus();
   });
+
+  it("uses stable non-displayed item ids as React keys across duplicate labels and reorders", () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    const consoleWarn = vi
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+    const selected: string[] = [];
+
+    const first = {
+      id: "room:alpha",
+      label: "Family Helper",
+      onSelect: () => selected.push("alpha"),
+    };
+    const second = {
+      id: "room:beta",
+      label: "Family Helper",
+      onSelect: () => selected.push("beta"),
+    };
+    const submenuHost = {
+      id: "submenu:targets",
+      label: "Move to",
+      children: [
+        {
+          id: "child:alpha",
+          label: "Family Helper",
+          onSelect: () => selected.push("child-alpha"),
+        },
+        {
+          id: "child:beta",
+          label: "Family Helper",
+          onSelect: () => selected.push("child-beta"),
+        },
+      ],
+    };
+
+    try {
+      const { rerender } = render(
+        <ActionMenu items={[first, second, submenuHost]} label="Recent" open />,
+      );
+
+      const menu = screen.getByRole("menu", { name: "Recent" });
+      expect(menu.textContent).not.toContain("room:alpha");
+      expect(menu.textContent).not.toContain("room:beta");
+
+      const beforeItems = screen.getAllByRole("menuitem", {
+        name: "Family Helper",
+      });
+      expect(beforeItems).toHaveLength(2);
+      for (const item of beforeItems) {
+        expect(item.getAttribute("title")).toBeNull();
+        expect(item.getAttribute("aria-label")).toBeNull();
+      }
+
+      // Reorder the duplicate-labeled items while the menu stays open and
+      // confirm DOM identity moves with each stable id instead of by index.
+      rerender(
+        <ActionMenu items={[second, first, submenuHost]} label="Recent" open />,
+      );
+
+      const afterItems = screen.getAllByRole("menuitem", {
+        name: "Family Helper",
+      });
+      expect(afterItems).toHaveLength(2);
+      expect(afterItems[0]).toBe(beforeItems[1]);
+      expect(afterItems[1]).toBe(beforeItems[0]);
+
+      fireEvent.click(afterItems[0]!);
+      fireEvent.click(afterItems[1]!);
+      expect(selected).toEqual(["beta", "alpha"]);
+
+      // Open the submenu with duplicate-labeled children and verify clean keys.
+      fireEvent.click(screen.getByRole("menuitem", { name: "Move to" }));
+      const submenu = screen.getByRole("menu", { name: "Move to" });
+      const childButtons = Array.from(
+        submenu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+      );
+      expect(childButtons).toHaveLength(2);
+      expect(submenu.textContent).not.toContain("child:alpha");
+      fireEvent.click(childButtons[1]!);
+      expect(selected).toEqual(["beta", "alpha", "child-beta"]);
+
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(consoleWarn).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+      consoleWarn.mockRestore();
+    }
+  });
 });

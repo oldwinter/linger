@@ -1,0 +1,411 @@
+package lingercli
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	ctrl "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localvault"
+)
+
+type stubControlCaller struct {
+	handler http.Handler
+}
+
+func (s *stubControlCaller) Call(ctx context.Context, method, requestPath string, payload any) (ControlResponse, error) {
+	var body bytes.Buffer
+	if payload != nil {
+		if err := json.NewEncoder(&body).Encode(payload); err != nil {
+			return ControlResponse{}, err
+		}
+	}
+	req := httptest.NewRequest(method, "http://control"+requestPath, &body)
+	req = req.WithContext(ctx)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	s.handler.ServeHTTP(rec, req)
+	return ControlResponse{
+		Status: rec.Code,
+		Body:   rec.Body.Bytes(),
+	}, nil
+}
+
+func TestShouldDispatchArgv0(t *testing.T) {
+	cases := map[string]bool{
+		"linger":                      true,
+		"/usr/local/bin/linger":       true,
+		"lingerx":                     true,
+		"C:\\Linger\\bin\\linger.exe": true,
+		"lingerx.EXE":                 true,
+		"linger-computer-daemon":      false,
+		"/Applications/Linger/daemon": false,
+	}
+	for input, want := range cases {
+		if got := ShouldDispatchArgv0(input); got != want {
+			t.Fatalf("ShouldDispatchArgv0(%q) = %v, want %v", input, got, want)
+		}
+	}
+}
+
+func TestOpenCommandBuildsSafeURIs(t *testing.T) {
+	var opened []string
+	var stdout, stderr bytes.Buffer
+	rt := &Runtime{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		OpenURI: func(_ context.Context, uri string) error {
+			opened = append(opened, uri)
+			return nil
+		},
+	}
+
+	if code := Run(context.Background(), []string{"open", "--json"}, rt); code != 0 {
+		t.Fatalf("open failed (%d): %s", code, stderr.String())
+	}
+	if len(opened) != 1 || opened[0] != "linger://open" {
+		t.Fatalf("expected linger://open, got %v", opened)
+	}
+
+	stdout.Reset()
+	if code := Run(context.Background(), []string{"open", "research helper", "--json"}, rt); code != 0 {
+		t.Fatalf("open agent failed (%d): %s", code, stderr.String())
+	}
+	if len(opened) != 2 || opened[1] != "linger://agent/research%20helper" {
+		t.Fatalf("expected escaped agent URI, got %v", opened)
+	}
+
+	// Reject control characters
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"open", "bad\nagent"}, rt); code == 0 {
+		t.Fatal("expected control-char agent name to be rejected")
+	}
+}
+
+func TestVaultCLIEndToEndWithLocalVaultService(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	vaultDir := filepath.Join(t.TempDir(), "NotesVault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, ".obsidian"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	noteBody := "---\ntitle: Architecture\ntags: [design, rag]\n---\n# Knowledge Base\n\n\u77e5\u8bc6\u5e93\u68c0\u7d22\u5f15\u64ce\u652f\u6301 Obsidian Vault\u3002\n"
+	if err := os.WriteFile(filepath.Join(vaultDir, "Arch.md"), []byte(noteBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := localvault.NewService(localvault.ServiceOptions{StateDirectory: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	control := &stubControlCaller{handler: svc.HTTPHandler()}
+
+	runCmd := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		rt := &Runtime{Stdout: &out, Stderr: &errBuf, Control: control}
+		code := Run(ctx, args, rt)
+		return code, out.String(), errBuf.String()
+	}
+
+	// 1. Mount
+	code, out, errOut := runCmd("vault", "mount", vaultDir, "--json")
+	if code != 0 {
+		t.Fatalf("vault mount failed (%d): %s %s", code, out, errOut)
+	}
+	var mountResp struct {
+		OK    bool                   `json:"ok"`
+		Vault localvault.VaultStatus `json:"vault"`
+	}
+	if err := json.Unmarshal([]byte(out), &mountResp); err != nil || !mountResp.OK || !mountResp.Vault.IsObsidianVault {
+		t.Fatalf("unexpected mount json: %s", out)
+	}
+	vaultID := mountResp.Vault.VaultID
+
+	// 2. List (text & JSON)
+	code, out, _ = runCmd("vault", "list")
+	if code != 0 || !strings.Contains(out, vaultID) || !strings.Contains(out, "NotesVault") {
+		t.Fatalf("unexpected vault list text: %s", out)
+	}
+
+	// 3. Status by vault name
+	code, out, _ = runCmd("vault", "status", "NotesVault", "--json")
+	if code != 0 || !strings.Contains(out, `"note_count": 1`) {
+		t.Fatalf("unexpected vault status json (%d): %s", code, out)
+	}
+
+	// 4. Search CJK query
+	code, out, _ = runCmd("vault", "search", "\u77e5\u8bc6\u5e93\u68c0\u7d22", "--vault", "NotesVault", "--json")
+	if code != 0 || !strings.Contains(out, "Arch.md") {
+		t.Fatalf("expected CJK search hit in Arch.md (%d): %s", code, out)
+	}
+
+	// 5. Reindex
+	code, out, _ = runCmd("vault", "reindex", vaultID)
+	if code != 0 || !strings.Contains(out, "Reindexed") {
+		t.Fatalf("unexpected reindex output (%d): %s", code, out)
+	}
+
+	// 6. Unmount
+	code, out, _ = runCmd("vault", "unmount", vaultID, "--json")
+	if code != 0 || !strings.Contains(out, `"unmounted": true`) {
+		t.Fatalf("unexpected unmount output (%d): %s", code, out)
+	}
+}
+
+func TestAirgapCLIAlignedWithItem126(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: Daemon does not yet implement /airgap (404) -> graceful friendly message
+	mux404 := http.NewServeMux()
+	var out, errBuf bytes.Buffer
+	rt404 := &Runtime{Stdout: &out, Stderr: &errBuf, Control: &stubControlCaller{handler: mux404}}
+	if code := Run(ctx, []string{"airgap", "status", "--json"}, rt404); code == 0 {
+		t.Fatal("expected non-zero exit when /airgap returns 404")
+	}
+	if !strings.Contains(out.String(), `"AIRGAP_UNAVAILABLE"`) {
+		t.Fatalf("expected AIRGAP_UNAVAILABLE JSON, got: %s", out.String())
+	}
+
+	// Case 2: Daemon implements GET/PUT /airgap
+	var enabled atomic.Bool
+	var lastSource string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/airgap", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"enabled": enabled.Load()})
+		case http.MethodPut:
+			var body struct {
+				Enabled bool   `json:"enabled"`
+				Source  string `json:"source"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			enabled.Store(body.Enabled)
+			lastSource = body.Source
+			_ = json.NewEncoder(w).Encode(map[string]any{"enabled": body.Enabled, "source": body.Source})
+		}
+	})
+
+	runAirgap := func(args ...string) (int, string) {
+		var o, e bytes.Buffer
+		rt := &Runtime{Stdout: &o, Stderr: &e, Control: &stubControlCaller{handler: mux}}
+		return Run(ctx, args, rt), o.String() + e.String()
+	}
+
+	if code, text := runAirgap("airgap", "on"); code != 0 || !strings.Contains(text, "ON") || lastSource != "cli" {
+		t.Fatalf("airgap on failed (%d): %s source=%q", code, text, lastSource)
+	}
+	if code, text := runAirgap("airgap", "status", "--json"); code != 0 || !strings.Contains(text, `"enabled": true`) {
+		t.Fatalf("airgap status failed (%d): %s", code, text)
+	}
+	if code, text := runAirgap("airgap", "off", "--json"); code != 0 || !strings.Contains(text, `"enabled": false`) {
+		t.Fatalf("airgap off failed (%d): %s", code, text)
+	}
+}
+
+func TestAgentsAndAskCLIWithLocalIdentityHMACAndLogoutRevocation(t *testing.T) {
+	ctx := context.Background()
+	rawKey := make([]byte, 32)
+	if _, err := rand.Read(rawKey); err != nil {
+		t.Fatal(err)
+	}
+	encodedKey := base64.StdEncoding.EncodeToString(rawKey)
+
+	var logoutCount atomic.Int32
+	var postedMessage string
+	var serverURL string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v0/local/identity", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Nonce string `json:"nonce"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"proof": computeLocalIdentityProof(rawKey, req.Nonce, serverURL),
+		})
+	})
+	mux.HandleFunc("/v0/local/session", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Nonce     string `json:"nonce"`
+			Timestamp int64  `json:"timestamp"`
+			Proof     string `json:"proof"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		expected := computeLocalSessionProof(rawKey, req.Nonce, req.Timestamp, serverURL)
+		if req.Proof != expected {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "teamhub_session", Value: "ephemeral-token", Path: "/"})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"identity": map[string]any{
+				"actors": []map[string]string{{"tenant_id": "ten_1"}},
+			},
+		})
+	})
+	mux.HandleFunc("/v0/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cookie"), "teamhub_session=ephemeral-token") {
+			logoutCount.Add(1)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/v0/tenants/ten_1/agents", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Cookie"), "teamhub_session=ephemeral-token") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{
+					"actor":          map[string]any{"id": "act_notes", "display_name": "Notes Helper", "handle": "notes"},
+					"agent_type":     "pi",
+					"helper_purpose": "on_demand_qa",
+					"direct_room_id": "room_dm_1",
+					"status":         "active",
+				},
+			},
+			"page": map[string]any{},
+		})
+	})
+	mux.HandleFunc("/v0/rooms/room_dm_1/messages", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			if r.Header.Get("Idempotency-Key") == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var body struct {
+				RawMessage string `json:"raw_message"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			postedMessage = body.RawMessage
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "msg_user_1", "room_seq": 10})
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"id": "msg_user_1", "room_seq": 10, "message_kind": "conversation", "author": map[string]string{"id": "act_human"}, "raw_message": postedMessage},
+					{"id": "msg_agent_1", "room_seq": 11, "message_kind": "conversation", "author": map[string]string{"id": "act_notes"}, "raw_message": "Answer citing Arch.md"},
+				},
+			})
+		}
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	serverURL = ts.URL
+
+	// Set up a mounted vault for --vault + --file validation
+	stateDir := t.TempDir()
+	vaultDir := filepath.Join(t.TempDir(), "MyVault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "Notes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "Notes", "Plan.md"), []byte("# Plan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := localvault.NewService(localvault.ServiceOptions{StateDirectory: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+	mounted, err := svc.Mount(ctx, localvault.MountRequest{RootPath: vaultDir, Label: "MyVault"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"LINGER_SERVER_URL":         serverURL,
+		"LINGER_LOCAL_IDENTITY_KEY": encodedKey,
+	}
+
+	// 1. linger agents list --json
+	var out, errBuf bytes.Buffer
+	rt := &Runtime{Stdout: &out, Stderr: &errBuf, Env: env, HTTPClient: ts.Client(), Control: &stubControlCaller{handler: svc.HTTPHandler()}}
+	if code := Run(ctx, []string{"agents", "list", "--json"}, rt); code != 0 {
+		t.Fatalf("agents list failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"act_notes"`) {
+		t.Fatalf("expected act_notes in output: %s", out.String())
+	}
+	if logoutCount.Load() != 1 {
+		t.Fatalf("expected ephemeral session to be revoked via /v0/auth/logout, got %d", logoutCount.Load())
+	}
+
+	// 2. Red-Team: linger ask with --file but NO --vault MUST fail closed
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(ctx, []string{"ask", "notes", "read secret", "--file", "/etc/passwd"}, rt); code == 0 {
+		t.Fatal("expected --file without --vault to fail closed")
+	}
+
+	// 3. Red-Team: linger ask with traversal --file MUST fail closed
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(ctx, []string{"ask", "notes", "read secret", "--vault", mounted.VaultID, "--file", "../../etc/passwd"}, rt); code == 0 {
+		t.Fatal("expected traversal --file to fail closed")
+	}
+
+	// 4. Valid linger ask with verified --vault & --file
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(ctx, []string{"ask", "notes", "Summarize plan", "--vault", "MyVault", "--file", "Notes/Plan.md", "--json"}, rt); code != 0 {
+		t.Fatalf("ask failed (%d): %s %s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"Answer citing Arch.md"`) {
+		t.Fatalf("expected agent reply in output: %s", out.String())
+	}
+	if !strings.Contains(postedMessage, "path=Notes/Plan.md") || !strings.Contains(postedMessage, mounted.VaultID) {
+		t.Fatalf("expected verified vault reference in posted message, got: %q", postedMessage)
+	}
+	if logoutCount.Load() != 2 {
+		t.Fatalf("expected second ephemeral session to be revoked via /v0/auth/logout, got %d", logoutCount.Load())
+	}
+}
+
+// P1-9 regression: hasControlEndpoint must detect Unix long-path sockets resolved via ctrl.SocketPath.
+func TestHasControlEndpointDetectsLongPathUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix long-path socket placement test")
+	}
+	longDir := filepath.Join(t.TempDir(), strings.Repeat("deep-state-directory-", 6), "computer", "state")
+	if err := os.MkdirAll(longDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath, err := ctrl.SocketPath(longDir)
+	if err != nil {
+		t.Fatalf("ctrl.SocketPath: %v", err)
+	}
+	if filepath.Dir(sockPath) == longDir {
+		t.Fatalf("expected >100-byte state dir to resolve into /tmp/sx-c-..., got %q", sockPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(sockPath)
+		_ = os.Remove(filepath.Dir(sockPath))
+	})
+
+	if !hasControlEndpoint(longDir) {
+		t.Fatalf("expected hasControlEndpoint(%q) to detect long-path socket at %q", longDir, sockPath)
+	}
+}

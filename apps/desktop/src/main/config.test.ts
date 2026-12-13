@@ -61,6 +61,8 @@ describe("ConfigStore", () => {
       autoDownloadUpdates: true,
       autoInstallUpdatesWhenIdle: true,
       imessage: { enabled: false, handles: [], automationAsked: false },
+      airgap: { enabled: false },
+      coreModules: { disabledIds: [] },
     });
     expect(fs.existsSync(file)).toBe(false);
 
@@ -112,6 +114,8 @@ describe("ConfigStore", () => {
         autoDownloadUpdates: true,
         autoInstallUpdatesWhenIdle: true,
         imessage: { enabled: false, handles: [], automationAsked: false },
+        airgap: { enabled: false },
+        coreModules: { disabledIds: [] },
       });
       expect(fs.readFileSync(file, "utf8")).toBe(damaged);
     },
@@ -391,6 +395,36 @@ describe("ConfigStore iMessage settings", () => {
     const config = new ConfigStore(file).get();
     expect(config.computerId).toBe("c1");
     expect(config.imessage.enabled).toBe(false);
+  });
+
+  it("drops malformed World Radio shortcut fields via .catch(undefined) without losing other shortcuts", () => {
+    const file = path.join(tempDirectory(), "config.json");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        computerId: "c1",
+        shortcuts: {
+          quickNoteEnabled: true,
+          quickNoteAccelerator: "CommandOrControl+Alt+Shift+N",
+          worldRadioNextEnabled: "not-a-bool",
+          worldRadioNextAccelerator: "",
+          worldRadioToggleEnabled: 123,
+          worldRadioToggleAccelerator: "CommandOrControl+Alt+Shift+P",
+        },
+      }),
+    );
+    const store = new ConfigStore(file);
+    expect(store.unreadable()).toBeUndefined();
+    expect(store.get().computerId).toBe("c1");
+    expect(store.get().shortcuts).toEqual({
+      quickNoteEnabled: true,
+      quickNoteAccelerator: "CommandOrControl+Alt+Shift+N",
+      quickPanelEnabled: true,
+      worldRadioNextEnabled: undefined,
+      worldRadioNextAccelerator: undefined,
+      worldRadioToggleEnabled: undefined,
+      worldRadioToggleAccelerator: "CommandOrControl+Alt+Shift+P",
+    });
   });
 });
 

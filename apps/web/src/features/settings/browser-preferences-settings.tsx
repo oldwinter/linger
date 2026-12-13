@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { subscribeHelperSidebarPreferences } from "@/features/helpers/profile";
 import { subscribeRecentDocuments } from "@/features/library/recent-documents";
 import { subscribeMeetingPlaybackSpeed } from "@/features/memory/meeting-playback-speed";
 import { subscribeMeetingResume } from "@/features/memory/meeting-resume";
@@ -32,6 +33,7 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     m.prefPrimaryNavigation,
   "features/rooms/sidebar-organization/sidebar-organization-storage.ts":
     m.prefRoomSidebarOrganization,
+  "features/helpers/profile.ts": m.prefHelperSidebar,
   "features/rooms/desktop-notification-pause.ts":
     m.prefDesktopNotificationPause,
   "features/search/global-search-recent.ts": m.prefRecentSearches,
@@ -66,6 +68,7 @@ export function BrowserPreferencesSettings() {
       subscribeRoomUnreadFilter(refresh),
       subscribePrimaryNavPreferences(refresh),
       subscribeRoomSidebarOrganization(refresh),
+      subscribeHelperSidebarPreferences(refresh),
       subscribeDesktopNotificationPause(refresh),
       subscribeGlobalSearchHistory(refresh),
       subscribeRecentDocuments(refresh),

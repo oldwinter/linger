@@ -42,8 +42,17 @@ import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
+import { AirgapProvider } from "@/features/airgap/airgap-context";
+import {
+  CoreModulesProvider,
+  useCoreModuleEnabled,
+} from "@/features/core-modules/core-modules-context";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
+
+const LazyAirgapCapsule = lazy(
+  () => import("@/features/airgap/airgap-capsule"),
+);
 import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
@@ -104,6 +113,11 @@ import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
 import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
 import { roomSurfaceMessages } from "./room-surface.messages";
+
+const DeepLinkShellBridge = lazy(async () => ({
+  default: (await import("@/features/local-vaults/deep-link-bridge"))
+    .DeepLinkShellBridge,
+}));
 import {
   AuthenticatedRouteLoading,
   RoomNavigationLoading,
@@ -123,6 +137,10 @@ import {
   teamHubIdentityQueryOptions,
   tenantRoomsQueryOptions,
 } from "./room-queries";
+import {
+  RoomShellHelpersHost,
+  useRoomShellHelpers,
+} from "@/features/helpers/room-shell-helpers-host";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
 const VoiceModeMiniWindow = lazy(
@@ -280,7 +298,12 @@ function RoomShellReady({
   const resolveRoomReturnPath = useCallback(() => {
     const items = roomsQuery.data?.items ?? EMPTY_ROOMS;
     const nonArchivedRoomIds = items
-      .filter((room) => !room.archived_at && room.kind !== "thread")
+      .filter(
+        (room) =>
+          !room.archived_at &&
+          !room.direct_peer_archived &&
+          room.kind !== "thread",
+      )
       .map((room) => room.id);
     const inMemoryRoomId =
       lastRoomRef.current?.tenantId === tenantId
@@ -414,73 +437,79 @@ function RoomShellReady({
 
   const rooms = roomsQuery.data;
   return (
-    <VoiceControlProvider
-      key={`${identity.account.id}:${tenantId}`}
-      tenantId={tenantId}
-    >
-      <TeamHubEventSync />
-      {/* Voice Mode lives above the Room routes so it survives navigation. */}
-      <VoiceModeSessionProvider key={`${identity.account.id}:${tenantId}`}>
-        {gateBlocking ? (
-          <Suspense fallback={null}>
-            <LocalComputerGate
-              accountId={identity.account.id}
-              onBrowseReadOnly={() => setBypassAccountId(identity.account.id)}
-              onSignOut={logout.mutate}
-              signingOut={logout.isPending}
+    <AirgapProvider>
+      <CoreModulesProvider accountId={identity.account.id}>
+        <VoiceControlProvider
+          key={`${identity.account.id}:${tenantId}`}
+          tenantId={tenantId}
+        >
+          <TeamHubEventSync />
+          {/* Voice Mode lives above the Room routes so it survives navigation. */}
+          <VoiceModeSessionProvider key={`${identity.account.id}:${tenantId}`}>
+            {gateBlocking ? (
+              <Suspense fallback={null}>
+                <LocalComputerGate
+                  accountId={identity.account.id}
+                  onBrowseReadOnly={() =>
+                    setBypassAccountId(identity.account.id)
+                  }
+                  onSignOut={logout.mutate}
+                  signingOut={logout.isPending}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            <RoomShellContent
+              key={identity.account.id}
+              actionCenterOpen={actionCenterState.open}
+              actionCenterTabRequest={actionCenterTabRequest}
+              inert={gateBlocking}
+              logout={logout}
+              needsYouCount={needsYouInboxCount(needsYouInbox.data)}
+              onActionCenterOpenChange={setActionCenterOpen}
+              onOpenActionCenter={openActionCenter}
+              onConnectComputer={
+                readOnlyBypass ? () => setBypassAccountId(null) : undefined
+              }
+              rooms={
+                navigationPending ? EMPTY_ROOMS : (rooms?.items ?? EMPTY_ROOMS)
+              }
+              navigationStatus={
+                navigationPending ? (
+                  <>
+                    <span className="sr-only" role="status">
+                      {t(navigationMessages.loadingRooms)}
+                    </span>
+                    <RoomNavigationLoading />
+                  </>
+                ) : roomsQuery.isError ? (
+                  <div role="alert">
+                    {t(navigationMessages.roomsUnavailable)}{" "}
+                    <Button onClick={() => void roomsQuery.refetch()}>
+                      {t(navigationMessages.retryRooms)}
+                    </Button>
+                  </div>
+                ) : undefined
+              }
+              anotherMeActorId={anotherMe?.agent_actor_id}
+              anotherMeRoomId={anotherMe?.room_id}
               tenantId={tenantId}
             />
-          </Suspense>
-        ) : null}
-        <RoomShellContent
-          key={identity.account.id}
-          actionCenterOpen={actionCenterState.open}
-          actionCenterTabRequest={actionCenterTabRequest}
-          inert={gateBlocking}
-          logout={logout}
-          needsYouCount={needsYouInboxCount(needsYouInbox.data)}
-          onActionCenterOpenChange={setActionCenterOpen}
-          onOpenActionCenter={openActionCenter}
-          onConnectComputer={
-            readOnlyBypass ? () => setBypassAccountId(null) : undefined
-          }
-          rooms={
-            navigationPending ? EMPTY_ROOMS : (rooms?.items ?? EMPTY_ROOMS)
-          }
-          navigationStatus={
-            navigationPending ? (
-              <>
-                <span className="sr-only" role="status">
-                  {t(navigationMessages.loadingRooms)}
-                </span>
-                <RoomNavigationLoading />
-              </>
-            ) : roomsQuery.isError ? (
-              <div role="alert">
-                {t(navigationMessages.roomsUnavailable)}{" "}
-                <Button onClick={() => void roomsQuery.refetch()}>
-                  {t(navigationMessages.retryRooms)}
-                </Button>
-              </div>
-            ) : undefined
-          }
-          anotherMeActorId={anotherMe?.agent_actor_id}
-          anotherMeRoomId={anotherMe?.room_id}
-          tenantId={tenantId}
-        />
-        {arrived.arrival && anotherMeRoomId ? (
-          <Suspense fallback={null}>
-            <AnotherMeArrivedBanner
-              arrival={arrived.arrival}
-              onDismiss={arrived.dismiss}
-              onOpen={() =>
-                openRoom(anotherMeRoomId, arrived.arrival?.messageId)
-              }
-            />
-          </Suspense>
-        ) : null}
-      </VoiceModeSessionProvider>
-    </VoiceControlProvider>
+            {arrived.arrival && anotherMeRoomId ? (
+              <Suspense fallback={null}>
+                <AnotherMeArrivedBanner
+                  arrival={arrived.arrival}
+                  onDismiss={arrived.dismiss}
+                  onOpen={() =>
+                    openRoom(anotherMeRoomId, arrived.arrival?.messageId)
+                  }
+                />
+              </Suspense>
+            ) : null}
+          </VoiceModeSessionProvider>
+        </VoiceControlProvider>
+      </CoreModulesProvider>
+    </AirgapProvider>
   );
 }
 
@@ -489,7 +518,9 @@ function VoiceModeWindowHost(props: {
   anotherMeActorId?: string;
   currentActorId?: string;
 }) {
-  if (!useOptionalVoiceModeSession()?.session) return null;
+  const voiceEnabled = useCoreModuleEnabled("voice-transcription");
+  const session = useOptionalVoiceModeSession()?.session;
+  if (!voiceEnabled || !session) return null;
   return (
     <Suspense fallback={null}>
       <VoiceModeMiniWindow {...props} />
@@ -623,6 +654,8 @@ function RoomShellContent({
   const [webTopBarHost, setWebTopBarHost] = useState<HTMLElement | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
+  const shellHelpers = useRoomShellHelpers({ rooms, tenantId });
+  const { openCreateHelper } = shellHelpers;
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<"search" | "jump">("search");
   // What a spoken search asked for; the shortcut opens an empty search.
@@ -768,6 +801,15 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/about`);
           return;
         }
+        if (path === "/helpers/new") {
+          if (inert) return;
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setAccountMenuOpen(false);
+          setMobileNavigationOpen(false);
+          openCreateHelper();
+          return;
+        }
         if (path === "/evolution") {
           void navigate(`/t/${encodeURIComponent(tenantId)}/evolution`);
           return;
@@ -778,10 +820,28 @@ function RoomShellContent({
           );
           return;
         }
+        if (
+          path === "/settings/models/checkup" ||
+          path.startsWith("/settings/models/checkup?")
+        ) {
+          const query = new URLSearchParams(path.split("?")[1] ?? "");
+          query.set("checkup", "open");
+          void navigate(
+            `/t/${encodeURIComponent(tenantId)}/settings/models?${query.toString()}`,
+          );
+          return;
+        }
         if (path === "/library/pinned-cards") {
           void navigate(
             `/t/${encodeURIComponent(tenantId)}/library/pinned-cards`,
           );
+          return;
+        }
+        if (path === "/__world-radio") {
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setMobileNavigationOpen(false);
+          void navigate(`/t/${encodeURIComponent(tenantId)}/radio`);
           return;
         }
         if (path === "/__terminals") {
@@ -834,6 +894,7 @@ function RoomShellContent({
       inert,
       navigate,
       onOpenActionCenter,
+      openCreateHelper,
       queryClient,
       tenantId,
     ],
@@ -863,10 +924,21 @@ function RoomShellContent({
       setMobileNavigationOpen(false);
       setCreateRoomOpen(true);
     };
+    const handleNewHelperCommand = () => {
+      if (inert) return;
+      requestPocketNoteClose();
+      closeGlobalSearch();
+      setAccountMenuOpen(false);
+      setMobileNavigationOpen(false);
+      openCreateHelper();
+    };
     window.addEventListener("linger:new-room", handleNewRoomCommand);
-    return () =>
+    window.addEventListener("linger:new-helper", handleNewHelperCommand);
+    return () => {
       window.removeEventListener("linger:new-room", handleNewRoomCommand);
-  }, [closeGlobalSearch, inert]);
+      window.removeEventListener("linger:new-helper", handleNewHelperCommand);
+    };
+  }, [closeGlobalSearch, inert, openCreateHelper]);
   useEffect(() => {
     if (inert) return;
     function onAltRoomSwitch(event: KeyboardEvent) {
@@ -1078,22 +1150,30 @@ function RoomShellContent({
                 {roomOpen ? null : (
                   <div className="flex h-(--app-header-height) shrink-0 items-center gap-3 bg-app-sidebar px-3 md:hidden">
                     <MobileNavigationButton />
-                    <span className="truncate text-sm font-medium">
+                    <span className="min-w-0 flex-1 truncate text-sm font-medium">
                       {t(navigationMessages.space, {
                         name: spaceOwnerNameFor(identity, tenantId),
                       })}
                     </span>
+                    <Suspense fallback={null}>
+                      <LazyAirgapCapsule compact tenantId={tenantId} />
+                    </Suspense>
                   </div>
                 )}
                 {/* Pages without their own header row put their title in this bar
                   on the desktop window frame; Room and Library hide it. Keep it
                   pinned above shell banners so top window dragging never shifts down. */}
                 {desktopShell ? (
-                  <div className="desktop-frame-bar">
+                  <div className="desktop-frame-bar flex items-center justify-between gap-2">
                     <div
                       className="flex min-w-0 flex-1"
                       ref={setFrameTitleSlot}
                     />
+                    <div className="mr-2" data-desktop-no-drag>
+                      <Suspense fallback={null}>
+                        <LazyAirgapCapsule tenantId={tenantId} />
+                      </Suspense>
+                    </div>
                   </div>
                 ) : null}
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1199,6 +1279,11 @@ function RoomShellContent({
                 />
               </Suspense>
             ) : null}
+            <RoomShellHelpersHost
+              accountId={safeIdentity.account.id}
+              controller={shellHelpers}
+              tenantId={tenantId}
+            />
             {searchOpen ? (
               <Suspense fallback={null}>
                 <GlobalSearchDialog
@@ -1229,11 +1314,15 @@ function RoomShellContent({
           onOpenActionCenter(needsYouCount ? "needs-you" : undefined),
         openSettings: () => void navigate(`/t/${tenantId}/settings/general`),
         createRoom: () => setCreateRoomOpen(true),
+        createHelper: shellHelpers.openCreateHelper,
+        openArchivedHelpers: shellHelpers.openArchivedHelpers,
+        archivedHelpersCount: shellHelpers.archivedHelpersCount,
         busy:
           inert ||
           actionCenterOpen ||
           needsYouCount > 0 ||
           createRoomOpen ||
+          shellHelpers.busy ||
           searchOpen ||
           accountMenuOpen ||
           rightPanelOpen,
@@ -1254,6 +1343,9 @@ function RoomShellContent({
           tenantId={tenantId}
         >
           {shell}
+          <Suspense fallback={null}>
+            <DeepLinkShellBridge tenantId={tenantId} />
+          </Suspense>
         </OnboardingLxProvider>
       </ExperimentalFeaturesProvider>
     </InterfaceContext>

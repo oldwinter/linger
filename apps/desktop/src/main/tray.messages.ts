@@ -70,6 +70,33 @@ export const trayMessages = defineMessages("tray", {
     other: "{count} outbound requests awaiting approval",
   },
   privacyNetworkSublabelActive: "Off-device traffic observed recently",
+  localModelCheckup: "Local Model Checkup",
+  localModelCheckupAdvisory: {
+    one: "Local Model Checkup · {count} Suggestion",
+    other: "Local Model Checkup · {count} Suggestions",
+  },
+  localModelCheckupCritical: "Local Model Checkup · Action Needed",
+  localModelCheckupRegressed: "Local Model Checkup · Rollback Ready",
+  localModelCheckupSublabelAdvisory: {
+    one: "{count} tuning suggestion ready",
+    other: "{count} tuning suggestions ready",
+  },
+  localModelCheckupSublabelCritical: "Local inference bottleneck detected",
+  localModelCheckupSublabelRegressed:
+    "Recent tuning regressed · One-click rollback",
+  airgapMode: "Air-Gapped Mode",
+  airgapSublabelActive: "Hard-locked to local loopback",
+  airgapSublabelBlocked: {
+    one: "Hard-locked · {count} outbound attempt blocked",
+    other: "Hard-locked · {count} outbound attempts blocked",
+  },
+  airgapDisableConfirmTitle: "Disable Air-Gapped Mode?",
+  airgapDisableConfirmMessage:
+    "An external link requested turning off Air-Gapped Mode.",
+  airgapDisableConfirmDetail:
+    "Turning off Air-Gapped Mode allows LingerX to resume outbound network connections (cloud models, updates, web search, and external connectors).",
+  airgapDisableConfirmKeep: "Keep Air-Gapped",
+  airgapDisableConfirmAllow: "Disable Air-Gapped Mode",
   terminalsMenu: "Terminal Workspace",
   terminalsMenuWithCount: "Terminal Workspace ({count})",
   openTerminalWorkspace: "Open Terminal Workspace…",
@@ -165,4 +192,11 @@ export const trayMessages = defineMessages("tray", {
     one: "Local task ({count} active)",
     other: "Local tasks ({count} active)",
   },
+  worldRadioMenu: "World Radio",
+  worldRadioNowPlaying: "Now Playing · {station}",
+  worldRadioLocalAmbient: "Local Ambient",
+  worldRadioPlay: "Play",
+  worldRadioPause: "Pause",
+  worldRadioRoamNext: "Roam Next Station",
+  worldRadioOpenStage: "Open Break Stage",
 });

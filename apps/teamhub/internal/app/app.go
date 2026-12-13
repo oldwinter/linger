@@ -49,6 +49,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localmedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
@@ -83,6 +84,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const presentationSequenceBatchSize = 100
@@ -157,8 +159,9 @@ type App struct {
 	// Soniox alone and the local speech routes answer unavailable.
 	voiceLocalSpeech bool
 	// webSearch runs the Agents' web searches with the saved keys.
-	webSearch *websearch.Service
-	activity  localActivity
+	webSearch      *websearch.Service
+	activity       localActivity
+	runtimeModules localRuntimeModules
 	// urlPreview reads sites' framing rules for the Web link preview panel.
 	urlPreview *urlpreview.Prober
 	// reconcileVoiceWorkers wakes the Node Services voice workers after a key
@@ -226,6 +229,7 @@ type App struct {
 	pairedPhones                   *pairedphone.Service
 	benchmarkHandler               *benchmark.Handler
 	localAiLab                     *localailab.Service
+	localHealthOrchestrator        *localhealth.Orchestrator
 	localMedia                     *localmedia.Service
 	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
 	mobileGateway                  *mobilegateway.Gateway
@@ -402,9 +406,24 @@ func New(ctx context.Context, cfg config.Config, deps Deps) (*App, error) {
 		return nil, err
 	}
 	a := newApp(cfg, deps, pool, signingKey, core)
+	if cfg.AirgapHome != "" {
+		airgap.InitFromEnvOrFile(cfg.AirgapHome)
+	}
+	if cfg.AirgapMode && !airgap.Enabled() {
+		_, _ = airgap.SetEnabled(true, "env", false)
+	}
+	airgap.InstallDefaultTransportGuard(&a.activity.ledger, "sync", "unknown")
 	if err := a.registerFeatures(ctx, cfg, deps, core); err != nil {
 		a.closeBuilt()
 		return nil, err
+	}
+	a.reminders.SetPaused(func() bool {
+		return a.runtimeModules.isDisabled("routines-proactive")
+	})
+	if a.lookAround != nil {
+		a.lookAround.SetPaused(func() bool {
+			return a.runtimeModules.isDisabled("routines-proactive")
+		})
 	}
 	a.retention = retention.NewSweeper(pool, a.retentionRules())
 	a.handler = compressResponses(a.routes())
@@ -643,7 +662,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerMCPServers(cfg); err != nil {
 		return err
 	}
-	a.urlPreview = urlpreview.New()
+	a.urlPreview = urlpreview.NewWithLedger(&a.activity.ledger)
 	a.reminders = reminder.New(a.pool)
 	if deps.ReminderPrecheckRunner != nil {
 		a.reminders.SetPrecheckRunner(deps.ReminderPrecheckRunner)

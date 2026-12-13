@@ -77,8 +77,19 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	authSvc := auth.NewService(db, cfg)
 	entSvc := entitlement.NewService(db, cfg, keyRing)
 	billSvc := billing.NewService(db, cfg)
+	billSvc.SetEntitlementIssuer(func(issueCtx context.Context, userID string) (string, error) {
+		issued, err := entSvc.IssueForUser(issueCtx, userID)
+		if err != nil {
+			return "", err
+		}
+		return issued.Token, nil
+	})
 	syncSvc := syncstore.NewService(db, blobs, cfg)
-	gardenSvc := gardenhost.NewService(db, blobs, cfg, nil)
+	var txtResolver gardenhost.TXTResolver
+	if cfg.DNSResolverAddr != "" {
+		txtResolver = gardenhost.NewUDPResolver(cfg.DNSResolverAddr)
+	}
+	gardenSvc := gardenhost.NewService(db, blobs, cfg, txtResolver)
 
 	relaySvc, err := relay.New(relay.Options{
 		Identity:           relayID,

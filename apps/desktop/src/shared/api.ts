@@ -2,16 +2,26 @@
 // The SPA detects the desktop shell with `typeof window.lingerDesktop`.
 
 import type {
+  DesktopAirgapApi,
+  DesktopCoreModulesApi,
+} from "./airgap-core-modules.js";
+export * from "./airgap-core-modules.js";
+import type {
   DesktopDriverActionResult,
   DesktopDriverCapabilities,
   DesktopDriverInstallRequest,
   DesktopDriverInstallState,
 } from "@linger/service-kit/nvidia-driver";
 import type {
+  DesktopDeepLinkApi,
+  DesktopLocalVaultsApi,
+} from "./local-vaults-api.js";
+import type {
   MobileCompanionCommand,
   MobileCompanionState,
 } from "./mobile-companion.js";
 import type { DesktopOptionalPacksApi } from "./optional-packs-api.js";
+export type * from "./local-vaults-api.js";
 export type {
   DesktopOptionalPacksApi,
   InstallAuditComponent,
@@ -67,6 +77,8 @@ export type {
   DesktopPinnedCardsApi,
   PinnedCardSizePreset,
 };
+import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
+export type * from "./world-radio.js";
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 export type DesktopInterfaceMode = "simple" | "expert";
@@ -117,6 +129,10 @@ export interface DesktopSettings {
 
 export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";
 export const DEFAULT_QUICK_PANEL_ACCELERATOR = "CommandOrControl+Alt+Space";
+export const DEFAULT_WORLD_RADIO_NEXT_ACCELERATOR =
+  "CommandOrControl+Alt+Shift+R";
+export const DEFAULT_WORLD_RADIO_TOGGLE_ACCELERATOR =
+  "CommandOrControl+Alt+Shift+P";
 export const DEFAULT_QUICK_ASK_REASONING_EFFORT = "low";
 
 const REASONING_EFFORT_PREFERENCE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/u;
@@ -145,12 +161,16 @@ export interface DesktopGlobalShortcutBindingPatch {
 export interface DesktopQuickNoteShortcutState extends DesktopGlobalShortcutBindingState {
   readonly quickPanel: DesktopGlobalShortcutBindingState;
   readonly quickAskReasoningEffort: string;
+  readonly worldRadioNext?: DesktopGlobalShortcutBindingState;
+  readonly worldRadioToggle?: DesktopGlobalShortcutBindingState;
 }
 
 export interface DesktopQuickNoteShortcutPatch extends DesktopGlobalShortcutBindingPatch {
   readonly quickPanel?: DesktopGlobalShortcutBindingPatch;
   // Pass "default" or null to follow Another Me's primary reasoning effort.
   readonly quickAskReasoningEffort?: string | null;
+  readonly worldRadioNext?: DesktopGlobalShortcutBindingPatch;
+  readonly worldRadioToggle?: DesktopGlobalShortcutBindingPatch;
 }
 
 export interface DesktopPocketNoteUpdateEvent {
@@ -941,6 +961,10 @@ export interface LingerDesktopApi {
   readonly mobileCompanion?: DesktopMobileCompanionApi;
   // Tailscale Hub-and-Spoke multi-device mesh hosting and remote Hub joining.
   readonly tailscaleMesh?: DesktopTailscaleMeshApi;
+  // Pure Local Air-Gapped Mode control and live enforcement status.
+  readonly airgap?: DesktopAirgapApi;
+  // Built-in Core Modules runtime lifecycle control.
+  readonly coreModules?: DesktopCoreModulesApi;
   // The tray's Save Diagnostics…: writes the bundle and shows it in its
   // folder. Older apps lack it, so the page shows no entry for it there.
   readonly diagnostics: {
@@ -1033,6 +1057,12 @@ export interface LingerDesktopApi {
   // LingerX Companion vault keystore (Electron safeStorage), 24-word Recovery
   // Kit export, and local sync preferences. Older desktop builds lack it.
   readonly companion?: DesktopCompanionApi;
+  // Native Obsidian Vault & Markdown folder mounting, instant local search,
+  // verified Obsidian/Finder open, and local `linger` CLI PATH integration.
+  readonly localVaults?: DesktopLocalVaultsApi;
+  // Dual-scheme (`linger://` + `lingerx://`) deep-link intake with cold/warm
+  // buffering and strict anti-injection sanitization.
+  readonly deepLink?: DesktopDeepLinkApi;
   // macOS only.
   readonly imessage?: {
     // Checks again before answering.
@@ -1043,6 +1073,7 @@ export interface LingerDesktopApi {
   };
   // LingerX onboarding-lx
   readonly onboardingLx?: DesktopOnboardingLxApi;
+  readonly worldRadio?: WorldRadioDesktopApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1444,4 +1475,24 @@ export const IPC = {
   companionSaveRecoveryKit: "companion.save-recovery-kit",
   companionGetSettings: "companion.get-settings",
   companionUpdateSettings: "companion.update-settings",
+  ...WORLD_RADIO_IPC,
+  airgapState: "desktop.airgap.state",
+  airgapSet: "desktop.airgap.set",
+  airgapStateEvent: "desktop.airgap.state.event",
+  coreModulesState: "desktop.core-modules.state",
+  coreModulesSet: "desktop.core-modules.set",
+  coreModulesReset: "desktop.core-modules.reset",
+  coreModulesStateEvent: "desktop.core-modules.state.event",
+  localVaultsList: "local-vaults.list",
+  localVaultsPickAndMount: "local-vaults.pick-and-mount",
+  localVaultsUnmount: "local-vaults.unmount",
+  localVaultsUpdateAccess: "local-vaults.update-access",
+  localVaultsReindex: "local-vaults.reindex",
+  localVaultsSearch: "local-vaults.search",
+  localVaultsOpenInObsidian: "local-vaults.open-in-obsidian",
+  localVaultsRevealFile: "local-vaults.reveal-file",
+  localVaultsCliStatus: "local-vaults.cli-status",
+  localVaultsCliInstall: "local-vaults.cli-install",
+  deepLinkConsumePending: "deep-link.consume-pending",
+  deepLinkEvent: "deep-link.event",
 } as const;

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 
+import { DEFAULT_WORLD_RADIO_STATE } from "../shared/world-radio.js";
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { translator } from "../i18n/language.js";
-import type { LiveTrayActivitySnapshot } from "./pocket-handoff.js";
+import {
+  summarizeLocalModelCheckup,
+  type LiveTrayActivitySnapshot,
+} from "./pocket-handoff.js";
 import {
   trayMenu,
   trayTitle,
@@ -211,6 +215,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "New Note",
       "Dynamic Island HUD",
       "Privacy & Network",
+      "Air-Gapped Mode",
       "Terminal Workspace",
       "Pair Phone…",
       "Devices & Tools",
@@ -967,9 +972,252 @@ describe("the tray in Chinese", () => {
     });
   });
 
-  it("shows deferred background engine status and drain/cancel/force actions across phases", () => {
-    const zh = translator("zh-CN");
+  it("renders Group 3 local model checkup dynamically without ever polluting trayTitle dual counts", () => {
+    const online = {
+      tone: "online" as const,
+      label: "Online · Idle",
+      running: 0,
+    };
 
+    // 1. Healthy / collecting / none -> item is completely absent from Group 3.
+    for (const severity of ["none", "collecting", "healthy"] as const) {
+      const items = menu({
+        status: online,
+        preventSleep: false,
+        enrolled: true,
+        activity: baseActivity({
+          localModelCheckup: {
+            severity,
+            actionableCount: 0,
+            regressedCount: 0,
+          },
+        }),
+      });
+      expect(
+        items.find(
+          (i) => i.kind === "action" && i.action === "open-local-model-checkup",
+        ),
+      ).toBeUndefined();
+    }
+
+    // 2. Advisory -> appears in Group 3 with NO macOS alert badge; trayTitle stays empty.
+    const advisoryActivity = baseActivity({
+      needsYouCount: 0,
+      runningCount: 0,
+      localModelCheckup: {
+        severity: "advisory",
+        actionableCount: 2,
+        regressedCount: 0,
+        computerId: "cmp-mac-1",
+      },
+    });
+    expect(trayTitle({ status: online, activity: advisoryActivity })).toBe("");
+    const macAdvisory = menu({
+      status: online,
+      preventSleep: false,
+      enrolled: true,
+      activity: advisoryActivity,
+    });
+    const advisoryItem = macAdvisory.find(
+      (i) => i.kind === "action" && i.action === "open-local-model-checkup",
+    );
+    expect(advisoryItem).toEqual({
+      kind: "action",
+      action: "open-local-model-checkup",
+      icon: "local-model-checkup",
+      label: "Local Model Checkup",
+      sublabel: "2 tuning suggestions ready",
+      computerId: "cmp-mac-1",
+    });
+    expect(
+      advisoryItem && "badge" in advisoryItem ? advisoryItem.badge : undefined,
+    ).toBeUndefined();
+
+    // 3. Critical & Regressed -> carry macOS alerts badge locally, still ZERO impact on trayTitle!
+    const criticalActivity = baseActivity({
+      needsYouCount: 1,
+      runningCount: 3,
+      localModelCheckup: {
+        severity: "critical",
+        actionableCount: 2,
+        regressedCount: 0,
+        computerId: "cmp-mac-1",
+      },
+    });
+    expect(trayTitle({ status: online, activity: criticalActivity })).toBe(
+      "1 · 3",
+    );
+    const macCritical = menu({
+      status: online,
+      preventSleep: false,
+      enrolled: true,
+      activity: criticalActivity,
+    });
+    expect(
+      macCritical.find(
+        (i) => i.kind === "action" && i.action === "open-local-model-checkup",
+      ),
+    ).toMatchObject({
+      icon: "local-model-checkup-alert",
+      badge: { type: "alerts", count: 2 },
+      sublabel: "Local inference bottleneck detected",
+    });
+
+    const regressedActivity = baseActivity({
+      needsYouCount: 0,
+      runningCount: 2,
+      localModelCheckup: {
+        severity: "regressed",
+        actionableCount: 1,
+        regressedCount: 1,
+        computerId: "cmp-mac-2",
+      },
+    });
+    expect(trayTitle({ status: online, activity: regressedActivity })).toBe(
+      "2",
+    );
+    const macRegressed = menu({
+      status: online,
+      preventSleep: false,
+      enrolled: true,
+      activity: regressedActivity,
+    });
+    expect(
+      macRegressed.find(
+        (i) => i.kind === "action" && i.action === "open-local-model-checkup",
+      ),
+    ).toMatchObject({
+      icon: "local-model-checkup-alert",
+      badge: { type: "alerts", count: 1 },
+      sublabel: "Recent tuning regressed · One-click rollback",
+      computerId: "cmp-mac-2",
+    });
+
+    // Non-macOS omits badges and folds status into label.
+    const winAdvisory = trayMenu(
+      {
+        status: online,
+        preventSleep: false,
+        enrolled: true,
+        platform: "win32",
+        activity: advisoryActivity,
+      },
+      en,
+    );
+    expect(
+      winAdvisory.find(
+        (i) => i.kind === "action" && i.action === "open-local-model-checkup",
+      ),
+    ).toMatchObject({
+      label: "Local Model Checkup · 2 Suggestions",
+    });
+
+    // zh-CN translation check.
+    const zhRegressed = trayMenu(
+      {
+        status: online,
+        preventSleep: false,
+        enrolled: true,
+        platform: "darwin",
+        activity: regressedActivity,
+      },
+      zh,
+    );
+    expect(
+      zhRegressed.find(
+        (i) => i.kind === "action" && i.action === "open-local-model-checkup",
+      ),
+    ).toMatchObject({
+      label: zhCN.tray.localModelCheckup,
+      sublabel: zhCN.tray.localModelCheckupSublabelRegressed,
+    });
+  });
+
+  it("summarizes tenant local-health payloads safely with snooze respect and legacy degradation", () => {
+    const now = 1_765_500_000_000;
+    expect(summarizeLocalModelCheckup(undefined, now)).toBeUndefined();
+    expect(summarizeLocalModelCheckup({}, now)).toBeUndefined();
+    expect(
+      summarizeLocalModelCheckup(
+        {
+          highest_severity: "healthy",
+          actionable_count: 0,
+          regressed_count: 0,
+          computers: [],
+        },
+        now,
+      ),
+    ).toBeUndefined();
+
+    // Snoozed advisory suppresses tray entry.
+    expect(
+      summarizeLocalModelCheckup(
+        {
+          highest_severity: "advisory",
+          actionable_count: 2,
+          regressed_count: 0,
+          computers: [
+            {
+              actionable_finding_count: 2,
+              computer_id: "cmp-1",
+              computer_name: "Mac",
+              engine_kind: "llamacpp",
+              health_score: 75,
+              min_sample_turns: 20,
+              online: true,
+              rollback_recommended: false,
+              sample_turns: 40,
+              snoozed_until_ms: now + 86_400_000,
+              status: "advisory",
+              supported: true,
+              updated_at_ms: now,
+              viewer_is_owner: true,
+              writable: true,
+            },
+          ],
+        },
+        now,
+      ),
+    ).toBeUndefined();
+
+    // Critical breaks through snooze and selects computerId.
+    expect(
+      summarizeLocalModelCheckup(
+        {
+          highest_severity: "critical",
+          actionable_count: 1,
+          regressed_count: 0,
+          computers: [
+            {
+              actionable_finding_count: 1,
+              computer_id: "cmp-crit",
+              computer_name: "Mac Studio",
+              engine_kind: "llamacpp",
+              health_score: 52,
+              min_sample_turns: 20,
+              online: true,
+              rollback_recommended: false,
+              sample_turns: 80,
+              snoozed_until_ms: now + 86_400_000,
+              status: "critical",
+              supported: true,
+              updated_at_ms: now,
+              viewer_is_owner: true,
+              writable: true,
+            },
+          ],
+        },
+        now,
+      ),
+    ).toEqual({
+      actionableCount: 1,
+      computerId: "cmp-crit",
+      regressedCount: 0,
+      severity: "critical",
+    });
+  });
+
+  it("shows deferred background engine status and drain/cancel/force actions across phases", () => {
     const pendingItems = menu({
       status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
       preventSleep: false,
@@ -1072,6 +1320,113 @@ describe("the tray in Chinese", () => {
       kind: "action",
       action: "drain-background-engine",
       label: zhCN.tray.deferredEngineDrainAction,
+    });
+  });
+
+  it("adds a restrained World Radio submenu inside Devices & Tools ONLY when labEnabled is true and never clutters Group 1", () => {
+    const onlineStatus = {
+      tone: "online" as const,
+      label: "Online · Idle",
+      running: 0,
+    };
+
+    // Disabled / omitted: no World Radio submenu anywhere.
+    const offItems = menu({
+      status: onlineStatus,
+      preventSleep: false,
+      enrolled: true,
+      worldRadio: { ...DEFAULT_WORLD_RADIO_STATE, labEnabled: false },
+    });
+    const offDevices = findSubmenu(offItems, "Devices & Tools")!;
+    expect(findSubmenu(offDevices.items, "World Radio")).toBeUndefined();
+    expect(
+      flattenItems(offItems).some(
+        (item) => item.kind === "submenu" && item.label === "World Radio",
+      ),
+    ).toBe(false);
+
+    // Enabled & playing: submenu inside Devices & Tools only (Group 1 stays clean).
+    const onItems = menu({
+      status: onlineStatus,
+      preventSleep: false,
+      enrolled: true,
+      worldRadio: {
+        ...DEFAULT_WORLD_RADIO_STATE,
+        labEnabled: true,
+        playing: true,
+        stationId: "jp-jwave",
+        stationName: "J-Wave 81.3",
+        city: "Tokyo",
+        countryCode: "JP",
+        localTime: "03:14",
+        icyTitle: "Late Night Tokyo",
+      },
+      worldRadioToggleAccelerator: "CommandOrControl+Alt+Shift+P",
+      worldRadioNextAccelerator: "CommandOrControl+Alt+Shift+R",
+    });
+    // Group 1 (before first separator) never contains World Radio.
+    const firstSepIdx = onItems.findIndex((item) => item.kind === "separator");
+    const group1 = onItems.slice(0, firstSepIdx);
+    expect(
+      flattenItems(group1).some(
+        (item) =>
+          ("label" in item && item.label.includes("World Radio")) ||
+          ("action" in item && item.action.startsWith("world-radio-")),
+      ),
+    ).toBe(false);
+
+    const onDevices = findSubmenu(onItems, "Devices & Tools")!;
+    const radioSubmenu = findSubmenu(onDevices.items, "World Radio");
+    expect(radioSubmenu).toBeDefined();
+    expect(radioSubmenu?.icon).toBe("world-radio");
+    expect(radioSubmenu?.items).toEqual([
+      {
+        kind: "label",
+        label: "Now Playing · Tokyo · J-Wave 81.3",
+        sublabel: "Late Night Tokyo",
+      },
+      { kind: "separator" },
+      {
+        kind: "action",
+        action: "world-radio-toggle",
+        label: "Pause",
+        accelerator: "CommandOrControl+Alt+Shift+P",
+      },
+      {
+        kind: "action",
+        action: "world-radio-next",
+        label: "Roam Next Station",
+        accelerator: "CommandOrControl+Alt+Shift+R",
+      },
+      { kind: "separator" },
+      {
+        kind: "action",
+        action: "world-radio-open-stage",
+        icon: "world-radio",
+        label: "Open Break Stage",
+      },
+    ]);
+
+    // Paused while labEnabled: hides Now Playing line and offers Play.
+    const pausedItems = menu({
+      status: onlineStatus,
+      preventSleep: false,
+      enrolled: true,
+      worldRadio: {
+        ...DEFAULT_WORLD_RADIO_STATE,
+        labEnabled: true,
+        playing: false,
+      },
+    });
+    const pausedRadio = findSubmenu(
+      findSubmenu(pausedItems, "Devices & Tools")!.items,
+      "World Radio",
+    )!;
+    expect(pausedRadio.items.some((item) => item.kind === "label")).toBe(false);
+    expect(pausedRadio.items).toContainEqual({
+      kind: "action",
+      action: "world-radio-toggle",
+      label: "Play",
     });
   });
 });

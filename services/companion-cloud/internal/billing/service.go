@@ -31,11 +31,12 @@ type WebhookResult struct {
 // Service coordinates pluggable billing providers, redemption codes, and
 // idempotent webhook processing.
 type Service struct {
-	db        *storage.DB
-	cfg       config.Config
-	providers map[string]Provider
-	redeem    *RedeemCodeProvider
-	now       func() time.Time
+	db                *storage.DB
+	cfg               config.Config
+	providers         map[string]Provider
+	redeem            *RedeemCodeProvider
+	entitlementIssuer func(ctx context.Context, userID string) (string, error)
+	now               func() time.Time
 }
 
 // NewService constructs a billing Service pre-registered with all built-in
@@ -73,6 +74,12 @@ func (s *Service) Provider(name string) (Provider, bool) {
 // RedeemProvider exposes the built-in RedeemCodeProvider for CLI batch generation.
 func (s *Service) RedeemProvider() *RedeemCodeProvider {
 	return s.redeem
+}
+
+// SetEntitlementIssuer registers a callback that mints a fresh signed LGRENT1
+// token after successful redemption so clients receive it in one round trip.
+func (s *Service) SetEntitlementIssuer(fn func(ctx context.Context, userID string) (string, error)) {
+	s.entitlementIssuer = fn
 }
 
 // SetClock overrides the wall clock across the billing service and providers.
@@ -347,6 +354,11 @@ func (s *Service) handleRedeem(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusInternalServerError, "REDEEM_FAILED", "redemption failed")
 		}
 		return
+	}
+	if s.entitlementIssuer != nil && res != nil && res.Token == "" {
+		if tok, issueErr := s.entitlementIssuer(r.Context(), p.UserID); issueErr == nil {
+			res.Token = tok
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, res)
 }

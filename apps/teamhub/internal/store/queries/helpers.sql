@@ -433,7 +433,10 @@ SELECT id,
        source_work_item_id,
        created_by_actor_id,
        created_at,
-       updated_at
+       updated_at,
+       local_computer_id,
+       local_vault_id,
+       local_vault_meta
 FROM agent_knowledge_sources
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text
@@ -455,7 +458,10 @@ SELECT id,
        source_work_item_id,
        created_by_actor_id,
        created_at,
-       updated_at
+       updated_at,
+       local_computer_id,
+       local_vault_id,
+       local_vault_meta
 FROM agent_knowledge_sources
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
@@ -464,8 +470,8 @@ WHERE id = sqlc.arg(id)::text
 -- name: CreateAgentKnowledgeSource :one
 INSERT INTO agent_knowledge_sources (
     id, tenant_id, agent_actor_id, source_kind, title, content,
-    document_id, wiki_page_key, provenance_label,
-    source_handoff_id, source_agent_actor_id, source_work_item_id,
+    document_id, wiki_page_key, local_computer_id, local_vault_id, local_vault_meta,
+    provenance_label, source_handoff_id, source_agent_actor_id, source_work_item_id,
     created_by_actor_id
 ) VALUES (
     sqlc.arg(id)::text,
@@ -476,6 +482,9 @@ INSERT INTO agent_knowledge_sources (
     sqlc.arg(content)::text,
     sqlc.narg(document_id)::text,
     sqlc.narg(wiki_page_key)::text,
+    sqlc.narg(local_computer_id)::text,
+    sqlc.narg(local_vault_id)::text,
+    coalesce(sqlc.narg(local_vault_meta)::jsonb, '{}'::jsonb),
     sqlc.arg(provenance_label)::text,
     sqlc.narg(source_handoff_id)::text,
     sqlc.narg(source_agent_actor_id)::text,
@@ -483,6 +492,16 @@ INSERT INTO agent_knowledge_sources (
     sqlc.arg(created_by_actor_id)::text
 )
 RETURNING *;
+
+-- name: GetSponsorLocalComputerForHelperKnowledge :one
+SELECT computer_id,
+       display_name
+FROM local_computers
+WHERE computer_id = sqlc.arg(computer_id)::text
+  AND owner_tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND removed_at IS NULL
+  AND status <> 'removed';
 
 -- name: DeleteAgentKnowledgeSource :execrows
 DELETE FROM agent_knowledge_sources

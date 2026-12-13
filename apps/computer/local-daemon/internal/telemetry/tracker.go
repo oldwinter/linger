@@ -11,9 +11,8 @@ import (
 )
 
 const (
-	ttftRingCapacity        = 64
-	recentRequestsCapacity  = 24
-	defaultKeepAliveSeconds = 300
+	ttftRingCapacity       = 64
+	recentRequestsCapacity = 24
 )
 
 type trackedRequest struct {
@@ -53,6 +52,65 @@ type Tracker struct {
 	totalTokensSession uint64
 	lastModelActivity  map[string]time.Time
 	onRequestCompleted func(CompletedRequestMetric)
+	idleUnloadTTL      func() time.Duration
+}
+
+// SetIdleUnloadTTLProvider injects the live Library idle-unload TTL getter so
+// keep-alive countdowns match real auto-unload behavior instead of a fixed constant.
+func (t *Tracker) SetIdleUnloadTTLProvider(fn func() time.Duration) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.idleUnloadTTL = fn
+	t.mu.Unlock()
+}
+
+// IdleUnloadTTL returns the live idle-unload TTL reported by the provider, or 0.
+func (t *Tracker) IdleUnloadTTL() time.Duration {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	fn := t.idleUnloadTTL
+	t.mu.Unlock()
+	if fn == nil {
+		return 0
+	}
+	d := fn()
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// KeepAliveRemainingSec computes remaining idle seconds before auto-unload for
+// modelID, or nil when idle unload is disabled (TTL == 0) or no activity exists.
+func (t *Tracker) KeepAliveRemainingSec(modelID string) *uint64 {
+	if t == nil {
+		return nil
+	}
+	ttl := t.IdleUnloadTTL()
+	if ttl <= 0 {
+		return nil
+	}
+	ttlSec := uint64(ttl / time.Second)
+	if ttlSec == 0 {
+		return nil
+	}
+	now := t.now()
+	t.mu.Lock()
+	lastAct, ok := t.lastModelActivity[strings.TrimSpace(modelID)]
+	t.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	elapsed := uint64(max(now.Sub(lastAct).Seconds(), 0))
+	rem := uint64(0)
+	if elapsed < ttlSec {
+		rem = ttlSec - elapsed
+	}
+	return &rem
 }
 
 // SetOnRequestCompleted registers an optional callback invoked off-lock when a
@@ -287,13 +345,14 @@ func (t *Tracker) AddSessionTokens(tokens uint64) {
 
 // TrackerSummary summarizes current tracker state without mutating history.
 type TrackerSummary struct {
-	TTFTLiveMs         *float64
-	TTFTP50Ms          *float64
-	TTFTP95Ms          *float64
-	TotalTokensSession uint64
-	ActiveCount        uint64
-	Requests           []wire.SystemTelemetryRequest
-	LastModelActivity  map[string]time.Time
+	TTFTLiveMs            *float64
+	TTFTP50Ms             *float64
+	TTFTP95Ms             *float64
+	TotalTokensSession    uint64
+	ActiveCount           uint64
+	Requests              []wire.SystemTelemetryRequest
+	LastModelActivity     map[string]time.Time
+	KeepAliveRemainingSec map[string]uint64
 }
 
 // Summary returns a point-in-time view of tracked requests and TTFT percentiles.
@@ -394,18 +453,35 @@ func (t *Tracker) Summary() TrackerSummary {
 	}
 
 	activity := make(map[string]time.Time, len(t.lastModelActivity))
+	keepAliveMap := make(map[string]uint64, len(t.lastModelActivity))
+	ttlFn := t.idleUnloadTTL
+	var ttlSec uint64
+	if ttlFn != nil {
+		if d := ttlFn(); d > 0 {
+			ttlSec = uint64(d / time.Second)
+		}
+	}
 	for k, v := range t.lastModelActivity {
 		activity[k] = v
+		if ttlSec > 0 {
+			elapsed := uint64(max(now.Sub(v).Seconds(), 0))
+			rem := uint64(0)
+			if elapsed < ttlSec {
+				rem = ttlSec - elapsed
+			}
+			keepAliveMap[k] = rem
+		}
 	}
 
 	return TrackerSummary{
-		TTFTLiveMs:         liveCopy,
-		TTFTP50Ms:          p50,
-		TTFTP95Ms:          p95,
-		TotalTokensSession: t.totalTokensSession,
-		ActiveCount:        uint64(len(t.inFlight)),
-		Requests:           requests,
-		LastModelActivity:  activity,
+		TTFTLiveMs:            liveCopy,
+		TTFTP50Ms:             p50,
+		TTFTP95Ms:             p95,
+		TotalTokensSession:    t.totalTokensSession,
+		ActiveCount:           uint64(len(t.inFlight)),
+		Requests:              requests,
+		LastModelActivity:     activity,
+		KeepAliveRemainingSec: keepAliveMap,
 	}
 }
 

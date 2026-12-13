@@ -1,4 +1,5 @@
 import {
+  decodeExecutionContextKey,
   encodeExecutionContextRef,
   type ExecutionContextRecord,
   type ExecutionContextRef,
@@ -24,6 +25,7 @@ export interface AgentTeardownRuntime<TRuntimeSettings> {
     { readonly agentId: AgentId; readonly promise: Promise<unknown> }
   >;
   readonly contexts: Map<string, TeardownManagedContext>;
+  readonly unboundContextKeys?: Set<string>;
   readonly unboundStopAttempts: Map<string, unknown>;
   readonly bootstrapHints: Map<string, unknown>;
   readonly lazyRestoreReasons: Map<string, unknown>;
@@ -38,6 +40,54 @@ export interface AgentTeardownRuntime<TRuntimeSettings> {
   readonly clearIdentityRetryTimer: (agentId: AgentId) => void;
   readonly clearDetachedMaintenanceTimers: (agentId: AgentId) => void;
   readonly clearRestoreRetry: (ref: ExecutionContextRef) => void;
+  readonly clearRestoreRetriesForAgent?: (agentId: AgentId) => number;
+}
+
+function tryDecodeAgentContextRef(
+  key: string,
+  agentId: AgentId,
+): ExecutionContextRef | null {
+  try {
+    const ref = decodeExecutionContextKey(key);
+    return ref.agentId === agentId ? ref : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectAgentContextRefs<TRuntimeSettings>(
+  runtime: AgentTeardownRuntime<TRuntimeSettings>,
+  agentId: AgentId,
+  storedRecords: readonly ExecutionContextRecord[],
+): Map<string, ExecutionContextRef> {
+  const refs = new Map<string, ExecutionContextRef>();
+  for (const record of storedRecords) {
+    refs.set(encodeExecutionContextRef(record.ref), record.ref);
+  }
+  for (const context of runtime.contexts.values()) {
+    if (context.ref.agentId === agentId) {
+      refs.set(encodeExecutionContextRef(context.ref), context.ref);
+    }
+  }
+  const keySources: readonly Iterable<string>[] = [
+    runtime.bootstrapHints.keys(),
+    runtime.lazyRestoreReasons.keys(),
+    runtime.preparationContextKeys,
+    runtime.terminalContextKeys,
+    runtime.unboundStopAttempts.keys(),
+    runtime.terminalContextStops.keys(),
+    ...(runtime.unboundContextKeys ? [runtime.unboundContextKeys] : []),
+  ];
+  for (const source of keySources) {
+    for (const key of source) {
+      if (refs.has(key)) continue;
+      const decoded = tryDecodeAgentContextRef(key, agentId);
+      if (decoded) {
+        refs.set(key, decoded);
+      }
+    }
+  }
+  return refs;
 }
 
 async function stopAndClearAgentContexts<TRuntimeSettings>(
@@ -77,6 +127,7 @@ async function stopAndClearAgentContexts<TRuntimeSettings>(
   }
   for (const key of keysToClear) {
     runtime.contexts.delete(key);
+    runtime.unboundContextKeys?.delete(key);
     runtime.unboundStopAttempts.delete(key);
     runtime.bootstrapHints.delete(key);
     runtime.lazyRestoreReasons.delete(key);
@@ -169,6 +220,27 @@ export async function runAgentDeleteTeardown<TRuntimeSettings>(
   }
 }
 
+function hasAnyLocalContextState<TRuntimeSettings>(
+  runtime: AgentTeardownRuntime<TRuntimeSettings>,
+  keys: readonly string[],
+): boolean {
+  for (const key of keys) {
+    if (
+      runtime.contexts.has(key) ||
+      runtime.unboundContextKeys?.has(key) ||
+      runtime.unboundStopAttempts.has(key) ||
+      runtime.bootstrapHints.has(key) ||
+      runtime.lazyRestoreReasons.has(key) ||
+      runtime.preparationContextKeys.has(key) ||
+      runtime.terminalContextKeys.has(key) ||
+      runtime.terminalContextStops.has(key)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function runAgentSuspendTeardown<TRuntimeSettings>(
   runtime: AgentTeardownRuntime<TRuntimeSettings>,
   agentId: AgentId,
@@ -178,26 +250,58 @@ export async function runAgentSuspendTeardown<TRuntimeSettings>(
   try {
     runtime.clearIdentityRetryTimer(agentId);
     runtime.clearDetachedMaintenanceTimers(agentId);
+    const storedRecords: readonly ExecutionContextRecord[] =
+      await runtime.contextStore.listByAgent(agentId);
+    const initialRefs = collectAgentContextRefs(
+      runtime,
+      agentId,
+      storedRecords,
+    );
+    for (const ref of initialRefs.values()) {
+      runtime.clearRestoreRetry(ref);
+    }
+    let clearedRetryCount = runtime.clearRestoreRetriesForAgent?.(agentId) ?? 0;
     await Promise.allSettled(
       [...runtime.contextPromises.values()]
         .filter((pending) => pending.agentId === agentId)
         .map(({ promise }) => promise),
     );
+    const settledRefs = collectAgentContextRefs(
+      runtime,
+      agentId,
+      storedRecords,
+    );
+    for (const [key, ref] of settledRefs) {
+      if (!initialRefs.has(key)) {
+        runtime.clearRestoreRetry(ref);
+      }
+    }
+    clearedRetryCount += runtime.clearRestoreRetriesForAgent?.(agentId) ?? 0;
+    await Promise.allSettled(
+      [...settledRefs.keys()].flatMap((key) => {
+        const operation = runtime.terminalContextStops.get(key);
+        return operation ? [operation] : [];
+      }),
+    );
     const contexts = [...runtime.contexts.values()].filter(
       (context) => context.ref.agentId === agentId,
     );
+    const extraContextKeys = [...settledRefs.keys()];
+    const hadLocalMetadata = hasAnyLocalContextState(runtime, extraContextKeys);
     const evictedCount = await stopAndClearAgentContexts(
       runtime,
       agentId,
       "archive",
       contexts,
-      [],
+      extraContextKeys,
       options.beforeIdentityRemoval,
       async () => (await runtime.contextStore.evictByAgent?.(agentId)) ?? 0,
     );
     const removedGhost = await runtime.ghostStore.remove(agentId);
     if (
       contexts.length === 0 &&
+      !hadLocalMetadata &&
+      clearedRetryCount === 0 &&
       evictedCount === 0 &&
       removedGhost !== "removed"
     ) {

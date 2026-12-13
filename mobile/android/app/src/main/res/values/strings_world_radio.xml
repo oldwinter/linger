@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Companion More entry -->
+    <string name="world_radio_more_entry_title">World Radio</string>
+    <string name="world_radio_more_entry_subtitle">HTTPS global atlas, orthographic globe, and local ambient</string>
+
+    <!-- Header & Themes -->
+    <string name="world_radio_title">World Radio</string>
+    <string name="world_radio_theme_nocturne_brass">Nocturne Brass theme</string>
+    <string name="world_radio_theme_dotscape_glass">Dotscape Glass theme</string>
+    <string name="world_radio_theme_porcelain_ink">Porcelain Ink theme</string>
+
+    <!-- Network Honesty & Air-Gapped -->
+    <string name="world_radio_net_streaming">Audio \u2193 \u00B7 Outbound \u2191 0 B</string>
+    <string name="world_radio_net_local_ambient">Local Ambient \u00B7 0 B</string>
+    <string name="world_radio_net_offline_blocked">Offline \u00B7 0 B</string>
+    <string name="world_radio_net_idle">Standby \u00B7 0 B</string>
+    <string name="world_radio_airgap_on">Air-Gap On</string>
+    <string name="world_radio_airgap_off">Air-Gap</string>
+
+    <!-- Status Banners -->
+    <string name="world_radio_byo_only_banner">Public radio directory is disabled in this build. Add your own HTTPS stream or M3U list below.</string>
+    <string name="world_radio_offline_banner">Offline or Air-Gapped mode active. External HTTPS streams are paused to keep network output at 0 B.</string>
+    <string name="world_radio_retries_failed_banner">Could not connect after trying 5 stations. Switch to pure-local ambient or try roaming again.</string>
+    <string name="world_radio_ambient_start_cta">Local Ambient</string>
+
+    <!-- Globe Telemetry -->
+    <string name="world_radio_atlas_stats">%1$d HTTPS \u00B7 %2$d regions</string>
+    <string name="world_radio_passport_pill">%1$d stamped \u00B7 %2$dm</string>
+    <string name="world_radio_solar_night">NIGHT</string>
+    <string name="world_radio_solar_day">DAYLIGHT</string>
+
+    <!-- Now Playing Plate -->
+    <string name="world_radio_ambient_title">Local Pink-Noise Ambient</string>
+    <string name="world_radio_ambient_subtitle">Synthesized on-device via AudioTrack \u00B7 0 B network</string>
+    <string name="world_radio_empty_stations">No HTTPS stations match the current filters.</string>
+    <string name="world_radio_favorite_a11y">Add station to favorites</string>
+    <string name="world_radio_unfavorite_a11y">Remove station from favorites</string>
+    <string name="world_radio_status_retrying">Trying next station (%1$d/%2$d)\u2026</string>
+    <string name="world_radio_status_tuning">Tuning HTTPS stream\u2026</string>
+    <string name="world_radio_status_offline_blocked">External stream blocked while offline or air-gapped</string>
+    <string name="world_radio_status_stream_unavailable">Stream unavailable \u2014 tap Roam Next to continue</string>
+    <string name="world_radio_status_on_air">On air \u00B7 listening for ICY track metadata</string>
+    <string name="world_radio_status_ready">Ready \u00B7 tap Play or spin the globe</string>
+
+    <!-- Analog Dial & Transport -->
+    <string name="world_radio_dial_band_label">SW BAND</string>
+    <string name="world_radio_play_a11y">Play radio</string>
+    <string name="world_radio_pause_a11y">Pause radio</string>
+    <string name="world_radio_roam_next">Roam Next</string>
+    <string name="world_radio_ambient_chip">Ambient 0 B</string>
+
+    <!-- Offline Natural-Language Tuner -->
+    <string name="world_radio_tuner_placeholder">Tune offline: late-night jazz, Japanese talk, classical\u2026</string>
+    <string name="world_radio_clear_tuner_a11y">Clear tuner query</string>
+    <string name="world_radio_preset_late_jazz">Late-night jazz</string>
+    <string name="world_radio_preset_jp_talk">Japanese talk</string>
+    <string name="world_radio_preset_classical">Classical piano</string>
+    <string name="world_radio_preset_nordic">Nordic</string>
+    <string name="world_radio_preset_bossa">Bossa nova</string>
+    <string name="world_radio_tuner_no_matches">No matching HTTPS stations in local catalog.</string>
+    <string name="world_radio_tuner_match_count">%1$d local matches</string>
+
+    <!-- Instrument Control Chips -->
+    <string name="world_radio_lang_skip_known">Skip Known</string>
+    <string name="world_radio_lang_whitelist">Learn Whitelist</string>
+    <string name="world_radio_lang_whitelist_count">Whitelist (%1$d)</string>
+    <string name="world_radio_lang_all">All Languages</string>
+    <string name="world_radio_country_locked">Locked: %1$s</string>
+    <string name="world_radio_country_all">All Countries</string>
+    <string name="world_radio_favorites_chip">Favorites (%1$d)</string>
+    <string name="world_radio_break_countdown">Break %1$s</string>
+    <string name="world_radio_autoroam_active">Roam %1$dm \u00B7 %2$s</string>
+    <string name="world_radio_timers_chip">Timers</string>
+    <string name="world_radio_byo_sync_chip">BYO / Sync</string>
+    <string name="world_radio_attribution">Directory data: %1$s</string>
+
+    <!-- Country Lock Sheet -->
+    <string name="world_radio_country_sheet_title">Country Lock</string>
+    <string name="world_radio_country_sheet_sub">Restrict roaming and globe beacons to one region</string>
+    <string name="world_radio_country_search_hint">Filter by country name or ISO code\u2026</string>
+
+    <!-- Language Whitelist Sheet -->
+    <string name="world_radio_lang_sheet_title">Learn Whitelist</string>
+    <string name="world_radio_lang_sheet_sub">Pick languages to focus your immersion sessions</string>
+    <string name="world_radio_lang_sheet_apply">Apply Whitelist</string>
+
+    <!-- Timers Sheet -->
+    <string name="world_radio_timers_sheet_title">Auto-Roam &amp; Break Timer</string>
+    <string name="world_radio_timers_sheet_sub">Drift between cities automatically or pause when your break ends</string>
+    <string name="world_radio_autoroam_heading">Auto-Roam Cadence</string>
+    <string name="world_radio_break_heading">Break Timer</string>
+    <string name="world_radio_timer_off">Off</string>
+    <string name="world_radio_timer_minutes">%1$dm</string>
+
+    <!-- BYO HTTPS & Schema v2.0 Sync Sheet -->
+    <string name="world_radio_byo_sheet_title">BYO HTTPS Streams &amp; Sync</string>
+    <string name="world_radio_byo_sheet_sub">Add direct HTTPS URLs or M3U entries, or transfer Schema v2.0 preferences</string>
+    <string name="world_radio_byo_add_heading">Add HTTPS Stream or M3U</string>
+    <string name="world_radio_byo_name_hint">Station name (optional)</string>
+    <string name="world_radio_byo_url_hint">Paste https:// stream URL or M3U lines\u2026</string>
+    <string name="world_radio_byo_add_action">Add HTTPS Stream</string>
+    <string name="world_radio_byo_saved_heading">Saved BYO HTTPS Streams (%1$d)</string>
+    <string name="world_radio_sync_heading">Preferences Transfer (Schema v2.0)</string>
+    <string name="world_radio_export_action">Copy Export JSON</string>
+    <string name="world_radio_import_hint">Paste client_preferences.world_radio JSON\u2026</string>
+    <string name="world_radio_import_action">Import Preferences</string>
+
+    <!-- Toasts & Errors -->
+    <string name="world_radio_err_non_https">Only HTTPS streams are permitted on Android.</string>
+    <string name="world_radio_byo_invalid_url">Enter a valid https:// stream URL or M3U playlist.</string>
+    <string name="world_radio_byo_added_toast">Added %1$d HTTPS station(s).</string>
+    <string name="world_radio_export_copied_toast">Copied World Radio preferences JSON to clipboard.</string>
+    <string name="world_radio_import_ok_toast">Imported World Radio preferences.</string>
+    <string name="world_radio_import_err_toast">Could not parse World Radio preferences JSON.</string>
+    <string name="world_radio_break_done_toast">Break timer finished. Radio paused.</string>
+</resources>

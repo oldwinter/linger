@@ -34,6 +34,10 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
+import {
+  MessageReferenceCitationsSlot,
+  saveToHelperMenuItem,
+} from "@/features/helpers/helper-citations-slot";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -223,6 +227,7 @@ interface MessageRowProps {
   onCreateIssueMessage?: (message: TeamHubMessage) => void;
   onForkToSideChat?: (message: TeamHubMessage) => void;
   onForwardMessage?: (message: TeamHubMessage) => void;
+  onSaveToHelper?: (message: TeamHubMessage) => void;
   onReply?: (message: TeamHubMessage) => void;
   /** Stages the Message as a Markdown quote in the composer. */
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
@@ -419,6 +424,7 @@ function ConversationMessageRow({
   onCreateIssueMessage,
   onForkToSideChat,
   onForwardMessage,
+  onSaveToHelper,
   onReply,
   onReplyWithQuote,
   onToggleReaction,
@@ -589,6 +595,7 @@ function ConversationMessageRow({
       onCreateIssueMessage={onCreateIssueMessage}
       onForkToSideChat={onForkToSideChat}
       onForwardMessage={onForwardMessage}
+      onSaveToHelper={onSaveToHelper}
       onReply={onReply}
       onReplyWithQuote={onReplyWithQuote}
       tenantId={tenantId}
@@ -1035,6 +1042,12 @@ function ConversationMessageRow({
           </div>
           {bubbled ? null : messageSideMeta}
         </div>
+        {isAgent && !card ? (
+          <MessageReferenceCitationsSlot
+            message={message}
+            onOpenMessageFile={onOpenMessageFile}
+          />
+        ) : null}
         {isOwn && message.author.kind === "human" ? (
           <OwnMessageReceipts
             message={message}
@@ -1127,6 +1140,7 @@ function ConversationMessageActions({
   onCreateIssueMessage,
   onForkToSideChat,
   onForwardMessage,
+  onSaveToHelper,
   onReply,
   onReplyWithQuote,
   onToggleReaction,
@@ -1140,6 +1154,7 @@ function ConversationMessageActions({
   | "onCreateIssueMessage"
   | "onForkToSideChat"
   | "onForwardMessage"
+  | "onSaveToHelper"
   | "onReply"
   | "onReplyWithQuote"
   | "tenantId"
@@ -1272,6 +1287,8 @@ function ConversationMessageActions({
     });
   }
 
+  if (onSaveToHelper && !hasCardPayload && rawMessage.trim())
+    overflowItems.push(saveToHelperMenuItem(t, () => onSaveToHelper(message)));
   if (onForwardMessage) {
     overflowItems.push({
       icon: <Icon icon={SentIcon} size={14} />,

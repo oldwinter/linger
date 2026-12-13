@@ -238,6 +238,10 @@ export class ExecutorRegistry<
     AgentId,
     Promise<"deleted" | "not_found">
   >();
+  readonly #deactivationPromises = new Map<
+    AgentId,
+    Promise<"deleted" | "suspended" | "not_found">
+  >();
   readonly #agentLifecycle = new AgentLifecycleCoordinator();
   readonly #operations = new Set<Promise<unknown>>();
   readonly #deferredContextRestores = new Map<
@@ -1096,12 +1100,27 @@ export class ExecutorRegistry<
     options: AgentDeletionOptions = {},
   ): Promise<"deleted" | "suspended" | "not_found"> {
     return this.#duringOpen(async () => {
-      const deletionIdentity =
-        await this.#ghostStore.getDeletionIdentity?.(agentId);
-      if (deletionIdentity) {
-        return this.deleteAgent(agentId, options);
+      const activeDeletion = this.#deletionPromises.get(agentId);
+      if (activeDeletion) return activeDeletion;
+      const current = this.#deactivationPromises.get(agentId);
+      if (current) return current;
+      const deactivation = (async (): Promise<
+        "deleted" | "suspended" | "not_found"
+      > => {
+        const deletionIdentity =
+          await this.#ghostStore.getDeletionIdentity?.(agentId);
+        return deletionIdentity
+          ? this.deleteAgent(agentId, options)
+          : this.#suspendAgent(agentId, options);
+      })();
+      this.#deactivationPromises.set(agentId, deactivation);
+      try {
+        return await deactivation;
+      } finally {
+        if (this.#deactivationPromises.get(agentId) === deactivation) {
+          this.#deactivationPromises.delete(agentId);
+        }
       }
-      return this.#suspendAgent(agentId, options);
     });
   }
 
@@ -1993,6 +2012,17 @@ export class ExecutorRegistry<
     this.#deferredContextRestores.delete(key);
   }
 
+  #clearRestoreRetriesForAgent(agentId: AgentId): number {
+    let cleared = 0;
+    for (const [key, deferred] of this.#deferredContextRestores) {
+      if (deferred.record.ref.agentId !== agentId) continue;
+      clearTimeout(deferred.timer);
+      this.#deferredContextRestores.delete(key);
+      cleared += 1;
+    }
+    return cleared;
+  }
+
   #agentHasInFlightContextWork(
     agentId: AgentId,
     contexts: readonly ContextExecutor<TRuntimeSettings>[],
@@ -2352,6 +2382,7 @@ export class ExecutorRegistry<
     if (!this.#unsubscribeContextUnbind && this.#contextStore.subscribeUnbind) {
       this.#unsubscribeContextUnbind = this.#contextStore.subscribeUnbind(
         (ref) => {
+          if (this.#deletingAgents.has(ref.agentId)) return;
           const key = encodeExecutionContextRef(ref);
           this.#unboundContextKeys.add(key);
           const operation = this.#agentLifecycle.runContext(ref, () =>
@@ -2685,6 +2716,7 @@ export class ExecutorRegistry<
       contextStore: this.#contextStore,
       contextPromises: this.#contextPromises,
       contexts: this.#contexts,
+      unboundContextKeys: this.#unboundContextKeys,
       unboundStopAttempts: this.#unboundStopAttempts,
       bootstrapHints: this.#bootstrapHints,
       lazyRestoreReasons: this.#lazyRestoreReasons,
@@ -2700,6 +2732,8 @@ export class ExecutorRegistry<
       clearDetachedMaintenanceTimers: (id) =>
         this.#clearDetachedMaintenanceTimersForAgent(id),
       clearRestoreRetry: (ref) => this.#clearRestoreRetry(ref),
+      clearRestoreRetriesForAgent: (id) =>
+        this.#clearRestoreRetriesForAgent(id),
     };
   }
 

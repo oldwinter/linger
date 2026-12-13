@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+
+import { createAppQueryClient } from "@/app/query-client";
+import type {
+  TeamHubRoomListItem,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import {
+  archiveHelper,
+  deleteHelperKnowledgeSource,
+  fromWireHelperPurpose,
+  planHelperIntake,
+  resolveHelperProfileFromAgent,
+  restoreHelper,
+  toWireHelperPurpose,
+} from "./helper-contract";
+
+function makeAgent(
+  overrides: Partial<TeamHubTenantAgent> = {},
+): TeamHubTenantAgent {
+  return {
+    actor: {
+      id: "actor-1",
+      tenant_id: "t-1",
+      kind: "agent",
+      display_name: "Trip Planner",
+      created_at: "2026-12-01T00:00:00Z",
+    },
+    agent_type: "general",
+    configuration_revision: 4,
+    created_by: {
+      id: "human-1",
+      tenant_id: "t-1",
+      kind: "human",
+      display_name: "Owner",
+    },
+    description: "Plan weekend trip",
+    helper_purpose: "one_time_goal",
+    helper_rule: "Itinerary confirmed",
+    instructions: "Plan trip",
+    status: "active",
+    visibility_scope: "sponsor",
+    ...overrides,
+  } as TeamHubTenantAgent;
+}
+
+describe("helper-contract wire integration", () => {
+  it("maps UI HelperPurpose cleanly to and from canonical TeamHub OpenAPI values", () => {
+    expect(toWireHelperPurpose("goal")).toBe("one_time_goal");
+    expect(toWireHelperPurpose("ongoing")).toBe("ongoing_help");
+    expect(toWireHelperPurpose("reference")).toBe("on_demand_qa");
+
+    expect(fromWireHelperPurpose("one_time_goal")).toBe("goal");
+    expect(fromWireHelperPurpose("ongoing_help")).toBe("ongoing");
+    expect(fromWireHelperPurpose("on_demand_qa")).toBe("reference");
+    expect(fromWireHelperPurpose(undefined)).toBeUndefined();
+  });
+
+  it("resolves structured helper metadata and archived status from TenantAgent and Direct Room", () => {
+    const active = resolveHelperProfileFromAgent({
+      agent: makeAgent({ direct_room_id: "room-1" }),
+      currentActorId: "human-1",
+    });
+    expect(active).toMatchObject({
+      actorId: "actor-1",
+      archived: false,
+      canArchive: true,
+      canEdit: true,
+      canWriteMaterials: true,
+      expectation: "Itinerary confirmed",
+      purpose: "goal",
+      roomId: "room-1",
+    });
+
+    const archivedFromRoom = resolveHelperProfileFromAgent({
+      agent: makeAgent({ status: "archived" }),
+      currentActorId: "human-1",
+      directRoom: {
+        direct_peer_archived: true,
+        id: "room-1",
+      } as TeamHubRoomListItem,
+    });
+    expect(archivedFromRoom.archived).toBe(true);
+    expect(archivedFromRoom.canEdit).toBe(false);
+    expect(archivedFromRoom.canWriteMaterials).toBe(false);
+    expect(archivedFromRoom.canArchive).toBe(true);
+  });
+
+  it("calls transactional archive and restore endpoints with optimistic revision and idempotency keys", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = createAppQueryClient();
+    const archiveCalls: Array<{ body: unknown; key: string | null }> = [];
+    const restoreCalls: Array<{ body: unknown; key: string | null }> = [];
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/archive",
+      ({ body, request }) => {
+        archiveCalls.push({
+          body,
+          key: request.headers.get("Idempotency-Key"),
+        });
+        return {
+          agent: makeAgent({ configuration_revision: 5, status: "archived" }),
+          canceled_run_ids: [],
+          kept_open_work_item_ids: ["wi-1"],
+          kept_pending_decision_ids: [],
+          paused_routine_ids: ["rt-1"],
+          unassigned_work_item_ids: [],
+        };
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/restore",
+      ({ body, request }) => {
+        restoreCalls.push({
+          body,
+          key: request.headers.get("Idempotency-Key"),
+        });
+        return {
+          agent: makeAgent({ configuration_revision: 6, status: "active" }),
+          open_work_item_count: 1,
+          paused_routine_count: 1,
+          pending_decision_count: 0,
+        };
+      },
+    );
+
+    const archived = await archiveHelper(runtime.client, queryClient, {
+      agentId: "actor-1",
+      expectedConfigurationRevision: 4,
+      roomId: "room-1",
+      tenantId: "t-1",
+    });
+    expect(archived.paused_routine_ids).toEqual(["rt-1"]);
+    expect(archiveCalls[0]?.key).toBeTruthy();
+    expect(archiveCalls[0]?.body).toEqual({
+      active_run_policy: "block",
+      expected_configuration_revision: 4,
+      open_work_policy: "keep_open",
+      pending_decision_policy: "keep_open",
+    });
+
+    const restored = await restoreHelper(runtime.client, queryClient, {
+      agentId: "actor-1",
+      expectedConfigurationRevision: 5,
+      roomId: "room-1",
+      tenantId: "t-1",
+    });
+    expect(restored.paused_routine_count).toBe(1);
+    expect(restoreCalls[0]?.key).toBeTruthy();
+    expect(restoreCalls[0]?.body).toEqual({
+      expected_configuration_revision: 5,
+    });
+  });
+
+  it("calls intake-plan and deletes a knowledge source cleanly", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = createAppQueryClient();
+    const deletedIds: string[] = [];
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/helpers/intake-plan",
+      () => ({
+        consent_required: true,
+        conversation_extracts: [],
+        default_runtime_available: true,
+        purpose_options: [],
+        selected_purpose: "ongoing_help",
+        similar_helpers: [],
+      }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources/{sourceId}",
+      ({ params }) => {
+        deletedIds.push(params.sourceId ?? "");
+        return undefined;
+      },
+    );
+
+    const plan = await planHelperIntake(runtime.client, {
+      intentText: "Remind me every Sunday to prep meals",
+      preferredPurpose: "ongoing",
+      tenantId: "t-1",
+    });
+    expect(plan.selected_purpose).toBe("ongoing_help");
+    expect(plan.consent_required).toBe(true);
+
+    await deleteHelperKnowledgeSource(runtime.client, queryClient, {
+      agentId: "actor-1",
+      sourceId: "ks-99",
+      tenantId: "t-1",
+    });
+    expect(deletedIds).toEqual(["ks-99"]);
+  });
+});

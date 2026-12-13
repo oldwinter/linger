@@ -292,6 +292,14 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/agents/:/handoffs"},
 	{"POST", "/v0/tenants/:/helpers/intake-plan"},
 	{"POST", "/v0/tenants/:/helpers/from-conversation"},
+	// Local Model Health Checkup & Tuning: tenant summary, overview, run, apply, rollback, dismiss, and policy.
+	{"GET", "/v0/tenants/:/local-health/summary"},
+	{"GET", "/v0/tenants/:/local-computers/:/local-health"},
+	{"POST", "/v0/tenants/:/local-computers/:/local-health/run"},
+	{"POST", "/v0/tenants/:/local-computers/:/local-health/apply"},
+	{"POST", "/v0/tenants/:/local-computers/:/local-health/rollback"},
+	{"POST", "/v0/tenants/:/local-computers/:/local-health/dismiss"},
+	{"PATCH", "/v0/tenants/:/local-computers/:/local-health/policy"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {

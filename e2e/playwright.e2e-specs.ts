@@ -4,6 +4,7 @@ export const roomE2ESpecs = [
   "room-startup.spec.ts",
   "room-creation.spec.ts",
   "room-models-cross-page.spec.ts",
+  "local-model-checkup.spec.ts",
 ] as const;
 
 export const roomDocumentE2ESpecs = [
@@ -39,5 +40,6 @@ export const roomDocumentE2EShards = [
     "room-creation.spec.ts", // 17
     "room-startup.spec.ts", // 15
     "room-routines.spec.ts", // 8
+    "local-model-checkup.spec.ts", // 10
   ],
 ] as const;

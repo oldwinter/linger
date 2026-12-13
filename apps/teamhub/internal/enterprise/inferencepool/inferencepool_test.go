@@ -937,3 +937,42 @@ func TestFiftyGoroutinesRaceStressTest(t *testing.T) {
 		t.Fatalf("quota store total tokens=%d, want %d", storeTotalTokens, 45*30)
 	}
 }
+
+func TestIdleWeightedTieBreakingPrefersHigherWeight(t *testing.T) {
+	t.Parallel()
+
+	pool := NewPool(Config{})
+	defer pool.Close()
+
+	// Intentionally give the lower-weight node an alphabetically smaller ID so
+	// idle tie-breaking must prefer higher Weight over lexicographical ID.
+	if err := pool.RegisterNode(NodeConfig{
+		ID:             "a-backup",
+		Kind:           NodeKindOpenAICompat,
+		BaseURL:        "http://127.0.0.1:18081",
+		MaxConcurrency: 2,
+		Weight:         100,
+		Models:         []string{"qwen2.5-32b"},
+		Enabled:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.RegisterNode(NodeConfig{
+		ID:             "z-primary",
+		Kind:           NodeKindOMLX,
+		BaseURL:        "http://127.0.0.1:18082",
+		MaxConcurrency: 2,
+		Weight:         200,
+		Models:         []string{"qwen2.5-32b"},
+		Enabled:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pool.mu.Lock()
+	picked := pool.pickBestFreeNodeLocked("qwen2.5-32b", nil, pool.now())
+	pool.mu.Unlock()
+	if picked == nil || picked.cfg.ID != "z-primary" {
+		t.Fatalf("expected idle weighted pick to prefer z-primary (weight 200), got %+v", picked)
+	}
+}

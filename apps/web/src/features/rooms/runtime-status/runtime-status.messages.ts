@@ -256,6 +256,8 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
     "Couldn't load its local model. Check Settings › Models.",
   failureModelGatewayUnavailable:
     "Couldn't start its local model. Check Settings › Models.",
+  failureAirgapCloudModelBlocked:
+    "Air-Gapped Mode blocked this cloud model. Switch to a local model or disable Air-Gapped Mode.",
   failureContextTooLong:
     "This chat is too long for the model. Start a new chat.",
   failureModelServiceError:

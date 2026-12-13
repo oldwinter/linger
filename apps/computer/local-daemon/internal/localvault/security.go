@@ -1,0 +1,710 @@
+package localvault
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"unicode/utf8"
+)
+
+const maxAppendHeadingRunes = 200
+
+var sensitiveVaultExactNames = map[string]bool{
+	"id_rsa":               true,
+	"id_dsa":               true,
+	"id_ecdsa":             true,
+	"id_ed25519":           true,
+	"id_xmss":              true,
+	"authorized_keys":      true,
+	"known_hosts":          true,
+	"credentials":          true,
+	"credentials.json":     true,
+	"service-account.json": true,
+	"kubeconfig":           true,
+	"shadow":               true,
+	"passwd":               true,
+	"master.key":           true,
+	"local-identity.key":   true,
+	"cookies.sqlite":       true,
+	"logins.json":          true,
+}
+
+var sensitiveVaultExtensions = map[string]bool{
+	".pem":      true,
+	".key":      true,
+	".p12":      true,
+	".pfx":      true,
+	".jks":      true,
+	".keystore": true,
+	".kdbx":     true,
+	".ppk":      true,
+	".der":      true,
+	".crt":      true,
+	".cer":      true,
+	".sqlite":   true,
+	".sqlite3":  true,
+	".db":       true,
+	".db-wal":   true,
+	".db-shm":   true,
+	".env":      true,
+	".asc":      true,
+	".gpg":      true,
+	".pgp":      true,
+}
+
+// isSensitiveVaultPath blocks hidden dotfiles/dot-directories, SSH private key
+// filenames, and non-Markdown key/cert/database extensions without blocking
+// ordinary Markdown notes (e.g. "Key Takeaways.md", "Author Notes.md",
+// "Token Economics.md") or ordinary folders (e.g. "Vault/", "Sessions/").
+func isSensitiveVaultPath(candidate string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(candidate), `\`, "/")
+	if norm == "" {
+		return false
+	}
+	parts := strings.Split(norm, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	base := strings.ToLower(path.Base(norm))
+	if sensitiveVaultExactNames[base] {
+		return true
+	}
+	if strings.HasPrefix(base, ".env") {
+		return true
+	}
+	ext := strings.ToLower(path.Ext(base))
+	stem := strings.TrimSuffix(base, ext)
+	switch stem {
+	case "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss":
+		return true
+	}
+	if sensitiveVaultExtensions[ext] {
+		return true
+	}
+	for _, suffix := range []string{".db-wal", ".db-shm"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+var posixBlockedSystemRoots = []string{
+	"/etc",
+	"/private/etc",
+	"/System",
+	"/Library",
+	"/usr",
+	"/bin",
+	"/sbin",
+	"/boot",
+	"/dev",
+	"/proc",
+	"/sys",
+	"/root",
+	"/Applications",
+	"/var/db",
+	"/private/var/db",
+	"/var/root",
+	"/private/var/root",
+}
+
+var homeSensitiveSubpaths = []string{
+	".ssh",
+	".aws",
+	".gnupg",
+	".kube",
+	".docker",
+	".azure",
+	".config/gcloud",
+	".config/gh",
+	".linger",
+	".lingerx",
+	".simplexai",
+	"Library/Keychains",
+	"Library/Application Support/Linger",
+	"Library/Application Support/LingerX",
+	"Library/Application Support/SimplexAI",
+	".config/Linger",
+	".config/LingerX",
+	".local/share/Linger",
+	".local/share/LingerX",
+	"AppData/Roaming/Linger",
+	"AppData/Roaming/LingerX",
+	"AppData/Local/Linger",
+	"AppData/Local/LingerX",
+}
+
+var homeExactProtectedContainers = []string{
+	"Library",
+	"Library/Application Support",
+	"AppData",
+	"AppData/Roaming",
+	"AppData/Local",
+}
+
+var ignoredDirNames = map[string]bool{
+	".obsidian":    true,
+	".trash":       true,
+	".git":         true,
+	".hg":          true,
+	".svn":         true,
+	"node_modules": true,
+	".ds_store":    true,
+}
+
+// MountValidationOptions overrides host roots for deterministic testing.
+type MountValidationOptions struct {
+	HomeDir        string
+	TempDir        string
+	ProtectedPaths []string
+}
+
+// IsIgnoredDirName reports whether a directory inside a vault must never be indexed or traversed.
+func IsIgnoredDirName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if ignoredDirNames[lower] {
+		return true
+	}
+	// Ignore all hidden dot-directories (including .obsidian, .linger*, .git, etc.).
+	return strings.HasPrefix(trimmed, ".")
+}
+
+// IsMarkdownFile reports whether a filename is an indexable Markdown note.
+func IsMarkdownFile(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || strings.HasPrefix(lower, ".") {
+		return false
+	}
+	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".markdown")
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isPathWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func sameHostPath(left, right string) bool {
+	cl := filepath.Clean(left)
+	cr := filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(cl, cr)
+	}
+	return cl == cr
+}
+
+func isFilesystemRoot(cleaned string) bool {
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(cleaned)
+		trimmed := strings.TrimRight(cleaned, `\/`)
+		return trimmed == "" || strings.EqualFold(trimmed, vol)
+	}
+	return cleaned == "/"
+}
+
+// ValidateMountRoot validates a user-chosen local vault directory and returns
+// its canonical realpath. Rejects roots, $HOME, OS system directories, and
+// credential/LingerX internal state directories before and after symlink resolution.
+func ValidateMountRoot(rawPath string, opts ...MountValidationOptions) (string, error) {
+	var opt MountValidationOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if rawPath == "" || len(rawPath) > MaxVaultPathLength || hasControlChars(rawPath) {
+		return "", newVaultError(ErrCodeInvalidPath, "Vault path is invalid.", http.StatusBadRequest)
+	}
+	if strings.HasPrefix(rawPath, `\\`) || strings.HasPrefix(rawPath, "//") {
+		return "", newVaultError(ErrCodeInvalidPath, "Network UNC paths are not allowed for local vaults.", http.StatusBadRequest)
+	}
+	if !filepath.IsAbs(rawPath) {
+		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be an absolute directory path.", http.StatusBadRequest)
+	}
+	if err := checkPolicyPath(rawPath, opt); err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(rawPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", newVaultError(ErrCodeInvalidPath, "Vault directory does not exist.", http.StatusBadRequest)
+		}
+		return "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot resolve vault directory: %v", err), http.StatusBadRequest)
+	}
+	resolved = filepath.Clean(resolved)
+	if err := checkPolicyPath(resolved, opt); err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot inspect vault directory: %v", err), http.StatusBadRequest)
+	}
+	if !info.IsDir() {
+		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be a directory.", http.StatusBadRequest)
+	}
+	return resolved, nil
+}
+
+func checkPolicyPath(candidate string, opt MountValidationOptions) error {
+	cleaned := filepath.Clean(candidate)
+	if isFilesystemRoot(cleaned) {
+		return newVaultError(ErrCodeSensitivePath, "Refusing to mount filesystem root as a vault.", http.StatusForbidden)
+	}
+	homeDir := opt.HomeDir
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+	var homes []string
+	if homeDir != "" && filepath.IsAbs(homeDir) {
+		cleanHome := filepath.Clean(homeDir)
+		homes = append(homes, cleanHome)
+		if realHome, err := filepath.EvalSymlinks(cleanHome); err == nil {
+			realHome = filepath.Clean(realHome)
+			if !sameHostPath(realHome, cleanHome) {
+				homes = append(homes, realHome)
+			}
+		}
+	}
+	for _, h := range homes {
+		if sameHostPath(cleaned, h) || isPathWithinRoot(cleaned, h) {
+			return newVaultError(ErrCodeSensitivePath, "Refusing to mount the home directory or an ancestor directory containing it as a vault.", http.StatusForbidden)
+		}
+	}
+
+	tempDir := opt.TempDir
+	if tempDir == "" {
+		tempDir = os.TempDir()
+	}
+	var cleanTemp string
+	if tempDir != "" && filepath.IsAbs(tempDir) {
+		cleanTemp = filepath.Clean(tempDir)
+		if realTemp, err := filepath.EvalSymlinks(cleanTemp); err == nil {
+			cleanTemp = filepath.Clean(realTemp)
+		}
+	}
+
+	var blocked []string
+	if runtime.GOOS == "windows" {
+		sysRoot := os.Getenv("SystemRoot")
+		if sysRoot == "" {
+			sysRoot = `C:\Windows`
+		}
+		sysDrive := os.Getenv("SystemDrive")
+		if sysDrive == "" {
+			sysDrive = "C:"
+		}
+		blocked = append(blocked,
+			sysRoot,
+			filepath.Join(sysDrive+`\`, "Program Files"),
+			filepath.Join(sysDrive+`\`, "Program Files (x86)"),
+			filepath.Join(sysDrive+`\`, "ProgramData"),
+			filepath.Join(sysDrive+`\`, "System Volume Information"),
+		)
+		for _, envKey := range []string{"APPDATA", "LOCALAPPDATA"} {
+			if val := os.Getenv(envKey); val != "" && filepath.IsAbs(val) {
+				if sameHostPath(cleaned, val) {
+					return newVaultError(ErrCodeSensitivePath, "Refusing to mount sensitive application data directory as a vault.", http.StatusForbidden)
+				}
+				blocked = append(blocked,
+					filepath.Join(val, "Linger"),
+					filepath.Join(val, "LingerX"),
+					filepath.Join(val, "SimplexAI"),
+				)
+			}
+		}
+	} else {
+		blocked = append(blocked, posixBlockedSystemRoots...)
+	}
+
+	for _, h := range homes {
+		for _, exact := range homeExactProtectedContainers {
+			target := filepath.Join(h, filepath.FromSlash(exact))
+			if sameHostPath(cleaned, target) {
+				return newVaultError(ErrCodeSensitivePath, "Refusing to mount sensitive system container directory as a vault.", http.StatusForbidden)
+			}
+		}
+		for _, sub := range homeSensitiveSubpaths {
+			blocked = append(blocked, filepath.Join(h, filepath.FromSlash(sub)))
+		}
+	}
+	if lingerHome := strings.TrimSpace(os.Getenv("LINGER_HOME")); lingerHome != "" && filepath.IsAbs(lingerHome) {
+		blocked = append(blocked, filepath.Clean(lingerHome))
+	}
+	for _, extra := range opt.ProtectedPaths {
+		if extra != "" && filepath.IsAbs(extra) {
+			blocked = append(blocked, filepath.Clean(extra))
+		}
+	}
+
+	for _, b := range blocked {
+		if !filepath.IsAbs(b) {
+			continue
+		}
+		cb := filepath.Clean(b)
+		if isPathWithinRoot(cb, cleaned) {
+			// Allow isolated test temp directories located under a protected directory.
+			if opt.HomeDir == "" && cleanTemp != "" &&
+				!sameHostPath(cb, cleaned) &&
+				isPathWithinRoot(cb, cleanTemp) &&
+				isPathWithinRoot(cleanTemp, cleaned) {
+				continue
+			}
+			return newVaultError(ErrCodeSensitivePath, "Refusing to mount sensitive system or credential directory as a vault.", http.StatusForbidden)
+		}
+		// Reject ancestor directories that enclose a protected system or credential subtree
+		// (for example /Users, /home, C:\Users, /var, /private).
+		if isPathWithinRoot(cleaned, cb) {
+			return newVaultError(ErrCodeSensitivePath, "Refusing to mount an ancestor directory containing sensitive system or credential paths as a vault.", http.StatusForbidden)
+		}
+	}
+	return nil
+}
+
+// ValidateRelativePath validates a vault-relative POSIX path, rejecting
+// absolute paths, drive letters, backslashes, UNC prefixes, traversal (".."),
+// hidden/ignored directories, and sensitive secret filenames.
+func ValidateRelativePath(raw string) (string, error) {
+	if raw == "" || len(raw) > 1024 || hasControlChars(raw) {
+		return "", newVaultError(ErrCodeInvalidPath, "Relative path is invalid.", http.StatusBadRequest)
+	}
+	if strings.Contains(raw, `\`) || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "~") {
+		return "", newVaultError(ErrCodeInvalidPath, "Vault path must be a relative POSIX path.", http.StatusBadRequest)
+	}
+	if len(raw) >= 2 && raw[1] == ':' {
+		return "", newVaultError(ErrCodeInvalidPath, "Drive-qualified paths are not allowed.", http.StatusBadRequest)
+	}
+	segments := strings.Split(raw, "/")
+	cleanParts := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", newVaultError(ErrCodeInvalidPath, "Path traversal and empty segments are not allowed.", http.StatusBadRequest)
+		}
+		if strings.HasPrefix(seg, ".") || ignoredDirNames[strings.ToLower(seg)] {
+			return "", newVaultError(ErrCodeSensitivePath, "Hidden or ignored vault paths are not accessible.", http.StatusForbidden)
+		}
+		cleanParts = append(cleanParts, seg)
+	}
+	normalized := path.Join(cleanParts...)
+	if isSensitiveVaultPath(normalized) {
+		return "", newVaultError(ErrCodeSensitivePath, "Sensitive credential or database files are blocked.", http.StatusForbidden)
+	}
+	return normalized, nil
+}
+
+// ValidateWritableSubpath validates a relative inbox folder configured for append_inbox mode.
+func ValidateWritableSubpath(rootReal, rawSubpath string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(rawSubpath), "/")
+	if trimmed == "" {
+		return "", newVaultError(ErrCodeInvalidInput, "append_inbox mode requires a non-empty writable_subpath (for example, Inbox or LingerX).", http.StatusBadRequest)
+	}
+	normalized, err := ValidateRelativePath(trimmed)
+	if err != nil {
+		return "", err
+	}
+	// If the subpath or any existing prefix already exists on disk, confirm it is not a symlink escaping rootReal.
+	parts := strings.Split(normalized, "/")
+	cur := rootReal
+	for _, p := range parts {
+		cur = filepath.Join(cur, p)
+		info, lerr := os.Lstat(cur)
+		if errors.Is(lerr, os.ErrNotExist) {
+			break
+		}
+		if lerr != nil {
+			return "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot inspect writable subpath: %v", lerr), http.StatusBadRequest)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", newVaultError(ErrCodeSymlinkEscape, "Writable inbox subpath must not contain symlinks.", http.StatusForbidden)
+		}
+		if !info.IsDir() {
+			return "", newVaultError(ErrCodeInvalidPath, "Writable inbox subpath must be a directory.", http.StatusBadRequest)
+		}
+	}
+	return normalized, nil
+}
+
+// DetectObsidianVault performs a strictly read-only check for <root>/.obsidian.
+// It never reads plugin files or workspace secrets inside .obsidian.
+func DetectObsidianVault(rootReal string) (bool, string) {
+	vaultName := filepath.Base(filepath.Clean(rootReal))
+	if vaultName == "" || vaultName == "." || vaultName == string(filepath.Separator) {
+		vaultName = "Vault"
+	}
+	info, err := os.Lstat(filepath.Join(rootReal, ".obsidian"))
+	if err != nil {
+		return false, vaultName
+	}
+	return info.IsDir() && info.Mode()&os.ModeSymlink == 0, vaultName
+}
+
+// SafeResolveFile verifies that relPath refers to an existing regular Markdown
+// file strictly inside rootReal without following any symlink outside rootReal.
+func SafeResolveFile(rootReal, relPath string) (string, string, error) {
+	normRel, err := ValidateRelativePath(relPath)
+	if err != nil {
+		return "", "", err
+	}
+	if !IsMarkdownFile(path.Base(normRel)) {
+		return "", "", newVaultError(ErrCodeInvalidPath, "Only Markdown (.md / .markdown) files are accessible.", http.StatusBadRequest)
+	}
+	// Walk every path component under rootReal using Lstat to block symlink hops.
+	cur := rootReal
+	for _, seg := range strings.Split(normRel, "/") {
+		cur = filepath.Join(cur, seg)
+		info, lerr := os.Lstat(cur)
+		if errors.Is(lerr, os.ErrNotExist) {
+			return "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
+		}
+		if lerr != nil {
+			return "", "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot inspect vault note: %v", lerr), http.StatusBadRequest)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", "", newVaultError(ErrCodeSymlinkEscape, "Symlinks inside local vaults are blocked.", http.StatusForbidden)
+		}
+	}
+	realTarget, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return "", "", newVaultError(ErrCodeSymlinkEscape, "Cannot verify canonical path of vault note.", http.StatusForbidden)
+	}
+	realTarget = filepath.Clean(realTarget)
+	if !isPathWithinRoot(rootReal, realTarget) || sameHostPath(rootReal, realTarget) {
+		return "", "", newVaultError(ErrCodeSymlinkEscape, "Resolved file path escapes mounted vault root.", http.StatusForbidden)
+	}
+	if isSensitiveVaultPath(filepath.Base(realTarget)) {
+		return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
+	}
+	return normRel, realTarget, nil
+}
+
+// SafeReadFile reads a bounded UTF-8 Markdown file strictly inside rootReal
+// using Go's kernel-confined os.OpenRoot.
+func SafeReadFile(rootReal, relPath string, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxNoteFileBytes
+	}
+	normRel, _, err := SafeResolveFile(rootReal, relPath)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(rootReal)
+	if err != nil {
+		return nil, "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault root: %v", err), http.StatusInternalServerError)
+	}
+	defer root.Close()
+
+	f, err := root.Open(normRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
+		}
+		return nil, "", newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Refused to open vault note: %v", err), http.StatusForbidden)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot stat vault note: %v", err), http.StatusBadRequest)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
+	}
+	if info.Size() > maxBytes {
+		return nil, "", newVaultError(ErrCodeFileTooLarge, fmt.Sprintf("Vault note exceeds %d bytes.", maxBytes), http.StatusRequestEntityTooLarge)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, "", newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to read vault note: %v", err), http.StatusInternalServerError)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", newVaultError(ErrCodeFileTooLarge, fmt.Sprintf("Vault note exceeds %d bytes.", maxBytes), http.StatusRequestEntityTooLarge)
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return nil, "", newVaultError(ErrCodeBinaryFile, "Binary or non-UTF-8 files are not readable as vault notes.", http.StatusUnsupportedMediaType)
+	}
+	return data, normRel, nil
+}
+
+// SafeAppendInboxFile writes or appends Markdown content strictly inside
+// <rootReal>/<writableSubpath>/ using kernel-confined os.OpenRoot.
+func SafeAppendInboxFile(
+	rootReal, writableSubpath, rawRelPath, content, mode, heading string,
+) (finalRelPath string, bytesWritten int, created bool, err error) {
+	if writableSubpath == "" {
+		return "", 0, false, newVaultError(ErrCodeReadOnly, "This vault does not have an authorized writable inbox directory.", http.StatusForbidden)
+	}
+	if mode == "" {
+		mode = "append"
+	}
+	if mode != "append" && mode != "create_only" {
+		return "", 0, false, newVaultError(ErrCodeInvalidInput, "mode must be append or create_only.", http.StatusBadRequest)
+	}
+	if len(content) == 0 {
+		return "", 0, false, newVaultError(ErrCodeInvalidInput, "content must not be empty.", http.StatusBadRequest)
+	}
+	if len(content) > MaxAppendBytes || !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
+		return "", 0, false, newVaultError(ErrCodeInvalidInput, "content must be valid UTF-8 within 256 KiB.", http.StatusBadRequest)
+	}
+	trimmedHeading := strings.TrimSpace(heading)
+	if trimmedHeading != "" {
+		if len([]rune(trimmedHeading)) > maxAppendHeadingRunes || hasControlChars(trimmedHeading) || !utf8.ValidString(trimmedHeading) {
+			return "", 0, false, newVaultError(ErrCodeInvalidInput, "heading must be single-line UTF-8 within 200 characters.", http.StatusBadRequest)
+		}
+	}
+
+	normSub, err := ValidateWritableSubpath(rootReal, writableSubpath)
+	if err != nil {
+		return "", 0, false, err
+	}
+	trimmedRel := strings.TrimSpace(rawRelPath)
+	// Strip a redundant leading "<writableSubpath>/" prefix if caller included it.
+	if strings.HasPrefix(trimmedRel, normSub+"/") {
+		trimmedRel = strings.TrimPrefix(trimmedRel, normSub+"/")
+	}
+	normTarget, err := ValidateRelativePath(trimmedRel)
+	if err != nil {
+		var ve *VaultError
+		if errors.As(err, &ve) && ve.Code == ErrCodeInvalidPath {
+			return "", 0, false, newVaultError(ErrCodeWriteOutsideInbox, "Target path must stay strictly inside the authorized writable inbox subpath.", http.StatusForbidden)
+		}
+		return "", 0, false, err
+	}
+	if !IsMarkdownFile(path.Base(normTarget)) {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, "Inbox writes only support .md or .markdown files.", http.StatusBadRequest)
+	}
+
+	root, err := os.OpenRoot(rootReal)
+	if err != nil {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Cannot open vault root: %v", err), http.StatusInternalServerError)
+	}
+	defer root.Close()
+
+	if err := root.MkdirAll(normSub, 0o755); err != nil {
+		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot prepare authorized inbox directory: %v", err), http.StatusForbidden)
+	}
+	subRoot, err := root.OpenRoot(normSub)
+	if err != nil {
+		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot open authorized inbox directory: %v", err), http.StatusForbidden)
+	}
+	defer subRoot.Close()
+
+	if dir := path.Dir(normTarget); dir != "." && dir != "" {
+		if err := subRoot.MkdirAll(dir, 0o755); err != nil {
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot create subdirectory inside inbox: %v", err), http.StatusForbidden)
+		}
+	}
+
+	finalRelPath = path.Join(normSub, normTarget)
+	// Verify target is not an existing symlink.
+	existingInfo, lerr := subRoot.Lstat(normTarget)
+	exists := lerr == nil
+	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+		return "", 0, false, newVaultError(ErrCodeSymlinkEscape, fmt.Sprintf("Cannot inspect target file: %v", lerr), http.StatusForbidden)
+	}
+	if exists {
+		if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		}
+		if mode == "create_only" {
+			return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
+		}
+	}
+
+	var nextBody string
+	if !exists {
+		if trimmedHeading != "" {
+			nextBody = fmt.Sprintf("## %s\n\n%s", trimmedHeading, content)
+		} else {
+			nextBody = content
+		}
+		if !strings.HasSuffix(nextBody, "\n") {
+			nextBody += "\n"
+		}
+		f, ferr := subRoot.OpenFile(normTarget, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if ferr != nil {
+			if errors.Is(ferr, os.ErrExist) {
+				return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
+			}
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to create inbox note: %v", ferr), http.StatusInternalServerError)
+		}
+		n, werr := f.WriteString(nextBody)
+		cerr := f.Close()
+		if werr != nil || cerr != nil {
+			return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to write inbox note: %v", errors.Join(werr, cerr)), http.StatusInternalServerError)
+		}
+		return finalRelPath, n, true, nil
+	}
+
+	// Existing file append inside subRoot.
+	rf, rerr := subRoot.Open(normTarget)
+	if rerr != nil {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to read existing inbox note: %v", rerr), http.StatusInternalServerError)
+	}
+	prevBytes, rerr := io.ReadAll(io.LimitReader(rf, MaxNoteFileBytes))
+	_ = rf.Close()
+	if rerr != nil {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to read existing inbox note: %v", rerr), http.StatusInternalServerError)
+	}
+	if int64(len(prevBytes)+len(content)+len(trimmedHeading)+64) > MaxNoteFileBytes {
+		return "", 0, false, newVaultError(ErrCodeFileTooLarge, "Appending would exceed maximum note size.", http.StatusRequestEntityTooLarge)
+	}
+	prev := string(prevBytes)
+	var addition strings.Builder
+	if prev != "" && !strings.HasSuffix(prev, "\n") {
+		addition.WriteString("\n")
+	}
+	if prev != "" {
+		addition.WriteString("\n")
+	}
+	if trimmedHeading != "" {
+		addition.WriteString("## ")
+		addition.WriteString(trimmedHeading)
+		addition.WriteString("\n\n")
+	}
+	addition.WriteString(content)
+	if !strings.HasSuffix(content, "\n") {
+		addition.WriteString("\n")
+	}
+	chunk := addition.String()
+	wf, werr := subRoot.OpenFile(normTarget, os.O_WRONLY|os.O_APPEND, 0o644)
+	if werr != nil {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to open inbox note for append: %v", werr), http.StatusInternalServerError)
+	}
+	n, werr := wf.WriteString(chunk)
+	cerr := wf.Close()
+	if werr != nil || cerr != nil {
+		return "", 0, false, newVaultError(ErrCodeInvalidPath, fmt.Sprintf("Failed to append inbox note: %v", errors.Join(werr, cerr)), http.StatusInternalServerError)
+	}
+	return finalRelPath, n, false, nil
+}

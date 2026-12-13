@@ -41,6 +41,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { resolveHelperProfile } from "@/features/helpers/profile";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
 import { RoutineListRow } from "./routine-list-row";
 import {
@@ -48,6 +49,7 @@ import {
   computeRoutineStats,
   filterRoutines,
   groupRoutinesByRoom,
+  isRoutineTargetArchived,
   resolveRoutineRoomContext,
   roomLabelFor,
   selectableCreationRooms,
@@ -146,6 +148,10 @@ export function RoutinesPage() {
     for (const room of rooms) map.set(room.id, room);
     return map;
   }, [rooms]);
+  const roomsByIdRef = useRef(roomsById);
+  useEffect(() => {
+    roomsByIdRef.current = roomsById;
+  }, [roomsById]);
 
   const agentsByActorId = useMemo(() => {
     const map = new Map<string, TeamHubTenantAgent>();
@@ -236,18 +242,34 @@ export function RoutinesPage() {
 
   const dialogMentionOptions = useMemo<TeamHubActorRef[]>(() => {
     if (!activeDialogRoomId) return [];
+    const isActiveAgent = (actor: TeamHubActorRef) => {
+      if (actor.kind !== "agent") return false;
+      const record = agentsByActorId.get(actor.id);
+      if (record && resolveHelperProfile({ agent: record }).archived) {
+        return false;
+      }
+      return true;
+    };
     const fromMembers = (dialogMembersQuery.data?.items ?? [])
       .map((member) => member.actor)
-      .filter((actor) => actor.kind === "agent");
+      .filter(isActiveAgent);
     if (fromMembers.length > 0) return fromMembers;
     const targetRoom = roomsById.get(activeDialogRoomId);
-    if (targetRoom?.kind === "direct" && targetRoom.direct_peer) {
+    if (
+      targetRoom?.kind === "direct" &&
+      targetRoom.direct_peer &&
+      !isRoutineTargetArchived(targetRoom) &&
+      isActiveAgent(targetRoom.direct_peer)
+    ) {
       return [targetRoom.direct_peer];
     }
-    return (targetRoom?.member_preview ?? []).filter(
-      (actor) => actor.kind === "agent",
-    );
-  }, [activeDialogRoomId, dialogMembersQuery.data?.items, roomsById]);
+    return (targetRoom?.member_preview ?? []).filter(isActiveAgent);
+  }, [
+    activeDialogRoomId,
+    agentsByActorId,
+    dialogMembersQuery.data?.items,
+    roomsById,
+  ]);
 
   const toggleMutation = useMutation({
     mutationFn: ({
@@ -272,11 +294,17 @@ export function RoutinesPage() {
       showToast({
         action: {
           label: t(rm.undo),
-          onClick: () =>
+          onClick: () => {
+            if (
+              isRoutineTargetArchived(roomsByIdRef.current.get(saved.room_id))
+            ) {
+              return;
+            }
             toggleMutation.mutate({
               enabled: !saved.enabled,
               routine: saved,
-            }),
+            });
+          },
         },
         durationMs: UNDO_TOAST_DURATION_MS,
         message: t(saved.enabled ? rm.enabledRoutine : rm.pausedRoutine, {
@@ -381,11 +409,18 @@ export function RoutinesPage() {
         key={routine.id}
         nowMs={nowMs}
         onDelete={(target) => deleteMutation.mutate(target)}
-        onEdit={(target) => setDialogState({ kind: "edit", routine: target })}
-        onRunNow={(target) => runNowMutation.mutate(target)}
-        onToggle={(target) =>
-          toggleMutation.mutate({ enabled: !target.enabled, routine: target })
-        }
+        onEdit={(target) => {
+          if (isRoutineTargetArchived(roomsById.get(target.room_id))) return;
+          setDialogState({ kind: "edit", routine: target });
+        }}
+        onRunNow={(target) => {
+          if (isRoutineTargetArchived(roomsById.get(target.room_id))) return;
+          runNowMutation.mutate(target);
+        }}
+        onToggle={(target) => {
+          if (isRoutineTargetArchived(roomsById.get(target.room_id))) return;
+          toggleMutation.mutate({ enabled: !target.enabled, routine: target });
+        }}
         routine={routine}
         running={runningId === routine.id}
         showRoomBadge={showRoomBadge}

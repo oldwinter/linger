@@ -18,6 +18,10 @@ import type { ModelCall } from "./runtime-model-call.js";
 import { startHttpHost, type HttpHost } from "./http-host.js";
 import type { HybridRouterRuntimeBridge } from "./hybrid-router/index.js";
 import {
+  initNodeAirgapFromEnvOrFile,
+  mountNodeAirgapRoutes,
+} from "./airgap-runtime.js";
+import {
   mountLocalAiLabRoutes,
   type LocalAiLabHandle,
 } from "./local-ai-lab-host.js";
@@ -215,6 +219,7 @@ function requireHttp(host: RoleHost): HttpHost {
 /** Runs the selected roles; process tests start it with shorter timeouts. */
 export async function main(overrides: MainOverrides = {}): Promise<void> {
   const logger = createJsonLogger({ service: "node-services" });
+  initNodeAirgapFromEnvOrFile(process.env);
   const roleOverrides =
     overrides.agentRoomRequestTimeoutMs !== undefined
       ? { agentRoomRequestTimeoutMs: overrides.agentRoomRequestTimeoutMs }
@@ -245,8 +250,11 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
     let eagerDocument: Promise<RunningRole> | undefined;
     let eagerDocumentClaimed = false;
     let localAiLab: LocalAiLabHandle | undefined;
+    let unmountAirgapRoutes: (() => void) | undefined;
     const stopRoles = async (): Promise<void> => {
       const failures: unknown[] = [];
+      unmountAirgapRoutes?.();
+      unmountAirgapRoutes = undefined;
       if (localAiLab) {
         control.progress("role:local-ai-lab", "started");
         try {
@@ -311,6 +319,10 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
     try {
       control.signal.throwIfAborted();
       if (http && typeof http.mount === "function") {
+        unmountAirgapRoutes = mountNodeAirgapRoutes({
+          http,
+          logger: logger.child({ role: "airgap" }),
+        });
         localAiLab = await mountLocalAiLabRoutes({
           http,
           logger,

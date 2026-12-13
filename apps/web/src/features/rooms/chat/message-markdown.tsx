@@ -63,6 +63,12 @@ const InlineMermaidBlock = lazy(async () => ({
 
 const CODE_COLLAPSE_THRESHOLD = 24;
 const CODE_COLLAPSE_PREVIEW_LINES = 16;
+const VAULT_CITE_PREFIX = "[vault:" + "lvlt_";
+const VAULT_CITE_RE = new RegExp(
+  "\\[vault:" +
+    "lvlt_[\\w-]+\\|([^\\]|#\\r\\n]+)(?:#[^\\]|\\r\\n]+)?(?:\\|(L\\d+(?:-L?\\d+)?))?\\]",
+  "g",
+);
 const HIGHLIGHT_LANGUAGE_PATTERN =
   /^(?:tsx?|jsx?|typescript|javascript|[mc]js|py|python|go|golang|sh|bash|zsh|shell|jsonc?|ya?ml|sql|s?css|html|xml|svg|rs|rust)$/i;
 
@@ -230,6 +236,17 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   // Link targets change with the content; a new value only re-renders links.
   const links = { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl };
 
+  const cites: string[] = [];
+  const renderedMarkdown =
+    authorKind === "agent" && markdownBody.includes(VAULT_CITE_PREFIX)
+      ? markdownBody.replace(VAULT_CITE_RE, (m, p: string, l?: string) => {
+          if (!cites.includes(m)) cites.push(m);
+          const f = p.slice(p.lastIndexOf("/") + 1);
+          return "`" + (l ? `${f}:${l}` : f) + "`";
+        })
+      : markdownBody;
+  const vaultCites = cites.join("\n");
+
   return (
     <div
       className="message-markdown min-w-0 max-w-full [overflow-wrap:anywhere]"
@@ -268,9 +285,10 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
               : defaultUrlTransform(url)
           }
         >
-          {markdownBody}
+          {renderedMarkdown}
         </ReactMarkdown>
       </MarkdownLinksContext.Provider>
+      {vaultCites ? <div data-lv-cites={vaultCites} /> : null}
     </div>
   );
 });

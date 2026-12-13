@@ -87,6 +87,7 @@ function mountHudIsland(options: MountOptions = {}) {
   const resolveFilePaths = vi.fn(
     (_files: readonly File[]) => options.resolvedPaths ?? ["/tmp/demo.png"],
   );
+  const worldRadioAction = vi.fn();
 
   Object.defineProperty(window, "lingerHudIsland", {
     configurable: true,
@@ -115,6 +116,7 @@ function mountHudIsland(options: MountOptions = {}) {
       decide,
       handoffFiles,
       resolveFilePaths,
+      worldRadioAction,
     },
   });
 
@@ -157,6 +159,7 @@ function mountHudIsland(options: MountOptions = {}) {
     decide,
     handoffFiles,
     resolveFilePaths,
+    worldRadioAction,
     pushState: (snap: HudSnapshot) => stateListener?.(snap),
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(hudIslandMessages, nextLang));
@@ -878,5 +881,211 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
     );
     expect(pills[1]?.dataset.selected).toBe("true");
+  });
+
+  it("renders Raycast Braun World Radio pill, hover-expanded mini-card, flat paused wave, recall pulse, and preserves priority over radio", async () => {
+    vi.useFakeTimers();
+    // Aesthetic tokens: hairline borders & zero purple gradients.
+    expect(rawPage).toContain(
+      "--hud-radio-hairline: rgba(255, 255, 255, 0.08)",
+    );
+    expect(rawPage).toContain("--hud-radio-hairline: rgba(26, 26, 22, 0.1)");
+    expect(rawPage).not.toMatch(
+      /linear-gradient[^;]*purple|linear-gradient[^;]*#7c3aed|linear-gradient[^;]*#a855f7/iu,
+    );
+
+    const hud = mountHudIsland({
+      initialSnapshot: defaultSnapshot({
+        state: "ambient",
+        theme: "dark",
+        worldRadio: {
+          enabled: true,
+          playing: true,
+          buffering: false,
+          muted: false,
+          sourceMode: "world-radio",
+          airGapped: false,
+          stationId: "jp-tokyo-jwave",
+          stationName: "J-Wave 81.3",
+          city: "Tokyo",
+          countryCode: "🇯🇵JP",
+          localTime: "03:14",
+          icyTitle: "Nujabes — Feather",
+          weatherLabel: "Clear 14°C",
+          breakMode: {
+            active: true,
+            watchingCount: 2,
+            recalled: false,
+          },
+        },
+      }),
+    });
+    await Promise.resolve();
+
+    // Collapsed pill: 2-letter mono ISO keycap (stripped of any flag emojis), single truncated line, active 4-bar wave, hairline controls.
+    expect(document.getElementById("radio-iso-keycap")?.hidden).toBe(false);
+    expect(document.getElementById("radio-iso-keycap")?.textContent).toBe("JP");
+    expect(document.getElementById("pill-primary")?.textContent).toBe(
+      "Tokyo 03:14 · J-Wave 81.3",
+    );
+    expect(document.getElementById("radio-wave")?.dataset.active).toBe("true");
+    expect(document.getElementById("radio-next-btn")?.hidden).toBe(false);
+    expect(document.getElementById("radio-toggle-btn")?.hidden).toBe(false);
+    expect(document.getElementById("drawer")?.hidden).toBe(true);
+
+    // Clicking pill hairline buttons dispatches next / toggle.
+    document.getElementById("radio-next-btn")!.click();
+    document.getElementById("radio-toggle-btn")!.click();
+    expect(hud.worldRadioAction).toHaveBeenNthCalledWith(1, "next");
+    expect(hud.worldRadioAction).toHaveBeenNthCalledWith(2, "toggle");
+
+    // Hovering expands the mini-card within HUD_EXPANDED_MAX_HEIGHT (396).
+    document
+      .getElementById("island")!
+      .dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+    vi.advanceTimersByTime(180);
+    expect(document.getElementById("radio-panel")?.hidden).toBe(false);
+    const expandedCall = hud.setExpanded.mock.calls.at(-1)!;
+    expect(expandedCall[0]).toBe(true);
+    expect(Number(expandedCall[1])).toBeLessThanOrEqual(396);
+
+    expect(document.getElementById("radio-card-iso")?.textContent).toBe("JP");
+    expect(document.getElementById("radio-card-city")?.textContent).toBe(
+      "Tokyo",
+    );
+    expect(
+      document.getElementById("radio-card-clock-weather")?.textContent,
+    ).toBe("03:14 · Clear 14°C");
+    expect(document.getElementById("radio-card-station")?.textContent).toBe(
+      "J-Wave 81.3",
+    );
+    expect(document.getElementById("radio-card-icy")?.textContent).toBe(
+      "Nujabes — Feather",
+    );
+    expect(document.getElementById("radio-source-badge")?.textContent).toBe(
+      "Audio ↓ · ↑ 0 B",
+    );
+    expect(document.getElementById("radio-watching-badge")?.textContent).toBe(
+      "Break · Watching 2 Agents",
+    );
+
+    // Card actions: Roam Next, Mute, Open Break Stage.
+    document.getElementById("radio-card-next-btn")!.click();
+    document.getElementById("radio-card-mute-btn")!.click();
+    document.getElementById("radio-card-stage-btn")!.click();
+    expect(hud.worldRadioAction).toHaveBeenNthCalledWith(3, "next");
+    expect(hud.worldRadioAction).toHaveBeenNthCalledWith(4, "mute");
+    expect(hud.worldRadioAction).toHaveBeenNthCalledWith(5, "open_stage");
+
+    // Local Ambient + muted + Break Recall Pulse: flat wave + Local Ambient badge + warm recall banner.
+    hud.pushState(
+      defaultSnapshot({
+        state: "ambient",
+        theme: "dark",
+        worldRadio: {
+          enabled: true,
+          playing: false,
+          buffering: false,
+          muted: true,
+          sourceMode: "local-ambient",
+          airGapped: true,
+          stationId: "local-rain",
+          stationName: "Rain on Cedar",
+          city: "",
+          countryCode: "",
+          localTime: "",
+          breakMode: {
+            active: true,
+            watchingCount: 1,
+            recalled: true,
+            recallReason: "Builder finished tests",
+          },
+        },
+      }),
+    );
+    expect(document.getElementById("island")?.dataset.radioRecalled).toBe(
+      "true",
+    );
+    expect(document.getElementById("radio-panel")?.hidden).toBe(false);
+    expect(document.getElementById("radio-wave")?.dataset.active).toBe("false");
+    expect(document.getElementById("radio-card-wave")?.dataset.active).toBe(
+      "false",
+    );
+    expect(document.getElementById("radio-source-badge")?.textContent).toBe(
+      "Local Ambient · Air-Gapped",
+    );
+    expect(document.getElementById("radio-recall-banner")?.hidden).toBe(false);
+    expect(document.getElementById("radio-recall-title")?.textContent).toBe(
+      "Agent ready — Return to desk",
+    );
+    expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
+      "Builder finished tests",
+    );
+
+    document.getElementById("radio-recall-return-btn")!.click();
+    expect(hud.worldRadioAction).toHaveBeenLastCalledWith("break_recall");
+
+    // Strict priority: needs_you ALWAYS obscures radio pill & mini-card!
+    hud.pushState(
+      defaultSnapshot({
+        state: "needs_you",
+        needsYouItems: [
+          {
+            decisionId: "dec-urgent",
+            expectedVersion: 1,
+            roomId: "room-1",
+            roomName: "Deploy",
+            requesterName: "Ops",
+            kind: "runtime_permission",
+            title: "Run production migration",
+            riskTier: "high",
+            canInlineApprove: true,
+            requiresSecondStepConfirm: true,
+          },
+        ],
+        worldRadio: {
+          enabled: true,
+          playing: true,
+          buffering: false,
+          muted: false,
+          sourceMode: "world-radio",
+          airGapped: false,
+          stationId: "jp-tokyo-jwave",
+          stationName: "J-Wave 81.3",
+          city: "Tokyo",
+          countryCode: "JP",
+          localTime: "03:14",
+          breakMode: { active: true, watchingCount: 1, recalled: true },
+        },
+      }),
+    );
+    expect(document.getElementById("needs-you-panel")?.hidden).toBe(false);
+    expect(document.getElementById("radio-panel")?.hidden).toBe(true);
+    expect(document.getElementById("radio-iso-keycap")?.hidden).toBe(true);
+    expect(document.getElementById("radio-next-btn")?.hidden).toBe(true);
+    expect(document.getElementById("radio-toggle-btn")?.hidden).toBe(true);
+
+    // Strict priority: drop_hungry also completely hides radio UI.
+    hud.pushState(
+      defaultSnapshot({
+        state: "drop_hungry",
+        worldRadio: {
+          enabled: true,
+          playing: true,
+          buffering: false,
+          muted: false,
+          sourceMode: "world-radio",
+          airGapped: false,
+          stationId: "jp-tokyo-jwave",
+          stationName: "J-Wave 81.3",
+          city: "Tokyo",
+          countryCode: "JP",
+          localTime: "03:14",
+        },
+      }),
+    );
+    expect(document.getElementById("drop-panel")?.hidden).toBe(false);
+    expect(document.getElementById("radio-panel")?.hidden).toBe(true);
+    expect(document.getElementById("radio-iso-keycap")?.hidden).toBe(true);
   });
 });

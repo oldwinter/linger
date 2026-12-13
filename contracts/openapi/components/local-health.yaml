@@ -1,0 +1,1555 @@
+components:
+  responses:
+    LocalHealthApplyConflict:
+      description: >-
+        Tuning application conflicted with an in-flight apply or configuration
+        drift since the checkup report was read.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/LocalHealthApplyConflictErrorResponse"
+    LocalHealthRollbackConflict:
+      description: >-
+        Rollback detected manual configuration edits made after the tuning
+        snapshot was applied, or another rollback is already in progress.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/LocalHealthRollbackConflictErrorResponse"
+  schemas:
+    LocalHealthSummarySeverity:
+      description: Highest tenant-wide local model health severity across owned Local Computers.
+      type: string
+      enum:
+        - none
+        - collecting
+        - healthy
+        - advisory
+        - critical
+        - regressed
+      x-enum-varnames:
+        - LocalHealthSummarySeverityNone
+        - LocalHealthSummarySeverityCollecting
+        - LocalHealthSummarySeverityHealthy
+        - LocalHealthSummarySeverityAdvisory
+        - LocalHealthSummarySeverityCritical
+        - LocalHealthSummarySeverityRegressed
+
+    LocalHealthStatus:
+      description: Current local model health lifecycle state for one Local Computer.
+      type: string
+      enum:
+        - hidden_cloud_only
+        - collecting
+        - healthy
+        - advisory
+        - critical
+        - regressed
+      x-enum-varnames:
+        - LocalHealthStatusHiddenCloudOnly
+        - LocalHealthStatusCollecting
+        - LocalHealthStatusHealthy
+        - LocalHealthStatusAdvisory
+        - LocalHealthStatusCritical
+        - LocalHealthStatusRegressed
+
+    LocalHealthEngineKind:
+      description: Active local inference engine family observed on the Local Computer.
+      type: string
+      enum:
+        - llamacpp
+        - omlx_managed
+        - omlx_attached
+        - ollama
+        - lmstudio
+        - byok_other
+        - none
+      x-enum-varnames:
+        - LocalHealthEngineKindLlamacpp
+        - LocalHealthEngineKindOmlxManaged
+        - LocalHealthEngineKindOmlxAttached
+        - LocalHealthEngineKindOllama
+        - LocalHealthEngineKindLmstudio
+        - LocalHealthEngineKindByokOther
+        - LocalHealthEngineKindNone
+
+    LocalHealthRuleId:
+      description: Deterministic local model health checkup rule identifier.
+      type: string
+      enum:
+        - R01_OOM_STEPDOWN
+        - R02_EXTERNAL_VRAM_CONTENTION
+        - R03_QUEUE_CONTENTION
+        - R04_KV_CACHE_THRASH
+        - R05_DECODE_TOO_SLOW_FOR_TIER
+        - R06_REASONING_BLOAT
+        - R07_TTL_TOO_SHORT_COLD_CHURN
+        - R08_TTL_TOO_LONG_MEM_PRESSURE
+        - R09_STANDBY_BG_STARVATION
+        - R10_OMLX_STALL_OR_ERROR_SPIKE
+        - R11_THERMAL_THROTTLE_SUSTAINED
+        - R12_HEADROOM_UPGRADE_OPPORTUNITY
+      x-enum-varnames:
+        - LocalHealthRuleR01OomStepdown
+        - LocalHealthRuleR02ExternalVramContention
+        - LocalHealthRuleR03QueueContention
+        - LocalHealthRuleR04KvCacheThrash
+        - LocalHealthRuleR05DecodeTooSlowForTier
+        - LocalHealthRuleR06ReasoningBloat
+        - LocalHealthRuleR07TtlTooShortColdChurn
+        - LocalHealthRuleR08TtlTooLongMemPressure
+        - LocalHealthRuleR09StandbyBgStarvation
+        - LocalHealthRuleR10OmlxStallOrErrorSpike
+        - LocalHealthRuleR11ThermalThrottleSustained
+        - LocalHealthRuleR12HeadroomUpgradeOpportunity
+
+    LocalHealthFindingSeverity:
+      type: string
+      enum:
+        - critical
+        - advisory
+      x-enum-varnames:
+        - LocalHealthFindingSeverityCritical
+        - LocalHealthFindingSeverityAdvisory
+
+    LocalHealthConfidence:
+      type: string
+      enum:
+        - high
+        - medium
+      x-enum-varnames:
+        - LocalHealthConfidenceHigh
+        - LocalHealthConfidenceMedium
+
+    LocalHealthImpactCategory:
+      type: string
+      enum:
+        - stability
+        - reliability
+        - latency
+        - memory
+        - quality_upgrade
+      x-enum-varnames:
+        - LocalHealthImpactCategoryStability
+        - LocalHealthImpactCategoryReliability
+        - LocalHealthImpactCategoryLatency
+        - LocalHealthImpactCategoryMemory
+        - LocalHealthImpactCategoryQualityUpgrade
+
+    LocalHealthActionKind:
+      type: string
+      enum:
+        - apply_tuning
+        - manual_guide
+      x-enum-varnames:
+        - LocalHealthActionKindApplyTuning
+        - LocalHealthActionKindManualGuide
+
+    LocalHealthRiskLevel:
+      type: string
+      enum:
+        - low
+        - medium
+        - high
+      x-enum-varnames:
+        - LocalHealthRiskLevelLow
+        - LocalHealthRiskLevelMedium
+        - LocalHealthRiskLevelHigh
+
+    LocalHealthAutoRiskLevel:
+      description: Maximum risk tier eligible for future safe automatic tuning.
+      type: string
+      enum:
+        - low
+        - medium
+      x-enum-varnames:
+        - LocalHealthAutoRiskLevelLow
+        - LocalHealthAutoRiskLevelMedium
+
+    LocalHealthApplyPolicy:
+      description: Whether a finding requires explicit user confirmation or is eligible for future safe auto-apply.
+      type: string
+      enum:
+        - confirm_required
+        - auto_eligible
+      x-enum-varnames:
+        - LocalHealthApplyPolicyConfirmRequired
+        - LocalHealthApplyPolicyAutoEligible
+
+    LocalHealthParamLayer:
+      description: Control plane layer that owns one tuning parameter change.
+      type: string
+      enum:
+        - daemon
+        - teamhub
+        - external
+      x-enum-varnames:
+        - LocalHealthParamLayerDaemon
+        - LocalHealthParamLayerTeamhub
+        - LocalHealthParamLayerExternal
+
+    LocalHealthTriggerMode:
+      type: string
+      enum:
+        - periodic
+        - critical_event
+        - manual
+      x-enum-varnames:
+        - LocalHealthTriggerModePeriodic
+        - LocalHealthTriggerModeCriticalEvent
+        - LocalHealthTriggerModeManual
+
+    LocalHealthReportSeverity:
+      type: string
+      enum:
+        - healthy
+        - advisory
+        - critical
+      x-enum-varnames:
+        - LocalHealthReportSeverityHealthy
+        - LocalHealthReportSeverityAdvisory
+        - LocalHealthReportSeverityCritical
+
+    LocalHealthReportStatus:
+      type: string
+      enum:
+        - ready
+        - viewed
+        - partially_applied
+        - applied
+        - dismissed
+        - snoozed
+        - superseded
+      x-enum-varnames:
+        - LocalHealthReportStatusReady
+        - LocalHealthReportStatusViewed
+        - LocalHealthReportStatusPartiallyApplied
+        - LocalHealthReportStatusApplied
+        - LocalHealthReportStatusDismissed
+        - LocalHealthReportStatusSnoozed
+        - LocalHealthReportStatusSuperseded
+
+    LocalHealthExecutionMode:
+      type: string
+      enum:
+        - user_confirmed
+        - auto_safe
+      x-enum-varnames:
+        - LocalHealthExecutionModeUserConfirmed
+        - LocalHealthExecutionModeAutoSafe
+
+    LocalHealthSnapshotStatus:
+      type: string
+      enum:
+        - pending_apply
+        - applying
+        - applied
+        - rolling_back
+        - rolled_back
+        - rolled_back_on_error
+        - failed_needs_reconcile
+      x-enum-varnames:
+        - LocalHealthSnapshotStatusPendingApply
+        - LocalHealthSnapshotStatusApplying
+        - LocalHealthSnapshotStatusApplied
+        - LocalHealthSnapshotStatusRollingBack
+        - LocalHealthSnapshotStatusRolledBack
+        - LocalHealthSnapshotStatusRolledBackOnError
+        - LocalHealthSnapshotStatusFailedNeedsReconcile
+
+    LocalHealthDeltaDirection:
+      type: string
+      enum:
+        - improved
+        - neutral
+        - regressed
+      x-enum-varnames:
+        - LocalHealthDeltaDirectionImproved
+        - LocalHealthDeltaDirectionNeutral
+        - LocalHealthDeltaDirectionRegressed
+
+    LocalHealthVerificationVerdict:
+      type: string
+      enum:
+        - collecting
+        - improved
+        - neutral
+        - regressed
+        - inconclusive_low_sample
+        - inconclusive_config_drifted
+        - rolled_back
+      x-enum-varnames:
+        - LocalHealthVerificationVerdictCollecting
+        - LocalHealthVerificationVerdictImproved
+        - LocalHealthVerificationVerdictNeutral
+        - LocalHealthVerificationVerdictRegressed
+        - LocalHealthVerificationVerdictInconclusiveLowSample
+        - LocalHealthVerificationVerdictInconclusiveConfigDrifted
+        - LocalHealthVerificationVerdictRolledBack
+
+    LocalHealthPolicyMode:
+      type: string
+      enum:
+        - recommend_only
+        - auto_safe
+        - disabled
+      x-enum-varnames:
+        - LocalHealthPolicyModeRecommendOnly
+        - LocalHealthPolicyModeAutoSafe
+        - LocalHealthPolicyModeDisabled
+
+    LocalHealthDismissAction:
+      type: string
+      enum:
+        - snooze
+        - dismiss
+        - mark_viewed
+      x-enum-varnames:
+        - LocalHealthDismissActionSnooze
+        - LocalHealthDismissActionDismiss
+        - LocalHealthDismissActionMarkViewed
+
+    LocalHealthApplyConflictErrorCode:
+      type: string
+      enum:
+        - APPLY_IN_PROGRESS
+        - CONFIG_DRIFTED
+      x-enum-varnames:
+        - LocalHealthApplyConflictApplyInProgress
+        - LocalHealthApplyConflictConfigDrifted
+
+    LocalHealthRollbackConflictErrorCode:
+      type: string
+      enum:
+        - MANUAL_DRIFT_DETECTED
+        - ROLLBACK_IN_PROGRESS
+      x-enum-varnames:
+        - LocalHealthRollbackConflictManualDriftDetected
+        - LocalHealthRollbackConflictRollbackInProgress
+
+    LocalHealthParamValue:
+      description: Scalar parameter value used to interpolate localized benefit and cost copy.
+      oneOf:
+        - type: string
+        - type: number
+          format: double
+
+    LocalHealthTemplateParams:
+      description: Structured key-value map for localized benefit or cost message interpolation.
+      type: object
+      maxProperties: 16
+      additionalProperties:
+        $ref: "#/components/schemas/LocalHealthParamValue"
+
+    LocalHealthSamplingProgress:
+      description: Sample gate progress before automatic periodic checkup reports are emitted.
+      type: object
+      additionalProperties: false
+      required:
+        - valid_turns
+        - min_sample_turns
+        - active_hours
+        - min_active_hours
+        - ready
+        - window_days
+      properties:
+        valid_turns:
+          type: integer
+          minimum: 0
+        min_sample_turns:
+          type: integer
+          minimum: 1
+        active_hours:
+          type: number
+          format: double
+          minimum: 0
+        min_active_hours:
+          type: number
+          format: double
+          minimum: 0
+        ready:
+          type: boolean
+        window_days:
+          type: integer
+          minimum: 1
+          maximum: 365
+
+    LocalHealthWindowMetrics:
+      description: Deterministic aggregated local inference metrics over a checkup or verification window.
+      type: object
+      additionalProperties: false
+      required:
+        - error_rate_pct
+        - user_cancel_rate_pct
+        - cold_load_rate_pct
+        - standby_reject_count
+        - oom_stepdown_count
+        - thermal_throttle_count
+        - omlx_stall_count
+        - valid_turns
+      properties:
+        decode_tok_s_avg:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        decode_tok_s_p50:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        decode_tok_s_p95:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        ttft_ms_p50:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        ttft_ms_p95:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        cache_hit_rate_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          nullable: true
+        queued_ms_p95:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+        error_rate_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        user_cancel_rate_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        cold_load_rate_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        standby_reject_count:
+          type: integer
+          format: int64
+          minimum: 0
+        oom_stepdown_count:
+          type: integer
+          format: int64
+          minimum: 0
+        thermal_throttle_count:
+          type: integer
+          format: int64
+          minimum: 0
+        omlx_stall_count:
+          type: integer
+          format: int64
+          minimum: 0
+        reasoning_token_ratio_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          nullable: true
+        valid_turns:
+          type: integer
+          format: int64
+          minimum: 0
+
+    LocalHealthAutoRollbackGuard:
+      description: Regression guard thresholds frozen with a finding and evaluated during post-tuning verification.
+      type: object
+      additionalProperties: false
+      required:
+        - window_sec
+        - min_turns
+        - max_error_rate_delta_pct
+        - max_decode_tok_s_drop_pct
+        - max_ttft_ms_increase_pct
+        - max_new_oom_stepdowns
+        - max_user_cancel_rate_delta_pct
+      properties:
+        window_sec:
+          type: integer
+          minimum: 60
+        min_turns:
+          type: integer
+          minimum: 1
+        max_error_rate_delta_pct:
+          type: number
+          format: double
+          minimum: 0
+        max_decode_tok_s_drop_pct:
+          type: number
+          format: double
+          minimum: 0
+        max_ttft_ms_increase_pct:
+          type: number
+          format: double
+          minimum: 0
+        max_new_oom_stepdowns:
+          type: integer
+          minimum: 0
+        max_user_cancel_rate_delta_pct:
+          type: number
+          format: double
+          minimum: 0
+
+    LocalHealthEvidenceMetric:
+      description: Single structured numeric measurement supporting a diagnostic finding.
+      type: object
+      additionalProperties: false
+      required:
+        - key
+        - value
+        - unit
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        value:
+          type: number
+          format: double
+        unit:
+          type: string
+          maxLength: 32
+        threshold:
+          type: number
+          format: double
+          nullable: true
+        baseline_value:
+          type: number
+          format: double
+          nullable: true
+
+    LocalHealthExternalHolder:
+      description: External desktop application holding significant GPU VRAM or unified memory.
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - memory_gb
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        memory_gb:
+          type: number
+          format: double
+          minimum: 0
+
+    LocalHealthParamDiff:
+      description: Exact before and after configuration diff for one tuning knob.
+      type: object
+      additionalProperties: false
+      required:
+        - knob_key
+        - layer
+        - before_value
+        - after_value
+      properties:
+        knob_key:
+          type: string
+          minLength: 1
+          maxLength: 160
+        layer:
+          $ref: "#/components/schemas/LocalHealthParamLayer"
+        target_id:
+          type: string
+          maxLength: 160
+          nullable: true
+        before_value:
+          type: string
+          maxLength: 512
+        after_value:
+          type: string
+          maxLength: 512
+        unit:
+          type: string
+          maxLength: 32
+          nullable: true
+
+    LocalHealthManualCommandKind:
+      description: Distinguishes copyable CLI commands from localized UI guidance steps.
+      type: string
+      enum:
+        - shell_command
+        - ui_instruction
+      x-enum-varnames:
+        - LocalHealthManualCommandKindShellCommand
+        - LocalHealthManualCommandKindUiInstruction
+
+    LocalHealthManualCommand:
+      description: Copyable shell or UI guidance instruction for read-only external engines or manual actions.
+      type: object
+      additionalProperties: false
+      required:
+        - engine
+        - label_code
+        - command
+      properties:
+        engine:
+          $ref: "#/components/schemas/LocalHealthEngineKind"
+        label_code:
+          type: string
+          minLength: 1
+          maxLength: 64
+        command:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        kind:
+          $ref: "#/components/schemas/LocalHealthManualCommandKind"
+
+    LocalHealthFinding:
+      description: Deterministic diagnostic finding with structured evidence, parameter diffs, and rollback guard.
+      type: object
+      additionalProperties: false
+      required:
+        - finding_id
+        - rule_id
+        - dedup_fingerprint
+        - severity
+        - confidence
+        - impact_category
+        - model_id
+        - engine
+        - evidence_rule_ids
+        - bottleneck_code
+        - action_kind
+        - writable
+        - requires_reload
+        - estimated_reload_sec
+        - risk_level
+        - apply_policy
+        - auto_rollback_guard
+        - evidence_metrics
+        - sparkline_points
+        - external_holders
+        - param_diffs
+        - manual_commands
+        - benefit_code
+        - benefit_params
+        - cost_code
+        - cost_params
+        - applied
+        - dismissed
+      properties:
+        finding_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        rule_id:
+          $ref: "#/components/schemas/LocalHealthRuleId"
+        dedup_fingerprint:
+          type: string
+          minLength: 1
+          maxLength: 128
+        severity:
+          $ref: "#/components/schemas/LocalHealthFindingSeverity"
+        confidence:
+          $ref: "#/components/schemas/LocalHealthConfidence"
+        impact_category:
+          $ref: "#/components/schemas/LocalHealthImpactCategory"
+        model_id:
+          type: string
+          maxLength: 160
+        engine:
+          type: string
+          maxLength: 64
+        evidence_rule_ids:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/LocalHealthRuleId"
+        bottleneck_code:
+          type: string
+          minLength: 1
+          maxLength: 64
+        action_kind:
+          $ref: "#/components/schemas/LocalHealthActionKind"
+        writable:
+          type: boolean
+        requires_reload:
+          type: boolean
+        estimated_reload_sec:
+          type: integer
+          minimum: 0
+        risk_level:
+          $ref: "#/components/schemas/LocalHealthRiskLevel"
+        apply_policy:
+          $ref: "#/components/schemas/LocalHealthApplyPolicy"
+        auto_rollback_guard:
+          $ref: "#/components/schemas/LocalHealthAutoRollbackGuard"
+        evidence_metrics:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/LocalHealthEvidenceMetric"
+        sparkline_points:
+          type: array
+          maxItems: 168
+          items:
+            type: number
+            format: double
+        sparkline_threshold:
+          type: number
+          format: double
+          nullable: true
+        external_holders:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LocalHealthExternalHolder"
+        param_diffs:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LocalHealthParamDiff"
+        manual_commands:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/LocalHealthManualCommand"
+        benefit_code:
+          type: string
+          minLength: 1
+          maxLength: 64
+        benefit_params:
+          $ref: "#/components/schemas/LocalHealthTemplateParams"
+        cost_code:
+          type: string
+          minLength: 1
+          maxLength: 64
+        cost_params:
+          $ref: "#/components/schemas/LocalHealthTemplateParams"
+        applied:
+          type: boolean
+        dismissed:
+          type: boolean
+
+    LocalHealthReportSummary:
+      description: Compact history item for a previously generated local health checkup report.
+      type: object
+      additionalProperties: false
+      required:
+        - report_id
+        - trigger_mode
+        - severity
+        - health_score
+        - sample_turns
+        - low_sample_warning
+        - status
+        - primary_bottleneck_code
+        - finding_count
+        - created_at_ms
+      properties:
+        report_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        trigger_mode:
+          $ref: "#/components/schemas/LocalHealthTriggerMode"
+        severity:
+          $ref: "#/components/schemas/LocalHealthReportSeverity"
+        health_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        sample_turns:
+          type: integer
+          minimum: 0
+        low_sample_warning:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/LocalHealthReportStatus"
+        primary_bottleneck_code:
+          type: string
+          maxLength: 64
+        finding_count:
+          type: integer
+          minimum: 0
+        created_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+
+    LocalHealthReport:
+      description: Complete locally computed diagnostic checkup report with ranked findings and frozen metrics.
+      type: object
+      additionalProperties: false
+      required:
+        - report_id
+        - computer_id
+        - hardware_fingerprint
+        - trigger_mode
+        - severity
+        - health_score
+        - window_start_ms
+        - window_end_ms
+        - sample_turns
+        - low_sample_warning
+        - status
+        - primary_bottleneck_code
+        - findings
+        - secondary_findings
+        - metrics
+        - created_at_ms
+      properties:
+        report_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        hardware_fingerprint:
+          type: string
+          maxLength: 128
+        trigger_mode:
+          $ref: "#/components/schemas/LocalHealthTriggerMode"
+        severity:
+          $ref: "#/components/schemas/LocalHealthReportSeverity"
+        health_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        window_start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        window_end_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        sample_turns:
+          type: integer
+          minimum: 0
+        low_sample_warning:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/LocalHealthReportStatus"
+        primary_bottleneck_code:
+          type: string
+          maxLength: 64
+        findings:
+          type: array
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/LocalHealthFinding"
+        secondary_findings:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LocalHealthFinding"
+        metrics:
+          $ref: "#/components/schemas/LocalHealthWindowMetrics"
+        created_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        notified_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        snoozed_until_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        dismissed_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+
+    LocalHealthTuningSnapshot:
+      description: Immutable configuration snapshot recorded before one-click tuning application to guarantee rollback.
+      type: object
+      additionalProperties: false
+      required:
+        - snapshot_id
+        - idempotency_key
+        - report_id
+        - finding_ids
+        - computer_id
+        - execution_mode
+        - status
+        - param_diffs
+        - can_rollback
+        - created_at_ms
+      properties:
+        snapshot_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        idempotency_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+        report_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        finding_ids:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        execution_mode:
+          $ref: "#/components/schemas/LocalHealthExecutionMode"
+        status:
+          $ref: "#/components/schemas/LocalHealthSnapshotStatus"
+        param_diffs:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/LocalHealthParamDiff"
+        applied_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        rolled_back_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        rollback_reason:
+          type: string
+          maxLength: 128
+          nullable: true
+        can_rollback:
+          type: boolean
+        error_detail:
+          type: string
+          maxLength: 512
+          nullable: true
+        created_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+
+    LocalHealthMetricDelta:
+      description: Before-versus-after comparison for one metric during post-tuning verification.
+      type: object
+      additionalProperties: false
+      required:
+        - metric_key
+        - before_value
+        - after_value
+        - delta_pct
+        - unit
+        - direction
+      properties:
+        metric_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        before_value:
+          type: number
+          format: double
+        after_value:
+          type: number
+          format: double
+        delta_pct:
+          type: number
+          format: double
+        unit:
+          type: string
+          maxLength: 32
+        direction:
+          $ref: "#/components/schemas/LocalHealthDeltaDirection"
+
+    LocalHealthVerification:
+      description: Post-tuning 48-hour / N-turn baseline comparison and regression verdict.
+      type: object
+      additionalProperties: false
+      required:
+        - verification_id
+        - snapshot_id
+        - report_id
+        - computer_id
+        - baseline_start_ms
+        - baseline_end_ms
+        - eval_start_ms
+        - eval_target_end_ms
+        - min_post_turns
+        - post_valid_turns
+        - baseline_metrics
+        - post_metrics
+        - deltas
+        - verdict
+        - rollback_recommended
+        - auto_rollback_triggered
+        - updated_at_ms
+      properties:
+        verification_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        snapshot_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        report_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        baseline_start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        baseline_end_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        eval_start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        eval_target_end_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        min_post_turns:
+          type: integer
+          minimum: 1
+        post_valid_turns:
+          type: integer
+          minimum: 0
+        baseline_metrics:
+          $ref: "#/components/schemas/LocalHealthWindowMetrics"
+        post_metrics:
+          $ref: "#/components/schemas/LocalHealthWindowMetrics"
+        deltas:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LocalHealthMetricDelta"
+        verdict:
+          $ref: "#/components/schemas/LocalHealthVerificationVerdict"
+        rollback_recommended:
+          type: boolean
+        auto_rollback_triggered:
+          type: boolean
+        evaluated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        updated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+
+    LocalHealthPolicy:
+      description: Local checkup cadence, verification window, and future auto-apply policy on one Local Computer.
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - periodic_interval_hours
+        - verification_hours
+        - min_sample_turns
+        - max_auto_risk_level
+        - auto_rollback_enabled
+        - updated_at_ms
+      properties:
+        mode:
+          $ref: "#/components/schemas/LocalHealthPolicyMode"
+        periodic_interval_hours:
+          type: integer
+          minimum: 24
+          maximum: 720
+        verification_hours:
+          type: integer
+          minimum: 6
+          maximum: 168
+        min_sample_turns:
+          type: integer
+          minimum: 5
+          maximum: 200
+        max_auto_risk_level:
+          $ref: "#/components/schemas/LocalHealthAutoRiskLevel"
+        auto_rollback_enabled:
+          type: boolean
+        updated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+
+    LocalHealthPolicyPatch:
+      description: Partial update to a Local Computer's health checkup policy.
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          $ref: "#/components/schemas/LocalHealthPolicyMode"
+        periodic_interval_hours:
+          type: integer
+          minimum: 24
+          maximum: 720
+        verification_hours:
+          type: integer
+          minimum: 6
+          maximum: 168
+        min_sample_turns:
+          type: integer
+          minimum: 5
+          maximum: 200
+        max_auto_risk_level:
+          $ref: "#/components/schemas/LocalHealthAutoRiskLevel"
+        auto_rollback_enabled:
+          type: boolean
+
+    LocalHealthComputerSummary:
+      description: Lightweight per-computer health summary for ambient badges, Live Center, and Desktop tray surfaces.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - computer_name
+        - online
+        - supported
+        - viewer_is_owner
+        - writable
+        - engine_kind
+        - status
+        - health_score
+        - sample_turns
+        - min_sample_turns
+        - actionable_finding_count
+        - rollback_recommended
+        - updated_at_ms
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        computer_name:
+          type: string
+          maxLength: 200
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        viewer_is_owner:
+          type: boolean
+        writable:
+          type: boolean
+        engine_kind:
+          $ref: "#/components/schemas/LocalHealthEngineKind"
+        status:
+          $ref: "#/components/schemas/LocalHealthStatus"
+        health_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        sample_turns:
+          type: integer
+          minimum: 0
+        min_sample_turns:
+          type: integer
+          minimum: 1
+        active_report_id:
+          type: string
+          maxLength: 128
+          nullable: true
+        active_report_fingerprint:
+          type: string
+          maxLength: 128
+          nullable: true
+        top_rule_id:
+          allOf:
+            - $ref: "#/components/schemas/LocalHealthRuleId"
+          nullable: true
+        top_bottleneck_code:
+          type: string
+          maxLength: 64
+          nullable: true
+        actionable_finding_count:
+          type: integer
+          minimum: 0
+        snoozed_until_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        verification_verdict:
+          allOf:
+            - $ref: "#/components/schemas/LocalHealthVerificationVerdict"
+          nullable: true
+        rollback_recommended:
+          type: boolean
+        updated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+
+    TenantLocalHealthSummaryResponse:
+      description: Lightweight tenant-wide rollup of local model health across the viewer's Local Computers.
+      type: object
+      additionalProperties: false
+      required:
+        - highest_severity
+        - actionable_count
+        - regressed_count
+        - computers
+      properties:
+        highest_severity:
+          $ref: "#/components/schemas/LocalHealthSummarySeverity"
+        actionable_count:
+          type: integer
+          minimum: 0
+        regressed_count:
+          type: integer
+          minimum: 0
+        computers:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/LocalHealthComputerSummary"
+
+    LocalHealthOverviewResponse:
+      description: Full local model health overview for one Local Computer, including reports, snapshots, verification, and policy.
+      type: object
+      additionalProperties: false
+      required:
+        - supported
+        - computer_id
+        - online
+        - viewer_is_owner
+        - writable
+        - engine_kind
+        - status
+        - health_score
+        - daemon_config_gen
+        - sampling_progress
+        - current_metrics
+        - latest_report
+        - recent_reports
+        - active_verification
+        - snapshots
+        - policy
+      properties:
+        supported:
+          type: boolean
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        viewer_is_owner:
+          type: boolean
+        writable:
+          type: boolean
+        engine_kind:
+          $ref: "#/components/schemas/LocalHealthEngineKind"
+        status:
+          $ref: "#/components/schemas/LocalHealthStatus"
+        health_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        daemon_config_gen:
+          type: integer
+          format: int64
+          minimum: 0
+        sampling_progress:
+          $ref: "#/components/schemas/LocalHealthSamplingProgress"
+        current_metrics:
+          $ref: "#/components/schemas/LocalHealthWindowMetrics"
+        latest_report:
+          allOf:
+            - $ref: "#/components/schemas/LocalHealthReport"
+          nullable: true
+        recent_reports:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LocalHealthReportSummary"
+        active_verification:
+          allOf:
+            - $ref: "#/components/schemas/LocalHealthVerification"
+          nullable: true
+        snapshots:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LocalHealthTuningSnapshot"
+        policy:
+          $ref: "#/components/schemas/LocalHealthPolicy"
+
+    RunLocalHealthCheckupRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        force:
+          description: When true, emit an on-demand report during the sampling window with low_sample_warning set.
+          type: boolean
+
+    RunLocalHealthCheckupResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - report
+        - overview
+      properties:
+        report:
+          $ref: "#/components/schemas/LocalHealthReport"
+        overview:
+          $ref: "#/components/schemas/LocalHealthOverviewResponse"
+
+    ApplyLocalHealthTuningRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - report_id
+        - finding_ids
+        - idempotency_key
+      properties:
+        report_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        finding_ids:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        idempotency_key:
+          $ref: "./common.yaml#/components/schemas/IdempotencyKey"
+        expected_daemon_config_gen:
+          type: integer
+          format: int64
+          minimum: 0
+
+    ApplyLocalHealthTuningResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - snapshot
+        - pending_agent_switches
+        - reload_required
+        - estimated_reload_sec
+      properties:
+        snapshot:
+          $ref: "#/components/schemas/LocalHealthTuningSnapshot"
+        verification:
+          allOf:
+            - $ref: "#/components/schemas/LocalHealthVerification"
+          nullable: true
+        pending_agent_switches:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        reload_required:
+          type: boolean
+        estimated_reload_sec:
+          type: integer
+          minimum: 0
+
+    RollbackLocalHealthTuningRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - snapshot_id
+        - idempotency_key
+      properties:
+        snapshot_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        idempotency_key:
+          $ref: "./common.yaml#/components/schemas/IdempotencyKey"
+        force:
+          type: boolean
+        skip_drifted_keys:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 128
+
+    RollbackLocalHealthTuningResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - snapshot
+        - restored_keys
+        - skipped_keys
+      properties:
+        snapshot:
+          $ref: "#/components/schemas/LocalHealthTuningSnapshot"
+        restored_keys:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+        skipped_keys:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+
+    DismissLocalHealthFindingRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - report_id
+        - action
+      properties:
+        report_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        action:
+          $ref: "#/components/schemas/LocalHealthDismissAction"
+        finding_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        rule_id:
+          $ref: "#/components/schemas/LocalHealthRuleId"
+        dedup_fingerprint:
+          type: string
+          minLength: 1
+          maxLength: 128
+        snooze_days:
+          type: integer
+          minimum: 1
+          maximum: 90
+
+    DismissLocalHealthFindingResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ok
+        - report_status
+      properties:
+        ok:
+          type: boolean
+        report_status:
+          $ref: "#/components/schemas/LocalHealthReportStatus"
+        muted_until_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+
+    UpdateLocalHealthPolicyResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - policy
+      properties:
+        policy:
+          $ref: "#/components/schemas/LocalHealthPolicy"
+
+    LocalHealthApplyConflictError:
+      description: Error payload returned when tuning application hits concurrency or configuration drift.
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+        - request_id
+      properties:
+        code:
+          $ref: "#/components/schemas/LocalHealthApplyConflictErrorCode"
+        message:
+          type: string
+          minLength: 1
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        drifted_keys:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+        details:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/ErrorDetail"
+        retryable:
+          type: boolean
+          default: false
+
+    LocalHealthApplyConflictErrorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          $ref: "#/components/schemas/LocalHealthApplyConflictError"
+
+    LocalHealthRollbackConflictError:
+      description: Error payload returned when rollback detects manual configuration drift or an in-progress rollback.
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+        - request_id
+        - drifted_keys
+      properties:
+        code:
+          $ref: "#/components/schemas/LocalHealthRollbackConflictErrorCode"
+        message:
+          type: string
+          minLength: 1
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        drifted_keys:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+        details:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/ErrorDetail"
+        retryable:
+          type: boolean
+          default: false
+
+    LocalHealthRollbackConflictErrorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          $ref: "#/components/schemas/LocalHealthRollbackConflictError"

@@ -213,6 +213,8 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/data",
       "/t/tenant-northstar/settings/recovery",
+      "/t/tenant-northstar/settings/modules",
+      "/t/tenant-northstar/settings/companion",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -221,6 +223,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/knowledge-vaults",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -452,6 +455,8 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/data",
       "/t/tenant-northstar/settings/recovery",
+      "/t/tenant-northstar/settings/modules",
+      "/t/tenant-northstar/settings/companion",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -460,6 +465,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/knowledge-vaults",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -594,6 +600,8 @@ describe("Browser preferences", () => {
     "room-unread-filter.v1:account-a",
     "primary-navigation.v1:account-a",
     "room-sidebar-organization.v1:account-a",
+    "linger:helper-sidebar-grouping:account-a:tenant-a",
+    "linger:helper-collapsed-purposes:tenant-a",
     "desktop-notification-pause.v1:account-a",
     "global-search-recent.v2:tenant-a",
     "library-recent-documents.v1:account-a.tenant-a",
@@ -624,6 +632,7 @@ describe("Browser preferences", () => {
       "Room list filter",
       "Left navigation order and visibility",
       "Room list order and sections",
+      "Helper list grouping",
       "Desktop notification pause",
       "Recent searches",
       "Recently opened documents",
@@ -716,6 +725,8 @@ describe("Browser preferences", () => {
       "Shortcuts",
       "Data & Migration",
       "Local Mirror & Recovery",
+      "Core Modules",
+      "Companion",
     ]);
 
     const devices = within(settingsNav).getByText("Devices").parentElement!;
@@ -736,7 +747,13 @@ describe("Browser preferences", () => {
       within(aiAndVoice)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["Models", "Background models", "Voice", "Privacy Airlock"]);
+    ).toEqual([
+      "Models",
+      "Background models",
+      "Voice",
+      "Privacy Airlock",
+      "Knowledge Vaults",
+    ]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();

@@ -6,8 +6,14 @@ import https from "node:https";
 
 import { z } from "zod";
 
+import { isAirgapPermittedUrl } from "@linger/service-kit/airgap";
+
 import type { Translate } from "../i18n/language.js";
 import type { SetupDiagnosticsSend } from "../shared/setup.js";
+import {
+  isDesktopAirgapEnabled,
+  recordDesktopAirgapBlocked,
+} from "./airgap-guard.js";
 import { dialogMessages as m } from "./dialogs.messages.js";
 import { hasControlChars } from "./navigation.js";
 import { isRestrictedNetworkHost } from "./update-manifest.js";
@@ -237,6 +243,13 @@ const refusal = async (response: Response): Promise<DiagnosticsUploadError> => {
 export const uploadDiagnostics = async (
   options: DiagnosticsUploadOptions,
 ): Promise<string> => {
+  if (isDesktopAirgapEnabled() && !isAirgapPermittedUrl(options.endpoint)) {
+    recordDesktopAirgapBlocked("sync", "diagnostics", options.endpoint);
+    throw new DiagnosticsUploadError(
+      "Diagnostics upload is blocked while Air-Gapped Mode is active.",
+      false,
+    );
+  }
   if (!isUploadUrl(options.endpoint))
     throw new DiagnosticsUploadError(
       "The upload address must use https",
@@ -326,6 +339,13 @@ const put = async (
   headers: Record<string, string>,
   options: DiagnosticsUploadOptions,
 ): Promise<void> => {
+  if (isDesktopAirgapEnabled() && !isAirgapPermittedUrl(url)) {
+    recordDesktopAirgapBlocked("sync", "diagnostics", url);
+    throw new DiagnosticsUploadError(
+      "Diagnostics upload is blocked while Air-Gapped Mode is active.",
+      false,
+    );
+  }
   const handle = await openRegularBundleFile(options.file);
   const source = handle.createReadStream({ autoClose: true });
   return new Promise((resolve, reject) => {
@@ -615,6 +635,15 @@ export const sendWithPrompts = async (
   sender: DiagnosticsSender,
   prompts: DiagnosticsPrompts,
 ): Promise<void> => {
+  if (isDesktopAirgapEnabled()) {
+    recordDesktopAirgapBlocked("sync", "diagnostics", "diagnostics-upload");
+    await prompts.failed({
+      phase: "failed",
+      error: "Diagnostics upload is blocked while Air-Gapped Mode is active.",
+      retry: false,
+    });
+    return;
+  }
   if (sender.state().phase !== "confirm") {
     if (!sender.idle()) return prompts.busy();
     await sender.start();

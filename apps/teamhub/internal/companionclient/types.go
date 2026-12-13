@@ -245,6 +245,7 @@ type AuthInput struct {
 type RecoveryPhraseInput struct {
 	Action   string // "generate" | "unlock"
 	Mnemonic string
+	VaultID  string
 }
 
 // RecoveryPhraseResult returns vault initialization status and (once only, on
@@ -348,6 +349,7 @@ type CustomDomainResult struct {
 	Slug              string `json:"slug"`
 	Domain            string `json:"domain"`
 	Status            string `json:"status"`
+	TXTRecordHost     string `json:"txt_record_host,omitempty"`
 	VerificationToken string `json:"verification_token"`
 	CNAMETarget       string `json:"cname_target"`
 }

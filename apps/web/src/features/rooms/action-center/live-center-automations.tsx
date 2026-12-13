@@ -109,7 +109,14 @@ function LiveCenterAutomationsSectionConnected({
 
   const targetRooms = useMemo(() => {
     const eligible = rooms.filter((room) => {
-      if (room.archived_at || room.kind === "thread") return false;
+      if (
+        room.archived_at ||
+        room.direct_peer_archived ||
+        (room.kind === "direct" && room.direct_peer_active === false) ||
+        room.kind === "thread"
+      ) {
+        return false;
+      }
       if (agentActorId) {
         return room.kind === "direct" && room.direct_peer?.id === agentActorId;
       }

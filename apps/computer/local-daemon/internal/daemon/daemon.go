@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	lhealth "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -24,6 +25,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worldradio"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -120,6 +122,12 @@ type Options struct {
 	// loopback HTTP mflux image generation gateway. When nil and StateDirectory
 	// or LocalModels is set, Daemon initializes a default instance automatically.
 	LocalMedia *LocalMediaService
+	// WorldRadio overrides the loopback World Radio HTTP/SSE gateway. When nil
+	// and StateDirectory is set, Daemon initializes a default instance automatically.
+	WorldRadio *worldradio.Gateway
+	// WorldRadioAllowedOrigins registers additional CORS origins (such as the
+	// configured Hub server origin) permitted to call the loopback World Radio gateway.
+	WorldRadioAllowedOrigins []string
 	// ModelSource inspects, tests and switches the Computer's active model source.
 	ModelSource ModelSourceManager
 	// DownloadSourceFile is Linger's private installer/region.json. Empty disables
@@ -148,6 +156,8 @@ type Options struct {
 	// RuntimeSetup installs or updates managed local runtimes and drives their
 	// browser OAuth and API key flows.
 	RuntimeSetup RuntimeSetupManager
+	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
+	LocalVaults *localVaultService
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -192,6 +202,7 @@ type computerUseController interface {
 	ActiveComputerUseApps() []localtools.ComputerUseApp
 	StopComputerUseApp(bundleID string, pid int)
 	StopAllComputerUse()
+	SetComputerAutomationEnabled(enabled bool)
 }
 
 type Daemon struct {
@@ -208,6 +219,7 @@ type Daemon struct {
 	contextViews          *lingercontext.ViewStore
 	localSkills           LocalSkillCatalog
 	localTools            LocalToolBinder
+	localVaults           *localVaultService
 	herdrPanes            HerdrPanes
 	herdrCore             HerdrCoreClient
 	herdrCoreStreamTarget HerdrCoreStreamTarget
@@ -300,12 +312,21 @@ type Daemon struct {
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool
-	welcomeSeen         bool
-	prewarmOnce         sync.Once
-	welcomedAt          time.Time
-	daemonID            string
-	activeMu            sync.Mutex
-	admissionMu         sync.Mutex
+	// modelInvokeFailureCode holds whether the current Agent Service declared
+	// serviceFeatureModelInvokeFailureCode in its welcome.
+	modelInvokeFailureCode atomic.Bool
+	// localHealthTuning holds whether the current Agent Service declared
+	// serviceFeatureLocalHealthTuning in its welcome.
+	localHealthTuning atomic.Bool
+	healthMu          sync.RWMutex
+	healthService     *lhealth.Service
+	healthCollector   *telemetry.Collector
+	welcomeSeen       bool
+	prewarmOnce       sync.Once
+	welcomedAt        time.Time
+	daemonID          string
+	activeMu          sync.Mutex
+	admissionMu       sync.Mutex
 	// localModelUnavailable holds whether the current Agent Service declared
 	// serviceFeatureLocalModelUnavailable in its welcome.
 	localModelUnavailable atomic.Bool
@@ -415,6 +436,7 @@ type Daemon struct {
 	localSpeech         LocalSpeechLibrary
 	localTts            LocalTtsLibrary
 	localMedia          *LocalMediaService
+	worldRadio          *worldradio.Gateway
 	externalGateway     *ExternalGatewayService
 	modelSource         ModelSourceManager
 	systemTelemetry     SystemTelemetryProvider
@@ -521,6 +543,7 @@ type activeOperation struct {
 	mcpProxies        *mcpproxy.Set
 	releaseLocalModel func()
 	terminalCommitted bool
+	queueWaitMs       *uint64
 	inputMu           sync.Mutex
 	finishing         bool
 	pendingInputs     map[string]*pendingOperationInput
@@ -620,6 +643,7 @@ func New(options Options) (*Daemon, error) {
 		contextViews:             options.ContextViews,
 		localSkills:              options.LocalSkills,
 		localTools:               options.LocalTools,
+		localVaults:              options.LocalVaults,
 		feishuMail:               localtools.NewFeishuMail(),
 		browserConnections:       options.BrowserConnections,
 		computerPermissions:      options.ComputerPermissions,
@@ -644,6 +668,9 @@ func New(options Options) (*Daemon, error) {
 	}
 	if d.localAiControl != nil {
 		d.localAiControl.SetDisplayName(d.displayName)
+		if d.localVaults != nil {
+			d.localAiControl.SetLocalVaults(d.localVaults)
+		}
 		if d.systemTelemetry != nil {
 			d.localAiControl.SetSystemTelemetry(d.systemTelemetry)
 			if rollup, ok := d.systemTelemetry.(PerfRollupProvider); ok {
@@ -684,6 +711,7 @@ func New(options Options) (*Daemon, error) {
 	if options.LocalModelsKit != nil {
 		d.SetLocalModelsKitUpdater(options.LocalModelsKit)
 	}
+	d.worldRadio = resolveDefaultWorldRadio(d, options.WorldRadio, options.WorldRadioAllowedOrigins)
 	return d, nil
 }
 
@@ -780,6 +808,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			slog.Warn("local_media.gateway_start_failed", "error", mediaErr)
 		}
 	}
+	if d.worldRadio != nil && d.stateDirectory != "" {
+		if radioErr := d.worldRadio.Start(); radioErr != nil {
+			slog.Warn("world_radio.gateway_start_failed", "error", radioErr)
+		}
+	}
 	if d.localAiControl != nil && d.localAiControl.AirlockActive() {
 		if _, ok := d.modelSource.(airlockAwareModelSource); ok {
 			d.reconcileAirlockGateway()
@@ -804,6 +837,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if d.localMedia != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = d.localMedia.Close(closeCtx)
+			closeCancel()
+		}
+		if d.worldRadio != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.worldRadio.Close(closeCtx)
 			closeCancel()
 		}
 		_, _ = native.StopAllParkedResidents()
@@ -952,6 +990,14 @@ func (d *Daemon) StopComputerUseApp(bundleID string, pid int) {
 func (d *Daemon) StopAllComputerUse() {
 	if controller, ok := d.localTools.(computerUseController); ok {
 		controller.StopAllComputerUse()
+	}
+}
+
+// SetComputerAutomationEnabled gates future Computer Use tool registration and
+// stops active sessions and embedded cua-driver when disabled.
+func (d *Daemon) SetComputerAutomationEnabled(enabled bool) {
+	if controller, ok := d.localTools.(computerUseController); ok {
+		controller.SetComputerAutomationEnabled(enabled)
 	}
 }
 

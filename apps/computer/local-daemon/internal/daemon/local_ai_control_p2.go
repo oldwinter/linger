@@ -36,6 +36,8 @@ type localAiControlP2 struct {
 	onIncidentEvent           func(telemetrypkg.IncidentEventInput)
 	lastAirlockSkipAt         time.Time
 	meshLoop                  computeMeshLoopState
+	localHealth               localHealthRunner
+	localVaults               *localVaultService
 }
 
 func newLocalAiControlP2(nowFn func() time.Time) *localAiControlP2 {
@@ -75,6 +77,18 @@ func (c *LocalAiController) executeP2Action(ctx context.Context, action string, 
 		return c.executeLocalBenchmarkCancel(rawPayload)
 	case "local_models_hub_search":
 		return c.executeLocalModelsHubSearch(ctx, rawPayload)
+	case "local_health_summary",
+		"local_health_overview",
+		"local_health_run_checkup",
+		"local_health_prepare_apply",
+		"local_health_apply_daemon",
+		"local_health_finalize_snapshot",
+		"local_health_rollback_daemon",
+		"local_health_dismiss",
+		"local_health_policy_update":
+		return c.executeLocalHealthAction(ctx, action, rawPayload)
+	case "local_vault_list", "local_vault_status", "local_vault_reindex", "local_vault_search", "local_vault_update_access":
+		return c.executeLocalVaultAction(ctx, action, rawPayload)
 	default:
 		return nil, errors.New("unsupported local_ai_control action")
 	}
@@ -96,6 +110,12 @@ func classifyLocalAiControlError(err error) (code, message string, retryable boo
 	var hubErr *HubSearchControlError
 	if errors.As(err, &hubErr) {
 		return hubErr.Code, hubErr.Message, hubErr.Code == "HUB_SEARCH_RATE_LIMITED"
+	}
+	if code, msg, ok := classifyLocalHealthControlError(err); ok {
+		return code, msg, false
+	}
+	if code, msg, ok := classifyLocalVaultError(err); ok {
+		return code, msg, false
 	}
 	return "LOCAL_AI_CONTROL_INVALID", err.Error(), false
 }

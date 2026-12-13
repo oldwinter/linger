@@ -17,7 +17,7 @@ func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Comma
 		return nil, nil
 	}
 	proxies, err := d.claimPreparedOperation(ctx, command, spec, prepared)
-	if err != nil || proxies != nil || (spec.MCPRelays == nil && d.localTools == nil) {
+	if err != nil || proxies != nil || (spec.MCPRelays == nil && d.localTools == nil && (d.localVaults == nil || len(spec.LocalVaultIDs) == 0)) {
 		return proxies, err
 	}
 	return d.openOperationMCP(ctx, spec, mcpproxy.OperationIdentity{
@@ -57,6 +57,11 @@ func (d *Daemon) openOperationMCP(ctx context.Context, spec provider.OperationSp
 			return nil, errors.Join(err, proxies.Close())
 		}
 		if err := d.localTools.BindUI(ctx, spec, identity, proxies); err != nil {
+			return nil, errors.Join(err, proxies.Close())
+		}
+	}
+	if d.localVaults != nil && len(spec.LocalVaultIDs) > 0 {
+		if err := d.localVaults.BindOperation(ctx, spec.TenantID, spec.OwnerActorID, spec.LocalVaultIDs, proxies); err != nil {
 			return nil, errors.Join(err, proxies.Close())
 		}
 	}

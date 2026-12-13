@@ -1,4 +1,8 @@
 import {
+  clearHelperSidebarPreferences,
+  hasHelperSidebarPreferences,
+} from "@/features/helpers/profile";
+import {
   clearAllRecentDocuments,
   hasRecentDocuments,
 } from "@/features/library/recent-documents";
@@ -113,6 +117,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     label: "Room list order and sections",
     module:
       "features/rooms/sidebar-organization/sidebar-organization-storage.ts",
+  },
+  {
+    clear: clearHelperSidebarPreferences,
+    hasAnything: hasHelperSidebarPreferences,
+    label: "Helper list grouping",
+    module: "features/helpers/profile.ts",
   },
   {
     clear: clearDesktopNotificationPauses,

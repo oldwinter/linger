@@ -43,6 +43,14 @@ export interface OpenBtwCabinInput {
   readonly targetAgentActorId?: string;
 }
 
+export interface HelperSnippetOutletDraft {
+  readonly content: string;
+  readonly initialTopic?: string;
+  readonly sourceLabel: string;
+  readonly sourceMessageId?: string;
+  readonly sourceRoomId?: string;
+}
+
 export interface RoomOutletContext {
   prefetchPanel?: () => void;
   focusPanelMessageId: string | null;
@@ -54,6 +62,10 @@ export interface RoomOutletContext {
   openRoomSearch?: (room: SearchRoomScope) => void;
   /** Forks a Main Direct Room Message into a new parallel Side Chat. */
   onForkToSideChat?: (message: TeamHubMessage) => void;
+  /** Opens the helper restore confirmation dialog for an archived Direct Helper. */
+  onRequestRestoreHelper?: () => void;
+  /** Saves a selected chat excerpt or Message into an authorized Helper's materials. */
+  onSaveHelperSnippet?: (draft: HelperSnippetOutletDraft) => void;
   /** Opens or focuses the in-place stealth /btw Side Cabin for this Room. */
   openBtwCabin?: (input?: OpenBtwCabinInput) => void;
   /** Reports whether the main Room currently has an active steerable run. */

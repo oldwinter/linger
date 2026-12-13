@@ -789,3 +789,81 @@ func TestAirGappedHardBlocksAllOutboundWithZeroBytesAndBlockedLedgerEvents(t *te
 		t.Fatalf("ActiveRelayNodes under external AirGapChecker = %v, %v; want empty", relays, err)
 	}
 }
+
+func TestSyncThreeWayConflictDetectionWithoutManualVectorClockBump(t *testing.T) {
+	t.Parallel()
+	cloud := newMockCompanionCloud(t)
+	box := testBox(t)
+	ctx := context.Background()
+
+	// Device A creates initial v1 commit.
+	repoA := NewMemoryRepository()
+	adapterA := newMemorySyncAdapter("wiki", SyncFile{Path: "wiki/notes/shared.md", Content: []byte("# Shared v1\n"), UpdatedAt: time.Now().UTC()})
+	svcA := NewService(repoA, box, Options{
+		Adapters:               []SyncSourceAdapter{adapterA},
+		ExtraEntitlementPubKey: map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
+		Clock:                  func() time.Time { return time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC) },
+	})
+	_, _ = svcA.UpdateConfig(ctx, "ten_1", "acct_a", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
+	_, _ = svcA.Authenticate(ctx, "ten_1", "acct_a", AuthInput{Action: "login", Email: "two@example.com", Password: "password1234"})
+	recov, err := svcA.SetupRecoveryPhrase(ctx, "ten_1", "acct_a", RecoveryPhraseInput{Action: "generate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcA.Sync(ctx, "ten_1", "acct_a"); err != nil {
+		t.Fatalf("device A base sync: %v", err)
+	}
+
+	// Device B starts empty, unlocks via 24-word recovery phrase, and pulls v1.
+	repoB := NewMemoryRepository()
+	adapterB := newMemorySyncAdapter("wiki")
+	svcB := NewService(repoB, box, Options{
+		Adapters: []SyncSourceAdapter{adapterB},
+		Clock:    func() time.Time { return time.Date(2026, 12, 13, 14, 5, 0, 0, time.UTC) },
+	})
+	_, _ = svcB.UpdateConfig(ctx, "ten_1", "acct_b", UpdateConfigInput{EndpointURL: strPtr(cloud.server.URL), Mode: strPtr(ModeSelfHosted)})
+	_, _ = svcB.Authenticate(ctx, "ten_1", "acct_b", AuthInput{Action: "login", Email: "two@example.com", Password: "password1234"})
+	if _, err := svcB.SetupRecoveryPhrase(ctx, "ten_1", "acct_b", RecoveryPhraseInput{Action: "unlock", Mnemonic: recov.Mnemonic, VaultID: recov.VaultID}); err != nil {
+		t.Fatalf("device B unlock: %v", err)
+	}
+	if _, err := svcB.Sync(ctx, "ten_1", "acct_b"); err != nil {
+		t.Fatalf("device B initial pull sync: %v", err)
+	}
+	if got := adapterB.snapshot()["wiki/notes/shared.md"]; got != "# Shared v1\n" {
+		t.Fatalf("device B initial pull content = %q, want # Shared v1", got)
+	}
+
+	// Bring Device A to the same synced head before concurrent edits (zero manual clock manipulation).
+	if _, err := svcA.Sync(ctx, "ten_1", "acct_a"); err != nil {
+		t.Fatalf("device A catch-up sync: %v", err)
+	}
+
+	// Both devices edit the same file concurrently.
+	adapterA.set("wiki/notes/shared.md", []byte("# Edit by Device A\n"))
+	adapterB.set("wiki/notes/shared.md", []byte("# Edit by Device B\n"))
+
+	// Device A commits first; Device B collides with 409 COMMIT_CONFLICT and must NOT silently lose its local edit.
+	if _, err := svcA.Sync(ctx, "ten_1", "acct_a"); err != nil {
+		t.Fatalf("device A concurrent push: %v", err)
+	}
+	resB, err := svcB.Sync(ctx, "ten_1", "acct_b")
+	if err != nil {
+		t.Fatalf("device B concurrent push: %v", err)
+	}
+	if resB.ConflictsCreated != 1 {
+		t.Fatalf("device B ConflictsCreated = %d, want 1", resB.ConflictsCreated)
+	}
+	snapB := adapterB.snapshot()
+	if snapB["wiki/notes/shared.md"] != "# Edit by Device A\n" {
+		t.Fatalf("source path = %q, want Device A content", snapB["wiki/notes/shared.md"])
+	}
+	foundConflict := false
+	for p, content := range snapB {
+		if strings.Contains(p, ".conflict-") && content == "# Edit by Device B\n" {
+			foundConflict = true
+		}
+	}
+	if !foundConflict {
+		t.Fatalf("expected lossless conflict sibling preserving Device B content, got map=%v", snapB)
+	}
+}

@@ -47,6 +47,7 @@ describe("Agent export & migration entry points", () => {
 
     const menuItems = await screen.findAllByRole("menuitem");
     expect(menuItems.map((item) => item.textContent)).toEqual([
+      "New helper",
       "Create Agent",
       "Create Room",
     ]);

@@ -10,7 +10,8 @@ import {
   type TeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
-import { translate } from "@/i18n/language";
+import { setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { roomListMessages as roomList } from "../room-list.messages";
 import { RoomSecondaryNavigation } from "../room-secondary-navigation";
@@ -566,5 +567,50 @@ describe("Room navigation unread filter", () => {
     expect(
       within(messagesSection()).getByRole("link", { name: "room-read" }),
     ).toBeVisible();
+  });
+
+  it("exposes a localized accessible name for the helper grouping role=group in en and zh-CN", async () => {
+    const onChangeHelperGrouping = vi.fn();
+    render(
+      <SidebarFilterSortMenu
+        counts={{ mentions: 0, running: 0, unread: 0 }}
+        filterMode="all"
+        helperGrouping="default"
+        onChangeFilterMode={() => undefined}
+        onChangeHelperGrouping={onChangeHelperGrouping}
+        onChangeSortMode={() => undefined}
+        onCreateSection={() => undefined}
+        open
+        sortMode="default"
+      />,
+    );
+
+    const popover = screen.getByTestId("sidebar-filter-sort-popover");
+    const enGroup = within(popover).getByRole("group", { name: "Helper view" });
+    expect(enGroup).toBeVisible();
+    expect(
+      within(enGroup).getByRole("menuitemradio", { name: "Default order" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(enGroup).getByRole("menuitemradio", { name: "By purpose" }),
+    ).toBeVisible();
+    expect(
+      within(enGroup).getByRole("menuitemradio", { name: "By computer" }),
+    ).toBeVisible();
+
+    try {
+      await act(() => setLanguage("zh-CN"));
+      const zhGroup = within(popover).getByRole("group", {
+        name: zhCN.helpers.viewGroupingLabel,
+      });
+      expect(zhGroup).toBeVisible();
+      const byPurpose = within(zhGroup).getByRole("menuitemradio", {
+        name: zhCN.helpers.groupByPurpose,
+      });
+      fireEvent.click(byPurpose);
+      expect(onChangeHelperGrouping).toHaveBeenCalledWith("purpose");
+    } finally {
+      await act(() => setLanguage("en"));
+    }
   });
 });

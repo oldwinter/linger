@@ -1,0 +1,525 @@
+import {
+  Add01Icon,
+  BookOpen01Icon,
+  CheckmarkCircle02Icon,
+  Delete02Icon,
+  Folder01Icon,
+  LinkSquare01Icon,
+  LockIcon,
+  PencilEdit01Icon,
+  RefreshIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
+
+import {
+  listMountedLocalVaults,
+  reindexMountedLocalVault,
+  updateMountedLocalVaultAccess,
+  useVaultInterfaceMode,
+} from "./api";
+import { desktopLocalVaults } from "./desktop-bridge";
+import { LocalVaultSearchBox } from "./local-vault-search-box";
+import { localVaultsMessages as m } from "./local-vaults.messages";
+import {
+  buildLingerAskDeepLink,
+  buildLingerVaultDeepLink,
+  vaultStatusBadgeClass,
+  type LocalVaultAccessMode,
+  type LocalVaultStatus,
+} from "./types";
+
+export const localVaultsQueryKey = (tenantId: string, computerId?: string) =>
+  ["local-vaults", tenantId, computerId ?? "desktop"] as const;
+
+export interface LocalVaultsPanelProps {
+  readonly tenantId: string;
+  readonly computerId?: string;
+  readonly highlightedVaultId?: string;
+  readonly agentRef?: string;
+  readonly attachedVaultIds?: ReadonlySet<string>;
+  readonly onToggleAttach?: (
+    vault: LocalVaultStatus,
+    attach: boolean,
+  ) => Promise<void>;
+  readonly showSearchBox?: boolean;
+  readonly compact?: boolean;
+}
+
+export function LocalVaultsPanel({
+  tenantId,
+  computerId,
+  highlightedVaultId,
+  agentRef,
+  attachedVaultIds,
+  onToggleAttach,
+  showSearchBox = true,
+  compact = false,
+}: LocalVaultsPanelProps) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const interfaceMode = useVaultInterfaceMode();
+  const isExpert = !interfaceMode?.simple;
+  const desktop = desktopLocalVaults();
+
+  const [mounting, setMounting] = useState(false);
+  const [busyVaultId, setBusyVaultId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [editingVaultId, setEditingVaultId] = useState<string | null>(null);
+  const [draftAccessMode, setDraftAccessMode] =
+    useState<LocalVaultAccessMode>("read_only");
+  const [draftInboxSubpath, setDraftInboxSubpath] = useState("Inbox/LingerX");
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const vaultsQuery = useQuery({
+    queryKey: localVaultsQueryKey(tenantId, computerId),
+    queryFn: ({ signal }) =>
+      listMountedLocalVaults({
+        client: client.api,
+        tenantId,
+        computerId,
+        signal,
+      }),
+  });
+
+  const vaults = vaultsQuery.data?.items ?? [];
+
+  const refreshVaults = async () => {
+    await queryClient.invalidateQueries({
+      queryKey: localVaultsQueryKey(tenantId, computerId),
+    });
+  };
+
+  const handleMount = async () => {
+    if (!desktop) return;
+    setMounting(true);
+    setActionError(null);
+    try {
+      const mounted = await desktop.pickAndMount({ accessMode: "read_only" });
+      if (mounted) {
+        await refreshVaults();
+      }
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setMounting(false);
+    }
+  };
+
+  const handleReindex = async (vaultId: string) => {
+    setBusyVaultId(vaultId);
+    setActionError(null);
+    try {
+      await reindexMountedLocalVault({
+        client: client.api,
+        tenantId,
+        computerId,
+        vaultId,
+        full: false,
+      });
+      await refreshVaults();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyVaultId(null);
+    }
+  };
+
+  const formatActionError = (error: unknown): string =>
+    error instanceof Error && error.message === "LOCAL_COMPUTER_UNAVAILABLE"
+      ? t(m.localComputerUnavailable)
+      : error instanceof Error
+        ? error.message
+        : String(error);
+
+  const handleUnmount = async (vaultId: string) => {
+    if (!desktop) return;
+    setBusyVaultId(vaultId);
+    setActionError(null);
+    try {
+      const res = await desktop.unmount(vaultId);
+      if (!res.ok) {
+        setActionError(res.message ?? t(m.unmountFailed));
+      } else {
+        await refreshVaults();
+      }
+    } catch (error) {
+      setActionError(formatActionError(error));
+    } finally {
+      setBusyVaultId(null);
+    }
+  };
+
+  const handleSaveAccess = async (vaultId: string) => {
+    setBusyVaultId(vaultId);
+    setActionError(null);
+    try {
+      await updateMountedLocalVaultAccess({
+        client: client.api,
+        tenantId,
+        computerId,
+        vaultId,
+        accessMode: draftAccessMode,
+        writableSubpath:
+          draftAccessMode === "append_inbox" ? draftInboxSubpath.trim() : "",
+      });
+      setEditingVaultId(null);
+      await refreshVaults();
+    } catch (error) {
+      setActionError(formatActionError(error));
+    } finally {
+      setBusyVaultId(null);
+    }
+  };
+
+  return (
+    <div className="min-w-0 space-y-4" data-local-vaults-panel="true">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {desktop ? (
+          <Button
+            data-local-vault-mount-btn="true"
+            disabled={mounting}
+            onClick={() => void handleMount()}
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            <Icon icon={Add01Icon} size={14} />
+            <span>{mounting ? t(m.mountingVault) : t(m.mountVaultButton)}</span>
+          </Button>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {t(m.mountDesktopHint)}
+          </p>
+        )}
+      </div>
+
+      {actionError ? (
+        <div
+          className="rounded-lg border border-destructive/30 bg-card px-3 py-2 text-xs text-destructive"
+          role="alert"
+        >
+          {actionError}
+        </div>
+      ) : null}
+
+      {vaults.length === 0 ? (
+        <div
+          className="rounded-xl border border-dashed border-border bg-card px-5 py-7 text-center"
+          data-local-vaults-empty="true"
+        >
+          <div className="mx-auto mb-2 flex size-9 items-center justify-center rounded-full bg-muted text-muted-foreground">
+            <Icon icon={BookOpen01Icon} size={18} />
+          </div>
+          <h3 className="text-sm font-medium text-foreground">
+            {t(m.emptyTitle)}
+          </h3>
+          <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-muted-foreground">
+            {t(m.emptyDescription)}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3" data-local-vault-cards="true">
+          {vaults.map((vault) => {
+            const isHighlighted = highlightedVaultId === vault.vault_id;
+            const isBusy = busyVaultId === vault.vault_id;
+            const isAttached = attachedVaultIds?.has(vault.vault_id) ?? false;
+            const deepLinkUri = agentRef
+              ? buildLingerAskDeepLink({
+                  agent: agentRef,
+                  vault: vault.vault_id,
+                })
+              : buildLingerVaultDeepLink(vault.vault_id);
+
+            const statusLabel =
+              vault.status === "ready"
+                ? t(m.statusReady)
+                : vault.status === "indexing"
+                  ? t(m.statusIndexing)
+                  : vault.status === "missing"
+                    ? t(m.statusMissing)
+                    : t(m.statusError);
+
+            return (
+              <article
+                className={`min-w-0 rounded-xl border bg-card p-3.5 ${
+                  isHighlighted ? "border-primary" : "border-border"
+                }`}
+                data-local-vault-card={vault.vault_id}
+                key={vault.vault_id}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2.5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-secondary text-primary">
+                        <Icon
+                          icon={
+                            vault.is_obsidian_vault
+                              ? BookOpen01Icon
+                              : Folder01Icon
+                          }
+                          size={14}
+                        />
+                      </span>
+                      <h3 className="truncate text-sm font-semibold text-foreground">
+                        {vault.label || vault.vault_name}
+                      </h3>
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground"
+                        data-vault-kind-badge={
+                          vault.is_obsidian_vault ? "obsidian" : "markdown"
+                        }
+                      >
+                        {vault.is_obsidian_vault
+                          ? t(m.obsidianBadge)
+                          : t(m.markdownBadge)}
+                      </span>
+                      <span
+                        className={vaultStatusBadgeClass(
+                          vault.access_mode === "append_inbox",
+                        )}
+                        data-vault-access-badge={vault.access_mode}
+                      >
+                        <Icon
+                          icon={
+                            vault.access_mode === "append_inbox"
+                              ? PencilEdit01Icon
+                              : LockIcon
+                          }
+                          size={11}
+                        />
+                        <span>
+                          {vault.access_mode === "append_inbox"
+                            ? t(m.appendInboxBadge, {
+                                subpath: vault.writable_subpath || "Inbox",
+                              })
+                            : t(m.readOnlyBadge)}
+                        </span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                        <Icon icon={CheckmarkCircle02Icon} size={11} />
+                        <span>{statusLabel}</span>
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                      <span>
+                        {`${t(m.noteCountLabel, { count: vault.note_count })} · ${t(m.wikilinkCountLabel, { count: vault.link_count })} · ${t(m.tagCountLabel, { count: vault.tag_count })}`}
+                      </span>
+                      {vault.indexed_at ? (
+                        <span>
+                          {t(m.lastIndexed, {
+                            time: new Date(
+                              vault.indexed_at,
+                            ).toLocaleTimeString(),
+                          })}
+                        </span>
+                      ) : null}
+                      {isExpert ? (
+                        <span className="font-mono text-[11px] opacity-80">
+                          {vault.vault_id}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {onToggleAttach ? (
+                      <Button
+                        data-vault-attach-toggle={vault.vault_id}
+                        disabled={isBusy}
+                        onClick={() => {
+                          setBusyVaultId(vault.vault_id);
+                          void onToggleAttach(vault, !isAttached)
+                            .catch((error: unknown) =>
+                              setActionError(
+                                error instanceof Error
+                                  ? error.message
+                                  : String(error),
+                              ),
+                            )
+                            .finally(() => setBusyVaultId(null));
+                        }}
+                        size="compact"
+                        tone={isAttached ? "subtle" : "primary"}
+                        type="button"
+                      >
+                        <span>
+                          {isAttached
+                            ? t(m.helperDetachButton)
+                            : t(m.helperAttachButton)}
+                        </span>
+                      </Button>
+                    ) : null}
+                    <Button
+                      className="h-8 px-2.5 text-xs"
+                      data-vault-copy-deeplink={vault.vault_id}
+                      onClick={() => {
+                        void writeClipboardText(deepLinkUri).then(() => {
+                          setCopiedId(vault.vault_id);
+                          setTimeout(() => setCopiedId(null), 1600);
+                        });
+                      }}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon
+                        icon={
+                          copiedId === vault.vault_id
+                            ? Tick02Icon
+                            : LinkSquare01Icon
+                        }
+                        size={13}
+                      />
+                      <span>
+                        {copiedId === vault.vault_id
+                          ? t(m.copiedLinkButton)
+                          : t(m.copyLinkButton)}
+                      </span>
+                    </Button>
+                    <Button
+                      className="h-8 px-2.5 text-xs"
+                      data-vault-reindex={vault.vault_id}
+                      disabled={isBusy}
+                      onClick={() => void handleReindex(vault.vault_id)}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon icon={RefreshIcon} size={13} />
+                      <span>
+                        {isBusy ? t(m.reindexingButton) : t(m.reindexButton)}
+                      </span>
+                    </Button>
+                    {isExpert ? (
+                      <Button
+                        className="h-8 px-2.5 text-xs"
+                        onClick={() => {
+                          if (editingVaultId === vault.vault_id) {
+                            setEditingVaultId(null);
+                          } else {
+                            setEditingVaultId(vault.vault_id);
+                            setDraftAccessMode(vault.access_mode);
+                            setDraftInboxSubpath(
+                              vault.writable_subpath || "Inbox/LingerX",
+                            );
+                          }
+                        }}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={PencilEdit01Icon} size={13} />
+                        <span>{t(m.accessPolicyTitle)}</span>
+                      </Button>
+                    ) : null}
+                    {desktop && !onToggleAttach ? (
+                      <Button
+                        aria-label={t(m.unmountButton)}
+                        className="h-8 px-2 text-xs text-muted-foreground hover:text-destructive"
+                        data-voice-risk="never"
+                        disabled={isBusy}
+                        onClick={() => void handleUnmount(vault.vault_id)}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={Delete02Icon} size={13} />
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {editingVaultId === vault.vault_id ? (
+                  <div className="mt-3 space-y-2.5 rounded-lg border border-border bg-muted p-3 text-xs">
+                    <div className="flex flex-wrap gap-3">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          checked={draftAccessMode === "read_only"}
+                          name={`access-${vault.vault_id}`}
+                          onChange={() => setDraftAccessMode("read_only")}
+                          type="radio"
+                        />
+                        <span>{t(m.accessReadOnlyOption)}</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          checked={draftAccessMode === "append_inbox"}
+                          name={`access-${vault.vault_id}`}
+                          onChange={() => setDraftAccessMode("append_inbox")}
+                          type="radio"
+                        />
+                        <span>{t(m.accessAppendInboxOption)}</span>
+                      </label>
+                    </div>
+                    {draftAccessMode === "append_inbox" ? (
+                      <div className="flex flex-col gap-1 sm:max-w-sm">
+                        <label
+                          className="text-[11px] font-medium text-muted-foreground"
+                          htmlFor={`inbox-${vault.vault_id}`}
+                        >
+                          {t(m.inboxSubpathLabel)}
+                        </label>
+                        <input
+                          className="h-8 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground"
+                          id={`inbox-${vault.vault_id}`}
+                          onChange={(event) =>
+                            setDraftInboxSubpath(event.target.value)
+                          }
+                          placeholder={t(m.inboxSubpathPlaceholder)}
+                          type="text"
+                          value={draftInboxSubpath}
+                        />
+                      </div>
+                    ) : null}
+                    <div className="flex items-center gap-2">
+                      <Button
+                        data-voice-risk="never"
+                        disabled={isBusy}
+                        onClick={() => void handleSaveAccess(vault.vault_id)}
+                        size="compact"
+                        tone="primary"
+                        type="button"
+                      >
+                        {t(m.saveAccessButton)}
+                      </Button>
+                      <Button
+                        className="h-8 px-2.5 text-xs"
+                        data-voice-close="true"
+                        onClick={() => setEditingVaultId(null)}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        {t(commonMessages.cancel)}
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {showSearchBox && vaults.length > 0 ? (
+        <LocalVaultSearchBox
+          compact={compact}
+          computerId={computerId}
+          tenantId={tenantId}
+          vaults={vaults}
+        />
+      ) : null}
+    </div>
+  );
+}

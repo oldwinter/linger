@@ -181,6 +181,17 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   gardenSnapshotPublishing: "Scanning and freezing snapshot…",
   gardenSnapshotPublishFailed:
     "Could not publish Public Garden snapshot right now.",
+  gardenCompanionPublishAction: "Publish hosted to Companion",
+  gardenCompanionPublishing: "Publishing to Companion…",
+  gardenCompanionPublishFailed:
+    "Could not publish hosted Public Garden to Companion right now.",
+  gardenCompanionPublishedTitle: "Hosted Public Garden published",
+  gardenCompanionPublishedHint:
+    "Your sanitized static Public Garden is live on Companion with strict zero-CDN CSP.",
+  gardenCompanionOpenLink: "Open hosted Garden",
+  gardenCompanionCopyLink: "Copy hosted URL",
+  gardenCompanionCopiedLink: "Copied hosted URL",
+  gardenCompanionManageLink: "Manage in Settings › Companion",
   gardenSnapshotCreatedTitle: "Snapshot published",
   gardenSnapshotCreatedHint:
     "Copy this link now. Only a one-way hash is stored, so the full link is shown once.",

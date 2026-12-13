@@ -31,6 +31,11 @@ const loadEditAgentRuntimeDialog = () =>
 const EditAgentRuntimeDialog = lazy(async () => ({
   default: (await loadEditAgentRuntimeDialog()).EditAgentRuntimeDialog,
 }));
+const ModelSwitchCheckupDot = lazy(() =>
+  import("@/features/local-models/health-checkup/checkup-global-surfaces").then(
+    (mod) => ({ default: mod.ModelSwitchCheckupDot }),
+  ),
+);
 
 interface Props {
   client: TeamHubClient;
@@ -179,6 +184,15 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
           size={13}
         />
       </button>
+      {registration.runtime?.placement?.type === "local" ? (
+        <Suspense fallback={null}>
+          <ModelSwitchCheckupDot
+            client={client}
+            runtime={registration.runtime}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
       {open ? (
         <Suspense fallback={null}>
           <EditAgentRuntimeDialog

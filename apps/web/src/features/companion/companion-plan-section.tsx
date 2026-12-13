@@ -1,0 +1,518 @@
+import {
+  CheckmarkCircle02Icon,
+  RefreshIcon,
+  ServerStack01Icon,
+  Shield01Icon,
+  Ticket01Icon,
+} from "@hugeicons/core-free-icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
+import { StatusPill } from "@/components/ui/status-pill";
+import { pairedPhonesQueryOptions } from "@/features/settings/phone-queries";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { formatLocale } from "@/i18n/language";
+import { useT } from "@/i18n/use-translation";
+import { formatDateTime } from "@/lib/date-format";
+
+import { companionMessages as m } from "./companion.messages";
+import {
+  formatCompanionBytes,
+  invalidateCompanionQueries,
+  redeemCompanionEntitlement,
+  refreshCompanionEntitlement,
+  updateCompanionConfig,
+  type CompanionEntitlement,
+  type CompanionMode,
+  type CompanionStatus,
+} from "./companion-queries";
+import {
+  CompanionCard,
+  CompanionMetaRow,
+  CompanionSection,
+} from "./companion-ui";
+
+function entitlementBadge(entitlement: CompanionEntitlement) {
+  if (entitlement.state === "grace_period") {
+    return { text: m.planBadgeGracePeriod, tone: "warning" as const };
+  }
+  if (entitlement.state === "expired") {
+    return { text: m.planBadgeExpired, tone: "danger" as const };
+  }
+  switch (entitlement.plan) {
+    case "self_hosted":
+      return { text: m.planBadgeSelfHosted, tone: "success" as const };
+    case "companion_pro":
+      return { text: m.planBadgeCompanionPro, tone: "info" as const };
+    case "companion_sync":
+      return { text: m.planBadgeCompanionSync, tone: "info" as const };
+    default:
+      return { text: m.planBadgeFree, tone: "neutral" as const };
+  }
+}
+
+function quotaPercent(used: number, limit: number): number {
+  if (limit <= 0) return 0;
+  return Math.min(100, Math.round((used / limit) * 100));
+}
+
+export function CompanionPlanSection({
+  expert,
+  status,
+  tenantId,
+}: {
+  expert: boolean;
+  status: CompanionStatus;
+  tenantId: string;
+}) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+
+  const phonesQuery = useQuery(pairedPhonesQueryOptions(client));
+  const pairedDeviceCount = phonesQuery.data?.items.length ?? 0;
+  const activeGardenCount = status.gardens.filter(
+    (garden) => garden.status === "published",
+  ).length;
+
+  const [modeDraft, setModeDraft] = useState<CompanionMode>(status.mode);
+  const [endpointDraft, setEndpointDraft] = useState(status.endpoint_url);
+  const [deviceNameDraft, setDeviceNameDraft] = useState(status.device_name);
+  const [pubKeyDraft, setPubKeyDraft] = useState(
+    status.custom_entitlement_public_key,
+  );
+  const [voucherCode, setVoucherCode] = useState("");
+  const [offlineToken, setOfflineToken] = useState("");
+  const [configSavedNotice, setConfigSavedNotice] = useState(false);
+  const [redeemNotice, setRedeemNotice] = useState(false);
+
+  useEffect(() => {
+    setModeDraft(status.mode);
+    setEndpointDraft(status.endpoint_url);
+    setDeviceNameDraft(status.device_name);
+    setPubKeyDraft(status.custom_entitlement_public_key);
+  }, [
+    status.custom_entitlement_public_key,
+    status.device_name,
+    status.endpoint_url,
+    status.mode,
+  ]);
+
+  const saveConfigMutation = useMutation({
+    mutationFn: () =>
+      updateCompanionConfig(client, tenantId, {
+        custom_entitlement_public_key: pubKeyDraft.trim(),
+        device_name: deviceNameDraft.trim() || undefined,
+        endpoint_url: endpointDraft.trim(),
+        mode: modeDraft,
+      }),
+    onSuccess: () => {
+      setConfigSavedNotice(true);
+      void invalidateCompanionQueries(queryClient, tenantId);
+    },
+  });
+
+  const refreshEntitlementMutation = useMutation({
+    mutationFn: () => refreshCompanionEntitlement(client, tenantId),
+    onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
+  });
+
+  const redeemMutation = useMutation({
+    mutationFn: (payload: { code?: string; token?: string }) =>
+      redeemCompanionEntitlement(client, tenantId, payload),
+    onSuccess: () => {
+      setVoucherCode("");
+      setOfflineToken("");
+      setRedeemNotice(true);
+      void invalidateCompanionQueries(queryClient, tenantId);
+    },
+  });
+
+  const entitlement = status.entitlement;
+  const badge = entitlementBadge(entitlement);
+  const quotas = entitlement.quotas;
+  const devicePct = quotaPercent(pairedDeviceCount, quotas.max_devices);
+  const gardenPct = quotaPercent(activeGardenCount, quotas.max_gardens);
+
+  return (
+    <CompanionSection
+      description={t(m.planSectionDescription)}
+      meta={<StatusPill tone={badge.tone}>{t(badge.text)}</StatusPill>}
+      title={t(m.planSectionTitle)}
+    >
+      <CompanionCard>
+        <div
+          className="flex items-start gap-3 px-4 py-3"
+          data-testid="companion-free-promise"
+        >
+          <span className="flex size-8 shrink-0 items-center justify-center text-app-success">
+            <Icon icon={CheckmarkCircle02Icon} size={18} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-foreground">
+              {t(m.planFreePromiseTitle)}
+            </p>
+            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+              {t(m.planFreePromiseBody)}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 px-4 py-3 sm:grid-cols-2">
+          <div className="space-y-1.5 rounded-xl border border-border bg-muted/40 p-3">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-muted-foreground">
+                {t(m.planQuotaStorage)}
+              </span>
+              <span className="font-medium text-foreground tabular-nums">
+                {quotas.sync_storage_bytes > 0
+                  ? formatCompanionBytes(quotas.sync_storage_bytes)
+                  : entitlement.plan === "self_hosted"
+                    ? t(m.planQuotaUnlimited)
+                    : "0 B"}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-primary"
+                style={{
+                  width: quotas.sync_storage_bytes > 0 ? "15%" : "0%",
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5 rounded-xl border border-border bg-muted/40 p-3">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-muted-foreground">
+                {t(m.planQuotaDevices)}
+              </span>
+              <span className="font-medium text-foreground tabular-nums">
+                {quotas.max_devices > 0
+                  ? t(m.planQuotaCount, {
+                      limit: quotas.max_devices,
+                      used: pairedDeviceCount,
+                    })
+                  : t(m.planQuotaUnlimited)}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-primary"
+                style={{ width: `${devicePct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5 rounded-xl border border-border bg-muted/40 p-3">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-muted-foreground">
+                {t(m.planQuotaGardens)}
+              </span>
+              <span className="font-medium text-foreground tabular-nums">
+                {quotas.max_gardens > 0
+                  ? t(m.planQuotaCount, {
+                      limit: quotas.max_gardens,
+                      used: activeGardenCount,
+                    })
+                  : entitlement.plan === "self_hosted"
+                    ? t(m.planQuotaUnlimited)
+                    : "0"}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-primary"
+                style={{ width: `${gardenPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/40 p-3 text-xs">
+            <span className="text-muted-foreground">
+              {t(m.planQuotaRetention)}
+            </span>
+            <span className="font-medium text-foreground tabular-nums">
+              {quotas.snapshot_retention_days > 0
+                ? t(m.planQuotaRetentionDays, {
+                    count: quotas.snapshot_retention_days,
+                  })
+                : t(m.planQuotaUnlimited)}
+            </span>
+          </div>
+        </div>
+      </CompanionCard>
+
+      {expert ? (
+        <CompanionCard>
+          <div className="space-y-3 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Icon
+                className="text-muted-foreground"
+                icon={ServerStack01Icon}
+                size={16}
+              />
+              <h3 className="text-sm font-medium text-foreground">
+                {t(m.planEndpointHeading)}
+              </h3>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <span className="block text-sm font-medium text-foreground">
+                  {t(m.planModeLabel)}
+                </span>
+                <Select
+                  aria-label={t(m.planModeLabel)}
+                  className="w-full"
+                  onValueChange={(value) => {
+                    setConfigSavedNotice(false);
+                    setModeDraft(value as CompanionMode);
+                  }}
+                  value={modeDraft}
+                >
+                  <SelectItem value="local_only">
+                    {t(m.planModeLocalOnly)}
+                  </SelectItem>
+                  <SelectItem value="self_hosted">
+                    {t(m.planModeSelfHosted)}
+                  </SelectItem>
+                  <SelectItem value="official">
+                    {t(m.planModeOfficial)}
+                  </SelectItem>
+                </Select>
+              </div>
+
+              <Field
+                label={t(m.planDeviceNameLabel)}
+                onChange={(event) => {
+                  setConfigSavedNotice(false);
+                  setDeviceNameDraft(event.target.value);
+                }}
+                placeholder={t(m.planDeviceNamePlaceholder)}
+                type="text"
+                value={deviceNameDraft}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field
+                label={t(m.planEndpointUrlLabel)}
+                onChange={(event) => {
+                  setConfigSavedNotice(false);
+                  setEndpointDraft(event.target.value);
+                }}
+                placeholder={t(m.planEndpointUrlPlaceholder)}
+                type="url"
+                value={endpointDraft}
+              />
+              <Field
+                label={t(m.planPubKeyPinLabel)}
+                onChange={(event) => {
+                  setConfigSavedNotice(false);
+                  setPubKeyDraft(event.target.value);
+                }}
+                placeholder={t(m.planPubKeyPinPlaceholder)}
+                type="text"
+                value={pubKeyDraft}
+              />
+            </div>
+
+            {saveConfigMutation.isError ? (
+              <FormFeedback tone="danger">
+                {saveConfigMutation.error.message}
+              </FormFeedback>
+            ) : null}
+            {configSavedNotice ? (
+              <FormFeedback tone="success">{t(m.planConfigSaved)}</FormFeedback>
+            ) : null}
+
+            <div className="flex justify-end">
+              <Button
+                loading={saveConfigMutation.isPending}
+                onClick={() => saveConfigMutation.mutate()}
+                size="compact"
+                tone="primary"
+              >
+                {t(m.planSaveConfigAction)}
+              </Button>
+            </div>
+          </div>
+        </CompanionCard>
+      ) : null}
+
+      {expert ? (
+        <CompanionCard>
+          <div className="space-y-3 px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Icon
+                  className="text-muted-foreground"
+                  icon={Shield01Icon}
+                  size={16}
+                />
+                <h3 className="text-sm font-medium text-foreground">
+                  {t(m.planEntitlementInspectorHeading)}
+                </h3>
+              </div>
+              <Button
+                disabled={status.air_gapped || status.mode === "local_only"}
+                loading={refreshEntitlementMutation.isPending}
+                onClick={() => refreshEntitlementMutation.mutate()}
+                size="compact"
+                tone="ghost"
+              >
+                <Icon icon={RefreshIcon} size={13} />
+                <span>{t(m.planEntitlementRefreshAction)}</span>
+              </Button>
+            </div>
+
+            <CompanionMetaRow>
+              <StatusPill tone={badge.tone}>{t(badge.text)}</StatusPill>
+              {entitlement.key_id ? (
+                <span className="font-mono">
+                  {t(m.planEntitlementKeyId, { keyId: entitlement.key_id })}
+                </span>
+              ) : null}
+              {entitlement.expires_at ? (
+                <span>
+                  {t(m.planEntitlementExpires, {
+                    time: formatDateTime(
+                      entitlement.expires_at,
+                      undefined,
+                      formatLocale(),
+                    ),
+                  })}
+                </span>
+              ) : null}
+              {entitlement.grace_until ? (
+                <span>
+                  {t(m.planEntitlementGraceUntil, {
+                    time: formatDateTime(
+                      entitlement.grace_until,
+                      undefined,
+                      formatLocale(),
+                    ),
+                  })}
+                </span>
+              ) : null}
+            </CompanionMetaRow>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-muted-foreground">
+                {t(m.planEntitlementFeaturesLabel)}
+              </p>
+              {entitlement.features.length > 0 ? (
+                <ul className="flex flex-wrap gap-1.5">
+                  {entitlement.features.map((feature) => (
+                    <li
+                      className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground"
+                      key={feature}
+                    >
+                      {feature}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  {t(m.planEntitlementNoFeatures)}
+                </p>
+              )}
+            </div>
+
+            {refreshEntitlementMutation.isError ? (
+              <FormFeedback tone="danger">
+                {refreshEntitlementMutation.error.message}
+              </FormFeedback>
+            ) : null}
+          </div>
+
+          <div className="space-y-3 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Icon
+                className="text-muted-foreground"
+                icon={Ticket01Icon}
+                size={16}
+              />
+              <h3 className="text-sm font-medium text-foreground">
+                {t(m.planRedeemHeading)}
+              </h3>
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <Field
+                className="flex-1"
+                label={t(m.planRedeemCodeLabel)}
+                onChange={(event) => {
+                  setRedeemNotice(false);
+                  setVoucherCode(event.target.value);
+                }}
+                placeholder={t(m.planRedeemCodePlaceholder)}
+                type="text"
+                value={voucherCode}
+              />
+              <Button
+                disabled={
+                  status.air_gapped ||
+                  voucherCode.trim().length === 0 ||
+                  redeemMutation.isPending
+                }
+                loading={redeemMutation.isPending}
+                onClick={() =>
+                  redeemMutation.mutate({ code: voucherCode.trim() })
+                }
+                size="compact"
+                tone="primary"
+              >
+                {t(m.planRedeemCodeAction)}
+              </Button>
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <Field
+                className="flex-1"
+                label={t(m.planRedeemTokenLabel)}
+                onChange={(event) => {
+                  setRedeemNotice(false);
+                  setOfflineToken(event.target.value);
+                }}
+                placeholder={t(m.planRedeemTokenPlaceholder)}
+                type="text"
+                value={offlineToken}
+              />
+              <Button
+                disabled={
+                  offlineToken.trim().length < 16 || redeemMutation.isPending
+                }
+                loading={redeemMutation.isPending}
+                onClick={() =>
+                  redeemMutation.mutate({ token: offlineToken.trim() })
+                }
+                size="compact"
+                tone="secondary"
+              >
+                {t(m.planRedeemTokenAction)}
+              </Button>
+            </div>
+
+            {redeemMutation.isError ? (
+              <FormFeedback tone="danger">
+                {redeemMutation.error.message}
+              </FormFeedback>
+            ) : null}
+            {redeemNotice ? (
+              <FormFeedback tone="success">
+                {t(m.planRedeemSuccess)}
+              </FormFeedback>
+            ) : null}
+          </div>
+        </CompanionCard>
+      ) : null}
+    </CompanionSection>
+  );
+}

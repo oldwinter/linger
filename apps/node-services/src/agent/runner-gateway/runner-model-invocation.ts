@@ -30,6 +30,7 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
 } from "./runner-operation.js";
+import { shouldWakeLocalModel } from "./standby-policy.js";
 
 /** Instructions plus input, in UTF-8 bytes; leaves room in the 4 MiB frame. */
 export const MODEL_INVOKE_MAX_PROMPT_BYTES = 3 * 1024 * 1024;
@@ -252,12 +253,19 @@ export class RunnerModelInvocation {
           session_mismatch: true,
         };
       }
-      const wakeLocalModel = !isBackgroundModelCall(request.queue.kind);
+      const wakeLocalModel = shouldWakeLocalModel(
+        request.queue.kind,
+        connection.localModelsSnapshot,
+      );
+      const queueWaitMs =
+        request.callLease?.queuedMs ??
+        (borrowed ? 0 : (lease as ModelLease).queuedMs);
       const command = this.#command(
         computerId,
         connection.connectionEpoch,
         request,
         wakeLocalModel,
+        queueWaitMs,
       );
       const outcome = this.#wait(
         command,
@@ -415,6 +423,7 @@ export class RunnerModelInvocation {
     connectionEpoch: number,
     request: RunnerModelInvokeRequest,
     wakeLocalModel: boolean,
+    queueWaitMs?: number,
   ): ModelInvoke {
     const connections = this.owners.connections();
     const includeModel =
@@ -424,6 +433,11 @@ export class RunnerModelInvocation {
       computerId,
       connectionEpoch,
     );
+    const includeQueueWaitMs =
+      queueWaitMs !== undefined &&
+      Number.isFinite(queueWaitMs) &&
+      queueWaitMs >= 0 &&
+      connections.supportsLocalHealthTuning(computerId, connectionEpoch);
     const supportsDeltaFields = connections.supportsModelInvokeDelta(
       computerId,
       connectionEpoch,
@@ -463,6 +477,7 @@ export class RunnerModelInvocation {
         ? { expected_session_instance_id: request.expectedSessionInstanceId }
         : {}),
       ...(includeWakeLocalModel ? { wake_local_model: wakeLocalModel } : {}),
+      ...(includeQueueWaitMs ? { queue_wait_ms: Math.trunc(queueWaitMs) } : {}),
       ...(includeStreamDeltas ? { stream_deltas: true } : {}),
       timeout_ms: request.timeoutMs,
       ...(request.maxOutputChars === undefined

@@ -25,6 +25,7 @@ export type { AgentComputerIdentity };
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
+import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { settingsMessages } from "@/features/settings/settings.messages";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
@@ -42,6 +43,8 @@ import {
 import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
+import { resolveHelperProfile } from "@/features/helpers/profile";
+import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { searchMessages as m } from "./global-search.messages";
 import type { SearchTarget, SearchTargetActor } from "./global-search-recent";
 
@@ -138,13 +141,19 @@ const MESSAGE_PREVIEW_LENGTH = 300;
 
 export type SearchCommandAction =
   | "cycle-theme"
+  | "new-helper"
   | "new-room"
   | "open-action-center"
-  | "toggle-sidebar";
+  | "toggle-airgap"
+  | "toggle-sidebar"
+  | "world-radio-roam"
+  | "world-radio-toggle";
 
 export interface SearchCommand {
   action?: SearchCommandAction;
   detail: string;
+  /** Optional experimental feature ID gating visibility of this command. */
+  experimentalFeatureId?: "voice-companion-bot-fm";
   id: string;
   keywords?: readonly string[];
   path?: string;
@@ -507,13 +516,38 @@ export function buildSearchPlaces(
   ];
 }
 
+export interface SearchCommandOptions {
+  readonly airgapAvailable?: boolean;
+  readonly airgapEnabled?: boolean;
+}
+
 /** Executable command-palette actions matched during search. */
 export function buildSearchCommands(
   tenantId: string,
   t: Translate = translate,
+  options?: SearchCommandOptions,
 ): SearchCommand[] {
   const encodedTenant = encodeURIComponent(tenantId);
+  const airgapAvailable = options?.airgapAvailable ?? true;
+  const airgapEnabled = options?.airgapEnabled ?? false;
   return [
+    {
+      action: "new-helper",
+      detail: t(helperUiMsg.createHelperTitle),
+      id: "new-helper",
+      keywords: [
+        "new",
+        "create",
+        "helper",
+        "assistant",
+        "\u65b0\u5efa",
+        "\u52a9\u624b",
+        "\u529e\u4e00\u4ef6\u4e8b",
+        "\u957f\u671f\u5e2e\u5fd9",
+        "\u968f\u65f6\u95ee",
+      ],
+      title: t(helperUiMsg.newHelper),
+    },
     {
       action: "new-room",
       detail: t(m.actionNewRoomDetail),
@@ -644,6 +678,107 @@ export function buildSearchCommands(
         "\u5207\u6362\u5916\u89c2",
       ],
       title: t(m.actionToggleAppearance),
+    },
+    {
+      action: "world-radio-roam",
+      detail: t(m.actionWorldRadioRoamDetail),
+      experimentalFeatureId: "voice-companion-bot-fm",
+      id: "world-radio-roam",
+      keywords: [
+        "world radio",
+        "radio",
+        "roam",
+        "next station",
+        "globe",
+        "bot fm",
+        "\u8fdc\u65b9\u7535\u6ce2",
+        "\u6362\u4e00\u4e2a\u53f0",
+        "\u6f2b\u6e38",
+      ],
+      title: t(m.actionWorldRadioRoam),
+    },
+    {
+      action: "world-radio-toggle",
+      detail: t(m.actionWorldRadioToggleDetail),
+      experimentalFeatureId: "voice-companion-bot-fm",
+      id: "world-radio-toggle",
+      keywords: [
+        "world radio",
+        "radio",
+        "play",
+        "pause",
+        "toggle",
+        "bot fm",
+        "\u8fdc\u65b9\u7535\u6ce2",
+        "\u64ad\u653e",
+        "\u6682\u505c",
+      ],
+      title: t(m.actionWorldRadioToggle),
+    },
+    {
+      detail: t(m.actionWorldRadioBreakDetail),
+      experimentalFeatureId: "voice-companion-bot-fm",
+      id: "world-radio-break-5m",
+      keywords: [
+        "world radio",
+        "radio",
+        "break",
+        "5 min",
+        "globe",
+        "\u53bb\u8fdc\u65b9\u505c",
+        "\u505c5\u5206\u949f",
+        "\u8fdc\u65b9\u7535\u6ce2",
+      ],
+      path: `/t/${encodedTenant}/radio?break=5`,
+      title: t(m.actionWorldRadioBreak),
+    },
+    ...(airgapAvailable
+      ? [
+          {
+            action: "toggle-airgap" as const,
+            detail: t(
+              airgapEnabled
+                ? airgapCapsuleMessages.commandToggleOffDetail
+                : airgapCapsuleMessages.commandToggleOnDetail,
+            ),
+            id: "toggle-airgap",
+            keywords: [
+              "airgap",
+              "air-gap",
+              "airgapped",
+              "airplane",
+              "flight",
+              "offline",
+              "local",
+              "lock",
+              "privacy",
+              "\u98de\u884c\u6a21\u5f0f",
+              "\u7eaf\u672c\u5730",
+              "\u79bb\u7ebf",
+              "\u65ad\u7f51",
+            ],
+            title: t(airgapCapsuleMessages.commandToggleTitle),
+          },
+        ]
+      : []),
+    {
+      detail: `${t(settingsMessages.title)} · ${t(settingsMessages.modules)}`,
+      id: "core-modules",
+      keywords: [
+        "modules",
+        "core modules",
+        "plugins",
+        "features",
+        "capabilities",
+        "disable",
+        "enable",
+        "\u6a21\u5757",
+        "\u6838\u5fc3\u6a21\u5757",
+        "\u80fd\u529b\u6a21\u5757",
+        "\u63d2\u4ef6",
+      ],
+      path: `/t/${encodedTenant}/settings/modules`,
+      title: t(settingsMessages.modules),
     },
   ];
 }
@@ -796,6 +931,12 @@ export interface ResultSection {
 export interface TargetContext {
   /** Resolved host computer identities for Agent search rows when multi-computer applies. */
   agentComputerByActorId?: ReadonlyMap<string, AgentComputerIdentity>;
+  /** Peer Actor ids whose Direct Room itself is archived (distinct from helper archive). */
+  archivedDirectRoomPeerIds?: ReadonlySet<string>;
+  /** Peer Actor ids whose Helper/Agent is archived (`direct_peer_archived`). */
+  archivedHelperPeerIds?: ReadonlySet<string>;
+  /** Room ids whose direct peer Helper is archived (`direct_peer_archived`). */
+  archivedHelperRoomIds?: ReadonlySet<string>;
   /** Direct Room id by peer Actor id: an Agent's row opens that conversation. */
   directRoomIdByPeer: Map<string, string>;
   roomNames: Map<string, string>;
@@ -928,7 +1069,14 @@ export function voiceResultName(target: SearchTarget) {
 /** The render and navigation form of a live hit. */
 export function resultTarget(
   result: TargetResult,
-  { directRoomIdByPeer, roomNames, tenantId }: TargetContext,
+  {
+    archivedDirectRoomPeerIds,
+    archivedHelperPeerIds,
+    archivedHelperRoomIds,
+    directRoomIdByPeer,
+    roomNames,
+    tenantId,
+  }: TargetContext,
   t: Translate = translate,
 ): SearchTarget {
   switch (result.kind) {
@@ -955,7 +1103,10 @@ export function resultTarget(
           0,
           MESSAGE_PREVIEW_LENGTH,
         ),
-        ...(room?.archived_at ? { archived: true } : {}),
+        ...(room?.archived_at ||
+        (room?.id && archivedHelperRoomIds?.has(room.id))
+          ? { archived: true }
+          : {}),
       };
     }
     case "document": {
@@ -976,9 +1127,17 @@ export function resultTarget(
     case "agent": {
       const { agent } = result;
       const actorId = agent.actor?.id ?? "";
-      const directRoomId = actorId
-        ? directRoomIdByPeer.get(actorId)
-        : undefined;
+      const directRoomId =
+        (actorId ? directRoomIdByPeer.get(actorId) : undefined) ??
+        agent.direct_room_id;
+      const helperProfile = resolveHelperProfile({ agent });
+      const helperArchived =
+        helperProfile.archived ||
+        Boolean(actorId && archivedHelperPeerIds?.has(actorId));
+      const directRoomArchived =
+        !helperArchived &&
+        Boolean(actorId && archivedDirectRoomPeerIds?.has(actorId));
+      const archived = helperArchived || directRoomArchived;
       return {
         agentType: agent.agent_type,
         description: agentDisplayDescription(agent, t),
@@ -987,6 +1146,12 @@ export function resultTarget(
         name: agent.actor ? actorTarget(agent.actor, t).name : "",
         ...(directRoomId ? { path: roomChatPath(tenantId, directRoomId) } : {}),
         ...(agent.avatar_key ? { avatarKey: agent.avatar_key } : {}),
+        ...(archived ? { archived: true } : {}),
+        ...(helperArchived ? { helperArchived: true } : {}),
+        ...(directRoomArchived ? { directRoomArchived: true } : {}),
+        ...(helperProfile.purpose
+          ? { helperPurpose: helperProfile.purpose }
+          : {}),
       };
     }
     case "place":

@@ -546,4 +546,172 @@ describe("Agent identity HTTP resolver", () => {
       status: 200,
     });
   });
+
+  it("accepts valid non-BMP Unicode provenance labels, handoff labels, wiki keys, helper_rule, and excerpts up to their rune bounds", async () => {
+    const emojiLabel120 = "🚀".repeat(120); // 120 runes, 240 UTF-16 code units
+    const handoffLabel200 = `From ${"🚀".repeat(195)}`; // 200 runes, 395 UTF-16 code units
+    const wikiKey265 = `wiki/${"📘".repeat(260)}`; // 265 runes, 525 UTF-16 code units
+    const wikiKey512 = `wiki/${"📘".repeat(507)}`; // 512 runes, 1019 UTF-16 code units
+    const helperRule2000 = "🚀".repeat(2_000); // 2000 runes, 4000 UTF-16 code units
+    const excerpt2000 = "📘".repeat(2_000); // 2000 runes, 4000 UTF-16 code units
+
+    const resolver = createAgentIdentityHttpResolver({
+      baseUrl: "https://teamhub.example.test",
+      serviceToken: "service-token",
+      fetch: vi.fn(async () =>
+        Response.json({
+          agent_id: "agent_helper_unicode",
+          agent_type: "general",
+          actor: {
+            id: "actor_helper_unicode",
+            kind: "agent",
+            display_name: "Unicode Helper 🚀",
+          },
+          sponsor,
+          helper_purpose: "on_demand_qa",
+          helper_rule: helperRule2000,
+          knowledge_sources: [
+            {
+              id: "aks_u1",
+              source_kind: "note",
+              title: "Emoji label note",
+              provenance_label: emojiLabel120,
+              excerpt: excerpt2000,
+            },
+            {
+              id: "aks_u2",
+              source_kind: "note",
+              title: "Handoff note",
+              provenance_label: handoffLabel200,
+            },
+            {
+              id: "aks_u3",
+              source_kind: "wiki_page",
+              title: "Emoji wiki page",
+              wiki_page_key: wikiKey265,
+            },
+            {
+              id: "aks_u4",
+              source_kind: "wiki_page",
+              title: "Max boundary wiki page",
+              wiki_page_key: wikiKey512,
+            },
+          ],
+        }),
+      ),
+    });
+
+    await expect(
+      resolver.resolveIdentity("agent_helper_unicode"),
+    ).resolves.toMatchObject({
+      actorId: "actor_helper_unicode",
+      helperRule: helperRule2000,
+      knowledgeSources: [
+        {
+          id: "aks_u1",
+          provenanceLabel: emojiLabel120,
+          excerpt: excerpt2000,
+        },
+        {
+          id: "aks_u2",
+          provenanceLabel: handoffLabel200,
+        },
+        {
+          id: "aks_u3",
+          wikiPageKey: wikiKey265,
+        },
+        {
+          id: "aks_u4",
+          wikiPageKey: wikiKey512,
+        },
+      ],
+    });
+  });
+
+  it.each([
+    [
+      "non-BMP provenance_label exceeding 200 runes",
+      {
+        knowledge_sources: [
+          {
+            id: "aks_over_label",
+            source_kind: "note",
+            title: "Overlong label",
+            provenance_label: "🚀".repeat(201),
+          },
+        ],
+      },
+    ],
+    [
+      "non-BMP handoff label exceeding 200 runes",
+      {
+        knowledge_sources: [
+          {
+            id: "aks_over_handoff",
+            source_kind: "note",
+            title: "Overlong handoff label",
+            provenance_label: `From ${"🚀".repeat(196)}`,
+          },
+        ],
+      },
+    ],
+    [
+      "non-BMP wiki_page_key exceeding 512 runes",
+      {
+        knowledge_sources: [
+          {
+            id: "aks_over_wiki",
+            source_kind: "wiki_page",
+            title: "Overlong wiki key",
+            wiki_page_key: `wiki/${"📘".repeat(508)}`,
+          },
+        ],
+      },
+    ],
+    [
+      "non-BMP helper_rule exceeding 2000 runes",
+      {
+        helper_rule: "🚀".repeat(2_001),
+      },
+    ],
+    [
+      "non-BMP excerpt exceeding 2000 runes",
+      {
+        knowledge_sources: [
+          {
+            id: "aks_over_excerpt",
+            source_kind: "note",
+            title: "Overlong excerpt",
+            excerpt: "📘".repeat(2_001),
+          },
+        ],
+      },
+    ],
+  ])("rejects %s", async (_caseName, extraFields) => {
+    const resolver = createAgentIdentityHttpResolver({
+      baseUrl: "https://teamhub.example.test",
+      serviceToken: "service-token",
+      fetch: vi.fn(async () =>
+        Response.json({
+          agent_id: "agent_helper_over",
+          agent_type: "general",
+          actor: {
+            id: "actor_helper_over",
+            kind: "agent",
+            display_name: "Overlong Helper",
+          },
+          sponsor,
+          ...extraFields,
+        }),
+      ),
+    });
+
+    await expect(
+      resolver.resolveIdentity("agent_helper_over"),
+    ).rejects.toMatchObject({
+      name: "AgentIdentityHttpError",
+      kind: "permanent",
+      status: 200,
+    });
+  });
 });

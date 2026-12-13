@@ -267,6 +267,11 @@ export const FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION = "0.81.0";
 // `RunResult.worktree_summary` upon completion.
 export const FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION = "0.82.0";
 
+// The first release that understands local model health checkup controls
+// (`local_health_*`), decodes `queue_wait_ms` on `model_invoke` / `run.start`,
+// and emits `failure_code` / `foreground_quiet_ms` / `standby_policy`.
+export const FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION = "0.83.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */
@@ -836,7 +841,21 @@ export type LocalAiControlActionName =
   | "local_benchmark_status"
   | "local_benchmark_cancel"
   | "local_models_hub_search"
-  | "local_perf_rollup";
+  | "local_perf_rollup"
+  | "local_health_summary"
+  | "local_health_overview"
+  | "local_health_run_checkup"
+  | "local_health_prepare_apply"
+  | "local_health_apply_daemon"
+  | "local_health_finalize_snapshot"
+  | "local_health_rollback_daemon"
+  | "local_health_dismiss"
+  | "local_health_policy_update"
+  | "local_vault_list"
+  | "local_vault_status"
+  | "local_vault_reindex"
+  | "local_vault_search"
+  | "local_vault_update_access";
 
 export interface LocalAiControlCommand {
   readonly tenantId: string;

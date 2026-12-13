@@ -49,9 +49,9 @@ export const labsMessages = defineMessages("labs", {
   featureLocalJuryTitle: "Local Jury (/jury)",
   featureLocalJuryDescription:
     "Run multi-persona local deliberation via /jury in the composer or Privacy Shield. Turning it off leaves Privacy Airlock and past verdict cards intact.",
-  featureVoiceCompanionBotFmTitle: "Bot FM, Commute Briefing & Meeting Coach",
+  featureVoiceCompanionBotFmTitle: "Soundscape & World Radio (Bot FM)",
   featureVoiceCompanionBotFmDescription:
-    "Ambient Bot FM audio bar, offline daily commute podcast briefings, and the private live Meeting Coach sidebar. Turning it off stops playback immediately.",
+    "Live World Radio globe & shortwave tuner, calm Bot FM audio bar, offline daily commute podcast briefings, and the private live Meeting Coach sidebar. Turning it off stops playback immediately.",
   featureInstantReplayTitle: "Instant Replay diagnostics",
   featureInstantReplayDescription:
     "Internal reconnect deduplication replay controls under your own messages for mobile delivery troubleshooting.",

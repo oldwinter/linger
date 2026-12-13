@@ -2,6 +2,11 @@ package discovery
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -181,4 +186,169 @@ func TestParseRelayPairingURIUTF8SafeNameTruncation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseAndFormatCompanionCloudRelayURI(t *testing.T) {
+	hostKP, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalStaticKey := relaytransport.EncodeKey(relayPub)
+	hexStaticKey := hex.EncodeToString(relayPub)
+	primaryPin := ComputeSPKIPingerprintForTest("companion-relay-primary")
+	backupPin := ComputeSPKIPingerprintForTest("companion-relay-backup")
+
+	payload := RelayPairingPayload{
+		Version:   1,
+		Name:      "Companion Desktop",
+		HostKey:   relaytransport.EncodeKey(hostKP.Public),
+		Invite:    "inv_companion_cloud_001",
+		ExpiresAt: time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339),
+		Relay:     "wss://relay.lingerx.cloud/",
+		Relays: []RelayEndpoint{
+			{
+				ID:              "relay_companion",
+				URL:             "wss://relay.lingerx.cloud/",
+				Label:           "LingerX Companion Relay",
+				SPKIPins:        []string{"sha256//" + primaryPin, backupPin, primaryPin},
+				StaticPublicKey: hexStaticKey,
+			},
+		},
+		LAN: []string{"ws://192.168.1.42:7787", "ws://100.64.10.2:7787"},
+	}
+
+	formatted, err := FormatRelayPairingURI(payload)
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI: %v", err)
+	}
+	if !strings.HasPrefix(formatted, "lingerx://pair?d=") {
+		t.Fatalf("unexpected formatted URI: %q", formatted)
+	}
+
+	for _, schemeURI := range []string{
+		formatted,
+		strings.Replace(formatted, "lingerx://", "linger://", 1),
+	} {
+		got, err := ParseRelayPairingURI(schemeURI)
+		if err != nil {
+			t.Fatalf("ParseRelayPairingURI(%q): %v", schemeURI, err)
+		}
+		if len(got.Relays) != 1 {
+			t.Fatalf("len(Relays) = %d, want 1", len(got.Relays))
+		}
+		rel := got.Relays[0]
+		if rel.ID != "relay_companion" || rel.URL != "wss://relay.lingerx.cloud" || rel.Label != "LingerX Companion Relay" {
+			t.Fatalf("relay metadata mismatch: %+v", rel)
+		}
+		if rel.StaticPublicKey != canonicalStaticKey {
+			t.Fatalf("StaticPublicKey = %q, want canonical %q", rel.StaticPublicKey, canonicalStaticKey)
+		}
+		if len(rel.SPKIPins) != 2 || rel.SPKIPins[0] != primaryPin || rel.SPKIPins[1] != backupPin {
+			t.Fatalf("SPKIPins = %v, want [%s %s]", rel.SPKIPins, primaryPin, backupPin)
+		}
+		pinsMap := got.RelaySPKIPins()
+		if pins := pinsMap["wss://relay.lingerx.cloud"]; len(pins) != 2 || pins[0] != primaryPin || pins[1] != backupPin {
+			t.Fatalf("RelaySPKIPins = %v", pinsMap)
+		}
+		keysMap := got.RelayStaticPublicKeys()
+		if k := keysMap["wss://relay.lingerx.cloud"]; k != canonicalStaticKey {
+			t.Fatalf("RelayStaticPublicKeys = %v, want %q", keysMap, canonicalStaticKey)
+		}
+	}
+}
+
+func TestParseCompanionCloudRelayURIValidationErrors(t *testing.T) {
+	hostKP, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validPin := ComputeSPKIPingerprintForTest("valid-pin")
+	validStatic := relaytransport.EncodeKey(relayPub)
+
+	makeURI := func(relays []RelayEndpoint) string {
+		raw, err := json.Marshal(RelayPairingPayload{
+			Version: 1,
+			Name:    "Host",
+			HostKey: relaytransport.EncodeKey(hostKP.Public),
+			Invite:  "inv_validation_test",
+			Relays:  relays,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "linger://pair?d=" + base64.RawURLEncoding.EncodeToString(raw)
+	}
+
+	cases := []struct {
+		name   string
+		relays []RelayEndpoint
+	}{
+		{
+			name: "invalid_static_public_key",
+			relays: []RelayEndpoint{{
+				ID:              "relay_companion",
+				URL:             "wss://relay.lingerx.cloud",
+				StaticPublicKey: "not-a-valid-32-byte-key",
+			}},
+		},
+		{
+			name: "invalid_spki_pin",
+			relays: []RelayEndpoint{{
+				ID:       "relay_companion",
+				URL:      "wss://relay.lingerx.cloud",
+				SPKIPins: []string{"short_pin"},
+			}},
+		},
+		{
+			name: "plaintext_ws_with_spki_pin",
+			relays: []RelayEndpoint{{
+				ID:       "relay_companion",
+				URL:      "ws://relay.lingerx.cloud",
+				SPKIPins: []string{validPin},
+			}},
+		},
+		{
+			name: "static_key_without_url",
+			relays: []RelayEndpoint{{
+				ID:              "relay_companion",
+				StaticPublicKey: validStatic,
+			}},
+		},
+		{
+			name: "spki_pin_without_url",
+			relays: []RelayEndpoint{{
+				ID:       "relay_companion",
+				SPKIPins: []string{validPin},
+			}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseRelayPairingURI(makeURI(tc.relays)); err == nil {
+				t.Fatalf("expected ParseRelayPairingURI to fail for %s", tc.name)
+			}
+			if _, err := FormatRelayPairingURI(RelayPairingPayload{
+				Version: 1,
+				Name:    "Host",
+				HostKey: relaytransport.EncodeKey(hostKP.Public),
+				Invite:  "inv_validation_test",
+				Relays:  tc.relays,
+			}); err == nil {
+				t.Fatalf("expected FormatRelayPairingURI to fail for %s", tc.name)
+			}
+		})
+	}
+}
+
+func ComputeSPKIPingerprintForTest(seed string) string {
+	return ComputeSPKIFingerprint([]byte(seed))
 }

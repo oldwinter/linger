@@ -12,6 +12,9 @@ type Workspace = ReturnType<typeof useInterfacePreferences> & {
   openActions: () => void;
   openSettings: () => void;
   createRoom: () => void;
+  createHelper?: () => void;
+  openArchivedHelpers?: () => void;
+  archivedHelpersCount?: number;
   direct: boolean;
   inChat: boolean;
 };

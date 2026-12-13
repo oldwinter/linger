@@ -229,7 +229,22 @@ export interface AgentCrewContext {
 
 export type HelperPurpose = "one_time_goal" | "ongoing_help" | "on_demand_qa";
 
-export type HelperKnowledgeSourceKind = "note" | "document" | "wiki_page";
+export type HelperKnowledgeSourceKind =
+  | "note"
+  | "document"
+  | "wiki_page"
+  | "local_vault";
+
+export type HelperLocalVaultAccessMode = "read_only" | "append_inbox";
+
+export interface HelperLocalVaultMeta {
+  readonly isObsidianVault?: boolean;
+  readonly vaultName?: string;
+  readonly accessMode?: HelperLocalVaultAccessMode;
+  readonly writableSubpath?: string;
+  readonly noteCount?: number;
+  readonly indexedAt?: string;
+}
 
 export interface AgentIdentityKnowledgeSource {
   readonly id: string;
@@ -237,6 +252,9 @@ export interface AgentIdentityKnowledgeSource {
   readonly title: string;
   readonly documentId?: string;
   readonly wikiPageKey?: string;
+  readonly localComputerId?: string;
+  readonly localVaultId?: string;
+  readonly localVaultMeta?: HelperLocalVaultMeta;
   readonly provenanceLabel?: string;
   readonly excerpt?: string;
 }

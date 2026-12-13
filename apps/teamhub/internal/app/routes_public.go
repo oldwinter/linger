@@ -9,10 +9,15 @@ import (
 // publicRoutes mounts every teamhub-public operation.
 func (a *App) publicRoutes() []contractRoute {
 	session := a.requireSession()
+	localControl := a.requireLocalControlOrSession()
 	idempotencyKeyRequired := a.requireValidIdempotencyKey
 	routes := []contractRoute{
 		route(http.MethodGet, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/v0/local/network-activity", nil, session, a.networkActivity),
+		route(http.MethodGet, "/v0/local/airgap", nil, localControl, a.getLocalAirgapStatus),
+		route(http.MethodPut, "/v0/local/airgap", nil, localControl, a.setLocalAirgapStatus),
+		route(http.MethodGet, "/v0/local/runtime-modules", nil, localControl, a.getLocalRuntimeModules),
+		route(http.MethodPut, "/v0/local/runtime-modules", nil, localControl, a.setLocalRuntimeModules),
 		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
 		route(http.MethodPost, "/channels/v1/:provider/:relayRouteId", nil, a.receiveExternalChannelCallback),
 		route(http.MethodPost, "/v0/account/email", nil, session, a.changeEmail),
@@ -271,7 +276,14 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/documents", nil, session, a.createDocument),
 		route(http.MethodPost, "/v0/tenants/:tenantId/documents/uploads", httpapi.UploadTenantDocumentParams{}, session, idempotencyKeyRequired, a.uploadDocument),
 		route(http.MethodPost, "/v0/tenants/:tenantId/local-computer-enrollments", nil, session, a.createLocalComputerEnrollment),
+		route(http.MethodGet, "/v0/tenants/:tenantId/local-health/summary", nil, session, a.getTenantLocalHealthSummary),
 		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers", nil, session, a.listLocalComputers),
+		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/local-health", nil, session, a.getLocalHealthOverview),
+		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-health/run", nil, session, a.runLocalHealthCheckup),
+		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-health/apply", nil, session, a.applyLocalHealthTuning),
+		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-health/rollback", nil, session, a.rollbackLocalHealthTuning),
+		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-health/dismiss", nil, session, a.dismissLocalHealthFinding),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/local-computers/:computerId/local-health/policy", nil, session, a.updateLocalHealthPolicy),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/local-computers/:computerId", nil, session, a.removeLocalComputer),
 		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/app-grants", nil, session, a.listLocalComputerAppGrants),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/local-computers/:computerId/app-grants/:grantId", nil, session, a.revokeLocalComputerAppGrant),
@@ -306,6 +318,10 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/local-gateway/models", nil, session, a.listLocalComputerLocalGatewayModels),
 		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-gateway/takeover", nil, session, a.takeoverLocalComputerLocalGateway),
 		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-gateway/restore", nil, session, a.restoreLocalComputerLocalGateway),
+		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/local-vaults", nil, session, a.listLocalComputerLocalVaults),
+		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-vaults/search", nil, session, a.searchLocalComputerLocalVaults),
+		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/local-vaults/reindex", nil, session, a.reindexLocalComputerLocalVaults),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/local-computers/:computerId/local-vaults/:vaultId/access", nil, session, a.updateLocalComputerLocalVaultAccess),
 		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/system-telemetry", nil, session, a.getLocalComputerSystemTelemetry),
 		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/system-telemetry/stream", nil, session, a.streamLocalComputerSystemTelemetry),
 		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/system-telemetry/perf-rollup", httpapi.GetLocalComputerPerfRollupParams{}, session, a.getLocalComputerPerfRollup),

@@ -11,6 +11,7 @@ import { botFmMessages as m } from "./bot-fm.messages";
 import {
   type BotFmSignalKind,
   dispatchBotFmActivityEvent,
+  isWorldRadioPlaybackActive,
   useBotFmState,
 } from "./store";
 
@@ -103,7 +104,8 @@ export function useBotFmEvents({
   rooms,
   tenantId,
 }: UseBotFmEventsOptions): void {
-  const { enabled } = useBotFmState();
+  const { enabled: botFmEnabled } = useBotFmState();
+  const enabled = botFmEnabled || isWorldRadioPlaybackActive();
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
   const t = useT();

@@ -1,5 +1,8 @@
 package dev.oldwinter.lingerx.core
 
+import java.text.BreakIterator
+import java.text.Normalizer
+import java.util.Locale
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -303,38 +306,309 @@ object HelpersOrganizer {
 
     /**
      * Zero-selection goal completion is always allowed; once any candidate item is selected,
-     * the user must explicitly choose an available permitted target helper.
+     * the user must explicitly choose an available permitted target helper that is visually
+     * distinguishable from other same-named targets in both the list and confirmation summary.
      */
     fun canConfirmGoalCompletion(
         selectedItemIds: Set<String>,
         selectedTargetId: String?,
         targets: List<HelperHandoffTargetDto>,
-    ): Boolean = selectedItemIds.isEmpty() || resolveSelectedHandoffTarget(selectedTargetId, targets) != null
+        hostName: String = "",
+    ): Boolean {
+        if (selectedItemIds.isEmpty()) return true
+        val active = resolveSelectedHandoffTarget(selectedTargetId, targets) ?: return false
+        return !isTargetIndistinguishableDuplicate(active, targets, hostName)
+    }
+
+    /**
+     * Verifies that a completion preview strictly belongs to the currently active helper and goal
+     * so late responses after switching helpers or goals can never be rendered or submitted.
+     */
+    fun matchesCompletionPreview(
+        preview: HelperCompletionPreviewDto?,
+        helperId: String,
+        goal: HelperGoalDto?,
+    ): Boolean {
+        if (preview == null || goal == null) return false
+        val expectedHelper = helperId.trim()
+        if (expectedHelper.isEmpty() || preview.helperId.trim() != expectedHelper) return false
+        val previewGoal = preview.goalId.trim()
+        if (previewGoal.isEmpty()) return false
+        return previewGoal == goal.id.trim() ||
+            (goal.workItemId.isNotBlank() && previewGoal == goal.workItemId.trim())
+    }
+
+    /**
+     * Final submit guard for CompleteGoalSheet: requires both preview.canComplete and valid
+     * handoff selection (with zero-selection still allowed whenever canComplete is true).
+     */
+    fun canSubmitGoalCompletion(
+        preview: HelperCompletionPreviewDto,
+        selectedItemIds: Set<String>,
+        selectedTargetId: String?,
+        hostName: String = "",
+    ): Boolean {
+        if (!preview.canComplete) return false
+        val permitted = preview.targets.filter { it.permitted }
+        return canConfirmGoalCompletion(selectedItemIds, selectedTargetId, permitted, hostName)
+    }
+
+    /**
+     * Returns a friendly human-readable device name, or "" when the value looks like a raw
+     * IP address, host:port, URL, DNS hostname, or internal identifier.
+     */
+    fun friendlyHostDisplayName(rawHostName: String): String {
+        val trimmed = rawHostName.trim()
+        if (trimmed.isEmpty()) return ""
+        val lower = trimmed.lowercase()
+        if (lower.contains("://") || lower == "localhost" || lower.startsWith("localhost:")) return ""
+        if (lower.startsWith("actor_") || lower.startsWith("host_") || lower.startsWith("agent_")) return ""
+        if (IPV4_OR_IPV6_PATTERN.matches(trimmed) || HOST_PORT_PATTERN.matches(trimmed)) return ""
+        if (DNS_HOSTNAME_PATTERN.matches(lower)) return ""
+        return trimmed
+    }
+
+    fun hasDuplicateTargetName(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+    ): Boolean = sameNamePermittedPeers(target, allTargets).isNotEmpty()
 
     /**
      * Produces a user-facing distinguishing subtitle for a handoff target without ever
-     * exposing internal actor/helper IDs. Uses visible description/summary/rule and adds
-     * readable time/device context when duplicate names exist.
+     * exposing host IP/port/URLs or internal actor/helper IDs. When duplicate names share a
+     * long common prefix, extracts a compact grapheme-safe excerpt prioritizing the differing text.
      */
     fun handoffTargetSubtitle(
         target: HelperHandoffTargetDto,
         allTargets: List<HelperHandoffTargetDto>,
         hostName: String = "",
     ): String {
-        val normName = target.name.trim().lowercase()
-        val hasDuplicateName = allTargets.count { it.name.trim().lowercase() == normName } > 1
-        val detail = target.description.trim()
-            .ifBlank { target.summary.trim() }
-            .ifBlank { target.rule.trim() }
-        if (!hasDuplicateName) return detail
+        val peers = sameNamePermittedPeers(target, allTargets)
+        if (peers.isEmpty()) return primaryTargetDetail(target)
+        val excerpt = distinguishingTargetExcerpt(target, peers)
+        val friendlyHost = friendlyHostDisplayName(hostName)
         val timeLabel = formatReadableTimestamp(target.updatedAt)
+        return listOf(excerpt, friendlyHost, timeLabel)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+    }
+
+    /**
+     * Produces a short distinguishing label for the bottom confirmation summary when a
+     * duplicate-named target is chosen, prioritizing differing text so users can still tell
+     * same-named helpers apart after scrolling down. Returns "" for uniquely named targets.
+     */
+    fun handoffConfirmDetail(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+        hostName: String = "",
+    ): String {
+        val peers = sameNamePermittedPeers(target, allTargets)
+        if (peers.isEmpty()) return ""
+        val excerpt = distinguishingTargetExcerpt(target, peers)
+        val friendlyHost = friendlyHostDisplayName(hostName)
+        val excerptKey = normalizeComparable(excerpt)
+        val excerptIsUnique = excerptKey.isNotEmpty() && peers.none { peer ->
+            val peerPeers = sameNamePermittedPeers(peer, allTargets)
+            normalizeComparable(distinguishingTargetExcerpt(peer, peerPeers)) == excerptKey
+        }
         val parts = buildList {
-            if (detail.isNotBlank()) add(detail)
-            if (hostName.isNotBlank()) add(hostName.trim())
-            if (timeLabel.isNotBlank()) add(timeLabel)
+            if (excerpt.isNotBlank()) add(excerpt)
+            if (friendlyHost.isNotBlank()) add(friendlyHost)
+            if (!excerptIsUnique) {
+                val timeLabel = formatReadableTimestamp(target.updatedAt)
+                if (timeLabel.isNotBlank()) add(timeLabel)
+            }
         }
         return parts.joinToString(" · ")
     }
+
+    /**
+     * Returns true when another permitted same-named target renders identically in either the
+     * target list subtitle or the bottom confirmation detail, preventing accidental mis-handoff.
+     */
+    fun isTargetIndistinguishableDuplicate(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+        hostName: String = "",
+    ): Boolean {
+        val peers = sameNamePermittedPeers(target, allTargets)
+        if (peers.isEmpty()) return false
+        val mySub = normalizeComparable(handoffTargetSubtitle(target, allTargets, hostName))
+        val myConfirm = normalizeComparable(handoffConfirmDetail(target, allTargets, hostName))
+        return peers.any { peer ->
+            val peerSub = normalizeComparable(handoffTargetSubtitle(peer, allTargets, hostName))
+            val peerConfirm = normalizeComparable(handoffConfirmDetail(peer, allTargets, hostName))
+            mySub == peerSub || myConfirm == peerConfirm
+        }
+    }
+
+    private fun sameNamePermittedPeers(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+    ): List<HelperHandoffTargetDto> {
+        val normName = normalizeComparable(target.name)
+        return allTargets.filter {
+            it.permitted && it.helperId != target.helperId && normalizeComparable(it.name) == normName
+        }
+    }
+
+    private fun primaryTargetDetail(target: HelperHandoffTargetDto): String =
+        canonicalDisplayText(target.description)
+            .ifBlank { canonicalDisplayText(target.summary) }
+            .ifBlank { canonicalDisplayText(target.rule) }
+
+    private fun bestDistinguishingRawDetail(
+        target: HelperHandoffTargetDto,
+        sameNamePeers: List<HelperHandoffTargetDto>,
+    ): String {
+        val primary = primaryTargetDetail(target)
+        val primaryKey = normalizeComparable(primary)
+        val primaryCollides = primaryKey.isEmpty() || sameNamePeers.any {
+            normalizeComparable(primaryTargetDetail(it)) == primaryKey
+        }
+        if (!primaryCollides) return primary
+        for (fallback in listOf(canonicalDisplayText(target.summary), canonicalDisplayText(target.rule))) {
+            val fallbackKey = normalizeComparable(fallback)
+            if (fallbackKey.isNotEmpty() && fallbackKey != primaryKey) {
+                return fallback
+            }
+        }
+        return primary
+    }
+
+    private fun distinguishingTargetExcerpt(
+        target: HelperHandoffTargetDto,
+        sameNamePeers: List<HelperHandoffTargetDto>,
+        maxUnits: Int = EXCERPT_MAX_DISPLAY_UNITS,
+    ): String {
+        val raw = bestDistinguishingRawDetail(target, sameNamePeers)
+        if (raw.isEmpty()) return ""
+        val rawKey = normalizeComparable(raw)
+        val graphemes = splitGraphemes(raw)
+        if (displayUnitsOf(graphemes, 0, graphemes.size) <= maxUnits) return raw
+
+        val peerTexts = sameNamePeers
+            .map { bestDistinguishingRawDetail(it, listOf(target) + sameNamePeers.filter { p -> p.helperId != it.helperId }) }
+            .filter { it.isNotBlank() && normalizeComparable(it) != rawKey }
+        if (peerTexts.isEmpty()) return takeHeadWithinUnits(graphemes, maxUnits)
+
+        val peerGraphemes = peerTexts.map { splitGraphemes(it) }
+        val maxLcp = peerGraphemes.maxOf { commonPrefixGraphemesIgnoreCase(graphemes, it) }
+        val prefixUnits = displayUnitsOf(graphemes, 0, maxLcp)
+        if (prefixUnits <= maxUnits / 3) {
+            return takeHeadWithinUnits(graphemes, maxUnits)
+        }
+
+        val tailBudget = (maxUnits - 1).coerceAtLeast(4)
+        val tailUnits = displayUnitsOf(graphemes, maxLcp, graphemes.size)
+        if (tailUnits <= tailBudget) {
+            val startIdx = stepBackWithinUnits(graphemes, graphemes.size, tailBudget)
+            val trimmed = trimLeadingClausePunctuation(graphemes, startIdx, maxLcp)
+            return "…" + graphemes.subList(trimmed, graphemes.size).joinToString("")
+        }
+
+        val innerBudget = (maxUnits - 2).coerceAtLeast(4)
+        val leadInBudget = (innerBudget / 4).coerceIn(4, 8)
+        val rawStart = stepBackWithinUnits(graphemes, maxLcp, leadInBudget)
+        val startIdx = trimLeadingClausePunctuation(graphemes, rawStart, maxLcp)
+        val endIdx = stepForwardWithinUnits(graphemes, startIdx, innerBudget)
+        val core = graphemes.subList(startIdx, endIdx).joinToString("").trimEnd()
+        val prefix = if (startIdx > 0) "…" else ""
+        val suffix = if (endIdx < graphemes.size) "…" else ""
+        return prefix + core + suffix
+    }
+
+    private fun splitGraphemes(text: String): List<String> {
+        if (text.isEmpty()) return emptyList()
+        val iter = BreakIterator.getCharacterInstance(Locale.ROOT)
+        iter.setText(text)
+        val result = ArrayList<String>(text.length)
+        var start = iter.first()
+        var end = iter.next()
+        while (end != BreakIterator.DONE) {
+            result.add(text.substring(start, end))
+            start = end
+            end = iter.next()
+        }
+        return result
+    }
+
+    private fun graphemeDisplayUnits(grapheme: String): Int {
+        if (grapheme.isEmpty()) return 0
+        val cp = grapheme.codePointAt(0)
+        if (cp > 0xFFFF || grapheme.length > 1) return 2
+        if (cp >= 0x2E80) return 2
+        return 1
+    }
+
+    private fun displayUnitsOf(graphemes: List<String>, fromIdx: Int, toIdx: Int): Int {
+        var total = 0
+        for (i in fromIdx until toIdx) {
+            total += graphemeDisplayUnits(graphemes[i])
+        }
+        return total
+    }
+
+    private fun takeHeadWithinUnits(graphemes: List<String>, maxUnits: Int): String {
+        val budget = (maxUnits - 1).coerceAtLeast(2)
+        val endIdx = stepForwardWithinUnits(graphemes, 0, budget)
+        val head = graphemes.subList(0, endIdx).joinToString("").trimEnd()
+        return if (endIdx < graphemes.size) "$head…" else head
+    }
+
+    private fun stepForwardWithinUnits(graphemes: List<String>, startIdx: Int, maxUnits: Int): Int {
+        var used = 0
+        var idx = startIdx
+        while (idx < graphemes.size) {
+            val w = graphemeDisplayUnits(graphemes[idx])
+            if (used + w > maxUnits && idx > startIdx) break
+            used += w
+            idx++
+        }
+        return idx
+    }
+
+    private fun stepBackWithinUnits(graphemes: List<String>, endIdx: Int, maxUnits: Int): Int {
+        var used = 0
+        var idx = endIdx
+        while (idx > 0) {
+            val w = graphemeDisplayUnits(graphemes[idx - 1])
+            if (used + w > maxUnits && idx < endIdx) break
+            used += w
+            idx--
+        }
+        return idx
+    }
+
+    private fun trimLeadingClausePunctuation(graphemes: List<String>, startIdx: Int, maxIdx: Int): Int {
+        var idx = startIdx
+        while (idx < maxIdx && idx < graphemes.size && graphemes[idx] in LEADING_TRIM_TOKENS) {
+            idx++
+        }
+        return idx
+    }
+
+    private fun commonPrefixGraphemesIgnoreCase(a: List<String>, b: List<String>): Int {
+        val limit = minOf(a.size, b.size)
+        var i = 0
+        while (i < limit && a[i].lowercase(Locale.ROOT) == b[i].lowercase(Locale.ROOT)) {
+            i++
+        }
+        return i
+    }
+
+    private fun collapseWhitespace(text: String): String =
+        text.trim().replace(WHITESPACE_PATTERN, " ")
+
+    private fun canonicalDisplayText(text: String): String {
+        val collapsed = collapseWhitespace(text)
+        if (collapsed.isEmpty()) return ""
+        return Normalizer.normalize(collapsed, Normalizer.Form.NFC)
+    }
+
+    private fun normalizeComparable(text: String): String =
+        canonicalDisplayText(text).lowercase(Locale.ROOT)
 
     private fun formatReadableTimestamp(iso: String): String {
         val raw = iso.trim()
@@ -343,4 +617,39 @@ object HelpersOrganizer {
         val timePart = raw.substring(11, 16)
         return "$datePart $timePart"
     }
+
+    fun buildHelperUpdatePatch(
+        editing: HelperDto,
+        name: String,
+        description: String,
+        rule: String,
+        kind: HelperKind,
+    ): HelperUpdatePatch {
+        val nextName = name.trim()
+        val nextDesc = description.trim()
+        val nextRule = rule.trim()
+        return HelperUpdatePatch(
+            name = if (nextName != editing.name.trim()) nextName else null,
+            description = if (nextDesc != editing.description.trim()) nextDesc else null,
+            rule = if (nextRule != editing.rule.trim()) nextRule else null,
+            kind = if (kind != editing.parsedKind) kind else null,
+        )
+    }
+
+    private const val EXCERPT_MAX_DISPLAY_UNITS = 32
+    private val LEADING_TRIM_TOKENS = setOf(" ", ",", ".", ";", ":", "\uFF0C", "\u3002", "\uFF1B", "\u3001", "\uFF1A")
+    private val WHITESPACE_PATTERN = Regex("""\s+""")
+    private val IPV4_OR_IPV6_PATTERN = Regex("""^(\[?[0-9a-fA-F:]+\]?|\d{1,3}(\.\d{1,3}){3})(:\d+)?$""")
+    private val HOST_PORT_PATTERN = Regex("""^[^\s/:]+:\d+$""")
+    private val DNS_HOSTNAME_PATTERN = Regex("""^[a-z0-9-]+(\.[a-z0-9-]+)+$""")
+}
+
+data class HelperUpdatePatch(
+    val name: String? = null,
+    val description: String? = null,
+    val rule: String? = null,
+    val kind: HelperKind? = null,
+) {
+    val isEmpty: Boolean
+        get() = name == null && description == null && rule == null && kind == null
 }

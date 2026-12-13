@@ -57,36 +57,37 @@ const (
 
 // HostProfile describes one saved Desktop Companion, Direct TeamHub, or Noise_XK Relay host.
 type HostProfile struct {
-	ID              string              `json:"id"`
-	Name            string              `json:"name"`
-	Mode            HostMode            `json:"mode"`
-	PrimaryURL      string              `json:"primary_url"`
-	TailscaleURL    string              `json:"tailscale_url,omitempty"`
-	RelayURL        string              `json:"relay_url,omitempty"`
-	RelayURLs       []string            `json:"relay_urls,omitempty"`
-	RelaySPKIPins   map[string][]string `json:"relay_spki_pins,omitempty"`
-	LANNoiseURLs    []string            `json:"lan_noise_urls,omitempty"`
-	HostPublicKey   string              `json:"host_public_key,omitempty"`
-	RelayHostID     string              `json:"relay_host_id,omitempty"`
-	PhoneID         string              `json:"phone_id,omitempty"`
-	PreferredRoute  string              `json:"preferred_route,omitempty"`
-	PushServiceURL  string              `json:"push_service_url,omitempty"`
-	PushEnabled     bool                `json:"push_enabled,omitempty"`
-	PushReplies     *bool               `json:"push_replies,omitempty"`
-	PushDecisions   *bool               `json:"push_decisions,omitempty"`
-	PushWhenActive  bool                `json:"push_when_active,omitempty"`
-	TLS             bool                `json:"tls"`
-	TLSFingerprint  string              `json:"tls_fingerprint,omitempty"`
-	AllowPlainHTTP  bool                `json:"allow_plain_http,omitempty"`
-	DeviceID        string              `json:"device_id,omitempty"`
-	TenantID        string              `json:"tenant_id,omitempty"`
-	SessionMode     string              `json:"session_mode,omitempty"`
-	DesktopVersion  string              `json:"desktop_version,omitempty"`
-	AccountID       string              `json:"account_id,omitempty"`
-	AccountEmail    string              `json:"account_email,omitempty"`
-	AddedAt         time.Time           `json:"added_at"`
-	LastConnectedAt time.Time           `json:"last_connected_at,omitempty"`
-	LastRTTMs       int                 `json:"last_rtt_ms,omitempty"`
+	ID                    string              `json:"id"`
+	Name                  string              `json:"name"`
+	Mode                  HostMode            `json:"mode"`
+	PrimaryURL            string              `json:"primary_url"`
+	TailscaleURL          string              `json:"tailscale_url,omitempty"`
+	RelayURL              string              `json:"relay_url,omitempty"`
+	RelayURLs             []string            `json:"relay_urls,omitempty"`
+	RelaySPKIPins         map[string][]string `json:"relay_spki_pins,omitempty"`
+	RelayStaticPublicKeys map[string]string   `json:"relay_static_public_keys,omitempty"`
+	LANNoiseURLs          []string            `json:"lan_noise_urls,omitempty"`
+	HostPublicKey         string              `json:"host_public_key,omitempty"`
+	RelayHostID           string              `json:"relay_host_id,omitempty"`
+	PhoneID               string              `json:"phone_id,omitempty"`
+	PreferredRoute        string              `json:"preferred_route,omitempty"`
+	PushServiceURL        string              `json:"push_service_url,omitempty"`
+	PushEnabled           bool                `json:"push_enabled,omitempty"`
+	PushReplies           *bool               `json:"push_replies,omitempty"`
+	PushDecisions         *bool               `json:"push_decisions,omitempty"`
+	PushWhenActive        bool                `json:"push_when_active,omitempty"`
+	TLS                   bool                `json:"tls"`
+	TLSFingerprint        string              `json:"tls_fingerprint,omitempty"`
+	AllowPlainHTTP        bool                `json:"allow_plain_http,omitempty"`
+	DeviceID              string              `json:"device_id,omitempty"`
+	TenantID              string              `json:"tenant_id,omitempty"`
+	SessionMode           string              `json:"session_mode,omitempty"`
+	DesktopVersion        string              `json:"desktop_version,omitempty"`
+	AccountID             string              `json:"account_id,omitempty"`
+	AccountEmail          string              `json:"account_email,omitempty"`
+	AddedAt               time.Time           `json:"added_at"`
+	LastConnectedAt       time.Time           `json:"last_connected_at,omitempty"`
+	LastRTTMs             int                 `json:"last_rtt_ms,omitempty"`
 }
 
 // HasRelayConfig reports whether this host has a pinned computer static public
@@ -159,15 +160,36 @@ func NormalizeRoutePreference(raw string) string {
 
 // AppPreferences stores user-level mobile client settings.
 type AppPreferences struct {
-	Theme               ThemePreference    `json:"theme"`
-	Language            LanguagePreference `json:"language"`
-	BiometricLock       bool               `json:"biometric_lock"`
-	CompactMode         bool               `json:"compact_mode"`
-	HapticsDisabled     bool               `json:"haptics_disabled,omitempty"`
-	ComposerReturnSends bool               `json:"composer_return_sends,omitempty"`
-	ActiveHostID        string             `json:"active_host_id,omitempty"`
-	EdgeAI              EdgeAIPreferences  `json:"edge_ai,omitempty"`
-	Updates             UpdatePreferences  `json:"updates,omitempty"`
+	Theme               ThemePreference       `json:"theme"`
+	Language            LanguagePreference    `json:"language"`
+	BiometricLock       bool                  `json:"biometric_lock"`
+	CompactMode         bool                  `json:"compact_mode"`
+	HapticsDisabled     bool                  `json:"haptics_disabled,omitempty"`
+	ComposerReturnSends bool                  `json:"composer_return_sends,omitempty"`
+	ActiveHostID        string                `json:"active_host_id,omitempty"`
+	EdgeAI              EdgeAIPreferences     `json:"edge_ai,omitempty"`
+	Updates             UpdatePreferences     `json:"updates,omitempty"`
+	WorldRadio          WorldRadioPreferences `json:"world_radio,omitempty"`
+}
+
+// Clone returns a deep copy of AppPreferences including nested slices.
+func (p AppPreferences) Clone() AppPreferences {
+	p.WorldRadio = p.WorldRadio.Clone()
+	return p
+}
+
+// Equal reports deep equality between two AppPreferences values.
+func (p AppPreferences) Equal(other AppPreferences) bool {
+	return p.Theme == other.Theme &&
+		p.Language == other.Language &&
+		p.BiometricLock == other.BiometricLock &&
+		p.CompactMode == other.CompactMode &&
+		p.HapticsDisabled == other.HapticsDisabled &&
+		p.ComposerReturnSends == other.ComposerReturnSends &&
+		p.ActiveHostID == other.ActiveHostID &&
+		p.EdgeAI == other.EdgeAI &&
+		p.Updates == other.Updates &&
+		p.WorldRadio.Equal(other.WorldRadio)
 }
 
 // HapticsEnabled reports whether tactile haptic feedback is enabled (on by default).
@@ -449,8 +471,11 @@ func (s *Store) Load() {
 			app.EdgeAI = NormalizeEdgeAIPreferences(app.EdgeAI)
 		}
 		app.Updates = NormalizeUpdatePreferences(app.Updates)
+		if !app.WorldRadio.IsZero() {
+			app.WorldRadio = NormalizeWorldRadioPreferences(app.WorldRadio)
+		}
 	}
-	s.app = app
+	s.app = app.Clone()
 
 	orgs := map[string]RoomSidebarOrganization{}
 	var rawOrgs map[string]json.RawMessage
@@ -469,11 +494,39 @@ func (s *Store) Load() {
 	s.roomOrgs = orgs
 }
 
+func cloneHostProfile(h HostProfile) HostProfile {
+	if len(h.RelayURLs) > 0 {
+		h.RelayURLs = append([]string(nil), h.RelayURLs...)
+	}
+	if len(h.LANNoiseURLs) > 0 {
+		h.LANNoiseURLs = append([]string(nil), h.LANNoiseURLs...)
+	}
+	if len(h.RelaySPKIPins) > 0 {
+		pins := make(map[string][]string, len(h.RelaySPKIPins))
+		for k, v := range h.RelaySPKIPins {
+			pins[k] = append([]string(nil), v...)
+		}
+		h.RelaySPKIPins = pins
+	}
+	if len(h.RelayStaticPublicKeys) > 0 {
+		keys := make(map[string]string, len(h.RelayStaticPublicKeys))
+		for k, v := range h.RelayStaticPublicKeys {
+			keys[k] = v
+		}
+		h.RelayStaticPublicKeys = keys
+	}
+	return h
+}
+
 // Hosts returns a copy of all saved host profiles.
 func (s *Store) Hosts() []HostProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return slices.Clone(s.hosts)
+	out := make([]HostProfile, len(s.hosts))
+	for i, h := range s.hosts {
+		out[i] = cloneHostProfile(h)
+	}
+	return out
 }
 
 // Host returns a saved host profile by ID.
@@ -482,7 +535,7 @@ func (s *Store) Host(id string) (HostProfile, bool) {
 	defer s.mu.RUnlock()
 	for _, h := range s.hosts {
 		if h.ID == id {
-			return h, true
+			return cloneHostProfile(h), true
 		}
 	}
 	return HostProfile{}, false
@@ -497,7 +550,7 @@ func (s *Store) ActiveHost() (HostProfile, bool) {
 	}
 	for _, h := range s.hosts {
 		if h.ID == s.app.ActiveHostID {
-			return h, true
+			return cloneHostProfile(h), true
 		}
 	}
 	return HostProfile{}, false
@@ -722,6 +775,33 @@ func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string
 	return false, nil
 }
 
+// UpdateHostRelayStaticPublicKeys merges per-relay Ed25519 static identity
+// public keys advertised by a pairing URI or Noise_XK welcome payload onto a
+// saved host profile.
+func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]string) (bool, error) {
+	if len(relayKeys) == 0 {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			if s.hosts[i].RelayStaticPublicKeys == nil {
+				s.hosts[i].RelayStaticPublicKeys = map[string]string{}
+			}
+			for key, staticKey := range relayKeys {
+				trimmed := strings.TrimSpace(staticKey)
+				if key == "" || trimmed == "" {
+					continue
+				}
+				s.hosts[i].RelayStaticPublicKeys[key] = trimmed
+			}
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
 // UpdateHostPushSettings atomically updates push notification preferences and
 // Push Service URL for a saved host.
 func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, whenActive bool, serviceURL string) (bool, error) {
@@ -830,7 +910,7 @@ func (s *Store) SetActiveHost(id string) error {
 func (s *Store) Preferences() AppPreferences {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.app
+	return s.app.Clone()
 }
 
 // SetPreferences validates and persists app preferences.
@@ -841,10 +921,43 @@ func (s *Store) SetPreferences(p AppPreferences) error {
 		p.EdgeAI = NormalizeEdgeAIPreferences(p.EdgeAI)
 	}
 	p.Updates = NormalizeUpdatePreferences(p.Updates)
+	if !p.WorldRadio.IsZero() {
+		p.WorldRadio = NormalizeWorldRadioPreferences(p.WorldRadio)
+	}
+	cloned := p.Clone()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.app = p
+	s.app = cloned
 	return s.prefs.Set(prefsAppKey, s.app)
+}
+
+// WorldRadioPreferences returns normalized World Radio preferences (with canonical defaults).
+func (s *Store) WorldRadioPreferences() WorldRadioPreferences {
+	s.mu.RLock()
+	wr := s.app.WorldRadio.Clone()
+	s.mu.RUnlock()
+	return NormalizeWorldRadioPreferences(wr)
+}
+
+// UpdateWorldRadioPreferences atomically mutates, normalizes, and persists World Radio
+// preferences without clobbering concurrent mutations to other AppPreferences fields.
+func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) error) (WorldRadioPreferences, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := NormalizeWorldRadioPreferences(s.app.WorldRadio)
+	if mutate != nil {
+		if err := mutate(&current); err != nil {
+			return WorldRadioPreferences{}, err
+		}
+	}
+	normalized := NormalizeWorldRadioPreferences(current)
+	prev := s.app.WorldRadio
+	s.app.WorldRadio = normalized.Clone()
+	if err := s.prefs.Set(prefsAppKey, s.app); err != nil {
+		s.app.WorldRadio = prev
+		return WorldRadioPreferences{}, err
+	}
+	return normalized.Clone(), nil
 }
 
 // RoomSidebarOrganization returns the persisted Room sidebar organization for

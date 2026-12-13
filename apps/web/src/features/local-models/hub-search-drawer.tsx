@@ -4,7 +4,7 @@ import {
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, lazy, Suspense, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -32,6 +32,11 @@ type HubSource = "all" | "huggingface" | "modelscope";
 type HubFormat = "auto" | "mlx" | "gguf";
 
 const QUICK_QUERIES = ["Qwen3", "Llama 3.3", "Gemma 3", "DeepSeek"] as const;
+
+const LazyLocalModelCheckupSlot = lazy(async () => ({
+  default: (await import("./health-checkup/checkup-global-surfaces"))
+    .LocalModelCheckupSlot,
+}));
 
 function safeExternalUrl(raw: string): string | null {
   try {
@@ -538,12 +543,22 @@ export function LiveHardwareBudgetBar({
     staleTime: 10_000,
   });
   return (
-    <HardwareBudgetBar
-      computerId={computerId}
-      liveMultimodalStatus={liveMultimodalStatus}
-      telemetryHistory={telemetryQuery.data?.telemetry?.history}
-      tenantId={tenantId}
-      view={view}
-    />
+    <>
+      <HardwareBudgetBar
+        computerId={computerId}
+        liveMultimodalStatus={liveMultimodalStatus}
+        telemetryHistory={telemetryQuery.data?.telemetry?.history}
+        tenantId={tenantId}
+        view={view}
+      />
+      <Suspense fallback={null}>
+        <LazyLocalModelCheckupSlot
+          client={client}
+          computerId={computerId}
+          offline={offline}
+          tenantId={tenantId}
+        />
+      </Suspense>
+    </>
   );
 }

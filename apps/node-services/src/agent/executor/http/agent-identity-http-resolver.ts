@@ -7,6 +7,8 @@ import type {
   AgentIdentityResolver,
   AgentRepresentedHuman,
   AgentType,
+  HelperLocalVaultAccessMode,
+  HelperLocalVaultMeta,
   HelperPurpose,
   ResolvedAgentIdentity,
   AgentId,
@@ -310,6 +312,16 @@ const readHelperPurpose = (
   );
 };
 
+const unicodeCodePointLength = (value: string): number => {
+  let count = 0;
+  for (let index = 0; index < value.length; ) {
+    const codePoint = value.codePointAt(index);
+    index += codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
+};
+
 const readOptionalString = (
   value: unknown,
   field: string,
@@ -317,7 +329,7 @@ const readOptionalString = (
   context: { identityUrl: string; status: number },
 ): string | undefined => {
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || value.length > maxLength) {
+  if (typeof value !== "string" || unicodeCodePointLength(value) > maxLength) {
     throw invalidResponse(
       context,
       `${field} must be a string within ${maxLength} characters`,
@@ -352,7 +364,10 @@ const readKnowledgeSources = (
     if (
       !id ||
       !title ||
-      (kind !== "note" && kind !== "document" && kind !== "wiki_page")
+      (kind !== "note" &&
+        kind !== "document" &&
+        kind !== "wiki_page" &&
+        kind !== "local_vault")
     ) {
       throw invalidResponse(
         context,
@@ -369,6 +384,22 @@ const readKnowledgeSources = (
       entry.wiki_page_key,
       "knowledge_sources[].wiki_page_key",
       512,
+      context,
+    );
+    const localComputerId = readOptionalString(
+      entry.local_computer_id,
+      "knowledge_sources[].local_computer_id",
+      128,
+      context,
+    );
+    const localVaultId = readOptionalString(
+      entry.local_vault_id,
+      "knowledge_sources[].local_vault_id",
+      80,
+      context,
+    );
+    const localVaultMeta = readOptionalLocalVaultMeta(
+      entry.local_vault_meta,
       context,
     );
     const provenanceLabel = readOptionalString(
@@ -390,12 +421,91 @@ const readKnowledgeSources = (
         title,
         ...(documentId ? { documentId } : {}),
         ...(wikiPageKey ? { wikiPageKey } : {}),
+        ...(localComputerId ? { localComputerId } : {}),
+        ...(localVaultId ? { localVaultId } : {}),
+        ...(localVaultMeta ? { localVaultMeta } : {}),
         ...(provenanceLabel ? { provenanceLabel } : {}),
         ...(excerpt ? { excerpt } : {}),
       }),
     );
   }
   return items.length > 0 ? Object.freeze(items) : undefined;
+};
+
+const readOptionalLocalVaultMeta = (
+  value: unknown,
+  context: { identityUrl: string; status: number },
+): HelperLocalVaultMeta | undefined => {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw invalidResponse(
+      context,
+      "knowledge_sources[].local_vault_meta must be an object",
+    );
+  }
+  const vaultName = readOptionalString(
+    value.vault_name,
+    "knowledge_sources[].local_vault_meta.vault_name",
+    200,
+    context,
+  );
+  const writableSubpath = readOptionalString(
+    value.writable_subpath,
+    "knowledge_sources[].local_vault_meta.writable_subpath",
+    240,
+    context,
+  );
+  const indexedAt = readOptionalString(
+    value.indexed_at,
+    "knowledge_sources[].local_vault_meta.indexed_at",
+    64,
+    context,
+  );
+  let accessMode: HelperLocalVaultAccessMode | undefined;
+  if (value.access_mode !== undefined) {
+    if (
+      value.access_mode !== "read_only" &&
+      value.access_mode !== "append_inbox"
+    ) {
+      throw invalidResponse(
+        context,
+        "knowledge_sources[].local_vault_meta.access_mode is invalid",
+      );
+    }
+    accessMode = value.access_mode;
+  }
+  let isObsidianVault: boolean | undefined;
+  if (value.is_obsidian_vault !== undefined) {
+    if (typeof value.is_obsidian_vault !== "boolean") {
+      throw invalidResponse(
+        context,
+        "knowledge_sources[].local_vault_meta.is_obsidian_vault must be a boolean",
+      );
+    }
+    isObsidianVault = value.is_obsidian_vault;
+  }
+  let noteCount: number | undefined;
+  if (value.note_count !== undefined) {
+    if (
+      typeof value.note_count !== "number" ||
+      !Number.isInteger(value.note_count) ||
+      value.note_count < 0
+    ) {
+      throw invalidResponse(
+        context,
+        "knowledge_sources[].local_vault_meta.note_count must be a non-negative integer",
+      );
+    }
+    noteCount = value.note_count;
+  }
+  return Object.freeze({
+    ...(isObsidianVault !== undefined ? { isObsidianVault } : {}),
+    ...(vaultName ? { vaultName } : {}),
+    ...(accessMode ? { accessMode } : {}),
+    ...(writableSubpath ? { writableSubpath } : {}),
+    ...(noteCount !== undefined ? { noteCount } : {}),
+    ...(indexedAt ? { indexedAt } : {}),
+  });
 };
 
 const readRepresentedHuman = (

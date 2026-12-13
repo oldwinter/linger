@@ -18,6 +18,7 @@ import {
   normalizeCustomHost,
   type DiscoveredAddresses,
 } from "../companion/network.js";
+import { isDesktopAirgapEnabled } from "../airgap-guard.js";
 import { loginForDedicatedSession } from "../companion/standalone.js";
 import {
   LOCAL_INSTANCE,
@@ -166,6 +167,8 @@ export class TailscaleMeshModule implements Module {
   #transitionEpoch = 0;
   #transitionAbort: AbortController | undefined;
   #stopping = false;
+  #airgapSuspended = false;
+  #moduleSuspended = false;
 
   constructor(options: TailscaleMeshModuleOptions = {}) {
     this.#options = options;
@@ -202,6 +205,10 @@ export class TailscaleMeshModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#airgapSuspended = isDesktopAirgapEnabled();
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
+    );
 
     const onServerChange = (): void => {
       void this.#enqueueReconcile(async () => {
@@ -592,10 +599,34 @@ export class TailscaleMeshModule implements Module {
     };
   }
 
+  setAirgapSuspended(suspended: boolean): Promise<void> {
+    if (this.#airgapSuspended === suspended) return Promise.resolve();
+    this.#airgapSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#ctx?.bus.emit("tailscale-mesh.changed");
+    });
+  }
+
+  setModuleSuspended(suspended: boolean): Promise<void> {
+    if (this.#moduleSuspended === suspended) return Promise.resolve();
+    this.#moduleSuspended = suspended;
+    return this.#reconcileGateway().finally(() => {
+      this.#ctx?.bus.emit("tailscale-mesh.changed");
+    });
+  }
+
+  isRunning(): boolean {
+    return this.#gateway !== undefined;
+  }
+
   async #reconcileGateway(): Promise<void> {
     if (this.#stopping) return;
     const config = this.#config();
-    const shouldRun = config.enabled && this.#mode() === "local_hub";
+    const shouldRun =
+      !this.#airgapSuspended &&
+      !this.#moduleSuspended &&
+      config.enabled &&
+      this.#mode() === "local_hub";
 
     if (!shouldRun) {
       this.#hubError = undefined;

@@ -4,7 +4,6 @@ import {
   Add01Icon,
   AlertCircleIcon,
   Archive02Icon,
-  ArchiveRestoreIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
@@ -40,6 +39,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { jumpPath } from "@/features/jump/jump-path";
 import { jumpShortcutLabel } from "@/features/jump/jump-shortcut";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
@@ -210,6 +210,13 @@ import {
 import type { AgentComputerIdentity } from "./agent-computer-identity";
 import { LayoutLauncher } from "./living-ui/launcher";
 import { useAgentLayout } from "./living-ui/use-agent-layout";
+import { ArchivedRoomsSection } from "./archived-rooms-section";
+import { groupDirectRoomsByPurpose } from "@/features/helpers/profile";
+import {
+  HelperPurposeSidebarGroups,
+  SidebarHelperDialogsHost,
+} from "@/features/helpers/helper-sidebar-sections";
+import { useSidebarHelpers } from "@/features/helpers/use-sidebar-helpers";
 const QuickCreateLocalAgentDialog = lazy(async () => ({
   default: (await import("./quick-create-local-agent-dialog"))
     .QuickCreateLocalAgentDialog,
@@ -603,7 +610,7 @@ export function RoomSecondaryNavigation({
     );
   const chats = pinnedFirst(
     allChats
-      .filter((room) => !room.archived_at)
+      .filter((room) => !room.archived_at && !room.direct_peer_archived)
       .sort(
         (left, right) =>
           Date.parse(right.latest_message?.created_at ?? right.created_at) -
@@ -611,15 +618,27 @@ export function RoomSecondaryNavigation({
       ),
   );
   const archivedChats = allChats
-    .filter((room) => Boolean(room.archived_at))
+    .filter((room) => Boolean(room.archived_at || room.direct_peer_archived))
     .sort(
       (left, right) =>
         Date.parse(right.archived_at ?? right.updated_at) -
         Date.parse(left.archived_at ?? left.updated_at),
     );
   const roomArchive = useRoomArchive(tenant.id, { showErrorToast: true });
+  const sidebarHelpers = useSidebarHelpers({
+    accountId,
+    actorId,
+    agents: layout.agents,
+    client,
+    restoreRoomArchive: (input) => roomArchive.mutateAsync(input),
+    rooms,
+    t,
+    tenantId: tenant.id,
+  });
   const canArchiveOrRestoreRoom = (room: TeamHubRoomListItem) =>
-    (room.kind === "direct" && room.direct_peer_active === false) ||
+    (room.kind === "direct" &&
+      (room.direct_peer_active === false ||
+        Boolean(room.direct_peer_archived))) ||
     (room.kind === "room" &&
       Boolean(actorId) &&
       room.created_by?.id === actorId);
@@ -1151,8 +1170,9 @@ export function RoomSecondaryNavigation({
     });
   }
 
+  const roomDeckEnabled = useCoreModuleEnabled("room-deck");
   const overflowMenuItems: ActionMenuItem[] = [
-    ...(catchUpAction
+    ...(roomDeckEnabled && catchUpAction
       ? [
           {
             label: `${catchUpAction.label} (${catchUpAction.count})`,
@@ -1176,20 +1196,24 @@ export function RoomSecondaryNavigation({
         }
       },
     },
-    {
-      label: t(roomListMessages.whoIsAwake),
-      onSelect: () => {
-        onCloseMobile();
-        void navigate(whoIsAwakePath(tenant.id));
-      },
-    },
-    {
-      label: t(roomListMessages.surpriseMe),
-      onSelect: () => {
-        onCloseMobile();
-        void navigate(surprisePath(tenant.id));
-      },
-    },
+    ...(roomDeckEnabled
+      ? [
+          {
+            label: t(roomListMessages.whoIsAwake),
+            onSelect: () => {
+              onCloseMobile();
+              void navigate(whoIsAwakePath(tenant.id));
+            },
+          },
+          {
+            label: t(roomListMessages.surpriseMe),
+            onSelect: () => {
+              onCloseMobile();
+              void navigate(surprisePath(tenant.id));
+            },
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -1323,7 +1347,7 @@ export function RoomSecondaryNavigation({
             runningCount={effectiveRunningCount}
             tenantId={tenant.id}
           />
-          {!navigationStatus ? (
+          {!navigationStatus && roomDeckEnabled ? (
             showingAwayRecap ? (
               <AwayRecapCard
                 accountId={accountId}
@@ -1454,7 +1478,11 @@ export function RoomSecondaryNavigation({
                   <SidebarFilterSortMenu
                     counts={filterCounts}
                     filterMode={filterMode}
+                    helperGrouping={sidebarHelpers.helperGrouping}
                     onChangeFilterMode={setFilterMode}
+                    onChangeHelperGrouping={
+                      sidebarHelpers.handleHelperGroupingChange
+                    }
                     onChangeSortMode={handleSortModeChange}
                     onCreateSection={() =>
                       setSectionDialogIntent({ mode: "create" })
@@ -1478,6 +1506,10 @@ export function RoomSecondaryNavigation({
                     </Button>
                   ) : null}
                   <AgentCreateMenu
+                    onCreateHelper={() => {
+                      sidebarHelpers.setHelperDialogIntent({ mode: "create" });
+                      onCloseMobile();
+                    }}
                     onCreateRoom={onCreateRoom}
                     onCreateAgent={() => {
                       setCreateLocalAgentOpen(true);
@@ -1573,10 +1605,22 @@ export function RoomSecondaryNavigation({
                       (item) => item.id === section.customSectionId,
                     )
                   : undefined;
-                const computerGroups = layout.groups(
-                  section,
-                  latestActivityByRoomId,
-                );
+                const isSpecialistSection =
+                  section.kind === "agents" ||
+                  (section.kind === "all" &&
+                    section.rooms.every((item) => item.kind === "direct"));
+                const purposeGroups =
+                  sidebarHelpers.helperGrouping === "purpose" &&
+                  isSpecialistSection
+                    ? groupDirectRoomsByPurpose({
+                        purposeByActorId: sidebarHelpers.purposeByActorId,
+                        rooms: section.rooms,
+                      })
+                    : null;
+                const computerGroups =
+                  purposeGroups === null
+                    ? layout.groups(section, latestActivityByRoomId)
+                    : null;
                 const showSectionHeader = section.showHeader;
                 const sectionRooms = section.rooms;
                 const sectionRoomIds = sectionRooms.map((item) => item.id);
@@ -2021,6 +2065,14 @@ export function RoomSecondaryNavigation({
                               }
                               markReadThrough={roomMarkReadCursor(room)}
                               name={displayName}
+                              onAdjustHelper={(registration) => {
+                                sidebarHelpers.setHelperDialogIntent({
+                                  agent: registration,
+                                  isWorking,
+                                  mode: "edit",
+                                  roomId: room.id,
+                                });
+                              }}
                               onArchive={
                                 canArchiveOrRestoreRoom(room)
                                   ? () =>
@@ -2031,6 +2083,14 @@ export function RoomSecondaryNavigation({
                                       })
                                   : undefined
                               }
+                              onArchiveHelper={(registration) => {
+                                sidebarHelpers.archiveHelperMutation.reset();
+                                sidebarHelpers.setArchiveHelperTarget({
+                                  agent: registration,
+                                  isWorking,
+                                  room,
+                                });
+                              }}
                               onCreateSideChat={
                                 canCreateForAgent
                                   ? () => createSideChatMutation.mutate(room.id)
@@ -2187,6 +2247,19 @@ export function RoomSecondaryNavigation({
                       >
                         {t(roomListMessages.sectionEmptyDropHint)}
                       </div>
+                    ) : purposeGroups ? (
+                      <HelperPurposeSidebarGroups
+                        activeRoomId={activeRoomId}
+                        collapsedGroups={sidebarHelpers.collapsedPurposeGroups}
+                        effectiveActiveParentRoomId={
+                          effectiveActiveParentRoomId
+                        }
+                        filterAll={filterMode === "all"}
+                        groups={purposeGroups}
+                        onToggleGroup={sidebarHelpers.togglePurposeGroup}
+                        renderRoom={renderSectionRoom}
+                        roomIndexById={sectionRoomIndexById}
+                      />
                     ) : computerGroups ? (
                       <div className="space-y-1">
                         {computerGroups.map((group) => {
@@ -2273,13 +2346,28 @@ export function RoomSecondaryNavigation({
                   canRestore={canArchiveOrRestoreRoom}
                   expandNonce={revealArchivedNonce}
                   onNavigate={completeNavigation}
-                  onRestore={(room, roomName) =>
+                  onOpenArchivedHelpers={
+                    archivedChats.some((room) => room.kind === "direct")
+                      ? () => sidebarHelpers.setArchivedHelpersOpen(true)
+                      : undefined
+                  }
+                  onRestore={(room, roomName) => {
+                    if (room.kind === "direct") {
+                      sidebarHelpers.restoreHelperMutation.reset();
+                      sidebarHelpers.setRestoreHelperTarget({
+                        actorId: room.direct_peer?.id,
+                        isArchivedAgent: Boolean(room.direct_peer_archived),
+                        name: roomName,
+                        room,
+                      });
+                      return;
+                    }
                     roomArchive.mutate({
                       archived: false,
                       roomId: room.id,
                       roomName,
-                    })
-                  }
+                    });
+                  }}
                   restoring={roomArchive.isPending}
                   rooms={archivedChats}
                   tenantId={tenant.id}
@@ -2289,6 +2377,15 @@ export function RoomSecondaryNavigation({
           </>
         )}
       </div>
+      <SidebarHelperDialogsHost
+        accountId={accountId}
+        actorId={actorId}
+        archivedChats={archivedChats}
+        canArchiveOrRestoreRoom={canArchiveOrRestoreRoom}
+        onOpenAdvancedTemplates={() => setCreateLocalAgentOpen(true)}
+        state={sidebarHelpers}
+        tenantId={tenant.id}
+      />
       {deletingRoom
         ? createPortal(
             <Suspense fallback={null}>
@@ -2418,124 +2515,6 @@ function SnoozedRoomsLine({
         </>
       ) : null}
     </div>
-  );
-}
-
-function ArchivedRoomsSection({
-  activeRoomId,
-  canRestore,
-  expandNonce = 0,
-  onNavigate,
-  onRestore,
-  restoring,
-  rooms,
-  tenantId,
-}: {
-  activeRoomId?: string;
-  canRestore: (room: TeamHubRoomListItem) => boolean;
-  expandNonce?: number;
-  onNavigate: (event: MouseEvent<HTMLAnchorElement>, roomId: string) => void;
-  onRestore: (room: TeamHubRoomListItem, roomName: string) => void;
-  restoring: boolean;
-  rooms: TeamHubRoomListItem[];
-  tenantId: string;
-}) {
-  const t = useT();
-  const [expandState, setExpandState] = useState({
-    expanded: false,
-    nonce: expandNonce,
-  });
-  const expanded =
-    expandState.nonce === expandNonce ? expandState.expanded : true;
-  const toggleExpanded = () =>
-    setExpandState({ expanded: !expanded, nonce: expandNonce });
-  if (rooms.length === 0) return null;
-  return (
-    <section
-      aria-label={t(roomListMessages.sectionArchived)}
-      className="pt-0.5"
-      data-testid="sidebar-archived-section"
-    >
-      <button
-        aria-expanded={expanded}
-        className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs leading-4 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        data-voice-risk="never"
-        onClick={toggleExpanded}
-        type="button"
-      >
-        <Icon
-          className={`size-3.5 shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`}
-          icon={ArrowDown01Icon}
-          size={14}
-        />
-        <Icon className="size-3.5 shrink-0" icon={Archive02Icon} size={13} />
-        <span className="truncate">
-          {t(roomListMessages.archivedSectionToggle, { count: rooms.length })}
-        </span>
-      </button>
-      {expanded ? (
-        <ul className="mt-0.5 space-y-0.5 pb-1">
-          {rooms.map((room) => {
-            const label =
-              room.kind === "direct" && room.direct_peer
-                ? room.direct_peer.display_name
-                : room.name;
-            const active = room.id === activeRoomId;
-            return (
-              <li
-                className={cn(
-                  "group/archived flex items-center gap-1 rounded-lg px-2 py-1 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
-                  active && "bg-muted text-foreground",
-                )}
-                data-reveal-room-id={room.id}
-                key={room.id}
-              >
-                <Link
-                  aria-current={active ? "page" : undefined}
-                  aria-label={label}
-                  className="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  draggable={false}
-                  onClick={(event) => onNavigate(event, room.id)}
-                  to={`/t/${tenantId}/rooms/${room.id}/chat`}
-                >
-                  {room.kind === "direct" && room.direct_peer ? (
-                    <ActorAvatar
-                      actorId={room.direct_peer.id}
-                      kind={room.direct_peer.kind}
-                      name={label}
-                      size="nav"
-                    />
-                  ) : (
-                    <RoomAvatar
-                      members={spokenRoomFace(
-                        room.member_preview ?? [],
-                        room.latest_message?.author,
-                      )}
-                    />
-                  )}
-                  <span className="min-w-0 flex-1 truncate text-xs leading-4 font-medium">
-                    {label}
-                  </span>
-                </Link>
-                {canRestore(room) ? (
-                  <button
-                    aria-label={`${t(roomListMessages.restoreRoomAction)} ${label}`}
-                    className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-foreground/5 hover:text-foreground group-hover/archived:opacity-100 group-focus-within/archived:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
-                    data-voice-risk="never"
-                    disabled={restoring}
-                    onClick={() => onRestore(room, label)}
-                    title={t(roomListMessages.restoreRoomAction)}
-                    type="button"
-                  >
-                    <Icon icon={ArchiveRestoreIcon} size={14} />
-                  </button>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-    </section>
   );
 }
 

@@ -12,9 +12,32 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+type airgapProvider struct {
+	enabled func() bool
+}
+
+var registeredAirgapProvider atomic.Pointer[airgapProvider]
+
+// SetAirgapModeProvider registers the process-wide Air-Gapped Mode state
+// provider so every netaddr.DialContext enforces strict loopback-only dialing
+// (failing closed before DNS resolution) while Air-Gapped Mode is active.
+func SetAirgapModeProvider(fn func() bool) {
+	if fn == nil {
+		registeredAirgapProvider.Store(nil)
+		return
+	}
+	registeredAirgapProvider.Store(&airgapProvider{enabled: fn})
+}
+
+func isAirgapActive() bool {
+	p := registeredAirgapProvider.Load()
+	return p != nil && p.enabled != nil && p.enabled()
+}
 
 var (
 	// ErrEmptyHost reports an empty or dot-only hostname.
@@ -34,6 +57,8 @@ var (
 	ErrNonPublicIP = errors.New("target is not publicly routable")
 	// ErrNonPrivateIP reports an address that is not a permitted loopback or private endpoint.
 	ErrNonPrivateIP = errors.New("target is not a private network endpoint")
+	// ErrNonLoopbackIP reports an address or host that is not a strict loopback endpoint.
+	ErrNonLoopbackIP = errors.New("target is not a loopback endpoint")
 )
 
 var (
@@ -150,6 +175,16 @@ func IsPrivateIP(addr netip.Addr) bool {
 	}
 	ip := addr.Unmap()
 	return ip.IsLoopback() || ip.IsPrivate() || cgnatPrefix.Contains(ip)
+}
+
+// IsLoopbackIP reports whether addr is a strict loopback IP address (127.0.0.0/8
+// or ::1, including unmapped IPv4-in-IPv6 socket addresses), excluding zoned,
+// unspecified, link-local, metadata, and special-use addresses.
+func IsLoopbackIP(addr netip.Addr) bool {
+	if IsDisallowedMetadataOrSpecial(addr) {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
 }
 
 // NormalizeHost trims whitespace, strips surrounding IPv6 brackets when paired,
@@ -298,6 +333,51 @@ func ValidatePublicHostSyntax(host string) error {
 	return nil
 }
 
+// ValidateLoopbackHostSyntax enforces strict loopback-only host syntax for
+// Air-Gapped Mode: only exact "localhost" (with at most one trailing dot),
+// canonical IPv4 loopback literals (127.0.0.0/8), or canonical IPv6 "::1"
+// (optionally bracketed) are permitted. Subdomains like "api.localhost" or
+// "127.0.0.1.evil.com", IPv4-mapped IPv6 literals, non-canonical numeric IPs,
+// zoned IPs, unspecified addresses, and all non-loopback hosts are rejected
+// before any DNS query can occur.
+func ValidateLoopbackHostSyntax(host string) error {
+	trimmed := strings.TrimSpace(host)
+	if err := ValidateHostSyntax(trimmed); err != nil {
+		return err
+	}
+	unbracketed := trimmed
+	if len(unbracketed) >= 2 && unbracketed[0] == '[' && unbracketed[len(unbracketed)-1] == ']' {
+		unbracketed = unbracketed[1 : len(unbracketed)-1]
+	}
+	if strings.HasSuffix(unbracketed, "..") {
+		return ErrNonLoopbackIP
+	}
+	normalized := NormalizeHost(trimmed)
+	if normalized == "localhost" {
+		if strings.HasPrefix(trimmed, "[") {
+			return ErrNonLoopbackIP
+		}
+		return nil
+	}
+	// Reject trailing dots on IP literals (for example "127.0.0.1.").
+	if strings.HasSuffix(unbracketed, ".") {
+		return ErrNonLoopbackIP
+	}
+	addr, err := netip.ParseAddr(unbracketed)
+	if err != nil {
+		return ErrNonLoopbackIP
+	}
+	if addr.Is4In6() || !IsLoopbackIP(addr) {
+		return ErrNonLoopbackIP
+	}
+	return nil
+}
+
+// IsStrictLoopbackHost reports whether host passes ValidateLoopbackHostSyntax.
+func IsStrictLoopbackHost(host string) bool {
+	return ValidateLoopbackHostSyntax(host) == nil
+}
+
 // DialPolicy selects which resolved IP classes a dialer permits.
 type DialPolicy int
 
@@ -309,6 +389,9 @@ const (
 	PolicyAllowPrivate
 	// PolicyPrivateOnly permits only ordinary loopback/private/CGNAT IPs.
 	PolicyPrivateOnly
+	// PolicyLoopbackOnly permits only strict loopback endpoints (127.0.0.0/8 and
+	// ::1) and resolves "localhost" statically in-process with zero DNS queries.
+	PolicyLoopbackOnly
 )
 
 // CheckAddr validates a single resolved IP address against policy.
@@ -330,6 +413,11 @@ func CheckAddr(addr netip.Addr, policy DialPolicy) error {
 			return ErrNonPrivateIP
 		}
 		return nil
+	case PolicyLoopbackOnly:
+		if !IsLoopbackIP(addr) {
+			return ErrNonLoopbackIP
+		}
+		return nil
 	case PolicyAllowPrivate:
 		return nil
 	default:
@@ -346,10 +434,10 @@ func FilterAddrs(addrs []netip.Addr, policy DialPolicy) ([]netip.Addr, error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("no IP addresses resolved")
 	}
-	if policy == PolicyPublicOnly {
+	if policy == PolicyPublicOnly || policy == PolicyLoopbackOnly {
 		allowed := make([]netip.Addr, 0, len(addrs))
 		for _, ip := range addrs {
-			if err := CheckAddr(ip, PolicyPublicOnly); err != nil {
+			if err := CheckAddr(ip, policy); err != nil {
 				return nil, err
 			}
 			allowed = append(allowed, ip.Unmap())
@@ -399,6 +487,12 @@ func DialContext(policy DialPolicy, timeout time.Duration) func(ctx context.Cont
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	effectivePolicy := func() DialPolicy {
+		if isAirgapActive() {
+			return PolicyLoopbackOnly
+		}
+		return policy
+	}
 	dialer := &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
@@ -407,7 +501,11 @@ func DialContext(policy DialPolicy, timeout time.Duration) func(ctx context.Cont
 			if err != nil {
 				return ErrDisallowedIP
 			}
-			return CheckAddr(addrPort.Addr(), policy)
+			active := effectivePolicy()
+			if active == PolicyLoopbackOnly && policy == PolicyPublicOnly {
+				return ErrNonLoopbackIP
+			}
+			return CheckAddr(addrPort.Addr(), active)
 		},
 	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -415,20 +513,48 @@ func DialContext(policy DialPolicy, timeout time.Duration) func(ctx context.Cont
 		if err != nil {
 			return nil, err
 		}
-		if policy == PolicyPublicOnly {
+		active := effectivePolicy()
+		// A public-only client can never legitimately target loopback, so fail
+		// closed immediately before any DNS lookup while Air-Gapped Mode is on.
+		if active == PolicyLoopbackOnly && policy == PolicyPublicOnly {
+			return nil, ErrNonLoopbackIP
+		}
+		switch active {
+		case PolicyPublicOnly:
 			if err := ValidatePublicHostSyntax(host); err != nil {
 				return nil, err
 			}
-		} else {
+		case PolicyLoopbackOnly:
+			if err := ValidateLoopbackHostSyntax(host); err != nil {
+				return nil, err
+			}
+		default:
 			if err := ValidateHostSyntax(host); err != nil {
 				return nil, err
 			}
 		}
 		if ip, parseErr := netip.ParseAddr(NormalizeHost(host)); parseErr == nil {
-			if err := CheckAddr(ip, policy); err != nil {
+			if err := CheckAddr(ip, active); err != nil {
 				return nil, err
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		// Under PolicyLoopbackOnly, resolve "localhost" statically in-process so
+		// zero DNS queries ever leave the host and /etc/hosts tampering cannot
+		// redirect loopback traffic off-device.
+		if active == PolicyLoopbackOnly {
+			var lastErr error
+			for _, ip := range []netip.Addr{
+				netip.MustParseAddr("127.0.0.1"),
+				netip.MustParseAddr("::1"),
+			} {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		}
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil {
@@ -437,7 +563,7 @@ func DialContext(policy DialPolicy, timeout time.Duration) func(ctx context.Cont
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("no IP addresses resolved for %s", host)
 		}
-		allowed, err := FilterAddrs(ips, policy)
+		allowed, err := FilterAddrs(ips, active)
 		if err != nil {
 			return nil, err
 		}
@@ -468,8 +594,20 @@ type ClientOptions struct {
 func NewHTTPClient(opts ClientOptions) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Never inherit http.ProxyFromEnvironment implicitly: an attacker or
-	// host proxy config could bypass DialContext IP validation.
-	transport.Proxy = opts.Proxy
+	// host proxy config could bypass DialContext IP validation. Under
+	// Air-Gapped Mode even an explicit caller-supplied Proxy is suppressed so
+	// loopback proxies cannot tunnel off-device traffic.
+	if opts.Proxy != nil {
+		origProxy := opts.Proxy
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			if isAirgapActive() {
+				return nil, nil
+			}
+			return origProxy(req)
+		}
+	} else {
+		transport.Proxy = nil
+	}
 	dialTimeout := opts.Timeout
 	if dialTimeout <= 0 {
 		dialTimeout = 30 * time.Second

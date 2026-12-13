@@ -55,6 +55,7 @@ import dev.oldwinter.lingerx.core.ExperimentalFeatureId
 import dev.oldwinter.lingerx.core.HostProfileDto
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.RoutePreference
+import dev.oldwinter.lingerx.core.RouteTierKind
 import dev.oldwinter.lingerx.core.SettingsBusy
 import dev.oldwinter.lingerx.core.SettingsController
 import dev.oldwinter.lingerx.core.SettingsDetailSection
@@ -70,6 +71,7 @@ import dev.oldwinter.lingerx.core.formatByteSize
 import dev.oldwinter.lingerx.core.fraction
 import dev.oldwinter.lingerx.core.hasRelayConfig
 import dev.oldwinter.lingerx.core.phase
+import dev.oldwinter.lingerx.core.resolveTransparentRoute
 import dev.oldwinter.lingerx.core.routeOptions
 import dev.oldwinter.lingerx.ui.components.ExploreEntry
 import dev.oldwinter.lingerx.ui.components.LocalExperimentalFeatures
@@ -127,6 +129,7 @@ fun MoreScreen(
     onDisconnect: () -> Unit,
     onOpenTerminals: () -> Unit = {},
     onOpenBriefing: () -> Unit = {},
+    onOpenWorldRadio: () -> Unit = {},
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
     onOpenHelpers: (() -> Unit)? = null,
@@ -264,6 +267,39 @@ fun MoreScreen(
                     label = statusBadgeLabel,
                     dotColor = statusBadgeDot,
                 )
+            }
+            val moreRouteBadge = remember(core, settings.routeDiagnostics, host) {
+                resolveTransparentRoute(
+                    activeHost = host,
+                    routeDiagnostics = core.routeDiagnostics ?: settings.routeDiagnostics,
+                    activeRouteTier = core.activeRouteTier,
+                    activeVia = core.activeVia,
+                    activeEndpoint = core.activeEndpoint,
+                    rttMs = core.rttMs,
+                    relayEncrypted = core.relayEncrypted,
+                    relayHost = core.relayHost,
+                    staticPublicKeyPinned = core.staticPublicKeyPinned,
+                    spkiPinned = core.spkiPinned,
+                )
+            }
+            if (isActuallyConnected && moreRouteBadge.tier != RouteTierKind.UNKNOWN) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TransparentRouteBadge(route = moreRouteBadge, onDarkChrome = false, compact = true)
+                    if (moreRouteBadge.tier == RouteTierKind.RELAY && moreRouteBadge.relayHost.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.route_relay_host_label, moreRouteBadge.relayHost),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
             TownHairline()
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -467,7 +503,7 @@ fun MoreScreen(
             }
         }
 
-        // Companion Surfaces (QuickTalk + opt-in Briefing & Pinned Cards)
+        // Companion Surfaces (QuickTalk + opt-in Briefing, World Radio & Pinned Cards)
         val labs = LocalExperimentalFeatures.current
         val simpleMode = modes?.session?.simple == true
         val showBriefingEntry = labs?.isEffectiveEnabled(ExperimentalFeatureId.VOICE_COMPANION_BOT_FM, simpleMode) == true
@@ -482,6 +518,16 @@ fun MoreScreen(
                     onClick = {
                         haptics?.tick()
                         onOpenBriefing()
+                    },
+                )
+                TownHairline(startInset = 28.dp)
+                CompanionEntryRow(
+                    iconRes = R.drawable.ic_town_globe,
+                    title = stringResource(R.string.world_radio_more_entry_title),
+                    subtitle = stringResource(R.string.world_radio_more_entry_subtitle),
+                    onClick = {
+                        haptics?.tick()
+                        onOpenWorldRadio()
                     },
                 )
                 TownHairline(startInset = 28.dp)
@@ -598,6 +644,11 @@ fun MoreScreen(
         SectionEyebrow(stringResource(R.string.sdepth_more_section))
         SettingsCard(verticalPadding = 4.dp, horizontalPadding = 4.dp) {
             val entries = listOf(
+                Triple(
+                    SettingsDetailSection.COMPANION,
+                    R.drawable.ic_town_shield,
+                    R.string.sdepth_more_companion_title to R.string.sdepth_more_companion_sub,
+                ),
                 Triple(
                     SettingsDetailSection.RULES,
                     R.drawable.ic_town_work,

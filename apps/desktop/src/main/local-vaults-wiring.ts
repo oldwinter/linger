@@ -1,0 +1,205 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+
+import {
+  DEEP_LINK_SCHEMES,
+  DeepLinkRouter,
+  extractDeepLinkFromArgv,
+} from "./deep-link.js";
+import type { DesktopAboutHost } from "./desktop-ipc.js";
+import type { DesktopLocalVaultsIpcHost } from "./desktop-ipc-local-vaults.js";
+import {
+  LocalVaultsBridge,
+  createDaemonControlRequester,
+  openObsidianUriOnLinux,
+} from "./local-vaults.js";
+import type { Logger } from "./log.js";
+
+export interface DeepLinkAppLike {
+  readonly isPackaged: boolean;
+  on(
+    event: "open-url",
+    listener: (event: { preventDefault: () => void }, url: string) => void,
+  ): unknown;
+  on(
+    event: "second-instance",
+    listener: (event: unknown, argv: string[]) => void,
+  ): unknown;
+  setAsDefaultProtocolClient(
+    protocol: string,
+    path?: string,
+    args?: string[],
+  ): boolean;
+  getPath(name: "home"): string;
+}
+
+export interface DialogLike {
+  showOpenDialog(options: {
+    properties: Array<"openDirectory">;
+  }): Promise<{ canceled: boolean; filePaths: string[] }>;
+}
+
+export interface ShellLike {
+  openExternal(url: string): Promise<void>;
+  openPath(fullPath: string): Promise<string>;
+  showItemInFolder(fullPath: string): void;
+}
+
+export function createDesktopAboutHost(options: {
+  readonly userData: string;
+  readonly isPackaged: boolean;
+  readonly localHomeDir: () => string;
+  readonly openWithXdg: (target: string) => Promise<void>;
+  readonly shell: Pick<ShellLike, "openPath" | "openExternal">;
+  readonly restartApp: () => Promise<void>;
+}): DesktopAboutHost {
+  return {
+    userDataDir: options.userData,
+    logsDir: path.join(options.userData, "logs"),
+    updatesDir: path.join(options.userData, "updates"),
+    localHomeDir: options.localHomeDir,
+    isPackaged: options.isPackaged,
+    revealPath: async (targetPath) => {
+      mkdirSync(targetPath, { recursive: true });
+      if (process.platform === "linux") {
+        await options.openWithXdg(targetPath);
+        return;
+      }
+      const err = await options.shell.openPath(targetPath);
+      if (err) throw new Error(err);
+    },
+    openExternal: (url) =>
+      process.platform === "linux"
+        ? options.openWithXdg(url)
+        : options.shell.openExternal(url),
+    restartApp: options.restartApp,
+  };
+}
+
+const earlyQueue: Array<{
+  readonly url: string;
+  readonly source: "open-url" | "argv" | "second-instance";
+}> = [];
+let activeRouter: DeepLinkRouter | undefined;
+
+function dispatchDeepLink(
+  url: string,
+  source: "open-url" | "argv" | "second-instance",
+): void {
+  if (activeRouter) {
+    activeRouter.enqueueRaw(url, source);
+  } else {
+    earlyQueue.push({ url, source });
+  }
+}
+
+export function initEarlyDeepLinks(
+  electronApp: Pick<DeepLinkAppLike, "on">,
+  lifecycle: { handleSecondInstance: (argv: readonly string[]) => void },
+  argv: readonly string[],
+): void {
+  const coldStart = extractDeepLinkFromArgv(argv);
+  if (coldStart) dispatchDeepLink(coldStart, "argv");
+  electronApp.on("open-url", (event, url) => {
+    event.preventDefault();
+    dispatchDeepLink(url, "open-url");
+  });
+  electronApp.on("second-instance", (_event, incomingArgv) => {
+    const incomingUrl = extractDeepLinkFromArgv(incomingArgv);
+    if (incomingUrl) dispatchDeepLink(incomingUrl, "second-instance");
+    lifecycle.handleSecondInstance(incomingArgv);
+  });
+}
+
+export function registerPackagedDeepLinkSchemes(
+  electronApp: Pick<
+    DeepLinkAppLike,
+    "isPackaged" | "setAsDefaultProtocolClient"
+  >,
+  platform: NodeJS.Platform = process.platform,
+  execPath: string = process.execPath,
+): void {
+  if (!electronApp.isPackaged || process.env.LINGER_DESKTOP_USER_DATA) return;
+  for (const scheme of DEEP_LINK_SCHEMES) {
+    if (platform === "win32") {
+      // Pass `--` before `%1` so Chromium/Electron cannot interpret a crafted
+      // protocol argument as a command-line flag.
+      electronApp.setAsDefaultProtocolClient(scheme, execPath, ["--"]);
+    } else {
+      electronApp.setAsDefaultProtocolClient(scheme);
+    }
+  }
+}
+
+export function createDesktopLocalVaultsHost(options: {
+  readonly electron: {
+    readonly app: DeepLinkAppLike;
+    readonly dialog: DialogLike;
+    readonly shell: ShellLike;
+  };
+  readonly daemonDirectory: string;
+  readonly daemonExecutable: () => string | Promise<string>;
+  readonly resolveEnv?: () => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
+  readonly config: {
+    get: () => { tenantId?: string; ownerActorId?: string };
+  };
+  readonly userData: string;
+  readonly home: string;
+  readonly lifecycle: { handleActivate: () => void };
+  readonly log: Logger;
+}): DesktopLocalVaultsIpcHost {
+  const { app: electronApp, dialog, shell } = options.electron;
+  registerPackagedDeepLinkSchemes(electronApp);
+  const localVaults = new LocalVaultsBridge({
+    requestDaemon: createDaemonControlRequester(
+      () => path.join(options.daemonDirectory, "state"),
+      process.platform,
+    ),
+    pickDirectory: async () => {
+      const result = await dialog.showOpenDialog({
+        properties: ["openDirectory"],
+      });
+      return result.canceled ? undefined : result.filePaths[0];
+    },
+    openObsidianUri: (uri) =>
+      process.platform === "linux"
+        ? openObsidianUriOnLinux(uri)
+        : shell.openExternal(uri),
+    showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+    resolveDaemonExecutable: options.daemonExecutable,
+    ...(options.resolveEnv ? { resolveEnv: options.resolveEnv } : {}),
+    resolveTenantId: () => options.config.get().tenantId,
+    resolveOwnerActorId: () => options.config.get().ownerActorId,
+    homeDir: electronApp.getPath("home"),
+    protectedPaths: [options.userData, options.home],
+  });
+
+  let deliverDeepLink: ((event: unknown) => boolean) | undefined;
+  const deepLinkRouter = new DeepLinkRouter({
+    resolveVaultFile: (vaultRef, relativePath) =>
+      localVaults.resolveFile(vaultRef, relativePath),
+    onFocusWindow: () => options.lifecycle.handleActivate(),
+    onDeliver: (event) => deliverDeepLink?.(event) ?? false,
+    onRejected: ({ reason, source }) => {
+      options.log.warn("deep_link.rejected", { reason, source });
+    },
+    // Cold-start URIs with `file=` must wait until ComputerDaemonModule has
+    // started its control socket so valid vault files are not stripped early.
+    deferDrainUntilReady: true,
+  });
+  activeRouter = deepLinkRouter;
+  for (const item of earlyQueue.splice(0)) {
+    deepLinkRouter.enqueueRaw(item.url, item.source);
+  }
+
+  return {
+    localVaults,
+    deepLinkRouter,
+    setDeepLinkDeliverer: (fn) => {
+      deliverDeepLink = fn;
+    },
+    markDaemonReady: () => {
+      deepLinkRouter.markDaemonReady();
+    },
+  };
+}

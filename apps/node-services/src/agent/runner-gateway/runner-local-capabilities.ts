@@ -32,6 +32,7 @@ import {
   FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION,
   FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
+  FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
   FIRST_RUNTIME_SETUP_COMPUTER_VERSION,
   FIRST_SYSTEM_TELEMETRY_COMPUTER_VERSION,
@@ -69,6 +70,7 @@ import type {
   RunnerGatewayControllers,
 } from "./runner-gateway-context.js";
 import { RunnerGatewayProtocolError } from "./runner-operation.js";
+import { isLocalHealthControlAction } from "./standby-policy.js";
 
 export class RunnerLocalCapabilities {
   readonly #localSkillWaiters = new Map<
@@ -660,6 +662,18 @@ export class RunnerLocalCapabilities {
         "Local Computer must be upgraded to support Local AI control",
       );
     }
+    if (
+      isLocalHealthControlAction(command.action) &&
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalComputerCapabilityError(
+        "Local Computer must be upgraded to support local model health checkup",
+      );
+    }
+    const timeoutMs = localAiControlTimeoutMs(command.action);
     const commandId = this.context.createId();
     const envelope = parseAgentToDaemonEnvelope({
       type: "execute",
@@ -670,9 +684,7 @@ export class RunnerLocalCapabilities {
       tenant_id: command.tenantId,
       owner_actor_id: command.ownerActorId,
       connection_epoch: connection.connectionEpoch,
-      expires_at: new Date(
-        Date.now() + LOCAL_AI_CONTROL_TIMEOUT_MS,
-      ).toISOString(),
+      expires_at: new Date(Date.now() + timeoutMs).toISOString(),
       action: command.action,
       ...(command.payload ? { payload: command.payload } : {}),
     });
@@ -690,7 +702,7 @@ export class RunnerLocalCapabilities {
             true,
           ),
         );
-      }, LOCAL_AI_CONTROL_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref();
       onAbort = () => reject(signal?.reason);
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -1358,6 +1370,18 @@ const MODEL_SOURCE_STATUS_TIMEOUT_MS = 45_000;
 const MODEL_SOURCE_APPLY_TIMEOUT_MS = 180_000;
 const SYSTEM_TELEMETRY_TIMEOUT_MS = 10_000;
 const LOCAL_AI_CONTROL_TIMEOUT_MS = 10_000;
+const LOCAL_HEALTH_MUTATION_TIMEOUT_MS = 30_000;
+const LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS: ReadonlySet<string> = new Set([
+  "local_health_run_checkup",
+  "local_health_prepare_apply",
+  "local_health_apply_daemon",
+  "local_health_finalize_snapshot",
+  "local_health_rollback_daemon",
+]);
+const localAiControlTimeoutMs = (action: string): number =>
+  LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS.has(action)
+    ? LOCAL_HEALTH_MUTATION_TIMEOUT_MS
+    : LOCAL_AI_CONTROL_TIMEOUT_MS;
 const RUNTIME_SETUP_TIMEOUT_MS = 35_000;
 
 const requireLocalSkillScan = (

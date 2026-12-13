@@ -24,13 +24,43 @@ const Retention = 15 * time.Minute
 
 // Canonical traffic source names recorded in networkactivity events.
 const (
-	SourceModel   = "model"
-	SourceSearch  = "search"
-	SourceSync    = "sync"
-	SourceRelay   = "relay"
-	SourceGarden  = "garden"
-	SourceGateway = "gateway"
+	SourceModel      = "model"
+	SourceSearch     = "search"
+	SourceSync       = "sync"
+	SourceRelay      = "relay"
+	SourceGarden     = "garden"
+	SourceGateway    = "gateway"
+	SourceWorldRadio = "world_radio"
 )
+
+// ReasonBlockedByAirgap tags network activity events stopped before dialing by
+// local Air-Gapped Mode.
+const ReasonBlockedByAirgap = "blocked_by_airgap"
+
+// ErrBlockedByAirgap reports that a request was stopped before dialing because
+// Air-Gapped Mode restricts traffic to loopback-only destinations.
+var ErrBlockedByAirgap = errors.New("outbound request blocked by air-gapped mode")
+
+type airgapRequestChecker struct {
+	check func(req *http.Request) bool
+}
+
+var registeredAirgapChecker atomic.Pointer[airgapRequestChecker]
+
+// SetAirgapChecker registers the process-wide Air-Gapped Mode pre-dial gate so
+// every observed transport stops non-loopback requests with 0 bytes sent.
+func SetAirgapChecker(check func(req *http.Request) bool) {
+	if check == nil {
+		registeredAirgapChecker.Store(nil)
+		return
+	}
+	registeredAirgapChecker.Store(&airgapRequestChecker{check: check})
+}
+
+func blockedByAirgap(req *http.Request) bool {
+	checker := registeredAirgapChecker.Load()
+	return checker != nil && checker.check != nil && checker.check(req)
+}
 
 type Scope struct {
 	Owner string
@@ -49,6 +79,7 @@ type Event struct {
 	Received  int64  `json:"received"`
 	Estimated bool   `json:"estimated"`
 	State     string `json:"state"`
+	Reason    string `json:"reason,omitempty"`
 	Room      string `json:"room,omitempty"`
 	Turn      string `json:"turn,omitempty"`
 	owner     string
@@ -114,6 +145,12 @@ func (l *Ledger) Clear(owner string) {
 // RecordBlocked appends a zero-byte blocked event for an outbound attempt that
 // was refused before dialing (for example under Air-Gapped mode).
 func (l *Ledger) RecordBlocked(scope Scope, source, kind, host string) {
+	l.RecordBlockedWithReason(scope, source, kind, host, "")
+}
+
+// RecordBlockedWithReason records one pre-dial blocked attempt with 0 bytes
+// transferred and an explicit structured reason code.
+func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, reason string) {
 	if l == nil {
 		return
 	}
@@ -123,13 +160,18 @@ func (l *Ledger) RecordBlocked(scope Scope, source, kind, host string) {
 	if kind == "" {
 		kind = "unknown"
 	}
+	cleanedHost := target(targetHost)
+	if source == SourceWorldRadio {
+		cleanedHost = sanitizeWorldRadioHost(targetHost)
+	}
 	l.record(Event{
 		ID:       newEventID(),
 		Source:   source,
 		Kind:     kind,
-		Target:   target(host),
+		Target:   cleanedHost,
 		Boundary: "blocked",
 		State:    "blocked",
+		Reason:   reason,
 		Room:     scope.Room,
 		Turn:     scope.Turn,
 		owner:    scope.Owner,
@@ -140,6 +182,31 @@ func newEventID() string {
 	var nonce [12]byte
 	_, _ = rand.Read(nonce[:])
 	return hex.EncodeToString(nonce[:])
+}
+
+// BlockedCount returns the number of retained blocked events matching owner
+// (or all owners when owner is empty) and optional reason.
+func (l *Ledger) BlockedCount(owner, reason string) int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.prune(time.Now().UnixMilli())
+	count := 0
+	for _, e := range l.events {
+		if owner != "" && e.owner != owner {
+			continue
+		}
+		if e.State != "blocked" {
+			continue
+		}
+		if reason != "" && e.Reason != reason {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 func (l *Ledger) record(e Event) {
@@ -284,9 +351,25 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	if o.ledger == nil {
+		if blockedByAirgap(req) {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, ErrBlockedByAirgap
+		}
 		return base.RoundTrip(req)
 	}
 	e := Event{ID: newEventID(), Source: t.source, Kind: t.kind, Target: target(req.URL.Hostname()), Boundary: "unknown", Room: o.scope.Room, Turn: o.scope.Turn, owner: o.scope.Owner}
+	if blockedByAirgap(req) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		e.State = "blocked"
+		e.Boundary = "blocked"
+		e.Reason = ReasonBlockedByAirgap
+		o.ledger.record(e)
+		return nil, ErrBlockedByAirgap
+	}
 	// A GET's encoded query is application data too. Only its length survives.
 	queryBytes := int64(len(req.URL.RawQuery))
 	if o.before != nil && t.source == "search" {
