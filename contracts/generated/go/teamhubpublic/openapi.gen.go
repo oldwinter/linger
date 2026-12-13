@@ -3838,9 +3838,10 @@ func (e HelperHandoffMode) Valid() bool {
 
 // Defines values for HelperKnowledgeSourceKind.
 const (
-	HelperKnowledgeSourceKindDocument HelperKnowledgeSourceKind = "document"
-	HelperKnowledgeSourceKindNote     HelperKnowledgeSourceKind = "note"
-	HelperKnowledgeSourceKindWikiPage HelperKnowledgeSourceKind = "wiki_page"
+	HelperKnowledgeSourceKindDocument   HelperKnowledgeSourceKind = "document"
+	HelperKnowledgeSourceKindLocalVault HelperKnowledgeSourceKind = "local_vault"
+	HelperKnowledgeSourceKindNote       HelperKnowledgeSourceKind = "note"
+	HelperKnowledgeSourceKindWikiPage   HelperKnowledgeSourceKind = "wiki_page"
 )
 
 // Valid indicates whether the value is a known member of the HelperKnowledgeSourceKind enum.
@@ -3848,9 +3849,29 @@ func (e HelperKnowledgeSourceKind) Valid() bool {
 	switch e {
 	case HelperKnowledgeSourceKindDocument:
 		return true
+	case HelperKnowledgeSourceKindLocalVault:
+		return true
 	case HelperKnowledgeSourceKindNote:
 		return true
 	case HelperKnowledgeSourceKindWikiPage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperLocalVaultAccessMode.
+const (
+	HelperLocalVaultAccessModeAppendInbox HelperLocalVaultAccessMode = "append_inbox"
+	HelperLocalVaultAccessModeReadOnly    HelperLocalVaultAccessMode = "read_only"
+)
+
+// Valid indicates whether the value is a known member of the HelperLocalVaultAccessMode enum.
+func (e HelperLocalVaultAccessMode) Valid() bool {
+	switch e {
+	case HelperLocalVaultAccessModeAppendInbox:
+		return true
+	case HelperLocalVaultAccessModeReadOnly:
 		return true
 	default:
 		return false
@@ -17742,7 +17763,7 @@ type HelperKnowledgeSource struct {
 	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	AgentActorId Id `json:"agent_actor_id"`
 
-	// Content Stored body for curated note entries. Omitted for document or wiki_page references.
+	// Content Stored body for curated note entries. Omitted for document, wiki_page, or local_vault references.
 	Content *string `json:"content,omitempty"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -17752,8 +17773,17 @@ type HelperKnowledgeSource struct {
 	DocumentId *Id `json:"document_id,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id              Id      `json:"id"`
-	ProvenanceLabel *string `json:"provenance_label,omitempty"`
+	Id Id `json:"id"`
+
+	// LocalComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LocalComputerId *Id `json:"local_computer_id,omitempty"`
+
+	// LocalVaultId Host-generated local vault identifier on local_computer_id.
+	LocalVaultId *string `json:"local_vault_id,omitempty"`
+
+	// LocalVaultMeta Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub.
+	LocalVaultMeta  *HelperLocalVaultMeta `json:"local_vault_meta,omitempty"`
+	ProvenanceLabel *string               `json:"provenance_label,omitempty"`
 
 	// SourceAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SourceAgentActorId *Id `json:"source_agent_actor_id,omitempty"`
@@ -17777,7 +17807,16 @@ type HelperKnowledgeSourceCreateRequest struct {
 	Content *string `json:"content,omitempty"`
 
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	DocumentId      *Id                       `json:"document_id,omitempty"`
+	DocumentId *Id `json:"document_id,omitempty"`
+
+	// LocalComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LocalComputerId *Id `json:"local_computer_id,omitempty"`
+
+	// LocalVaultId Required when source_kind is local_vault. Names the mounted Obsidian Vault or Markdown folder on local_computer_id.
+	LocalVaultId *string `json:"local_vault_id,omitempty"`
+
+	// LocalVaultMeta Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub.
+	LocalVaultMeta  *HelperLocalVaultMeta     `json:"local_vault_meta,omitempty"`
 	ProvenanceLabel *string                   `json:"provenance_label,omitempty"`
 	SourceKind      HelperKnowledgeSourceKind `json:"source_kind"`
 	Title           *string                   `json:"title,omitempty"`
@@ -17792,6 +17831,19 @@ type HelperKnowledgeSourceKind string
 // HelperKnowledgeSourceListResponse defines model for HelperKnowledgeSourceListResponse.
 type HelperKnowledgeSourceListResponse struct {
 	Items []HelperKnowledgeSource `json:"items"`
+}
+
+// HelperLocalVaultAccessMode defines model for HelperLocalVaultAccessMode.
+type HelperLocalVaultAccessMode string
+
+// HelperLocalVaultMeta Non-sensitive display snapshot for a mounted Obsidian Vault or local Markdown folder attached to a Helper. Host absolute paths are never persisted in TeamHub.
+type HelperLocalVaultMeta struct {
+	AccessMode      *HelperLocalVaultAccessMode `json:"access_mode,omitempty"`
+	IndexedAt       *string                     `json:"indexed_at,omitempty"`
+	IsObsidianVault *bool                       `json:"is_obsidian_vault,omitempty"`
+	NoteCount       *int                        `json:"note_count,omitempty"`
+	VaultName       *string                     `json:"vault_name,omitempty"`
+	WritableSubpath *string                     `json:"writable_subpath,omitempty"`
 }
 
 // HelperOverview defines model for HelperOverview.
@@ -20932,6 +20984,104 @@ type LocalTtsVoice struct {
 
 // LocalTtsVoiceId Voice identifier exposed by a local TTS model, such as zf_xiaoyi, Junhao, or vivian.
 type LocalTtsVoiceId = string
+
+// LocalVaultAccessUpdateRequest Update the access contract of one mounted vault between read_only and controlled append_inbox.
+type LocalVaultAccessUpdateRequest struct {
+	AccessMode      HelperLocalVaultAccessMode `json:"access_mode"`
+	Label           *string                    `json:"label,omitempty"`
+	WritableSubpath *string                    `json:"writable_subpath,omitempty"`
+}
+
+// LocalVaultListView Owner-only view of locally mounted Obsidian Vaults and Markdown folders on one Local Computer.
+type LocalVaultListView struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId    Id                     `json:"computer_id"`
+	Items         []LocalVaultStatusItem `json:"items"`
+	Online        bool                   `json:"online"`
+	Supported     *bool                  `json:"supported,omitempty"`
+	ViewerIsOwner bool                   `json:"viewer_is_owner"`
+}
+
+// LocalVaultReindexRequest defines model for LocalVaultReindexRequest.
+type LocalVaultReindexRequest struct {
+	Full  *bool   `json:"full,omitempty"`
+	Vault *string `json:"vault,omitempty"`
+}
+
+// LocalVaultReindexResponse defines model for LocalVaultReindexResponse.
+type LocalVaultReindexResponse struct {
+	Results []LocalVaultReindexResultItem `json:"results"`
+}
+
+// LocalVaultReindexResultItem defines model for LocalVaultReindexResultItem.
+type LocalVaultReindexResultItem struct {
+	ChunkCount   int    `json:"chunk_count"`
+	DurationMs   int64  `json:"duration_ms"`
+	FilesIndexed int    `json:"files_indexed"`
+	FilesRemoved int    `json:"files_removed"`
+	FilesScanned int    `json:"files_scanned"`
+	FilesSkipped int    `json:"files_skipped"`
+	IndexedAt    string `json:"indexed_at"`
+	LinkCount    int    `json:"link_count"`
+	NoteCount    int    `json:"note_count"`
+	VaultId      string `json:"vault_id"`
+	VaultName    string `json:"vault_name"`
+}
+
+// LocalVaultSearchHit defines model for LocalVaultSearchHit.
+type LocalVaultSearchHit struct {
+	EndLine         int       `json:"end_line"`
+	HeadingPath     *string   `json:"heading_path,omitempty"`
+	IsObsidianVault bool      `json:"is_obsidian_vault"`
+	RelPath         string    `json:"rel_path"`
+	Score           float32   `json:"score"`
+	Snippet         string    `json:"snippet"`
+	StartLine       int       `json:"start_line"`
+	Tags            *[]string `json:"tags,omitempty"`
+	Title           string    `json:"title"`
+	VaultId         string    `json:"vault_id"`
+	VaultName       string    `json:"vault_name"`
+}
+
+// LocalVaultSearchRequest Live local FTS5 test-search query executed inside the Local Computer Daemon.
+type LocalVaultSearchRequest struct {
+	Limit      *int      `json:"limit,omitempty"`
+	PathPrefix *string   `json:"path_prefix,omitempty"`
+	Query      string    `json:"query"`
+	Tags       *[]string `json:"tags,omitempty"`
+	Vault      *string   `json:"vault,omitempty"`
+}
+
+// LocalVaultSearchResponse defines model for LocalVaultSearchResponse.
+type LocalVaultSearchResponse struct {
+	DurationMs int64                 `json:"duration_ms"`
+	Hits       []LocalVaultSearchHit `json:"hits"`
+	Query      string                `json:"query"`
+	TotalHits  int                   `json:"total_hits"`
+}
+
+// LocalVaultStatusItem Live status of one locally mounted Obsidian Vault or Markdown folder on a Local Computer (host absolute path omitted on remote APIs).
+type LocalVaultStatusItem struct {
+	AccessMode      HelperLocalVaultAccessMode `json:"access_mode"`
+	ChunkCount      int                        `json:"chunk_count"`
+	CreatedAt       string                     `json:"created_at"`
+	IndexSizeBytes  int64                      `json:"index_size_bytes"`
+	IndexedAt       *string                    `json:"indexed_at,omitempty"`
+	IsObsidianVault bool                       `json:"is_obsidian_vault"`
+	Label           string                     `json:"label"`
+	LastError       *string                    `json:"last_error,omitempty"`
+	LinkCount       int                        `json:"link_count"`
+	NoteCount       int                        `json:"note_count"`
+	OwnerActorId    *string                    `json:"owner_actor_id,omitempty"`
+	Status          string                     `json:"status"`
+	TagCount        int                        `json:"tag_count"`
+	TenantId        *string                    `json:"tenant_id,omitempty"`
+	UpdatedAt       string                     `json:"updated_at"`
+	VaultId         string                     `json:"vault_id"`
+	VaultName       string                     `json:"vault_name"`
+	WatcherMode     string                     `json:"watcher_mode"`
+	WritableSubpath *string                    `json:"writable_subpath,omitempty"`
+}
 
 // LoginRequest defines model for LoginRequest.
 type LoginRequest struct {
@@ -29717,6 +29867,15 @@ type ActOnLocalComputerTtsJSONRequestBody = LocalTtsActionRequest
 
 // SynthesizeLocalComputerTtsJSONRequestBody defines body for SynthesizeLocalComputerTts for application/json ContentType.
 type SynthesizeLocalComputerTtsJSONRequestBody = LocalTtsSynthesizeRequest
+
+// ReindexLocalComputerLocalVaultsJSONRequestBody defines body for ReindexLocalComputerLocalVaults for application/json ContentType.
+type ReindexLocalComputerLocalVaultsJSONRequestBody = LocalVaultReindexRequest
+
+// SearchLocalComputerLocalVaultsJSONRequestBody defines body for SearchLocalComputerLocalVaults for application/json ContentType.
+type SearchLocalComputerLocalVaultsJSONRequestBody = LocalVaultSearchRequest
+
+// UpdateLocalComputerLocalVaultAccessJSONRequestBody defines body for UpdateLocalComputerLocalVaultAccess for application/json ContentType.
+type UpdateLocalComputerLocalVaultAccessJSONRequestBody = LocalVaultAccessUpdateRequest
 
 // SwitchLocalComputerModelSourceJSONRequestBody defines body for SwitchLocalComputerModelSource for application/json ContentType.
 type SwitchLocalComputerModelSourceJSONRequestBody = ModelSourceSwitchRequest

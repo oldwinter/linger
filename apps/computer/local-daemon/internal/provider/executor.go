@@ -69,8 +69,8 @@ type OperationSpec struct {
 	Environment                             map[string]string
 	ExtraArgs                               []string
 	CustomArgs                              []string
-	MCPConfig                               json.RawMessage
-	MCPRelays                               json.RawMessage
+	MCPConfig, MCPRelays                    json.RawMessage
+	LocalVaultIDs                           []string
 	MCPReady                                func(context.Context) error
 	TrustedLocalMCPTools                    []string
 	// LocalEvidence describes the target of a local browser or desktop

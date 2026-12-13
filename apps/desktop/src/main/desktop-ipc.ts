@@ -57,6 +57,11 @@ import {
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
+import {
+  registerAgentPackagesIpcHandlers,
+  registerLocalVaultsIpcHandlers,
+  type DesktopLocalVaultsIpcHost,
+} from "./desktop-ipc-local-vaults.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
@@ -546,6 +551,7 @@ export class DesktopIpcModule implements Module {
   readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
+  readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -570,6 +576,7 @@ export class DesktopIpcModule implements Module {
     optionalPacks?: OptionalPackManager;
     companionVaultKeys?: CompanionVaultKeysHost;
     companionAirGap?: CompanionAirGapAdapter;
+    localVaultsHost?: DesktopLocalVaultsIpcHost;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -604,6 +611,7 @@ export class DesktopIpcModule implements Module {
     this.#optionalPacks = options.optionalPacks;
     this.#companionVaultKeys = options.companionVaultKeys;
     this.#companionAirGap = options.companionAirGap;
+    this.#localVaultsHost = options.localVaultsHost;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -1341,27 +1349,7 @@ export class DesktopIpcModule implements Module {
       ...(this.#companionAirGap ? { airGap: this.#companionAirGap } : {}),
     });
 
-    const agentPackages = this.#agentPackages;
-    if (agentPackages) {
-      handleMainFrame(IPC.agentPackageSave, (request) => {
-        const req = request as { bytes?: unknown; filename?: unknown } | null;
-        if (
-          !req ||
-          typeof req !== "object" ||
-          typeof req.filename !== "string" ||
-          !(req.bytes instanceof Uint8Array)
-        ) {
-          return { ok: false, code: "INVALID_REQUEST" } as const;
-        }
-        const { bytes, filename } = req;
-        return agentPackages.savePackage({ bytes, filename });
-      });
-      handleMainFrame(IPC.agentPackageReveal, (savedPath) =>
-        typeof savedPath === "string" && savedPath.trim()
-          ? agentPackages.revealSavedPackage(savedPath)
-          : ({ ok: false, code: "NOT_ALLOWED" } as const),
-      );
-    }
+    registerAgentPackagesIpcHandlers(handleMainFrame, this.#agentPackages);
 
     const piPrewarmer = this.#piPrewarmer;
     if (piPrewarmer)
@@ -1441,7 +1429,7 @@ export class DesktopIpcModule implements Module {
       handleMainFrame(IPC.pinnedCardsCloseAll, () => pinnedCards.closeAll());
     }
 
-    const sendToWindow = (channel: string, payload: unknown): void => {
+    const sendToWindow = (channel: string, payload: unknown): boolean => {
       const contents = windows.webContents();
       const serverUrl = ctx.config.get().serverUrl;
       const currentOrigin = contents?.getURL?.() || contents?.mainFrame?.origin;
@@ -1453,8 +1441,18 @@ export class DesktopIpcModule implements Module {
         sameOrigin(currentOrigin, serverUrl)
       ) {
         contents.send(channel, payload);
+        return true;
       }
+      return false;
     };
+
+    registerLocalVaultsIpcHandlers(
+      handleMainFrame,
+      sendToWindow,
+      rejectForbiddenKeys,
+      this.#localVaultsHost,
+      () => windows.webContents(),
+    );
 
     if (this.#imessage) {
       const imessage = ctx.get<IMessageModule>("IMessage");

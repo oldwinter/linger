@@ -267,6 +267,13 @@ def stage_app(arch, version, electron_version, workdir, cache):
                  CFBundleIdentifier=BUNDLE_ID, CFBundleShortVersionString=version,
                  CFBundleVersion=version, LSMinimumSystemVersion=MINIMUM_MACOS,
                  NSHumanReadableCopyright="Based on Linger · © 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD. (Modified Apache License 2.0)",
+                 CFBundleURLTypes=[
+                     {
+                         "CFBundleURLName": BUNDLE_ID,
+                         "CFBundleURLSchemes": ["lingerx", "linger"],
+                         "CFBundleTypeRole": "Viewer",
+                     }
+                 ],
                  **PRIVACY_USAGE)
     frameworks = os.path.join(contents, "Frameworks")
     for name in sorted(os.listdir(frameworks)):

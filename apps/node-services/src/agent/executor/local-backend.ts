@@ -613,7 +613,25 @@ async function activateLocalContextRuntime(
                 signal: resolveSignal,
               });
         activeRelayRun = relayServers.length === 0 ? null : relayRun;
-        return { mcp_servers: [...descriptors] };
+        const localVaultIds: string[] = [];
+        const seenVaultIds = new Set<string>();
+        for (const binding of request.resources.localVaults ?? []) {
+          if (
+            binding.computerId === relayRun.computerId &&
+            /^lvlt_[A-Za-z0-9_-]{8,64}$/.test(binding.vaultId) &&
+            !seenVaultIds.has(binding.vaultId) &&
+            localVaultIds.length < 32
+          ) {
+            seenVaultIds.add(binding.vaultId);
+            localVaultIds.push(binding.vaultId);
+          }
+        }
+        return {
+          mcp_servers: [...descriptors],
+          ...(localVaultIds.length > 0
+            ? { local_vault_ids: localVaultIds }
+            : {}),
+        };
       },
     };
 

@@ -1,0 +1,303 @@
+import * as localComputerApi from "@/features/local-computer/local-computer-queries";
+import * as workspaceInterfaceMode from "@/features/rooms/interface-mode/workspace-context";
+import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
+
+import { desktopLocalVaults } from "./desktop-bridge";
+
+export const localVaultComputersQuery =
+  localComputerApi.localComputersQueryOptions;
+
+export const useVaultInterfaceMode = workspaceInterfaceMode.useInterfaceMode;
+
+import type {
+  LocalVaultAccessMode,
+  LocalVaultReindexItem,
+  LocalVaultSearchResult,
+  LocalVaultStatus,
+} from "./types";
+
+export interface HelperKnowledgeSourceEntry {
+  readonly id: string;
+  readonly agent_actor_id: string;
+  readonly source_kind: "note" | "document" | "wiki_page" | "local_vault";
+  readonly title: string;
+  readonly local_computer_id?: string;
+  readonly local_vault_id?: string;
+  readonly local_vault_meta?: {
+    readonly is_obsidian_vault?: boolean;
+    readonly vault_name?: string;
+    readonly access_mode?: LocalVaultAccessMode;
+    readonly writable_subpath?: string;
+    readonly note_count?: number;
+    readonly indexed_at?: string;
+  };
+}
+
+/**
+ * Lists mounted local vaults, preferring direct Desktop IPC when available and
+ * falling back to the owner-only TeamHub Local Computer route in web browsers.
+ */
+export async function listMountedLocalVaults(params: {
+  readonly client: TeamHubApi;
+  readonly tenantId: string;
+  readonly computerId?: string;
+  readonly signal?: AbortSignal;
+}): Promise<{
+  readonly source: "desktop" | "remote";
+  readonly online: boolean;
+  readonly supported: boolean;
+  readonly items: readonly LocalVaultStatus[];
+}> {
+  const desktop = desktopLocalVaults();
+  if (desktop) {
+    try {
+      const items = await desktop.list();
+      return { source: "desktop", online: true, supported: true, items };
+    } catch {
+      // Fall back to TeamHub API if local desktop daemon socket is unavailable.
+    }
+  }
+  if (!params.computerId) {
+    return { source: "remote", online: false, supported: true, items: [] };
+  }
+  const view = await teamHubData(
+    params.client.GET(
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults",
+      {
+        params: {
+          path: {
+            tenantId: params.tenantId,
+            computerId: params.computerId,
+          },
+        },
+        signal: params.signal,
+      },
+    ),
+  );
+  return {
+    source: "remote",
+    online: view.online,
+    supported: view.supported ?? true,
+    items: view.items ?? [],
+  };
+}
+
+export async function searchMountedLocalVaults(params: {
+  readonly client: TeamHubApi;
+  readonly tenantId: string;
+  readonly computerId?: string;
+  readonly query: string;
+  readonly vaultId?: string;
+  readonly tags?: readonly string[];
+  readonly limit?: number;
+}): Promise<LocalVaultSearchResult> {
+  const desktop = desktopLocalVaults();
+  if (desktop) {
+    return await desktop.search({
+      query: params.query,
+      ...(params.vaultId ? { vaultId: params.vaultId } : {}),
+      ...(params.tags && params.tags.length > 0 ? { tags: params.tags } : {}),
+      ...(params.limit ? { limit: params.limit } : {}),
+    });
+  }
+  if (!params.computerId) {
+    return { query: params.query, total_hits: 0, duration_ms: 0, hits: [] };
+  }
+  const res = await teamHubData(
+    params.client.POST(
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/search",
+      {
+        params: {
+          path: {
+            tenantId: params.tenantId,
+            computerId: params.computerId,
+          },
+        },
+        body: {
+          query: params.query,
+          ...(params.vaultId ? { vault: params.vaultId } : {}),
+          ...(params.tags && params.tags.length > 0
+            ? { tags: [...params.tags] }
+            : {}),
+          ...(params.limit ? { limit: params.limit } : {}),
+        },
+      },
+    ),
+  );
+  return res;
+}
+
+export async function reindexMountedLocalVault(params: {
+  readonly client: TeamHubApi;
+  readonly tenantId: string;
+  readonly computerId?: string;
+  readonly vaultId?: string;
+  readonly full?: boolean;
+}): Promise<readonly LocalVaultReindexItem[]> {
+  const desktop = desktopLocalVaults();
+  if (desktop) {
+    return await desktop.reindex({
+      ...(params.vaultId ? { vaultId: params.vaultId } : {}),
+      full: Boolean(params.full),
+    });
+  }
+  if (!params.computerId) return [];
+  const res = await teamHubData(
+    params.client.POST(
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/reindex",
+      {
+        params: {
+          path: {
+            tenantId: params.tenantId,
+            computerId: params.computerId,
+          },
+        },
+        body: {
+          ...(params.vaultId ? { vault: params.vaultId } : {}),
+          full: Boolean(params.full),
+        },
+      },
+    ),
+  );
+  return res.results ?? [];
+}
+
+export async function updateMountedLocalVaultAccess(params: {
+  readonly client: TeamHubApi;
+  readonly tenantId: string;
+  readonly computerId?: string;
+  readonly vaultId: string;
+  readonly accessMode: LocalVaultAccessMode;
+  readonly writableSubpath?: string;
+  readonly label?: string;
+}): Promise<LocalVaultStatus> {
+  const desktop = desktopLocalVaults();
+  if (desktop) {
+    return await desktop.updateAccess({
+      vaultId: params.vaultId,
+      accessMode: params.accessMode,
+      ...(params.writableSubpath !== undefined
+        ? { writableSubpath: params.writableSubpath }
+        : {}),
+      ...(params.label !== undefined ? { label: params.label } : {}),
+    });
+  }
+  if (!params.computerId) {
+    throw new Error("LOCAL_COMPUTER_UNAVAILABLE");
+  }
+  const res = await teamHubData(
+    params.client.PATCH(
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access",
+      {
+        params: {
+          path: {
+            tenantId: params.tenantId,
+            computerId: params.computerId,
+            vaultId: params.vaultId,
+          },
+        },
+        body: {
+          access_mode: params.accessMode,
+          ...(params.writableSubpath !== undefined
+            ? { writable_subpath: params.writableSubpath }
+            : {}),
+          ...(params.label !== undefined ? { label: params.label } : {}),
+        },
+      },
+    ),
+  );
+  return res;
+}
+
+export async function listHelperKnowledgeSources(params: {
+  readonly client: TeamHubApi;
+  readonly tenantId: string;
+  readonly agentId: string;
+  readonly signal?: AbortSignal;
+}): Promise<readonly HelperKnowledgeSourceEntry[]> {
+  const res = await teamHubData(
+    params.client.GET(
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
+      {
+        params: {
+          path: {
+            tenantId: params.tenantId,
+            agentId: params.agentId,
+          },
+        },
+        signal: params.signal,
+      },
+    ),
+  );
+  return res.items ?? [];
+}
+
+export async function attachLocalVaultToHelper(params: {
+  readonly client: TeamHubApi;
+  readonly tenantId: string;
+  readonly agentId: string;
+  readonly computerId: string;
+  readonly vault: LocalVaultStatus;
+}): Promise<HelperKnowledgeSourceEntry> {
+  const idempotencyKey =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `lv-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const res = await teamHubData(
+    params.client.POST(
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
+      {
+        params: {
+          path: {
+            tenantId: params.tenantId,
+            agentId: params.agentId,
+          },
+          header: {
+            "Idempotency-Key": idempotencyKey,
+          },
+        },
+        body: {
+          source_kind: "local_vault",
+          title: params.vault.label || params.vault.vault_name,
+          local_computer_id: params.computerId,
+          local_vault_id: params.vault.vault_id,
+          local_vault_meta: {
+            is_obsidian_vault: params.vault.is_obsidian_vault,
+            vault_name: params.vault.vault_name,
+            access_mode: params.vault.access_mode,
+            ...(params.vault.writable_subpath
+              ? { writable_subpath: params.vault.writable_subpath }
+              : {}),
+            note_count: params.vault.note_count,
+            ...(params.vault.indexed_at
+              ? { indexed_at: params.vault.indexed_at }
+              : {}),
+          },
+        },
+      },
+    ),
+  );
+  return res;
+}
+
+export async function detachKnowledgeSourceFromHelper(params: {
+  readonly client: TeamHubApi;
+  readonly tenantId: string;
+  readonly agentId: string;
+  readonly sourceId: string;
+}): Promise<void> {
+  await teamHubData(
+    params.client.DELETE(
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources/{sourceId}",
+      {
+        params: {
+          path: {
+            tenantId: params.tenantId,
+            agentId: params.agentId,
+            sourceId: params.sourceId,
+          },
+        },
+      },
+    ),
+  );
+}

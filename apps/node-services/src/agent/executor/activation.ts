@@ -3,6 +3,7 @@ import type {
   AgentContextHost,
   StagedDocumentProjection,
 } from "./workspace.js";
+import * as localVaultRes from "./local-vault-resources.js";
 import type {
   SkillDescriptor,
   McpDescriptor,
@@ -96,6 +97,7 @@ export interface ContextRuntimeBackendRequest<
   readonly resources: {
     readonly skills: readonly ContextRuntimeSkillDescriptor[];
     readonly mcpServers?: readonly McpDescriptor[];
+    readonly localVaults?: readonly localVaultRes.LocalVaultBinding[];
   };
   readonly signal: AbortSignal;
   readonly logger: AgentLogger;
@@ -265,6 +267,7 @@ export interface ContextRuntimeActivationRequest<
   readonly agent: AgentDefinition;
   readonly runtime: TRuntimeSettings;
   readonly resources: GhostResources;
+  readonly localVaults?: readonly localVaultRes.LocalVaultBinding[];
   readonly checkpointRuntimeSession?: (
     session: RuntimeSession,
   ) => void | Promise<void>;
@@ -788,12 +791,11 @@ const activationBackendRequest = <TRuntimeSettings>(
   ...(request.reasoningEffortOverride
     ? { reasoningEffortOverride: request.reasoningEffortOverride }
     : {}),
-  resources: activation.executionResources
-    ? Object.freeze({
-        skills: activation.executionResources.skills,
-        mcpServers: request.resources.mcpServers,
-      })
-    : request.resources,
+  resources: localVaultRes.resolveActivationResources(
+    activation.executionResources,
+    request.resources,
+    request.localVaults,
+  ),
   signal: activation.signal,
   logger: activation.logger,
 });

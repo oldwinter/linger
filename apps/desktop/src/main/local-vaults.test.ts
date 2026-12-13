@@ -1,0 +1,189 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  LocalVaultsBridge,
+  buildSafeObsidianOpenUri,
+  type DaemonControlRequester,
+} from "./local-vaults.js";
+
+const tempDirs: string[] = [];
+function makeTempDir(prefix = "linger-local-vaults-test-"): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("LocalVaultsBridge security and native interop", () => {
+  it("constructs safe obsidian://open URIs only from verified metadata", () => {
+    expect(
+      buildSafeObsidianOpenUri({
+        vaultName: "My Research Vault",
+        relativePath: "Projects/RAG Design.md",
+        heading: "CJK Search",
+      }),
+    ).toBe(
+      "obsidian://open?vault=My%20Research%20Vault&file=Projects%2FRAG%20Design.md%23CJK%20Search",
+    );
+
+    expect(() =>
+      buildSafeObsidianOpenUri({
+        vaultName: "MyVault",
+        relativePath: "../../etc/passwd",
+      }),
+    ).toThrow();
+  });
+
+  it("verifies vault & relative path via Daemon before opening Obsidian or revealing file", async () => {
+    const openObsidianUri = vi.fn(async () => {});
+    const showItemInFolder = vi.fn();
+    const requestDaemon: DaemonControlRequester = vi.fn(
+      async (_method, reqPath, payload) => {
+        if (reqPath === "/vaults/resolve-file") {
+          const body = payload as { vault: string; relative_path: string };
+          if (
+            body.vault === "lvlt_12345678abcd" &&
+            body.relative_path === "Notes/Architecture.md"
+          ) {
+            return {
+              status: 200,
+              body: {
+                vault_id: "lvlt_12345678abcd",
+                vault_name: "Team Vault",
+                is_obsidian_vault: true,
+                rel_path: "Notes/Architecture.md",
+                real_path: "/Users/demo/Team Vault/Notes/Architecture.md",
+              },
+            };
+          }
+          return {
+            status: 403,
+            body: {
+              error: { code: "VAULT_SYMLINK_ESCAPE", message: "blocked" },
+            },
+          };
+        }
+        return { status: 404, body: {} };
+      },
+    );
+
+    const bridge = new LocalVaultsBridge({
+      requestDaemon,
+      pickDirectory: async () => undefined,
+      openObsidianUri,
+      showItemInFolder,
+      resolveDaemonExecutable: () => "/nonexistent/daemon",
+    });
+
+    const okOpen = await bridge.openInObsidian({
+      vaultId: "lvlt_12345678abcd",
+      relativePath: "Notes/Architecture.md",
+      heading: "Summary",
+    });
+    expect(okOpen.ok).toBe(true);
+    expect(openObsidianUri).toHaveBeenCalledWith(
+      "obsidian://open?vault=Team%20Vault&file=Notes%2FArchitecture.md%23Summary",
+    );
+
+    const okReveal = await bridge.revealFile({
+      vaultId: "lvlt_12345678abcd",
+      relativePath: "Notes/Architecture.md",
+    });
+    expect(okReveal.ok).toBe(true);
+    expect(showItemInFolder).toHaveBeenCalledWith(
+      "/Users/demo/Team Vault/Notes/Architecture.md",
+    );
+
+    // Attack: invalid vault ID or traversal path rejected without calling shell
+    const badVault = await bridge.openInObsidian({
+      vaultId: "../evil",
+      relativePath: "a.md",
+    });
+    expect(badVault.ok).toBe(false);
+
+    const badFile = await bridge.openInObsidian({
+      vaultId: "lvlt_12345678abcd",
+      relativePath: "../../etc/passwd",
+    });
+    expect(badFile.ok).toBe(false);
+    expect(openObsidianUri).toHaveBeenCalledTimes(1);
+  });
+
+  it("Red-Team: pickAndMount rejects sensitive directories before calling Daemon", async () => {
+    const fakeHome = makeTempDir("linger-home-");
+    const sshDir = path.join(fakeHome, ".ssh");
+    const lingerDir = path.join(fakeHome, ".lingerx");
+    mkdirSync(sshDir, { recursive: true });
+    mkdirSync(lingerDir, { recursive: true });
+
+    const requestDaemon = vi.fn(async () => ({ status: 201, body: {} }));
+    for (const blockedPath of [fakeHome, sshDir, lingerDir]) {
+      const bridge = new LocalVaultsBridge({
+        requestDaemon,
+        pickDirectory: async () => blockedPath,
+        openObsidianUri: async () => {},
+        showItemInFolder: () => {},
+        resolveDaemonExecutable: () => "/nonexistent/daemon",
+        homeDir: fakeHome,
+      });
+      await expect(bridge.pickAndMount()).rejects.toThrow();
+    }
+    expect(requestDaemon).not.toHaveBeenCalled();
+  });
+
+  it("installs user-space linger and lingerx CLI symlinks cleanly, handles dangling symlinks, and resolves async bundle daemon + loginShell PATH", async () => {
+    const fakeHome = makeTempDir("linger-cli-home-");
+    const fakeDaemonV1 = path.join(fakeHome, "linger-computer-daemon-v1");
+    const fakeDaemonV2 = path.join(fakeHome, "linger-computer-daemon-v2");
+    writeFileSync(fakeDaemonV2, "#!/bin/sh\n", { mode: 0o755 });
+
+    // Pre-create a dangling symlink at ~/.local/bin/linger pointing at deleted v1 binary.
+    const binDir = path.join(fakeHome, ".local", "bin");
+    mkdirSync(binDir, { recursive: true });
+    if (process.platform !== "win32") {
+      symlinkSync(fakeDaemonV1, path.join(binDir, "linger"));
+    }
+
+    const bridge = new LocalVaultsBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      pickDirectory: async () => undefined,
+      openObsidianUri: async () => {},
+      showItemInFolder: () => {},
+      resolveDaemonExecutable: async () => fakeDaemonV2,
+      resolveEnv: async () => ({ PATH: `${binDir}:/usr/bin` }),
+      homeDir: fakeHome,
+    });
+
+    const before = await bridge.getCliStatus();
+    expect(before.supported).toBe(true);
+    expect(before.installed).toBe(false);
+    expect(before.onPath).toBe(true);
+    expect(before.daemonPath).toBe(fakeDaemonV2);
+
+    const installed = await bridge.installCli();
+    expect(installed.ok).toBe(true);
+    expect(installed.installed).toBe(true);
+    expect(existsSync(installed.lingerPath)).toBe(true);
+    expect(existsSync(installed.lingerxPath)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(readlinkSync(installed.lingerPath)).toBe(fakeDaemonV2);
+    }
+  });
+});
