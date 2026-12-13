@@ -231,7 +231,7 @@ export function PointChatContextChip({ context }: PointChatContextChipProps) {
       {open ? (
         <div
           aria-label={t(m.popoverTitle)}
-          className="mt-1.5 w-96 max-w-[min(24rem,calc(100vw-3rem))] rounded-xl border border-border bg-popover p-3 text-left text-xs text-popover-foreground shadow-lg"
+          className="mt-1.5 w-96 max-w-[min(24rem,calc(100vw-3rem))] rounded-xl border border-border bg-background p-3 text-left text-xs text-foreground shadow-lg"
           data-testid="point-chat-context-popover"
           id={panelId}
           role="region"
@@ -253,6 +253,7 @@ export function PointChatContextChip({ context }: PointChatContextChipProps) {
             <button
               aria-label={t(m.close)}
               className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-close=""
               onClick={() => setOpen(false)}
               type="button"
             >

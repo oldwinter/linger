@@ -444,6 +444,7 @@ export function PointChatSettingsCard({
 
         {!isGranted ? (
           <Button
+            data-voice-risk="confirm"
             disabled={permBusy}
             onClick={() => void handlePermissionAction(resolved)}
             size="compact"
@@ -553,6 +554,7 @@ export function PointChatSettingsCard({
               </Button>
               {isCustomAccel ? (
                 <Button
+                  data-voice-risk="confirm"
                   disabled={saving}
                   onClick={() => {
                     setRecording(false);

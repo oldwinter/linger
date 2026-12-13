@@ -70,13 +70,15 @@ import {
 import {
   POINT_CHAT_CARD_URL,
   POINT_CHAT_OVERLAY_URL,
+  registerPointChatWindowIpc,
+  type PointChatDesktopHost,
+} from "./ipc.js";
+import {
   configurePointChatPanelLayer,
   hardenPointChatWebContents,
   installPointChatPermissionHandlers,
-  registerPointChatWindowIpc,
   servePointChatProtocolRequest,
-  type PointChatDesktopHost,
-} from "./ipc.js";
+} from "./panel-helpers.js";
 import {
   loadPointNativeBridge,
   type NativePointHit,

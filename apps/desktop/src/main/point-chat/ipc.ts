@@ -1,36 +1,21 @@
-import {
-  ipcMain,
-  type BrowserWindow,
-  type IpcMainEvent,
-  type IpcMainInvokeEvent,
-  type Session,
-  type WebContents,
-} from "electron";
+import { ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 
-import type { Language } from "../../i18n/language.js";
 import {
   POINT_CHAT_IPC,
   type PointChatBounds,
   type PointChatCardState,
   type PointChatHoverPayload,
   type PointChatOverlayState,
-  type PointChatPlatform,
   type PointChatSettingsPatch,
   type PointChatSettingsState,
-  type PointChatStage,
 } from "../../shared/point-chat.js";
 import { rejectForbiddenKeys } from "../desktop-ipc-sanitizers.js";
 import type { Module, ModuleContext } from "../modules.js";
-import { shellGeistFontResponse } from "../shell-font.js";
-import type { DesktopPermissionHost } from "../system-permissions.js";
-import { getCardHtml, getOverlayHtml } from "./shell-assets.js";
 
 export const POINT_CHAT_BASE_URL = "app://point-chat";
 export const POINT_CHAT_OVERLAY_URL = `${POINT_CHAT_BASE_URL}/overlay`;
 export const POINT_CHAT_CARD_URL = `${POINT_CHAT_BASE_URL}/chat`;
-export const POINT_CHAT_CSP =
-  "default-src 'none'; font-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src 'self' blob:; connect-src 'none'; object-src 'none'; base-uri 'none'";
 
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/u;
 
@@ -420,127 +405,4 @@ export function registerPointChatWindowIpc(
     ipcMain.removeListener(POINT_CHAT_IPC.cardResize, onCardResize);
     ipcMain.removeListener(POINT_CHAT_IPC.cardClose, onCardClose);
   };
-}
-
-export function hardenPointChatWebContents(win: BrowserWindow): void {
-  const contents = win.webContents;
-  contents.on("will-navigate", (event) => event.preventDefault());
-  contents.setWindowOpenHandler(() => ({ action: "deny" }));
-  contents.on("will-attach-webview", (event) => event.preventDefault());
-}
-
-export function configurePointChatPanelLayer(
-  win: BrowserWindow,
-  platform: PointChatPlatform,
-  macLevel: "floating" | "screen-saver",
-): void {
-  if (platform === "darwin") {
-    win.setVisibleOnAllWorkspaces?.(true, {
-      visibleOnFullScreen: true,
-      skipTransformProcessType: true,
-    });
-    win.setAlwaysOnTop?.(true, macLevel);
-  } else {
-    win.setMenuBarVisibility?.(false);
-    win.setAlwaysOnTop?.(true, "pop-up-menu");
-  }
-}
-
-export function installPointChatPermissionHandlers(
-  pages: Session,
-  options: {
-    readonly platform: PointChatPlatform;
-    readonly permissions?: DesktopPermissionHost;
-    readonly isActiveForAudio: (webContents: WebContents | null) => boolean;
-    readonly currentStage: () => PointChatStage;
-  },
-): void {
-  const isAllowedAudioMedia = (
-    webContents: WebContents | null,
-    permission: string,
-    requestingUrl: string,
-    mediaTypes?: readonly string[],
-  ): boolean => {
-    const stage = options.currentStage();
-    return (
-      permission === "media" &&
-      options.isActiveForAudio(webContents) &&
-      requestingUrl.startsWith(POINT_CHAT_CARD_URL) &&
-      (stage === "composer" || stage === "chat") &&
-      (!mediaTypes || mediaTypes.every((t) => t === "audio"))
-    );
-  };
-
-  pages.setPermissionCheckHandler?.(
-    (webContents, permission, requestingOrigin, details) => {
-      const meta = details as
-        | { mediaType?: string; requestingUrl?: string }
-        | undefined;
-      if (meta?.mediaType && meta.mediaType !== "audio") return false;
-      const url =
-        meta?.requestingUrl ||
-        (requestingOrigin === "app://point-chat"
-          ? POINT_CHAT_CARD_URL
-          : requestingOrigin);
-      return isAllowedAudioMedia(webContents, permission, url);
-    },
-  );
-
-  pages.setPermissionRequestHandler?.(
-    (webContents, permission, callback, details) => {
-      const meta = details as
-        | { mediaTypes?: readonly string[]; requestingUrl?: string }
-        | undefined;
-      if (
-        !isAllowedAudioMedia(
-          webContents,
-          permission,
-          meta?.requestingUrl ?? "",
-          meta?.mediaTypes,
-        )
-      ) {
-        callback(false);
-        return;
-      }
-      if (options.platform === "darwin" && options.permissions) {
-        const mic = options.permissions.permissions
-          .status()
-          .find((p) => p.id === "microphone");
-        if (mic && mic.state !== "granted") {
-          void options.permissions.permissions
-            .prompt("microphone")
-            .then((updated) =>
-              callback(
-                updated.find((p) => p.id === "microphone")?.state === "granted",
-              ),
-            )
-            .catch(() => callback(false));
-          return;
-        }
-      }
-      callback(true);
-    },
-  );
-}
-
-export function servePointChatProtocolRequest(
-  request: Request,
-  language: Language,
-): Response {
-  const url = new URL(request.url);
-  if (url.host !== "point-chat") return new Response(null, { status: 404 });
-  if (url.pathname === "/geist.woff2") return shellGeistFontResponse();
-  if (url.pathname === "/overlay" || url.pathname === "/chat") {
-    const html =
-      url.pathname === "/overlay"
-        ? getOverlayHtml(language)
-        : getCardHtml(language);
-    return new Response(html, {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "content-security-policy": POINT_CHAT_CSP,
-      },
-    });
-  }
-  return new Response(null, { status: 404 });
 }
