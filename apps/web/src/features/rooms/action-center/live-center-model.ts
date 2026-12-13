@@ -128,7 +128,10 @@ export function liveCenterWorkItemsQueryOptions(
       );
       const rawItems = Array.isArray(page.items) ? page.items : [];
       return rawItems
-        .filter((item) => item.tenant_id === tenantId)
+        .filter(
+          (item): item is TeamHubWorkItem =>
+            Boolean(item) && item.tenant_id === tenantId,
+        )
         .map(normalizeWorkItem);
     },
     queryKey: liveCenterWorkItemsQueryKey(tenantId),
@@ -229,22 +232,30 @@ function agentIdForRoom(
 
 function roomNameLabel(room: TeamHubRoomListItem | undefined): string {
   if (!room) return "";
-  if (room.kind === "direct" && room.direct_peer?.display_name) {
+  if (
+    room.kind === "direct" &&
+    typeof room.direct_peer?.display_name === "string" &&
+    room.direct_peer.display_name
+  ) {
     return room.direct_peer.display_name;
   }
-  return room.name || "";
+  return typeof room.name === "string" ? room.name : "";
 }
 
-function matchesQuery(parts: readonly (string | undefined)[], q: string) {
+function matchesQuery(
+  parts: readonly (string | null | undefined)[],
+  q: string,
+) {
   if (!q) return true;
   for (const part of parts) {
-    if (part && part.toLowerCase().includes(q)) return true;
+    if (typeof part === "string" && part.toLowerCase().includes(q)) return true;
   }
   return false;
 }
 
 function entryTimestamp(entry: LiveCenterWorkItemEntry): number {
-  const parsed = Date.parse(entry.item.updated_at || entry.item.created_at);
+  const raw = entry.item.updated_at || entry.item.created_at;
+  const parsed = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
@@ -276,19 +287,40 @@ export function buildLiveCenterModel({
   runningTasks: readonly TenantRunningTask[];
   workItems: readonly TeamHubWorkItem[];
 }): LiveCenterModel {
+  const safeAgents = Array.isArray(agents)
+    ? agents.filter((agent): agent is TeamHubTenantAgent =>
+        Boolean(agent?.actor?.id),
+      )
+    : [];
+  const safeRooms = Array.isArray(rooms)
+    ? rooms.filter((room): room is TeamHubRoomListItem => Boolean(room?.id))
+    : [];
+  const safeFailedRoomIds = Array.isArray(failedRoomIds) ? failedRoomIds : [];
+  const safeRunningRoomIds = Array.isArray(runningRoomIds)
+    ? runningRoomIds
+    : [];
+  const safeRunningTasks = Array.isArray(runningTasks)
+    ? runningTasks.filter((task): task is TenantRunningTask =>
+        Boolean(task?.task_id),
+      )
+    : [];
+  const safeWorkItems = Array.isArray(workItems)
+    ? workItems.filter((item): item is TeamHubWorkItem => Boolean(item?.id))
+    : [];
+
   const normalizedInbox = normalizeNeedsYouInbox(inbox);
   const summary = computeActionCenterSummary({
-    failedRoomIds,
+    failedRoomIds: safeFailedRoomIds,
     failedRoomsByRoomId,
     inbox: normalizedInbox,
-    rooms,
-    runningRoomIds,
-    runningTasks,
+    rooms: safeRooms,
+    runningRoomIds: safeRunningRoomIds,
+    runningTasks: safeRunningTasks,
   });
 
-  const roomsById = new Map(rooms.map((room) => [room.id, room] as const));
+  const roomsById = new Map(safeRooms.map((room) => [room.id, room] as const));
   const runningTaskByWorkItemId = new Map<string, TenantRunningTask>();
-  for (const task of runningTasks) {
+  for (const task of safeRunningTasks) {
     if (task.work_item_id) {
       runningTaskByWorkItemId.set(task.work_item_id, task);
     }
@@ -297,7 +329,8 @@ export function buildLiveCenterModel({
   // Merge tenant work items with any waiting_work_items returned by inbox so
   // even standalone/partial environments without `/work-items` still surface items.
   const mergedItemsById = new Map<string, TeamHubWorkItem>();
-  for (const item of workItems) {
+  for (const rawItem of safeWorkItems) {
+    const item = normalizeWorkItem(rawItem);
     if (!item.archived_at) {
       mergedItemsById.set(item.id, item);
     }
@@ -305,23 +338,26 @@ export function buildLiveCenterModel({
   const inboxSnoozeByWorkItemId = new Map<string, string>();
   const inboxPendingDecisionIdsByWorkItemId = new Map<string, string[]>();
   for (const waitingEntry of normalizedInbox.waiting_work_items) {
-    const wi = waitingEntry.work_item;
+    const wi = waitingEntry?.work_item;
+    if (!wi?.id) continue;
     if (!wi.archived_at && !mergedItemsById.has(wi.id)) {
       mergedItemsById.set(wi.id, normalizeWorkItem(wi));
     }
     if (wi.snoozed_until) {
       inboxSnoozeByWorkItemId.set(wi.id, wi.snoozed_until);
     }
-    const pendingIds = Array.isArray(waitingEntry.pending_decision_ids)
-      ? waitingEntry.pending_decision_ids
+    const pendingDecisionIds = Array.isArray(waitingEntry.pending_decision_ids)
+      ? waitingEntry.pending_decision_ids.filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        )
       : [];
-    if (pendingIds.length > 0) {
-      inboxPendingDecisionIdsByWorkItemId.set(wi.id, pendingIds);
+    if (pendingDecisionIds.length > 0) {
+      inboxPendingDecisionIdsByWorkItemId.set(wi.id, pendingDecisionIds);
     }
   }
 
   const pendingDecisions = normalizedInbox.decisions.filter(
-    (decision) => decision.card?.status === "pending",
+    (decision) => decision?.card?.status === "pending",
   );
   const decisionsById = new Map(
     pendingDecisions.map((decision) => [decision.decision_id, decision]),
@@ -417,31 +453,37 @@ export function buildLiveCenterModel({
   // Build agent directory options with active counts for cross-agent filtering.
   const agentDirectory = new Map<string, LiveCenterAgentOption>();
   const directRoomByAgentId = new Map<string, string>();
-  for (const room of rooms) {
+  for (const room of safeRooms) {
     if (
       !room.archived_at &&
       room.kind === "direct" &&
-      room.direct_peer?.kind === "agent"
+      room.direct_peer?.kind === "agent" &&
+      room.direct_peer.id
     ) {
       directRoomByAgentId.set(room.direct_peer.id, room.id);
       if (!agentDirectory.has(room.direct_peer.id)) {
         agentDirectory.set(room.direct_peer.id, {
           actorId: room.direct_peer.id,
           count: 0,
-          displayName: room.direct_peer.display_name,
+          displayName:
+            typeof room.direct_peer.display_name === "string"
+              ? room.direct_peer.display_name
+              : "",
           roomId: room.id,
         });
       }
     }
   }
-  for (const reg of agents) {
-    if (!reg?.actor?.id) continue;
+  for (const reg of safeAgents) {
     const existing = agentDirectory.get(reg.actor.id);
     if (!existing) {
       agentDirectory.set(reg.actor.id, {
         actorId: reg.actor.id,
         count: 0,
-        displayName: reg.actor.display_name ?? "",
+        displayName:
+          typeof reg.actor.display_name === "string"
+            ? reg.actor.display_name
+            : "",
         roomId: directRoomByAgentId.get(reg.actor.id),
       });
     }
@@ -469,20 +511,18 @@ export function buildLiveCenterModel({
     }
   }
   for (const decision of rawUnattachedDecisions) {
-    if (!decision.snoozed && decision.card?.requester?.kind === "agent") {
-      bumpAgent(
-        decision.card.requester.id,
-        decision.card.requester.display_name,
-      );
+    const requester = decision?.card?.requester;
+    if (!decision.snoozed && requester?.kind === "agent") {
+      bumpAgent(requester.id, requester.display_name);
     }
   }
-  for (const task of runningTasks) {
+  for (const task of safeRunningTasks) {
     bumpAgent(task.assignee_agent_id, task.assignee_name);
   }
   const agentOptions = [...agentDirectory.values()].sort(
     (left, right) =>
       right.count - left.count ||
-      left.displayName.localeCompare(right.displayName),
+      (left.displayName ?? "").localeCompare(right.displayName ?? ""),
   );
 
   // Unfiltered counts across the workspace for tab badges & summaries.
@@ -505,7 +545,7 @@ export function buildLiveCenterModel({
     (decision) => decision.snoozed,
   ).length;
 
-  const extraRunningTasksCount = runningTasks.filter(
+  const extraRunningTasksCount = safeRunningTasks.filter(
     (task) => !task.work_item_id || !mergedItemsById.has(task.work_item_id),
   ).length;
 
@@ -519,10 +559,12 @@ export function buildLiveCenterModel({
     rawGroupCounts.in_progress +
     extraRunningTasksCount +
     summary.activeRunCount;
-  const totalLive = summary.runningCount + rawGroupCounts.in_progress;
+  const totalLive = totalInProgress;
 
   // Apply multi-dimensional filters.
-  const q = filter.query.trim().toLowerCase();
+  const q = (typeof filter.query === "string" ? filter.query : "")
+    .trim()
+    .toLowerCase();
   const agentId = filter.agentActorId;
   const allowWorkItems = filter.kind === "all" || filter.kind === "work_items";
   const allowDecisions = filter.kind === "all" || filter.kind === "decisions";
@@ -537,10 +579,10 @@ export function buildLiveCenterModel({
         if (filter.snoozedOnly && !entry.snoozed) return false;
         if (!filter.showSnoozed && entry.snoozed) return false;
         if (agentId) {
-          const entryAssignees = Array.isArray(entry.item.assignees)
+          const assignees = Array.isArray(entry.item.assignees)
             ? entry.item.assignees
             : [];
-          const matchesAssignee = entryAssignees.some(
+          const matchesAssignee = assignees.some(
             (assignment) => assignment?.actor?.id === agentId,
           );
           const matchesPrimary = entry.agentActor?.id === agentId;
@@ -593,18 +635,16 @@ export function buildLiveCenterModel({
     filter.status === "all" || filter.status === "in_progress";
 
   const matchesDecision = (decision: TeamHubNeedsYouDecisionItem) => {
+    const card = decision?.card;
+    const requester = card?.requester;
     if (agentId) {
       const roomAgentId = agentIdForRoom(roomsById.get(decision.room_id));
-      if (decision.card?.requester?.id !== agentId && roomAgentId !== agentId) {
+      if (requester?.id !== agentId && roomAgentId !== agentId) {
         return false;
       }
     }
     return matchesQuery(
-      [
-        decision.card?.title,
-        decision.room_name,
-        decision.card?.requester?.display_name,
-      ],
+      [card?.title, decision.room_name, requester?.display_name],
       q,
     );
   };
@@ -680,7 +720,9 @@ export function buildLiveCenterModel({
               roomNameLabel(entry.room),
               entry.failedRun?.agent_display_name,
               entry.failedRun?.failure?.code,
-              ...entry.threads.map((child) => roomNameLabel(child.room)),
+              ...(Array.isArray(entry.threads) ? entry.threads : []).map(
+                (child) => roomNameLabel(child.room),
+              ),
             ],
             q,
           );
@@ -690,15 +732,15 @@ export function buildLiveCenterModel({
   const filteredRunningTasks =
     allowRuns && statusAllowsInProgress && !filter.snoozedOnly
       ? summary.runningTasks.filter((task) => {
+          const originRoom = task.origin_room_id
+            ? roomsById.get(task.origin_room_id)
+            : undefined;
           if (agentId) {
-            const roomAgentId = agentIdForRoom(
-              roomsById.get(task.origin_room_id),
-            );
+            const roomAgentId = agentIdForRoom(originRoom);
             if (task.assignee_agent_id !== agentId && roomAgentId !== agentId) {
               return false;
             }
           }
-          const originRoom = roomsById.get(task.origin_room_id);
           return matchesQuery(
             [
               task.title,
@@ -722,7 +764,9 @@ export function buildLiveCenterModel({
             [
               roomNameLabel(entry.room),
               entry.room.latest_message?.raw_message,
-              ...entry.threads.map((thread) => roomNameLabel(thread)),
+              ...(Array.isArray(entry.threads) ? entry.threads : []).map(
+                (thread) => roomNameLabel(thread),
+              ),
             ],
             q,
           );

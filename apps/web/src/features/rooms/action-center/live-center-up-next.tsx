@@ -9,9 +9,10 @@ import {
   useQueries,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useContext, useMemo, useState } from "react";
+import { useContext, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { showToast } from "@/components/ui/toast-store";
 import {
   agentLookAroundConfigQueryKey,
   agentLookAroundSuggestionsQueryKey,
@@ -72,6 +73,14 @@ export function LiveCenterUpNextSection(props: LiveCenterUpNextSectionProps) {
   return <LiveCenterUpNextSectionConnected {...props} />;
 }
 
+function suggestionKey(entry: AggregatedSuggestion): string {
+  return `${entry.agentActorId}:${entry.id}`;
+}
+
+function safeTrim(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function LiveCenterUpNextSectionConnected({
   agentActorId,
   agentOptions,
@@ -83,17 +92,50 @@ function LiveCenterUpNextSectionConnected({
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const busyKeysRef = useRef<Set<string>>(new Set());
   const [lookingNow, setLookingNow] = useState(false);
+  const lookingNowRef = useRef(false);
+
+  const acquireSuggestionLock = (key: string): boolean => {
+    if (!key || busyKeysRef.current.has(key)) return false;
+    busyKeysRef.current.add(key);
+    setBusyKeys((current) => {
+      const next = new Set(current);
+      next.add(key);
+      return next;
+    });
+    return true;
+  };
+
+  const releaseSuggestionLock = (key: string): void => {
+    if (!key || !busyKeysRef.current.delete(key)) return;
+    setBusyKeys((current) => {
+      if (!current.has(key)) return current;
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  };
 
   const canFetch = Boolean(
     runtime && typeof runtime.client.api?.GET === "function" && tenantId,
   );
 
   const targetAgents = useMemo(() => {
+    const safeAgents = Array.isArray(agentOptions)
+      ? agentOptions.filter(
+          (agent): agent is LiveCenterAgentOption =>
+            Boolean(agent) &&
+            typeof agent.actorId === "string" &&
+            agent.actorId.length > 0,
+        )
+      : [];
     const filtered = agentActorId
-      ? agentOptions.filter((agent) => agent.actorId === agentActorId)
-      : agentOptions;
+      ? safeAgents.filter((agent) => agent.actorId === agentActorId)
+      : safeAgents;
     return filtered.slice(0, MAX_SUGGESTION_AGENTS);
   }, [agentActorId, agentOptions]);
 
@@ -143,15 +185,31 @@ function LiveCenterUpNextSectionConnected({
   const promoteSuggestion = useMutation({
     mutationFn: async (entry: AggregatedSuggestion) => {
       if (!runtime) return null;
-      const key = `${entry.agentActorId}:${entry.id}`;
-      setBusyKey(key);
       return promoteLookAroundSuggestion(runtime.client, {
         agentId: entry.agentActorId,
         suggestionId: entry.id,
         tenantId,
       });
     },
-    onSettled: () => setBusyKey(null),
+    onError: (cause, entry) => {
+      void queryClient.invalidateQueries({
+        queryKey: [
+          "agent-look-around-suggestions",
+          tenantId,
+          entry.agentActorId,
+        ],
+      });
+      showToast({
+        message:
+          cause instanceof Error && cause.message
+            ? cause.message
+            : t(m.upNextActionFailed),
+        tone: "danger",
+      });
+    },
+    onSettled: (_data, _error, entry) => {
+      releaseSuggestionLock(suggestionKey(entry));
+    },
     onSuccess: async (result, entry) => {
       await Promise.all([
         queryClient.invalidateQueries({
@@ -174,15 +232,31 @@ function LiveCenterUpNextSectionConnected({
   const dismissSuggestion = useMutation({
     mutationFn: async (entry: AggregatedSuggestion) => {
       if (!runtime) return null;
-      const key = `${entry.agentActorId}:${entry.id}`;
-      setBusyKey(key);
       return dismissLookAroundSuggestion(runtime.client, {
         agentId: entry.agentActorId,
         suggestionId: entry.id,
         tenantId,
       });
     },
-    onSettled: () => setBusyKey(null),
+    onError: (cause, entry) => {
+      void queryClient.invalidateQueries({
+        queryKey: [
+          "agent-look-around-suggestions",
+          tenantId,
+          entry.agentActorId,
+        ],
+      });
+      showToast({
+        message:
+          cause instanceof Error && cause.message
+            ? cause.message
+            : t(m.upNextActionFailed),
+        tone: "danger",
+      });
+    },
+    onSettled: (_data, _error, entry) => {
+      releaseSuggestionLock(suggestionKey(entry));
+    },
     onSuccess: async (_result, entry) => {
       await queryClient.invalidateQueries({
         queryKey: [
@@ -193,6 +267,16 @@ function LiveCenterUpNextSectionConnected({
       });
     },
   });
+
+  const handlePromote = (entry: AggregatedSuggestion) => {
+    if (!runtime || !acquireSuggestionLock(suggestionKey(entry))) return;
+    promoteSuggestion.mutate(entry);
+  };
+
+  const handleDismiss = (entry: AggregatedSuggestion) => {
+    if (!runtime || !acquireSuggestionLock(suggestionKey(entry))) return;
+    dismissSuggestion.mutate(entry);
+  };
 
   const enabledAgentIds = useMemo(() => {
     const ids: string[] = [];
@@ -213,10 +297,18 @@ function LiveCenterUpNextSectionConnected({
     );
 
   const handleLookNow = async () => {
-    if (!runtime || enabledAgentIds.length === 0 || anyLooking) return;
+    if (
+      !runtime ||
+      enabledAgentIds.length === 0 ||
+      anyLooking ||
+      lookingNowRef.current
+    ) {
+      return;
+    }
+    lookingNowRef.current = true;
     setLookingNow(true);
     try {
-      await Promise.allSettled(
+      const results = await Promise.allSettled(
         enabledAgentIds.slice(0, 4).map((id) =>
           teamHubData(
             runtime.client.api.POST(
@@ -228,6 +320,20 @@ function LiveCenterUpNextSectionConnected({
           ),
         ),
       );
+      const firstRejected = results.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === "rejected",
+      );
+      if (firstRejected) {
+        const cause = firstRejected.reason;
+        showToast({
+          message:
+            cause instanceof Error && cause.message
+              ? cause.message
+              : t(m.upNextLookFailed),
+          tone: "danger",
+        });
+      }
       await Promise.all(
         enabledAgentIds.flatMap((id) => [
           queryClient.invalidateQueries({
@@ -239,21 +345,30 @@ function LiveCenterUpNextSectionConnected({
         ]),
       );
     } finally {
+      lookingNowRef.current = false;
       setLookingNow(false);
     }
   };
 
   const suggestions = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = safeTrim(query).toLowerCase();
     const list: AggregatedSuggestion[] = [];
     for (let index = 0; index < targetAgents.length; index += 1) {
       const agent = targetAgents[index]!;
       const rawItems = suggestionQueries[index]?.data?.items;
       const items = Array.isArray(rawItems) ? rawItems : [];
+      const agentName = safeTrim(agent.displayName);
       for (const item of items) {
-        if (item.status !== "open") continue;
+        if (!item || typeof item !== "object" || item.status !== "open") {
+          continue;
+        }
+        const id = safeTrim(item.id);
+        if (!id) continue;
+        const summary = safeTrim(item.summary) || undefined;
+        const title =
+          safeTrim(item.title) || summary || t(m.untitledSuggestion);
         if (q) {
-          const hay = [item.title, item.summary, agent.displayName]
+          const hay = [title, summary, agentName]
             .filter(Boolean)
             .join(" ")
             .toLowerCase();
@@ -261,15 +376,15 @@ function LiveCenterUpNextSectionConnected({
         }
         list.push({
           agentActorId: agent.actorId,
-          agentName: agent.displayName,
-          id: item.id,
-          summary: item.summary ?? undefined,
-          title: item.title,
+          agentName,
+          id,
+          summary,
+          title,
         });
       }
     }
     return list;
-  }, [query, suggestionQueries, targetAgents]);
+  }, [query, suggestionQueries, t, targetAgents]);
 
   const visibleSuggestions = compact
     ? suggestions.slice(0, MAX_COMPACT_SUGGESTIONS)
@@ -320,8 +435,8 @@ function LiveCenterUpNextSectionConnected({
       ) : (
         <div className="flex flex-col gap-1.5" role="list">
           {visibleSuggestions.map((entry) => {
-            const key = `${entry.agentActorId}:${entry.id}`;
-            const isBusy = busyKey === key;
+            const key = suggestionKey(entry);
+            const isBusy = busyKeys.has(key);
             return (
               <div
                 className="flex flex-col gap-2 rounded-xl border border-border/75 bg-card/70 px-2.5 py-2.5 transition-colors hover:border-border-hover hover:bg-accent/40"
@@ -355,7 +470,7 @@ function LiveCenterUpNextSectionConnected({
                   <button
                     className={LIVE_CENTER_SUGGESTION_START_BTN}
                     disabled={isBusy}
-                    onClick={() => promoteSuggestion.mutate(entry)}
+                    onClick={() => handlePromote(entry)}
                     type="button"
                   >
                     <Icon icon={PlayIcon} size={10} />
@@ -366,7 +481,7 @@ function LiveCenterUpNextSectionConnected({
                     className={LIVE_CENTER_SUGGESTION_MUTED_BTN}
                     data-voice-close="true"
                     disabled={isBusy}
-                    onClick={() => dismissSuggestion.mutate(entry)}
+                    onClick={() => handleDismiss(entry)}
                     type="button"
                   >
                     <Icon icon={Cancel01Icon} size={11} />
