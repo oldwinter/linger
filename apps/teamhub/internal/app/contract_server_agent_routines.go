@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -94,6 +96,386 @@ func (a *App) listAgentRoutines(c *gin.Context) {
 	c.JSON(http.StatusOK, teamhubagentapi.AgentListRoutinesResponse{
 		Routines: routines,
 	})
+}
+
+func (a *App) getAgentRoutine(c *gin.Context) {
+	_, request, ok := decodeAgentRoutineBody[teamhubagentapi.AgentGetRoutineRequest](c)
+	if !ok {
+		return
+	}
+	authority, ok := a.authorizeAgentRoutineContext(c, "list_routines")
+	if !ok {
+		return
+	}
+	var (
+		item reminder.Reminder
+		err  error
+	)
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		item, err = a.reminders.GetForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId)
+	} else {
+		room, roomOK := a.resolveAgentRoutineRoom(c, authority)
+		if !roomOK {
+			return
+		}
+		item, err = a.reminders.Get(c.Request.Context(), room, request.RoutineId)
+	}
+	if a.writeAgentRoutineError(c, err) {
+		return
+	}
+	c.JSON(http.StatusOK, teamhubagentapi.AgentRoutineResponse{
+		Routine: agentRoutineModel(item),
+	})
+}
+
+type triggerOptionsDeps struct {
+	listConnectedApps func(ctx context.Context, token string) ([]string, bool, error)
+	listRoomRoutines  func(ctx context.Context, room reminder.Authority) ([]reminder.Reminder, bool, error)
+	listWebhooks      func(ctx context.Context, auth webhook.Authority) ([]webhook.Endpoint, bool, error)
+}
+
+func (a *App) defaultTriggerOptionsDeps() triggerOptionsDeps {
+	return triggerOptionsDeps{
+		listConnectedApps: func(ctx context.Context, token string) ([]string, bool, error) {
+			if a.agentConnectedApps == nil {
+				return nil, false, nil
+			}
+			connections, err := a.agentConnectedApps.List(ctx, token)
+			if err != nil {
+				return nil, true, err
+			}
+			keys := make([]string, 0, len(connections))
+			for _, conn := range connections {
+				if key := strings.ToLower(strings.TrimSpace(conn.AppKey)); key != "" {
+					keys = append(keys, key)
+				}
+			}
+			return keys, true, nil
+		},
+		listRoomRoutines: func(ctx context.Context, room reminder.Authority) ([]reminder.Reminder, bool, error) {
+			if a.reminders == nil {
+				return nil, false, nil
+			}
+			page, err := a.reminders.List(ctx, room, "", reminder.MaxRemindersPerRoom)
+			if err != nil {
+				return nil, true, err
+			}
+			return page.Items, true, nil
+		},
+		listWebhooks: func(ctx context.Context, auth webhook.Authority) ([]webhook.Endpoint, bool, error) {
+			if a.webhooks == nil {
+				return nil, false, nil
+			}
+			endpoints, err := a.webhooks.List(ctx, auth, webhook.DefaultListLimit)
+			if err != nil {
+				return nil, true, err
+			}
+			return endpoints, true, nil
+		},
+	}
+}
+
+func (a *App) getAgentRoutineTriggerOptions(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	authority, err := a.agentAuth.Authorize(c.Request.Context(), token, "get_routine_trigger_options")
+	if a.writeAgentRoutineError(c, err) {
+		return
+	}
+	if authority.RoomID == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Routines are only available in the current room")
+		return
+	}
+	room, ok := a.resolveAgentRoutineRoom(c, authority)
+	if !ok {
+		return
+	}
+	a.respondAgentRoutineTriggerOptions(c, token, authority, room, a.defaultTriggerOptionsDeps())
+}
+
+func (a *App) respondAgentRoutineTriggerOptions(
+	c *gin.Context,
+	token string,
+	authority agentauth.Authorization,
+	room reminder.Authority,
+	deps triggerOptionsDeps,
+) {
+	availability := teamhubagentapi.AgentRoutineTriggerAvailability{
+		ConnectedApps: teamhubagentapi.Unconfigured,
+		RoomRoutines:  teamhubagentapi.Unconfigured,
+		Webhooks:      teamhubagentapi.Unconfigured,
+	}
+	warnings := make([]string, 0)
+
+	connectedAppKeys := map[string]bool{}
+	if deps.listConnectedApps != nil {
+		keys, configured, listErr := deps.listConnectedApps(c.Request.Context(), token)
+		switch {
+		case !configured:
+			availability.ConnectedApps = teamhubagentapi.Unconfigured
+		case listErr != nil:
+			availability.ConnectedApps = teamhubagentapi.Unavailable
+			warnings = append(warnings, "Connected apps lookup is temporarily unavailable; app_listeners connectivity may be incomplete.")
+			if a.logger != nil {
+				a.logger.Warn("trigger-options connected apps lookup failed", "request_id", c.GetString("request_id"), "error", listErr.Error())
+			}
+		default:
+			availability.ConnectedApps = teamhubagentapi.Available
+			for _, key := range keys {
+				if normalized := strings.ToLower(strings.TrimSpace(key)); normalized != "" {
+					connectedAppKeys[normalized] = true
+				}
+			}
+		}
+	}
+
+	roomRoutines := []reminder.Reminder{}
+	if deps.listRoomRoutines != nil {
+		items, configured, listErr := deps.listRoomRoutines(c.Request.Context(), room)
+		switch {
+		case !configured:
+			availability.RoomRoutines = teamhubagentapi.Unconfigured
+		case listErr != nil:
+			availability.RoomRoutines = teamhubagentapi.Unavailable
+			warnings = append(warnings, "Room routines lookup is temporarily unavailable; active_listener_count may be incomplete.")
+			if a.logger != nil {
+				a.logger.Warn("trigger-options room routines lookup failed", "request_id", c.GetString("request_id"), "error", listErr.Error())
+			}
+		default:
+			availability.RoomRoutines = teamhubagentapi.Available
+			roomRoutines = items
+		}
+	}
+
+	webhookSummaries := make([]teamhubagentapi.AgentRoutineWebhookSummary, 0)
+	if deps.listWebhooks != nil && authority.Principal != nil && authority.UserArtifactOwnerActorID != "" {
+		whAuth := webhook.Authority{
+			TenantID:         authority.TenantID,
+			OwnerActorID:     authority.UserArtifactOwnerActorID,
+			CreatedByActorID: authority.AgentActorID,
+		}
+		endpoints, configured, listErr := deps.listWebhooks(c.Request.Context(), whAuth)
+		switch {
+		case !configured:
+			availability.Webhooks = teamhubagentapi.Unconfigured
+		case listErr != nil:
+			availability.Webhooks = teamhubagentapi.Unavailable
+			warnings = append(warnings, "Webhook endpoints lookup is temporarily unavailable; webhooks.endpoints may be incomplete.")
+			if a.logger != nil {
+				a.logger.Warn("trigger-options webhooks lookup failed", "request_id", c.GetString("request_id"), "error", listErr.Error())
+			}
+		default:
+			encodeFailed := false
+			for _, ep := range endpoints {
+				handle, encErr := a.encodeAgentWebhookID(whAuth, ep.ID)
+				if encErr != nil {
+					encodeFailed = true
+					continue
+				}
+				webhookSummaries = append(webhookSummaries, teamhubagentapi.AgentRoutineWebhookSummary{
+					Id:      handle,
+					Name:    ep.Name,
+					Adapter: teamhubagentapi.WebhookAdapter(ep.Adapter),
+					Enabled: ep.Enabled,
+				})
+			}
+			if encodeFailed {
+				availability.Webhooks = teamhubagentapi.Unavailable
+				warnings = append(warnings, "Webhook handle encoding is temporarily unavailable; webhooks.endpoints may be incomplete.")
+				if a.logger != nil {
+					a.logger.Warn("trigger-options webhook handle encoding failed", "request_id", c.GetString("request_id"))
+				}
+			} else {
+				availability.Webhooks = teamhubagentapi.Available
+			}
+		}
+	}
+
+	if len(warnings) > 0 {
+		availability.Warnings = &warnings
+	}
+
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, buildAgentRoutineTriggerOptions(room.RoomID, connectedAppKeys, roomRoutines, webhookSummaries, availability))
+}
+
+func buildAgentRoutineTriggerOptions(
+	roomID string,
+	connectedAppKeys map[string]bool,
+	roomRoutines []reminder.Reminder,
+	webhookSummaries []teamhubagentapi.AgentRoutineWebhookSummary,
+	availability teamhubagentapi.AgentRoutineTriggerAvailability,
+) teamhubagentapi.AgentRoutineTriggerOptionsResponse {
+	cadences := []teamhubagentapi.AgentRoutineCadenceOption{
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindDaily,
+			Description:      "Repeat once every day at a local 24-hour HH:MM clock time.",
+			CliFlags:         []string{"--daily", "--timezone"},
+			RequiresTimezone: true,
+		},
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindWeekly,
+			Description:      "Repeat on selected weekdays at a local 24-hour HH:MM clock time.",
+			CliFlags:         []string{"--weekly", "--weekday", "--timezone"},
+			RequiresTimezone: true,
+		},
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindEveryNMinutes,
+			Description:      "Repeat on a fixed interval grid in 10-minute increments (10 to 10080 minutes).",
+			CliFlags:         []string{"--every-minutes"},
+			RequiresTimezone: false,
+		},
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindCron,
+			Description:      "Repeat on a standard 5-field cron schedule (minimum 10-minute interval).",
+			CliFlags:         []string{"--cron", "--timezone"},
+			RequiresTimezone: false,
+		},
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindOnce,
+			Description:      "Fire once at a relative duration (--in) or explicit RFC 3339 time (--at), then stop.",
+			CliFlags:         []string{"--in", "--at", "--timezone"},
+			RequiresTimezone: false,
+		},
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindOnceWait,
+			Description:      "Wait once for an external event or until a fallback deadline (--for, --by, or default 30d TTL).",
+			CliFlags:         []string{"--wait-source", "--wait-key", "--wait-kind", "--for", "--by"},
+			RequiresTimezone: false,
+		},
+		{
+			Kind:             teamhubagentapi.AgentRoutineCadenceOptionKindWatchPr,
+			Description:      "Composite push-gated GitHub PR/CI watcher with bounded safe repair attempts.",
+			CliFlags:         []string{"watch-pr", "--for", "--by", "--max-attempts"},
+			RequiresTimezone: false,
+		},
+	}
+
+	limits := teamhubagentapi.AgentRoutineTriggerLimits{
+		MinIntervalMinutes:        10,
+		MaxIntervalMinutes:        10080,
+		IntervalStepMinutes:       10,
+		MaxRoutinesPerRoom:        reminder.MaxRemindersPerRoom,
+		OnceWaitDefaultTtlSeconds: int(reminder.DefaultOnceWaitTTL.Seconds()),
+		WatchPrDefaultTtlSeconds:  int(reminder.WatchPRDefaultDuration.Seconds()),
+		WatchPrMaxTtlSeconds:      int(reminder.WatchPRMaxDuration.Seconds()),
+		WatchPrDefaultMaxAttempts: reminder.WatchPRDefaultMaxAttempts,
+		WatchPrMaxAttempts:        reminder.WatchPRMaxAttempts,
+	}
+
+	listenerApps := []teamhubagentapi.AgentRoutineAppListenerOptionApp{
+		teamhubagentapi.AgentRoutineAppListenerOptionAppGmail,
+		teamhubagentapi.AgentRoutineAppListenerOptionAppOutlook,
+		teamhubagentapi.AgentRoutineAppListenerOptionAppGoogleCalendar,
+		teamhubagentapi.AgentRoutineAppListenerOptionAppOutlookCalendar,
+		teamhubagentapi.AgentRoutineAppListenerOptionAppSlack,
+		teamhubagentapi.AgentRoutineAppListenerOptionAppFeishuMail,
+	}
+	listenerCounts := map[string]int{}
+	listenerEnabled := map[string]bool{}
+	for _, r := range roomRoutines {
+		if r.Listener == nil || !r.Enabled {
+			continue
+		}
+		appKey := strings.ToLower(strings.TrimSpace(r.Listener.App))
+		listenerCounts[appKey]++
+		listenerEnabled[appKey] = true
+	}
+	appListeners := make([]teamhubagentapi.AgentRoutineAppListenerOption, 0, len(listenerApps))
+	for _, app := range listenerApps {
+		key := string(app)
+		appListeners = append(appListeners, teamhubagentapi.AgentRoutineAppListenerOption{
+			App:                 app,
+			Connected:           connectedAppKeys[key],
+			ActiveListenerCount: listenerCounts[key],
+			ListenerEnabled:     listenerEnabled[key],
+		})
+	}
+
+	watchPRDescriptions := map[string]string{
+		"ci_finished":    "CI check or workflow completed with neutral or unspecified status.",
+		"ci_passed":      "All watched CI checks passed green.",
+		"ci_failed":      "A CI check or workflow failed on the PR head.",
+		"pr_conflicted":  "Pull request became conflicted with its base branch.",
+		"pr_merged":      "Pull request was merged (terminal).",
+		"pr_closed":      "Pull request was closed without merge (terminal).",
+		"review":         "Pull request review submitted (approved, changes_requested, commented, dismissed).",
+		"review_comment": "Inline code review comment added on the pull request.",
+		"comment":        "Issue/PR conversation comment added on the pull request.",
+		"pr_pushed":      "New commit pushed to the pull request head branch (re-arms CI).",
+	}
+	watchPRKinds := make([]teamhubagentapi.AgentRoutineOnceWaitEventKindOption, 0, len(reminder.DefaultWatchPREventKinds()))
+	for _, kind := range reminder.DefaultWatchPREventKinds() {
+		watchPRKinds = append(watchPRKinds, teamhubagentapi.AgentRoutineOnceWaitEventKindOption{
+			Kind:        kind,
+			Description: watchPRDescriptions[kind],
+		})
+	}
+	onceWaitSources := []teamhubagentapi.AgentRoutineOnceWaitSourceOption{
+		{
+			Source:           teamhubagentapi.AgentRoutineOnceWaitSourceOptionSourceGithub,
+			Description:      "GitHub pull request, issue, and CI webhook events; plain once_wait matches raw X-GitHub-Event names (use automation watch-pr for normalized PR/CI events).",
+			KeyFormat:        "owner/repo#number",
+			WatchPrSupported: true,
+			EventKinds: []teamhubagentapi.AgentRoutineOnceWaitEventKindOption{
+				{Kind: "pull_request", Description: "Pull request lifecycle event (X-GitHub-Event: pull_request)."},
+				{Kind: "pull_request_review", Description: "Pull request review submitted or dismissed (X-GitHub-Event: pull_request_review)."},
+				{Kind: "pull_request_review_comment", Description: "Inline review comment created on a pull request (X-GitHub-Event: pull_request_review_comment)."},
+				{Kind: "issue_comment", Description: "Conversation comment on an issue or pull request (X-GitHub-Event: issue_comment)."},
+				{Kind: "issues", Description: "GitHub issue lifecycle event (X-GitHub-Event: issues)."},
+				{Kind: "check_run", Description: "GitHub check run event (X-GitHub-Event: check_run)."},
+				{Kind: "check_suite", Description: "GitHub check suite event (X-GitHub-Event: check_suite)."},
+				{Kind: "workflow_run", Description: "GitHub Actions workflow run event (X-GitHub-Event: workflow_run)."},
+				{Kind: "status", Description: "Commit status event when payload carries an issue or PR number (X-GitHub-Event: status)."},
+			},
+		},
+		{
+			Source:           teamhubagentapi.AgentRoutineOnceWaitSourceOptionSourceLinear,
+			Description:      "Linear issue and comment webhook events; plain once_wait matches lowercase <type>.<action> event names.",
+			KeyFormat:        "issue identifier (for example eng-123)",
+			WatchPrSupported: false,
+			EventKinds: []teamhubagentapi.AgentRoutineOnceWaitEventKindOption{
+				{Kind: "issue.create", Description: "Linear issue created (Linear-Event: Issue, action: create)."},
+				{Kind: "issue.update", Description: "Linear issue fields, workflow state, or assignee updated (Linear-Event: Issue, action: update)."},
+				{Kind: "issue.remove", Description: "Linear issue removed (Linear-Event: Issue, action: remove)."},
+				{Kind: "comment.create", Description: "New comment posted on a Linear issue (Linear-Event: Comment, action: create)."},
+				{Kind: "comment.update", Description: "Existing Linear issue comment updated (Linear-Event: Comment, action: update)."},
+				{Kind: "comment.remove", Description: "Linear issue comment removed (Linear-Event: Comment, action: remove)."},
+			},
+		},
+		{
+			Source:           teamhubagentapi.AgentRoutineOnceWaitSourceOptionSourceWebhook,
+			Description:      "Custom inbound webhook events matched by adapter raw event_type (for example webhook.call, incident.triggered, or stripe.event); omit --wait-kind to match any event.",
+			KeyFormat:        "normalized subject key from webhook payload",
+			WatchPrSupported: false,
+			EventKinds:       []teamhubagentapi.AgentRoutineOnceWaitEventKindOption{},
+		},
+	}
+
+	allAdapters := webhook.AllAdapters()
+	supportedAdapters := make([]teamhubagentapi.WebhookAdapter, 0, len(allAdapters))
+	for _, adapter := range allAdapters {
+		supportedAdapters = append(supportedAdapters, teamhubagentapi.WebhookAdapter(adapter))
+	}
+	if webhookSummaries == nil {
+		webhookSummaries = []teamhubagentapi.AgentRoutineWebhookSummary{}
+	}
+
+	return teamhubagentapi.AgentRoutineTriggerOptionsResponse{
+		RoomId:            roomID,
+		Cadences:          cadences,
+		Limits:            limits,
+		AppListeners:      appListeners,
+		OnceWaitSources:   onceWaitSources,
+		WatchPrEventKinds: watchPRKinds,
+		Webhooks: teamhubagentapi.AgentRoutineWebhookOptions{
+			SupportedAdapters: supportedAdapters,
+			Endpoints:         webhookSummaries,
+		},
+		Availability: availability,
+	}
 }
 
 func (a *App) pauseAgentRoutine(c *gin.Context) {
@@ -365,6 +747,7 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 	case errors.Is(err, reminder.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine input is invalid")
 	case errors.Is(err, reminder.ErrForbidden),
+		errors.Is(err, agentauth.ErrTaskContextForbidden),
 		errors.Is(err, agentauth.ErrReadOnlySweepForbidden),
 		errors.Is(err, agentauth.ErrExternalNonOwnerForbidden):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Routine operation is forbidden for this target Agent or Context")
@@ -451,6 +834,7 @@ func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 	model := teamhubagentapi.AgentRoutine{
 		Id: value.ID, Name: value.Name, Instruction: reminder.StripWatchPRState(value.Instruction), Enabled: value.Enabled,
 		Revision: value.Revision, RoomId: optionalNonEmptyString(value.RoomID),
+		CreatedByActorId: optionalNonEmptyString(value.CreatedByActorID),
 	}
 	if value.Listener != nil {
 		model.Listener = &teamhubagentapi.AgentRoutineListener{App: teamhubagentapi.AgentRoutineListenerApp(value.Listener.App)}

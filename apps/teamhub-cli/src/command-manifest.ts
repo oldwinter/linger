@@ -23,6 +23,7 @@ export interface CommandManifest {
   readonly commands: readonly {
     readonly command: readonly string[];
     readonly approval: CommandApproval;
+    readonly judge_flags?: readonly string[];
   }[];
 }
 
@@ -30,7 +31,7 @@ export interface CommandManifest {
  * Minimal security-reviewed exception table for internal non-read-only TeamHub
  * commands that intentionally override the fail-closed `"judge"` default:
  * - `"confirm"`: TeamHub itself gates execution behind a sponsor confirmation card.
- * - `"allow"`: Core TeamHub Room/Document/Task/Tracking collaboration writes
+ * - `"allow"`: Core TeamHub Room/Document/Task/Tracking/Automation writes
  *   authorized server-side by TeamHub that never execute host processes,
  *   modify host files/credentials/ACLs, or mutate external systems.
  *
@@ -57,7 +58,7 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "docs comment replace": "allow",
   "docs image put": "allow",
   "docs file put": "allow",
-  // TeamHub Rooms, Tasks, Tracking Items, and Look Around suggestions.
+  // TeamHub Rooms, Tasks, Tracking Items, Automations, and Look Around.
   "room create": "allow",
   "room collaborate": "allow",
   "room handoff": "allow",
@@ -68,6 +69,23 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "tracking-items add": "allow",
   "tracking-items update": "allow",
   "tracking-items done": "allow",
+  // Low-risk automation writes (create/update escalate to "judge" when --precheck is present).
+  "automation create": "allow",
+  "automation update": "allow",
+  "automation pause": "allow",
+  "automation enable": "allow",
+  "automation delete": "allow",
+  "automation watch-pr": "allow",
+  "automation watch-pr stop": "allow",
+  "routine create": "allow",
+  "routine update": "allow",
+  "routine pause": "allow",
+  "routine enable": "allow",
+  "routine delete": "allow",
+  "routine watch-pr": "allow",
+  "routine watch-pr stop": "allow",
+  "agent look-around set": "allow",
+  "agent look-around run": "allow",
   "agent suggest": "allow",
   "agent avatar set": "allow",
   "agent avatar reset": "allow",
@@ -78,6 +96,19 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "work-item update": "allow",
   "work-item close": "allow",
   "crew diagnose": "allow",
+};
+
+/**
+ * Flags whose presence forces an otherwise `"allow"` command back to `"judge"`
+ * because they attach local command execution (for example `--precheck`).
+ */
+export const explicitCommandJudgeFlags: Readonly<
+  Record<string, readonly string[]>
+> = {
+  "automation create": ["--precheck"],
+  "automation update": ["--precheck"],
+  "routine create": ["--precheck"],
+  "routine update": ["--precheck"],
 };
 
 export function resolveCommandApproval(
@@ -93,12 +124,63 @@ export function resolveCommandApproval(
   return definition.readOnly ? "allow" : "judge";
 }
 
+export function resolveCommandJudgeFlags(
+  definition: Pick<CommandDefinition, "command" | "judgeFlags">,
+): readonly string[] {
+  const key = definition.command.join(" ");
+  const merged = new Set<string>();
+  if (Object.hasOwn(explicitCommandJudgeFlags, key)) {
+    for (const flag of explicitCommandJudgeFlags[key]!) {
+      merged.add(flag.toLowerCase());
+    }
+  }
+  for (const flag of definition.judgeFlags ?? []) {
+    merged.add(flag.toLowerCase());
+  }
+  return [...merged];
+}
+
+/**
+ * Evaluates effective approval for a concrete CLI invocation (command tokens +
+ * argument tokens). Any argument matching a command's `judge_flags` (either as
+ * `--flag` or `--flag=...`, in any position) forces `"judge"`.
+ */
+export function resolveCommandApprovalForArgs(
+  definition: Pick<
+    CommandDefinition,
+    "command" | "readOnly" | "approval" | "judgeFlags"
+  >,
+  rawArgs: readonly string[],
+): CommandApproval {
+  const base = resolveCommandApproval(definition);
+  if (base === "judge") {
+    return "judge";
+  }
+  const judgeFlags = resolveCommandJudgeFlags(definition);
+  if (judgeFlags.length === 0) {
+    return base;
+  }
+  for (const arg of rawArgs) {
+    const lower = arg.toLowerCase();
+    for (const flag of judgeFlags) {
+      if (lower === flag || lower.startsWith(`${flag}=`)) {
+        return "judge";
+      }
+    }
+  }
+  return base;
+}
+
 export function commandManifest(): CommandManifest {
   return {
     schema_version: 2,
-    commands: commandDefinitions.map((definition) => ({
-      command: definition.command,
-      approval: resolveCommandApproval(definition),
-    })),
+    commands: commandDefinitions.map((definition) => {
+      const judgeFlags = resolveCommandJudgeFlags(definition);
+      return {
+        command: definition.command,
+        approval: resolveCommandApproval(definition),
+        ...(judgeFlags.length > 0 ? { judge_flags: judgeFlags } : {}),
+      };
+    }),
   };
 }

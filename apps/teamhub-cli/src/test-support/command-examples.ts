@@ -305,6 +305,8 @@ export const commandExamples: Record<string, string[]> = {
     "--external-links",
     '[{"kind":"pr","label":"PR #42","url":"https://github.com/example/repo/pull/42","status":"open"}]',
   ],
+  get_routine_trigger_options: [],
+  get_routine: ["routine_one"],
   create_routine: [
     "--name",
     "Review",
@@ -357,6 +359,7 @@ export const commandExamples: Record<string, string[]> = {
     "--limit",
     "10",
   ],
+  check_webhook: ["wh_0123456789abcdef0123456789abcdef", "--limit", "10"],
   delete_webhook: ["wh_0123456789abcdef0123456789abcdef"],
   list_external_askers: ["--include-revoked"],
   allow_external_asker: [

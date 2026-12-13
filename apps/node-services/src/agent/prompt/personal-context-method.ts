@@ -80,7 +80,7 @@ function otherApps(keys: readonly string[]): string {
 }
 
 const SHARED = `- Tracking Items (teamhub tracking-items list): open commitments, things waiting on others, deadlines and upcoming plans, each extracted from a message or mail named in source_ref.
-- Routines (teamhub routine list): reminders and checks already scheduled in this Room.`;
+- Automations (teamhub automation list): reminders, schedules, waits, and PR watches in this Room.`;
 
 const WEB =
   "- web: prices, availability, schedules and public facts, checked now.";

@@ -1,4 +1,97 @@
 export function maybeRespondRoutineEndpoint(endpoint: string): Response | null {
+  if (endpoint.endsWith("/routines/trigger-options")) {
+    return Response.json({
+      room_id: "room_one",
+      cadences: [
+        {
+          kind: "daily",
+          description:
+            "Fire once per day at HH:MM in an explicit IANA timezone.",
+          cli_flags: ["--daily", "--timezone"],
+          requires_timezone: true,
+        },
+        {
+          kind: "once",
+          description: "Fire once at an explicit or relative timestamp.",
+          cli_flags: ["--at", "--in"],
+          requires_timezone: false,
+        },
+      ],
+      limits: {
+        min_interval_minutes: 10,
+        max_interval_minutes: 10080,
+        interval_step_minutes: 10,
+        max_routines_per_room: 100,
+        once_wait_default_ttl_seconds: 2592000,
+        watch_pr_default_ttl_seconds: 7200,
+        watch_pr_max_ttl_seconds: 604800,
+        watch_pr_default_max_attempts: 3,
+        watch_pr_max_attempts: 10,
+      },
+      app_listeners: [
+        {
+          app: "gmail",
+          connected: true,
+          active_listener_count: 1,
+          listener_enabled: true,
+        },
+      ],
+      once_wait_sources: [
+        {
+          source: "github",
+          description:
+            "GitHub pull request, issue, and CI webhook events; plain once_wait matches raw X-GitHub-Event names.",
+          key_format: "owner/repo#number",
+          watch_pr_supported: true,
+          event_kinds: [
+            {
+              kind: "pull_request",
+              description: "Pull request lifecycle event.",
+            },
+            { kind: "check_run", description: "GitHub check run event." },
+          ],
+        },
+        {
+          source: "linear",
+          description:
+            "Linear issue and comment webhook events; plain once_wait matches lowercase <type>.<action>.",
+          key_format: "issue identifier (for example eng-123)",
+          watch_pr_supported: false,
+          event_kinds: [
+            { kind: "issue.update", description: "Linear issue updated." },
+            { kind: "comment.create", description: "Linear comment created." },
+          ],
+        },
+      ],
+      watch_pr_event_kinds: [
+        { kind: "ci_passed", description: "All checks passed." },
+        { kind: "ci_failed", description: "Checks failed." },
+      ],
+      webhooks: {
+        supported_adapters: [
+          "standard",
+          "github",
+          "sentry",
+          "linear",
+          "pagerduty",
+          "stripe",
+        ],
+        endpoints: [
+          {
+            id: "wh_0123456789abcdef0123456789abcdef",
+            name: "GitHub PRs",
+            adapter: "github",
+            enabled: true,
+          },
+        ],
+      },
+      availability: {
+        connected_apps: "available",
+        room_routines: "available",
+        webhooks: "available",
+      },
+    });
+  }
   if (endpoint.endsWith("/routines/watch-pr/stop")) {
     return Response.json({
       stopped: true,

@@ -166,39 +166,379 @@ func LookupPath(doc map[string]any, path string) (any, bool) {
 // MatchWhere reports whether doc satisfies every rule in rules (logical AND).
 func MatchWhere(doc map[string]any, rules []WhereRule) bool {
 	for _, rule := range rules {
-		val, found := LookupPath(doc, rule.Path)
-		switch rule.Op {
-		case "exists":
-			if !found || val == nil {
-				return false
-			}
-		case "not_exists":
-			if found && val != nil {
-				return false
-			}
-		case "eq":
-			if !found || !scalarEqual(val, rule.Value) {
-				return false
-			}
-		case "neq":
-			if found && scalarEqual(val, rule.Value) {
-				return false
-			}
-		case "in":
-			if !found || !slices.ContainsFunc(rule.Values, func(candidate any) bool {
-				return scalarEqual(val, candidate)
-			}) {
-				return false
-			}
-		case "contains":
-			if !found || !valueContains(val, rule.Value) {
-				return false
-			}
-		default:
+		if ok, _ := evalWhereRule(doc, rule); !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// EvaluateWhere evaluates every rule in rules against doc using the exact same
+// semantics as MatchWhere and returns the full list of failing rules with safe,
+// concise explanations.
+func EvaluateWhere(doc map[string]any, rules []WhereRule) (bool, []WhereRuleFailure) {
+	failures := make([]WhereRuleFailure, 0)
+	for index, rule := range rules {
+		if ok, reason := evalWhereRule(doc, rule); !ok {
+			failures = append(failures, WhereRuleFailure{
+				RuleIndex: index,
+				Path:      rule.Path,
+				Op:        rule.Op,
+				Reason:    reason,
+			})
+		}
+	}
+	return len(failures) == 0, failures
+}
+
+func evalWhereRule(doc map[string]any, rule WhereRule) (bool, string) {
+	val, found := LookupPath(doc, rule.Path)
+	switch rule.Op {
+	case "exists":
+		if !found {
+			return false, "path not found"
+		}
+		if val == nil {
+			return false, "value is null"
+		}
+		return true, ""
+	case "not_exists":
+		if found && val != nil {
+			return false, "path exists with non-null value"
+		}
+		return true, ""
+	case "eq":
+		if !found {
+			return false, "path not found"
+		}
+		if !scalarEqual(val, rule.Value) {
+			return false, "value did not equal expected rule value"
+		}
+		return true, ""
+	case "neq":
+		if found && scalarEqual(val, rule.Value) {
+			return false, "value matched excluded rule value"
+		}
+		return true, ""
+	case "in":
+		if !found {
+			return false, "path not found"
+		}
+		if !slices.ContainsFunc(rule.Values, func(candidate any) bool {
+			return scalarEqual(val, candidate)
+		}) {
+			return false, "value not in allowed set"
+		}
+		return true, ""
+	case "contains":
+		if !found {
+			return false, "path not found"
+		}
+		if !valueContains(val, rule.Value) {
+			return false, "value did not contain expected substring or element"
+		}
+		return true, ""
+	default:
+		return false, "unsupported operator"
+	}
+}
+
+// DecodeCheckPayload decodes a dry-run sample JSON object after enforcing the
+// strict size cap and JSON nesting depth guard.
+func DecodeCheckPayload(raw []byte) (map[string]any, error) {
+	if len(raw) > MaxCheckPayloadBytes {
+		return nil, ErrPayloadTooLarge
+	}
+	return decodeWebhookObject(raw)
+}
+
+// ExpandPickedSummary reconstructs nested object paths from flattened dot-path
+// keys produced by ApplyPick so stored delivery payload_summary maps can be
+// replayed faithfully through LookupPath, EvaluateWhere, ApplyPick, and
+// ExtractSubject.
+func ExpandPickedSummary(summary map[string]any) map[string]any {
+	if len(summary) == 0 {
+		return map[string]any{}
+	}
+	expanded := make(map[string]any, len(summary))
+	for k, v := range summary {
+		if !strings.Contains(k, ".") {
+			expanded[k] = v
+		}
+	}
+	for k, v := range summary {
+		if !strings.Contains(k, ".") {
+			continue
+		}
+		segments := strings.Split(k, ".")
+		if len(segments) > maxPathDepth {
+			continue
+		}
+		valid := true
+		for _, seg := range segments {
+			if !pathSegmentPattern.MatchString(seg) {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		cursor := expanded
+		for i := 0; i < len(segments)-1; i++ {
+			seg := segments[i]
+			existing, ok := cursor[seg]
+			if ok {
+				nested, isMap := existing.(map[string]any)
+				if !isMap {
+					cursor = nil
+					break
+				}
+				cursor = nested
+				continue
+			}
+			child := make(map[string]any)
+			cursor[seg] = child
+			cursor = child
+		}
+		if cursor != nil {
+			cursor[segments[len(segments)-1]] = v
+		}
+	}
+	return expanded
+}
+
+// RedactedPreviewValue replaces sensitive fields in dry-run webhook check previews.
+const RedactedPreviewValue = "[redacted]"
+
+// EvaluateFilterCheck dry-runs filters against doc using the real where, pick,
+// and subject_from evaluation engine without side effects. The returned preview
+// is always recursively redacted regardless of whether pick is configured.
+func EvaluateFilterCheck(doc map[string]any, filters FilterConfig) (bool, []WhereRuleFailure, string, map[string]any) {
+	matched, failures := EvaluateWhere(doc, filters.Where)
+	subject := ExtractSubject(doc, filters.SubjectFrom)
+	preview := RedactPreviewMap(ApplyPick(doc, filters.Pick))
+	return matched, failures, subject, preview
+}
+
+// RedactPreviewMap recursively redacts sensitive keys (at any nesting depth or
+// flattened dot-path segment) and secret-like string values before returning a
+// dry-run preview to an Agent caller.
+func RedactPreviewMap(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if isSensitivePreviewKey(k) {
+			out[k] = RedactedPreviewValue
+			continue
+		}
+		out[k] = redactPreviewValue(v)
+	}
+	return out
+}
+
+func redactPreviewValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return RedactPreviewMap(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = redactPreviewValue(elem)
+		}
+		return out
+	case string:
+		if containsSecretMaterial(x) {
+			return RedactedPreviewValue
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func containsSecretMaterial(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "whsec_") ||
+		strings.Contains(lower, "/hooks/v1/") ||
+		strings.HasPrefix(lower, "bearer ")
+}
+
+func isSensitivePreviewKey(key string) bool {
+	for _, rawSegment := range strings.Split(key, ".") {
+		if isSensitivePreviewSegment(rawSegment) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitivePreviewSegment(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, substr := range []string{
+		"secret",
+		"password",
+		"passwd",
+		"passphrase",
+		"authorization",
+		"cookie",
+		"signature",
+		"apikey",
+		"api_key",
+		"api-key",
+		"ingest_path",
+		"ingest_url",
+		"callback_url",
+		"webhook_url",
+		"private_key",
+		"private-key",
+		"access_key",
+		"access-key",
+		"credential",
+		"x-hub-sig",
+	} {
+		if strings.Contains(lower, substr) {
+			return true
+		}
+	}
+	words := splitIdentifierWords(trimmed)
+	for i, w := range words {
+		switch w {
+		case "secret", "secrets", "password", "passwd", "passphrase", "pwd",
+			"authorization", "auth", "cookie", "cookies",
+			"token", "tokens", "signature", "signatures",
+			"credential", "credentials", "bearer", "jwt":
+			return true
+		}
+		if i+1 < len(words) {
+			next := words[i+1]
+			if (w == "api" || w == "private" || w == "access" || w == "signing" || w == "encryption") && next == "key" {
+				return true
+			}
+			if (w == "ingest" && (next == "path" || next == "url")) ||
+				((w == "callback" || w == "webhook") && next == "url") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitIdentifierWords(s string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	runes := []rune(s)
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return words
+}
+
+func isPathCoveredByPick(path string, pick []string) bool {
+	for _, picked := range pick {
+		if picked == path || strings.HasPrefix(path, picked+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func summaryHasPickedDotKeys(summary map[string]any) bool {
+	for k := range summary {
+		if strings.Contains(k, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTruncatedMarker(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if v, ok := m["_truncated"]; ok && v == true {
+		return true
+	}
+	if _, ok := m["_omitted_keys"]; ok {
+		return true
+	}
+	return false
+}
+
+func hasTruncatedMarkerAlongPath(doc map[string]any, path string) bool {
+	if hasTruncatedMarker(doc) {
+		return true
+	}
+	segments := strings.Split(path, ".")
+	var current any = doc
+	for i := 0; i < len(segments)-1; i++ {
+		m, ok := current.(map[string]any)
+		if !ok {
+			return false
+		}
+		next, exists := m[segments[i]]
+		if !exists {
+			return false
+		}
+		if nextMap, ok := next.(map[string]any); ok {
+			if hasTruncatedMarker(nextMap) {
+				return true
+			}
+			current = nextMap
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func indeterminateWherePaths(ep Endpoint, delivery Delivery, expanded map[string]any, rules []WhereRule) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	hasPick := len(ep.Filters.Pick) > 0
+	looksPicked := !hasPick && summaryHasPickedDotKeys(delivery.PayloadSummary)
+	paths := make([]string, 0)
+	for _, rule := range rules {
+		if _, found := LookupPath(expanded, rule.Path); found {
+			continue
+		}
+		if (hasPick && !isPathCoveredByPick(rule.Path, ep.Filters.Pick)) ||
+			looksPicked ||
+			hasTruncatedMarkerAlongPath(expanded, rule.Path) {
+			if !slices.Contains(paths, rule.Path) {
+				paths = append(paths, rule.Path)
+			}
+		}
+	}
+	return paths
 }
 
 // ApplyPick projects doc to the requested dot-separated paths when paths is

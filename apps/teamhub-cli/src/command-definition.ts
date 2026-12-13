@@ -78,6 +78,10 @@ export interface CommandDefinition {
   readonly readOnly: boolean;
   /** Defaults to allow, except judge for the generic app tool call. */
   readonly approval?: CommandApproval;
+  /** Optional CLI flags whose presence forces host permission review ("judge"). */
+  readonly judgeFlags?: readonly string[];
+  /** Marks a backward-compatible alias command so capability search prefers the primary name. */
+  readonly compatibilityAlias?: boolean;
   /** Explicit parity security tier; defaults from readOnly/approval when omitted. */
   readonly tier?: CommandTier;
   /** True for commands that run locally before reading TeamHub config or credentials. */

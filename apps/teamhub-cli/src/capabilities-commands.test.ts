@@ -206,4 +206,63 @@ describe("offline capabilities search", () => {
     const medianMs = durations[Math.floor(durations.length / 2)]!;
     expect(medianMs).toBeLessThan(15);
   });
+
+  it("prioritizes teamhub automation and webhook for English and Chinese automation intents while preserving routine alias search", async () => {
+    const automationQueries = [
+      "automation",
+      "\u81ea\u52a8\u5316", // automation (zh)
+      "\u5b9a\u65f6", // schedule (zh)
+      "\u63d0\u9192", // reminder (zh)
+      "\u7b49\u5f85", // wait (zh)
+    ];
+    for (const query of automationQueries) {
+      const res = await runOffline(["capabilities", "search", query, "--json"]);
+      expect(res.code, query).toBe(0);
+      const payload = JSON.parse(res.stdout) as {
+        matches: Array<{ command: string; domain: string }>;
+      };
+      expect(payload.matches.length, query).toBeGreaterThan(0);
+      expect(
+        payload.matches[0]?.domain,
+        `expected automation top hit for ${query}`,
+      ).toBe("automation");
+    }
+
+    const watchPrRes = await runOffline([
+      "capabilities",
+      "search",
+      "\u76ef PR", // watch PR (zh + PR)
+      "--json",
+    ]);
+    expect(watchPrRes.code).toBe(0);
+    const watchPrPayload = JSON.parse(watchPrRes.stdout) as {
+      matches: Array<{ command: string }>;
+    };
+    expect(watchPrPayload.matches[0]?.command).toBe("automation watch-pr");
+
+    const webhookRes = await runOffline([
+      "capabilities",
+      "search",
+      "webhook",
+      "--json",
+    ]);
+    expect(webhookRes.code).toBe(0);
+    const webhookPayload = JSON.parse(webhookRes.stdout) as {
+      matches: Array<{ command: string; domain: string }>;
+    };
+    expect(webhookPayload.matches[0]?.domain).toBe("webhook");
+
+    // Explicit routine queries still resolve routine compatibility aliases.
+    const routineRes = await runOffline([
+      "capabilities",
+      "search",
+      "routine create",
+      "--json",
+    ]);
+    expect(routineRes.code).toBe(0);
+    const routinePayload = JSON.parse(routineRes.stdout) as {
+      matches: Array<{ command: string }>;
+    };
+    expect(routinePayload.matches[0]?.command).toBe("routine create");
+  });
 });

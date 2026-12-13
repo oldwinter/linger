@@ -186,83 +186,93 @@ func (s *Service) UpsertWatchPR(
 		queries *store.Queries,
 		authority Authority,
 	) (Result, error) {
-		if authority.Archived {
-			return Result{}, ErrRoomArchived
-		}
-		if err := lockMention(ctx, queries, roomID, normalized.mentionID); err != nil {
-			return Result{}, err
-		}
-		next, err := upcomingRun(normalized.cadence, true, s.currentTime())
-		if err != nil {
-			return Result{}, err
-		}
-		active, err := queries.ListActiveWatchPRRemindersInRoom(ctx, store.ListActiveWatchPRRemindersInRoomParams{
-			TenantID:     authority.TenantID,
-			RoomID:       roomID,
-			WaitEventKey: normalized.state.PRSubject,
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		matching := matchingActiveWatchPRs(active, normalized.mentionID, true)
-		if len(matching) > 0 {
-			primary := matching[0]
-			updated, err := queries.ReplaceWatchPRReminder(ctx, store.ReplaceWatchPRReminderParams{
-				Name:           normalized.name,
-				Instruction:    normalized.instruction,
-				MentionActorID: optionalText(normalized.mentionID),
-				Timezone:       routineTimezone(normalized.cadence),
-				RunAt:          requiredTimestamptz(*normalized.cadence.RunAt),
-				NextRunAt:      requiredTimestamptz(*next),
-				ModelOverride:  optionalText(normalized.modelOverride),
-				WaitEventKinds: normalized.cadence.WaitEventKinds,
-				ID:             primary.ID,
-				TenantID:       authority.TenantID,
-				RoomID:         roomID,
-			})
-			if err != nil {
-				return Result{}, err
-			}
-			now := s.currentTime()
-			for _, extra := range matching[1:] {
-				if err := stopDuplicateWatchPRTx(ctx, queries, authority, extra, now, "replaced by newer watch-pr"); err != nil {
-					return Result{}, err
-				}
-			}
-			if err := scheduleTx(ctx, tx, updated.ID, next); err != nil {
-				return Result{}, err
-			}
-			return changed(ctx, queries, authority, updated, "updated", http.StatusOK)
-		}
-		if err := checkLimits(ctx, queries, authority, nil, normalized.cadence.Kind, true); err != nil {
-			return Result{}, err
-		}
-		record, err := queries.CreateRoomReminder(ctx, store.CreateRoomReminderParams{
-			ID:               ids.New("routine"),
-			TenantID:         authority.TenantID,
-			RoomID:           roomID,
-			CreatedByActorID: authority.ActorID,
-			Name:             normalized.name,
-			Instruction:      normalized.instruction,
-			MentionActorID:   optionalText(normalized.mentionID),
-			CadenceKind:      optionalText(&normalized.cadence.Kind),
-			Timezone:         routineTimezone(normalized.cadence),
-			RunAt:            optionalTimestamptz(normalized.cadence.RunAt),
-			ModelOverride:    optionalText(normalized.modelOverride),
-			WaitEventSource:  optionalNonEmptyText(normalized.cadence.WaitEventSource),
-			WaitEventKey:     optionalNonEmptyText(normalized.cadence.WaitEventKey),
-			WaitEventKinds:   normalized.cadence.WaitEventKinds,
-			Enabled:          true,
-			NextRunAt:        optionalTimestamptz(next),
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		if err := scheduleTx(ctx, tx, record.ID, next); err != nil {
-			return Result{}, err
-		}
-		return changed(ctx, queries, authority, record, "created", http.StatusCreated)
+		return s.upsertWatchPRTx(ctx, tx, queries, authority, normalized)
 	})
+}
+
+func (s *Service) upsertWatchPRTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	authority Authority,
+	normalized normalizedWatchPRUpsert,
+) (Result, error) {
+	if authority.Archived {
+		return Result{}, ErrRoomArchived
+	}
+	if err := lockMention(ctx, queries, authority.RoomID, normalized.mentionID); err != nil {
+		return Result{}, err
+	}
+	next, err := upcomingRun(normalized.cadence, true, s.currentTime())
+	if err != nil {
+		return Result{}, err
+	}
+	active, err := queries.ListActiveWatchPRRemindersInRoom(ctx, store.ListActiveWatchPRRemindersInRoomParams{
+		TenantID:     authority.TenantID,
+		RoomID:       authority.RoomID,
+		WaitEventKey: normalized.state.PRSubject,
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	matching := matchingActiveWatchPRs(active, normalized.mentionID, true)
+	if len(matching) > 0 {
+		primary := matching[0]
+		updated, err := queries.ReplaceWatchPRReminder(ctx, store.ReplaceWatchPRReminderParams{
+			Name:           normalized.name,
+			Instruction:    normalized.instruction,
+			MentionActorID: optionalText(normalized.mentionID),
+			Timezone:       routineTimezone(normalized.cadence),
+			RunAt:          requiredTimestamptz(*normalized.cadence.RunAt),
+			NextRunAt:      requiredTimestamptz(*next),
+			ModelOverride:  optionalText(normalized.modelOverride),
+			WaitEventKinds: normalized.cadence.WaitEventKinds,
+			ID:             primary.ID,
+			TenantID:       authority.TenantID,
+			RoomID:         authority.RoomID,
+		})
+		if err != nil {
+			return Result{}, err
+		}
+		now := s.currentTime()
+		for _, extra := range matching[1:] {
+			if err := stopDuplicateWatchPRTx(ctx, queries, authority, extra, now, "replaced by newer watch-pr"); err != nil {
+				return Result{}, err
+			}
+		}
+		if err := scheduleTx(ctx, tx, updated.ID, next); err != nil {
+			return Result{}, err
+		}
+		return changed(ctx, queries, authority, updated, "updated", http.StatusOK)
+	}
+	if err := checkLimits(ctx, queries, authority, nil, normalized.cadence.Kind, true); err != nil {
+		return Result{}, err
+	}
+	record, err := queries.CreateRoomReminder(ctx, store.CreateRoomReminderParams{
+		ID:               ids.New("routine"),
+		TenantID:         authority.TenantID,
+		RoomID:           authority.RoomID,
+		CreatedByActorID: authority.ActorID,
+		Name:             normalized.name,
+		Instruction:      normalized.instruction,
+		MentionActorID:   optionalText(normalized.mentionID),
+		CadenceKind:      optionalText(&normalized.cadence.Kind),
+		Timezone:         routineTimezone(normalized.cadence),
+		RunAt:            optionalTimestamptz(normalized.cadence.RunAt),
+		ModelOverride:    optionalText(normalized.modelOverride),
+		WaitEventSource:  optionalNonEmptyText(normalized.cadence.WaitEventSource),
+		WaitEventKey:     optionalNonEmptyText(normalized.cadence.WaitEventKey),
+		WaitEventKinds:   normalized.cadence.WaitEventKinds,
+		Enabled:          true,
+		NextRunAt:        optionalTimestamptz(next),
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	if err := scheduleTx(ctx, tx, record.ID, next); err != nil {
+		return Result{}, err
+	}
+	return changed(ctx, queries, authority, record, "created", http.StatusCreated)
 }
 
 // StopWatchPR cancels any active composite watch-pr Routine for the given
@@ -293,54 +303,68 @@ func (s *Service) StopWatchPR(
 		queries *store.Queries,
 		authority Authority,
 	) (Result, error) {
-		if authority.Archived {
-			return Result{}, ErrRoomArchived
-		}
-		active, err := queries.ListActiveWatchPRRemindersInRoom(ctx, store.ListActiveWatchPRRemindersInRoomParams{
-			TenantID:     authority.TenantID,
-			RoomID:       roomID,
-			WaitEventKey: prSubject,
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		matching := matchingActiveWatchPRs(active, mention, mention != nil)
-		if len(matching) == 0 {
-			return Result{Status: http.StatusOK}, nil
-		}
-		now := s.currentTime()
-		var stoppedRecord store.RoomReminder
-		for idx, item := range matching {
-			state, _ := ParseWatchPRState(item.Instruction)
-			state.PausedReason = WatchPRPausedStopped
-			state.AwaitingPush = false
-			updatedInstruction, encErr := EncodeWatchPRInstruction(item.Instruction, state)
-			if encErr != nil {
-				return Result{}, encErr
-			}
-			stopped, stopErr := queries.StopWatchPRReminder(ctx, store.StopWatchPRReminderParams{
-				Instruction: updatedInstruction,
-				StoppedAt:   requiredTimestamptz(now),
-				Detail:      "stopped manually via watch-pr stop",
-				ID:          item.ID,
-				TenantID:    authority.TenantID,
-				RoomID:      roomID,
-			})
-			if stopErr != nil {
-				return Result{}, stopErr
-			}
-			if _, evErr := appendChanged(ctx, queries, authority, stopped.ID, "updated", stopped.Revision); evErr != nil {
-				return Result{}, evErr
-			}
-			if idx == 0 {
-				stoppedRecord = stopped
-			}
-		}
-		return Result{Value: reminderFromRecord(stoppedRecord), Status: http.StatusOK}, nil
+		return s.stopWatchPRTx(ctx, queries, authority, prSubject, mention)
 	})
 	if err != nil {
 		return WatchPRStopResult{}, err
 	}
+	return watchPRStopResultFromReminderResult(prSubject, res), nil
+}
+
+func (s *Service) stopWatchPRTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	prSubject string,
+	mention *string,
+) (Result, error) {
+	if authority.Archived {
+		return Result{}, ErrRoomArchived
+	}
+	active, err := queries.ListActiveWatchPRRemindersInRoom(ctx, store.ListActiveWatchPRRemindersInRoomParams{
+		TenantID:     authority.TenantID,
+		RoomID:       authority.RoomID,
+		WaitEventKey: prSubject,
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	matching := matchingActiveWatchPRs(active, mention, mention != nil)
+	if len(matching) == 0 {
+		return Result{Status: http.StatusOK}, nil
+	}
+	now := s.currentTime()
+	var stoppedRecord store.RoomReminder
+	for idx, item := range matching {
+		state, _ := ParseWatchPRState(item.Instruction)
+		state.PausedReason = WatchPRPausedStopped
+		state.AwaitingPush = false
+		updatedInstruction, encErr := EncodeWatchPRInstruction(item.Instruction, state)
+		if encErr != nil {
+			return Result{}, encErr
+		}
+		stopped, stopErr := queries.StopWatchPRReminder(ctx, store.StopWatchPRReminderParams{
+			Instruction: updatedInstruction,
+			StoppedAt:   requiredTimestamptz(now),
+			Detail:      "stopped manually via watch-pr stop",
+			ID:          item.ID,
+			TenantID:    authority.TenantID,
+			RoomID:      authority.RoomID,
+		})
+		if stopErr != nil {
+			return Result{}, stopErr
+		}
+		if _, evErr := appendChanged(ctx, queries, authority, stopped.ID, "updated", stopped.Revision); evErr != nil {
+			return Result{}, evErr
+		}
+		if idx == 0 {
+			stoppedRecord = stopped
+		}
+	}
+	return Result{Value: reminderFromRecord(stoppedRecord), Status: http.StatusOK}, nil
+}
+
+func watchPRStopResultFromReminderResult(prSubject string, res Result) WatchPRStopResult {
 	out := WatchPRStopResult{
 		PRSubject: prSubject,
 		Status:    res.Status,
@@ -352,7 +376,7 @@ func (s *Service) StopWatchPR(
 		out.RoutineID = val.ID
 		out.Routine = &val
 	}
-	return out, nil
+	return out
 }
 
 func matchingActiveWatchPRs(rows []store.RoomReminder, mention *string, requireExactMention bool) []store.RoomReminder {

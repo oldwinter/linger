@@ -134,49 +134,65 @@ const cronScheduleSchema = z
     "Repeat on a standard 5-field cron schedule evaluated in timezone (defaults to UTC).",
   );
 
-const waitEventSourceSchema = z.enum(["github", "linear", "webhook"]);
+const waitEventSourceSchema = z.enum([
+  "github",
+  "linear",
+  "webhook",
+  "quota_reset",
+]);
 
-const onceWaitScheduleSchema = z
-  .object({
-    kind: z
-      .literal("once_wait")
-      .describe(
-        "Fire once on the first matching external event or at run_at, whichever comes first.",
+const creatableWaitEventSourceSchema = z.enum(["github", "linear", "webhook"]);
+
+const buildOnceWaitScheduleSchema = (sourceSchema: z.ZodType<string>) =>
+  z
+    .object({
+      kind: z
+        .literal("once_wait")
+        .describe(
+          "Fire once on the first matching external event or at run_at, whichever comes first.",
+        ),
+      wait_event_source: sourceSchema.describe(
+        "External event source family watched by this Routine.",
       ),
-    wait_event_source: waitEventSourceSchema.describe(
-      "External event source family watched by this Routine.",
-    ),
-    wait_event_key: z
-      .string()
-      .min(1)
-      .max(512)
-      .describe(
-        "Normalized external event subject key, for example owner/repo#42 or eng-123.",
-      ),
-    wait_event_kinds: z
-      .array(
-        z
-          .string()
-          .min(1)
-          .max(64)
-          .describe("One external event kind that triggers this Routine."),
-      )
-      .min(1)
-      .max(32)
-      .optional()
-      .describe("Optional list of event kinds that trigger this Routine."),
-    run_at: z
-      .string()
-      .datetime({ offset: true })
-      .describe(
-        "Future deadline in RFC 3339 with offset; fires at deadline if no matching event arrives first.",
-      ),
-    timezone: timezoneSchema.optional(),
-  })
-  .strict()
-  .describe(
-    "Wait once for a matching external event or until run_at, then automatically disable.",
-  );
+      wait_event_key: z
+        .string()
+        .min(1)
+        .max(512)
+        .describe(
+          "Normalized external event subject key, for example owner/repo#42 or eng-123.",
+        ),
+      wait_event_kinds: z
+        .array(
+          z
+            .string()
+            .min(1)
+            .max(64)
+            .describe("One external event kind that triggers this Routine."),
+        )
+        .min(1)
+        .max(32)
+        .optional()
+        .describe("Optional list of event kinds that trigger this Routine."),
+      run_at: z
+        .string()
+        .datetime({ offset: true })
+        .optional()
+        .describe(
+          "Optional future deadline in RFC 3339 with offset; when omitted, TeamHub applies the default TTL (30 days).",
+        ),
+      timezone: timezoneSchema.optional(),
+    })
+    .strict()
+    .describe(
+      "Wait once for a matching external event or until run_at, then automatically disable.",
+    );
+
+const onceWaitScheduleSchema = buildOnceWaitScheduleSchema(
+  waitEventSourceSchema,
+);
+const creatableOnceWaitScheduleSchema = buildOnceWaitScheduleSchema(
+  creatableWaitEventSourceSchema,
+);
 
 export const routineScheduleSchema = z
   .discriminatedUnion("kind", [
@@ -190,6 +206,20 @@ export const routineScheduleSchema = z
   ])
   .describe(
     "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching event or at the run_at deadline.",
+  );
+
+export const writableRoutineScheduleSchema = z
+  .discriminatedUnion("kind", [
+    dailyScheduleSchema,
+    weeklyScheduleSchema,
+    intervalScheduleSchema,
+    hourlyIntervalScheduleSchema,
+    onceScheduleSchema,
+    cronScheduleSchema,
+    creatableOnceWaitScheduleSchema,
+  ])
+  .describe(
+    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching external event (github, linear, or webhook) or at the run_at deadline.",
   );
 
 const modelOverrideSchema = z
@@ -288,6 +318,9 @@ export const routineSchema = z
   .object({
     id: teamHubIdSchema.describe("Stable Routine id."),
     room_id: teamHubIdSchema.optional().describe("Room holding this Routine."),
+    created_by_actor_id: teamHubIdSchema
+      .optional()
+      .describe("Actor who created this Routine."),
     name: z.string().min(1).max(120).describe("Routine name."),
     instruction: z
       .string()
@@ -363,7 +396,7 @@ export const createRoutineInputSchema = z
       .min(1)
       .max(50_000)
       .describe("The message posted in this room when the Routine fires."),
-    schedule: routineScheduleSchema,
+    schedule: writableRoutineScheduleSchema,
     mention_actor_id: mentionSchema.optional(),
     target_agent_id: teamHubIdSchema
       .optional()
@@ -428,7 +461,7 @@ export const updateRoutineInputSchema = z
       .describe(
         'Omit to keep the mention, null to clear it, "self" to wake yourself, or the actor id of an Agent still in this room.',
       ),
-    schedule: routineScheduleSchema
+    schedule: writableRoutineScheduleSchema
       .optional()
       .describe("New schedule. Omit to keep the current one."),
     model_override: z

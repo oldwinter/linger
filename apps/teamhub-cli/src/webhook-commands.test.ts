@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -462,5 +462,288 @@ describe("webhook CLI commands", () => {
     expect(calls[1]?.body.by).toBe("2026-12-30T18:00:00Z");
     expect(calls[1]?.body.mention_actor_id).toBe("self");
     expect(calls[1]?.body.model_override).toBe("pro");
+  });
+
+  it("supports webhook check for recent deliveries and sample payloads with strict redaction and validation", async () => {
+    const { root, env } = await setupRoom("room");
+    const hookId = "wh_0123456789abcdef0123456789abcdef";
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const body = JSON.parse(
+        typeof init?.body === "string" ? init.body : "{}",
+      ) as Record<string, unknown>;
+      calls.push({ url, body });
+      return Response.json({
+        webhook_id: hookId,
+        webhook_name: "GitHub PRs",
+        adapter: "github",
+        enabled: true,
+        mode: body.payload ? "sample" : "deliveries",
+        total_count: 2,
+        matched_count: 1,
+        unmatched_count: 1,
+        indeterminate_count: 0,
+        // Defensively simulate leaked sensitive keys and unknown fields to verify strict CLI whitelist projection.
+        ingest_path: "/hooks/v1/should-never-leak",
+        secret: "whsec_should_never_leak",
+        secret_hash: "sha256_top_level_secret_hash_leak",
+        unknown_internal_field: "should-never-pass-through",
+        items: [
+          {
+            delivery_id: body.payload
+              ? undefined
+              : "whd_0123456789abcdef0123456789abcdef",
+            original_status: body.payload ? undefined : "accepted",
+            received_at: body.payload ? undefined : "2026-12-13T10:00:00Z",
+            matched: true,
+            indeterminate: false,
+            failed_rules: [],
+            subject_key: "oldwinter/linger",
+            picked_preview: {
+              action: "opened",
+              secret_hash: "preview_secret_hash_leak",
+              auth: { secret: "nested_secret_leak" },
+              headers: {
+                Authorization: "Bearer nested_auth_header_leak",
+                "X-Hub-Signature-256": "sha256=nested_sig_leak",
+              },
+            },
+          },
+          {
+            delivery_id: "whd_fedcba9876543210fedcba9876543210",
+            original_status: "filtered_out",
+            received_at: "2026-12-13T09:50:00Z",
+            matched: false,
+            indeterminate: false,
+            failed_rules: [
+              {
+                rule_index: 0,
+                path: "action",
+                op: "eq",
+                reason: 'expected "opened", got "closed"',
+              },
+            ],
+            subject_key: "oldwinter/linger",
+            picked_preview: { action: "closed" },
+          },
+        ],
+      });
+    });
+
+    // 1. Default replay mode with --limit
+    let replayOut = "";
+    const replayCode = await runCli(
+      ["webhook", "check", hookId, "--limit", "15"],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          replayOut += chunk;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(replayCode).toBe(0);
+    expect(calls[0]?.url).toContain("/api/agent/v1/webhooks/check");
+    expect(calls[0]?.body).toEqual({ webhook_id: hookId, limit: 15 });
+    expect(replayOut).toContain("Matched 1/2 (1 unmatched)");
+    expect(replayOut).toContain(
+      '#0 action eq: expected "opened", got "closed"',
+    );
+    expect(replayOut).not.toContain("should-never-leak");
+    expect(replayOut).not.toContain("whsec_");
+
+    // 2. Inline --payload with draft --where / --pick override and --json redaction check
+    let sampleJson = "";
+    const sampleCode = await runCli(
+      [
+        "webhook",
+        "check",
+        hookId,
+        "--payload",
+        '{"action":"opened","repository":{"full_name":"oldwinter/linger"}}',
+        "--where",
+        "action=opened",
+        "--pick",
+        "action",
+        "--json",
+      ],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          sampleJson += chunk;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(sampleCode).toBe(0);
+    expect(calls[1]?.body).toEqual({
+      webhook_id: hookId,
+      payload: {
+        action: "opened",
+        repository: { full_name: "oldwinter/linger" },
+      },
+      filters: {
+        where: [{ path: "action", op: "eq", value: "opened" }],
+        pick: ["action"],
+      },
+    });
+    const parsedJson = JSON.parse(sampleJson) as Record<string, unknown>;
+    expect(parsedJson.secret).toBeUndefined();
+    expect(parsedJson.secret_hash).toBeUndefined();
+    expect(parsedJson.ingest_path).toBeUndefined();
+    expect(parsedJson.unknown_internal_field).toBeUndefined();
+    for (const leaked of [
+      "should-never-leak",
+      "whsec_should_never_leak",
+      "sha256_top_level_secret_hash_leak",
+      "should-never-pass-through",
+      "preview_secret_hash_leak",
+      "nested_secret_leak",
+      "nested_auth_header_leak",
+      "nested_sig_leak",
+    ]) {
+      expect(sampleJson).not.toContain(leaked);
+      expect(replayOut).not.toContain(leaked);
+    }
+
+    // 3. --sample-file mode
+    const samplePath = path.join(root, "sample-webhook.json");
+    await writeFile(samplePath, JSON.stringify({ action: "opened" }), "utf8");
+    let fileOut = "";
+    const fileCode = await runCli(
+      ["webhook", "check", hookId, "--sample-file", samplePath],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          fileOut += chunk;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(fileCode).toBe(0);
+    expect(calls[2]?.body).toEqual({
+      webhook_id: hookId,
+      payload: { action: "opened" },
+    });
+    expect(fileOut).toContain("mode=sample");
+
+    // 4. Accepts exact 65536-byte sample payload, rejects 65537-byte sample, conflicting flags, and non-object JSON
+    const exactPrefix = '{"action":"opened","blob":"';
+    const exactSuffix = '"}';
+    const exact64KiB =
+      exactPrefix +
+      "a".repeat(65_536 - exactPrefix.length - exactSuffix.length) +
+      exactSuffix;
+    expect(Buffer.byteLength(exact64KiB, "utf8")).toBe(65_536);
+    const exactCode = await runCli(
+      ["webhook", "check", hookId, "--payload", exact64KiB],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: () => {},
+        stderr: () => {},
+      },
+    );
+    expect(exactCode).toBe(0);
+
+    const overByOne =
+      exactPrefix +
+      "a".repeat(65_537 - exactPrefix.length - exactSuffix.length) +
+      exactSuffix;
+    expect(Buffer.byteLength(overByOne, "utf8")).toBe(65_537);
+    const oversized = JSON.stringify({ blob: "x".repeat(70_000) });
+    for (const badArgs of [
+      ["webhook", "check", hookId, "--limit", "5", "--payload", '{"a":1}'],
+      [
+        "webhook",
+        "check",
+        hookId,
+        "--payload",
+        '{"a":1}',
+        "--sample-file",
+        samplePath,
+      ],
+      ["webhook", "check", hookId, "--payload", "[1,2,3]"],
+      ["webhook", "check", hookId, "--payload", overByOne],
+      ["webhook", "check", hookId, "--payload", oversized],
+    ]) {
+      const code = await runCli(badArgs, {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: () => {},
+        stderr: () => {},
+      });
+      expect(code, badArgs.join(" ")).not.toBe(0);
+    }
+  });
+
+  it("renders indeterminate deliveries distinctly from matches and unmatches", async () => {
+    const { root, env } = await setupRoom("room");
+    const hookId = "wh_0123456789abcdef0123456789abcdef";
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        webhook_id: hookId,
+        webhook_name: "GitHub PRs",
+        adapter: "github",
+        enabled: true,
+        mode: "deliveries",
+        total_count: 2,
+        matched_count: 1,
+        unmatched_count: 0,
+        indeterminate_count: 1,
+        items: [
+          {
+            delivery_id: "whd_11111111111111111111111111111111",
+            original_status: "accepted",
+            received_at: "2026-12-13T10:00:00Z",
+            matched: true,
+            indeterminate: false,
+            failed_rules: [],
+            picked_preview: { action: "opened" },
+          },
+          {
+            delivery_id: "whd_22222222222222222222222222222222",
+            original_status: "signature_failed",
+            received_at: "2026-12-13T09:55:00Z",
+            matched: false,
+            indeterminate: true,
+            failed_rules: [],
+            picked_preview: {},
+            note: "indeterminate: delivery was rejected before payload parsing (signature_failed)",
+          },
+        ],
+      }),
+    );
+
+    let out = "";
+    const code = await runCli(["webhook", "check", hookId], {
+      cwd: root,
+      env,
+      fetch: fetchMock,
+      stdout: (chunk) => {
+        out += chunk;
+      },
+      stderr: () => {},
+    });
+    expect(code).toBe(0);
+    expect(out).toContain("Matched 1/2 (0 unmatched, 1 indeterminate)");
+    expect(out).toContain("[MATCH] whd_11111111111111111111111111111111");
+    expect(out).toContain(
+      "[INDETERMINATE] whd_22222222222222222222222222222222",
+    );
   });
 });

@@ -14,7 +14,7 @@ When an answer needs facts about your Human's work or life:
 3. Weigh recency and authority when sources disagree; say when a fact is unconfirmed instead of guessing.
 Built-in sources (granted connected apps appear in dynamic context below):
 - Tracking Items (teamhub tracking-items list): open commitments, things waiting on others, deadlines and upcoming plans, each extracted from a message or mail named in source_ref.
-- Routines (teamhub routine list): reminders and checks already scheduled in this Room.
+- Automations (teamhub automation list): reminders, schedules, waits, and PR watches in this Room.
 - web: prices, availability, schedules and public facts, checked now.
 </personal-context-method>
 

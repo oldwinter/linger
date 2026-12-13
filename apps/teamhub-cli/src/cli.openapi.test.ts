@@ -421,6 +421,31 @@ async function respond(request: Request): Promise<Response> {
         ],
       });
     }
+    if (endpoint.endsWith("/webhooks/check")) {
+      return Response.json({
+        webhook_id: webhookEndpoint.id,
+        webhook_name: webhookEndpoint.name,
+        adapter: webhookEndpoint.adapter,
+        enabled: true,
+        mode: "deliveries",
+        total_count: 1,
+        matched_count: 1,
+        unmatched_count: 0,
+        indeterminate_count: 0,
+        items: [
+          {
+            delivery_id: "whd_0123456789abcdef0123456789abcdef",
+            original_status: "accepted",
+            received_at: "2026-10-27T00:05:00Z",
+            matched: true,
+            indeterminate: false,
+            failed_rules: [],
+            subject_key: "oldwinter/linger",
+            picked_preview: { action: "opened" },
+          },
+        ],
+      });
+    }
     if (endpoint.endsWith("/webhooks/deletion")) {
       return Response.json({ deleted: true, webhook_id: webhookEndpoint.id });
     }
@@ -1692,10 +1717,13 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
           definition.command.join(" "),
         ).toBeDefined();
     expect(Object.keys(commandExamples).sort()).toEqual(
-      commandDefinitions
-        .filter((item) => checkCategory(item) !== "connector")
-        .map((item) => item.toolName)
-        .sort(),
+      [
+        ...new Set(
+          commandDefinitions
+            .filter((item) => checkCategory(item) !== "connector")
+            .map((item) => item.toolName),
+        ),
+      ].sort(),
     );
   });
   for (const descriptor of commandDefinitions.filter(
@@ -2057,7 +2085,7 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
           "actor_specialist_1",
         ],
         expectedPaths: [
-          "/api/agent/v1/routines/query",
+          "/api/agent/v1/routines/get",
           "/api/agent/v1/routines/updates",
         ],
       },

@@ -166,6 +166,41 @@ func TestValidateCadenceCronAndOnceWaitAndOptions(t *testing.T) {
 		}); !errors.Is(err, ErrWaitEventInvalid) {
 			t.Fatalf("expected ErrWaitEventInvalid for unsupported source, got %v", err)
 		}
+
+		// Internal-only quota_reset must be rejected on user create/update validation,
+		// while persisted internal records remain readable and schedulable.
+		if _, err := validateCadence(Cadence{
+			Kind:            "once_wait",
+			Timezone:        "UTC",
+			RunAt:           &deadline,
+			WaitEventSource: QuotaWaitEventSource,
+			WaitEventKey:    "task_123",
+		}); !errors.Is(err, ErrWaitEventInvalid) {
+			t.Fatalf("expected ErrWaitEventInvalid for user quota_reset cadence, got %v", err)
+		}
+		if _, err := ParseSchedule(Schedule{
+			Kind:            "once_wait",
+			Timezone:        "UTC",
+			RunAt:           &deadline,
+			WaitEventSource: QuotaWaitEventSource,
+			WaitEventKey:    "claude:acct_1",
+		}); !errors.Is(err, ErrWaitEventInvalid) {
+			t.Fatalf("expected ErrWaitEventInvalid for ParseSchedule quota_reset, got %v", err)
+		}
+		persistedQuota := Cadence{
+			Kind:            "once_wait",
+			Timezone:        "UTC",
+			RunAt:           &deadline,
+			WaitEventSource: QuotaWaitEventSource,
+			WaitEventKey:    "task_123",
+		}
+		projected := ScheduleFromCadence(persistedQuota)
+		if projected.WaitEventSource != QuotaWaitEventSource || projected.WaitEventKey != "task_123" {
+			t.Fatalf("ScheduleFromCadence failed read-only compatibility: %+v", projected)
+		}
+		if nextQuota, err := nextRunAt(persistedQuota, now); err != nil || !nextQuota.Equal(deadline) {
+			t.Fatalf("nextRunAt persisted quota_reset = (%v, %v), want %v", nextQuota, err, deadline)
+		}
 	})
 
 	t.Run("model_override and precheck_command validation", func(t *testing.T) {

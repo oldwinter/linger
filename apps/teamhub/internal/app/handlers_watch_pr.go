@@ -75,6 +75,35 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
+	targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId)
+	if crossAgent {
+		result, err := a.reminders.UpsertWatchPRForTargetAgent(
+			c.Request.Context(),
+			authority,
+			targetAgentID,
+			agentauth.IdempotencyKey("watch_pr_routine", request.InvocationId),
+			hashRoutineBody(raw),
+			reminder.WatchPRUpsertInput{
+				PR:             request.Pr,
+				Name:           valueOrEmpty(request.Name),
+				Instruction:    valueOrEmpty(request.Instruction),
+				MentionActorID: request.MentionActorId,
+				ModelOverride:  request.ModelOverride,
+				ForDuration:    valueOrEmpty(request.ForDuration),
+				By:             request.By,
+				Timezone:       valueOrEmpty(request.Timezone),
+				MaxAttempts:    request.MaxAttempts,
+				WorkItemID:     valueOrEmpty(request.WorkItemId),
+				TaskID:         valueOrEmpty(request.TaskId),
+				HeadSHA:        valueOrEmpty(request.HeadSha),
+			},
+		)
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		a.finishAgentRoutine(c, result)
+		return
+	}
 	room, ok := a.resolveAgentRoutineRoom(c, authority)
 	if !ok {
 		return
@@ -120,6 +149,25 @@ func (a *App) stopAgentWatchPrRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
+	targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId)
+	if crossAgent {
+		stopped, err := a.reminders.StopWatchPRForTargetAgent(
+			c.Request.Context(),
+			authority,
+			targetAgentID,
+			agentauth.IdempotencyKey("stop_watch_pr_routine", request.InvocationId),
+			hashRoutineBody(raw),
+			reminder.WatchPRStopInput{
+				PR:             request.Pr,
+				MentionActorID: request.MentionActorId,
+			},
+		)
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		writeAgentStopWatchPRResponse(c, stopped)
+		return
+	}
 	room, ok := a.resolveAgentRoutineRoom(c, authority)
 	if !ok {
 		return
@@ -143,6 +191,10 @@ func (a *App) stopAgentWatchPrRoutine(c *gin.Context) {
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
+	writeAgentStopWatchPRResponse(c, stopped)
+}
+
+func writeAgentStopWatchPRResponse(c *gin.Context, stopped reminder.WatchPRStopResult) {
 	resp := teamhubagentapi.AgentStopWatchPrRoutineResponse{
 		Stopped:   stopped.Stopped,
 		PrSubject: stopped.PRSubject,

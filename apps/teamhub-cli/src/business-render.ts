@@ -448,9 +448,9 @@ export function renderBusinessResult(command: string, result: Json): string {
       `Revision: ${String(result.revision)}`,
       `Notified actors: ${JSON.stringify(result.notified_actor_ids)}`,
     ].join("\n");
-  if (command === "routine list")
+  if (command === "routine list" || command === "automation list")
     return list(
-      "routine",
+      command.startsWith("automation ") ? "automation" : "routine",
       (result.routines as Json[]).map((item) => ({
         ...item,
         schedule: schedule(item),
@@ -464,18 +464,44 @@ export function renderBusinessResult(command: string, result: Json): string {
       ],
       undefined,
     );
-  if (command === "routine delete")
-    return `Deleted routine ${String(result.routine_id)}`;
-  if (command.startsWith("routine ")) {
+  if (command === "routine delete" || command === "automation delete")
+    return `Deleted ${command.startsWith("automation ") ? "automation" : "routine"} ${String(result.routine_id)}`;
+  if (command.startsWith("routine ") || command.startsWith("automation ")) {
     const routine = result.routine as Json;
-    const action = command.slice("routine ".length);
+    const isAutomation = command.startsWith("automation ");
+    const noun = isAutomation ? "automation" : "routine";
+    const action = command.slice(
+      (isAutomation ? "automation " : "routine ").length,
+    );
     const watchPr = routine.watch_pr as Json | undefined;
+    const sched = routine.schedule as Json | undefined;
+    const header =
+      action === "show"
+        ? `${isAutomation ? "Automation" : "Routine"} ${String(routine.id)}`
+        : `${action === "run" ? `Posted ${noun} instruction` : action === "create" || action === "watch-pr" ? `Created ${noun}` : action === "pause" ? `Paused ${noun}` : action === "update" ? `Updated ${noun}` : `Enabled ${noun}`} ${String(routine.id)}`;
     return [
-      `${action === "run" ? "Posted routine instruction" : action === "create" || action === "watch-pr" ? "Created routine" : action === "pause" ? "Paused routine" : action === "update" ? "Updated routine" : "Enabled routine"} ${String(routine.id)}`,
+      header,
       ...optionalLine("Room ID", routine.room_id),
       `Name: ${String(routine.name)}`,
       `Enabled: ${String(routine.enabled)}`,
       `Schedule: ${schedule(routine)}`,
+      ...(sched?.kind === "once_wait"
+        ? [
+            ...optionalLine("Wait source", sched.wait_event_source),
+            ...optionalLine("Wait key", sched.wait_event_key),
+            ...(Array.isArray(sched.wait_event_kinds) &&
+            sched.wait_event_kinds.length > 0
+              ? [`Wait kinds: ${sched.wait_event_kinds.join(", ")}`]
+              : []),
+            ...optionalLine("Deadline", sched.run_at),
+          ]
+        : []),
+      ...(sched?.kind === "cron"
+        ? [
+            ...optionalLine("Cron", sched.cron_expression),
+            ...optionalLine("Timezone", sched.timezone),
+          ]
+        : []),
       ...optionalLine("Next run", routine.next_run_at),
       ...(watchPr
         ? [
@@ -491,8 +517,12 @@ export function renderBusinessResult(command: string, result: Json): string {
       ...optionalLine("Mention Actor ID", routine.mention_actor_id),
       ...optionalLine("Model override", routine.model_override),
       ...optionalLine("Precheck command", routine.precheck_command),
+      ...optionalLine("Tracking Item ID", routine.tracking_item_id),
       ...optionalLine("Last fire status", routine.last_fire_status),
       ...optionalLine("Last fire at", routine.last_fire_at),
+      ...optionalLine("Last fire detail", routine.last_fire_detail),
+      ...optionalLine("Created by", routine.created_by_actor_id),
+      ...optionalLine("Revision", routine.revision),
       `Instruction: ${String(routine.instruction)}`,
     ].join("\n");
   }

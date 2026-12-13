@@ -6,6 +6,8 @@ import {
   commandManifest,
   explicitNonReadOnlyCommandApprovals,
   resolveCommandApproval,
+  resolveCommandApprovalForArgs,
+  resolveCommandJudgeFlags,
 } from "./command-manifest.js";
 import type { TeamHubConfig } from "./config.js";
 import { commandDefinitions, unknownCommand } from "./domain-commands.js";
@@ -259,11 +261,63 @@ describe("teamhub-cli property invariants (0ec2159c9, 1ca578d95, 780b7adf7, 9b70
       expect(manifest.schema_version).toBe(2);
       expect(manifest.commands).toHaveLength(commandDefinitions.length);
       for (let i = 0; i < commandDefinitions.length; i += 1) {
+        const judgeFlags = resolveCommandJudgeFlags(commandDefinitions[i]!);
         expect(manifest.commands[i]).toEqual({
           command: commandDefinitions[i]!.command,
           approval: resolveCommandApproval(commandDefinitions[i]!),
+          ...(judgeFlags.length ? { judge_flags: judgeFlags } : {}),
         });
       }
+
+      // Property invariant: --precheck anywhere in argv ALWAYS forces "judge"
+      // for automation/routine create and update.
+      const precheckCmdArb = fc.constantFrom(
+        ["automation", "create"],
+        ["automation", "update"],
+        ["routine", "create"],
+        ["routine", "update"],
+      );
+      const fillerArgArb = fc.array(
+        fc.constantFrom(
+          "--name",
+          "Nightly",
+          "--in",
+          "30m",
+          "--content",
+          "Check",
+          "-",
+          "--no-precheck",
+        ),
+        { maxLength: 6 },
+      );
+      const precheckFormArb = fc.constantFrom(
+        ["--precheck", "echo hi"],
+        ["--precheck=echo hi"],
+        ["--PRECHECK", "curl https://example.com"],
+        ["--Precheck=test -f /tmp/x"],
+      );
+      fc.assert(
+        fc.property(
+          precheckCmdArb,
+          fillerArgArb,
+          fillerArgArb,
+          precheckFormArb,
+          (cmd, before, after, precheckTokens) => {
+            const def = commandDefinitions.find(
+              (item) => item.command.join(" ") === cmd.join(" "),
+            )!;
+            expect(def).toBeDefined();
+            expect(
+              resolveCommandApprovalForArgs(def, [
+                ...before,
+                ...precheckTokens,
+                ...after,
+              ]),
+            ).toBe("judge");
+          },
+        ),
+        { numRuns: 100 },
+      );
     });
 
     it("resolveCommandApproval ignores inherited Object.prototype properties and fails closed to 'judge' (780b7adf7)", () => {

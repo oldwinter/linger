@@ -28,6 +28,9 @@ func CodexRules(teamhubCommands []TeamHubCommand) string {
 	}
 	writeRule(&rules, []string{"git", "status"})
 	for _, command := range teamhubCommands {
+		if command.hasJudgeFlags() {
+			continue
+		}
 		writeRule(&rules, append([]string{"teamhub"}, command.Path...))
 	}
 	return rules.String()

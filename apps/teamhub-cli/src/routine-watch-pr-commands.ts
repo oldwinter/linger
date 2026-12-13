@@ -160,271 +160,331 @@ const watchPrStateOutputSchema = {
   additionalProperties: false,
 } as const;
 
-const routineWatchPr: CommandDefinition = {
-  command: ["routine", "watch-pr"],
-  toolName: "watch_pr_routine",
-  tier: "B",
-  description:
-    "Create or replace a composite once_wait Routine watching a GitHub PR with push-gated 2-attempt safe repair and external reviewer guards.",
-  readOnly: false,
-  schema: true,
-  operationId: true,
-  defaultTarget: "room",
-  unavailableInTask:
-    "routine watch-pr is unavailable inside a Task context; ask the coordinator Room Meta instead.",
-  usage: [
-    "teamhub routine watch-pr <owner/repo#number|github-pr-url> [--for <duration> | --hours 1-168 | --by <rfc3339>] [--max-attempts 1-3] [--work-item-id <id>] [--task-id <id>] [--head-sha <sha>] [--model <override>] [--name <name>] [--content <instruction>]",
-  ],
-  arguments: [
-    "<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42).",
-  ],
-  options: {
-    "--for": optFlag(
-      "Relative watch horizon (e.g. 30m, 2h, 1d; default 2h, max 7d). Mutually exclusive with --by and --hours.",
-    ),
-    "--hours": optFlag(
-      "Hours from now for the fallback deadline (1-168, alias for --for <n>h). Mutually exclusive with --for and --by.",
-    ),
-    "--by": optFlag(
-      "Explicit fallback deadline in RFC 3339 with offset (max 7d ahead). Mutually exclusive with --for and --hours.",
-    ),
-    "--max-attempts": optFlag(
-      "Maximum bounded automated repair attempts (1-3, default 2).",
-    ),
-    "--work-item-id": optFlag("Optional Work Item ID linked to this PR watch."),
-    "--task-id": optFlag("Optional Task ID linked to this PR watch."),
-    "--head-sha": optFlag(
-      "Optional initial PR head commit SHA (7-40 hex chars).",
-    ),
-    "--name": optFlag(
-      "Optional Routine name; defaults to Watch PR <owner/repo#n>.",
-    ),
-    ...watchPrBodyOptions,
-    "--model": optFlag(
-      "Optional model or tier override when the Routine fires.",
-    ),
-    "--mention-actor-id": optFlag(
-      "Agent Actor ID to mention on wake; defaults to self.",
-    ),
-    "--timezone": optFlag("Optional IANA timezone for display."),
-  },
-  examples: [
-    "teamhub routine watch-pr oldwinter/linger#42 --for 2h --max-attempts 2",
-    "teamhub routine watch-pr https://github.com/oldwinter/linger/pull/42 --by 2026-12-30T18:00:00Z --head-sha abc1234 --work-item-id wi_1",
-  ],
-  inputSchema: {
-    type: "object",
-    properties: {
-      pr: { type: "string", minLength: 1, maxLength: 512 },
-      for_duration: { type: "string", minLength: 2, maxLength: 32 },
-      by: { type: "string", format: "date-time" },
-      max_attempts: { type: "integer", minimum: 1, maximum: 3 },
-      work_item_id: { type: "string", minLength: 1, maxLength: 64 },
-      task_id: { type: "string", minLength: 1, maxLength: 64 },
-      head_sha: { type: "string", minLength: 7, maxLength: 40 },
-      name: { type: "string", minLength: 1, maxLength: 120 },
-      instruction: { type: "string", minLength: 1, maxLength: 50000 },
-      mention_actor_id: { type: "string", minLength: 1, maxLength: 64 },
-      model_override: { type: "string", minLength: 1, maxLength: 128 },
-      timezone: { type: "string", minLength: 1, maxLength: 255 },
+function buildWatchPrCommand(
+  group: "automation" | "routine",
+): CommandDefinition {
+  const isAlias = group === "routine";
+  return {
+    command: [group, "watch-pr"],
+    toolName: "watch_pr_routine",
+    tier: "B",
+    compatibilityAlias: isAlias,
+    discoveryTags: isAlias
+      ? ["routine", "watch-pr", "pr", "github", "ci"]
+      : [
+          "automation",
+          "watch-pr",
+          "pr",
+          "pull-request",
+          "github",
+          "ci",
+          "monitor",
+          "review",
+          "routine",
+        ],
+    discoveryAliases: isAlias
+      ? ["watch pull request"]
+      : ["watch pr", "watch pull request", "monitor github pr", "auto fix ci"],
+    description: isAlias
+      ? "Compatibility alias for teamhub automation watch-pr. Create or replace a composite once_wait Automation watching a GitHub PR."
+      : "Create or replace a composite once_wait Automation watching a GitHub PR with push-gated bounded safe repair and external reviewer guards.",
+    readOnly: false,
+    schema: true,
+    operationId: true,
+    defaultTarget: "room",
+    unavailableInTask: `${group} watch-pr is unavailable inside a Task context; ask the coordinator Room Meta instead.`,
+    usage: [
+      `teamhub ${group} watch-pr <owner/repo#number|github-pr-url> [--for <duration> | --hours 1-168 | --by <rfc3339>] [--max-attempts 1-3] [--target-agent-id <actor-id>] [--work-item-id <id>] [--task-id <id>] [--head-sha <sha>] [--model <override>] [--name <name>] [--content <instruction>]`,
+    ],
+    arguments: [
+      "<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42).",
+    ],
+    options: {
+      "--for": optFlag(
+        "Relative watch horizon (e.g. 30m, 2h, 1d; default 2h, max 7d). Mutually exclusive with --by and --hours.",
+      ),
+      "--hours": optFlag(
+        "Hours from now for the fallback deadline (1-168, alias for --for <n>h). Mutually exclusive with --for and --by.",
+      ),
+      "--by": optFlag(
+        "Explicit fallback deadline in RFC 3339 with offset (max 7d ahead). Mutually exclusive with --for and --hours.",
+      ),
+      "--max-attempts": optFlag(
+        "Maximum bounded automated repair attempts (1-3, default 2).",
+      ),
+      "--target-agent-id": optFlag(
+        "Optional active General Agent Actor ID owned by your Sponsor; mounts this PR watch in that Agent's Direct Room.",
+      ),
+      "--work-item-id": optFlag(
+        "Optional Work Item ID linked to this PR watch.",
+      ),
+      "--task-id": optFlag("Optional Task ID linked to this PR watch."),
+      "--head-sha": optFlag(
+        "Optional initial PR head commit SHA (7-40 hex chars).",
+      ),
+      "--name": optFlag(
+        "Optional Automation name; defaults to Watch PR <owner/repo#n>.",
+      ),
+      ...watchPrBodyOptions,
+      "--model": optFlag(
+        "Optional model or tier override when the Automation fires.",
+      ),
+      "--mention-actor-id": optFlag(
+        "Agent Actor ID to mention on wake; defaults to self (or target Agent when --target-agent-id is set).",
+      ),
+      "--timezone": optFlag("Optional IANA timezone for display."),
     },
-    required: ["pr"],
-    additionalProperties: false,
-  },
-  outputSchema: {
-    type: "object",
-    properties: {
-      routine: {
-        type: "object",
-        properties: {
-          watch_pr: watchPrStateOutputSchema,
+    examples: [
+      `teamhub ${group} watch-pr oldwinter/linger#42 --for 2h --max-attempts 2`,
+      `teamhub ${group} watch-pr https://github.com/oldwinter/linger/pull/42 --by 2026-12-30T18:00:00Z --head-sha abc1234 --work-item-id wi_1`,
+    ],
+    inputSchema: {
+      type: "object",
+      properties: {
+        pr: { type: "string", minLength: 1, maxLength: 512 },
+        for_duration: { type: "string", minLength: 2, maxLength: 32 },
+        by: { type: "string", format: "date-time" },
+        max_attempts: { type: "integer", minimum: 1, maximum: 3 },
+        target_agent_id: { type: "string", minLength: 1, maxLength: 64 },
+        work_item_id: { type: "string", minLength: 1, maxLength: 64 },
+        task_id: { type: "string", minLength: 1, maxLength: 64 },
+        head_sha: { type: "string", minLength: 7, maxLength: 40 },
+        name: { type: "string", minLength: 1, maxLength: 120 },
+        instruction: { type: "string", minLength: 1, maxLength: 50000 },
+        mention_actor_id: { type: "string", minLength: 1, maxLength: 64 },
+        model_override: { type: "string", minLength: 1, maxLength: 128 },
+        timezone: { type: "string", minLength: 1, maxLength: 255 },
+      },
+      required: ["pr"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        routine: {
+          type: "object",
+          properties: {
+            watch_pr: watchPrStateOutputSchema,
+          },
         },
       },
+      required: ["routine"],
     },
-    required: ["routine"],
-  },
-  normalize: async (args, reader) => {
-    assertPositionals(args, 1);
-    const pr = normalizePullRequestRef(args.positionals[0]!);
-    const forRaw = option(args, "--for");
-    const hoursRaw = option(args, "--hours");
-    const byRaw = option(args, "--by");
-    const horizonFlags = [
-      forRaw !== undefined ? "--for" : null,
-      hoursRaw !== undefined ? "--hours" : null,
-      byRaw !== undefined ? "--by" : null,
-    ].filter((name): name is string => name !== null);
-    if (horizonFlags.length > 1) {
-      throw conflictingFlags(horizonFlags);
-    }
-
-    let forDuration: string | undefined;
-    let by: string | undefined;
-    if (byRaw !== undefined) {
-      if (
-        !/(?:Z|[+-]\d{2}:\d{2})$/u.test(byRaw) ||
-        Number.isNaN(Date.parse(byRaw))
-      ) {
-        throw invalidFlag(
-          "--by",
-          "invalid_format",
-          `expected RFC 3339 timestamp with offset; got ${echo(byRaw)}.`,
-        );
+    normalize: async (args, reader) => {
+      assertPositionals(args, 1);
+      const pr = normalizePullRequestRef(args.positionals[0]!);
+      const forRaw = option(args, "--for");
+      const hoursRaw = option(args, "--hours");
+      const byRaw = option(args, "--by");
+      const horizonFlags = [
+        forRaw !== undefined ? "--for" : null,
+        hoursRaw !== undefined ? "--hours" : null,
+        byRaw !== undefined ? "--by" : null,
+      ].filter((name): name is string => name !== null);
+      if (horizonFlags.length > 1) {
+        throw conflictingFlags(horizonFlags);
       }
-      by = byRaw;
-    } else if (forRaw !== undefined) {
-      forDuration = parseWatchDurationFlag(forRaw);
-    } else if (hoursRaw !== undefined) {
-      const hours = parseBoundedIntFlag(hoursRaw, "--hours", 1, 168)!;
-      forDuration = `${hours}h`;
-    }
 
-    const maxAttempts = parseBoundedIntFlag(
-      option(args, "--max-attempts"),
-      "--max-attempts",
-      1,
-      3,
-    );
-    const workItemId = validateIdFlag(
-      option(args, "--work-item-id"),
-      "--work-item-id",
-    );
-    const taskId = validateIdFlag(option(args, "--task-id"), "--task-id");
-    const headShaRaw = option(args, "--head-sha");
-    let headSha: string | undefined;
-    if (headShaRaw !== undefined) {
-      const trimmedSha = headShaRaw.trim().toLowerCase();
-      if (!headShaPattern.test(trimmedSha)) {
-        throw invalidFlag(
-          "--head-sha",
-          "invalid_format",
-          `expected 7-40 hex commit SHA; got ${echo(headShaRaw)}.`,
-        );
+      let forDuration: string | undefined;
+      let by: string | undefined;
+      if (byRaw !== undefined) {
+        if (
+          !/(?:Z|[+-]\d{2}:\d{2})$/u.test(byRaw) ||
+          Number.isNaN(Date.parse(byRaw))
+        ) {
+          throw invalidFlag(
+            "--by",
+            "invalid_format",
+            `expected RFC 3339 timestamp with offset; got ${echo(byRaw)}.`,
+          );
+        }
+        by = byRaw;
+      } else if (forRaw !== undefined) {
+        forDuration = parseWatchDurationFlag(forRaw);
+      } else if (hoursRaw !== undefined) {
+        const hours = parseBoundedIntFlag(hoursRaw, "--hours", 1, 168)!;
+        forDuration = `${hours}h`;
       }
-      headSha = trimmedSha;
-    }
-    const customBody = await markdownBodySource(args, reader, false);
-    const nameRaw = option(args, "--name");
-    const name = nameRaw !== undefined ? nameRaw.trim() : undefined;
-    const mention =
-      validateIdFlag(
+
+      const maxAttempts = parseBoundedIntFlag(
+        option(args, "--max-attempts"),
+        "--max-attempts",
+        1,
+        3,
+      );
+      const targetAgentId = validateIdFlag(
+        option(args, "--target-agent-id"),
+        "--target-agent-id",
+      );
+      const workItemId = validateIdFlag(
+        option(args, "--work-item-id"),
+        "--work-item-id",
+      );
+      const taskId = validateIdFlag(option(args, "--task-id"), "--task-id");
+      const headShaRaw = option(args, "--head-sha");
+      let headSha: string | undefined;
+      if (headShaRaw !== undefined) {
+        const trimmedSha = headShaRaw.trim().toLowerCase();
+        if (!headShaPattern.test(trimmedSha)) {
+          throw invalidFlag(
+            "--head-sha",
+            "invalid_format",
+            `expected 7-40 hex commit SHA; got ${echo(headShaRaw)}.`,
+          );
+        }
+        headSha = trimmedSha;
+      }
+      const customBody = await markdownBodySource(args, reader, false);
+      const nameRaw = option(args, "--name");
+      const name = nameRaw !== undefined ? nameRaw.trim() : undefined;
+      const explicitMention = validateIdFlag(
         option(args, "--mention-actor-id"),
         "--mention-actor-id",
-      ) ?? "self";
-    const timezone = option(args, "--timezone");
-    const model = option(args, "--model");
+      );
+      const mention = explicitMention ?? (targetAgentId ? undefined : "self");
+      const timezone = option(args, "--timezone");
+      const model = option(args, "--model");
 
-    const input: Json = {
-      pr,
-      mention_actor_id: mention,
-      ...optionalField("for_duration", forDuration),
-      ...optionalField("by", by),
-      ...optionalField("max_attempts", maxAttempts),
-      ...optionalField("work_item_id", workItemId),
-      ...optionalField("task_id", taskId),
-      ...optionalField("head_sha", headSha),
-      ...optionalField("name", name),
-      ...optionalField("instruction", customBody),
-      ...optionalField("model_override", model),
-      ...optionalField("timezone", timezone),
-    };
-    return { input };
-  },
-  execute: async (input, context) =>
-    await teamHubData(
-      context.client.api.POST("/api/agent/v1/routines/watch-pr", {
-        body: {
-          ...input,
-          invocation_id: agentOperationInvocationId(context.operationId!),
-        } as never,
-        headers: operationHeaders(context.operationId),
-      }),
-    ),
-  render: (result) => renderBusinessResult("routine watch-pr", result),
-};
-
-const routineWatchPrStop: CommandDefinition = {
-  command: ["routine", "watch-pr", "stop"],
-  toolName: "stop_watch_pr_routine",
-  tier: "B",
-  description: "Stop an active composite watch-pr Routine for a GitHub PR.",
-  readOnly: false,
-  schema: true,
-  operationId: true,
-  defaultTarget: "room",
-  unavailableInTask:
-    "routine watch-pr stop is unavailable inside a Task context; ask the coordinator Room Meta instead.",
-  usage: [
-    "teamhub routine watch-pr stop <owner/repo#number|github-pr-url> [--mention-actor-id <id>]",
-  ],
-  arguments: [
-    "<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42).",
-  ],
-  options: {
-    "--mention-actor-id": optFlag(
-      "Optional Agent Actor ID filter; omit to stop any active watch for this PR in the room.",
-    ),
-  },
-  examples: [
-    "teamhub routine watch-pr stop oldwinter/linger#42",
-    "teamhub routine watch-pr stop https://github.com/oldwinter/linger/pull/42",
-  ],
-  inputSchema: {
-    type: "object",
-    properties: {
-      pr: { type: "string", minLength: 1, maxLength: 512 },
-      mention_actor_id: { type: "string", minLength: 1, maxLength: 64 },
-    },
-    required: ["pr"],
-    additionalProperties: false,
-  },
-  outputSchema: {
-    type: "object",
-    properties: {
-      stopped: { type: "boolean" },
-      pr_subject: { type: "string" },
-      routine_id: { type: "string" },
-      routine: { type: "object" },
-    },
-    required: ["stopped", "pr_subject"],
-    additionalProperties: false,
-  },
-  normalize: async (args) => {
-    assertPositionals(args, 1);
-    const pr = normalizePullRequestRef(args.positionals[0]!);
-    const mention = validateIdFlag(
-      option(args, "--mention-actor-id"),
-      "--mention-actor-id",
-    );
-    return {
-      input: {
+      const input: Json = {
         pr,
         ...optionalField("mention_actor_id", mention),
+        ...optionalField("target_agent_id", targetAgentId),
+        ...optionalField("for_duration", forDuration),
+        ...optionalField("by", by),
+        ...optionalField("max_attempts", maxAttempts),
+        ...optionalField("work_item_id", workItemId),
+        ...optionalField("task_id", taskId),
+        ...optionalField("head_sha", headSha),
+        ...optionalField("name", name),
+        ...optionalField("instruction", customBody),
+        ...optionalField("model_override", model),
+        ...optionalField("timezone", timezone),
+      };
+      return { input };
+    },
+    execute: async (input, context) =>
+      await teamHubData(
+        context.client.api.POST("/api/agent/v1/routines/watch-pr", {
+          body: {
+            ...input,
+            invocation_id: agentOperationInvocationId(context.operationId!),
+          } as never,
+          headers: operationHeaders(context.operationId),
+        }),
+      ),
+    render: (result) => renderBusinessResult(`${group} watch-pr`, result),
+  };
+}
+
+function buildWatchPrStopCommand(
+  group: "automation" | "routine",
+): CommandDefinition {
+  const isAlias = group === "routine";
+  return {
+    command: [group, "watch-pr", "stop"],
+    toolName: "stop_watch_pr_routine",
+    tier: "B",
+    compatibilityAlias: isAlias,
+    discoveryTags: isAlias
+      ? ["routine", "watch-pr", "stop"]
+      : ["automation", "watch-pr", "stop", "cancel", "github", "pr", "routine"],
+    discoveryAliases: isAlias
+      ? ["stop watching pr"]
+      : ["stop watch pr", "cancel pr watch"],
+    description: isAlias
+      ? "Compatibility alias for teamhub automation watch-pr stop. Stop an active composite watch-pr Automation."
+      : "Stop an active composite watch-pr Automation for a GitHub PR.",
+    readOnly: false,
+    schema: true,
+    operationId: true,
+    defaultTarget: "room",
+    unavailableInTask: `${group} watch-pr stop is unavailable inside a Task context; ask the coordinator Room Meta instead.`,
+    usage: [
+      `teamhub ${group} watch-pr stop <owner/repo#number|github-pr-url> [--target-agent-id <actor-id>] [--mention-actor-id <id>]`,
+    ],
+    arguments: [
+      "<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42).",
+    ],
+    options: {
+      "--target-agent-id": optFlag(
+        "Optional active General Agent Actor ID owned by your Sponsor; stops the PR watch in that Agent's Direct Room.",
+      ),
+      "--mention-actor-id": optFlag(
+        "Optional Agent Actor ID filter; omit to stop any active watch for this PR in the room.",
+      ),
+    },
+    examples: [
+      `teamhub ${group} watch-pr stop oldwinter/linger#42`,
+      `teamhub ${group} watch-pr stop https://github.com/oldwinter/linger/pull/42`,
+    ],
+    inputSchema: {
+      type: "object",
+      properties: {
+        pr: { type: "string", minLength: 1, maxLength: 512 },
+        target_agent_id: { type: "string", minLength: 1, maxLength: 64 },
+        mention_actor_id: { type: "string", minLength: 1, maxLength: 64 },
       },
-    };
-  },
-  execute: async (input, context) =>
-    await teamHubData(
-      context.client.api.POST("/api/agent/v1/routines/watch-pr/stop", {
-        body: {
-          ...input,
-          invocation_id: agentOperationInvocationId(context.operationId!),
-        } as never,
-        headers: operationHeaders(context.operationId),
-      }),
-    ),
-  render: (result) => {
-    const prSubject = String(result.pr_subject);
-    if (result.stopped === true) {
-      const routineId =
-        typeof result.routine_id === "string" ? ` (${result.routine_id})` : "";
-      return `Stopped watch-pr for ${prSubject}${routineId}`;
-    }
-    return `No active watch-pr found for ${prSubject}`;
-  },
-};
+      required: ["pr"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        stopped: { type: "boolean" },
+        pr_subject: { type: "string" },
+        routine_id: { type: "string" },
+        routine: { type: "object" },
+      },
+      required: ["stopped", "pr_subject"],
+      additionalProperties: false,
+    },
+    normalize: async (args) => {
+      assertPositionals(args, 1);
+      const pr = normalizePullRequestRef(args.positionals[0]!);
+      const targetAgentId = validateIdFlag(
+        option(args, "--target-agent-id"),
+        "--target-agent-id",
+      );
+      const mention = validateIdFlag(
+        option(args, "--mention-actor-id"),
+        "--mention-actor-id",
+      );
+      return {
+        input: {
+          pr,
+          ...optionalField("target_agent_id", targetAgentId),
+          ...optionalField("mention_actor_id", mention),
+        },
+      };
+    },
+    execute: async (input, context) =>
+      await teamHubData(
+        context.client.api.POST("/api/agent/v1/routines/watch-pr/stop", {
+          body: {
+            ...input,
+            invocation_id: agentOperationInvocationId(context.operationId!),
+          } as never,
+          headers: operationHeaders(context.operationId),
+        }),
+      ),
+    render: (result) => {
+      const prSubject = String(result.pr_subject);
+      if (result.stopped === true) {
+        const routineId =
+          typeof result.routine_id === "string"
+            ? ` (${result.routine_id})`
+            : "";
+        return `Stopped watch-pr for ${prSubject}${routineId}`;
+      }
+      return `No active watch-pr found for ${prSubject}`;
+    },
+  };
+}
+
+export const automationWatchPrCommandDefinitions: readonly CommandDefinition[] =
+  [buildWatchPrCommand("automation"), buildWatchPrStopCommand("automation")];
 
 export const routineWatchPrCommandDefinitions: readonly CommandDefinition[] = [
-  routineWatchPr,
-  routineWatchPrStop,
+  buildWatchPrCommand("routine"),
+  buildWatchPrStopCommand("routine"),
 ];

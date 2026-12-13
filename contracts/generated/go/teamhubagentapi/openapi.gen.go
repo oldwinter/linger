@@ -1535,30 +1535,114 @@ func (e AgentRoutineLastFireStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentRoutineAppListenerOptionApp.
+const (
+	AgentRoutineAppListenerOptionAppFeishuMail      AgentRoutineAppListenerOptionApp = "feishu_mail"
+	AgentRoutineAppListenerOptionAppGmail           AgentRoutineAppListenerOptionApp = "gmail"
+	AgentRoutineAppListenerOptionAppGoogleCalendar  AgentRoutineAppListenerOptionApp = "google_calendar"
+	AgentRoutineAppListenerOptionAppOutlook         AgentRoutineAppListenerOptionApp = "outlook"
+	AgentRoutineAppListenerOptionAppOutlookCalendar AgentRoutineAppListenerOptionApp = "outlook_calendar"
+	AgentRoutineAppListenerOptionAppSlack           AgentRoutineAppListenerOptionApp = "slack"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoutineAppListenerOptionApp enum.
+func (e AgentRoutineAppListenerOptionApp) Valid() bool {
+	switch e {
+	case AgentRoutineAppListenerOptionAppFeishuMail:
+		return true
+	case AgentRoutineAppListenerOptionAppGmail:
+		return true
+	case AgentRoutineAppListenerOptionAppGoogleCalendar:
+		return true
+	case AgentRoutineAppListenerOptionAppOutlook:
+		return true
+	case AgentRoutineAppListenerOptionAppOutlookCalendar:
+		return true
+	case AgentRoutineAppListenerOptionAppSlack:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRoutineCadenceOptionKind.
+const (
+	AgentRoutineCadenceOptionKindCron          AgentRoutineCadenceOptionKind = "cron"
+	AgentRoutineCadenceOptionKindDaily         AgentRoutineCadenceOptionKind = "daily"
+	AgentRoutineCadenceOptionKindEveryNMinutes AgentRoutineCadenceOptionKind = "every_n_minutes"
+	AgentRoutineCadenceOptionKindOnce          AgentRoutineCadenceOptionKind = "once"
+	AgentRoutineCadenceOptionKindOnceWait      AgentRoutineCadenceOptionKind = "once_wait"
+	AgentRoutineCadenceOptionKindWatchPr       AgentRoutineCadenceOptionKind = "watch_pr"
+	AgentRoutineCadenceOptionKindWeekly        AgentRoutineCadenceOptionKind = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoutineCadenceOptionKind enum.
+func (e AgentRoutineCadenceOptionKind) Valid() bool {
+	switch e {
+	case AgentRoutineCadenceOptionKindCron:
+		return true
+	case AgentRoutineCadenceOptionKindDaily:
+		return true
+	case AgentRoutineCadenceOptionKindEveryNMinutes:
+		return true
+	case AgentRoutineCadenceOptionKindOnce:
+		return true
+	case AgentRoutineCadenceOptionKindOnceWait:
+		return true
+	case AgentRoutineCadenceOptionKindWatchPr:
+		return true
+	case AgentRoutineCadenceOptionKindWeekly:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRoutineListenerApp.
 const (
-	FeishuMail      AgentRoutineListenerApp = "feishu_mail"
-	Gmail           AgentRoutineListenerApp = "gmail"
-	GoogleCalendar  AgentRoutineListenerApp = "google_calendar"
-	Outlook         AgentRoutineListenerApp = "outlook"
-	OutlookCalendar AgentRoutineListenerApp = "outlook_calendar"
-	Slack           AgentRoutineListenerApp = "slack"
+	AgentRoutineListenerAppFeishuMail      AgentRoutineListenerApp = "feishu_mail"
+	AgentRoutineListenerAppGmail           AgentRoutineListenerApp = "gmail"
+	AgentRoutineListenerAppGoogleCalendar  AgentRoutineListenerApp = "google_calendar"
+	AgentRoutineListenerAppOutlook         AgentRoutineListenerApp = "outlook"
+	AgentRoutineListenerAppOutlookCalendar AgentRoutineListenerApp = "outlook_calendar"
+	AgentRoutineListenerAppSlack           AgentRoutineListenerApp = "slack"
 )
 
 // Valid indicates whether the value is a known member of the AgentRoutineListenerApp enum.
 func (e AgentRoutineListenerApp) Valid() bool {
 	switch e {
-	case FeishuMail:
+	case AgentRoutineListenerAppFeishuMail:
 		return true
-	case Gmail:
+	case AgentRoutineListenerAppGmail:
 		return true
-	case GoogleCalendar:
+	case AgentRoutineListenerAppGoogleCalendar:
 		return true
-	case Outlook:
+	case AgentRoutineListenerAppOutlook:
 		return true
-	case OutlookCalendar:
+	case AgentRoutineListenerAppOutlookCalendar:
 		return true
-	case Slack:
+	case AgentRoutineListenerAppSlack:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRoutineOnceWaitSourceOptionSource.
+const (
+	AgentRoutineOnceWaitSourceOptionSourceGithub  AgentRoutineOnceWaitSourceOptionSource = "github"
+	AgentRoutineOnceWaitSourceOptionSourceLinear  AgentRoutineOnceWaitSourceOptionSource = "linear"
+	AgentRoutineOnceWaitSourceOptionSourceWebhook AgentRoutineOnceWaitSourceOptionSource = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoutineOnceWaitSourceOptionSource enum.
+func (e AgentRoutineOnceWaitSourceOptionSource) Valid() bool {
+	switch e {
+	case AgentRoutineOnceWaitSourceOptionSourceGithub:
+		return true
+	case AgentRoutineOnceWaitSourceOptionSourceLinear:
+		return true
+	case AgentRoutineOnceWaitSourceOptionSourceWebhook:
 		return true
 	default:
 		return false
@@ -1567,31 +1651,31 @@ func (e AgentRoutineListenerApp) Valid() bool {
 
 // Defines values for AgentRoutineScheduleKind.
 const (
-	Cron          AgentRoutineScheduleKind = "cron"
-	Daily         AgentRoutineScheduleKind = "daily"
-	EveryNHours   AgentRoutineScheduleKind = "every_n_hours"
-	EveryNMinutes AgentRoutineScheduleKind = "every_n_minutes"
-	Once          AgentRoutineScheduleKind = "once"
-	OnceWait      AgentRoutineScheduleKind = "once_wait"
-	Weekly        AgentRoutineScheduleKind = "weekly"
+	AgentRoutineScheduleKindCron          AgentRoutineScheduleKind = "cron"
+	AgentRoutineScheduleKindDaily         AgentRoutineScheduleKind = "daily"
+	AgentRoutineScheduleKindEveryNHours   AgentRoutineScheduleKind = "every_n_hours"
+	AgentRoutineScheduleKindEveryNMinutes AgentRoutineScheduleKind = "every_n_minutes"
+	AgentRoutineScheduleKindOnce          AgentRoutineScheduleKind = "once"
+	AgentRoutineScheduleKindOnceWait      AgentRoutineScheduleKind = "once_wait"
+	AgentRoutineScheduleKindWeekly        AgentRoutineScheduleKind = "weekly"
 )
 
 // Valid indicates whether the value is a known member of the AgentRoutineScheduleKind enum.
 func (e AgentRoutineScheduleKind) Valid() bool {
 	switch e {
-	case Cron:
+	case AgentRoutineScheduleKindCron:
 		return true
-	case Daily:
+	case AgentRoutineScheduleKindDaily:
 		return true
-	case EveryNHours:
+	case AgentRoutineScheduleKindEveryNHours:
 		return true
-	case EveryNMinutes:
+	case AgentRoutineScheduleKindEveryNMinutes:
 		return true
-	case Once:
+	case AgentRoutineScheduleKindOnce:
 		return true
-	case OnceWait:
+	case AgentRoutineScheduleKindOnceWait:
 		return true
-	case Weekly:
+	case AgentRoutineScheduleKindWeekly:
 		return true
 	default:
 		return false
@@ -1600,22 +1684,43 @@ func (e AgentRoutineScheduleKind) Valid() bool {
 
 // Defines values for AgentRoutineScheduleWaitEventSource.
 const (
-	Github     AgentRoutineScheduleWaitEventSource = "github"
-	Linear     AgentRoutineScheduleWaitEventSource = "linear"
-	QuotaReset AgentRoutineScheduleWaitEventSource = "quota_reset"
-	Webhook    AgentRoutineScheduleWaitEventSource = "webhook"
+	AgentRoutineScheduleWaitEventSourceGithub     AgentRoutineScheduleWaitEventSource = "github"
+	AgentRoutineScheduleWaitEventSourceLinear     AgentRoutineScheduleWaitEventSource = "linear"
+	AgentRoutineScheduleWaitEventSourceQuotaReset AgentRoutineScheduleWaitEventSource = "quota_reset"
+	AgentRoutineScheduleWaitEventSourceWebhook    AgentRoutineScheduleWaitEventSource = "webhook"
 )
 
 // Valid indicates whether the value is a known member of the AgentRoutineScheduleWaitEventSource enum.
 func (e AgentRoutineScheduleWaitEventSource) Valid() bool {
 	switch e {
-	case Github:
+	case AgentRoutineScheduleWaitEventSourceGithub:
 		return true
-	case Linear:
+	case AgentRoutineScheduleWaitEventSourceLinear:
 		return true
-	case QuotaReset:
+	case AgentRoutineScheduleWaitEventSourceQuotaReset:
 		return true
-	case Webhook:
+	case AgentRoutineScheduleWaitEventSourceWebhook:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRoutineTriggerDependencyStatus.
+const (
+	Available    AgentRoutineTriggerDependencyStatus = "available"
+	Unavailable  AgentRoutineTriggerDependencyStatus = "unavailable"
+	Unconfigured AgentRoutineTriggerDependencyStatus = "unconfigured"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoutineTriggerDependencyStatus enum.
+func (e AgentRoutineTriggerDependencyStatus) Valid() bool {
+	switch e {
+	case Available:
+		return true
+	case Unavailable:
+		return true
+	case Unconfigured:
 		return true
 	default:
 		return false
@@ -1919,6 +2024,24 @@ func (e AgentWatchPrStatePausedReason) Valid() bool {
 	case ReadyToMerge:
 		return true
 	case Stopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentWebhookCheckResponseMode.
+const (
+	Deliveries AgentWebhookCheckResponseMode = "deliveries"
+	Sample     AgentWebhookCheckResponseMode = "sample"
+)
+
+// Valid indicates whether the value is a known member of the AgentWebhookCheckResponseMode enum.
+func (e AgentWebhookCheckResponseMode) Valid() bool {
+	switch e {
+	case Deliveries:
+		return true
+	case Sample:
 		return true
 	default:
 		return false
@@ -5135,6 +5258,15 @@ type AgentGetAgentRequest struct {
 	ActorId Id `json:"actor_id"`
 }
 
+// AgentGetRoutineRequest defines model for AgentGetRoutineRequest.
+type AgentGetRoutineRequest struct {
+	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoutineId Id `json:"routine_id"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+}
+
 // AgentHerdrCoreAskRequest defines model for AgentHerdrCoreAskRequest.
 type AgentHerdrCoreAskRequest struct {
 	Address string `json:"address"`
@@ -6744,7 +6876,9 @@ type AgentRoomMembersResponse struct {
 
 // AgentRoutine A Routine has exactly one of schedule and listener. A listener Routine is an app listener; it can only be paused and enabled, and goes away when the Human revokes AnotherMe's access to the app.
 type AgentRoutine struct {
-	Enabled bool `json:"enabled"`
+	// CreatedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CreatedByActorId *Id  `json:"created_by_actor_id,omitempty"`
+	Enabled          bool `json:"enabled"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id          Id     `json:"id"`
@@ -6784,6 +6918,29 @@ type AgentRoutine struct {
 // AgentRoutineLastFireStatus defines model for AgentRoutine.LastFireStatus.
 type AgentRoutineLastFireStatus string
 
+// AgentRoutineAppListenerOption defines model for AgentRoutineAppListenerOption.
+type AgentRoutineAppListenerOption struct {
+	// ActiveListenerCount Count of currently enabled app listener Routines in this Room (paused listeners excluded).
+	ActiveListenerCount int                              `json:"active_listener_count"`
+	App                 AgentRoutineAppListenerOptionApp `json:"app"`
+	Connected           bool                             `json:"connected"`
+	ListenerEnabled     bool                             `json:"listener_enabled"`
+}
+
+// AgentRoutineAppListenerOptionApp defines model for AgentRoutineAppListenerOption.App.
+type AgentRoutineAppListenerOptionApp string
+
+// AgentRoutineCadenceOption defines model for AgentRoutineCadenceOption.
+type AgentRoutineCadenceOption struct {
+	CliFlags         []string                      `json:"cli_flags"`
+	Description      string                        `json:"description"`
+	Kind             AgentRoutineCadenceOptionKind `json:"kind"`
+	RequiresTimezone bool                          `json:"requires_timezone"`
+}
+
+// AgentRoutineCadenceOptionKind defines model for AgentRoutineCadenceOption.Kind.
+type AgentRoutineCadenceOptionKind string
+
 // AgentRoutineCommandRequest defines model for AgentRoutineCommandRequest.
 type AgentRoutineCommandRequest struct {
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
@@ -6813,6 +6970,26 @@ type AgentRoutineListener struct {
 
 // AgentRoutineListenerApp Connected app whose new events the Routine hands to proactive judgement.
 type AgentRoutineListenerApp string
+
+// AgentRoutineOnceWaitEventKindOption defines model for AgentRoutineOnceWaitEventKindOption.
+type AgentRoutineOnceWaitEventKindOption struct {
+	Description string `json:"description"`
+	Kind        string `json:"kind"`
+}
+
+// AgentRoutineOnceWaitSourceOption defines model for AgentRoutineOnceWaitSourceOption.
+type AgentRoutineOnceWaitSourceOption struct {
+	Description string `json:"description"`
+
+	// EventKinds Real parsed event kinds matched by plain once_wait (--wait-source / --wait-kind).
+	EventKinds       []AgentRoutineOnceWaitEventKindOption  `json:"event_kinds"`
+	KeyFormat        string                                 `json:"key_format"`
+	Source           AgentRoutineOnceWaitSourceOptionSource `json:"source"`
+	WatchPrSupported bool                                   `json:"watch_pr_supported"`
+}
+
+// AgentRoutineOnceWaitSourceOptionSource defines model for AgentRoutineOnceWaitSourceOption.Source.
+type AgentRoutineOnceWaitSourceOptionSource string
 
 // AgentRoutineResponse defines model for AgentRoutineResponse.
 type AgentRoutineResponse struct {
@@ -6847,7 +7024,7 @@ type AgentRoutineSchedule struct {
 	// WaitEventKinds Optional list of event kinds that satisfy a once_wait Routine.
 	WaitEventKinds *[]string `json:"wait_event_kinds,omitempty"`
 
-	// WaitEventSource Event source family watched by a once_wait Routine.
+	// WaitEventSource Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
 	WaitEventSource *AgentRoutineScheduleWaitEventSource `json:"wait_event_source,omitempty"`
 
 	// Weekdays Selected local weekdays. Required for weekly. Responses use Monday through Sunday order.
@@ -6857,8 +7034,67 @@ type AgentRoutineSchedule struct {
 // AgentRoutineScheduleKind defines model for AgentRoutineSchedule.Kind.
 type AgentRoutineScheduleKind string
 
-// AgentRoutineScheduleWaitEventSource Event source family watched by a once_wait Routine.
+// AgentRoutineScheduleWaitEventSource Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
 type AgentRoutineScheduleWaitEventSource string
+
+// AgentRoutineTriggerAvailability defines model for AgentRoutineTriggerAvailability.
+type AgentRoutineTriggerAvailability struct {
+	ConnectedApps AgentRoutineTriggerDependencyStatus `json:"connected_apps"`
+	RoomRoutines  AgentRoutineTriggerDependencyStatus `json:"room_routines"`
+	Warnings      *[]string                           `json:"warnings,omitempty"`
+	Webhooks      AgentRoutineTriggerDependencyStatus `json:"webhooks"`
+}
+
+// AgentRoutineTriggerDependencyStatus defines model for AgentRoutineTriggerDependencyStatus.
+type AgentRoutineTriggerDependencyStatus string
+
+// AgentRoutineTriggerLimits defines model for AgentRoutineTriggerLimits.
+type AgentRoutineTriggerLimits struct {
+	IntervalStepMinutes       int `json:"interval_step_minutes"`
+	MaxIntervalMinutes        int `json:"max_interval_minutes"`
+	MaxRoutinesPerRoom        int `json:"max_routines_per_room"`
+	MinIntervalMinutes        int `json:"min_interval_minutes"`
+	OnceWaitDefaultTtlSeconds int `json:"once_wait_default_ttl_seconds"`
+	WatchPrDefaultMaxAttempts int `json:"watch_pr_default_max_attempts"`
+	WatchPrDefaultTtlSeconds  int `json:"watch_pr_default_ttl_seconds"`
+	WatchPrMaxAttempts        int `json:"watch_pr_max_attempts"`
+	WatchPrMaxTtlSeconds      int `json:"watch_pr_max_ttl_seconds"`
+}
+
+// AgentRoutineTriggerOptionsResponse defines model for AgentRoutineTriggerOptionsResponse.
+type AgentRoutineTriggerOptionsResponse struct {
+	AppListeners []AgentRoutineAppListenerOption `json:"app_listeners"`
+	Availability AgentRoutineTriggerAvailability `json:"availability"`
+	Cadences     []AgentRoutineCadenceOption     `json:"cadences"`
+	Limits       AgentRoutineTriggerLimits       `json:"limits"`
+
+	// OnceWaitSources Plain once_wait event sources and their real parsed event kinds for automation create --wait-source / --wait-kind.
+	OnceWaitSources []AgentRoutineOnceWaitSourceOption `json:"once_wait_sources"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// WatchPrEventKinds Normalized GitHub PR/CI lifecycle event kinds used exclusively by the composite automation watch-pr state machine (not matched by plain once_wait).
+	WatchPrEventKinds []AgentRoutineOnceWaitEventKindOption `json:"watch_pr_event_kinds"`
+	Webhooks          AgentRoutineWebhookOptions            `json:"webhooks"`
+}
+
+// AgentRoutineWebhookOptions defines model for AgentRoutineWebhookOptions.
+type AgentRoutineWebhookOptions struct {
+	Endpoints         []AgentRoutineWebhookSummary `json:"endpoints"`
+	SupportedAdapters []WebhookAdapter             `json:"supported_adapters"`
+}
+
+// AgentRoutineWebhookSummary defines model for AgentRoutineWebhookSummary.
+type AgentRoutineWebhookSummary struct {
+	// Adapter Signature verification and payload adapter for an inbound webhook endpoint.
+	Adapter WebhookAdapter `json:"adapter"`
+	Enabled bool           `json:"enabled"`
+
+	// Id Stable inbound webhook endpoint identifier.
+	Id   WebhookId `json:"id"`
+	Name string    `json:"name"`
+}
 
 // AgentRoutineWeekday defines model for AgentRoutineWeekday.
 type AgentRoutineWeekday string
@@ -7032,6 +7268,9 @@ type AgentStopWatchPrRoutineRequest struct {
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MentionActorId *Id    `json:"mention_actor_id,omitempty"`
 	Pr             string `json:"pr"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
 }
 
 // AgentStopWatchPrRoutineResponse defines model for AgentStopWatchPrRoutineResponse.
@@ -7404,6 +7643,9 @@ type AgentWatchPrRoutineRequest struct {
 	// Pr GitHub PR reference (owner/repo#n or full github.com pull request URL).
 	Pr string `json:"pr"`
 
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+
 	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TaskId   *Id     `json:"task_id,omitempty"`
 	Timezone *string `json:"timezone,omitempty"`
@@ -7430,6 +7672,69 @@ type AgentWatchPrState struct {
 
 // AgentWatchPrStatePausedReason defines model for AgentWatchPrState.PausedReason.
 type AgentWatchPrStatePausedReason string
+
+// AgentWebhookCheckItem defines model for AgentWebhookCheckItem.
+type AgentWebhookCheckItem struct {
+	// DeliveryId Stable inbound webhook delivery log identifier.
+	DeliveryId  *WebhookDeliveryId             `json:"delivery_id,omitempty"`
+	FailedRules []AgentWebhookCheckRuleFailure `json:"failed_rules"`
+
+	// Indeterminate True when filter match could not be accurately computed (e.g. rejected before payload parsing or stored summary omitted where paths due to pick/truncation).
+	Indeterminate  bool                   `json:"indeterminate"`
+	Matched        bool                   `json:"matched"`
+	Note           *string                `json:"note,omitempty"`
+	OriginalStatus *WebhookDeliveryStatus `json:"original_status,omitempty"`
+	PickedPreview  map[string]interface{} `json:"picked_preview"`
+
+	// ReceivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ReceivedAt *Timestamp `json:"received_at,omitempty"`
+	SubjectKey *string    `json:"subject_key,omitempty"`
+}
+
+// AgentWebhookCheckRequest defines model for AgentWebhookCheckRequest.
+type AgentWebhookCheckRequest struct {
+	Filters *WebhookFilters `json:"filters,omitempty"`
+
+	// Limit Number of recent retained deliveries to dry-run (default 20). Ignored when payload is provided.
+	Limit *int `json:"limit,omitempty"`
+
+	// Payload Optional single sample JSON object (at most 65536 bytes / 64 KiB) to dry-run instead of replaying recent deliveries.
+	Payload *map[string]interface{} `json:"payload,omitempty"`
+
+	// WebhookId Stable inbound webhook endpoint identifier.
+	WebhookId WebhookId `json:"webhook_id"`
+}
+
+// AgentWebhookCheckResponse defines model for AgentWebhookCheckResponse.
+type AgentWebhookCheckResponse struct {
+	// Adapter Signature verification and payload adapter for an inbound webhook endpoint.
+	Adapter WebhookAdapter `json:"adapter"`
+	Enabled bool           `json:"enabled"`
+
+	// IndeterminateCount Number of replayed items whose match status could not be accurately determined; excluded from matched_count and unmatched_count.
+	IndeterminateCount int                           `json:"indeterminate_count"`
+	Items              []AgentWebhookCheckItem       `json:"items"`
+	MatchedCount       int                           `json:"matched_count"`
+	Mode               AgentWebhookCheckResponseMode `json:"mode"`
+	TotalCount         int                           `json:"total_count"`
+	UnmatchedCount     int                           `json:"unmatched_count"`
+
+	// WebhookId Stable inbound webhook endpoint identifier.
+	WebhookId   WebhookId `json:"webhook_id"`
+	WebhookName string    `json:"webhook_name"`
+}
+
+// AgentWebhookCheckResponseMode defines model for AgentWebhookCheckResponse.Mode.
+type AgentWebhookCheckResponseMode string
+
+// AgentWebhookCheckRuleFailure defines model for AgentWebhookCheckRuleFailure.
+type AgentWebhookCheckRuleFailure struct {
+	// Op Comparison operator evaluated on a dot-separated JSON payload path.
+	Op        WebhookWhereOp `json:"op"`
+	Path      string         `json:"path"`
+	Reason    string         `json:"reason"`
+	RuleIndex int            `json:"rule_index"`
+}
 
 // AgentWebhookDeleteResponse defines model for AgentWebhookDeleteResponse.
 type AgentWebhookDeleteResponse struct {
@@ -10147,6 +10452,9 @@ type DeleteAgentRoutineJSONRequestBody = AgentRoutineIdRequest
 // EnableAgentRoutineJSONRequestBody defines body for EnableAgentRoutine for application/json ContentType.
 type EnableAgentRoutineJSONRequestBody = AgentRoutineIdRequest
 
+// GetAgentRoutineJSONRequestBody defines body for GetAgentRoutine for application/json ContentType.
+type GetAgentRoutineJSONRequestBody = AgentGetRoutineRequest
+
 // PauseAgentRoutineJSONRequestBody defines body for PauseAgentRoutine for application/json ContentType.
 type PauseAgentRoutineJSONRequestBody = AgentRoutineIdRequest
 
@@ -10215,6 +10523,9 @@ type SearchAgentWebJSONRequestBody = WebSearchRequest
 
 // CreateAgentWebhookJSONRequestBody defines body for CreateAgentWebhook for application/json ContentType.
 type CreateAgentWebhookJSONRequestBody = WebhookCreateRequest
+
+// CheckAgentWebhookJSONRequestBody defines body for CheckAgentWebhook for application/json ContentType.
+type CheckAgentWebhookJSONRequestBody = AgentWebhookCheckRequest
 
 // DeleteAgentWebhookJSONRequestBody defines body for DeleteAgentWebhook for application/json ContentType.
 type DeleteAgentWebhookJSONRequestBody = AgentWebhookIdRequest
