@@ -147,6 +147,13 @@ export const helpersMessages = defineMessages("helpers", {
     "Nothing is checked by default. Only items you tick are copied to the helper you choose.",
   completeGoalTargetLabel: "Save selected items to",
   completeGoalTargetPlaceholder: "Choose a helper…",
+  selectedTargetConfirmation: "Will save to: {target}",
+  ambiguousTargetBlocked:
+    "Multiple helpers share this exact name and description. Open one to inspect or rename it before saving so nothing goes to the wrong helper.",
+  ambiguousReuseWarning:
+    "Multiple helpers share this exact name and description. Open one to inspect or rename it before reusing.",
+  ambiguousReuseHint: "Open to inspect or rename (your draft stays here)",
+  ambiguousInspectAction: "Inspect helper {index}",
   completeGoalNoTargets:
     "No other active helper is available to receive saved experience.",
   completeGoalStayActiveNote:

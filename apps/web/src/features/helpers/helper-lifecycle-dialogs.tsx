@@ -31,13 +31,18 @@ import {
 import {
   buildInitialHandoffSelection,
   computeArchiveImpact,
+  describeDistinctHelperOptions,
   filterAuthorizedHandoffTargets,
-  formatDistinctHelperOption,
   type HandoffCandidate,
   type HelperProfileSummary,
   type HelperPurpose,
 } from "./helper-model";
 import { HELPER_PURPOSE_META } from "./helper-purpose-badge";
+import {
+  HelperDistinctSelectOption,
+  HelperDistinctTriggerLabel,
+  HelperTargetClarification,
+} from "./helper-target-clarification";
 import { HELPER_INPUT_CLASS, HELPER_TEXTAREA_CLASS } from "./helper-ui-styles";
 import { helpersMessages as m } from "./helpers.messages";
 
@@ -194,6 +199,13 @@ export function HelperCompleteGoalDialog({
     () => filterAuthorizedHandoffTargets(helpers, sourceHelperActorId),
     [helpers, sourceHelperActorId],
   );
+  const targetOptions = useMemo(
+    () =>
+      describeDistinctHelperOptions(authorizedTargets, (purpose) =>
+        t(HELPER_PURPOSE_META[purpose].label),
+      ),
+    [authorizedTargets, t],
+  );
   // Recipient MUST be explicitly chosen once any handoff item is checked.
   const [targetActorId, setTargetActorId] = useState("");
 
@@ -201,9 +213,13 @@ export function HelperCompleteGoalDialog({
     () => selection.filter((entry) => entry.selected),
     [selection],
   );
-  const selectedTarget = authorizedTargets.find(
-    (item) => item.actorId === targetActorId,
+  const selectedTargetOption = targetOptions.find(
+    (item) => item.helper.actorId === targetActorId,
   );
+  const selectedTarget =
+    selectedTargetOption && !selectedTargetOption.ambiguous
+      ? selectedTargetOption.helper
+      : undefined;
 
   const completeMutation = useMutation({
     mutationFn: () =>
@@ -227,9 +243,9 @@ export function HelperCompleteGoalDialog({
     onSuccess: () => {
       showToast({
         message:
-          selectedEntries.length > 0 && selectedTarget
+          selectedEntries.length > 0 && selectedTarget && selectedTargetOption
             ? t(m.completeGoalSuccessWithHandoff, {
-                target: selectedTarget.name,
+                target: selectedTargetOption.label,
               })
             : t(m.completeGoalSuccess),
         tone: "success",
@@ -346,20 +362,32 @@ export function HelperCompleteGoalDialog({
                   </span>
                   <Select
                     aria-label={t(m.completeGoalTargetLabel)}
+                    className="w-full"
                     onValueChange={setTargetActorId}
                     placeholder={t(m.completeGoalTargetPlaceholder)}
+                    popupClassName="runtime-model-select-popup"
                     value={targetActorId}
                   >
-                    {authorizedTargets.map((target) => (
-                      <SelectItem key={target.actorId} value={target.actorId}>
-                        {formatDistinctHelperOption(
-                          target,
-                          authorizedTargets,
-                          (purpose) => t(HELPER_PURPOSE_META[purpose].label),
-                        )}
+                    {targetOptions.map((option) => (
+                      <SelectItem
+                        key={option.helper.actorId}
+                        triggerLabel={
+                          <HelperDistinctTriggerLabel option={option} />
+                        }
+                        value={option.helper.actorId}
+                      >
+                        <HelperDistinctSelectOption option={option} />
                       </SelectItem>
                     ))}
                   </Select>
+                  <HelperTargetClarification
+                    onAfterInspect={onClose}
+                    options={targetOptions}
+                    selectedOption={selectedTargetOption}
+                    summaryTestId="handoff-selected-target-summary"
+                    tenantId={tenantId}
+                    warningTestId="handoff-ambiguous-target-warning"
+                  />
                 </div>
               ) : (
                 <p className="text-xs text-app-muted" role="status">

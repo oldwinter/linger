@@ -461,4 +461,158 @@ describe("HelperCreateEditDialog", () => {
       "Private note that stays unchecked",
     );
   });
+
+  it("distinguishes long shared-prefix same-name reuse suggestions and warns without staging drafts when two reuse suggestions are indistinguishable", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const longPrefix =
+      "\u8d1f\u8d23\u8bb0\u5f55\u5bb6\u5ead\u65e5\u5e38\u7528\u54c1\u548c\u5927\u4ef6\u91c7\u8d2d\u6e05\u5355\uff0c\u4ee5\u53ca\u6240\u6709\u5bb6\u5ead\u6210\u5458\u751f\u6d3b\u6d88\u8d39\u8bb0\u5f55\uff0c\u8d1f\u8d23\u533a\u57df\u4e3a";
+
+    const { unmount } = render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/rooms"
+                element={
+                  <HelperCreateEditDialog
+                    existingHelpers={[
+                      {
+                        actorId: "actor_home_1111",
+                        roomId: "room-kitchen",
+                        name: "\u5bb6\u5ead\u52a9\u624b",
+                        description: `${longPrefix}\u53a8\u623f`,
+                        purpose: "reference",
+                        archived: false,
+                        isAnotherMe: false,
+                        canEdit: true,
+                        canArchive: true,
+                        canWriteMaterials: true,
+                        configurationRevision: 1,
+                      },
+                      {
+                        actorId: "actor_home_2222",
+                        roomId: "room-living",
+                        name: "\u5bb6\u5ead\u52a9\u624b",
+                        description: `${longPrefix}\u5ba2\u5385`,
+                        purpose: "reference",
+                        archived: false,
+                        isAnotherMe: false,
+                        canEdit: true,
+                        canArchive: true,
+                        canWriteMaterials: true,
+                        configurationRevision: 1,
+                      },
+                    ]}
+                    mode="create"
+                    onClose={vi.fn()}
+                    tenantId="t-1"
+                  />
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(
+      screen.getByLabelText("What would you like this helper to do?"),
+      {
+        target: {
+          value: "\u5e2e\u6211\u6574\u7406\u5bb6\u5ead\u52a9\u624b\u6e05\u5355",
+        },
+      },
+    );
+
+    const suggestions = await screen.findByTestId(
+      "similar-helpers-suggestions",
+    );
+    expect(suggestions.textContent).toContain("\u53a8\u623f");
+    expect(suggestions.textContent).toContain("\u5ba2\u5385");
+    expect(suggestions.textContent).not.toContain("1111");
+    expect(suggestions.textContent).not.toContain("2222");
+    unmount();
+
+    // Truly identical reuse suggestions: show warning, hide internal ID, do not stage draft silently
+    window.localStorage.clear();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/rooms"
+                element={
+                  <HelperCreateEditDialog
+                    accountId="acc-1"
+                    existingHelpers={[
+                      {
+                        actorId: "actor_same_5511",
+                        roomId: "room-same-1",
+                        name: "\u5bb6\u5ead\u52a9\u624b",
+                        description: `${longPrefix}\u53a8\u623f`,
+                        purpose: "reference",
+                        archived: false,
+                        isAnotherMe: false,
+                        canEdit: true,
+                        canArchive: true,
+                        canWriteMaterials: true,
+                        configurationRevision: 1,
+                      },
+                      {
+                        actorId: "actor_same_5522",
+                        roomId: "room-same-2",
+                        name: "\u5bb6\u5ead\u52a9\u624b",
+                        description: `${longPrefix}\u53a8\u623f`,
+                        purpose: "reference",
+                        archived: false,
+                        isAnotherMe: false,
+                        canEdit: true,
+                        canArchive: true,
+                        canWriteMaterials: true,
+                        configurationRevision: 1,
+                      },
+                    ]}
+                    mode="create"
+                    onClose={vi.fn()}
+                    tenantId="t-1"
+                  />
+                }
+              />
+              <Route
+                path="/t/:tenantId/rooms/:roomId/chat"
+                element={<LocationEcho />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(
+      screen.getByLabelText("What would you like this helper to do?"),
+      {
+        target: {
+          value: "\u5e2e\u6211\u6574\u7406\u5bb6\u5ead\u52a9\u624b\u6e05\u5355",
+        },
+      },
+    );
+
+    const ambigSuggestions = await screen.findByTestId(
+      "similar-helpers-suggestions",
+    );
+    expect(ambigSuggestions.textContent).not.toContain("5511");
+    expect(ambigSuggestions.textContent).not.toContain("5522");
+    expect(screen.getByTestId("reuse-ambiguous-helper-warning")).toBeVisible();
+
+    const buttons = ambigSuggestions.querySelectorAll("button");
+    expect(buttons.length).toBe(2);
+    fireEvent.click(buttons[0]!);
+    expect(
+      window.localStorage.getItem(
+        "linger.room-composer-draft:acc-1:t-1:room-same-1",
+      ),
+    ).toBeNull();
+  });
 });

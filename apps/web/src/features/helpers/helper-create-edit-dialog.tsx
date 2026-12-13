@@ -47,10 +47,11 @@ import {
 import {
   buildReuseExperienceDraft,
   computePurposeChangeImpact,
+  describeDistinctHelperOptions,
   findSimilarHelpers,
-  formatDistinctHelperOption,
   HELPER_PURPOSES,
   recommendHelperPurpose,
+  type DistinctHelperOption,
   type HelperProfileSummary,
   type HelperPurpose,
 } from "./helper-model";
@@ -272,12 +273,24 @@ export function HelperCreateEditDialog({
     existingHelpers,
   ]);
 
+  const existingHelperOptionById = useMemo(
+    () =>
+      new Map(
+        describeDistinctHelperOptions(resolvedExistingHelpers, (p) =>
+          t(HELPER_PURPOSE_META[p].label),
+        ).map((item) => [item.helper.actorId, item]),
+      ),
+    [resolvedExistingHelpers, t],
+  );
   const similarHelpers = useMemo(
     () =>
       mode === "create"
         ? findSimilarHelpers(intent, resolvedExistingHelpers, 2)
         : [],
     [intent, mode, resolvedExistingHelpers],
+  );
+  const hasAmbiguousSimilarHelper = similarHelpers.some(
+    ({ helper }) => existingHelperOptionById.get(helper.actorId)?.ambiguous,
   );
 
   const leavingOngoing = Boolean(
@@ -410,10 +423,13 @@ export function HelperCreateEditDialog({
     }
   }
 
-  function handleUseExistingHelper(helper: HelperProfileSummary) {
+  function handleUseExistingHelper(
+    helper: HelperProfileSummary,
+    option?: DistinctHelperOption,
+  ) {
     if (!helper.roomId) return;
     const trimmed = intent.trim();
-    if (trimmed && accountId) {
+    if (trimmed && accountId && !option?.ambiguous) {
       writeRoomComposerDraft(
         { accountId, roomId: helper.roomId, tenantId },
         {
@@ -426,12 +442,16 @@ export function HelperCreateEditDialog({
       );
     }
     onClose();
-    showToast({
-      message: t(m.reusedHelperToast, { name: helper.name }),
-      tone: "neutral",
-    });
+    if (!option?.ambiguous) {
+      showToast({
+        message: t(m.reusedHelperToast, {
+          name: option?.label ?? helper.name,
+        }),
+        tone: "neutral",
+      });
+    }
     void navigate(roomChatPath(tenantId, helper.roomId), {
-      state: { focusComposer: true },
+      state: { focusComposer: !option?.ambiguous },
     });
   }
 
@@ -830,35 +850,50 @@ export function HelperCreateEditDialog({
             className="space-y-1.5"
             data-testid="similar-helpers-suggestions"
           >
-            {similarHelpers.map(({ helper }) => (
-              <button
-                className="flex w-full items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                key={helper.actorId}
-                onClick={() => handleUseExistingHelper(helper)}
-                type="button"
+            {hasAmbiguousSimilarHelper ? (
+              <div
+                className="flex items-start gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs leading-5 text-(--app-status-warning-text)"
+                data-testid="reuse-ambiguous-helper-warning"
+                role="alert"
               >
-                <HelperPurposeIconTile purpose={helper.purpose} size="sm" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-xs font-medium text-foreground">
-                    {t(m.similarHelperHeading, {
-                      name: formatDistinctHelperOption(
-                        helper,
-                        resolvedExistingHelpers,
-                        (p) => t(HELPER_PURPOSE_META[p].label),
-                      ),
-                    })}
-                  </span>
-                  <span className="block truncate text-2xs text-app-muted">
-                    {t(m.similarHelperHint)}
-                  </span>
-                </span>
                 <Icon
-                  className="shrink-0 text-app-muted"
-                  icon={ArrowRight01Icon}
+                  className="mt-0.5 shrink-0"
+                  icon={AlertCircleIcon}
                   size={14}
                 />
-              </button>
-            ))}
+                <span>{t(m.ambiguousReuseWarning)}</span>
+              </div>
+            ) : null}
+            {similarHelpers.map(({ helper }) => {
+              const option = existingHelperOptionById.get(helper.actorId);
+              return (
+                <button
+                  className="flex w-full items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 text-left transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  key={helper.actorId}
+                  onClick={() => handleUseExistingHelper(helper, option)}
+                  type="button"
+                >
+                  <HelperPurposeIconTile purpose={helper.purpose} size="sm" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block break-words text-xs font-medium text-foreground">
+                      {t(m.similarHelperHeading, {
+                        name: option?.label ?? helper.name,
+                      })}
+                    </span>
+                    <span className="block break-words text-2xs text-app-muted">
+                      {option?.ambiguous
+                        ? t(m.ambiguousReuseHint)
+                        : t(m.similarHelperHint)}
+                    </span>
+                  </span>
+                  <Icon
+                    className="shrink-0 text-app-muted"
+                    icon={ArrowRight01Icon}
+                    size={14}
+                  />
+                </button>
+              );
+            })}
           </div>
         ) : null}
 

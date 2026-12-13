@@ -39,8 +39,9 @@ import {
   saveSnippetToHelperMaterials,
 } from "./helper-contract";
 import {
+  describeDistinctHelperOptions,
   filterAuthorizedHandoffTargets,
-  formatDistinctHelperOption,
+  hasSameNamePeer,
   HELPER_PURPOSES,
   recommendHelperPurpose,
   type HelperProfileSummary,
@@ -51,6 +52,11 @@ import {
   HelperPurposeBadge,
   HelperPurposeIconTile,
 } from "./helper-purpose-badge";
+import {
+  HelperDistinctSelectOption,
+  HelperDistinctTriggerLabel,
+  HelperTargetClarification,
+} from "./helper-target-clarification";
 export {
   HelperMessageSelectionControl,
   type HelperSnippetDraft,
@@ -141,18 +147,35 @@ export function HelperSaveSnippetDialog({
   );
   const [topic, setTopic] = useState(() => draft.initialTopic ?? "");
   const [content, setContent] = useState(() => draft.content);
+  const writableOptions = useMemo(
+    () =>
+      describeDistinctHelperOptions(writableHelpers, (p) =>
+        t(HELPER_PURPOSE_META[p].label),
+      ),
+    [t, writableHelpers],
+  );
+  const writableOptionById = useMemo(
+    () => new Map(writableOptions.map((item) => [item.helper.actorId, item])),
+    [writableOptions],
+  );
+
   const [targetActorId, setTargetActorId] = useState(() => {
-    if (
-      defaultTargetActorId &&
-      writableHelpers.some((item) => item.actorId === defaultTargetActorId)
-    ) {
-      return defaultTargetActorId;
+    if (defaultTargetActorId) {
+      const explicit = writableHelpers.find(
+        (item) => item.actorId === defaultTargetActorId,
+      );
+      if (explicit && !hasSameNamePeer(explicit, writableHelpers)) {
+        return explicit.actorId;
+      }
+      return "";
     }
-    return (
-      writableHelpers.find((item) => item.purpose === "reference")?.actorId ??
-      writableHelpers[0]?.actorId ??
-      ""
-    );
+    const candidate =
+      writableHelpers.find((item) => item.purpose === "reference") ??
+      writableHelpers[0];
+    if (!candidate || hasSameNamePeer(candidate, writableHelpers)) {
+      return "";
+    }
+    return candidate.actorId;
   });
 
   // Mode B ("create"): planHelperIntake + editable purpose/name + preview confirm
@@ -222,9 +245,11 @@ export function HelperSaveSnippetDialog({
     tenantId,
   });
 
-  const targetHelper = writableHelpers.find(
-    (item) => item.actorId === targetActorId,
-  );
+  const selectedTargetOption = writableOptionById.get(targetActorId);
+  const targetHelper =
+    selectedTargetOption && !selectedTargetOption.ambiguous
+      ? selectedTargetOption.helper
+      : undefined;
 
   const saveMutation = useMutation({
     mutationFn: () => {
@@ -242,9 +267,11 @@ export function HelperSaveSnippetDialog({
       });
     },
     onSuccess: () => {
-      if (targetHelper) {
+      if (targetHelper && selectedTargetOption) {
         showToast({
-          message: t(m.saveSnippetSuccess, { target: targetHelper.name }),
+          message: t(m.saveSnippetSuccess, {
+            target: selectedTargetOption.label,
+          }),
           tone: "success",
         });
       }
@@ -510,36 +537,42 @@ export function HelperSaveSnippetDialog({
                   className="space-y-1.5"
                   data-testid="snippet-similar-helpers"
                 >
-                  {similarHelpers.map((helper) => (
-                    <button
-                      className="flex w-full items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2 text-left transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      key={helper.actorId}
-                      onClick={() => {
-                        setTargetActorId(helper.actorId);
-                        setDestination("existing");
-                      }}
-                      type="button"
-                    >
-                      <HelperPurposeIconTile
-                        purpose={helper.purpose}
-                        size="sm"
-                      />
-                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                        {t(m.saveSnippetSwitchToExisting, {
-                          name: formatDistinctHelperOption(
-                            helper,
-                            writableHelpers,
-                            (p) => t(HELPER_PURPOSE_META[p].label),
-                          ),
-                        })}
-                      </span>
-                      <Icon
-                        className="shrink-0 text-app-muted"
-                        icon={ArrowRight01Icon}
-                        size={14}
-                      />
-                    </button>
-                  ))}
+                  {similarHelpers.map((helper) => {
+                    const option = writableOptionById.get(helper.actorId);
+                    return (
+                      <button
+                        className="flex w-full items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2 text-left transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        key={helper.actorId}
+                        onClick={() => {
+                          setTargetActorId(helper.actorId);
+                          setDestination("existing");
+                        }}
+                        type="button"
+                      >
+                        <HelperPurposeIconTile
+                          purpose={helper.purpose}
+                          size="sm"
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block break-words text-xs font-medium text-foreground">
+                            {t(m.saveSnippetSwitchToExisting, {
+                              name: option?.label ?? helper.name,
+                            })}
+                          </span>
+                          {option?.ambiguous ? (
+                            <span className="block break-words text-2xs text-(--app-status-warning-text)">
+                              {t(m.ambiguousReuseHint)}
+                            </span>
+                          ) : null}
+                        </span>
+                        <Icon
+                          className="shrink-0 text-app-muted"
+                          icon={ArrowRight01Icon}
+                          size={14}
+                        />
+                      </button>
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -630,17 +663,32 @@ export function HelperSaveSnippetDialog({
               </span>
               <Select
                 aria-label={t(m.saveSnippetTargetLabel)}
+                className="w-full"
                 onValueChange={setTargetActorId}
+                placeholder={t(m.completeGoalTargetPlaceholder)}
+                popupClassName="runtime-model-select-popup"
                 value={targetActorId}
               >
-                {writableHelpers.map((helper) => (
-                  <SelectItem key={helper.actorId} value={helper.actorId}>
-                    {formatDistinctHelperOption(helper, writableHelpers, (p) =>
-                      t(HELPER_PURPOSE_META[p].label),
-                    )}
+                {writableOptions.map((option) => (
+                  <SelectItem
+                    key={option.helper.actorId}
+                    triggerLabel={
+                      <HelperDistinctTriggerLabel option={option} />
+                    }
+                    value={option.helper.actorId}
+                  >
+                    <HelperDistinctSelectOption option={option} />
                   </SelectItem>
                 ))}
               </Select>
+              <HelperTargetClarification
+                onAfterInspect={onClose}
+                options={writableOptions}
+                selectedOption={selectedTargetOption}
+                summaryTestId="snippet-selected-target-summary"
+                tenantId={tenantId}
+                warningTestId="snippet-ambiguous-target-warning"
+              />
             </div>
           ) : (
             <p className="text-xs text-app-muted" role="status">

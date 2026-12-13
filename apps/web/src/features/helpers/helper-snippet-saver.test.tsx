@@ -393,4 +393,130 @@ describe("HelperSaveSnippetDialog", () => {
       );
     });
   });
+
+  it("never pre-selects a same-name recipient, distinguishes long shared prefixes, and blocks saving into truly indistinguishable helpers", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const longPrefix =
+      "\u8d1f\u8d23\u8bb0\u5f55\u5bb6\u5ead\u65e5\u5e38\u7528\u54c1\u548c\u5927\u4ef6\u91c7\u8d2d\u6e05\u5355\uff0c\u4ee5\u53ca\u6240\u6709\u5bb6\u5ead\u6210\u5458\u751f\u6d3b\u6d88\u8d39\u8bb0\u5f55\uff0c\u8d1f\u8d23\u533a\u57df\u4e3a";
+    const writes: string[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/knowledge-sources",
+      ({ params }) => {
+        writes.push(params.agentId ?? "");
+        return {
+          agent_actor_id: params.agentId ?? "",
+          content: "ok",
+          created_at: "2026-12-01T00:00:00Z",
+          id: "ks-1",
+          source_kind: "note",
+          title: "ok",
+          updated_at: "2026-12-01T00:00:00Z",
+        };
+      },
+    );
+
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperSaveSnippetDialog
+            draft={{
+              content:
+                "\u5ba2\u5385\u626b\u5730\u673a\u5668\u4eba\u6ee4\u7f51\u6bcf\u4e24\u5468\u66f4\u6362\u4e00\u6b21",
+              initialTopic: "\u6ee4\u7f51\u66f4\u6362\u5468\u671f",
+              sourceLabel: "\u5bb6\u5ead\u7fa4",
+            }}
+            helpers={[
+              makeHelper({
+                actorId: "actor_home_1111",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u53a8\u623f`,
+              }),
+              makeHelper({
+                actorId: "actor_home_2222",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u5ba2\u5385`,
+              }),
+            ]}
+            onClose={onClose}
+            tenantId="t-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Must NOT auto-select a same-name helper
+    const saveBtn = screen.getByRole("button", { name: "Save material" });
+    expect(saveBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("combobox", { name: "Save to helper" }));
+    const options = await screen.findAllByRole("option");
+    expect(options).toHaveLength(2);
+    expect(options[0]!.textContent).toContain("\u53a8\u623f");
+    expect(options[1]!.textContent).toContain("\u5ba2\u5385");
+    expect(options[0]!.textContent).not.toContain("1111");
+    expect(options[1]!.textContent).not.toContain("2222");
+
+    fireEvent.click(options[1]!);
+    expect(saveBtn).not.toBeDisabled();
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+    expect(writes).toEqual(["actor_home_2222"]);
+    unmount();
+
+    // Truly indistinguishable helpers: never auto-select, block write, never expose internal ID
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperSaveSnippetDialog
+            draft={{
+              content:
+                "\u53a8\u623f\u51c0\u6c34\u5668\u6ee4\u82af\u534a\u5e74\u66f4\u6362",
+              initialTopic: "\u6ee4\u82af\u5468\u671f",
+              sourceLabel: "\u5bb6\u5ead\u7fa4",
+            }}
+            helpers={[
+              makeHelper({
+                actorId: "actor_dup_7711",
+                roomId: "room-dup-1",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u53a8\u623f`,
+              }),
+              makeHelper({
+                actorId: "actor_dup_7722",
+                roomId: "room-dup-2",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u53a8\u623f`,
+              }),
+            ]}
+            onClose={vi.fn()}
+            tenantId="t-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const saveBtnBlocked = screen.getByRole("button", {
+      name: "Save material",
+    });
+    expect(saveBtnBlocked).toBeDisabled();
+    fireEvent.click(screen.getByRole("combobox", { name: "Save to helper" }));
+    const dupOptions = await screen.findAllByRole("option");
+    expect(dupOptions[0]!.textContent).not.toContain("7711");
+    expect(dupOptions[1]!.textContent).not.toContain("7722");
+    fireEvent.click(dupOptions[0]!);
+
+    expect(
+      screen.getByTestId("snippet-ambiguous-target-warning"),
+    ).toBeVisible();
+    expect(saveBtnBlocked).toBeDisabled();
+    expect(writes).toEqual(["actor_home_2222"]);
+  });
 });

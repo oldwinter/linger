@@ -397,6 +397,222 @@ describe("helper lifecycle dialogs", () => {
     ).toBeVisible();
   });
 
+  it("distinguishes long shared-prefix Chinese/emoji targets in handoff and blocks ambiguous identical targets while still allowing completion with no items checked", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const longPrefix =
+      "\u8d1f\u8d23\u8bb0\u5f55\u5bb6\u5ead\u65e5\u5e38\u7528\u54c1\u548c\u5927\u4ef6\u91c7\u8d2d\u6e05\u5355\uff0c\u4ee5\u53ca\u6240\u6709\u5bb6\u5ead\u6210\u5458\u751f\u6d3b\u6d88\u8d39\u8bb0\u5f55\uff0c\u8d1f\u8d23\u533a\u57df\u4e3a";
+    let handoffCalls = 0;
+    let completeCalls = 0;
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/goals/{workItemId}/complete",
+      () => {
+        completeCalls += 1;
+        return {
+          agent: { actor: { id: "actor-src", display_name: "Source Helper" } },
+          suggested_handoff_targets: [],
+          work_item: makeWorkItem({
+            state: "resolved",
+            resolution: "completed",
+          }),
+        };
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/handoffs",
+      () => {
+        handoffCalls += 1;
+        return {};
+      },
+    );
+
+    const { unmount } = render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperCompleteGoalDialog
+            candidates={[
+              {
+                id: "c-1",
+                title: "\u8d2d\u7269\u6e05\u5355\u89c4\u5f8b",
+                content:
+                  "\u6bcf\u5468\u4e94\u6838\u5bf9\u6d88\u8017\u54c1\u5e93\u5b58",
+              },
+            ]}
+            helpers={[
+              makeHelper({ actorId: "actor-src", name: "Source Helper" }),
+              makeHelper({
+                actorId: "actor_home_1111",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u53a8\u623f🍳`,
+              }),
+              makeHelper({
+                actorId: "actor_home_2222",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u5ba2\u5385🛋️`,
+              }),
+            ]}
+            onClose={vi.fn()}
+            roomId="room-1"
+            sourceHelperActorId="actor-src"
+            sourceHelperName="Source Helper"
+            tenantId="t-1"
+            workItem={makeWorkItem()}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Save selected items to" }),
+    );
+    const options = await screen.findAllByRole("option");
+    expect(options).toHaveLength(2);
+    expect(options[0]!.textContent).toContain("\u53a8\u623f🍳");
+    expect(options[1]!.textContent).toContain("\u5ba2\u5385🛋️");
+    expect(options[0]!.textContent).not.toContain("1111");
+    expect(options[1]!.textContent).not.toContain("2222");
+    unmount();
+
+    // Truly indistinguishable targets: block handoff write, hide internal ID, allow 0-item completion
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperCompleteGoalDialog
+            candidates={[
+              {
+                id: "c-1",
+                title: "\u8d2d\u7269\u6e05\u5355\u89c4\u5f8b",
+                content:
+                  "\u6bcf\u5468\u4e94\u6838\u5bf9\u6d88\u8017\u54c1\u5e93\u5b58",
+              },
+            ]}
+            helpers={[
+              makeHelper({ actorId: "actor-src", name: "Source Helper" }),
+              makeHelper({
+                actorId: "actor_twin_8811",
+                roomId: "room-twin-a",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u53a8\u623f`,
+              }),
+              makeHelper({
+                actorId: "actor_twin_8822",
+                roomId: "room-twin-b",
+                name: "\u5bb6\u5ead\u52a9\u624b",
+                purpose: "reference",
+                description: `${longPrefix}\u53a8\u623f`,
+              }),
+            ]}
+            onClose={onClose}
+            roomId="room-1"
+            sourceHelperActorId="actor-src"
+            sourceHelperName="Source Helper"
+            tenantId="t-1"
+            workItem={makeWorkItem()}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const checkbox = screen.getByRole("checkbox");
+    fireEvent.click(checkbox);
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Save selected items to" }),
+    );
+    const twinOptions = await screen.findAllByRole("option");
+    expect(twinOptions[0]!.textContent).not.toContain("8811");
+    expect(twinOptions[1]!.textContent).not.toContain("8822");
+    fireEvent.click(twinOptions[0]!);
+
+    expect(
+      screen.getByTestId("handoff-ambiguous-target-warning"),
+    ).toBeVisible();
+    const confirmBtn = screen.getByRole("button", {
+      name: "Confirm completion",
+    });
+    expect(confirmBtn).toBeDisabled();
+    expect(handoffCalls).toBe(0);
+
+    // Unchecking the item still allows completing the goal with no handoff
+    fireEvent.click(checkbox);
+    expect(confirmBtn).not.toBeDisabled();
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+    expect(completeCalls).toBe(1);
+    expect(handoffCalls).toBe(0);
+  });
+
+  it("renders full-width wrapping two-line select options and pinned trigger tails for long same-name helpers", async () => {
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperCompleteGoalDialog
+            candidates={[
+              {
+                id: "c-long-1",
+                title: "Escalation checklist",
+                content: "Escalate P0 incidents within 5 minutes",
+              },
+            ]}
+            helpers={[
+              makeHelper({ actorId: "actor-src", name: "Incident Goal" }),
+              makeHelper({
+                actorId: "actor_ops_alpha_1111",
+                name: "N1 Live Ops Helper",
+                purpose: "reference",
+                expectation: undefined,
+                description: "Use private rubric SecretRubric Alpha",
+              }),
+              makeHelper({
+                actorId: "actor_ops_beta_2222",
+                name: "N1 Live Ops Helper",
+                purpose: "reference",
+                expectation: undefined,
+                description: "Use private rubric SecretRubric Beta",
+              }),
+            ]}
+            onClose={vi.fn()}
+            roomId="room-src"
+            sourceHelperActorId="actor-src"
+            sourceHelperName="Incident Goal"
+            tenantId="t-1"
+            workItem={makeWorkItem()}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    const combobox = screen.getByRole("combobox", {
+      name: "Save selected items to",
+    });
+    expect(combobox.className).toContain("w-full");
+    fireEvent.click(combobox);
+
+    const listbox = await screen.findByRole("listbox");
+    expect(listbox.className).toContain("runtime-model-select-popup");
+
+    const alphaOption = await screen.findByRole("option", { name: /Alpha/ });
+    const betaOption = await screen.findByRole("option", { name: /Beta/ });
+    expect(alphaOption.textContent).not.toContain("1111");
+    expect(betaOption.textContent).not.toContain("2222");
+
+    fireEvent.click(betaOption);
+    expect(combobox.textContent).toContain("N1 Live Ops Helper");
+    expect(combobox.textContent).toContain("Beta");
+    expect(
+      screen.getByTestId("handoff-selected-target-summary").textContent,
+    ).toContain("Use private rubric SecretRubric Beta");
+  });
+
   it("blocks silent archive while work is actively running", () => {
     const onClose = vi.fn();
     const onConfirmArchive = vi.fn();

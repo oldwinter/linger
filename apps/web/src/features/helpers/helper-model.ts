@@ -408,50 +408,237 @@ export function filterAuthorizedHandoffTargets(
   );
 }
 
+export interface DistinctHelperOption {
+  readonly helper: HelperProfileSummary;
+  readonly label: string;
+  readonly heading: string;
+  readonly excerpt: string;
+  readonly purposeText: string;
+  readonly detail: string;
+  readonly sameNameCollision: boolean;
+  readonly ambiguous: boolean;
+}
+
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (graphemeSegmenter) {
+    return Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
+  }
+  return Array.from(text);
+}
+
+function commonGraphemePrefixLength(
+  left: readonly string[],
+  right: readonly string[],
+): number {
+  const limit = Math.min(left.length, right.length);
+  let index = 0;
+  while (
+    index < limit &&
+    left[index]!.toLowerCase() === right[index]!.toLowerCase()
+  ) {
+    index += 1;
+  }
+  return index;
+}
+
+/**
+ * Extracts a compact, grapheme-safe (Chinese & emoji safe) excerpt that keeps
+ * the diverging tail/slice when same-name helpers share a long common prefix.
+ */
+function distinguishDetailExcerpt(
+  detail: string,
+  otherDetails: readonly string[],
+  maxGraphemes = 18,
+): string {
+  const units = splitGraphemes(detail);
+  if (units.length <= maxGraphemes) return detail;
+
+  const normalizedSelf = detail.toLowerCase();
+  let maxSharedPrefix = 0;
+  for (const other of otherDetails) {
+    if (!other || other.toLowerCase() === normalizedSelf) continue;
+    const prefix = commonGraphemePrefixLength(units, splitGraphemes(other));
+    if (prefix > maxSharedPrefix && prefix < units.length) {
+      maxSharedPrefix = prefix;
+    }
+  }
+
+  if (maxSharedPrefix === 0 || maxSharedPrefix <= maxGraphemes - 6) {
+    return `${units.slice(0, maxGraphemes - 1).join("")}…`;
+  }
+
+  const contextBefore = 5;
+  const start = Math.max(0, maxSharedPrefix - contextBefore);
+  const leadingEllipsis = start > 0 ? "…" : "";
+  const budget = maxGraphemes - (start > 0 ? 1 : 0);
+  if (units.length - start <= budget) {
+    return `${leadingEllipsis}${units.slice(start).join("")}`;
+  }
+  return `${leadingEllipsis}${units.slice(start, start + budget - 1).join("")}…`;
+}
+
+function selectDistinguishingDetail(
+  helper: HelperProfileSummary,
+  sameNameAndPurpose: readonly HelperProfileSummary[],
+): string {
+  const expectation = (helper.expectation ?? "").trim();
+  const description = helper.description.trim();
+  const peers = sameNameAndPurpose.filter(
+    (peer) => peer.actorId !== helper.actorId,
+  );
+  if (expectation) {
+    const expectationDiffers = peers.some(
+      (peer) =>
+        (peer.expectation ?? "").trim().toLowerCase() !==
+        expectation.toLowerCase(),
+    );
+    if (expectationDiffers || !description) return expectation;
+  }
+  if (description) {
+    const descriptionDiffers = peers.some(
+      (peer) =>
+        peer.description.trim().toLowerCase() !== description.toLowerCase(),
+    );
+    if (descriptionDiffers || !expectation) return description;
+  }
+  if (expectation && description) {
+    return expectation.toLowerCase() === description.toLowerCase()
+      ? expectation
+      : `${expectation} · ${description}`;
+  }
+  return expectation || description;
+}
+
+/** Returns true when another helper in `peers` shares the same display name. */
+export function hasSameNamePeer(
+  helper: HelperProfileSummary,
+  peers: readonly HelperProfileSummary[],
+): boolean {
+  const normalized = helper.name.trim().toLowerCase();
+  return (
+    peers.filter((peer) => peer.name.trim().toLowerCase() === normalized)
+      .length > 1
+  );
+}
+
+/**
+ * Resolves human-readable option labels across `peers`, preserving differing
+ * Chinese/emoji tails on long shared prefixes, never exposing internal actor
+ * IDs, and marking genuinely indistinguishable final labels as `ambiguous`.
+ */
+export function describeDistinctHelperOptions(
+  peers: readonly HelperProfileSummary[],
+  purposeLabel?: (purpose: HelperPurpose) => string,
+): DistinctHelperOption[] {
+  const prelim = peers.map((helper) => {
+    const normalized = helper.name.trim().toLowerCase();
+    const sameName = peers.filter(
+      (peer) => peer.name.trim().toLowerCase() === normalized,
+    );
+    const sameNameCollision = sameName.length > 1;
+    const rawDetail = selectDistinguishingDetail(
+      helper,
+      sameName.filter((peer) => peer.purpose === helper.purpose),
+    );
+    if (!sameNameCollision) {
+      return {
+        helper,
+        label: helper.name,
+        heading: helper.name,
+        excerpt: "",
+        purposeText: "",
+        detail: rawDetail,
+        sameNameCollision: false,
+      };
+    }
+
+    const purposeText =
+      helper.purpose && purposeLabel ? purposeLabel(helper.purpose) : "";
+    const sameNameAndPurpose = sameName.filter(
+      (peer) => peer.purpose === helper.purpose,
+    );
+    const excerpt =
+      sameNameAndPurpose.length > 1 && rawDetail
+        ? distinguishDetailExcerpt(
+            rawDetail,
+            sameNameAndPurpose
+              .filter((peer) => peer.actorId !== helper.actorId)
+              .map((peer) =>
+                selectDistinguishingDetail(peer, sameNameAndPurpose),
+              ),
+          )
+        : "";
+    const parts: string[] = [];
+    if (purposeText) parts.push(purposeText);
+    if (excerpt) parts.push(excerpt);
+
+    return {
+      helper,
+      label:
+        parts.length > 0
+          ? `${helper.name} (${parts.join(" · ")})`
+          : helper.name,
+      heading: purposeText ? `${helper.name} · ${purposeText}` : helper.name,
+      excerpt,
+      purposeText,
+      detail: rawDetail,
+      sameNameCollision: true,
+    };
+  });
+
+  const labelCounts = new Map<string, number>();
+  for (const item of prelim) {
+    const key = item.label.trim().toLowerCase();
+    labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
+  }
+
+  return prelim.map((item) => ({
+    ...item,
+    ambiguous: (labelCounts.get(item.label.trim().toLowerCase()) ?? 0) > 1,
+  }));
+}
+
+export function describeDistinctHelperOption(
+  helper: HelperProfileSummary,
+  peers: readonly HelperProfileSummary[],
+  purposeLabel?: (purpose: HelperPurpose) => string,
+): DistinctHelperOption {
+  const list = peers.some((peer) => peer.actorId === helper.actorId)
+    ? peers
+    : [...peers, helper];
+  return (
+    describeDistinctHelperOptions(list, purposeLabel).find(
+      (item) => item.helper.actorId === helper.actorId,
+    ) ?? {
+      helper,
+      label: helper.name,
+      heading: helper.name,
+      excerpt: "",
+      purposeText: "",
+      detail: (helper.expectation ?? helper.description).trim(),
+      sameNameCollision: false,
+      ambiguous: false,
+    }
+  );
+}
+
 /**
  * Formats a helper option label so helpers that share the same display name
- * remain distinguishable by purpose, expectation/description, or short ID.
+ * remain distinguishable by purpose and diverging description/expectation,
+ * without ever exposing internal actor IDs.
  */
 export function formatDistinctHelperOption(
   helper: HelperProfileSummary,
   peers: readonly HelperProfileSummary[],
   purposeLabel?: (purpose: HelperPurpose) => string,
 ): string {
-  const normalized = helper.name.trim().toLowerCase();
-  const sameName = peers.filter(
-    (peer) => peer.name.trim().toLowerCase() === normalized,
-  );
-  if (sameName.length <= 1) return helper.name;
-
-  const purposeText =
-    helper.purpose && purposeLabel ? purposeLabel(helper.purpose) : "";
-  const sameNameAndPurpose = sameName.filter(
-    (peer) => peer.purpose === helper.purpose,
-  );
-  const rawDetail = (helper.expectation ?? helper.description).trim();
-  const detail =
-    rawDetail.length > 28 ? `${rawDetail.slice(0, 27)}…` : rawDetail;
-
-  const parts: string[] = [];
-  if (purposeText) parts.push(purposeText);
-  if (sameNameAndPurpose.length > 1) {
-    if (detail) {
-      const sameDetail = sameNameAndPurpose.filter(
-        (peer) =>
-          (peer.expectation ?? peer.description).trim().toLowerCase() ===
-          rawDetail.toLowerCase(),
-      );
-      parts.push(detail);
-      if (sameDetail.length > 1) {
-        parts.push(`#${helper.actorId.slice(-4)}`);
-      }
-    } else {
-      parts.push(`#${helper.actorId.slice(-4)}`);
-    }
-  }
-  return parts.length > 0
-    ? `${helper.name} (${parts.join(" · ")})`
-    : `${helper.name} (#${helper.actorId.slice(-4)})`;
+  return describeDistinctHelperOption(helper, peers, purposeLabel).label;
 }
 
 /**

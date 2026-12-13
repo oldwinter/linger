@@ -13,11 +13,13 @@ import {
   buildReuseExperienceDraft,
   computeArchiveImpact,
   computePurposeChangeImpact,
+  describeDistinctHelperOptions,
   extractMessageCitations,
   filterAuthorizedHandoffTargets,
   findSimilarHelpers,
   formatDistinctHelperOption,
   groupDirectRoomsByPurpose,
+  hasSameNamePeer,
   readHelperSidebarGrouping,
   recommendHelperPurpose,
   suggestHelperName,
@@ -414,7 +416,7 @@ describe("helper-model", () => {
       ]);
     });
 
-    it("distinguishes same-name helpers by purpose, context, and short id fallback", () => {
+    it("distinguishes same-name helpers by purpose and diverging context", () => {
       const a = makeHelper({
         actorId: "actor_1001",
         name: "Planner",
@@ -449,6 +451,145 @@ describe("helper-model", () => {
       expect(formatDistinctHelperOption(c, peers, labelFor)).toBe(
         "Planner (Reference)",
       );
+    });
+
+    it("preserves differing Chinese/emoji tails on long shared prefixes and never exposes internal actor IDs when identical", () => {
+      const longPrefix =
+        "\u8d1f\u8d23\u8bb0\u5f55\u5bb6\u5ead\u65e5\u5e38\u7528\u54c1\u548c\u5927\u4ef6\u91c7\u8d2d\u6e05\u5355\uff0c\u4ee5\u53ca\u6240\u6709\u5bb6\u5ead\u6210\u5458\u751f\u6d3b\u6d88\u8d39\u8bb0\u5f55\uff0c\u8d1f\u8d23\u533a\u57df\u4e3a";
+      const kitchen = makeHelper({
+        actorId: "actor_kitchen_1111",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: `${longPrefix}\u53a8\u623f`,
+      });
+      const living = makeHelper({
+        actorId: "actor_living_2222",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: `${longPrefix}\u5ba2\u5385`,
+      });
+      const labelFor = (p: "goal" | "ongoing" | "reference") =>
+        p === "goal"
+          ? "\u529e\u4e00\u4ef6\u4e8b"
+          : p === "ongoing"
+            ? "\u957f\u671f\u5e2e\u5fd9"
+            : "\u968f\u65f6\u95ee";
+
+      expect(hasSameNamePeer(kitchen, [kitchen, living])).toBe(true);
+      const described = describeDistinctHelperOptions(
+        [kitchen, living],
+        labelFor,
+      );
+      expect(described[0]!.ambiguous).toBe(false);
+      expect(described[1]!.ambiguous).toBe(false);
+      const kitchenLabel = formatDistinctHelperOption(
+        kitchen,
+        [kitchen, living],
+        labelFor,
+      );
+      const livingLabel = formatDistinctHelperOption(
+        living,
+        [kitchen, living],
+        labelFor,
+      );
+      expect(kitchenLabel).not.toBe(livingLabel);
+      expect(kitchenLabel).toContain("\u53a8\u623f");
+      expect(livingLabel).toContain("\u5ba2\u5385");
+      expect(kitchenLabel).not.toContain("1111");
+      expect(livingLabel).not.toContain("2222");
+
+      // Also works when both helpers share identical expectation and only descriptions differ
+      const sharedExpA = makeHelper({
+        actorId: "actor_exp_1",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u968f\u65f6\u56de\u7b54\u6d88\u8d39\u8bb0\u5f55",
+        description: `${longPrefix}\u53a8\u623f`,
+      });
+      const sharedExpB = makeHelper({
+        actorId: "actor_exp_2",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: "\u968f\u65f6\u56de\u7b54\u6d88\u8d39\u8bb0\u5f55",
+        description: `${longPrefix}\u5ba2\u5385`,
+      });
+      expect(
+        formatDistinctHelperOption(
+          sharedExpA,
+          [sharedExpA, sharedExpB],
+          labelFor,
+        ),
+      ).toContain("\u53a8\u623f");
+      expect(
+        formatDistinctHelperOption(
+          sharedExpB,
+          [sharedExpA, sharedExpB],
+          labelFor,
+        ),
+      ).toContain("\u5ba2\u5385");
+
+      // Emoji / ZWJ graphemes must stay well-formed and distinguishable
+      const emojiPrefix =
+        "\u8d1f\u8d23\u8bb0\u5f55\u5bb6\u5ead\u65e5\u5e38\u7528\u54c1\u548c\u5927\u4ef6\u91c7\u8d2d\u6e05\u5355\uff0c\u4ee5\u53ca\u6240\u6709\u5bb6\u5ead\u6210\u5458\u751f\u6d3b\u6d88\u8d39\u8bb0\u5f55\uff0c\u5206\u533a";
+      const emojiA = makeHelper({
+        actorId: "actor_emoji_a111",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: `${emojiPrefix}🍳👨‍👩‍👧‍👦\u53a8\u623f`,
+      });
+      const emojiB = makeHelper({
+        actorId: "actor_emoji_b222",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: `${emojiPrefix}🛋️👨‍👩‍👧‍👦\u5ba2\u5385`,
+      });
+      const emojiLabelA = formatDistinctHelperOption(
+        emojiA,
+        [emojiA, emojiB],
+        labelFor,
+      );
+      const emojiLabelB = formatDistinctHelperOption(
+        emojiB,
+        [emojiA, emojiB],
+        labelFor,
+      );
+      expect(emojiLabelA).not.toBe(emojiLabelB);
+      expect(() => encodeURIComponent(emojiLabelA)).not.toThrow();
+      expect(() => encodeURIComponent(emojiLabelB)).not.toThrow();
+      expect(emojiLabelA).toContain("🍳");
+      expect(emojiLabelB).toContain("🛋️");
+
+      // Truly identical helpers must NEVER leak internal IDs (#xxxx) and must flag ambiguous=true
+      const twinA = makeHelper({
+        actorId: "actor_twin_9981",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: `${longPrefix}\u53a8\u623f`,
+      });
+      const twinB = makeHelper({
+        actorId: "actor_twin_9982",
+        name: "\u5bb6\u5ead\u52a9\u624b",
+        purpose: "reference",
+        expectation: undefined,
+        description: `${longPrefix}\u53a8\u623f`,
+      });
+      const twinOptions = describeDistinctHelperOptions(
+        [twinA, twinB],
+        labelFor,
+      );
+      expect(twinOptions[0]!.ambiguous).toBe(true);
+      expect(twinOptions[1]!.ambiguous).toBe(true);
+      const twinLabelA = twinOptions[0]!.label;
+      const twinLabelB = twinOptions[1]!.label;
+      expect(twinLabelA).not.toMatch(/#?9981/);
+      expect(twinLabelB).not.toMatch(/#?9982/);
+      expect(twinLabelA).not.toContain("actor_");
+      expect(twinLabelB).not.toContain("actor_");
     });
 
     it("persists and clears UI-only sidebar grouping preference", () => {
