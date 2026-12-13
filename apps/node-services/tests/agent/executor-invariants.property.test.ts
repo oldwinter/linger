@@ -918,11 +918,9 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
   });
 
   it("restoreRecentlyUsedContexts cleans up both ready subscriptions and AbortSignal listeners on drain or abort (executor-restart-restore-listener-cleanup)", async () => {
-    const keyStateArb = fc.constantFrom<"restored" | "offline" | "ineligible">(
-      "restored",
-      "offline",
-      "ineligible",
-    );
+    const keyStateArb = fc.constantFrom<
+      "restored" | "offline" | "runtime_unavailable" | "ineligible"
+    >("restored", "offline", "runtime_unavailable", "ineligible");
 
     await fc.assert(
       fc.asyncProperty(
@@ -942,6 +940,7 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
           const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
 
           let computerOnline = false;
+          let runtimeReady = false;
           const stateByKey = new Map(keys.map((k, i) => [k, states[i]!]));
 
           const deps: RestartRestoreDeps = {
@@ -951,6 +950,9 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
               if (kind === "ineligible") return { status: "ineligible" };
               if (kind === "offline" && !computerOnline) {
                 return { status: "offline", computerId: "comp-1" };
+              }
+              if (kind === "runtime_unavailable" && !runtimeReady) {
+                return { status: "runtime_unavailable", computerId: "comp-1" };
               }
               return { status: "eligible" };
             },
@@ -966,13 +968,16 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
           };
 
           await restoreRecentlyUsedContexts(deps);
-          const hasOffline = states.includes("offline");
+          const hasParked =
+            states.includes("offline") ||
+            states.includes("runtime_unavailable");
 
-          if (hasOffline) {
+          if (hasParked) {
             if (abortInsteadOfReady) {
               controller.abort();
             } else {
               computerOnline = true;
+              runtimeReady = true;
               for (const fn of [...readyListeners]) fn("comp-1");
             }
           }

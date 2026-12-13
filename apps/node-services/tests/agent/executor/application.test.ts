@@ -2,9 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 import {
   allowsPresencePreparation,
   createSessionRevisionTracker,
+  isLocalRuntimeExecutionReady,
+  isRestartRestoreIneligibleFailure,
+  isRestartRestoreRuntimeUnavailableFailure,
   supportsRoomContextPreparation,
 } from "../../../src/agent/executor/application.js";
 import type { LocalRuntimeSettings } from "../../../src/agent/runtime-settings.js";
+import {
+  LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
+} from "../../../src/agent/runner-gateway/local-computer-management.js";
+import { TeamHubRuntimeStateError } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
+import { TeamHubMcpContextResolverError } from "../../../src/agent/executor/teamhub-context-resolvers.js";
 
 describe("Room preparation Runtime eligibility", () => {
   const local: LocalRuntimeSettings = {
@@ -120,5 +129,52 @@ describe("Room preparation Runtime eligibility", () => {
     third.update("3");
     tracker.clear();
     expect(tracker.read(meta)).toBeUndefined();
+  });
+
+  it("checks runtime readiness when the gateway exposes isLocalComputerRuntimeReady", () => {
+    const isLocalComputerExecutionReady = vi.fn(() => true);
+    const isLocalComputerRuntimeReady = vi.fn(() => false);
+    const gateway = {
+      isLocalComputerExecutionReady,
+      isLocalComputerRuntimeReady,
+    };
+    expect(isLocalRuntimeExecutionReady(local, gateway)).toBe(false);
+    expect(isLocalComputerRuntimeReady).toHaveBeenLastCalledWith(
+      "computer-ready",
+      "codex",
+    );
+    isLocalComputerRuntimeReady.mockReturnValue(true);
+    expect(isLocalRuntimeExecutionReady(local, gateway)).toBe(true);
+  });
+
+  it("classifies restart-restore 409 conflicts and runtime admission errors accurately", () => {
+    const conflict = new TeamHubRuntimeStateError(
+      409,
+      "Agent Runtime State conflicts with the request",
+      "AGENT_RUNTIME_CONFLICT",
+      false,
+    );
+    const mcpConflict = new TeamHubMcpContextResolverError(
+      "context_identity_invalid",
+      { status: 409, code: "context_identity_invalid" },
+    );
+    const unavailable = new LocalRuntimeAdmissionUnavailableError();
+    const offline = new LocalComputerOfflineError();
+
+    expect(isRestartRestoreIneligibleFailure(conflict)).toBe(true);
+    expect(
+      isRestartRestoreIneligibleFailure(new AggregateError([conflict])),
+    ).toBe(true);
+    expect(isRestartRestoreIneligibleFailure(mcpConflict)).toBe(false);
+    expect(isRestartRestoreIneligibleFailure(unavailable)).toBe(false);
+
+    expect(isRestartRestoreRuntimeUnavailableFailure(unavailable)).toBe(true);
+    expect(
+      isRestartRestoreRuntimeUnavailableFailure(
+        new AggregateError([unavailable]),
+      ),
+    ).toBe(true);
+    expect(isRestartRestoreRuntimeUnavailableFailure(offline)).toBe(false);
+    expect(isRestartRestoreRuntimeUnavailableFailure(conflict)).toBe(false);
   });
 });

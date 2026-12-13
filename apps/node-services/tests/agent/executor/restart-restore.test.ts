@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  RESTART_RESTORE_RUNTIME_READY_GRACE_MS,
   restoreRecentlyUsedContexts,
   type RestartRestoreAdmission,
   type RestartRestoreDeps,
@@ -9,6 +10,12 @@ import {
   type ExecutionContextRef,
 } from "../../../src/agent/executor/context-ref.js";
 import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
+import { LocalRuntimeAdmissionUnavailableError } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import { TeamHubRuntimeStateError } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
+import {
+  isRestartRestoreIneligibleFailure,
+  isRestartRestoreRuntimeUnavailableFailure,
+} from "../../../src/agent/executor/application.js";
 
 const ref = (room: string): ExecutionContextRef => ({
   kind: "meta",
@@ -331,5 +338,259 @@ describe("restart Context restore orchestration", () => {
       once: true,
     });
     expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+  });
+
+  it("restores 100% of Contexts when daemon connects early, reconnects mid-probe, and reports antigravity ready 22s later", async () => {
+    vi.useFakeTimers();
+    try {
+      const codexKey = keyOf("codex-room");
+      const agyKeys = Array.from({ length: 12 }, (_, index) =>
+        keyOf(`agy-room-${index}`),
+      );
+      const keys = [codexKey, ...agyKeys];
+      let computerOnline = false;
+      const readyRuntimes = new Set<string>();
+      const runtimeForKey = (contextKey: string) =>
+        contextKey === codexKey ? "codex" : "antigravity";
+
+      const restoredKeys: string[] = [];
+      const { deps, fireReady, subscribers, logs } = harness({
+        keys,
+        admit: vi.fn(async (target): Promise<RestartRestoreAdmission> => {
+          if (!computerOnline) {
+            return { status: "offline", computerId: "computer-1" };
+          }
+          const runtime = runtimeForKey(encodeExecutionContextRef(target));
+          if (!readyRuntimes.has(runtime)) {
+            return { status: "runtime_unavailable", computerId: "computer-1" };
+          }
+          return { status: "eligible" };
+        }),
+        restore: vi.fn(async (target) => {
+          restoredKeys.push(encodeExecutionContextRef(target));
+          return { status: "restored" as const };
+        }),
+      });
+
+      // t=0s: daemon offline -> all 13 parked.
+      await restoreRecentlyUsedContexts(deps);
+      expect(deps.restore).not.toHaveBeenCalled();
+      expect(subscribers()).toBe(1);
+
+      // t=5s: daemon connects with only codex ready; antigravity is still probing.
+      await vi.advanceTimersByTimeAsync(5_000);
+      computerOnline = true;
+      readyRuntimes.add("codex");
+      fireReady("computer-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(restoredKeys).toEqual([codexKey]);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+      expect(subscribers()).toBe(1);
+
+      // t=12s: daemon disconnects and reconnects during local_server.resume,
+      // still before antigravity cold probe finishes.
+      await vi.advanceTimersByTimeAsync(7_000);
+      fireReady("computer-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(restoredKeys).toEqual([codexKey]);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+      expect(subscribers()).toBe(1);
+
+      // t=25s (20s after first connect): runtime.diagnostic reports antigravity ready.
+      await vi.advanceTimersByTimeAsync(13_000);
+      readyRuntimes.add("antigravity");
+      fireReady("computer-1");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(restoredKeys).toHaveLength(keys.length);
+      expect(new Set(restoredKeys)).toEqual(new Set(keys));
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+      expect(subscribers()).toBe(0);
+      const deferredLogs = eventsOf(
+        logs,
+        "manager.restart_restore_deferred_restored",
+      );
+      expect(deferredLogs.at(-1)?.fields).toMatchObject({
+        computerId: "computer-1",
+        count: agyKeys.length,
+        restoredCount: agyKeys.length,
+        failedCount: 0,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries reactive LocalRuntimeAdmissionUnavailableError across a 22s cold probe and wakes early on ready", async () => {
+    vi.useFakeTimers();
+    try {
+      let runtimeReady = false;
+      const { deps, fireReady, logs, subscribers } = harness({
+        keys: [keyOf("delayed-agy")],
+        retryDelayMs: undefined,
+        runtimeReadyGraceMs: RESTART_RESTORE_RUNTIME_READY_GRACE_MS,
+        isRuntimeUnavailableFailure: isRestartRestoreRuntimeUnavailableFailure,
+        isRecoverableFailure: () => true,
+        restore: vi.fn(async () => {
+          if (!runtimeReady) {
+            return {
+              status: "failed" as const,
+              error: new LocalRuntimeAdmissionUnavailableError(),
+            };
+          }
+          return { status: "restored" as const };
+        }),
+      });
+
+      const running = restoreRecentlyUsedContexts(deps);
+      // Still failing at t=14s (past old 5s single retry).
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+      // Becomes ready at t=22s and daemon fires runtime diagnostics ready.
+      await vi.advanceTimersByTimeAsync(7_000);
+      runtimeReady = true;
+      fireReady("computer-1");
+      await running;
+
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+      expect(
+        eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+      ).toMatchObject({
+        candidateCount: 1,
+        restoredCount: 1,
+        failedCount: 0,
+      });
+      expect(subscribers()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails permanently unavailable runtimes once the grace window expires and releases all listeners", async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps, logs, subscribers, controller } = harness({
+        keys: [keyOf("missing-runtime")],
+        runtimeReadyGraceMs: 30_000,
+        admit: vi.fn(async () => ({
+          status: "runtime_unavailable" as const,
+          computerId: "computer-1",
+        })),
+      });
+      const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+
+      await restoreRecentlyUsedContexts(deps);
+      expect(deps.restore).not.toHaveBeenCalled();
+      expect(subscribers()).toBe(1);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(1);
+      expect(subscribers()).toBe(0);
+      expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-parks as offline when Computer disconnects before runtime grace window expires", async () => {
+    vi.useFakeTimers();
+    try {
+      let admission: RestartRestoreAdmission = {
+        status: "runtime_unavailable",
+        computerId: "computer-1",
+      };
+      const { deps, fireReady, logs, subscribers } = harness({
+        keys: [keyOf("laptop-slept")],
+        runtimeReadyGraceMs: 10_000,
+        admit: vi.fn(async () => admission),
+      });
+
+      await restoreRecentlyUsedContexts(deps);
+      expect(subscribers()).toBe(1);
+
+      // Laptop disconnects before the 10s grace timer expires.
+      admission = { status: "offline", computerId: "computer-1" };
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+      expect(subscribers()).toBe(1);
+
+      // Laptop wakes up 5 minutes later with runtime ready.
+      await vi.advanceTimersByTimeAsync(300_000);
+      admission = { status: "eligible" };
+      fireReady("computer-1");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(deps.restore).toHaveBeenCalledTimes(1);
+      expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+      expect(subscribers()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("classifies deterministic TeamHub 409 AGENT_RUNTIME_CONFLICT as ineligible without retrying or warning", async () => {
+    const conflict = new TeamHubRuntimeStateError(
+      409,
+      "Agent Runtime State conflicts with the request",
+      "AGENT_RUNTIME_CONFLICT",
+      false,
+    );
+    const { deps, logs } = harness({
+      keys: [keyOf("terminated-task")],
+      restore: vi.fn(async () => ({
+        status: "failed" as const,
+        error: conflict,
+      })),
+      isIneligibleFailure: isRestartRestoreIneligibleFailure,
+      isRecoverableFailure: () => true,
+      retryDelayMs: 5_000,
+    });
+
+    await restoreRecentlyUsedContexts(deps);
+
+    expect(deps.restore).toHaveBeenCalledTimes(1);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(
+      eventsOf(logs, "manager.restart_restore_completed")[0]?.fields,
+    ).toMatchObject({
+      candidateCount: 1,
+      restoredCount: 0,
+      ineligibleCount: 1,
+      failedCount: 0,
+    });
+  });
+
+  it("avoids lost wakeups when ready fires while admit() is awaiting", async () => {
+    let runtimeReady = false;
+    let firstAdmit = true;
+    const holder: { fireReady?: (computerId: string) => void } = {};
+    const { deps, fireReady, subscribers, logs } = harness({
+      keys: [keyOf("racing-ready")],
+      admit: vi.fn(async (): Promise<RestartRestoreAdmission> => {
+        if (firstAdmit) {
+          firstAdmit = false;
+          // Simulate runtime diagnostics arriving while admit() was awaiting.
+          await Promise.resolve();
+          runtimeReady = true;
+          holder.fireReady?.("computer-1");
+          return { status: "runtime_unavailable", computerId: "computer-1" };
+        }
+        return runtimeReady
+          ? { status: "eligible" }
+          : { status: "runtime_unavailable", computerId: "computer-1" };
+      }),
+    });
+    holder.fireReady = fireReady;
+
+    await restoreRecentlyUsedContexts(deps);
+
+    expect(deps.restore).toHaveBeenCalledTimes(1);
+    expect(eventsOf(logs, "manager.restart_restore_failed")).toHaveLength(0);
+    expect(subscribers()).toBe(0);
   });
 });

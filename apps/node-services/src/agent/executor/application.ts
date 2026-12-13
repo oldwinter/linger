@@ -31,7 +31,9 @@ import { createAgentLogger } from "../observability/agent-log.js";
 import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-desired-state.js";
 import {
   LocalComputerOfflineError,
+  LocalRuntimeAdmissionUnavailableError,
   isLocalComputerOfflineError,
+  type LocalRuntimeType,
 } from "../runner-gateway/local-computer-management.js";
 import type { LocalMcpRelayRegistrar } from "../runner-gateway/local-mcp-relay.js";
 import { mapLocalRuntimeHistory } from "../runner-gateway/local-runtime-history.js";
@@ -227,10 +229,23 @@ export const isLocalRuntimeExecutionReady = (
   runtime: Readonly<LocalRuntimeSettings>,
   gateway?: Pick<
     NonNullable<AgentManagerApplicationOptions["runnerGateway"]>,
-    "isLocalComputerExecutionReady"
+    "isLocalComputerExecutionReady" | "isLocalComputerRuntimeReady"
   >,
-): boolean =>
-  gateway?.isLocalComputerExecutionReady(runtime.placement.computerId) === true;
+): boolean => {
+  if (
+    gateway?.isLocalComputerExecutionReady(runtime.placement.computerId) !==
+    true
+  ) {
+    return false;
+  }
+  if (gateway.isLocalComputerRuntimeReady !== undefined) {
+    return gateway.isLocalComputerRuntimeReady(
+      runtime.placement.computerId,
+      runtime.placement.runtimeType,
+    );
+  }
+  return true;
+};
 
 /**
  * Whether a presence hint may activate this Context without input now. Only
@@ -245,7 +260,7 @@ export const allowsPresencePreparation = (
   },
   gateway?: Pick<
     NonNullable<AgentManagerApplicationOptions["runnerGateway"]>,
-    "isLocalComputerExecutionReady"
+    "isLocalComputerExecutionReady" | "isLocalComputerRuntimeReady"
   >,
 ): boolean =>
   target.ref.kind === "meta" &&
@@ -269,6 +284,10 @@ export interface AgentManagerApplicationOptions {
   readonly contextHost: AgentContextHost;
   readonly runnerGateway?: LocalContextRuntimeGateway & {
     readonly isLocalComputerExecutionReady: (computerId: string) => boolean;
+    readonly isLocalComputerRuntimeReady?: (
+      computerId: string,
+      runtimeType: LocalRuntimeType,
+    ) => boolean;
     readonly canReadDetachedHistory?: (
       computerId: string,
       runtimeType:
@@ -400,6 +419,41 @@ export const isRecoverableContextRestoreFailure = (input: {
 }): boolean =>
   isRecoverableIdentityRestoreFailure(input.error) ||
   isRecoverableLocalContextRestoreFailure(input.error);
+
+/**
+ * Deterministic residency/eligibility conflict surfaced from TeamHub during
+ * restart restore (after ContextStore already exhausted moving-revision CAS
+ * retries): treat as ineligible immediately instead of retrying after 5s.
+ */
+export const isRestartRestoreIneligibleFailure = (error: unknown): boolean => {
+  if (error instanceof AggregateError) {
+    return (
+      error.errors.length > 0 &&
+      error.errors.every(isRestartRestoreIneligibleFailure)
+    );
+  }
+  return (
+    error instanceof TeamHubRuntimeStateError &&
+    error.status === 409 &&
+    error.code === "AGENT_RUNTIME_CONFLICT"
+  );
+};
+
+/**
+ * Connected Local Computer whose target Runtime has not finished reporting
+ * diagnostics yet during startup or reconnect.
+ */
+export const isRestartRestoreRuntimeUnavailableFailure = (
+  error: unknown,
+): boolean => {
+  if (error instanceof AggregateError) {
+    return (
+      error.errors.length > 0 &&
+      error.errors.every(isRestartRestoreRuntimeUnavailableFailure)
+    );
+  }
+  return error instanceof LocalRuntimeAdmissionUnavailableError;
+};
 
 export const shouldSuspendContextRestoreFailure = (input: {
   readonly error: unknown;
@@ -842,11 +896,32 @@ export const createAgentManagerApplication = (
         admit: async (ref) => {
           const runtime = (await ghostStore.get(ref.agentId))?.runtime;
           if (!runtime || !gateway) return { status: "ineligible" };
-          return isLocalRuntimeExecutionReady(runtime, gateway)
-            ? { status: "eligible" }
-            : { status: "offline", computerId: runtime.placement.computerId };
+          if (
+            !gateway.isLocalComputerExecutionReady(runtime.placement.computerId)
+          ) {
+            return {
+              status: "offline",
+              computerId: runtime.placement.computerId,
+            };
+          }
+          if (
+            gateway.isLocalComputerRuntimeReady &&
+            !gateway.isLocalComputerRuntimeReady(
+              runtime.placement.computerId,
+              runtime.placement.runtimeType,
+            )
+          ) {
+            return {
+              status: "runtime_unavailable",
+              computerId: runtime.placement.computerId,
+            };
+          }
+          return { status: "eligible" };
         },
+        isIneligibleFailure: isRestartRestoreIneligibleFailure,
+        isRuntimeUnavailableFailure: isRestartRestoreRuntimeUnavailableFailure,
         isRecoverableFailure: (error) =>
+          !isRestartRestoreIneligibleFailure(error) &&
           isRecoverableContextRestoreFailure({ error }),
         subscribeLocalComputerReady: (listener) =>
           gateway?.subscribeLocalComputerReady?.(listener) ?? (() => {}),

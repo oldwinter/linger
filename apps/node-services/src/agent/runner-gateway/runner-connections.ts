@@ -13,6 +13,11 @@ import { logAgentEvent } from "../observability/agent-log.js";
 import { TeamHubRuntimeStateError } from "../executor/teamhub-runtime-state-client.js";
 import { isAgentRunnerOutcome } from "./agent-runner-reconciliation.js";
 import {
+  compatibleRuntimeTypes,
+  runtimeDiagnosticsExpandedReadiness,
+  sameRuntimeTypes,
+} from "./runner-runtime-readiness.js";
+import {
   assertRuntimeModelCatalogCapability,
   findRuntimeModel,
   isComputerVersionAtLeast,
@@ -53,6 +58,7 @@ import {
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
   type LocalRuntimeModelDefinition,
+  type LocalRuntimeType,
 } from "./local-computer-management.js";
 import { computerTargetRelease } from "./computer-release.js";
 import { runtimeRegistrationId } from "./local-computer-registry.js";
@@ -191,6 +197,17 @@ export class RunnerConnections {
 
   isLocalComputerExecutionReady(computerId: string): boolean {
     return isServingConnection(this.#connections.get(computerId));
+  }
+
+  isLocalComputerRuntimeReady(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+  ): boolean {
+    const connection = this.#connections.get(computerId);
+    return (
+      isServingConnection(connection) &&
+      connection.hello.runtimes.includes(runtimeType)
+    );
   }
 
   /** Waits while a Computer that is expected to reconnect is not yet execution-ready. */
@@ -776,12 +793,19 @@ export class RunnerConnections {
           this.context.now(),
         );
       }
+      const previousDiagnostics = connection.hello.runtime_diagnostics;
       connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
       const previousRuntimes = connection.hello.runtimes;
       connection.hello.runtimes = compatibleRuntimeTypes(
         envelope.runtime_diagnostics,
       );
-      if (!sameRuntimeTypes(previousRuntimes, connection.hello.runtimes)) {
+      if (
+        !sameRuntimeTypes(previousRuntimes, connection.hello.runtimes) ||
+        runtimeDiagnosticsExpandedReadiness(
+          previousDiagnostics,
+          envelope.runtime_diagnostics,
+        )
+      ) {
         this.notifyLocalComputerReady(connection.runnerId);
       }
       await this.context.computerRegistry?.touch(connection.runnerId, {
@@ -1710,23 +1734,6 @@ const owner = (
     );
   return { tenantId: entry[0], ownerActorId: entry[1] };
 };
-
-const compatibleRuntimeTypes = (
-  diagnostics: RunnerHello["runtime_diagnostics"],
-): RunnerHello["runtimes"] =>
-  diagnostics
-    .filter(
-      ({ status }) =>
-        status === "ready" || status === "authentication_required",
-    )
-    .map(({ type }) => type);
-
-const sameRuntimeTypes = (
-  left: RunnerHello["runtimes"],
-  right: RunnerHello["runtimes"],
-): boolean =>
-  left.length === right.length &&
-  left.every((runtime) => right.includes(runtime));
 
 /** The fields of an older runner.hello the update answer reads. */
 export interface OutdatedComputerHello {
