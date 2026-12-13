@@ -520,6 +520,26 @@ paths:
           $ref: ../components/common.yaml#/components/responses/Unauthenticated
         "404":
           $ref: ../components/common.yaml#/components/responses/NotFound
+  /v0/rooms/{roomId}/agents/{agentId}/proactive/crew-check:
+    parameters:
+      - $ref: "#/components/parameters/RoomId"
+      - $ref: "#/components/parameters/AgentId"
+    post:
+      tags:
+        - Agent Messages
+      operationId: checkProactiveCrew
+      summary: Evaluate whether new structured usage evidence warrants a low-interruption proactive crew suggestion for Another Me
+      responses:
+        "200":
+          description: Crew proactive evaluation outcome.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/crew.yaml#/components/schemas/ProactiveCrewCheckResponse
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
   /v0/rooms/{roomId}/agents/{agentId}/task-progress:
     parameters:
       - $ref: "#/components/parameters/RoomId"

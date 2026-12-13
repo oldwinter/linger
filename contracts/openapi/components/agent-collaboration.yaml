@@ -1120,6 +1120,11 @@ components:
           description: >-
             Optional Personal Wiki context mount selector ("auto" or a project/page slug or key)
             to inject bounded summaries from matching published Wiki pages into the Task brief.
+        crew_scenario_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional confirmed active crew scenario ID to route this new Task according to its
+            confirmed role plan and handoff policy without altering existing running Tasks.
     AgentCreateTaskResponse:
       type: object
       description: The created and started delegated Task.
@@ -1192,6 +1197,12 @@ components:
           description: Optional Task title used when mode is task (auto-derived from content when omitted).
           minLength: 1
           maxLength: 120
+        crew_scenario_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional confirmed active crew scenario ID. When provided, TeamHub validates that the
+            scenario and its helpers are active, snapshots its division of labor into the new
+            dispatch, and records a crew task observation. Omit for direct single-helper Q&A.
     AgentDispatchResponse:
       type: object
       description: Dispatch receipt for waking a Specialist Agent or delegating a Task to it.

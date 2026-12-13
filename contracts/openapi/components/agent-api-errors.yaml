@@ -238,6 +238,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/AgentApiErrorEnvelope"
+    BadGateway:
+      description: An upstream model or runtime returned an invalid response.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AgentApiErrorEnvelope"
     ServiceUnavailable:
       description: A required TeamHub dependency is temporarily unavailable.
       content:

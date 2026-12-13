@@ -1868,6 +1868,498 @@ func (e ComputerPermissionSubject) Valid() bool {
 	}
 }
 
+// Defines values for CrewAvailabilityStatus.
+const (
+	CrewAvailabilityOffline      CrewAvailabilityStatus = "offline"
+	CrewAvailabilityReady        CrewAvailabilityStatus = "ready"
+	CrewAvailabilityUnconfigured CrewAvailabilityStatus = "unconfigured"
+)
+
+// Valid indicates whether the value is a known member of the CrewAvailabilityStatus enum.
+func (e CrewAvailabilityStatus) Valid() bool {
+	switch e {
+	case CrewAvailabilityOffline:
+		return true
+	case CrewAvailabilityReady:
+		return true
+	case CrewAvailabilityUnconfigured:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewDiagnosisVerdict.
+const (
+	CrewVerdictNeedsInput     CrewDiagnosisVerdict = "needs_input"
+	CrewVerdictNoChangeNeeded CrewDiagnosisVerdict = "no_change_needed"
+	CrewVerdictPropose        CrewDiagnosisVerdict = "propose"
+)
+
+// Valid indicates whether the value is a known member of the CrewDiagnosisVerdict enum.
+func (e CrewDiagnosisVerdict) Valid() bool {
+	switch e {
+	case CrewVerdictNeedsInput:
+		return true
+	case CrewVerdictNoChangeNeeded:
+		return true
+	case CrewVerdictPropose:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewEffectiveTemplateKind.
+const (
+	CrewEffectiveTemplateByPurpose     CrewEffectiveTemplateKind = "by_purpose"
+	CrewEffectiveTemplateExpertPanel   CrewEffectiveTemplateKind = "expert_panel"
+	CrewEffectiveTemplateLifeAssistant CrewEffectiveTemplateKind = "life_assistant"
+	CrewEffectiveTemplateMixed         CrewEffectiveTemplateKind = "mixed"
+)
+
+// Valid indicates whether the value is a known member of the CrewEffectiveTemplateKind enum.
+func (e CrewEffectiveTemplateKind) Valid() bool {
+	switch e {
+	case CrewEffectiveTemplateByPurpose:
+		return true
+	case CrewEffectiveTemplateExpertPanel:
+		return true
+	case CrewEffectiveTemplateLifeAssistant:
+		return true
+	case CrewEffectiveTemplateMixed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewEvidenceKind.
+const (
+	CrewEvidenceAgentUsageSummary    CrewEvidenceKind = "agent_usage_summary"
+	CrewEvidenceManualHandoffPattern CrewEvidenceKind = "manual_handoff_pattern"
+	CrewEvidenceRoomHandoff          CrewEvidenceKind = "room_handoff"
+	CrewEvidenceRoutineOverlap       CrewEvidenceKind = "routine_overlap"
+	CrewEvidenceTaskObservation      CrewEvidenceKind = "task_observation"
+	CrewEvidenceUserFeedback         CrewEvidenceKind = "user_feedback"
+	CrewEvidenceWorkItemOutcome      CrewEvidenceKind = "work_item_outcome"
+	CrewEvidenceWorkItemReassignment CrewEvidenceKind = "work_item_reassignment"
+)
+
+// Valid indicates whether the value is a known member of the CrewEvidenceKind enum.
+func (e CrewEvidenceKind) Valid() bool {
+	switch e {
+	case CrewEvidenceAgentUsageSummary:
+		return true
+	case CrewEvidenceManualHandoffPattern:
+		return true
+	case CrewEvidenceRoomHandoff:
+		return true
+	case CrewEvidenceRoutineOverlap:
+		return true
+	case CrewEvidenceTaskObservation:
+		return true
+	case CrewEvidenceUserFeedback:
+		return true
+	case CrewEvidenceWorkItemOutcome:
+		return true
+	case CrewEvidenceWorkItemReassignment:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewFactBasis.
+const (
+	CrewFactInferred       CrewFactBasis = "inferred_pattern"
+	CrewFactObserved       CrewFactBasis = "observed_fact"
+	CrewFactUserStatedGoal CrewFactBasis = "user_stated_goal"
+)
+
+// Valid indicates whether the value is a known member of the CrewFactBasis enum.
+func (e CrewFactBasis) Valid() bool {
+	switch e {
+	case CrewFactInferred:
+		return true
+	case CrewFactObserved:
+		return true
+	case CrewFactUserStatedGoal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewFeedbackOutcome.
+const (
+	CrewFeedbackKeepHelpful     CrewFeedbackOutcome = "keep_helpful"
+	CrewFeedbackRevertPreferred CrewFeedbackOutcome = "revert_preferred"
+	CrewFeedbackTweakNeeded     CrewFeedbackOutcome = "tweak_needed"
+)
+
+// Valid indicates whether the value is a known member of the CrewFeedbackOutcome enum.
+func (e CrewFeedbackOutcome) Valid() bool {
+	switch e {
+	case CrewFeedbackKeepHelpful:
+		return true
+	case CrewFeedbackRevertPreferred:
+		return true
+	case CrewFeedbackTweakNeeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewFollowupKind.
+const (
+	CrewFollowupArchiveHelper     CrewFollowupKind = "archive_helper"
+	CrewFollowupCreateHelper      CrewFollowupKind = "create_helper"
+	CrewFollowupHandoffExperience CrewFollowupKind = "handoff_experience"
+	CrewFollowupRoutineAdjustment CrewFollowupKind = "routine_adjustment"
+)
+
+// Valid indicates whether the value is a known member of the CrewFollowupKind enum.
+func (e CrewFollowupKind) Valid() bool {
+	switch e {
+	case CrewFollowupArchiveHelper:
+		return true
+	case CrewFollowupCreateHelper:
+		return true
+	case CrewFollowupHandoffExperience:
+		return true
+	case CrewFollowupRoutineAdjustment:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewGroupPurposeSlot.
+const (
+	CrewGroupSlotFinishedShelf CrewGroupPurposeSlot = "finished_shelf"
+	CrewGroupSlotOnDemandQA    CrewGroupPurposeSlot = "on_demand_qa"
+	CrewGroupSlotOneTimeGoal   CrewGroupPurposeSlot = "one_time_goal"
+	CrewGroupSlotOngoingHelp   CrewGroupPurposeSlot = "ongoing_help"
+	CrewGroupSlotScenarioEntry CrewGroupPurposeSlot = "scenario_entry"
+)
+
+// Valid indicates whether the value is a known member of the CrewGroupPurposeSlot enum.
+func (e CrewGroupPurposeSlot) Valid() bool {
+	switch e {
+	case CrewGroupSlotFinishedShelf:
+		return true
+	case CrewGroupSlotOnDemandQA:
+		return true
+	case CrewGroupSlotOneTimeGoal:
+		return true
+	case CrewGroupSlotOngoingHelp:
+		return true
+	case CrewGroupSlotScenarioEntry:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewHandoffMode.
+const (
+	CrewHandoffAskUserFirst CrewHandoffMode = "ask_user_first"
+	CrewHandoffDirectReport CrewHandoffMode = "direct_report"
+	CrewHandoffOnDemand     CrewHandoffMode = "on_demand"
+)
+
+// Valid indicates whether the value is a known member of the CrewHandoffMode enum.
+func (e CrewHandoffMode) Valid() bool {
+	switch e {
+	case CrewHandoffAskUserFirst:
+		return true
+	case CrewHandoffDirectReport:
+		return true
+	case CrewHandoffOnDemand:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewHelperSummaryStatus.
+const (
+	CrewHelperStatusActive   CrewHelperSummaryStatus = "active"
+	CrewHelperStatusArchived CrewHelperSummaryStatus = "archived"
+)
+
+// Valid indicates whether the value is a known member of the CrewHelperSummaryStatus enum.
+func (e CrewHelperSummaryStatus) Valid() bool {
+	switch e {
+	case CrewHelperStatusActive:
+		return true
+	case CrewHelperStatusArchived:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewOperationKind.
+const (
+	CrewOpAssignGroupMember  CrewOperationKind = "assign_group_member"
+	CrewOpRemoveGroupMember  CrewOperationKind = "remove_group_member"
+	CrewOpRemoveScenarioRole CrewOperationKind = "remove_scenario_role"
+	CrewOpSetScenarioRole    CrewOperationKind = "set_scenario_role"
+	CrewOpUpsertGroup        CrewOperationKind = "upsert_group"
+	CrewOpUpsertScenario     CrewOperationKind = "upsert_scenario"
+)
+
+// Valid indicates whether the value is a known member of the CrewOperationKind enum.
+func (e CrewOperationKind) Valid() bool {
+	switch e {
+	case CrewOpAssignGroupMember:
+		return true
+	case CrewOpRemoveGroupMember:
+		return true
+	case CrewOpRemoveScenarioRole:
+		return true
+	case CrewOpSetScenarioRole:
+		return true
+	case CrewOpUpsertGroup:
+		return true
+	case CrewOpUpsertScenario:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewOperationTargetKind.
+const (
+	CrewOpTargetGroup    CrewOperationTargetKind = "group"
+	CrewOpTargetHelper   CrewOperationTargetKind = "helper"
+	CrewOpTargetScenario CrewOperationTargetKind = "scenario"
+)
+
+// Valid indicates whether the value is a known member of the CrewOperationTargetKind enum.
+func (e CrewOperationTargetKind) Valid() bool {
+	switch e {
+	case CrewOpTargetGroup:
+		return true
+	case CrewOpTargetHelper:
+		return true
+	case CrewOpTargetScenario:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewResolveRouteResponseRouteMode.
+const (
+	CrewResolvedRouteCrewScenario       CrewResolveRouteResponseRouteMode = "crew_scenario"
+	CrewResolvedRouteSingleHelperDirect CrewResolveRouteResponseRouteMode = "single_helper_direct"
+)
+
+// Valid indicates whether the value is a known member of the CrewResolveRouteResponseRouteMode enum.
+func (e CrewResolveRouteResponseRouteMode) Valid() bool {
+	switch e {
+	case CrewResolvedRouteCrewScenario:
+		return true
+	case CrewResolvedRouteSingleHelperDirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewReviewReadiness.
+const (
+	CrewReviewInsufficientData CrewReviewReadiness = "insufficient_data"
+	CrewReviewReady            CrewReviewReadiness = "ready"
+)
+
+// Valid indicates whether the value is a known member of the CrewReviewReadiness enum.
+func (e CrewReviewReadiness) Valid() bool {
+	switch e {
+	case CrewReviewInsufficientData:
+		return true
+	case CrewReviewReady:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewRoleKind.
+const (
+	CrewRoleCoordinator CrewRoleKind = "coordinator"
+	CrewRoleReference   CrewRoleKind = "reference"
+	CrewRoleReviewer    CrewRoleKind = "reviewer"
+	CrewRoleSpecialist  CrewRoleKind = "specialist"
+)
+
+// Valid indicates whether the value is a known member of the CrewRoleKind enum.
+func (e CrewRoleKind) Valid() bool {
+	switch e {
+	case CrewRoleCoordinator:
+		return true
+	case CrewRoleReference:
+		return true
+	case CrewRoleReviewer:
+		return true
+	case CrewRoleSpecialist:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewRoutePreviewMode.
+const (
+	CrewRouteModeCrewScenario  CrewRoutePreviewMode = "crew_scenario"
+	CrewRouteModeManualHandoff CrewRoutePreviewMode = "manual_handoff"
+	CrewRouteModeSingleHelper  CrewRoutePreviewMode = "single_helper"
+)
+
+// Valid indicates whether the value is a known member of the CrewRoutePreviewMode enum.
+func (e CrewRoutePreviewMode) Valid() bool {
+	switch e {
+	case CrewRouteModeCrewScenario:
+		return true
+	case CrewRouteModeManualHandoff:
+		return true
+	case CrewRouteModeSingleHelper:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewSuggestionOrigin.
+const (
+	CrewSuggestionOriginManual    CrewSuggestionOrigin = "manual"
+	CrewSuggestionOriginProactive CrewSuggestionOrigin = "proactive"
+)
+
+// Valid indicates whether the value is a known member of the CrewSuggestionOrigin enum.
+func (e CrewSuggestionOrigin) Valid() bool {
+	switch e {
+	case CrewSuggestionOriginManual:
+		return true
+	case CrewSuggestionOriginProactive:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewSuggestionStatus.
+const (
+	CrewSuggestionStatusApplied    CrewSuggestionStatus = "applied"
+	CrewSuggestionStatusDismissed  CrewSuggestionStatus = "dismissed"
+	CrewSuggestionStatusExpired    CrewSuggestionStatus = "expired"
+	CrewSuggestionStatusProposed   CrewSuggestionStatus = "proposed"
+	CrewSuggestionStatusSnoozed    CrewSuggestionStatus = "snoozed"
+	CrewSuggestionStatusSuperseded CrewSuggestionStatus = "superseded"
+)
+
+// Valid indicates whether the value is a known member of the CrewSuggestionStatus enum.
+func (e CrewSuggestionStatus) Valid() bool {
+	switch e {
+	case CrewSuggestionStatusApplied:
+		return true
+	case CrewSuggestionStatusDismissed:
+		return true
+	case CrewSuggestionStatusExpired:
+		return true
+	case CrewSuggestionStatusProposed:
+		return true
+	case CrewSuggestionStatusSnoozed:
+		return true
+	case CrewSuggestionStatusSuperseded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewTemplateKind.
+const (
+	CrewTemplateByPurpose     CrewTemplateKind = "by_purpose"
+	CrewTemplateExpertPanel   CrewTemplateKind = "expert_panel"
+	CrewTemplateLifeAssistant CrewTemplateKind = "life_assistant"
+)
+
+// Valid indicates whether the value is a known member of the CrewTemplateKind enum.
+func (e CrewTemplateKind) Valid() bool {
+	switch e {
+	case CrewTemplateByPurpose:
+		return true
+	case CrewTemplateExpertPanel:
+		return true
+	case CrewTemplateLifeAssistant:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewTemplateLens.
+const (
+	CrewTemplateLensAuto          CrewTemplateLens = "auto"
+	CrewTemplateLensByPurpose     CrewTemplateLens = "by_purpose"
+	CrewTemplateLensExpertPanel   CrewTemplateLens = "expert_panel"
+	CrewTemplateLensLifeAssistant CrewTemplateLens = "life_assistant"
+)
+
+// Valid indicates whether the value is a known member of the CrewTemplateLens enum.
+func (e CrewTemplateLens) Valid() bool {
+	switch e {
+	case CrewTemplateLensAuto:
+		return true
+	case CrewTemplateLensByPurpose:
+		return true
+	case CrewTemplateLensExpertPanel:
+		return true
+	case CrewTemplateLensLifeAssistant:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewUnchangedGuaranteeCode.
+const (
+	CrewGuaranteeActiveTasksUnchanged        CrewUnchangedGuaranteeCode = "active_tasks_unchanged"
+	CrewGuaranteeHistoryPreserved            CrewUnchangedGuaranteeCode = "history_preserved"
+	CrewGuaranteeMemoryIsolated              CrewUnchangedGuaranteeCode = "memory_isolated"
+	CrewGuaranteeNoGroupChatCreated          CrewUnchangedGuaranteeCode = "no_group_chat_created"
+	CrewGuaranteePermissionsUnchanged        CrewUnchangedGuaranteeCode = "permissions_unchanged"
+	CrewGuaranteeRoutinesUnchanged           CrewUnchangedGuaranteeCode = "routines_unchanged"
+	CrewGuaranteeSingleHelperDirectPreserved CrewUnchangedGuaranteeCode = "single_helper_direct_preserved"
+)
+
+// Valid indicates whether the value is a known member of the CrewUnchangedGuaranteeCode enum.
+func (e CrewUnchangedGuaranteeCode) Valid() bool {
+	switch e {
+	case CrewGuaranteeActiveTasksUnchanged:
+		return true
+	case CrewGuaranteeHistoryPreserved:
+		return true
+	case CrewGuaranteeMemoryIsolated:
+		return true
+	case CrewGuaranteeNoGroupChatCreated:
+		return true
+	case CrewGuaranteePermissionsUnchanged:
+		return true
+	case CrewGuaranteeRoutinesUnchanged:
+		return true
+	case CrewGuaranteeSingleHelperDirectPreserved:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for DocumentSegmentPresentation.
 const (
 	Canvas DocumentSegmentPresentation = "canvas"
@@ -3933,6 +4425,9 @@ type AgentCreateTaskRequest struct {
 	// BaseBranch Optional Git base branch or ref used when worktree is true. Defaults to the repository HEAD.
 	BaseBranch *string `json:"base_branch,omitempty"`
 
+	// CrewScenarioId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CrewScenarioId *Id `json:"crew_scenario_id,omitempty"`
+
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
 
@@ -4089,6 +4584,9 @@ type AgentDispatchRequest struct {
 
 	// Content Self-contained instruction or brief for the target Specialist Agent.
 	Content string `json:"content"`
+
+	// CrewScenarioId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CrewScenarioId *Id `json:"crew_scenario_id,omitempty"`
 
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
@@ -6711,6 +7209,497 @@ type ConnectorAutoReminders struct {
 	Status        string `json:"status"`
 }
 
+// CrewAvailability defines model for CrewAvailability.
+type CrewAvailability struct {
+	ModelLabel *string                `json:"model_label,omitempty"`
+	ReasonCode *string                `json:"reason_code,omitempty"`
+	Status     CrewAvailabilityStatus `json:"status"`
+}
+
+// CrewAvailabilityStatus defines model for CrewAvailabilityStatus.
+type CrewAvailabilityStatus string
+
+// CrewBottleneck defines model for CrewBottleneck.
+type CrewBottleneck struct {
+	EvidenceIds    []string `json:"evidence_ids"`
+	HelperActorIds []Id     `json:"helper_actor_ids"`
+	Kind           string   `json:"kind"`
+	Summary        string   `json:"summary"`
+}
+
+// CrewDiagnoseRequest defines model for CrewDiagnoseRequest.
+type CrewDiagnoseRequest struct {
+	FocusPrompt *string `json:"focus_prompt,omitempty"`
+
+	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
+	TemplateLens       *CrewTemplateLens `json:"template_lens,omitempty"`
+	WindowDays         *int              `json:"window_days,omitempty"`
+}
+
+// CrewDiagnoseResponse defines model for CrewDiagnoseResponse.
+type CrewDiagnoseResponse struct {
+	CrewStateVersion int64          `json:"crew_state_version"`
+	ModelUsed        *string        `json:"model_used,omitempty"`
+	Suggestion       CrewSuggestion `json:"suggestion"`
+}
+
+// CrewDiagnosisVerdict defines model for CrewDiagnosisVerdict.
+type CrewDiagnosisVerdict string
+
+// CrewDryRunExample defines model for CrewDryRunExample.
+type CrewDryRunExample struct {
+	AfterSteps    []CrewDryRunExampleStep `json:"after_steps"`
+	BeforeSummary string                  `json:"before_summary"`
+	SampleRequest string                  `json:"sample_request"`
+}
+
+// CrewDryRunExampleStep defines model for CrewDryRunExampleStep.
+type CrewDryRunExampleStep struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId     *Id              `json:"actor_id,omitempty"`
+	HandoffMode *CrewHandoffMode `json:"handoff_mode,omitempty"`
+	OperationId *string          `json:"operation_id,omitempty"`
+	RoleKind    *CrewRoleKind    `json:"role_kind,omitempty"`
+	StepLabel   string           `json:"step_label"`
+}
+
+// CrewDryRunRequest defines model for CrewDryRunRequest.
+type CrewDryRunRequest struct {
+	OperationOverrides   *[]CrewOperationOverride `json:"operation_overrides,omitempty"`
+	SampleRequest        string                   `json:"sample_request"`
+	ScenarioKey          *string                  `json:"scenario_key,omitempty"`
+	SelectedOperationIds *[]string                `json:"selected_operation_ids,omitempty"`
+
+	// SuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SuggestionId *Id `json:"suggestion_id,omitempty"`
+}
+
+// CrewDryRunResponse defines model for CrewDryRunResponse.
+type CrewDryRunResponse struct {
+	AfterRoute                  CrewRoutePreview         `json:"after_route"`
+	BeforeRoute                 CrewRoutePreview         `json:"before_route"`
+	Dispatched                  bool                     `json:"dispatched"`
+	SampleRequest               string                   `json:"sample_request"`
+	SingleHelperDirectPreserved bool                     `json:"single_helper_direct_preserved"`
+	UnchangedGuarantees         []CrewUnchangedGuarantee `json:"unchanged_guarantees"`
+}
+
+// CrewEffectiveTemplateKind Template classification for a scenario, group, or suggestion, including mixed combinations.
+type CrewEffectiveTemplateKind string
+
+// CrewEvidenceItem defines model for CrewEvidenceItem.
+type CrewEvidenceItem struct {
+	Denominator    *int             `json:"denominator,omitempty"`
+	EvidenceId     string           `json:"evidence_id"`
+	HelperActorIds []Id             `json:"helper_actor_ids"`
+	Kind           CrewEvidenceKind `json:"kind"`
+	Numerator      *int             `json:"numerator,omitempty"`
+
+	// OccurredAt UTC timestamp in RFC 3339 format with an explicit offset.
+	OccurredAt *Timestamp `json:"occurred_at,omitempty"`
+	Summary    string     `json:"summary"`
+	WindowDays int        `json:"window_days"`
+}
+
+// CrewEvidenceKind defines model for CrewEvidenceKind.
+type CrewEvidenceKind string
+
+// CrewFact defines model for CrewFact.
+type CrewFact struct {
+	Basis       CrewFactBasis `json:"basis"`
+	EvidenceIds []string      `json:"evidence_ids"`
+	Statement   string        `json:"statement"`
+}
+
+// CrewFactBasis defines model for CrewFactBasis.
+type CrewFactBasis string
+
+// CrewFeedbackOutcome defines model for CrewFeedbackOutcome.
+type CrewFeedbackOutcome string
+
+// CrewFeedbackRecord defines model for CrewFeedbackRecord.
+type CrewFeedbackRecord struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id      Id                  `json:"id"`
+	Note    *string             `json:"note,omitempty"`
+	Outcome CrewFeedbackOutcome `json:"outcome"`
+
+	// RevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RevisionId Id `json:"revision_id"`
+}
+
+// CrewFollowupKind defines model for CrewFollowupKind.
+type CrewFollowupKind string
+
+// CrewGroup defines model for CrewGroup.
+type CrewGroup struct {
+	GroupKey string `json:"group_key"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id             Id     `json:"id"`
+	MemberActorIds []Id   `json:"member_actor_ids"`
+	Name           string `json:"name"`
+
+	// PurposeSlot Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
+	PurposeSlot CrewGroupPurposeSlot `json:"purpose_slot"`
+	Revision    int64                `json:"revision"`
+
+	// TemplateKind Template classification for a scenario, group, or suggestion, including mixed combinations.
+	TemplateKind CrewEffectiveTemplateKind `json:"template_kind"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// CrewGroupPurposeSlot Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
+type CrewGroupPurposeSlot string
+
+// CrewHandoffMode defines model for CrewHandoffMode.
+type CrewHandoffMode string
+
+// CrewHelperSummary defines model for CrewHelperSummary.
+type CrewHelperSummary struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId         Id                      `json:"actor_id"`
+	AvatarKey       *string                 `json:"avatar_key,omitempty"`
+	Description     string                  `json:"description"`
+	DisplayName     string                  `json:"display_name"`
+	EligibleForCrew bool                    `json:"eligible_for_crew"`
+	GroupIds        []Id                    `json:"group_ids"`
+	ScenarioIds     []Id                    `json:"scenario_ids"`
+	Status          CrewHelperSummaryStatus `json:"status"`
+}
+
+// CrewHelperSummaryStatus defines model for CrewHelperSummary.Status.
+type CrewHelperSummaryStatus string
+
+// CrewOperationKind defines model for CrewOperationKind.
+type CrewOperationKind string
+
+// CrewOperationOverride defines model for CrewOperationOverride.
+type CrewOperationOverride struct {
+	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	EntryAgentActorId *Id              `json:"entry_agent_actor_id,omitempty"`
+	GroupName         *string          `json:"group_name,omitempty"`
+	HandoffMode       *CrewHandoffMode `json:"handoff_mode,omitempty"`
+
+	// HandoffToActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	HandoffToActorId *Id    `json:"handoff_to_actor_id,omitempty"`
+	OperationId      string `json:"operation_id"`
+
+	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetActorId *Id `json:"target_actor_id,omitempty"`
+}
+
+// CrewOperationPayload defines model for CrewOperationPayload.
+type CrewOperationPayload struct {
+	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	EntryAgentActorId *Id              `json:"entry_agent_actor_id,omitempty"`
+	GroupKey          *string          `json:"group_key,omitempty"`
+	GroupName         *string          `json:"group_name,omitempty"`
+	HandoffMode       *CrewHandoffMode `json:"handoff_mode,omitempty"`
+
+	// HandoffToActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	HandoffToActorId *Id   `json:"handoff_to_actor_id,omitempty"`
+	MemberActorIds   *[]Id `json:"member_actor_ids,omitempty"`
+
+	// PurposeSlot Organizational placement slot for a crew group. finished_shelf only organizes completed scenarios visually and never archives an underlying Helper.
+	PurposeSlot    *CrewGroupPurposeSlot `json:"purpose_slot,omitempty"`
+	Responsibility *string               `json:"responsibility,omitempty"`
+	RoleKind       *CrewRoleKind         `json:"role_kind,omitempty"`
+	ScenarioKey    *string               `json:"scenario_key,omitempty"`
+	ScenarioName   *string               `json:"scenario_name,omitempty"`
+
+	// TemplateKind Template classification for a scenario, group, or suggestion, including mixed combinations.
+	TemplateKind *CrewEffectiveTemplateKind `json:"template_kind,omitempty"`
+}
+
+// CrewOperationTargetKind defines model for CrewOperationTargetKind.
+type CrewOperationTargetKind string
+
+// CrewOutOfScopeFollowup defines model for CrewOutOfScopeFollowup.
+type CrewOutOfScopeFollowup struct {
+	Kind                         CrewFollowupKind `json:"kind"`
+	RequiresSeparateConfirmation bool             `json:"requires_separate_confirmation"`
+	Summary                      string           `json:"summary"`
+
+	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetActorId *Id `json:"target_actor_id,omitempty"`
+}
+
+// CrewOverview defines model for CrewOverview.
+type CrewOverview struct {
+	ActiveSuggestion *CrewSuggestion `json:"active_suggestion,omitempty"`
+
+	// AnotherMeRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AnotherMeRoomId   *Id                      `json:"another_me_room_id,omitempty"`
+	Availability      CrewAvailability         `json:"availability"`
+	CrewStateVersion  int64                    `json:"crew_state_version"`
+	Groups            []CrewGroup              `json:"groups"`
+	Helpers           []CrewHelperSummary      `json:"helpers"`
+	Preferences       CrewPreferences          `json:"preferences"`
+	RecentRevisions   []CrewRevisionSummary    `json:"recent_revisions"`
+	RecentSuggestions []CrewSuggestion         `json:"recent_suggestions"`
+	Scenarios         []CrewScenario           `json:"scenarios"`
+	Templates         []CrewTemplateDefinition `json:"templates"`
+}
+
+// CrewPreferences defines model for CrewPreferences.
+type CrewPreferences struct {
+	DeclinedMatterKeys []string           `json:"declined_matter_keys"`
+	PreferredTemplates []CrewTemplateKind `json:"preferred_templates"`
+	ProactiveEnabled   bool               `json:"proactive_enabled"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// CrewProposedOperation defines model for CrewProposedOperation.
+type CrewProposedOperation struct {
+	AfterSummary  string               `json:"after_summary"`
+	BeforeSummary string               `json:"before_summary"`
+	EvidenceIds   []string             `json:"evidence_ids"`
+	ImpactScope   string               `json:"impact_scope"`
+	Kind          CrewOperationKind    `json:"kind"`
+	OperationId   string               `json:"operation_id"`
+	Payload       CrewOperationPayload `json:"payload"`
+	Selectable    bool                 `json:"selectable"`
+
+	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetActorId *Id                     `json:"target_actor_id,omitempty"`
+	TargetKind    CrewOperationTargetKind `json:"target_kind"`
+	TargetLabel   string                  `json:"target_label"`
+
+	// TemplateLens Template classification for a scenario, group, or suggestion, including mixed combinations.
+	TemplateLens CrewEffectiveTemplateKind `json:"template_lens"`
+}
+
+// CrewResolveRouteRequest defines model for CrewResolveRouteRequest.
+type CrewResolveRouteRequest struct {
+	DirectQa *bool `json:"direct_qa,omitempty"`
+
+	// ScenarioId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ScenarioId  *Id     `json:"scenario_id,omitempty"`
+	ScenarioKey *string `json:"scenario_key,omitempty"`
+
+	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetActorId *Id `json:"target_actor_id,omitempty"`
+}
+
+// CrewResolveRouteResponse defines model for CrewResolveRouteResponse.
+type CrewResolveRouteResponse struct {
+	CrewStateVersion int64 `json:"crew_state_version"`
+
+	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	EntryAgentActorId *Id                               `json:"entry_agent_actor_id,omitempty"`
+	RolePlan          []CrewScenarioRole                `json:"role_plan"`
+	RouteMode         CrewResolveRouteResponseRouteMode `json:"route_mode"`
+
+	// ScenarioId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ScenarioId                  *Id     `json:"scenario_id,omitempty"`
+	ScenarioKey                 *string `json:"scenario_key,omitempty"`
+	ScenarioName                *string `json:"scenario_name,omitempty"`
+	SingleHelperDirectPreserved bool    `json:"single_helper_direct_preserved"`
+}
+
+// CrewResolveRouteResponseRouteMode defines model for CrewResolveRouteResponse.RouteMode.
+type CrewResolveRouteResponseRouteMode string
+
+// CrewReviewReadiness defines model for CrewReviewReadiness.
+type CrewReviewReadiness string
+
+// CrewRevisionReview defines model for CrewRevisionReview.
+type CrewRevisionReview struct {
+	After                  CrewWindowMetrics    `json:"after"`
+	Before                 CrewWindowMetrics    `json:"before"`
+	Feedback               []CrewFeedbackRecord `json:"feedback"`
+	MinimumComparableTasks int                  `json:"minimum_comparable_tasks"`
+	Readiness              CrewReviewReadiness  `json:"readiness"`
+
+	// RevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RevisionId Id `json:"revision_id"`
+}
+
+// CrewRevisionSummary defines model for CrewRevisionSummary.
+type CrewRevisionSummary struct {
+	// AppliedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AppliedAt           Timestamp `json:"applied_at"`
+	AppliedCrewVersion  int64     `json:"applied_crew_version"`
+	AppliedOperationIds []string  `json:"applied_operation_ids"`
+	BaseCrewVersion     int64     `json:"base_crew_version"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id     Id                 `json:"id"`
+	Review CrewRevisionReview `json:"review"`
+
+	// SuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SuggestionId *Id    `json:"suggestion_id,omitempty"`
+	Summary      string `json:"summary"`
+
+	// TemplateKind Template classification for a scenario, group, or suggestion, including mixed combinations.
+	TemplateKind      CrewEffectiveTemplateKind `json:"template_kind"`
+	UndoBlockedReason *string                   `json:"undo_blocked_reason,omitempty"`
+	Undoable          bool                      `json:"undoable"`
+
+	// UndoneAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UndoneAt *Timestamp `json:"undone_at,omitempty"`
+	WarmNote *string    `json:"warm_note,omitempty"`
+}
+
+// CrewRoleKind defines model for CrewRoleKind.
+type CrewRoleKind string
+
+// CrewRoutePreview defines model for CrewRoutePreview.
+type CrewRoutePreview struct {
+	Mode         CrewRoutePreviewMode `json:"mode"`
+	ScenarioKey  *string              `json:"scenario_key,omitempty"`
+	ScenarioName *string              `json:"scenario_name,omitempty"`
+	Steps        []CrewRouteStep      `json:"steps"`
+	Summary      string               `json:"summary"`
+}
+
+// CrewRoutePreviewMode defines model for CrewRoutePreview.Mode.
+type CrewRoutePreviewMode string
+
+// CrewRouteStep defines model for CrewRouteStep.
+type CrewRouteStep struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId     *Id              `json:"actor_id,omitempty"`
+	DisplayName *string          `json:"display_name,omitempty"`
+	HandoffMode *CrewHandoffMode `json:"handoff_mode,omitempty"`
+	Label       string           `json:"label"`
+	RoleKind    *CrewRoleKind    `json:"role_kind,omitempty"`
+}
+
+// CrewScenario defines model for CrewScenario.
+type CrewScenario struct {
+	// EntryAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	EntryAgentActorId Id `json:"entry_agent_actor_id"`
+
+	// GroupId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GroupId *Id `json:"group_id,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                          Id                 `json:"id"`
+	Name                        string             `json:"name"`
+	Revision                    int64              `json:"revision"`
+	Roles                       []CrewScenarioRole `json:"roles"`
+	ScenarioKey                 string             `json:"scenario_key"`
+	SingleHelperDirectPreserved bool               `json:"single_helper_direct_preserved"`
+
+	// TemplateKind Template classification for a scenario, group, or suggestion, including mixed combinations.
+	TemplateKind CrewEffectiveTemplateKind `json:"template_kind"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// CrewScenarioRole defines model for CrewScenarioRole.
+type CrewScenarioRole struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId     Id              `json:"actor_id"`
+	DisplayName string          `json:"display_name"`
+	HandoffMode CrewHandoffMode `json:"handoff_mode"`
+
+	// HandoffToActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	HandoffToActorId *Id          `json:"handoff_to_actor_id,omitempty"`
+	Ordinal          int          `json:"ordinal"`
+	Responsibility   string       `json:"responsibility"`
+	RoleKind         CrewRoleKind `json:"role_kind"`
+}
+
+// CrewSuggestion defines model for CrewSuggestion.
+type CrewSuggestion struct {
+	// AppliedRevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AppliedRevisionId  *Id              `json:"applied_revision_id,omitempty"`
+	BaseCrewVersion    int64            `json:"base_crew_version"`
+	Bottlenecks        []CrewBottleneck `json:"bottlenecks"`
+	ClarifyingQuestion *string          `json:"clarifying_question,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt     Timestamp          `json:"created_at"`
+	DryRunExample *CrewDryRunExample `json:"dry_run_example,omitempty"`
+	EvidenceItems []CrewEvidenceItem `json:"evidence_items"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt Timestamp  `json:"expires_at"`
+	Facts     []CrewFact `json:"facts"`
+	Headline  string     `json:"headline"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                  Id                       `json:"id"`
+	MatterKey           string                   `json:"matter_key"`
+	ModelUsed           *string                  `json:"model_used,omitempty"`
+	Operations          []CrewProposedOperation  `json:"operations"`
+	Origin              CrewSuggestionOrigin     `json:"origin"`
+	OutOfScopeFollowups []CrewOutOfScopeFollowup `json:"out_of_scope_followups"`
+
+	// RecommendedTemplate Template classification for a scenario, group, or suggestion, including mixed combinations.
+	RecommendedTemplate CrewEffectiveTemplateKind `json:"recommended_template"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil          *Timestamp               `json:"snoozed_until,omitempty"`
+	Stale                 bool                     `json:"stale"`
+	StaleReason           *string                  `json:"stale_reason,omitempty"`
+	Status                CrewSuggestionStatus     `json:"status"`
+	SuggestedFocusPrompts *[]string                `json:"suggested_focus_prompts,omitempty"`
+	Summary               string                   `json:"summary"`
+	TemplateLens          CrewTemplateLens         `json:"template_lens"`
+	UncertaintyNote       *string                  `json:"uncertainty_note,omitempty"`
+	UnchangedGuarantees   []CrewUnchangedGuarantee `json:"unchanged_guarantees"`
+	Verdict               CrewDiagnosisVerdict     `json:"verdict"`
+	WarmNote              *string                  `json:"warm_note,omitempty"`
+}
+
+// CrewSuggestionOrigin defines model for CrewSuggestionOrigin.
+type CrewSuggestionOrigin string
+
+// CrewSuggestionStatus defines model for CrewSuggestionStatus.
+type CrewSuggestionStatus string
+
+// CrewTemplateDefinition defines model for CrewTemplateDefinition.
+type CrewTemplateDefinition struct {
+	Combinable bool `json:"combinable"`
+
+	// Id Built-in combinable organization lens. Clients localize labels in plain user-facing language without exposing internal methodology names.
+	Id         CrewTemplateKind `json:"id"`
+	LabelKey   string           `json:"label_key"`
+	SummaryKey string           `json:"summary_key"`
+}
+
+// CrewTemplateKind Built-in combinable organization lens. Clients localize labels in plain user-facing language without exposing internal methodology names.
+type CrewTemplateKind string
+
+// CrewTemplateLens defines model for CrewTemplateLens.
+type CrewTemplateLens string
+
+// CrewUnchangedGuarantee defines model for CrewUnchangedGuarantee.
+type CrewUnchangedGuarantee struct {
+	Code CrewUnchangedGuaranteeCode `json:"code"`
+}
+
+// CrewUnchangedGuaranteeCode defines model for CrewUnchangedGuaranteeCode.
+type CrewUnchangedGuaranteeCode string
+
+// CrewWindowMetrics defines model for CrewWindowMetrics.
+type CrewWindowMetrics struct {
+	ComparableTaskCount int `json:"comparable_task_count"`
+	ManualHandoffCount  int `json:"manual_handoff_count"`
+	ReassignmentCount   int `json:"reassignment_count"`
+	RepeatReminderCount int `json:"repeat_reminder_count"`
+
+	// Since UTC timestamp in RFC 3339 format with an explicit offset.
+	Since      *Timestamp `json:"since,omitempty"`
+	WindowDays int        `json:"window_days"`
+}
+
 // Cursor Opaque pagination cursor. Clients must not parse or modify it.
 type Cursor = string
 
@@ -8129,6 +9118,9 @@ type WorkItemState string
 // CLIFileDocumentId defines model for CLIFileDocumentId.
 type CLIFileDocumentId = string
 
+// BadGateway Standard failure envelope for every TeamHub Agent API operation.
+type BadGateway = AgentApiErrorEnvelope
+
 // BadRequest Standard failure envelope for every TeamHub Agent API operation.
 type BadRequest = AgentApiErrorEnvelope
 
@@ -8446,6 +9438,15 @@ type GetAgentComputerPermissionsJSONRequestBody = GetAgentComputerPermissionsJSO
 
 // SubmitAgentCreationApprovalRequestJSONRequestBody defines body for SubmitAgentCreationApprovalRequest for application/json ContentType.
 type SubmitAgentCreationApprovalRequestJSONRequestBody = AgentRoomCreationApprovalRequest
+
+// DiagnoseAgentCliCrewJSONRequestBody defines body for DiagnoseAgentCliCrew for application/json ContentType.
+type DiagnoseAgentCliCrewJSONRequestBody = CrewDiagnoseRequest
+
+// DryRunAgentCliCrewJSONRequestBody defines body for DryRunAgentCliCrew for application/json ContentType.
+type DryRunAgentCliCrewJSONRequestBody = CrewDryRunRequest
+
+// ResolveAgentCliCrewRouteJSONRequestBody defines body for ResolveAgentCliCrewRoute for application/json ContentType.
+type ResolveAgentCliCrewRouteJSONRequestBody = CrewResolveRouteRequest
 
 // SendAgentDirectMessageJSONRequestBody defines body for SendAgentDirectMessage for application/json ContentType.
 type SendAgentDirectMessageJSONRequestBody = AgentSendDirectMessageRequest

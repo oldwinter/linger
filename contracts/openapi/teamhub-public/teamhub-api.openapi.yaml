@@ -65,6 +65,8 @@ tags:
     description: Human-private monthly perforated receipt stubs, single cross-time slow flashback cards, and silent 14-day undercurrent observations with permanent secret and path redaction.
   - name: Personal Pulse
     description: Local-first Moments editorial editions, Ideas signal alchemy desk, and Host-Verified Autonomous Goals wired to Work Items, Proactive Rules, and Another Me.
+  - name: Crew
+    description: Another Me built-in helper crew diagnosis, mixable templates, preview/dry-run, human-confirmed grouping and scenario division of labor, undo, and feedback.
 security:
   - sessionCookie: []
 paths:
@@ -7389,6 +7391,28 @@ paths:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoal'
   /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoalSpawnWorkItem'
+  /v0/tenants/{tenantId}/crew/overview:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewOverview'
+  /v0/tenants/{tenantId}/crew/diagnose:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewDiagnose'
+  /v0/tenants/{tenantId}/crew/dry-run:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewDryRun'
+  /v0/tenants/{tenantId}/crew/suggestions/{suggestionId}/apply:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewSuggestionApply'
+  /v0/tenants/{tenantId}/crew/suggestions/{suggestionId}/action:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewSuggestionAction'
+  /v0/tenants/{tenantId}/crew/revisions/{revisionId}/undo:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewRevisionUndo'
+  /v0/tenants/{tenantId}/crew/revisions/{revisionId}/review:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewRevisionReview'
+  /v0/tenants/{tenantId}/crew/revisions/{revisionId}/feedback:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewRevisionFeedback'
+  /v0/tenants/{tenantId}/crew/preferences:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewPreferences'
+  /v0/tenants/{tenantId}/crew/scenarios/{scenarioId}/dispatch:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewScenarioDispatch'
+  /v0/tenants/{tenantId}/crew/observations/{observationId}/outcome:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewObservationOutcome'
   /v0/channels:
     get:
       tags: [Channels]
