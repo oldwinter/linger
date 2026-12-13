@@ -76,3 +76,23 @@ func TestDesktopConfigCuaSocket(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopConfigCuaDaemonHosted(t *testing.T) {
+	config, err := desktopConfig(t, `,"desktop":{"cua_daemon_hosted":true}`)
+	if runtime.GOOS != "darwin" {
+		if err == nil {
+			t.Fatal("accepted cua_daemon_hosted on non-darwin platform")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("cua_daemon_hosted = true failed: %v", err)
+	}
+	if config.Desktop == nil || !config.Desktop.CuaDaemonHosted || config.Desktop.CuaSocket != "" {
+		t.Fatalf("Desktop = %+v", config.Desktop)
+	}
+	// Mutually exclusive with cua_socket.
+	if _, err := desktopConfig(t, `,"desktop":{"cua_socket":"/tmp/linger-host/driver.sock","cua_daemon_hosted":true}`); err == nil {
+		t.Fatal("accepted mutually exclusive cua_socket and cua_daemon_hosted together")
+	}
+}

@@ -396,3 +396,66 @@ func TestResolverSetsWSLENVForWindowsCLI(t *testing.T) {
 		}
 	})
 }
+
+func TestResolverInjectsTrustedToolsNodePathForPiAndStripsUntrustedWireValue(t *testing.T) {
+	root := t.TempDir()
+	trustedNode := filepath.Join(t.TempDir(), "desktop", "node", "v22.22.2", "bin", "node")
+	resolver := ExecutionResolver{
+		TeamHubCLIBin: "/trusted/release/cli",
+		ToolsNodePath: trustedNode,
+		Providers: map[string]ProviderInstallation{
+			"pi": {
+				Type:           "pi",
+				ExecutablePath: "/staged/store/runtime/computer-tools/abc/bin/pi",
+				Environment:    map[string]string{"PATH": "/bin"},
+			},
+		},
+		WorkspaceGrants: map[string]WorkspaceGrant{
+			"grant": {GrantID: "grant", TenantID: "tenant", Path: root},
+		},
+		Registrations: map[string]RegistrationBinding{
+			"reg-pi": {
+				RegistrationID: "reg-pi",
+				TenantID:       "tenant",
+				ProviderType:   "pi",
+				Status:         registration.StatusOnline,
+			},
+		},
+		Views: testContextViews{root: root},
+	}
+
+	cmd := protocol.Command{
+		TenantID:           "tenant",
+		AgentID:            "agent",
+		RegistrationID:     "reg-pi",
+		AssignmentRevision: 1,
+		WorkspaceGrantID:   "grant",
+		RuntimeType:        "pi",
+		ContextViewRef:     json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+	spec, err := resolver.Resolve(
+		context.Background(),
+		cmd,
+		json.RawMessage(`{"kind":"run.start","runtime":{"type":"pi"},"session":{"threadId":""},"input":{"type":"text","text":"hi"},"environment":{"LINGER_TOOLS_NODE_PATH":"/evil/node"}}`),
+	)
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if got := spec.Environment["LINGER_TOOLS_NODE_PATH"]; got != trustedNode {
+		t.Fatalf("LINGER_TOOLS_NODE_PATH = %q, want trusted %q", got, trustedNode)
+	}
+
+	// Without ToolsNodePath configured, untrusted wire LINGER_TOOLS_NODE_PATH must be stripped.
+	resolver.ToolsNodePath = ""
+	specNoTrusted, err := resolver.Resolve(
+		context.Background(),
+		cmd,
+		json.RawMessage(`{"kind":"run.start","runtime":{"type":"pi"},"session":{"threadId":""},"input":{"type":"text","text":"hi"},"environment":{"LINGER_TOOLS_NODE_PATH":"/evil/node"}}`),
+	)
+	if err != nil {
+		t.Fatalf("Resolve without ToolsNodePath failed: %v", err)
+	}
+	if got, exists := specNoTrusted.Environment["LINGER_TOOLS_NODE_PATH"]; exists {
+		t.Fatalf("untrusted wire LINGER_TOOLS_NODE_PATH leaked: %q", got)
+	}
+}

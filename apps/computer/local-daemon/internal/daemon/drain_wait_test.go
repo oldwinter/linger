@@ -364,3 +364,81 @@ func TestBeginEndUpdateDrainPublishesImmediateHeartbeatAndPreservesActiveOps(t *
 		t.Fatalf("expected operation.cancelled with reason=%q after InterruptForUpdate", UpdateInstallShutdownReason)
 	}
 }
+
+func TestBeginUpdateDrainWithSnapshotReturnsAtomicLiveCountsUnderAdmissionLock(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeStart := daemonOperationStart("operation-snap-1", "agent-1")
+	stream := &ackingDrainStream{
+		start:  activeStart,
+		recvCh: make(chan protocol.Command, 4),
+	}
+	stream.recvCh <- protocol.Command{Type: protocol.CommandRunnerWelcome, ConnectionEpoch: 1}
+	stream.recvCh <- activeStart
+	started := make(chan struct{})
+
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		ControlPlane:      drainTestControlPlane{stream: stream},
+		IdentityStore:     fakeStore{value: device},
+		OperationResolver: fakeOperationResolver{},
+		Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+			return cancellableDrainBackend{started: started}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- d.runConnection(runCtx, device)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Operation did not start its Provider")
+	}
+	awaitOperationStarted(t, d)
+
+	// Add a synthetic in-flight model invocation alongside the running operation.
+	d.modelInvokeMu.Lock()
+	d.modelInvokes["invoke-1"] = &modelInvoke{}
+	d.modelInvokeMu.Unlock()
+
+	snap := d.BeginUpdateDrainWithSnapshot(UpdateInstallShutdownReason)
+	if !snap.Draining {
+		t.Fatal("expected snapshot Draining=true")
+	}
+	if snap.ActiveOperations < 1 {
+		t.Fatalf("snapshot ActiveOperations = %d, want >= 1", snap.ActiveOperations)
+	}
+	if snap.ActiveModelInvokes != 1 {
+		t.Fatalf("snapshot ActiveModelInvokes = %d, want 1", snap.ActiveModelInvokes)
+	}
+	if !d.IsDraining() {
+		t.Fatal("expected daemon IsDraining=true after BeginUpdateDrainWithSnapshot")
+	}
+
+	// Clean up and verify EndUpdateDrain reopens and subsequent snapshot reports (0, 0).
+	d.modelInvokeMu.Lock()
+	delete(d.modelInvokes, "invoke-1")
+	d.modelInvokeMu.Unlock()
+	intCtx, cancelInt := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelInt()
+	d.InterruptForUpdate(intCtx, UpdateInstallShutdownReason)
+	if !d.EndUpdateDrain() {
+		t.Fatal("expected EndUpdateDrain=true")
+	}
+	idleSnap := d.BeginUpdateDrainWithSnapshot(UpdateInstallShutdownReason)
+	if idleSnap.ActiveOperations != 0 || idleSnap.ActiveModelInvokes != 0 || !idleSnap.Draining {
+		t.Fatalf("idle snapshot = %+v, want Draining=true and zero counts", idleSnap)
+	}
+
+	cancelRun()
+	<-runDone
+}

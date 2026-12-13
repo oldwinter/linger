@@ -31,6 +31,7 @@ export type BundledPiSpawn = (
 
 export interface BundledPiPrewarmerOptions {
   readonly computerToolsDir: string | (() => string);
+  readonly toolsNodePath?: string | (() => string | undefined);
   readonly log?: BundledPiPrewarmLogger;
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<NodeJS.ProcessEnv>;
@@ -223,6 +224,7 @@ function windowsSystemRoot(env: Readonly<NodeJS.ProcessEnv>): string {
  */
 export class BundledPiPrewarmer implements BundledPiPrewarmHost {
   readonly #computerToolsDir: string | (() => string);
+  readonly #toolsNodePath: string | (() => string | undefined) | undefined;
   readonly #log: BundledPiPrewarmLogger | undefined;
   readonly #platform: NodeJS.Platform;
   readonly #env: Readonly<NodeJS.ProcessEnv>;
@@ -237,6 +239,7 @@ export class BundledPiPrewarmer implements BundledPiPrewarmHost {
 
   constructor(options: BundledPiPrewarmerOptions) {
     this.#computerToolsDir = options.computerToolsDir;
+    this.#toolsNodePath = options.toolsNodePath;
     this.#log = options.log;
     this.#platform = options.platform ?? process.platform;
     this.#env = options.env ?? process.env;
@@ -282,10 +285,23 @@ export class BundledPiPrewarmer implements BundledPiPrewarmHost {
     }
 
     const startedAt = Date.now();
+    const childEnv = sanitizeChildEnv(this.#env);
+    let resolvedToolsNode: string | undefined;
+    try {
+      resolvedToolsNode =
+        typeof this.#toolsNodePath === "function"
+          ? this.#toolsNodePath()
+          : this.#toolsNodePath;
+    } catch {
+      resolvedToolsNode = undefined;
+    }
+    if (resolvedToolsNode?.trim()) {
+      childEnv.LINGER_TOOLS_NODE_PATH = resolvedToolsNode.trim();
+    }
     let child: BundledPiChild;
     try {
       child = this.#spawn(executable, ["--version"], {
-        env: sanitizeChildEnv(this.#env),
+        env: childEnv,
         stdio: "ignore",
         windowsHide: true,
         shell: false,

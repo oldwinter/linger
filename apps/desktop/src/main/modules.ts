@@ -41,7 +41,10 @@ export interface BusEvents {
   "computer.renamed": [];
   // The local server's installer reported new runtime or localmodels paths.
   "computer.runtime": [];
+  // An attached detached daemon differs from the expected shell/store binary.
+  "computer.binary_rotation_pending": [];
   "computer_use.changed": [apps: readonly ComputerUseApp[]];
+  "deferred-upgrade.changed": [];
   "diagnostics.changed": [];
   "driver-update.busy": [busy: boolean];
   "driver-update.changed": [];

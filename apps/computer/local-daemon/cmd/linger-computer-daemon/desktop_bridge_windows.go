@@ -25,6 +25,8 @@ func (*desktopBridge) SetComputerUseHandlers(func(string, int), func()) {}
 
 func (*desktopBridge) SetUpdateDrainHandlers(func(string), func(), func(string)) {}
 
+func (*desktopBridge) SetUpdateDrainSnapshotHandler(func(string) (bool, int, int)) {}
+
 func (*desktopBridge) Start(context.Context, desktopStatusSource, func(reason string)) error {
 	return errDesktopBridgeUnsupported
 }
