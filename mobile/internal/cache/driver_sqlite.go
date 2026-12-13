@@ -3,12 +3,9 @@ package cache
 import (
 	"context"
 	"database/sql"
-	"fmt"
-	"net/url"
 	"path/filepath"
+	"slices"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 type sqliteDB struct{ *sql.DB }
@@ -21,14 +18,13 @@ func builtinDefaultOpener(ctx context.Context, path string, busyTimeout time.Dur
 	if err != nil {
 		return nil, err
 	}
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
-	uri.RawQuery = url.Values{"_pragma": {fmt.Sprintf("busy_timeout(%d)", busyTimeout.Milliseconds())}}.Encode()
-	db, err := sql.Open("sqlite", uri.String())
+	driverName, dsn := sqliteDriverDSN(abs, busyTimeout)
+	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if err := db.PingContext(ctx); err != nil {
+	if err := configureSQLiteConn(ctx, db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -82,6 +78,11 @@ func (db sqliteDB) Query(ctx context.Context, query string, args ...any) (Rows, 
 		}
 		if err := rows.Scan(dest...); err != nil {
 			return Rows{}, err
+		}
+		for i, v := range row {
+			if b, ok := v.([]byte); ok {
+				row[i] = slices.Clone(b)
+			}
 		}
 		result.Values = append(result.Values, row)
 	}
