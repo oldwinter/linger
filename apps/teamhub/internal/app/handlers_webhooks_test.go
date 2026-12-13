@@ -175,6 +175,7 @@ func TestAgentWebhookCheckModelUsesOpaqueHandleAndOmitsSecrets(t *testing.T) {
 			Name:    "PR Alerts",
 			Adapter: webhook.AdapterGitHub,
 			Enabled: true,
+			Filters: webhook.FilterConfig{SubjectFrom: "auth.secret"},
 		},
 		Mode:               "deliveries",
 		TotalCount:         3,
@@ -189,7 +190,7 @@ func TestAgentWebhookCheckModelUsesOpaqueHandleAndOmitsSecrets(t *testing.T) {
 				Matched:        true,
 				Indeterminate:  false,
 				FailedRules:    []webhook.WhereRuleFailure{},
-				SubjectKey:     "oldwinter/linger#42",
+				SubjectKey:     "must-be-redacted-subject-secret",
 				PickedPreview: map[string]any{
 					"action":      "opened",
 					"secret_hash": "must-be-redacted-hash",
@@ -230,12 +231,15 @@ func TestAgentWebhookCheckModelUsesOpaqueHandleAndOmitsSecrets(t *testing.T) {
 	if model.IndeterminateCount != 1 || !model.Items[2].Indeterminate {
 		t.Fatalf("expected indeterminate_count=1 and items[2].indeterminate=true, got %+v", model)
 	}
+	if model.Items[0].SubjectKey == nil || *model.Items[0].SubjectKey != webhook.RedactedPreviewValue {
+		t.Fatalf("expected sensitive subject_key redacted, got %+v", model.Items[0].SubjectKey)
+	}
 	encoded, err := json.Marshal(model)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw := string(encoded)
-	for _, forbidden := range []string{realID, "ingest_path", "/hooks/v1/", "must-be-redacted-hash", "must-be-redacted-token"} {
+	for _, forbidden := range []string{realID, "ingest_path", "/hooks/v1/", "must-be-redacted-hash", "must-be-redacted-token", "must-be-redacted-subject-secret"} {
 		if strings.Contains(raw, forbidden) {
 			t.Fatalf("webhook check JSON leaked forbidden token %q: %s", forbidden, raw)
 		}
@@ -345,21 +349,36 @@ func TestCheckAgentWebhookHTTPSizeLimitsAndDeepRedaction(t *testing.T) {
 		}
 	}
 
-	// 4. Synthetic sample with top-level secret_hash, nested secret, and headers.Authorization leaks 0 secrets.
-	secretEnvelope := `{"webhook_id":"` + handle + `","payload":{"action":"opened","secret_hash":"top_secret_hash_val","auth":{"secret":"nested_secret_val"},"headers":{"Authorization":"Bearer nested_auth_val"}}}`
-	{
+	// 4. Synthetic sample with top-level secret_hash, nested auth.secret, and headers.Authorization
+	// leaks 0 secrets anywhere in the entire serialized JSON response — including when subject_from
+	// targets sensitive fields like auth.secret or headers.Authorization.
+	for _, subjectFrom := range []string{"", "auth.secret", "headers.Authorization"} {
+		filtersClause := ""
+		if subjectFrom != "" {
+			filtersClause = `,"filters":{"subject_from":"` + subjectFrom + `"}`
+		}
+		secretEnvelope := `{"webhook_id":"` + handle + `","payload":{"action":"opened","secret_hash":"top_secret_hash_val","auth":{"secret":"nested_secret_val"},"headers":{"Authorization":"Bearer nested_auth_val"}}` + filtersClause + `}`
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/check", bytes.NewBufferString(secretEnvelope))
 		c.Request.Header.Set("Content-Type", "application/json")
 		a.checkAgentWebhookWithRunner(c, auth, runner)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("secret redaction test status=%d want 200 body=%s", rec.Code, rec.Body.String())
+			t.Fatalf("secret redaction test (subject_from=%q) status=%d want 200 body=%s", subjectFrom, rec.Code, rec.Body.String())
 		}
 		rawResp := rec.Body.String()
 		for _, leaked := range []string{"top_secret_hash_val", "nested_secret_val", "nested_auth_val", realID} {
 			if strings.Contains(rawResp, leaked) {
-				t.Fatalf("HTTP webhook check response leaked %q: %s", leaked, rawResp)
+				t.Fatalf("HTTP webhook check response (subject_from=%q) leaked %q: %s", subjectFrom, leaked, rawResp)
+			}
+		}
+		if subjectFrom != "" {
+			var resp teamhubapi.AgentWebhookCheckResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.Items) != 1 || resp.Items[0].SubjectKey == nil || *resp.Items[0].SubjectKey != webhook.RedactedPreviewValue {
+				t.Fatalf("subject_from=%q: expected redacted subject_key, got %+v", subjectFrom, resp.Items)
 			}
 		}
 	}

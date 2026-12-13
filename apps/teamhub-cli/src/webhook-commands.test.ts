@@ -746,4 +746,104 @@ describe("webhook CLI commands", () => {
       "[INDETERMINATE] whd_22222222222222222222222222222222",
     );
   });
+
+  it("redacts sensitive subject_key values across serialized JSON and text output when subject_from targets secret fields", async () => {
+    const { root, env } = await setupRoom("room");
+    const hookId = "wh_0123456789abcdef0123456789abcdef";
+    const syntheticSecrets = [
+      "synthetic_auth_secret_999",
+      "synthetic_bearer_jwt_888",
+      "whsec_synthetic_inline_777",
+    ];
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(
+        typeof init?.body === "string" ? init.body : "{}",
+      ) as { filters?: { subject_from?: string } };
+      const subjectFrom = body.filters?.subject_from;
+      const simulatedSubject =
+        subjectFrom === "auth.secret"
+          ? syntheticSecrets[0]
+          : subjectFrom === "headers.Authorization"
+            ? `Bearer-${syntheticSecrets[1]}`
+            : syntheticSecrets[2];
+      return Response.json({
+        webhook_id: hookId,
+        webhook_name: "GitHub PRs",
+        adapter: "github",
+        enabled: true,
+        mode: "sample",
+        total_count: 1,
+        matched_count: 1,
+        unmatched_count: 0,
+        indeterminate_count: 0,
+        items: [
+          {
+            matched: true,
+            indeterminate: false,
+            failed_rules: [],
+            subject_key: simulatedSubject,
+            picked_preview: {
+              action: "opened",
+              auth: { secret: syntheticSecrets[0] },
+              headers: { Authorization: `Bearer ${syntheticSecrets[1]}` },
+              note: syntheticSecrets[2],
+            },
+          },
+        ],
+      });
+    });
+
+    for (const subjectFrom of [
+      "auth.secret",
+      "headers.Authorization",
+      "note",
+    ]) {
+      let jsonOut = "";
+      let textOut = "";
+      const baseArgs = [
+        "webhook",
+        "check",
+        hookId,
+        "--payload",
+        JSON.stringify({
+          action: "opened",
+          auth: { secret: syntheticSecrets[0] },
+          headers: { Authorization: `Bearer ${syntheticSecrets[1]}` },
+          note: syntheticSecrets[2],
+        }),
+        "--subject-from",
+        subjectFrom,
+      ];
+      const jsonCode = await runCli([...baseArgs, "--json"], {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          jsonOut += chunk;
+        },
+        stderr: () => {},
+      });
+      expect(jsonCode, subjectFrom).toBe(0);
+      const textCode = await runCli(baseArgs, {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          textOut += chunk;
+        },
+        stderr: () => {},
+      });
+      expect(textCode, subjectFrom).toBe(0);
+
+      // Hard assertion: entire serialized JSON string and text output contain 0 synthetic secrets.
+      for (const secret of syntheticSecrets) {
+        expect(jsonOut, `${subjectFrom} json`).not.toContain(secret);
+        expect(textOut, `${subjectFrom} text`).not.toContain(secret);
+      }
+      const parsed = JSON.parse(jsonOut) as {
+        items: Array<{ subject_key?: string }>;
+      };
+      expect(parsed.items[0]?.subject_key).toBe("[redacted]");
+    }
+  });
 });

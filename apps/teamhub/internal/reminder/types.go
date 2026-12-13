@@ -25,6 +25,7 @@ var (
 	ErrInvalid             = errors.New("reminder command is invalid")
 	ErrConflict            = errors.New("reminder state conflict")
 	ErrForbidden           = errors.New("reminder capability forbidden")
+	ErrSystemManaged       = fmt.Errorf("%w: system-managed routine", ErrForbidden)
 	ErrIdempotencyConflict = errors.New("reminder idempotency key reused")
 	ErrLimitReached        = errors.New("room reminder limit reached")
 	ErrMentionInvalid      = fmt.Errorf("%w: mention", ErrInvalid)

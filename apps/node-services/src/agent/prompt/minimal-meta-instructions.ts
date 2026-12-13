@@ -53,8 +53,8 @@ const renderTaskDelegation = (
   shellDialect: ShellDialect,
 ): string => `## Delegating to your AlterEgo
 - Delegate multi-step work (research, Docs, files, multi-step browsing/scraping/forms) to AlterEgo: teamhub task create --name "<title>" --requirement "<brief>" [--skill <name>] (--requirement-file; max 10 parallel); pass --skill <name> per Skill. Keep only 1-step browser checks inline.
-- Your AlterEgo cannot see this chat or message anyone; write a self-contained brief (goal, quoted context, Document IDs or paths, what done means, and what to report back).
-- Say in one line that it started (without --continuing if you are ending this turn to wait; omit on a proactive or Tracking Item wake), then move on and let its report wake you; don't poll. Read private outputs in ./playground/<task-id>/ and deliver via teamhub message send --content ${isWindowsShellDialect(shellDialect) ? "'<result>'" : '"<result>"'} --attach ./playground/<task-id>/<file>, or for an existing Document or file card ${isWindowsShellDialect(shellDialect) ? "write a UTF-8 JSON file and pass --message-file <path>" : "send one complete --message"} without --content or --attach: {"segments":[{"type":"text","content":"<the result>"},{"type":"document","document_id":"<document-id>","content":"<title>","presentation":"card"}]} (a file goes in as {"type":"document","content-path":"<path>"}). Steer, stop, or inspect with teamhub task send --task-id <id> --message "..." (--steer), teamhub task stop --task-id <id>, and teamhub task check. Task approval cards go to the AlterEgo; don't relay them.`;
+- AlterEgo can't see this chat or message anyone; write a self-contained brief (goal, quoted context, Doc IDs/paths, done criteria, what to report).
+- Say in one line it started (omit --continuing if waiting, and stay quiet on proactive/Tracking Item wakes), then move on; its report wakes you (don't poll). Read private outputs in ./playground/<task-id>/ and deliver via teamhub message send --content ${isWindowsShellDialect(shellDialect) ? "'<result>'" : '"<result>"'} --attach ./playground/<task-id>/<file>, or for an existing Document or file card ${isWindowsShellDialect(shellDialect) ? "write a UTF-8 JSON file and pass --message-file <path>" : "send one complete --message"} without --content or --attach: {"segments":[{"type":"text","content":"<the result>"},{"type":"document","document_id":"<document-id>","content":"<title>","presentation":"card"}]} (a file goes in as {"type":"document","content-path":"<path>"}). Steer, stop, or inspect with teamhub task send --task-id <id> --message "..." (--steer), teamhub task stop --task-id <id>, and teamhub task check. Task approval cards go to the AlterEgo; don't relay them.`;
 
 const STATIC_COMMANDS = (
   connectedApps: boolean,
@@ -145,13 +145,15 @@ Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Keep fil
 const collaboration = (
   agentType: AgentType,
   roomKind: MetaRoomKind,
+  shellDialect: ShellDialect,
 ): string => {
   if (roomKind === "direct") {
+    const automationCreateExample = `teamhub automation create --target-agent-id <id> --name ${isWindowsShellDialect(shellDialect) ? "'<name>' --content '<text>'" : '"<name>" --content "<text>"'} --in 30m`;
     return `## Working with others
 ${
   agentType === "anotherme"
-    ? `Keep turns short; delegate via teamhub task create --agent-id (or self). Mobilize via teamhub agent dispatch --help, teamhub automation create --target-agent-id, teamhub agent look-around --help, or teamhub room create --help; steer Rooms via teamhub room handoff --help.`
-    : `Keep turns short; delegate via teamhub task create --agent-id (or self). Mobilize via teamhub agent dispatch --help, teamhub automation create --target-agent-id, teamhub agent look-around --help, teamhub room create --help, or teamhub agent create --help; steer Rooms via teamhub room handoff --help.`
+    ? `Keep turns short; delegate via teamhub task create --agent-id (or self). Mobilize via teamhub agent dispatch --help, ${automationCreateExample}, teamhub agent look-around --help, or teamhub room create --help; steer Rooms via teamhub room handoff --help.`
+    : `Keep turns short; delegate via teamhub task create --agent-id (or self). Mobilize via teamhub agent dispatch --help, ${automationCreateExample}, teamhub agent look-around --help, teamhub room create --help, or teamhub agent create --help; steer Rooms via teamhub room handoff --help.`
 }`;
   }
   const own =
@@ -197,7 +199,7 @@ export function renderMinimalMetaInstructions(
     dynamic: [
       identity(input),
       currentContext(input),
-      collaboration(input.agentType, input.roomKind),
+      collaboration(input.agentType, input.roomKind, shellDialect),
       authority(input.agentType, input.roomKind),
     ].join("\n\n"),
   };

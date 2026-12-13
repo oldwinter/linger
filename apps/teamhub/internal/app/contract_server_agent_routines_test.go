@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,8 +43,8 @@ func TestAgentRoutineUpdateInputCarriesOnlyProvidedFields(t *testing.T) {
 	}
 
 	clock, timezone := "09:00", "Asia/Shanghai"
-	request.Schedule = &teamhubagentapi.AgentRoutineSchedule{
-		Kind: teamhubagentapi.AgentRoutineScheduleKind("daily"), Time: &clock, Timezone: &timezone,
+	request.Schedule = &teamhubagentapi.AgentRoutineScheduleInput{
+		Kind: teamhubagentapi.AgentRoutineScheduleInputKind("daily"), Time: &clock, Timezone: &timezone,
 	}
 	input, err = agentRoutineUpdateInput(request, "actor_room_agent", []byte(`{"expected_revision":7}`))
 	if err != nil {
@@ -91,7 +92,7 @@ func TestAgentRoutineUpdateInputCarriesOnlyProvidedFields(t *testing.T) {
 func TestAgentRoutineUpdateRejectsAnInvalidSchedule(t *testing.T) {
 	clock := "9:00"
 	request := teamhubagentapi.AgentUpdateRoutineRequest{
-		ExpectedRevision: 1, Schedule: &teamhubagentapi.AgentRoutineSchedule{Kind: "daily", Time: &clock},
+		ExpectedRevision: 1, Schedule: &teamhubagentapi.AgentRoutineScheduleInput{Kind: "daily", Time: &clock},
 	}
 	if _, err := agentRoutineUpdateInput(request, "actor_room_agent", nil); !errors.Is(err, reminder.ErrInvalid) {
 		t.Fatalf("err=%v want ErrInvalid", err)
@@ -121,6 +122,7 @@ func TestWriteAgentRoutineErrorReturns403ForForbiddenAndTaskContext(t *testing.T
 
 	for name, err := range map[string]error{
 		"reminder_forbidden": reminder.ErrForbidden,
+		"system_managed":     reminder.ErrSystemManaged,
 		"task_context":       agentauth.ErrTaskContextForbidden,
 		"external_non_owner": agentauth.ErrExternalNonOwnerForbidden,
 		"read_only_sweep":    agentauth.ErrReadOnlySweepForbidden,
@@ -239,6 +241,40 @@ func TestBuildAgentRoutineTriggerOptionsCoversAllSourcesAndRedactsWebhooks(t *te
 	}
 	if len(resp.WatchPrEventKinds) != 10 {
 		t.Fatalf("expected 10 dedicated watch-pr normalized event kinds, got %d", len(resp.WatchPrEventKinds))
+	}
+	watchPRDescByKind := map[string]string{}
+	for _, k := range resp.WatchPrEventKinds {
+		watchPRDescByKind[k.Kind] = k.Description
+	}
+	if !strings.Contains(strings.ToLower(watchPRDescByKind["ci_passed"]), "neutral") {
+		t.Fatalf("ci_passed description must document neutral conclusion mapping, got %q", watchPRDescByKind["ci_passed"])
+	}
+	if strings.Contains(strings.ToLower(watchPRDescByKind["ci_finished"]), "neutral") {
+		t.Fatalf("ci_finished description must not claim neutral maps to ci_finished, got %q", watchPRDescByKind["ci_finished"])
+	}
+	for _, tc := range []struct {
+		conclusion string
+		wantKind   string
+	}{
+		{"success", "ci_passed"},
+		{"neutral", "ci_passed"},
+		{"skipped", "ci_passed"},
+		{"cancelled", "ci_finished"},
+	} {
+		ev := proactive.NormalizeWatchPREvent(proactive.Event{
+			Kind: "check_run",
+			GitHub: &proactive.GitHubRef{
+				EventType:  "check_run",
+				Action:     "completed",
+				Conclusion: tc.conclusion,
+			},
+		}, proactive.SubscriptionKey{
+			SourceType:    proactive.SubscriptionSourceGitHub,
+			NormalizedKey: "oldwinter/linger#42",
+		})
+		if ev == nil || ev.EventKind != tc.wantKind {
+			t.Fatalf("NormalizeWatchPREvent(conclusion=%q) = %+v, want kind %q", tc.conclusion, ev, tc.wantKind)
+		}
 	}
 	for _, k := range resp.OnceWaitSources[1].EventKinds {
 		if k.Kind == "issue_updated" || k.Kind == "comment_created" || k.Kind == "state_changed" || k.Kind == "assigned" {
@@ -415,11 +451,24 @@ func TestAgentRoutineRejectsQuotaResetOnWriteWhileReadModelPreservesIt(t *testin
 	t.Parallel()
 
 	deadline := time.Now().UTC().Add(time.Hour)
-	quotaSource := teamhubagentapi.AgentRoutineScheduleWaitEventSourceQuotaReset
+	// OpenAPI write input enum must reject quota_reset while allowing github/linear/webhook.
+	rawQuotaInput := teamhubagentapi.AgentRoutineScheduleInputWaitEventSource(reminder.QuotaWaitEventSource)
+	if rawQuotaInput.Valid() {
+		t.Fatalf("AgentRoutineScheduleInputWaitEventSource must reject %q", reminder.QuotaWaitEventSource)
+	}
+	for _, validSrc := range []teamhubagentapi.AgentRoutineScheduleInputWaitEventSource{
+		teamhubagentapi.Github,
+		teamhubagentapi.Linear,
+		teamhubagentapi.Webhook,
+	} {
+		if !validSrc.Valid() {
+			t.Fatalf("AgentRoutineScheduleInputWaitEventSource unexpectedly rejected %q", validSrc)
+		}
+	}
 	key := "claude:acct_1"
-	if _, err := reminder.ParseSchedule(reminderSchedule(teamhubagentapi.AgentRoutineSchedule{
-		Kind:            teamhubagentapi.AgentRoutineScheduleKindOnceWait,
-		WaitEventSource: &quotaSource,
+	if _, err := reminder.ParseSchedule(reminderSchedule(teamhubagentapi.AgentRoutineScheduleInput{
+		Kind:            teamhubagentapi.OnceWait,
+		WaitEventSource: &rawQuotaInput,
 		WaitEventKey:    &key,
 		RunAt:           &deadline,
 	})); !errors.Is(err, reminder.ErrWaitEventInvalid) {
@@ -427,6 +476,10 @@ func TestAgentRoutineRejectsQuotaResetOnWriteWhileReadModelPreservesIt(t *testin
 	}
 
 	// Read-only projection for existing internal quota_reset routines stays intact.
+	quotaReadSource := teamhubagentapi.AgentRoutineScheduleWaitEventSourceQuotaReset
+	if !quotaReadSource.Valid() {
+		t.Fatalf("read-only AgentRoutineScheduleWaitEventSource must retain quota_reset")
+	}
 	model := agentRoutineModel(reminder.Reminder{
 		ID:          "routine_quota_internal",
 		RoomID:      "room_1",
@@ -442,7 +495,7 @@ func TestAgentRoutineRejectsQuotaResetOnWriteWhileReadModelPreservesIt(t *testin
 			WaitEventKey:    "task_999",
 		},
 	})
-	if model.Schedule == nil || model.Schedule.WaitEventSource == nil || *model.Schedule.WaitEventSource != quotaSource {
+	if model.Schedule == nil || model.Schedule.WaitEventSource == nil || *model.Schedule.WaitEventSource != quotaReadSource {
 		t.Fatalf("expected read-only quota_reset schedule projection, got %+v", model.Schedule)
 	}
 }
@@ -492,8 +545,8 @@ func TestGetAgentRoutineTriggerOptionsAuthAndDependencyAvailability(t *testing.T
 			listConnectedApps: func(context.Context, string) ([]string, bool, error) {
 				return nil, true, errors.New("connected apps db down")
 			},
-			listRoomRoutines: func(context.Context, reminder.Authority) ([]reminder.Reminder, bool, error) {
-				return nil, true, errors.New("reminders db down")
+			listRoomRoutinesPage: func(context.Context, reminder.Authority, string, int32) (reminder.Page, bool, error) {
+				return reminder.Page{}, true, errors.New("reminders db down")
 			},
 			listWebhooks: func(context.Context, webhook.Authority) ([]webhook.Endpoint, bool, error) {
 				return nil, true, errors.New("webhooks db down")
@@ -524,8 +577,8 @@ func TestGetAgentRoutineTriggerOptionsAuthAndDependencyAvailability(t *testing.T
 			listConnectedApps: func(context.Context, string) ([]string, bool, error) {
 				return []string{}, true, nil
 			},
-			listRoomRoutines: func(context.Context, reminder.Authority) ([]reminder.Reminder, bool, error) {
-				return []reminder.Reminder{}, true, nil
+			listRoomRoutinesPage: func(context.Context, reminder.Authority, string, int32) (reminder.Page, bool, error) {
+				return reminder.Page{Items: []reminder.Reminder{}}, true, nil
 			},
 			listWebhooks: func(context.Context, webhook.Authority) ([]webhook.Endpoint, bool, error) {
 				return []webhook.Endpoint{}, true, nil
@@ -545,6 +598,117 @@ func TestGetAgentRoutineTriggerOptionsAuthAndDependencyAvailability(t *testing.T
 		}
 		if resp.Availability.Warnings != nil && len(*resp.Availability.Warnings) > 0 {
 			t.Fatalf("expected no warnings when healthy, got %+v", *resp.Availability.Warnings)
+		}
+	})
+
+	t.Run("paginates past 100 completed once routines to count 101st enabled listener", func(t *testing.T) {
+		completedOnce := make([]reminder.Reminder, 0, reminder.MaxRemindersPerRoom)
+		for i := range reminder.MaxRemindersPerRoom {
+			completedOnce = append(completedOnce, reminder.Reminder{
+				ID:      fmt.Sprintf("routine_done_%03d", i),
+				Enabled: false,
+				Cadence: reminder.Cadence{Kind: "once", Timezone: "UTC"},
+			})
+		}
+		enabledListener := reminder.Reminder{
+			ID:       "routine_listener_101",
+			Enabled:  true,
+			Listener: &reminder.Listener{App: "gmail"},
+		}
+		pagesSeen := 0
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/routines/trigger-options", nil)
+		a.respondAgentRoutineTriggerOptions(c, "tok", auth, room, triggerOptionsDeps{
+			listConnectedApps: func(context.Context, string) ([]string, bool, error) {
+				return []string{"gmail"}, true, nil
+			},
+			listRoomRoutinesPage: func(_ context.Context, _ reminder.Authority, cursor string, limit int32) (reminder.Page, bool, error) {
+				pagesSeen++
+				if limit != reminder.MaxRemindersPerRoom {
+					t.Fatalf("unexpected page limit=%d want %d", limit, reminder.MaxRemindersPerRoom)
+				}
+				if cursor == "" {
+					return reminder.Page{
+						Items:      completedOnce,
+						HasMore:    true,
+						NextCursor: "cursor_page_2",
+					}, true, nil
+				}
+				if cursor == "cursor_page_2" {
+					return reminder.Page{
+						Items:   []reminder.Reminder{enabledListener},
+						HasMore: false,
+					}, true, nil
+				}
+				t.Fatalf("unexpected cursor %q", cursor)
+				return reminder.Page{}, true, nil
+			},
+			listWebhooks: func(context.Context, webhook.Authority) ([]webhook.Endpoint, bool, error) {
+				return []webhook.Endpoint{}, true, nil
+			},
+		})
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		if pagesSeen != 2 {
+			t.Fatalf("expected 2 pages scanned, got %d", pagesSeen)
+		}
+		var resp teamhubagentapi.AgentRoutineTriggerOptionsResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Availability.RoomRoutines != teamhubagentapi.Available {
+			t.Fatalf("expected room_routines=available after full pagination, got %+v", resp.Availability)
+		}
+		if resp.Availability.Warnings != nil && len(*resp.Availability.Warnings) > 0 {
+			t.Fatalf("expected no warnings after full pagination, got %+v", *resp.Availability.Warnings)
+		}
+		var gmail *teamhubagentapi.AgentRoutineAppListenerOption
+		for i := range resp.AppListeners {
+			if resp.AppListeners[i].App == teamhubagentapi.AgentRoutineAppListenerOptionAppGmail {
+				gmail = &resp.AppListeners[i]
+				break
+			}
+		}
+		if gmail == nil || !gmail.Connected || !gmail.ListenerEnabled || gmail.ActiveListenerCount != 1 {
+			t.Fatalf("expected gmail active_listener_count=1 after paginating past 100 once rows, got %+v", gmail)
+		}
+	})
+
+	t.Run("marks room_routines unavailable with warning if pagination cap is hit", func(t *testing.T) {
+		pageNum := 0
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/routines/trigger-options", nil)
+		a.respondAgentRoutineTriggerOptions(c, "tok", auth, room, triggerOptionsDeps{
+			listConnectedApps: func(context.Context, string) ([]string, bool, error) {
+				return []string{}, true, nil
+			},
+			listRoomRoutinesPage: func(_ context.Context, _ reminder.Authority, _ string, _ int32) (reminder.Page, bool, error) {
+				pageNum++
+				return reminder.Page{
+					Items:      []reminder.Reminder{{ID: fmt.Sprintf("once_%d", pageNum), Enabled: false}},
+					HasMore:    true,
+					NextCursor: fmt.Sprintf("cursor_%d", pageNum),
+				}, true, nil
+			},
+			listWebhooks: func(context.Context, webhook.Authority) ([]webhook.Endpoint, bool, error) {
+				return []webhook.Endpoint{}, true, nil
+			},
+		})
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		var resp teamhubagentapi.AgentRoutineTriggerOptionsResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Availability.RoomRoutines != teamhubagentapi.Unavailable {
+			t.Fatalf("truncated scan must mark room_routines=unavailable, got %+v", resp.Availability)
+		}
+		if resp.Availability.Warnings == nil || len(*resp.Availability.Warnings) == 0 || !strings.Contains((*resp.Availability.Warnings)[0], "pagination") {
+			t.Fatalf("expected pagination truncation warning, got %+v", resp.Availability.Warnings)
 		}
 	})
 }

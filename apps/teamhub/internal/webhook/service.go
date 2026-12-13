@@ -583,7 +583,7 @@ func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig)
 			Matched:        false,
 			Indeterminate:  true,
 			FailedRules:    []WhereRuleFailure{},
-			SubjectKey:     delivery.SubjectKey,
+			SubjectKey:     RedactSubjectKey(delivery.SubjectKey, ep.Filters.SubjectFrom, filters.SubjectFrom),
 			PickedPreview:  map[string]any{},
 			Note:           truncateCheckNote("indeterminate: delivery was rejected before payload parsing (" + delivery.Status + ")"),
 		}
@@ -592,10 +592,10 @@ func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig)
 	doc := ExpandPickedSummary(delivery.PayloadSummary)
 	matched, failures, subject, preview := EvaluateFilterCheck(doc, filters)
 	if subject == "" && delivery.SubjectKey != "" && filters.SubjectFrom == "" {
-		subject = delivery.SubjectKey
+		subject = RedactSubjectKey(delivery.SubjectKey, ep.Filters.SubjectFrom)
 	}
 
-	missingProjected := indeterminateWherePaths(ep, delivery, doc, filters.Where)
+	missingProjected := indeterminateWherePaths(doc, filters.Where)
 	if len(missingProjected) > 0 {
 		indeterminateSet := make(map[string]struct{}, len(missingProjected))
 		for _, p := range missingProjected {
@@ -616,7 +616,7 @@ func EvaluateDeliveryCheck(ep Endpoint, delivery Delivery, filters FilterConfig)
 			FailedRules:    determinateFailures,
 			SubjectKey:     subject,
 			PickedPreview:  preview,
-			Note:           truncateCheckNote("indeterminate: stored payload_summary was projected or truncated and does not retain where path(s): " + strings.Join(missingProjected, ", ")),
+			Note:           truncateCheckNote("indeterminate: stored payload_summary is a bounded summary and cannot deterministically evaluate where path(s): " + strings.Join(missingProjected, ", ")),
 		}
 	}
 

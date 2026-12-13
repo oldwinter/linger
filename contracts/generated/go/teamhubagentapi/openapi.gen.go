@@ -1706,6 +1706,60 @@ func (e AgentRoutineScheduleWaitEventSource) Valid() bool {
 	}
 }
 
+// Defines values for AgentRoutineScheduleInputKind.
+const (
+	Cron          AgentRoutineScheduleInputKind = "cron"
+	Daily         AgentRoutineScheduleInputKind = "daily"
+	EveryNHours   AgentRoutineScheduleInputKind = "every_n_hours"
+	EveryNMinutes AgentRoutineScheduleInputKind = "every_n_minutes"
+	Once          AgentRoutineScheduleInputKind = "once"
+	OnceWait      AgentRoutineScheduleInputKind = "once_wait"
+	Weekly        AgentRoutineScheduleInputKind = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoutineScheduleInputKind enum.
+func (e AgentRoutineScheduleInputKind) Valid() bool {
+	switch e {
+	case Cron:
+		return true
+	case Daily:
+		return true
+	case EveryNHours:
+		return true
+	case EveryNMinutes:
+		return true
+	case Once:
+		return true
+	case OnceWait:
+		return true
+	case Weekly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRoutineScheduleInputWaitEventSource.
+const (
+	Github  AgentRoutineScheduleInputWaitEventSource = "github"
+	Linear  AgentRoutineScheduleInputWaitEventSource = "linear"
+	Webhook AgentRoutineScheduleInputWaitEventSource = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the AgentRoutineScheduleInputWaitEventSource enum.
+func (e AgentRoutineScheduleInputWaitEventSource) Valid() bool {
+	switch e {
+	case Github:
+		return true
+	case Linear:
+		return true
+	case Webhook:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRoutineTriggerDependencyStatus.
 const (
 	Available    AgentRoutineTriggerDependencyStatus = "available"
@@ -4841,8 +4895,10 @@ type AgentCreateRoutineRequest struct {
 	Name          string  `json:"name"`
 
 	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent.
-	PrecheckCommand *string              `json:"precheck_command,omitempty"`
-	Schedule        AgentRoutineSchedule `json:"schedule"`
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
+
+	// Schedule Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset).
+	Schedule AgentRoutineScheduleInput `json:"schedule"`
 
 	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TargetAgentId *Id `json:"target_agent_id,omitempty"`
@@ -7078,7 +7134,7 @@ type AgentRoutineSchedule struct {
 	// WaitEventKinds Optional list of event kinds that satisfy a once_wait Routine.
 	WaitEventKinds *[]string `json:"wait_event_kinds,omitempty"`
 
-	// WaitEventSource Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
+	// WaitEventSource Event source family watched by a once_wait Routine (responses may include system-managed quota_reset records; write requests use AgentRoutineScheduleInput without quota_reset).
 	WaitEventSource *AgentRoutineScheduleWaitEventSource `json:"wait_event_source,omitempty"`
 
 	// Weekdays Selected local weekdays. Required for weekly. Responses use Monday through Sunday order.
@@ -7088,8 +7144,48 @@ type AgentRoutineSchedule struct {
 // AgentRoutineScheduleKind defines model for AgentRoutineSchedule.Kind.
 type AgentRoutineScheduleKind string
 
-// AgentRoutineScheduleWaitEventSource Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
+// AgentRoutineScheduleWaitEventSource Event source family watched by a once_wait Routine (responses may include system-managed quota_reset records; write requests use AgentRoutineScheduleInput without quota_reset).
 type AgentRoutineScheduleWaitEventSource string
+
+// AgentRoutineScheduleInput Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset).
+type AgentRoutineScheduleInput struct {
+	// CronExpression Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
+	CronExpression *string `json:"cron_expression,omitempty"`
+
+	// IntervalHours Repeat interval in whole hours for every_n_hours (1 to 168), accepted on input for compatibility with older clients and stored in minutes. Responses always use every_n_minutes with interval_minutes. Do not send a clock or timezone with it.
+	IntervalHours *int `json:"interval_hours,omitempty"`
+
+	// IntervalMinutes Repeat interval in minutes for every_n_minutes (10 to 10080, in 10-minute increments). Do not send a clock or timezone with it.
+	IntervalMinutes *int                          `json:"interval_minutes,omitempty"`
+	Kind            AgentRoutineScheduleInputKind `json:"kind"`
+
+	// RunAt The one moment a once Routine fires, or the deadline of a once_wait Routine (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
+	RunAt *time.Time `json:"run_at,omitempty"`
+
+	// Time Local 24-hour clock as HH:MM. Required for daily and weekly.
+	Time *string `json:"time,omitempty"`
+
+	// Timezone IANA timezone. Required for daily and weekly.
+	Timezone *string `json:"timezone,omitempty"`
+
+	// WaitEventKey Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123).
+	WaitEventKey *string `json:"wait_event_key,omitempty"`
+
+	// WaitEventKinds Optional list of event kinds that satisfy a once_wait Routine.
+	WaitEventKinds *[]string `json:"wait_event_kinds,omitempty"`
+
+	// WaitEventSource External event source family watched by a once_wait Routine.
+	WaitEventSource *AgentRoutineScheduleInputWaitEventSource `json:"wait_event_source,omitempty"`
+
+	// Weekdays Selected local weekdays. Required for weekly. Responses use Monday through Sunday order.
+	Weekdays *[]AgentRoutineWeekday `json:"weekdays,omitempty"`
+}
+
+// AgentRoutineScheduleInputKind defines model for AgentRoutineScheduleInput.Kind.
+type AgentRoutineScheduleInputKind string
+
+// AgentRoutineScheduleInputWaitEventSource External event source family watched by a once_wait Routine.
+type AgentRoutineScheduleInputWaitEventSource string
 
 // AgentRoutineTriggerAvailability defines model for AgentRoutineTriggerAvailability.
 type AgentRoutineTriggerAvailability struct {
@@ -7627,8 +7723,10 @@ type AgentUpdateRoutineRequest struct {
 	PrecheckCommand *string `json:"precheck_command,omitempty"`
 
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	RoutineId Id                    `json:"routine_id"`
-	Schedule  *AgentRoutineSchedule `json:"schedule,omitempty"`
+	RoutineId Id `json:"routine_id"`
+
+	// Schedule Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset).
+	Schedule *AgentRoutineScheduleInput `json:"schedule,omitempty"`
 
 	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TargetAgentId *Id `json:"target_agent_id,omitempty"`

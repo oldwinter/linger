@@ -466,7 +466,11 @@ func (a *App) checkAgentWebhookWithRunner(c *gin.Context, auth webhook.Authority
 	if a.writeAgentWebhookError(c, "check agent webhook", err) {
 		return
 	}
-	model, err := a.agentWebhookCheckModel(auth, result)
+	draftSubjectFrom := ""
+	if checkInput.Filters != nil {
+		draftSubjectFrom = checkInput.Filters.SubjectFrom
+	}
+	model, err := a.agentWebhookCheckModel(auth, result, draftSubjectFrom)
 	if a.writeAgentWebhookError(c, "check agent webhook", err) {
 		return
 	}
@@ -981,11 +985,14 @@ func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string) teamhu
 	return model
 }
 
-func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.CheckResult) (teamhubapi.AgentWebhookCheckResponse, error) {
+func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.CheckResult, subjectFromHints ...string) (teamhubapi.AgentWebhookCheckResponse, error) {
 	agentHookID, err := a.encodeAgentWebhookID(auth, result.Endpoint.ID)
 	if err != nil {
 		return teamhubapi.AgentWebhookCheckResponse{}, err
 	}
+	allSubjectHints := make([]string, 0, 1+len(subjectFromHints))
+	allSubjectHints = append(allSubjectHints, result.Endpoint.Filters.SubjectFrom)
+	allSubjectHints = append(allSubjectHints, subjectFromHints...)
 	items := make([]teamhubapi.AgentWebhookCheckItem, 0, len(result.Items))
 	for _, item := range result.Items {
 		failedRules := make([]teamhubapi.AgentWebhookCheckRuleFailure, 0, len(item.FailedRules))
@@ -1017,7 +1024,7 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 			entry.ReceivedAt = &ts
 		}
 		if item.SubjectKey != "" {
-			subj := item.SubjectKey
+			subj := webhook.RedactSubjectKey(item.SubjectKey, allSubjectHints...)
 			entry.SubjectKey = &subj
 		}
 		if item.Note != "" {

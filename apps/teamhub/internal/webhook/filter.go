@@ -13,14 +13,16 @@ import (
 )
 
 const (
-	maxWhereRules       = 32
-	maxPickPaths        = 64
-	maxPathDepth        = 8
-	maxPathLength       = 128
-	maxSubjectRunes     = 256
-	maxWhereValuesLen   = 64
-	maxWhereValueRunes  = 512
-	maxPayloadJSONDepth = 64
+	maxWhereRules         = 32
+	maxPickPaths          = 64
+	maxPathDepth          = 8
+	maxPathLength         = 128
+	maxSubjectRunes       = 256
+	maxWhereValuesLen     = 64
+	maxWhereValueRunes    = 512
+	maxPayloadJSONDepth   = 64
+	maxSummaryStringRunes = 512
+	maxSummaryArrayItems  = 16
 )
 
 var pathSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -312,13 +314,45 @@ func ExpandPickedSummary(summary map[string]any) map[string]any {
 const RedactedPreviewValue = "[redacted]"
 
 // EvaluateFilterCheck dry-runs filters against doc using the real where, pick,
-// and subject_from evaluation engine without side effects. The returned preview
-// is always recursively redacted regardless of whether pick is configured.
+// and subject_from evaluation engine without side effects. Both subject_key and
+// preview are always redacted regardless of whether pick is configured.
 func EvaluateFilterCheck(doc map[string]any, filters FilterConfig) (bool, []WhereRuleFailure, string, map[string]any) {
 	matched, failures := EvaluateWhere(doc, filters.Where)
-	subject := ExtractSubject(doc, filters.SubjectFrom)
+	redactedDoc := RedactPreviewMap(doc)
+	subject := extractRedactedSubject(doc, redactedDoc, filters.SubjectFrom)
 	preview := RedactPreviewMap(ApplyPick(doc, filters.Pick))
 	return matched, failures, subject, preview
+}
+
+// RedactSubjectKey redacts a dry-run subject_key whenever any source path
+// targets a sensitive key segment or the value itself carries secret material.
+func RedactSubjectKey(subject string, subjectFromPaths ...string) string {
+	if strings.TrimSpace(subject) == "" {
+		return ""
+	}
+	for _, path := range subjectFromPaths {
+		if strings.TrimSpace(path) != "" && isSensitivePreviewKey(path) {
+			return RedactedPreviewValue
+		}
+	}
+	if containsSecretMaterial(subject) {
+		return RedactedPreviewValue
+	}
+	return subject
+}
+
+func extractRedactedSubject(doc, redactedDoc map[string]any, subjectFrom string) string {
+	if strings.TrimSpace(subjectFrom) == "" || doc == nil {
+		return ""
+	}
+	if isSensitivePreviewKey(subjectFrom) {
+		if ExtractSubject(doc, subjectFrom) == "" {
+			return ""
+		}
+		return RedactedPreviewValue
+	}
+	subject := ExtractSubject(redactedDoc, subjectFrom)
+	return RedactSubjectKey(subject, subjectFrom)
 }
 
 // RedactPreviewMap recursively redacts sensitive keys (at any nesting depth or
@@ -366,7 +400,8 @@ func containsSecretMaterial(raw string) bool {
 	}
 	return strings.Contains(lower, "whsec_") ||
 		strings.Contains(lower, "/hooks/v1/") ||
-		strings.HasPrefix(lower, "bearer ")
+		strings.HasPrefix(lower, "bearer ") ||
+		strings.HasPrefix(lower, "bearer-")
 }
 
 func isSensitivePreviewKey(key string) bool {
@@ -461,81 +496,62 @@ func splitIdentifierWords(s string) []string {
 	return words
 }
 
-func isPathCoveredByPick(path string, pick []string) bool {
-	for _, picked := range pick {
-		if picked == path || strings.HasPrefix(path, picked+".") {
-			return true
-		}
-	}
-	return false
+func isTruncatedSummaryString(s string) bool {
+	return strings.HasSuffix(s, "...") && utf8.RuneCountInString(s) == maxSummaryStringRunes+3
 }
 
-func summaryHasPickedDotKeys(summary map[string]any) bool {
-	for k := range summary {
-		if strings.Contains(k, ".") {
-			return true
-		}
-	}
-	return false
-}
-
-func hasTruncatedMarker(m map[string]any) bool {
-	if len(m) == 0 {
+func isTruncatedArrayPlaceholder(arr []any) bool {
+	if len(arr) != 1 {
 		return false
 	}
-	if v, ok := m["_truncated"]; ok && v == true {
-		return true
-	}
-	if _, ok := m["_omitted_keys"]; ok {
-		return true
-	}
-	return false
+	s, ok := arr[0].(string)
+	return ok && s == "[truncated]"
 }
 
-func hasTruncatedMarkerAlongPath(doc map[string]any, path string) bool {
-	if hasTruncatedMarker(doc) {
+func isRuleIndeterminateInSummary(expanded map[string]any, rule WhereRule) bool {
+	val, found := LookupPath(expanded, rule.Path)
+	if !found {
+		// Stored webhook_deliveries.payload_summary is always a bounded, potentially
+		// pick-projected or array/depth/byte-truncated summary. Absence of a path in
+		// the stored summary can never prove the path was absent in the raw payload.
 		return true
 	}
-	segments := strings.Split(path, ".")
-	var current any = doc
-	for i := 0; i < len(segments)-1; i++ {
-		m, ok := current.(map[string]any)
-		if !ok {
-			return false
-		}
-		next, exists := m[segments[i]]
-		if !exists {
-			return false
-		}
-		if nextMap, ok := next.(map[string]any); ok {
-			if hasTruncatedMarker(nextMap) {
+	switch rule.Op {
+	case "exists", "not_exists":
+		return false
+	case "contains":
+		switch v := val.(type) {
+		case []any:
+			if isTruncatedArrayPlaceholder(v) {
 				return true
 			}
-			current = nextMap
-			continue
+			if !valueContains(v, rule.Value) && len(v) >= maxSummaryArrayItems {
+				return true
+			}
+		case string:
+			if isTruncatedSummaryString(v) {
+				prefix := strings.TrimSuffix(v, "...")
+				if !valueContains(prefix, rule.Value) {
+					return true
+				}
+			}
 		}
-		return false
+	case "eq", "neq", "in":
+		if s, ok := val.(string); ok && isTruncatedSummaryString(s) {
+			return true
+		}
 	}
 	return false
 }
 
-func indeterminateWherePaths(ep Endpoint, delivery Delivery, expanded map[string]any, rules []WhereRule) []string {
+func indeterminateWherePaths(expanded map[string]any, rules []WhereRule) []string {
 	if len(rules) == 0 {
 		return nil
 	}
-	hasPick := len(ep.Filters.Pick) > 0
-	looksPicked := !hasPick && summaryHasPickedDotKeys(delivery.PayloadSummary)
 	paths := make([]string, 0)
 	for _, rule := range rules {
-		if _, found := LookupPath(expanded, rule.Path); found {
-			continue
-		}
-		if (hasPick && !isPathCoveredByPick(rule.Path, ep.Filters.Pick)) ||
-			looksPicked ||
-			hasTruncatedMarkerAlongPath(expanded, rule.Path) {
-			if !slices.Contains(paths, rule.Path) {
-				paths = append(paths, rule.Path)
-			}
+		if isRuleIndeterminateInSummary(expanded, rule) && !slices.Contains(paths, rule.Path) {
+			paths = append(paths, rule.Path)
 		}
 	}
 	return paths
@@ -725,11 +741,10 @@ func trimMap(m map[string]any, depth int) map[string]any {
 func trimValue(v any, depth int) any {
 	switch x := v.(type) {
 	case string:
-		const maxStr = 512
 		cleaned := strings.ReplaceAll(x, "\x00", "")
 		runes := []rune(cleaned)
-		if len(runes) > maxStr {
-			return string(runes[:maxStr]) + "..."
+		if len(runes) > maxSummaryStringRunes {
+			return string(runes[:maxSummaryStringRunes]) + "..."
 		}
 		return cleaned
 	case map[string]any:
@@ -738,7 +753,7 @@ func trimValue(v any, depth int) any {
 		if depth >= 4 {
 			return []any{"[truncated]"}
 		}
-		limit := min(len(x), 16)
+		limit := min(len(x), maxSummaryArrayItems)
 		arr := make([]any, 0, limit)
 		for i := 0; i < limit; i++ {
 			arr = append(arr, trimValue(x[i], depth+1))

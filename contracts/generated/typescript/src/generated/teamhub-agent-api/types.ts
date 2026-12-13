@@ -4355,6 +4355,62 @@ export interface components {
       | "friday"
       | "saturday"
       | "sunday";
+    /** @description Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset). */
+    AgentRoutineScheduleInput: {
+      /** @enum {string} */
+      kind:
+        | "daily"
+        | "weekly"
+        | "every_n_minutes"
+        | "every_n_hours"
+        | "once"
+        | "cron"
+        | "once_wait";
+      /** @description Local 24-hour clock as HH:MM. Required for daily and weekly. */
+      time?: string;
+      /** @description IANA timezone. Required for daily and weekly. */
+      timezone?: string;
+      /** @description Selected local weekdays. Required for weekly. Responses use Monday through Sunday order. */
+      weekdays?: components["schemas"]["AgentRoutineWeekday"][];
+      /** @description Repeat interval in minutes for every_n_minutes (10 to 10080, in 10-minute increments). Do not send a clock or timezone with it. */
+      interval_minutes?: number;
+      /** @description Repeat interval in whole hours for every_n_hours (1 to 168), accepted on input for compatibility with older clients and stored in minutes. Responses always use every_n_minutes with interval_minutes. Do not send a clock or timezone with it. */
+      interval_hours?: number;
+      /**
+       * Format: date-time
+       * @description The one moment a once Routine fires, or the deadline of a once_wait Routine (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
+       */
+      run_at?: string;
+      /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC). */
+      cron_expression?: string;
+      /**
+       * @description External event source family watched by a once_wait Routine.
+       * @enum {string}
+       */
+      wait_event_source?: "github" | "linear" | "webhook";
+      /** @description Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123). */
+      wait_event_key?: string;
+      /** @description Optional list of event kinds that satisfy a once_wait Routine. */
+      wait_event_kinds?: string[];
+    };
+    AgentCreateRoutineRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      name: string;
+      instruction: string;
+      /** @description Omit for plain text. self wakes the calling Agent. Any other value must be an Agent actor still in this room. */
+      mention_actor_id?: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), TeamHub provisions the Routine in that Specialist Agent's Direct Room with the Sponsor and wakes that Specialist Agent. */
+      target_agent_id?: components["schemas"]["Id"];
+      schedule: components["schemas"]["AgentRoutineScheduleInput"];
+      /** @description Optional model or tier override requested when this Routine fires. */
+      model_override?: string;
+      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      precheck_command?: string;
+      /** @description Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine. */
+      tracking_item_id?: string;
+      /** @description What this Routine checks or reminds for its Tracking Item. Required with tracking_item_id. */
+      tracking_purpose?: string;
+    };
     AgentRoutineSchedule: {
       /** @enum {string} */
       kind:
@@ -4383,7 +4439,7 @@ export interface components {
       /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC). */
       cron_expression?: string;
       /**
-       * @description Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
+       * @description Event source family watched by a once_wait Routine (responses may include system-managed quota_reset records; write requests use AgentRoutineScheduleInput without quota_reset).
        * @enum {string}
        */
       wait_event_source?: "github" | "linear" | "webhook" | "quota_reset";
@@ -4391,24 +4447,6 @@ export interface components {
       wait_event_key?: string;
       /** @description Optional list of event kinds that satisfy a once_wait Routine. */
       wait_event_kinds?: string[];
-    };
-    AgentCreateRoutineRequest: {
-      invocation_id: components["schemas"]["AgentInvocationId"];
-      name: string;
-      instruction: string;
-      /** @description Omit for plain text. self wakes the calling Agent. Any other value must be an Agent actor still in this room. */
-      mention_actor_id?: components["schemas"]["Id"];
-      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), TeamHub provisions the Routine in that Specialist Agent's Direct Room with the Sponsor and wakes that Specialist Agent. */
-      target_agent_id?: components["schemas"]["Id"];
-      schedule: components["schemas"]["AgentRoutineSchedule"];
-      /** @description Optional model or tier override requested when this Routine fires. */
-      model_override?: string;
-      /** @description Optional shell precheck command evaluated before waking an Agent. */
-      precheck_command?: string;
-      /** @description Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine. */
-      tracking_item_id?: string;
-      /** @description What this Routine checks or reminds for its Tracking Item. Required with tracking_item_id. */
-      tracking_purpose?: string;
     };
     AgentRoutineListener: {
       /**
@@ -4496,7 +4534,7 @@ export interface components {
       instruction?: string;
       /** @description Omit to keep the mention. self wakes the calling Agent, any other value must be an Agent actor still in this room, and null clears it. */
       mention_actor_id?: string | null;
-      schedule?: components["schemas"]["AgentRoutineSchedule"];
+      schedule?: components["schemas"]["AgentRoutineScheduleInput"];
       /** @description Omit to keep, set to override the model/tier, or null to clear. */
       model_override?: string | null;
       /** @description Omit to keep, set a precheck command, or null to clear. */

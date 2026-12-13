@@ -128,10 +128,12 @@ func (a *App) getAgentRoutine(c *gin.Context) {
 	})
 }
 
+const triggerOptionsMaxRoutinePages = 25
+
 type triggerOptionsDeps struct {
-	listConnectedApps func(ctx context.Context, token string) ([]string, bool, error)
-	listRoomRoutines  func(ctx context.Context, room reminder.Authority) ([]reminder.Reminder, bool, error)
-	listWebhooks      func(ctx context.Context, auth webhook.Authority) ([]webhook.Endpoint, bool, error)
+	listConnectedApps    func(ctx context.Context, token string) ([]string, bool, error)
+	listRoomRoutinesPage func(ctx context.Context, room reminder.Authority, cursor string, limit int32) (reminder.Page, bool, error)
+	listWebhooks         func(ctx context.Context, auth webhook.Authority) ([]webhook.Endpoint, bool, error)
 }
 
 func (a *App) defaultTriggerOptionsDeps() triggerOptionsDeps {
@@ -152,15 +154,15 @@ func (a *App) defaultTriggerOptionsDeps() triggerOptionsDeps {
 			}
 			return keys, true, nil
 		},
-		listRoomRoutines: func(ctx context.Context, room reminder.Authority) ([]reminder.Reminder, bool, error) {
+		listRoomRoutinesPage: func(ctx context.Context, room reminder.Authority, cursor string, limit int32) (reminder.Page, bool, error) {
 			if a.reminders == nil {
-				return nil, false, nil
+				return reminder.Page{}, false, nil
 			}
-			page, err := a.reminders.List(ctx, room, "", reminder.MaxRemindersPerRoom)
+			page, err := a.reminders.List(ctx, room, cursor, limit)
 			if err != nil {
-				return nil, true, err
+				return reminder.Page{}, true, err
 			}
-			return page.Items, true, nil
+			return page, true, nil
 		},
 		listWebhooks: func(ctx context.Context, auth webhook.Authority) ([]webhook.Endpoint, bool, error) {
 			if a.webhooks == nil {
@@ -232,8 +234,8 @@ func (a *App) respondAgentRoutineTriggerOptions(
 	}
 
 	roomRoutines := []reminder.Reminder{}
-	if deps.listRoomRoutines != nil {
-		items, configured, listErr := deps.listRoomRoutines(c.Request.Context(), room)
+	if deps.listRoomRoutinesPage != nil {
+		items, configured, truncated, listErr := collectEnabledRoomListeners(c.Request.Context(), room, deps.listRoomRoutinesPage, triggerOptionsMaxRoutinePages)
 		switch {
 		case !configured:
 			availability.RoomRoutines = teamhubagentapi.Unconfigured
@@ -242,6 +244,13 @@ func (a *App) respondAgentRoutineTriggerOptions(
 			warnings = append(warnings, "Room routines lookup is temporarily unavailable; active_listener_count may be incomplete.")
 			if a.logger != nil {
 				a.logger.Warn("trigger-options room routines lookup failed", "request_id", c.GetString("request_id"), "error", listErr.Error())
+			}
+		case truncated:
+			availability.RoomRoutines = teamhubagentapi.Unavailable
+			roomRoutines = items
+			warnings = append(warnings, "Room routines scan reached its pagination limit; active_listener_count may be incomplete.")
+			if a.logger != nil {
+				a.logger.Warn("trigger-options room routines scan truncated", "request_id", c.GetString("request_id"), "room_id", room.RoomID)
 			}
 		default:
 			availability.RoomRoutines = teamhubagentapi.Available
@@ -299,6 +308,41 @@ func (a *App) respondAgentRoutineTriggerOptions(
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, buildAgentRoutineTriggerOptions(room.RoomID, connectedAppKeys, roomRoutines, webhookSummaries, availability))
+}
+
+func collectEnabledRoomListeners(
+	ctx context.Context,
+	room reminder.Authority,
+	listPage func(ctx context.Context, room reminder.Authority, cursor string, limit int32) (reminder.Page, bool, error),
+	maxPages int,
+) ([]reminder.Reminder, bool, bool, error) {
+	if maxPages < 1 {
+		maxPages = 1
+	}
+	enabledListeners := make([]reminder.Reminder, 0)
+	cursor := ""
+	for pageIdx := 0; pageIdx < maxPages; pageIdx++ {
+		page, configured, err := listPage(ctx, room, cursor, reminder.MaxRemindersPerRoom)
+		if !configured {
+			return nil, false, false, nil
+		}
+		if err != nil {
+			return nil, true, false, err
+		}
+		for _, item := range page.Items {
+			if item.Listener != nil && item.Enabled {
+				enabledListeners = append(enabledListeners, item)
+			}
+		}
+		if !page.HasMore || page.NextCursor == "" {
+			return enabledListeners, true, false, nil
+		}
+		if page.NextCursor == cursor {
+			return enabledListeners, true, true, nil
+		}
+		cursor = page.NextCursor
+	}
+	return enabledListeners, true, true, nil
 }
 
 func buildAgentRoutineTriggerOptions(
@@ -395,8 +439,8 @@ func buildAgentRoutineTriggerOptions(
 	}
 
 	watchPRDescriptions := map[string]string{
-		"ci_finished":    "CI check or workflow completed with neutral or unspecified status.",
-		"ci_passed":      "All watched CI checks passed green.",
+		"ci_finished":    "CI check or workflow completed with another or unspecified conclusion (for example cancelled).",
+		"ci_passed":      "CI check or workflow passed (success, neutral, or skipped).",
 		"ci_failed":      "A CI check or workflow failed on the PR head.",
 		"pr_conflicted":  "Pull request became conflicted with its base branch.",
 		"pr_merged":      "Pull request was merged (terminal).",
@@ -746,6 +790,8 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 		}})
 	case errors.Is(err, reminder.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine input is invalid")
+	case errors.Is(err, reminder.ErrSystemManaged):
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "System-managed quota_reset routines are read-only and cannot be modified, paused, enabled, run, or deleted by an Agent")
 	case errors.Is(err, reminder.ErrForbidden),
 		errors.Is(err, agentauth.ErrTaskContextForbidden),
 		errors.Is(err, agentauth.ErrReadOnlySweepForbidden),
@@ -792,7 +838,7 @@ func requestIDOrNew(c *gin.Context) string {
 	return idgen.New("request")
 }
 
-func reminderSchedule(schedule teamhubagentapi.AgentRoutineSchedule) reminder.Schedule {
+func reminderSchedule(schedule teamhubagentapi.AgentRoutineScheduleInput) reminder.Schedule {
 	parsed := reminder.Schedule{Kind: string(schedule.Kind)}
 	if schedule.Time != nil {
 		parsed.Time = *schedule.Time

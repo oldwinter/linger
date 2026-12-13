@@ -215,6 +215,80 @@ func TestEvaluateFilterCheckRecursivelyRedactsSensitiveFieldsWithAndWithoutPick(
 	if pickedPreview["repository.full_name"] != "oldwinter/linger" {
 		t.Fatalf("expected benign picked path preserved, got %+v", pickedPreview)
 	}
+
+	// 3. subject_from pointing to sensitive paths (auth.secret, headers.Authorization,
+	// or a benign path holding secret material like whsec_) must never leak in subject_key
+	// or anywhere in the entire serialized response JSON.
+	for _, subjectPath := range []string{"auth.secret", "headers.Authorization", "nested_list.0.note"} {
+		m, f, subject, prev := EvaluateFilterCheck(doc, FilterConfig{
+			Where:       []WhereRule{{Path: "action", Op: "eq", Value: "opened"}},
+			Pick:        []string{"action", subjectPath},
+			SubjectFrom: subjectPath,
+		})
+		if !m || len(f) != 0 {
+			t.Fatalf("subject_from=%s: matched=%v failures=%+v", subjectPath, m, f)
+		}
+		if subject != RedactedPreviewValue {
+			t.Fatalf("subject_from=%s: subject_key=%q want %q", subjectPath, subject, RedactedPreviewValue)
+		}
+		fullResp := CheckResult{
+			Endpoint:       Endpoint{ID: "wh_test", Name: "Hook", Adapter: AdapterStandard, Enabled: true},
+			Mode:           "sample",
+			TotalCount:     1,
+			MatchedCount:   1,
+			UnmatchedCount: 0,
+			Items: []CheckItem{{
+				Matched:       m,
+				FailedRules:   f,
+				SubjectKey:    subject,
+				PickedPreview: prev,
+			}},
+		}
+		serialized, marshalErr := json.Marshal(fullResp)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		serializedStr := string(serialized)
+		for _, secret := range secretValues {
+			if strings.Contains(serializedStr, secret) {
+				t.Fatalf("subject_from=%s leaked secret %q in serialized response: %s", subjectPath, secret, serializedStr)
+			}
+		}
+	}
+
+	// 4. Historical delivery replay also redacts sensitive subject_key values across the entire serialized JSON.
+	sensitiveEndpoint := Endpoint{
+		ID:      "wh_0123456789abcdef0123456789abcdef",
+		Name:    "Sensitive Hook",
+		Adapter: AdapterStandard,
+		Enabled: true,
+		Filters: FilterConfig{SubjectFrom: "auth.secret"},
+	}
+	deliveryRes := CheckDeliveries(sensitiveEndpoint, []Delivery{{
+		ID:         "whd_secret_subject",
+		WebhookID:  sensitiveEndpoint.ID,
+		Status:     "accepted",
+		SubjectKey: secretValues[1],
+		PayloadSummary: map[string]any{
+			"action": "opened",
+			"auth":   map[string]any{"secret": secretValues[1]},
+		},
+		ReceivedAt: time.Now().UTC(),
+	}}, FilterConfig{
+		Where: []WhereRule{{Path: "action", Op: "eq", Value: "opened"}},
+	})
+	deliveryJSON, err := json.Marshal(deliveryRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range secretValues {
+		if strings.Contains(string(deliveryJSON), secret) {
+			t.Fatalf("delivery check leaked secret %q in serialized JSON: %s", secret, string(deliveryJSON))
+		}
+	}
+	if deliveryRes.Items[0].SubjectKey != RedactedPreviewValue {
+		t.Fatalf("expected redacted fallback delivery subject_key, got %q", deliveryRes.Items[0].SubjectKey)
+	}
 }
 
 func TestCheckDeliveriesClassifiesIndeterminateRecords(t *testing.T) {
@@ -292,11 +366,12 @@ func TestCheckDeliveriesClassifiesIndeterminateRecords(t *testing.T) {
 		t.Fatalf("expected missing projected path in note, got %q", res.Items[1].Note)
 	}
 
-	// When where only references paths covered by ep.Filters.Pick:
+	// When where references paths in stored summaries:
 	// - pre-parse rejected delivery is still indeterminate;
-	// - picked delivery with action=opened & pull_request.number=42 is determinate MATCH;
-	// - picked delivery with action=closed is determinate NO MATCH (unmatched);
-	// - picked delivery missing covered path pull_request.number is determinate NO MATCH (unmatched);
+	// - delivery retaining both action=opened & pull_request.number=42 is determinate MATCH;
+	// - delivery retaining both action=closed & pull_request.number=42 is determinate NO MATCH (unmatched);
+	// - delivery missing pull_request.number from payload_summary is indeterminate (historical pick/truncation
+	//   may have omitted it, so absence in payload_summary never proves absence in the raw payload);
 	// - truncated delivery missing pull_request.number is indeterminate.
 	mixed := []Delivery{
 		deliveries[0], // signature_failed -> indeterminate
@@ -309,7 +384,7 @@ func TestCheckDeliveriesClassifiesIndeterminateRecords(t *testing.T) {
 			ReceivedAt:     now,
 		},
 		{
-			ID:             "whd_covered_absent",
+			ID:             "whd_missing_path_in_summary",
 			WebhookID:      ep.ID,
 			Status:         "filtered_out",
 			PayloadSummary: map[string]any{"action": "opened"},
@@ -323,11 +398,143 @@ func TestCheckDeliveriesClassifiesIndeterminateRecords(t *testing.T) {
 			{Path: "pull_request.number", Op: "eq", Value: float64(42)},
 		},
 	})
-	if mixedRes.TotalCount != 5 || mixedRes.MatchedCount != 1 || mixedRes.UnmatchedCount != 2 || mixedRes.IndeterminateCount != 2 {
+	if mixedRes.TotalCount != 5 || mixedRes.MatchedCount != 1 || mixedRes.UnmatchedCount != 1 || mixedRes.IndeterminateCount != 3 {
 		t.Fatalf("mixed counts: total=%d matched=%d unmatched=%d indeterminate=%d",
 			mixedRes.TotalCount, mixedRes.MatchedCount, mixedRes.UnmatchedCount, mixedRes.IndeterminateCount)
 	}
-	if !mixedRes.Items[0].Indeterminate || !mixedRes.Items[1].Matched || mixedRes.Items[2].Indeterminate || mixedRes.Items[2].Matched || mixedRes.Items[3].Indeterminate || mixedRes.Items[3].Matched || !mixedRes.Items[4].Indeterminate {
+	if !mixedRes.Items[0].Indeterminate || !mixedRes.Items[1].Matched || mixedRes.Items[2].Indeterminate || mixedRes.Items[2].Matched || !mixedRes.Items[3].Indeterminate || !mixedRes.Items[4].Indeterminate {
 		t.Fatalf("unexpected mixed classifications: %+v", mixedRes.Items)
+	}
+}
+
+func TestCheckDeliveriesConservativeReplayForArrayTruncationAndClearedPick(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+
+	// 1. 17+ element array truncated by ApplyPick: replaying items.16.id not_exists
+	// must be indeterminate (not false-positive MATCH), whereas full sample dry-run
+	// evaluates deterministically against the complete 17-element payload.
+	items := make([]any, 0, 17)
+	tags := make([]any, 0, 17)
+	for i := range 17 {
+		items = append(items, map[string]any{"id": float64(i)})
+		tags = append(tags, "tag-"+strings.Repeat("x", i))
+	}
+	fullDoc := map[string]any{
+		"action": "opened",
+		"items":  items,
+		"tags":   tags,
+	}
+	notExistsRule := FilterConfig{
+		Where: []WhereRule{
+			{Path: "items.16.id", Op: "not_exists"},
+		},
+	}
+
+	// Full sample dry-run sees items[16].id == 16 and deterministically rejects not_exists.
+	sampleMatched, sampleFailures, _, _ := EvaluateFilterCheck(fullDoc, notExistsRule)
+	if sampleMatched || len(sampleFailures) != 1 {
+		t.Fatalf("full sample dry-run should deterministically fail items.16.id not_exists, got matched=%v failures=%+v", sampleMatched, sampleFailures)
+	}
+
+	// Historical delivery persisted through ApplyPick only retains 16 array elements -> indeterminate.
+	epNoPick := Endpoint{
+		ID:      "wh_0123456789abcdef0123456789abcdef",
+		Name:    "Array Hook",
+		Adapter: AdapterStandard,
+		Enabled: true,
+	}
+	truncatedSummary := ApplyPick(fullDoc, nil)
+	arrayDelivery := Delivery{
+		ID:             "whd_array_17",
+		WebhookID:      epNoPick.ID,
+		Status:         "accepted",
+		PayloadSummary: truncatedSummary,
+		ReceivedAt:     now,
+	}
+	arrayRes := CheckDeliveries(epNoPick, []Delivery{arrayDelivery}, notExistsRule)
+	if arrayRes.TotalCount != 1 || arrayRes.MatchedCount != 0 || arrayRes.UnmatchedCount != 0 || arrayRes.IndeterminateCount != 1 {
+		t.Fatalf("17-element array replay counts: total=%d matched=%d unmatched=%d indeterminate=%d",
+			arrayRes.TotalCount, arrayRes.MatchedCount, arrayRes.UnmatchedCount, arrayRes.IndeterminateCount)
+	}
+	if !arrayRes.Items[0].Indeterminate || arrayRes.Items[0].Matched || !strings.Contains(arrayRes.Items[0].Note, "items.16.id") {
+		t.Fatalf("expected indeterminate item for truncated items.16.id, got %+v", arrayRes.Items[0])
+	}
+
+	// Array contains for an element beyond the 16-item cap is also indeterminate,
+	// whereas an element present in the retained prefix deterministically matches.
+	containsMissingRes := CheckDeliveries(epNoPick, []Delivery{arrayDelivery}, FilterConfig{
+		Where: []WhereRule{{Path: "tags", Op: "contains", Value: "tag-" + strings.Repeat("x", 16)}},
+	})
+	if containsMissingRes.IndeterminateCount != 1 || containsMissingRes.MatchedCount != 0 || containsMissingRes.UnmatchedCount != 0 {
+		t.Fatalf("expected indeterminate for contains miss on 16-element capped array, got %+v", containsMissingRes)
+	}
+	containsPresentRes := CheckDeliveries(epNoPick, []Delivery{arrayDelivery}, FilterConfig{
+		Where: []WhereRule{{Path: "tags", Op: "contains", Value: "tag-x"}},
+	})
+	if containsPresentRes.MatchedCount != 1 || containsPresentRes.IndeterminateCount != 0 {
+		t.Fatalf("expected determinate match for retained array element, got %+v", containsPresentRes)
+	}
+
+	// 2. Delivery originally recorded with pick: ["action"] (no dot-keys in summary),
+	// after endpoint pick is cleared to empty: replaying rules on any other path
+	// (not_exists, neq, eq) must be indeterminate, while rules on retained "action"
+	// remain determinate.
+	legacyPickedSummary := ApplyPick(map[string]any{
+		"action": "opened",
+		"pull_request": map[string]any{
+			"draft":     true,
+			"number":    float64(42),
+			"merged_at": "2026-12-14T00:00:00Z",
+		},
+	}, []string{"action"})
+	legacyDelivery := Delivery{
+		ID:             "whd_legacy_pick_cleared",
+		WebhookID:      epNoPick.ID,
+		Status:         "accepted",
+		PayloadSummary: legacyPickedSummary,
+		ReceivedAt:     now,
+	}
+	for _, tc := range []struct {
+		name string
+		rule WhereRule
+	}{
+		{"neq_missing_path", WhereRule{Path: "pull_request.draft", Op: "neq", Value: true}},
+		{"not_exists_missing_path", WhereRule{Path: "pull_request.merged_at", Op: "not_exists"}},
+		{"eq_missing_path", WhereRule{Path: "pull_request.number", Op: "eq", Value: float64(42)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := CheckDeliveries(epNoPick, []Delivery{legacyDelivery}, FilterConfig{
+				Where: []WhereRule{
+					{Path: "action", Op: "eq", Value: "opened"},
+					tc.rule,
+				},
+			})
+			if res.TotalCount != 1 || res.MatchedCount != 0 || res.UnmatchedCount != 0 || res.IndeterminateCount != 1 {
+				t.Fatalf("%s: expected indeterminate=1 matched=0 unmatched=0, got %+v", tc.name, res)
+			}
+			if !res.Items[0].Indeterminate || res.Items[0].Matched || !strings.Contains(res.Items[0].Note, tc.rule.Path) {
+				t.Fatalf("%s: unexpected item %+v", tc.name, res.Items[0])
+			}
+		})
+	}
+
+	// Retained explicit null in payload_summary evaluates deterministically for not_exists/exists.
+	explicitNullDelivery := Delivery{
+		ID:        "whd_explicit_null",
+		WebhookID: epNoPick.ID,
+		Status:    "accepted",
+		PayloadSummary: map[string]any{
+			"action":                 "opened",
+			"pull_request.merged_at": nil,
+		},
+		ReceivedAt: now,
+	}
+	nullMatchRes := CheckDeliveries(epNoPick, []Delivery{explicitNullDelivery}, FilterConfig{
+		Where: []WhereRule{{Path: "pull_request.merged_at", Op: "not_exists"}},
+	})
+	if nullMatchRes.MatchedCount != 1 || nullMatchRes.IndeterminateCount != 0 {
+		t.Fatalf("explicit null should deterministically satisfy not_exists, got %+v", nullMatchRes)
 	}
 }
