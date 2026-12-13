@@ -124,7 +124,14 @@ export function CompanionSettingsPage() {
                         : t(m.airGapBadgeOff)}
                     </StatusPill>
                   </span>
-                  <span className="block text-xs leading-relaxed text-muted-foreground">
+                  <span
+                    className={cn(
+                      "block text-xs leading-relaxed",
+                      status.air_gapped
+                        ? "text-[var(--app-status-warning-text)]"
+                        : "text-muted-foreground",
+                    )}
+                  >
                     {status.air_gapped
                       ? t(m.airGapActiveDescription)
                       : t(m.airGapInactiveDescription)}

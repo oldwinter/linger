@@ -78,6 +78,9 @@ export const companionMessages = defineMessages("companion", {
   syncConflictCompareAction: "Compare & resolve",
   syncConflictPathMeta: "Conflict copy: {path}",
   syncConflictRemoteDevice: "From device {device}",
+  syncConflictStatusOpen: "Open",
+  syncConflictStatusResolved: "Resolved",
+  syncConflictStatusDismissed: "Dismissed",
   syncSnapshotsHeading: "Cloud Time Machine",
   syncSnapshotsDescription:
     "Inspect encrypted sync checkpoints and local pre-rollback protection snapshots.",

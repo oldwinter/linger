@@ -2,7 +2,7 @@
 .PHONY: check-teamhub-cli check-installer check-desktop check-chrome-extension
 .PHONY: check check-planned check-heavy-lane check-web check-web-static check-web-tests
 .PHONY: check-computer check-computer-go check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
-.PHONY: check-teamhub check-teamhub-tooling check-teamhub-integration
+.PHONY: check-teamhub check-teamhub-tooling check-teamhub-integration check-relay check-companion-cloud
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
 .PHONY: check-contracts check-packages check-scripts check-scripts-fast check-scripts-heavy check-docs check-repository check-repository-gate
 .PHONY: check-web-build check-node-services-build check-build check-voice-runtime-build
@@ -64,7 +64,7 @@ SCRIPT_FAST_PURE_TESTS = $(filter-out $(SCRIPT_FAST_SPAWN_TESTS),$(SCRIPT_FAST_P
 # immutability check inside check-teamhub.
 FAST_CHECKS := check-repository check-docs check-contracts check-packages \
 	check-voice-runtime check-teamhub-cli check-chrome-extension check-installer check-desktop \
-	check-teamhub check-teamhub-tooling check-scripts-fast check-relay
+	check-teamhub check-teamhub-tooling check-scripts-fast check-relay check-companion-cloud
 HEAVY_CHECKS := check-web check-node-services check-computer
 CHECK_JOBS ?= 4
 # The planned targets; `make check` sets them for its sub-make.
@@ -225,6 +225,10 @@ check-teamhub:
 check-relay:
 	@$(PRUNE_GO_CACHE_AUTO)
 	$(MAKE) -C apps/relay check
+
+check-companion-cloud:
+	@$(PRUNE_GO_CACHE_AUTO)
+	CGO_ENABLED=1 $(MAKE) -C services/companion-cloud check
 
 check-teamhub-tooling:
 	$(MAKE) -C apps/teamhub test-scripts

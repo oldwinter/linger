@@ -941,7 +941,7 @@ export function RemoteConnectPage({
             </div>
           </section>
         ) : (
-          <div className="grid flex-1 grid-cols-1 gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
+          <div className="grid flex-1 grid-cols-1 gap-4 lg:grid-cols-[264px_minmax(0,1fr)]">
             <aside className="flex flex-col gap-3 rounded-2xl border border-app-border bg-app-surface p-3">
               <div className="border-b border-app-border pb-3">
                 <p className="text-xs text-app-muted">{t(m.workspaceLabel)}</p>
@@ -958,16 +958,16 @@ export function RemoteConnectPage({
                   aria-selected={activePanel === "rooms"}
                   className={
                     activePanel === "rooms"
-                      ? "inline-flex items-center justify-center gap-1.5 rounded-md bg-app-surface px-2.5 py-1.5 text-xs font-medium text-app-ink shadow-sm"
-                      : "inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-app-muted hover:text-app-ink"
+                      ? "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md bg-app-surface px-2 py-1.5 text-xs font-medium text-app-ink shadow-sm"
+                      : "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-app-muted hover:text-app-ink"
                   }
                   onClick={() => setActivePanel("rooms")}
                   role="tab"
                   type="button"
                 >
-                  <Icon icon={Message01Icon} size={13} />
+                  <Icon className="shrink-0" icon={Message01Icon} size={13} />
                   <span>{t(m.tabRooms)}</span>
-                  <span className="rounded-full bg-app-surface-soft px-1.5 text-2xs text-app-muted">
+                  <span className="shrink-0 rounded-full bg-app-surface-soft px-1.5 text-2xs text-app-muted">
                     {workspace.rooms.length}
                   </span>
                 </button>
@@ -975,17 +975,21 @@ export function RemoteConnectPage({
                   aria-selected={activePanel === "needs-you"}
                   className={
                     activePanel === "needs-you"
-                      ? "inline-flex items-center justify-center gap-1.5 rounded-md bg-app-surface px-2.5 py-1.5 text-xs font-medium text-app-ink shadow-sm"
-                      : "inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-app-muted hover:text-app-ink"
+                      ? "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md bg-app-surface px-2 py-1.5 text-xs font-medium text-app-ink shadow-sm"
+                      : "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-app-muted hover:text-app-ink"
                   }
                   onClick={() => setActivePanel("needs-you")}
                   role="tab"
                   type="button"
                 >
-                  <Icon icon={Notification01Icon} size={13} />
+                  <Icon
+                    className="shrink-0"
+                    icon={Notification01Icon}
+                    size={13}
+                  />
                   <span>{t(m.tabNeedsYou)}</span>
                   {pendingDecisions.length > 0 ? (
-                    <span className="rounded-full bg-primary px-1.5 text-2xs font-semibold text-primary-foreground">
+                    <span className="shrink-0 rounded-full bg-primary px-1.5 text-2xs font-semibold text-primary-foreground">
                       {pendingDecisions.length}
                     </span>
                   ) : null}
