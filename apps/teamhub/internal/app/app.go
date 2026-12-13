@@ -42,6 +42,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
@@ -119,6 +120,7 @@ type App struct {
 	systemTelemetryIntervalOverride time.Duration
 	herdrCoreWSOptionsOverride      *wsProxyOptions
 	streamSessionChecker            func(context.Context, []byte) (store.GetActiveSessionRow, error)
+	sessionLoaderOverride           func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	roomTenantsLookup               func(context.Context, []string) (map[string]string, error)
 	localComputerGetter             func(context.Context, string) (agentruntimestate.LocalComputer, error)
 	liveReplyRoomGetter             func(context.Context, string) (string, error)
@@ -260,6 +262,8 @@ type App struct {
 	googleDirect               *directgoogle.Service
 	googleDirectSyncer         *directgoogle.ReconnectSyncer
 	composioClient             *composio.Client
+	enterprise                 *ent.Service
+	enterpriseActivityUnreg    func()
 	personalInsights           *personalinsight.Service
 	personalProfile            *personalprofile.Service
 	accountProfiles            *account.ProfileService
@@ -314,6 +318,9 @@ type Deps struct {
 	// CompanionAirGapChecker injects an external Air-Gapped zero-egress
 	// policy hook into the Companion engine and Mobile Gateway.
 	CompanionAirGapChecker companionclient.AirGapChecker
+	// Enterprise optionally supplies a pre-built enterprise Service (for
+	// example backed by MemoryRepository in fast unit tests).
+	Enterprise *ent.Service
 }
 
 // Worker names one part of the background work StartWorkers starts.
@@ -685,6 +692,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerIMChannels(cfg); err != nil {
 		return err
 	}
+	if err := a.registerEnterprise(cfg, deps); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -912,6 +922,12 @@ func (a *App) closeBuilt() {
 	}
 	if a.interruptReconnectTrigger != nil {
 		a.interruptReconnectTrigger.Close()
+	}
+	if a.enterpriseActivityUnreg != nil {
+		a.enterpriseActivityUnreg()
+	}
+	if a.enterprise != nil {
+		a.enterprise.Close()
 	}
 	a.pool.Close()
 }
@@ -1286,6 +1302,12 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.realtimeListener != nil {
 				a.realtimeListener.Close()
 			}
+			if a.enterpriseActivityUnreg != nil {
+				a.enterpriseActivityUnreg()
+			}
+			if a.enterprise != nil {
+				a.enterprise.Close()
+			}
 			if a.pool != nil {
 				a.pool.Close()
 			}
@@ -1312,6 +1334,7 @@ func (a *App) routes() *gin.Engine {
 	a.registerInternalRunTokenRoutes(engine)
 	a.registerLocalMediaRoutes(engine)
 	a.registerLocalAiLabAuxiliaryRoutes(engine)
+	a.registerEnterpriseAuxiliaryRoutes(engine)
 	a.registerContractRoutes(engine)
 	return engine
 }
