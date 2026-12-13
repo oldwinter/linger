@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 
+import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import {
   groupDirectRoomsByComputer,
@@ -73,9 +74,11 @@ export function useAgentLayout({
     accountId ?? options.currentActorId,
     thisComputerId,
   );
+  const livingUiEnabled = useExperimentalFeature("living-ui");
   const computerGroups = useComputerGroups(options.tenantId);
-  const preference = useLayoutPreference(key);
-  const active = preference.expired ? null : preference.choice;
+  const preference = useLayoutPreference(key, livingUiEnabled);
+  const active =
+    livingUiEnabled && !preference.expired ? preference.choice : null;
   const [original, setOriginal] = useState(false);
   const variant = original ? undefined : active?.variant;
   const reveal = useRevealHeld(Boolean(active?.reveal));

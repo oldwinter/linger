@@ -145,6 +145,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
 
     val modes = InterfaceModeStore(application)
+    val experimentalFeatures = ExperimentalFeaturesStore(application)
     private val draftStorage by lazy { KeystoreSecretStore(application) }
     private val drafts = ScopedDrafts(
         scope = viewModelScope,
@@ -156,6 +157,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun beginAction(action: AdvancedAction): ActionReceipt? {
         val session = modes.current ?: return null
+        if (action == AdvancedAction.JURY &&
+            experimentalFeatures.current?.isEffectiveEnabled(ExperimentalFeatureId.LOCAL_JURY, session.simple) != true
+        ) {
+            return null
+        }
         val core = uiState.value.core
         val account = core.modeAccount() ?: return null
         if (core.demoMode || !core.isConnected || !session.simple || core.draftTarget(account) != session.target) return null

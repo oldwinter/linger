@@ -12,6 +12,7 @@ import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { createAppQueryClient } from "@/app/query-client";
 import { translate } from "@/i18n/language";
 import {
@@ -1263,10 +1264,20 @@ describe("Global search dialog", () => {
     ["composio", /^Third party/, `/t/${TENANT}/apps`],
     ["system", /^System/, `/t/${TENANT}/settings/system`],
     ["privacy", /^Privacy Airlock/, `/t/${TENANT}/settings/privacy-router`],
+    ["labs", /^Experimental features/, `/t/${TENANT}/settings/labs`],
     ["about", /^About/, `/t/${TENANT}/settings/about`],
   ])(
     "opens the %s place directly from Cmd+K",
     async (query, rowPattern, expectedPath) => {
+      if (query === "briefing") {
+        setExperimentalFeatureEnabled(
+          undefined,
+          "voice-companion-bot-fm",
+          true,
+        );
+      } else if (query === "studio") {
+        setExperimentalFeatureEnabled(undefined, "live-studio", true);
+      }
       const harness = await renderDialog();
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       fireEvent.change(input, { target: { value: query } });
@@ -1311,6 +1322,15 @@ describe("Global search dialog", () => {
   ])(
     "matches bilingual Chinese query %s to its destination",
     async (query, rowPattern, expectedPath) => {
+      if (query === "\u5de5\u4f5c\u5ba4") {
+        setExperimentalFeatureEnabled(undefined, "live-studio", true);
+      } else if (query === "\u7b80\u62a5") {
+        setExperimentalFeatureEnabled(
+          undefined,
+          "voice-companion-bot-fm",
+          true,
+        );
+      }
       const harness = await renderDialog();
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       fireEvent.change(input, { target: { value: query } });

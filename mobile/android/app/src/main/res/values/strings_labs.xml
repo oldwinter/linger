@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sdepth_more_labs_title">Experimental features</string>
+    <string name="sdepth_more_labs_sub">Opt-in previews and diagnostics</string>
+    <string name="labs_title">Experimental features</string>
+    <string name="labs_subtitle">Opt-in previews and diagnostics</string>
+    <string name="labs_intro">Try early features before they graduate. All switches default to off, apply immediately, and turning one off never deletes saved data.</string>
+    <string name="labs_simple_mode_notice">Simple Mode is active. Experimental entries stay hidden in chats and menus until you switch to Expert mode.</string>
+    <string name="labs_disable_all">Disable all</string>
+    <string name="labs_disabled_one_toast">Turned off 1 experimental feature.</string>
+    <string name="labs_disabled_all_toast">Turned off %1$d experimental features.</string>
+    <string name="labs_undo">Undo</string>
+    <string name="labs_section_previews">Exploring previews</string>
+    <string name="labs_section_diagnostics">Diagnostics</string>
+    <string name="labs_feature_tear_off_title">Commute briefing tear-off and Pinned cards</string>
+    <string name="labs_feature_tear_off_desc">Tear off messages into commute cards and show Pinned Cards in More. Turning off keeps existing cards.</string>
+    <string name="labs_feature_local_jury_title">Local Jury (/jury)</string>
+    <string name="labs_feature_local_jury_desc">Start multi-persona local deliberation with /jury in chat. Past verdict cards remain readable when off.</string>
+    <string name="labs_feature_briefing_title">Daily Briefing companion</string>
+    <string name="labs_feature_briefing_desc">Show Daily Briefing audio companion in More.</string>
+    <string name="labs_feature_instant_replay_title">Instant Replay diagnostics</string>
+    <string name="labs_feature_instant_replay_desc">Record and export reconnect deduplication traces from group rooms for troubleshooting.</string>
+</resources>

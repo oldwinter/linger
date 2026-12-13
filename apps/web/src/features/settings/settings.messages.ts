@@ -20,6 +20,7 @@ export const settingsMessages = defineMessages("settings", {
   voice: "Voice",
   services: "Third party",
   system: "System",
+  labs: "Experimental features",
   about: "About",
   privacyRouter: "Privacy Airlock",
   voiceCompanion: "Offline Voice",

@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react";
 
+import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
 import { useVolatileAirlockMessage } from "@/features/local-jury/volatile-airlock-store";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
@@ -27,10 +28,13 @@ export function OwnMessageReceipts({
   message: TeamHubMessage;
   allowReplay: boolean;
 }) {
+  const instantReplayEnabled = useExperimentalFeature("instant-replay");
   return (
     <>
       <OwnMessageAirlockSlot messageId={message.id} />
-      {allowReplay && message.message_kind === "conversation" ? (
+      {allowReplay &&
+      instantReplayEnabled &&
+      message.message_kind === "conversation" ? (
         <ReplayEntry
           key={JSON.stringify([
             message.tenant_id,

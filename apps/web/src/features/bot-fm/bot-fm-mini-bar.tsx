@@ -11,6 +11,7 @@ import { useEffect, useRef } from "react";
 import { Link, useLocation } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
@@ -38,7 +39,18 @@ const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
  * authenticated Room shell. Keeps audio running smoothly while navigating
  * between Rooms and dynamically imports Web Audio synthesis only on Play.
  */
-export function BotFmMiniBar({
+export function BotFmMiniBar(props: BotFmMiniBarProps) {
+  const enabled = useExperimentalFeature("voice-companion-bot-fm");
+  useEffect(() => {
+    if (!enabled) {
+      resetBotFmSession();
+    }
+  }, [enabled]);
+  if (!enabled) return null;
+  return <BotFmMiniBarActive {...props} />;
+}
+
+function BotFmMiniBarActive({
   needsYouCount = 0,
   rooms = EMPTY_ROOMS,
   tenantId,

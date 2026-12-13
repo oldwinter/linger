@@ -12,6 +12,7 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
+import { useExperimentalFeaturesControl } from "@/features/labs/experimental-features-context";
 import { useAgentComputerDirectory } from "@/features/rooms/use-agent-computer-directory";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -118,6 +119,7 @@ export function useSearchGroups({
   tenantId: string;
 }) {
   const t = useT();
+  const labs = useExperimentalFeaturesControl();
   const backendQuery =
     debouncedQuery.length >= MIN_BACKEND_QUERY_LENGTH ? debouncedQuery : "";
   const roomScoped = roomId !== undefined;
@@ -310,8 +312,10 @@ export function useSearchGroups({
         (hit): SearchResult => ({ hit, id: hit.message.id, kind: "message" }),
       );
     const placeEntries = buildSearchPlaces(tenantId, cachedMeetings, t)
-      .filter((place) =>
-        matches([place.title, place.detail, ...(place.keywords ?? [])]),
+      .filter(
+        (place) =>
+          labs.isJumpPlaceVisible(place.id) &&
+          matches([place.title, place.detail, ...(place.keywords ?? [])]),
       )
       .map((place, index) => ({
         index,
@@ -360,6 +364,7 @@ export function useSearchGroups({
     cachedMeetings,
     debouncedQuery,
     documentSearch.data,
+    labs,
     messageSearch.data,
     roomItems,
     t,

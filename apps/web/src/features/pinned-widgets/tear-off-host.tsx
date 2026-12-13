@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Button } from "@/components/ui/button";
+import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
 import { commonMessages } from "@/i18n/common.messages";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { mirrorStyles } from "@/features/rooms/chat/voice-mode/voice-pip";
@@ -37,6 +38,21 @@ async function loadEditor() {
 }
 
 export function TearOffHost({
+  tenantId,
+  rooms,
+}: {
+  tenantId: string;
+  rooms: TeamHubRoomListItem[];
+}) {
+  const enabled = useExperimentalFeature("tear-off-pinned-cards");
+  useEffect(() => {
+    if (!enabled) closeTearOff();
+  }, [enabled]);
+  if (!enabled) return null;
+  return <TearOffHostActive tenantId={tenantId} rooms={rooms} />;
+}
+
+function TearOffHostActive({
   tenantId,
   rooms,
 }: {

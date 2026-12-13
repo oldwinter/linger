@@ -11,6 +11,7 @@ import { Link, useParams, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
 import { dayReviewPath } from "@/features/memory/day-review";
@@ -168,6 +169,8 @@ export function LibraryDocumentsPage() {
     });
   }
   const ownedFolderId = tab === "owned" ? folderId : undefined;
+  const pinnedCardsEnabled = useExperimentalFeature("tear-off-pinned-cards");
+  const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
   const recentAccountId = useRecentDocumentsAccountId();
   const hasRecentlyOpened = useSyncExternalStore(
     subscribeRecentDocuments,
@@ -393,20 +396,24 @@ export function LibraryDocumentsPage() {
                 <Icon icon={Clock01Icon} size={14} />
                 {t(m.whatChangedThisWeek)}
               </Link>
-              <Link
-                className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                to={pinnedWidgetsPath(tenantId)}
-              >
-                <Icon icon={PinIcon} size={14} />
-                {t(m.pinnedLiveCards)}
-              </Link>
-              <Link
-                className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
-              >
-                <Icon icon={Ticket02Icon} size={14} />
-                {t(m.monthlyReceipts)}
-              </Link>
+              {pinnedCardsEnabled ? (
+                <Link
+                  className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={pinnedWidgetsPath(tenantId)}
+                >
+                  <Icon icon={PinIcon} size={14} />
+                  {t(m.pinnedLiveCards)}
+                </Link>
+              ) : null}
+              {lifeAlchemyEnabled ? (
+                <Link
+                  className="inline-flex h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={`/t/${encodeURIComponent(tenantId)}/library/life-alchemy`}
+                >
+                  <Icon icon={Ticket02Icon} size={14} />
+                  {t(m.monthlyReceipts)}
+                </Link>
+              ) : null}
             </nav>
             {tab === "meetings" ? null : hasRecentlyOpened ? (
               <RecentDocumentsStrip tenantId={tenantId} />

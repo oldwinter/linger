@@ -219,6 +219,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
     expect(
@@ -455,6 +456,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
     for (const link of links) {

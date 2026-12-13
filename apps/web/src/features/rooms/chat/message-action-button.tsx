@@ -3,8 +3,19 @@ import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/experimental-features-context";
 
-export function TearOffHandle({
+export function TearOffHandle(props: {
+  label: string;
+  releaseLabel: string;
+  onOpen: () => void;
+}) {
+  const enabled = useExperimentalFeature("tear-off-pinned-cards");
+  if (!enabled) return null;
+  return <TearOffHandleActive {...props} />;
+}
+
+function TearOffHandleActive({
   label,
   releaseLabel,
   onOpen,

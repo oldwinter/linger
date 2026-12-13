@@ -86,6 +86,7 @@ import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
+import dev.oldwinter.lingerx.core.ExperimentalFeatureId
 import dev.oldwinter.lingerx.core.JuryRunnerController
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.MailCanvasController
@@ -115,6 +116,7 @@ import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
 import dev.oldwinter.lingerx.ui.components.InlineSkillSuggestionStrip
 import dev.oldwinter.lingerx.ui.components.JuryRunnerSheet
 import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
+import dev.oldwinter.lingerx.ui.components.LocalExperimentalFeatures
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
 import dev.oldwinter.lingerx.ui.components.MessageAttachments
@@ -242,7 +244,13 @@ fun RoomChatScreen(
     replayCore: CoreScopeDto? = null,
     scopedDraft: MutableState<String>? = null,
 ) {
-    val replay = rememberReplay(replayCore, detail)
+    val modes = LocalModes.current
+    val simple = modes?.session?.simple == true
+    val labs = LocalExperimentalFeatures.current
+    val instantReplayEnabled = labs?.isEffectiveEnabled(ExperimentalFeatureId.INSTANT_REPLAY, simple) == true
+    val tearOffEnabled = labs?.isEffectiveEnabled(ExperimentalFeatureId.TEAR_OFF_PINNED_CARDS, simple) == true
+    val localJuryEnabled = labs?.isEffectiveEnabled(ExperimentalFeatureId.LOCAL_JURY, simple) == true
+    val replay = rememberReplay(replayCore, detail, enabled = instantReplayEnabled)
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
@@ -254,8 +262,6 @@ fun RoomChatScreen(
     val fallbackActionsFlow = remember { MutableStateFlow(ChatActionsUiState()) }
     val chatActionsState by (chatActions?.uiState ?: fallbackActionsFlow).collectAsState()
 
-    val modes = LocalModes.current
-    val simple = modes?.session?.simple == true
     val draftState: MutableState<String> = scopedDraft ?: remember(detail.roomId) { mutableStateOf(detail.draft) }
     var draft by draftState
     var showOptionsSheet by remember { mutableStateOf(false) }
@@ -900,7 +906,9 @@ fun RoomChatScreen(
                     onRetry = { localId -> chatActions?.retryUpload(detail.roomId, localId) },
                 )
 
-                val (isJurySlash, jurySlashTopic) = remember(draft) { parseJurySlashTopic(draft) }
+                val (isJurySlash, jurySlashTopic) = remember(draft, localJuryEnabled) {
+                    if (localJuryEnabled) parseJurySlashTopic(draft) else (false to "")
+                }
                 if (isJurySlash) {
                     JurySlashQuickBar(
                         topic = jurySlashTopic,
@@ -1080,10 +1088,14 @@ fun RoomChatScreen(
                 skillPickerInitialQuery = ""
                 showSkillPicker = true
             },
-            onOpenJury = {
-                showAttachSheet = false
-                juryController.open("")
-                showJurySheet = true
+            onOpenJury = if (localJuryEnabled) {
+                {
+                    showAttachSheet = false
+                    juryController.open("")
+                    showJurySheet = true
+                }
+            } else {
+                null
             },
             onPickPhoto = {
                 showAttachSheet = false
@@ -1127,13 +1139,17 @@ fun RoomChatScreen(
                     }
                 }
             },
-            onTearOff = onTearOff?.let { open ->
-                {
-                    actionTargetMessage = null
-                    val settings = readCommuteSettings(target.rawMessage, detail.roomId)
-                    if (settings == null) onShowToast(unsupported, null, null)
-                    else open(target.id, briefingTitle, settings)
+            onTearOff = if (tearOffEnabled) {
+                onTearOff?.let { open ->
+                    {
+                        actionTargetMessage = null
+                        val settings = readCommuteSettings(target.rawMessage, detail.roomId)
+                        if (settings == null) onShowToast(unsupported, null, null)
+                        else open(target.id, briefingTitle, settings)
+                    }
                 }
+            } else {
+                null
             },
             onForward = {
                 actionTargetMessage = null
@@ -1206,7 +1222,7 @@ fun RoomChatScreen(
         )
     }
 
-    if (showJurySheet) {
+    if (localJuryEnabled && showJurySheet) {
         JuryRunnerSheet(
             uiState = juryUi,
             nativeCoreActive = nativeCoreActive,
@@ -1381,7 +1397,7 @@ private fun ComposerAttachSheet(
     onInsertMention: (String) -> Unit,
     onInsertSkill: (SkillManifestDto) -> Unit,
     onOpenSkillPicker: () -> Unit,
-    onOpenJury: () -> Unit,
+    onOpenJury: (() -> Unit)?,
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
 ) {
@@ -1459,14 +1475,16 @@ private fun ComposerAttachSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            QuickInsertChip(
-                label = stringResource(R.string.decisions_jury_chip_btn),
-                isCode = true,
-                onClick = {
-                    haptics?.tick()
-                    onOpenJury()
-                },
-            )
+            if (onOpenJury != null) {
+                QuickInsertChip(
+                    label = stringResource(R.string.decisions_jury_chip_btn),
+                    isCode = true,
+                    onClick = {
+                        haptics?.tick()
+                        onOpenJury()
+                    },
+                )
+            }
             skillManifests.take(6).forEach { skill ->
                 QuickInsertChip(
                     label = SkillPickerLogic.formatSkillToken(skill),

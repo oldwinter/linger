@@ -17,6 +17,7 @@ export type SettingsRouteKey =
   | "services"
   | "system"
   | "privacy-router"
+  | "labs"
   | "about";
 
 export async function loadSettingsRoute(
@@ -106,6 +107,11 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/privacy-router/privacy-router-page")
         ).PrivacyRouterPage,
+      };
+    case "labs":
+      return {
+        Component: (await import("@/features/labs/labs-settings-page"))
+          .LabsSettingsPage,
       };
     case "about":
       return {

@@ -9,6 +9,7 @@ import { type DragEvent, type RefObject, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { useExperimentalFeaturesControl } from "@/features/labs/experimental-features-context";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -67,12 +68,13 @@ export function PrimaryNavCustomizerDialog({
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
   const draggingRef = useRef<PrimaryNavItemId | null>(null);
 
+  const labs = useExperimentalFeaturesControl();
   const zones = resolvePrimaryNavZones(preferences, null);
   const itemsByZone: Record<PrimaryNavPlacement, readonly PrimaryNavItemId[]> =
     {
-      primary: zones.primaryItems,
-      utility: zones.utilityItems,
-      hidden: zones.hiddenItems,
+      primary: zones.primaryItems.filter(labs.isNavItemVisible),
+      utility: zones.utilityItems.filter(labs.isNavItemVisible),
+      hidden: zones.hiddenItems.filter(labs.isNavItemVisible),
     };
 
   const isDefault = isDefaultPrimaryNavPreferences(preferences);

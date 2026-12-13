@@ -1,5 +1,7 @@
 import type { ComponentType } from "react";
 
+import { createExperimentalRouteComponent } from "@/features/labs/experimental-route-gate";
+
 export type LibraryRouteKey =
   | "layout"
   | "documents-index"
@@ -80,8 +82,14 @@ export async function loadLibraryRoute(
       };
     case "life-alchemy":
       return {
-        Component: (await import("@/features/life-alchemy/life-alchemy-page"))
-          .LifeAlchemyPage,
+        Component: createExperimentalRouteComponent(
+          "life-alchemy",
+          async () => ({
+            Component: (
+              await import("@/features/life-alchemy/life-alchemy-page")
+            ).LifeAlchemyPage,
+          }),
+        ),
       };
     case "changed":
       return {
@@ -128,9 +136,14 @@ export async function loadLibraryRoute(
       };
     case "pinned-cards":
       return {
-        Component: (
-          await import("@/features/pinned-widgets/pinned-widgets-page")
-        ).PinnedWidgetsPage,
+        Component: createExperimentalRouteComponent(
+          "tear-off-pinned-cards",
+          async () => ({
+            Component: (
+              await import("@/features/pinned-widgets/pinned-widgets-page")
+            ).PinnedWidgetsPage,
+          }),
+        ),
       };
     case "week":
       return {
