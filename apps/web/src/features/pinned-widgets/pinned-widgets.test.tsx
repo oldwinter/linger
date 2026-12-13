@@ -613,6 +613,69 @@ describe("Pinned Live Cards (#06-A)", () => {
     expect(items[0]?.desktop_pinned).toBe(true);
   });
 
+  it("formats commute briefing durations in minutes and seconds consistently on the wall (#924)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+      desktop_pinned_count: 0,
+      items: [
+        {
+          ...makeWidget({
+            id: "pw_brief_180",
+            tenant_id: tenantId,
+            title: "Morning Commute",
+          }),
+          summary_json: {
+            briefing: { days: 7, room_ids: ["room-1"], seconds: 180 },
+          },
+        },
+        {
+          ...makeWidget({
+            id: "pw_brief_90",
+            tenant_id: tenantId,
+            title: "Quick Sync",
+          }),
+          summary_json: {
+            briefing: { days: 3, room_ids: ["room-1"], seconds: 90 },
+          },
+        },
+        {
+          ...makeWidget({
+            id: "pw_brief_45",
+            tenant_id: tenantId,
+            title: "Flash Note",
+          }),
+          summary_json: {
+            briefing: { days: 1, room_ids: ["room-1"], seconds: 45 },
+          },
+        },
+      ],
+      max_desktop_pinned: 3,
+      max_widgets: 20,
+    }));
+
+    render(
+      <MemoryRouter initialEntries={[`/t/${tenantId}/library/pinned-cards`]}>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <Routes>
+              <Route
+                element={<PinnedWidgetsPage />}
+                path="/t/:tenantId/library/pinned-cards"
+              />
+            </Routes>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Morning Commute")).toBeVisible();
+    expect(screen.getByText(/Past 7 days · 3 min/)).toBeVisible();
+    expect(screen.queryByText(/180 sec/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Past 3 days · 1 min 30 sec/)).toBeVisible();
+    expect(screen.getByText(/Past 1 days · 45 sec/)).toBeVisible();
+  });
+
   it("keeps complete zh-CN translations with zero exclamation marks", () => {
     const zh = zhCN.pinnedWidgets as Record<string, string>;
     for (const key of Object.keys(pinnedWidgetsMessages)) {

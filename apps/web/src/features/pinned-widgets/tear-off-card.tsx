@@ -31,8 +31,16 @@ import {
   type PinnedWidget,
 } from "./pinned-widgets-api";
 import { readBriefingMeasurements } from "./briefing-measurements";
-import { closeTearOff, type Briefing, type TearOffSource } from "./tear-off";
-import { tearOffMessages as m } from "./tear-off.messages";
+import {
+  closeTearOff,
+  isBriefingSourceRoomEligible,
+  type Briefing,
+  type TearOffSource,
+} from "./tear-off";
+import {
+  formatBriefingDuration,
+  tearOffMessages as m,
+} from "./tear-off.messages";
 
 type Rooms = TeamHubRoomListItem[];
 type Outline = components["schemas"]["PinnedBriefingResponse"];
@@ -62,20 +70,27 @@ function renderBriefing(
 function Failure({ error, retry }: { error: unknown; retry?: () => void }) {
   const t = useT();
   const status = error instanceof TeamHubError ? error.status : 0;
+  const code =
+    error instanceof TeamHubError ? (error.code?.toUpperCase() ?? "") : "";
+  const isWidgetLimit =
+    status === 409 && code === "PINNED_WIDGET_LIMIT_REACHED";
+  const isConflict = status === 409 && !isWidgetLimit;
   return (
     <div role="alert" className="space-y-2 rounded-xl bg-muted p-3">
       <p>
         {t(
-          status === 409
-            ? m.conflict
-            : status === 403 || status === 404
-              ? m.unavailable
-              : m.disconnected,
+          isWidgetLimit
+            ? m.limitReached
+            : isConflict
+              ? m.conflict
+              : status === 403 || status === 404
+                ? m.unavailable
+                : m.disconnected,
         )}
       </p>
       {retry ? (
         <Button size="compact" tone="secondary" onClick={retry}>
-          {t(status === 409 ? m.reload : commonMessages.retry)}
+          {t(isConflict ? m.reload : commonMessages.retry)}
         </Button>
       ) : null}
     </div>
@@ -324,10 +339,7 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
   const stale = draft && draft.version !== card.updated_at;
   const valid = !!title.trim() && settings.room_ids.length > 0;
   const { days, seconds, room_ids: ids } = settings;
-  const length =
-    seconds % 60 === 0
-      ? t(m.minutes, { minutes: seconds / 60 })
-      : t(m.seconds, { seconds });
+  const length = formatBriefingDuration(seconds, t);
   function edit(change: Partial<Briefing>, newName = title) {
     setDraft({
       settings: { ...settings, ...change },
@@ -377,12 +389,20 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
       queryKey: pinnedWidgetsQueryKey(card.tenant_id),
     });
   }
-  const choices = rooms.map((r) => ({
+  const roomsById = new Map(rooms.map((room) => [room.id, room]));
+  const choices = rooms.filter(isBriefingSourceRoomEligible).map((r) => ({
     id: r.id,
     name: r.direct_peer?.display_name || r.name,
   }));
-  for (const id of ids)
-    if (!choices.some((r) => r.id === id)) choices.push({ id, name: id });
+  for (const id of ids) {
+    if (!choices.some((r) => r.id === id)) {
+      const existing = roomsById.get(id);
+      choices.push({
+        id,
+        name: existing?.direct_peer?.display_name || existing?.name || id,
+      });
+    }
+  }
   return (
     <>
       <fieldset disabled={busy || !!stale} className="min-w-0 space-y-3">
@@ -427,9 +447,7 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
                 tone={seconds === s ? "primary" : "secondary"}
                 onClick={() => edit({ seconds: s })}
               >
-                {s % 60
-                  ? t(m.seconds, { seconds: s })
-                  : t(m.minutes, { minutes: s / 60 })}
+                {formatBriefingDuration(s, t)}
               </Button>
             ))}
           </div>

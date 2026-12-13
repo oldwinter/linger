@@ -1,4 +1,6 @@
+import type { Translate } from "@/i18n/language";
 import { defineMessages } from "@/i18n/messages";
+
 export const tearOffMessages = defineMessages("tearOff", {
   title: "Commute briefing",
   name: "Card name",
@@ -7,8 +9,11 @@ export const tearOffMessages = defineMessages("tearOff", {
   duration: "Target length",
   seconds: "{seconds} sec",
   minutes: "{minutes} min",
+  minutesSeconds: "{minutes} min {seconds} sec",
   latest: "Recent updates",
   limit: "Select 1–8 Rooms. Short updates take less time.",
+  limitReached:
+    "You already have 20 pinned live cards. Remove an existing card before creating another.",
   unsupported:
     "This template needs a range of 1–31 days and a length of 15–300 seconds. Try “7 days, 3 minutes”.",
   unavailable: "This card was removed or access changed.",
@@ -28,3 +33,18 @@ export const tearOffMessages = defineMessages("tearOff", {
   pause: "Pause",
   open: "Open briefing",
 });
+
+/** Formats a briefing target duration consistently in minutes/seconds across Tear-Off and Library. */
+export function formatBriefingDuration(seconds: number, t: Translate): string {
+  const safeSeconds = Math.max(0, Math.round(seconds));
+  if (safeSeconds >= 60 && safeSeconds % 60 === 0) {
+    return t(tearOffMessages.minutes, { minutes: safeSeconds / 60 });
+  }
+  if (safeSeconds > 60) {
+    return t(tearOffMessages.minutesSeconds, {
+      minutes: Math.floor(safeSeconds / 60),
+      seconds: safeSeconds % 60,
+    });
+  }
+  return t(tearOffMessages.seconds, { seconds: safeSeconds });
+}

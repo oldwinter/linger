@@ -38,7 +38,7 @@ import {
   MessageReferenceCitationsSlot,
   saveToHelperMenuItem,
 } from "@/features/helpers/helper-citations-slot";
-import { useExperimentalFeature } from "@/features/labs/use-labs";
+import { useCanTearOffMessage } from "./use-can-tear-off-room";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -1338,7 +1338,7 @@ function ConversationMessageActions({
       },
     });
   }
-  const tearOffEnabled = useExperimentalFeature("tear-off-pinned-cards");
+  const tearOffEnabled = useCanTearOffMessage(tenantId, message.room_id);
   const tearOff = () =>
     openTearOff({
       tenantId,
@@ -1376,7 +1376,7 @@ function ConversationMessageActions({
       data-text-copy-status={copyFeedback?.status}
       data-reaction-picker-open={reactionPickerOpen || undefined}
     >
-      {!hasCardPayload && rawMessage ? (
+      {tearOffEnabled && !hasCardPayload && rawMessage ? (
         <TearOffHandle
           label={t(tearOffMessages.drag)}
           releaseLabel={t(tearOffMessages.release)}

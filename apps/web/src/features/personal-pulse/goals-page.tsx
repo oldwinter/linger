@@ -33,6 +33,7 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTranslation } from "@/i18n/use-translation";
 
+import { GoalProgressBar } from "./goal-progress";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
@@ -423,7 +424,7 @@ export function GoalsPage() {
               {goals.map((goal) => {
                 const active = goal.id === selectedGoal.id;
                 const verifiedCount = goal.checkpoints.filter(
-                  (cp) => cp.verified,
+                  (c) => c.verified,
                 ).length;
                 return (
                   <button
@@ -469,26 +470,11 @@ export function GoalsPage() {
                       </p>
                     </div>
 
-                    {/* Architectural Linear Progress Bar */}
-                    <div className="flex flex-col gap-1.5">
-                      <div className="flex items-center justify-between text-[11px] tabular-nums text-muted-foreground">
-                        <span>
-                          {t(m.goalCheckpointCount, {
-                            total: goal.checkpoints.length,
-                            verified: verifiedCount,
-                          })}
-                        </span>
-                        <span className="font-medium text-foreground">
-                          {goal.progress_percent}%
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full rounded-full bg-foreground transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-                          style={{ width: `${goal.progress_percent}%` }}
-                        />
-                      </div>
-                    </div>
+                    <GoalProgressBar
+                      progressPercent={goal.progress_percent}
+                      totalCheckpoints={goal.checkpoints.length}
+                      verifiedCount={verifiedCount}
+                    />
                   </button>
                 );
               })}

@@ -49,6 +49,7 @@ import {
 } from "@/features/core-modules/core-modules-context";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
+import { isBriefingSourceRoomEligible } from "@/features/pinned-widgets/tear-off";
 
 const LazyAirgapCapsule = lazy(
   () => import("@/features/airgap/airgap-capsule"),
@@ -1092,6 +1093,10 @@ function RoomShellContent({
   const currentActorId = safeIdentity.actors.find(
     (actor) => actor?.tenant_id === tenantId,
   )?.id;
+  const tearOffRooms = useMemo(
+    () => rooms.filter(isBriefingSourceRoomEligible),
+    [rooms],
+  );
 
   const shell = (
     <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
@@ -1261,7 +1266,7 @@ function RoomShellContent({
                   </Suspense>
                 ) : null}
                 <PreviewBar />
-                <TearOffHost tenantId={tenantId} rooms={rooms} />
+                <TearOffHost tenantId={tenantId} rooms={tearOffRooms} />
                 <BotFmMiniBar
                   needsYouCount={needsYouCount}
                   rooms={rooms}

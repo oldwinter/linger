@@ -12,7 +12,7 @@ import {
   within,
 } from "@testing-library/react";
 import { type ReactElement, type ReactNode, useState } from "react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import { setLanguage, translate } from "@/i18n/language";
@@ -4724,6 +4724,151 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       expect(screen.getByLabelText("Side chat route")).toHaveTextContent(
         `/t/${runtime.seed.tenant.id}/rooms/sc-branch-new/chat`,
       ),
+    );
+  });
+
+  it("does not yank the user back from Settings when sidebar side-chat archive or create resolves after navigating away or unmounting (#932)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveArchive!: () => void;
+    let resolveCreate!: () => void;
+    const archiveDeferred = new Promise<void>((resolve) => {
+      resolveArchive = resolve;
+    });
+    const createDeferred = new Promise<void>((resolve) => {
+      resolveCreate = resolve;
+    });
+
+    const initialSideChats = [
+      {
+        created_at: "2026-12-09T11:00:00Z",
+        id: "sc-race-1",
+        run_state: "idle" as const,
+        side_chat_of_room_id: "dm-race",
+        tenant_id: runtime.seed.tenant.id,
+        title: "Race Branch 1",
+        unread_message_count: 0,
+        updated_at: "2026-12-09T11:05:00Z",
+      },
+      {
+        created_at: "2026-12-09T10:00:00Z",
+        id: "sc-race-2",
+        run_state: "idle" as const,
+        side_chat_of_room_id: "dm-race",
+        tenant_id: runtime.seed.tenant.id,
+        title: "Race Branch 2",
+        unread_message_count: 0,
+        updated_at: "2026-12-09T10:05:00Z",
+      },
+    ];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({
+        items: initialSideChats,
+      }))
+      .on(
+        "PATCH",
+        "/v0/rooms/{roomId}/side-chats/{sideChatId}",
+        async ({ params }) => {
+          await archiveDeferred;
+          return {
+            archived_at: "2026-12-09T12:01:00Z",
+            created_at: "2026-12-09T11:00:00Z",
+            id: params.sideChatId ?? "sc-race-1",
+            run_state: "idle" as const,
+            side_chat_of_room_id: params.roomId ?? "dm-race",
+            tenant_id: runtime.seed.tenant.id,
+            title: "Race Branch 1",
+            unread_message_count: 0,
+            updated_at: "2026-12-09T12:01:00Z",
+          };
+        },
+      )
+      .on("POST", "/v0/rooms/{roomId}/side-chats", async ({ params }) => {
+        await createDeferred;
+        return {
+          created_at: "2026-12-09T12:02:00Z",
+          id: "sc-race-created",
+          run_state: "idle" as const,
+          side_chat_of_room_id: params.roomId ?? "dm-race",
+          tenant_id: runtime.seed.tenant.id,
+          title: "Late Created Branch",
+          unread_message_count: 0,
+          updated_at: "2026-12-09T12:02:00Z",
+        };
+      });
+
+    const agent = makeDirectAgent(
+      "dm-race",
+      "Race Control",
+      "2026-12-09T10:00:00Z",
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function Harness() {
+      const location = useLocation();
+      const onSettings = location.pathname.includes("/settings/");
+      return (
+        <>
+          <output aria-label="Race route">{location.pathname}</output>
+          <Link to={`/t/${runtime.seed.tenant.id}/settings/channels`}>
+            Go to Settings
+          </Link>
+          {!onSettings ? (
+            <RoomSecondaryNavigation
+              accountId="account-side-chat-race"
+              activeRoomId="sc-race-1"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[agent]}
+              tenant={runtime.seed.tenant}
+            />
+          ) : null}
+        </>
+      );
+    }
+
+    renderInDocument(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[
+              `/t/${runtime.seed.tenant.id}/rooms/sc-race-1/chat`,
+            ]}
+          >
+            <Harness />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const archiveBtn = await screen.findByTestId(
+      "sidebar-side-chat-archive-sc-race-1",
+    );
+    // Verify expanded hit area (>=28px desktop, >=36px coarse touch) and focus-visible reveal classes.
+    expect(archiveBtn).toHaveClass("size-7");
+    expect(archiveBtn).toHaveClass("[@media(pointer:coarse)]:size-9");
+    expect(archiveBtn.closest(".row-reveal-action")).toHaveClass(
+      "has-[:focus-visible]:!opacity-100",
+    );
+
+    // Trigger both archive and create while on sc-race-1, then immediately navigate to Settings.
+    fireEvent.click(archiveBtn);
+    fireEvent.click(screen.getByTestId("agent-new-side-chat-dm-race"));
+    fireEvent.click(screen.getByRole("link", { name: "Go to Settings" }));
+
+    expect(screen.getByLabelText("Race route")).toHaveTextContent(
+      `/t/${runtime.seed.tenant.id}/settings/channels`,
+    );
+
+    // Resolve both in-flight mutations after RoomSecondaryNavigation unmounted on Settings.
+    resolveArchive();
+    resolveCreate();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(screen.getByLabelText("Race route")).toHaveTextContent(
+      `/t/${runtime.seed.tenant.id}/settings/channels`,
     );
   });
 });

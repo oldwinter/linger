@@ -121,6 +121,7 @@ import {
   modelSourceReadErrorCopy,
   modelSourceRuntimeLabels,
 } from "./local-models-copy";
+import { formatSubscriptionNotice } from "./subscription-notice";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
   actOnLocalComputerModel,
@@ -1160,9 +1161,7 @@ function ComputerModels({
               ) : shownTab === "byok" && status.mode === "subscription" ? (
                 <div className="mt-6">
                   <FormFeedback tone="info">
-                    {t(m.subscriptionNotice, {
-                      runtime: modelSourceRuntimeLabels[status.runtime],
-                    })}
+                    {formatSubscriptionNotice(status.runtime, t)}
                   </FormFeedback>
                 </div>
               ) : null}
@@ -1210,9 +1209,7 @@ function ComputerModels({
               {status?.mode === "subscription" && !magpieActive ? (
                 <div className="mt-5">
                   <FormFeedback tone="info">
-                    {t(m.subscriptionNotice, {
-                      runtime: modelSourceRuntimeLabels[status.runtime],
-                    })}
+                    {formatSubscriptionNotice(status.runtime, t)}
                   </FormFeedback>
                 </div>
               ) : null}
@@ -1461,7 +1458,8 @@ function Library({
   );
   const multimodalStatusQuery = useQuery({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
-    enabled: Boolean(view.available && hasUnifiedMultimodalHost(view)),
+    enabled:
+      view.available && view.viewer_is_owner && hasUnifiedMultimodalHost(view),
   });
   const [multimodalError, setMultimodalError] = useState<string | null>(null);
   const [multimodalPendingKey, setMultimodalPendingKey] = useState<
@@ -2337,13 +2335,15 @@ function Library({
           >
             {t(networkMessages.title)} →
           </Link>
-          <div className="mt-6">
-            <ComputeMeshSection
-              computerId={computerId}
-              online={!offline}
-              teamHubApi={client.api}
-            />
-          </div>
+          {!readOnly ? (
+            <div className="mt-6">
+              <ComputeMeshSection
+                computerId={computerId}
+                online={!offline}
+                teamHubApi={client.api}
+              />
+            </div>
+          ) : null}
           {failure ? (
             <div className="mt-6">
               <FormFeedback tone="danger">

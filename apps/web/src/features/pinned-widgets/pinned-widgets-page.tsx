@@ -55,7 +55,7 @@ import {
   type PinnedWidgetSummaryMetric,
 } from "./pinned-widgets-api";
 import { openTearOff } from "./tear-off";
-import { tearOffMessages } from "./tear-off.messages";
+import { formatBriefingDuration, tearOffMessages } from "./tear-off.messages";
 import { pinnedWidgetsMessages as m } from "./pinned-widgets.messages";
 
 const SIZE_PRESETS: readonly PinnedWidgetSizePreset[] = [
@@ -352,9 +352,10 @@ export function PinnedWidgetsPage() {
                     days: widget.summary_json.briefing.days,
                   })}{" "}
                   ·{" "}
-                  {t(tearOffMessages.seconds, {
-                    seconds: widget.summary_json.briefing.seconds,
-                  })}
+                  {formatBriefingDuration(
+                    widget.summary_json.briefing.seconds,
+                    t,
+                  )}
                 </p>
                 <Button
                   onClick={() => openTearOff({ tenantId, widgetId: widget.id })}

@@ -99,6 +99,7 @@ export interface LiveCenterModel {
   runningTasks: readonly TenantRunningTask[];
   snoozedDecisions: readonly TeamHubNeedsYouDecisionItem[];
   snoozedTerminals: readonly TeamHubNeedsYouHerdrTerminalItem[];
+  snoozedTrackingItems: readonly TeamHubNeedsYouTrackingItem[];
   summary: ActionCenterSummary;
   unattachedDecisions: readonly TeamHubNeedsYouDecisionItem[];
 }
@@ -655,6 +656,13 @@ export function buildLiveCenterModel({
         )
       : [];
 
+  const snoozedTrackingItems =
+    allowWorkItems && statusAllowsNeedsYou && filter.showSnoozed
+      ? summary.snoozedTrackingItems.filter((item) =>
+          matchesQuery([item.content, item.due_text, item.source_ref], q),
+        )
+      : [];
+
   const attentionEntries =
     allowRuns && statusAllowsNeedsYou && !filter.snoozedOnly
       ? summary.attentionEntries.filter((entry) => {
@@ -746,6 +754,7 @@ export function buildLiveCenterModel({
     runningTasks: filteredRunningTasks,
     snoozedDecisions,
     snoozedTerminals,
+    snoozedTrackingItems,
     summary,
     unattachedDecisions,
   };

@@ -1,13 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
+import {
+  roomQueryKey,
+  tenantRoomsQueryKey,
+} from "@/features/rooms/bootstrap-queries";
 import type {
   TeamHubActorRef,
   TeamHubMessage,
   TeamHubMessageCard,
   TeamHubMessageSegment,
+  TeamHubRoom,
+  TeamHubRoomPage,
 } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { formatDateTime, formatShortTime } from "@/lib/date-format";
@@ -504,5 +511,136 @@ describe("MessageRow hover sent timestamp", () => {
         name: "Point & Chat context from 1Password",
       }),
     ).toBeVisible();
+  });
+});
+
+describe("MessageRow tear-off room eligibility (#924)", () => {
+  afterEach(() => {
+    setExperimentalFeatureEnabled(undefined, "tear-off-pinned-cards", false);
+  });
+
+  function renderWithRoomCache(options: {
+    room: TeamHubRoom;
+    roomsPage: TeamHubRoomPage;
+  }) {
+    setExperimentalFeatureEnabled(undefined, "tear-off-pinned-cards", true);
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(
+      roomQueryKey(baseRowProps.tenantId, options.room.id),
+      options.room,
+    );
+    queryClient.setQueryData(
+      tenantRoomsQueryKey(baseRowProps.tenantId),
+      options.roomsPage,
+    );
+    return render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MessageRow
+            {...baseRowProps}
+            message={makeMessage({
+              id: `msg-${options.room.id}`,
+              raw_message: "Past 7 days, 3 minutes summary",
+              room_id: options.room.id,
+              segments: [
+                { content: "Past 7 days, 3 minutes summary", type: "text" },
+              ],
+            })}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  const baseRoom: TeamHubRoom = {
+    created_at: "2026-12-01T00:00:00Z",
+    created_by: aliceActor,
+    id: "room-active",
+    kind: "room",
+    name: "Active HQ",
+    participation: "joined",
+    tenant_id: baseRowProps.tenantId,
+    updated_at: "2026-12-01T00:00:00Z",
+  };
+
+  const activeListItem = {
+    ...baseRoom,
+    latest_room_seq: 1,
+    read_through_room_seq: 1,
+    unread_mention_count: 0,
+    unread_message_count: 0,
+  };
+
+  it("shows Tear-Off actions in an eligible active Room", () => {
+    renderWithRoomCache({
+      room: baseRoom,
+      roomsPage: { items: [activeListItem], page: { has_more: false } },
+    });
+    expect(
+      screen.getByRole("button", {
+        name: "Drag out or press to open a commute briefing",
+      }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "More message actions" }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Tear off a commute briefing" }),
+    ).toBeVisible();
+  });
+
+  it("hides Tear-Off actions in departed Rooms, /btw Side Cabins, and Work Item work rooms", () => {
+    const leftView = renderWithRoomCache({
+      room: { ...baseRoom, id: "room-left", participation: "left" },
+      roomsPage: {
+        items: [{ ...activeListItem, id: "room-left", participation: "left" }],
+        page: { has_more: false },
+      },
+    });
+    expect(
+      screen.queryByRole("button", {
+        name: "Drag out or press to open a commute briefing",
+      }),
+    ).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "More message actions" }),
+    );
+    expect(
+      screen.queryByRole("menuitem", { name: "Tear off a commute briefing" }),
+    ).toBeNull();
+    leftView.unmount();
+
+    const btwView = renderWithRoomCache({
+      room: {
+        ...baseRoom,
+        id: "room-btw",
+        side_chat_kind: "btw",
+        side_chat_of_room_id: "room-active",
+      },
+      roomsPage: { items: [activeListItem], page: { has_more: false } },
+    });
+    expect(
+      screen.queryByRole("button", {
+        name: "Drag out or press to open a commute briefing",
+      }),
+    ).toBeNull();
+    btwView.unmount();
+
+    const workRoomView = renderWithRoomCache({
+      room: { ...baseRoom, id: "room-work-only", name: "Task #12 Work Room" },
+      roomsPage: { items: [activeListItem], page: { has_more: false } },
+    });
+    expect(
+      screen.queryByRole("button", {
+        name: "Drag out or press to open a commute briefing",
+      }),
+    ).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "More message actions" }),
+    );
+    expect(
+      screen.queryByRole("menuitem", { name: "Tear off a commute briefing" }),
+    ).toBeNull();
+    workRoomView.unmount();
   });
 });
