@@ -3,7 +3,6 @@ import {
   openTerminal,
 } from "@/features/herdr-core/terminal-navigation";
 import {
-  useMutation,
   useQuery,
   useQueryClient,
   useSuspenseQuery,
@@ -138,9 +137,10 @@ import {
   teamHubIdentityQueryOptions,
   tenantRoomsQueryOptions,
 } from "./room-queries";
-import { helperUiMsg } from "@/features/helpers/ui.messages";
-import { showToast } from "@/components/ui/toast-store";
-import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
+import {
+  RoomShellHelpersHost,
+  useRoomShellHelpers,
+} from "@/features/helpers/room-shell-helpers-host";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
 const VoiceModeMiniWindow = lazy(
@@ -173,18 +173,6 @@ const MeetingCarryBar = lazy(async () => ({
 }));
 const AnotherMeArrivedBanner = lazy(async () => ({
   default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
-}));
-const LazyHelperCreateEditDialog = lazy(async () => ({
-  default: (await import("@/features/helpers/helper-create-edit-dialog"))
-    .HelperCreateEditDialog,
-}));
-const LazyHelperArchivedDialog = lazy(async () => ({
-  default: (await import("@/features/helpers/helper-archived-dialog"))
-    .HelperArchivedDialog,
-}));
-const LazyHelperRestoreDialog = lazy(async () => ({
-  default: (await import("@/features/helpers/helper-lifecycle-dialogs"))
-    .HelperRestoreDialog,
 }));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
@@ -666,60 +654,8 @@ function RoomShellContent({
   const [webTopBarHost, setWebTopBarHost] = useState<HTMLElement | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
-  const [helperDialogMode, setHelperDialogMode] = useState<
-    { mode: "create" } | { actorId: string; mode: "reuse"; name: string } | null
-  >(null);
-  const [archivedHelpersOpen, setArchivedHelpersOpen] = useState(false);
-  const [restoreHelperTarget, setRestoreHelperTarget] = useState<{
-    actorId?: string;
-    configurationRevision?: number;
-    isArchivedAgent?: boolean;
-    name: string;
-    roomId: string;
-  } | null>(null);
-  const roomArchive = useRoomArchive(tenantId, { showErrorToast: true });
-  const restoreHelperMutation = useMutation({
-    mutationFn: async (target: {
-      actorId?: string;
-      configurationRevision?: number;
-      isArchivedAgent?: boolean;
-      name: string;
-      roomId: string;
-    }) => {
-      if (target.isArchivedAgent && target.actorId) {
-        const { helperOverviewQueryOptions, restoreHelper } =
-          await import("@/features/helpers/helper-contract");
-        let revision = target.configurationRevision;
-        if (!revision) {
-          const overview = await queryClient.fetchQuery(
-            helperOverviewQueryOptions(client, tenantId, target.actorId),
-          );
-          revision = overview.agent.configuration_revision;
-        }
-        await restoreHelper(client, queryClient, {
-          agentId: target.actorId,
-          expectedConfigurationRevision: revision,
-          roomId: target.roomId || undefined,
-          tenantId,
-        });
-        return;
-      }
-      await roomArchive.mutateAsync({
-        archived: false,
-        roomId: target.roomId,
-        roomName: target.name,
-      });
-    },
-    onSuccess: (_data, target) => {
-      if (target.isArchivedAgent) {
-        showToast({
-          message: t(helperUiMsg.restoreSuccess, { name: target.name }),
-          tone: "success",
-        });
-      }
-      setRestoreHelperTarget(null);
-    },
-  });
+  const shellHelpers = useRoomShellHelpers({ rooms, tenantId });
+  const { openCreateHelper } = shellHelpers;
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<"search" | "jump">("search");
   // What a spoken search asked for; the shortcut opens an empty search.
@@ -871,7 +807,7 @@ function RoomShellContent({
           closeGlobalSearch();
           setAccountMenuOpen(false);
           setMobileNavigationOpen(false);
-          setHelperDialogMode({ mode: "create" });
+          openCreateHelper();
           return;
         }
         if (path === "/evolution") {
@@ -951,6 +887,7 @@ function RoomShellContent({
       inert,
       navigate,
       onOpenActionCenter,
+      openCreateHelper,
       queryClient,
       tenantId,
     ],
@@ -986,7 +923,7 @@ function RoomShellContent({
       closeGlobalSearch();
       setAccountMenuOpen(false);
       setMobileNavigationOpen(false);
-      setHelperDialogMode({ mode: "create" });
+      openCreateHelper();
     };
     window.addEventListener("linger:new-room", handleNewRoomCommand);
     window.addEventListener("linger:new-helper", handleNewHelperCommand);
@@ -994,7 +931,7 @@ function RoomShellContent({
       window.removeEventListener("linger:new-room", handleNewRoomCommand);
       window.removeEventListener("linger:new-helper", handleNewHelperCommand);
     };
-  }, [closeGlobalSearch, inert]);
+  }, [closeGlobalSearch, inert, openCreateHelper]);
   useEffect(() => {
     if (inert) return;
     function onAltRoomSwitch(event: KeyboardEvent) {
@@ -1120,15 +1057,6 @@ function RoomShellContent({
     () =>
       Array.isArray(identity?.actors) ? identity : { ...identity, actors: [] },
     [identity],
-  );
-  const archivedDirectRooms = useMemo(
-    () =>
-      rooms.filter(
-        (room) =>
-          room.kind === "direct" &&
-          Boolean(room.archived_at || room.direct_peer_archived),
-      ),
-    [rooms],
   );
   const currentActorId = safeIdentity.actors.find(
     (actor) => actor?.tenant_id === tenantId,
@@ -1344,86 +1272,11 @@ function RoomShellContent({
                 />
               </Suspense>
             ) : null}
-            {helperDialogMode ? (
-              <Suspense fallback={null}>
-                <LazyHelperCreateEditDialog
-                  accountId={safeIdentity.account.id}
-                  mode={helperDialogMode.mode}
-                  onClose={() => setHelperDialogMode(null)}
-                  reuseSource={
-                    helperDialogMode.mode === "reuse"
-                      ? {
-                          actorId: helperDialogMode.actorId,
-                          experienceCandidates: [],
-                          name: helperDialogMode.name,
-                        }
-                      : undefined
-                  }
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            ) : null}
-            {archivedHelpersOpen ? (
-              <Suspense fallback={null}>
-                <LazyHelperArchivedDialog
-                  items={archivedDirectRooms.map((room) => ({
-                    actorId: room.direct_peer?.id,
-                    archivedAt: room.archived_at,
-                    canRestore:
-                      Boolean(room.direct_peer_archived) ||
-                      isArchivableRoom(room),
-                    description: room.description,
-                    name: room.direct_peer?.display_name || room.name,
-                    roomId: room.id,
-                  }))}
-                  onClose={() => setArchivedHelpersOpen(false)}
-                  onRequestRestore={(entry) => {
-                    const matchedRoom = archivedDirectRooms.find(
-                      (candidate) => candidate.id === entry.roomId,
-                    );
-                    setRestoreHelperTarget({
-                      actorId: entry.actorId,
-                      configurationRevision: entry.configurationRevision,
-                      isArchivedAgent: Boolean(
-                        entry.actorId &&
-                        (entry.configurationRevision !== undefined ||
-                          matchedRoom?.direct_peer_archived),
-                      ),
-                      name: entry.name,
-                      roomId: entry.roomId,
-                    });
-                  }}
-                  onRequestReuse={(entry) =>
-                    setHelperDialogMode({
-                      actorId: entry.actorId ?? entry.roomId,
-                      mode: "reuse",
-                      name: entry.name,
-                    })
-                  }
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            ) : null}
-            {restoreHelperTarget ? (
-              <Suspense fallback={null}>
-                <LazyHelperRestoreDialog
-                  error={
-                    restoreHelperMutation.error instanceof Error
-                      ? restoreHelperMutation.error.message
-                      : undefined
-                  }
-                  helperName={restoreHelperTarget.name}
-                  isPending={restoreHelperMutation.isPending}
-                  onClose={() => {
-                    restoreHelperMutation.reset();
-                    setRestoreHelperTarget(null);
-                  }}
-                  onConfirmRestore={() => {
-                    restoreHelperMutation.mutate(restoreHelperTarget);
-                  }}
-                />
-              </Suspense>
-            ) : null}
+            <RoomShellHelpersHost
+              accountId={safeIdentity.account.id}
+              controller={shellHelpers}
+              tenantId={tenantId}
+            />
             {searchOpen ? (
               <Suspense fallback={null}>
                 <GlobalSearchDialog
@@ -1454,17 +1307,15 @@ function RoomShellContent({
           onOpenActionCenter(needsYouCount ? "needs-you" : undefined),
         openSettings: () => void navigate(`/t/${tenantId}/settings/general`),
         createRoom: () => setCreateRoomOpen(true),
-        createHelper: () => setHelperDialogMode({ mode: "create" }),
-        openArchivedHelpers: () => setArchivedHelpersOpen(true),
-        archivedHelpersCount: archivedDirectRooms.length,
+        createHelper: shellHelpers.openCreateHelper,
+        openArchivedHelpers: shellHelpers.openArchivedHelpers,
+        archivedHelpersCount: shellHelpers.archivedHelpersCount,
         busy:
           inert ||
           actionCenterOpen ||
           needsYouCount > 0 ||
           createRoomOpen ||
-          helperDialogMode !== null ||
-          archivedHelpersOpen ||
-          restoreHelperTarget !== null ||
+          shellHelpers.busy ||
           searchOpen ||
           accountMenuOpen ||
           rightPanelOpen,
