@@ -565,4 +565,191 @@ describe("Wave 2B/3 desktop release integration", () => {
       }
     }
   });
+
+  it("guards empty-array expansions under set -u in macOS release.yml jobs (Bash 3.2 compatibility)", () => {
+    const releaseYml = parseYaml(
+      readFileSync(
+        path.join(repoRoot, ".github/workflows/release.yml"),
+        "utf8",
+      ),
+    ) as {
+      jobs: Record<
+        string,
+        {
+          "runs-on"?: string;
+          steps?: Array<{ name?: string; run?: string }>;
+        }
+      >;
+    };
+
+    for (const [jobId, job] of Object.entries(releaseYml.jobs)) {
+      if (!String(job["runs-on"] ?? "").startsWith("macos")) continue;
+      for (const [index, step] of (job.steps ?? []).entries()) {
+        const script = step.run;
+        if (!script) continue;
+        // Detect `set -u` / `set -eu` / `set -euo pipefail` in macOS /bin/bash 3.2 steps.
+        if (!/\bset\s+-[A-Za-z]*u\b/.test(script)) continue;
+        for (const match of script.matchAll(/\b([A-Za-z_]\w*)=\(\s*\)/g)) {
+          const arr = match[1];
+          if (!arr) continue;
+          const unguarded = new RegExp(
+            `(?<!\\$\\{${arr}\\[@\\]\\+)"\\$\\{${arr}\\[[@*]\\]\\}"`,
+          );
+          expect(
+            script,
+            `release.yml jobs.${jobId}.steps[${index}] (${step.name ?? "unnamed"}) must guard empty array ${arr} for macOS Bash 3.2 set -u using \${${arr}[@]+"\${${arr}[@]}"}`,
+          ).not.toMatch(unguarded);
+        }
+      }
+    }
+
+    const dmgStep = (releaseYml.jobs["package-macos-dmg"]?.steps ?? []).find(
+      (step) => step.name === "Convert DMGs to ULMO and sign/notarize",
+    );
+    expect(dmgStep?.run).toBeDefined();
+    const guardedSignArgsMatches =
+      dmgStep?.run?.match(/\$\{sign_args\[@\]\+"\$\{sign_args\[@\]\}"\}/g) ??
+      [];
+    expect(guardedSignArgsMatches).toHaveLength(2);
+
+    if (process.platform === "darwin" && existsSync("/bin/bash")) {
+      const output = execFileSync(
+        "/bin/bash",
+        [
+          "-c",
+          'set -euo pipefail; sign_args=(); printf "empty:%d\\n" $#; set -- ${sign_args[@]+"${sign_args[@]}"}; printf "after-empty:%d\\n" $#; sign_args=(--rcodesign "/tmp/r c"); set -- ${sign_args[@]+"${sign_args[@]}"}; printf "after-filled:%d:%s:%s\\n" $# "$1" "$2"',
+        ],
+        { encoding: "utf8" },
+      );
+      expect(output).toContain("after-empty:0\n");
+      expect(output).toContain("after-filled:2:--rcodesign:/tmp/r c\n");
+    }
+  });
+
+  it("wires package-macos-dmg shasum paths and all 24 release deliverables across upload/download steps", () => {
+    const releaseYml = parseYaml(
+      readFileSync(
+        path.join(repoRoot, ".github/workflows/release.yml"),
+        "utf8",
+      ),
+    ) as {
+      jobs: Record<
+        string,
+        {
+          steps?: Array<{
+            name?: string;
+            uses?: string;
+            run?: string;
+            with?: Record<string, string>;
+          }>;
+        }
+      >;
+    };
+    const desktopBuildAction = parseYaml(
+      readFileSync(
+        path.join(repoRoot, ".github/actions/desktop-build/action.yml"),
+        "utf8",
+      ),
+    ) as {
+      runs: {
+        steps: Array<{
+          if?: string;
+          uses?: string;
+          with?: Record<string, string>;
+        }>;
+      };
+    };
+
+    // package-macos-dmg must download .app.tar.gz and .app.tar.zst into
+    // $RUNNER_TEMP/dmg-out because shasum runs from that directory.
+    const dmgSteps = releaseYml.jobs["package-macos-dmg"]?.steps ?? [];
+    for (const suffix of ["app.tar.gz", "app.tar.zst"]) {
+      const dl = dmgSteps.find(
+        (step) =>
+          step.uses?.startsWith("actions/download-artifact@") &&
+          step.with?.name?.endsWith(`-macos-arm64.${suffix}`),
+      );
+      expect(
+        dl?.with?.path,
+        `package-macos-dmg must download ${suffix} into dmg-out`,
+      ).toBe("${{ runner.temp }}/dmg-out");
+    }
+
+    // Extract the 24 expected deliverables from the `release` verification step.
+    const releaseSteps = releaseYml.jobs.release?.steps ?? [];
+    const verifyStep = releaseSteps.find(
+      (step) => step.name === "Verify complete release artifact matrix",
+    );
+    expect(verifyStep?.run).toBeDefined();
+    const arrayBlock = /expected=\(([\s\S]*?)\)/.exec(verifyStep?.run ?? "");
+    expect(arrayBlock?.[1]).toBeTruthy();
+    const expectedFiles = [...(arrayBlock?.[1] ?? "").matchAll(/"([^"]+)"/g)]
+      .map((m) => m[1] ?? "")
+      .map((name) => name.replaceAll("$v", "0.6.0"));
+    expect(expectedFiles).toHaveLength(24);
+
+    // Collect every raw artifact basename uploaded across release.yml jobs and
+    // desktop-build/action.yml (excluding darwin-arm64 uploads in desktop-build
+    // since build sets upload-artifacts: "false" and uploads them explicitly).
+    const uploadedBasenames = new Set<string>();
+    const normalizeArtifactPath = (rawPath: string) =>
+      path.posix
+        .basename(rawPath)
+        .replaceAll("${{ env.DESKTOP_VERSION }}", "0.6.0")
+        .replaceAll("${{ env.RELEASE_VERSION }}", "0.6.0");
+
+    for (const [jobId, job] of Object.entries(releaseYml.jobs)) {
+      if (jobId === "release") continue;
+      for (const step of job.steps ?? []) {
+        if (
+          step.uses?.startsWith("actions/upload-artifact@") &&
+          step.with?.path
+        ) {
+          uploadedBasenames.add(normalizeArtifactPath(step.with.path));
+        }
+      }
+    }
+    for (const step of desktopBuildAction.runs.steps) {
+      if (
+        !step.uses?.startsWith("actions/upload-artifact@") ||
+        !step.with?.path
+      ) {
+        continue;
+      }
+      if (step.if?.includes("inputs.target == 'darwin-arm64'")) continue;
+      uploadedBasenames.add(normalizeArtifactPath(step.with.path));
+    }
+
+    // Confirm every expected deliverable is uploaded AND matched by a download step.
+    const downloadMatchers = releaseSteps
+      .filter((step) => step.uses?.startsWith("actions/download-artifact@"))
+      .map((step) => {
+        if (step.with?.name) {
+          const exact = step.with.name.replaceAll(
+            "${{ needs.prepare.outputs.version }}",
+            "0.6.0",
+          );
+          return (file: string) => file === exact;
+        }
+        const pattern = (step.with?.pattern ?? "").replaceAll(
+          "${{ needs.prepare.outputs.version }}",
+          "0.6.0",
+        );
+        const regex = new RegExp(
+          `^${pattern.replaceAll(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`,
+        );
+        return (file: string) => regex.test(file);
+      });
+
+    for (const file of expectedFiles) {
+      expect(
+        uploadedBasenames.has(file),
+        `Expected deliverable ${file} must be uploaded by an upstream release job`,
+      ).toBe(true);
+      expect(
+        downloadMatchers.some((matches) => matches(file)),
+        `Expected deliverable ${file} must be downloaded by the release job`,
+      ).toBe(true);
+    }
+  });
 });

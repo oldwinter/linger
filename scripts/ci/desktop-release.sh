@@ -688,7 +688,7 @@ const FALLBACK_CATALOG = {
   "computer-use": {
     id: "computer-use",
     label: "Computer-Use & Browser Agent",
-    description: "CuaDriver desktop GUI automation, Playwright MCP browser agent, photon-node, quickjs-wasi, and jiti.",
+    description: "CuaDriver desktop GUI automation, Playwright MCP browser agent, photon-node, and quickjs-wasi.",
     mode: "expert",
     required: false,
     defaultSelected: false,

@@ -31,7 +31,7 @@ export const OPTIONAL_PACK_CATALOG = Object.freeze({
     id: "computer-use",
     label: "Computer-Use & Browser Agent",
     description:
-      "CuaDriver desktop GUI automation, Playwright MCP browser agent, photon-node, quickjs-wasi, and jiti.",
+      "CuaDriver desktop GUI automation, Playwright MCP browser agent, photon-node, and quickjs-wasi.",
     mode: "expert",
     required: false,
     defaultSelected: false,
