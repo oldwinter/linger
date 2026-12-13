@@ -1,0 +1,616 @@
+// @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+import {
+  localizePage,
+  resolvePageMessages,
+  type ResolvedPageMessages,
+} from "../i18n/page.js";
+import { pointChatMessages } from "./point-chat.messages.js";
+
+const shellFile = (name: string): string =>
+  readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), name),
+    "utf8",
+  );
+
+const rawOverlay = shellFile("point-chat-overlay.html");
+const rawCard = shellFile("point-chat-card.html");
+const messagesRuntime = shellFile("messages.html");
+
+const registeredListeners: {
+  target: EventTarget;
+  type: string;
+  listener: EventListenerOrEventListenerObject;
+  options?: boolean | AddEventListenerOptions;
+}[] = [];
+
+const origDocAdd = document.addEventListener.bind(document);
+const origWinAdd = window.addEventListener.bind(window);
+
+function mountShellHtml(rawHtml: string, language: "en" | "zh-CN" = "en") {
+  const localized = localizePage(
+    rawHtml,
+    messagesRuntime,
+    pointChatMessages,
+    language,
+  );
+  const bodyMatch = /<body[^>]*>([\s\S]*)<\/body>/u.exec(localized);
+  expect(bodyMatch).not.toBeNull();
+  const body = bodyMatch![1]!;
+  const jsonMatch =
+    /<script type="application\/json" id="linger-messages">([\s\S]*?)<\/script>/u.exec(
+      body,
+    );
+  expect(jsonMatch).not.toBeNull();
+  const scriptMatches = [...body.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
+  expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
+
+  document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  document.documentElement.lang = language;
+  const json = document.createElement("script");
+  json.type = "application/json";
+  json.id = "linger-messages";
+  json.textContent = jsonMatch![1]!;
+  document.body.appendChild(json);
+
+  for (const match of scriptMatches) {
+    new Function(match[1]!)();
+  }
+}
+
+beforeEach(() => {
+  document.body.innerHTML = "";
+  delete document.documentElement.dataset.theme;
+  delete document.documentElement.dataset.surface;
+  vi.spyOn(document, "addEventListener").mockImplementation(
+    (type, listener, options) => {
+      registeredListeners.push({ target: document, type, listener, options });
+      origDocAdd(type, listener, options);
+    },
+  );
+  vi.spyOn(window, "addEventListener").mockImplementation(
+    (type, listener, options) => {
+      registeredListeners.push({ target: window, type, listener, options });
+      origWinAdd(type, listener, options);
+    },
+  );
+});
+
+afterEach(() => {
+  for (const item of registeredListeners.splice(0)) {
+    item.target.removeEventListener(item.type, item.listener, item.options);
+  }
+  delete (window as { lingerPointChatOverlay?: unknown })
+    .lingerPointChatOverlay;
+  delete (window as { lingerPointChatCard?: unknown }).lingerPointChatCard;
+  vi.restoreAllMocks();
+});
+
+describe("Point & Chat shell CSP, fonts, and message completeness", () => {
+  it("declares the exact frozen CSP and geist font-face on both pages", () => {
+    expect(rawOverlay).toContain(
+      "default-src 'none'; font-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+    );
+    expect(rawCard).toContain(
+      "default-src 'none'; font-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+    );
+    expect(rawOverlay).toContain('url("/geist.woff2") format("woff2")');
+    expect(rawCard).toContain('url("/geist.woff2") format("woff2")');
+  });
+
+  it("uses only declared pointChatMessages keys, has complete zh-CN translations, and never contains bare Linger", () => {
+    for (const html of [rawOverlay, rawCard]) {
+      const referenced = [
+        ...html.matchAll(/\bdata-t(?:-[\w-]+)?="(\w+)"/gu),
+        ...html.matchAll(/\b(?:t|tSpans)\(\s*"(\w+)"/gu),
+      ].map((match) => match[1]!);
+      expect(referenced.length).toBeGreaterThan(0);
+      expect(referenced.filter((key) => !(key in pointChatMessages))).toEqual(
+        [],
+      );
+    }
+
+    const zhPointChat = (zhCN as { pointChat?: Record<string, unknown> })
+      .pointChat;
+    expect(zhPointChat).toBeDefined();
+    for (const key of Object.keys(pointChatMessages)) {
+      expect(zhPointChat).toHaveProperty(key);
+    }
+
+    const zhValues = Object.values(zhPointChat!).flatMap((val) =>
+      typeof val === "string"
+        ? [val]
+        : Object.values(val as Record<string, string>),
+    );
+    expect(zhValues.filter((text) => /\bLinger\b/u.test(text))).toEqual([]);
+  });
+});
+
+describe("point-chat-overlay.html pointer snapping, marquee drag, locked stage, and fallback", () => {
+  it("tracks hover in global DIP coordinates, adjusts scope via ArrowUp/Down, commits click/drag, and respects locked stage", async () => {
+    let stateCb: ((next: unknown) => void) | undefined;
+    let langCb: ((payload: ResolvedPageMessages) => void) | undefined;
+    const hoverAt = vi.fn(async () => ({
+      token: "tok-1",
+      bounds: { x: 1120, y: 260, width: 220, height: 48 },
+      mode: "element",
+      appName: "Calendar",
+      label: "Weekly Sync",
+      scopeIndex: 0,
+      scopeCount: 4,
+      isSecure: true,
+    }));
+    const adjustScope = vi.fn(async ({ delta }: { delta: number }) => ({
+      token: "tok-2",
+      bounds: { x: 1100, y: 200, width: 420, height: 180 },
+      mode: "element",
+      appName: "Calendar",
+      label: delta > 0 ? "Event Popover" : "Weekly Sync",
+      scopeIndex: delta > 0 ? 1 : 0,
+      scopeCount: 4,
+      isSecure: false,
+    }));
+    const commitElement = vi.fn();
+    const commitRegion = vi.fn();
+    const openPermission = vi.fn();
+    const cancel = vi.fn();
+
+    Object.defineProperty(window, "lingerPointChatOverlay", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        getState: vi.fn(async () => ({
+          stage: "picking",
+          theme: "dark",
+          accessibilityGranted: false,
+          screenRecordingGranted: true,
+          displayBounds: { x: 1000, y: 100, width: 1440, height: 900 },
+          lockedBounds: null,
+        })),
+        onState: (cb: (next: unknown) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: (cb: (payload: ResolvedPageMessages) => void) => {
+          langCb = cb;
+          return () => undefined;
+        },
+        hoverAt,
+        adjustScope,
+        commitElement,
+        commitRegion,
+        openPermission,
+        cancel,
+      },
+    });
+
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawOverlay, "en");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Non-blocking accessibility fallback banner shows and triggers openPermission.
+    const banner = document.getElementById("a11y-banner")!;
+    expect(banner.hidden).toBe(false);
+    document.getElementById("a11y-open-btn")!.click();
+    expect(openPermission).toHaveBeenCalledWith("accessibility");
+
+    // Hover translates local client coords to global DIP coords.
+    const stage = document.getElementById("overlay-stage")!;
+    stage.dispatchEvent(
+      new MouseEvent("pointermove", {
+        clientX: 150,
+        clientY: 180,
+        bubbles: true,
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hoverAt).toHaveBeenCalledWith({ x: 1150, y: 280 });
+    expect(document.getElementById("context-pill")?.hidden).toBe(false);
+    expect(document.getElementById("context-pill-app")?.textContent).toBe(
+      "Calendar",
+    );
+    expect(document.getElementById("context-pill-depth")?.textContent).toBe(
+      "1/4",
+    );
+    expect(document.getElementById("context-pill-secure")?.hidden).toBe(false);
+
+    // ArrowUp expands AX scope and updates depth badge.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(adjustScope).toHaveBeenCalledWith({ token: "tok-1", delta: 1 });
+    expect(document.getElementById("context-pill-depth")?.textContent).toBe(
+      "2/4",
+    );
+
+    // Click commits the snapped element.
+    stage.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        button: 0,
+        clientX: 150,
+        clientY: 180,
+        bubbles: true,
+      }),
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointerup", {
+        button: 0,
+        clientX: 152,
+        clientY: 181,
+        bubbles: true,
+      }),
+    );
+    expect(commitElement).toHaveBeenCalledWith({
+      token: "tok-2",
+      x: 1152,
+      y: 281,
+      bounds: { x: 1100, y: 200, width: 420, height: 180 },
+      mode: "element",
+    });
+
+    // Drag > 8px switches to marquee and commits global region bounds.
+    stage.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        button: 0,
+        clientX: 100,
+        clientY: 120,
+        bubbles: true,
+      }),
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointermove", {
+        clientX: 260,
+        clientY: 220,
+        bubbles: true,
+      }),
+    );
+    expect(document.getElementById("marquee-box")?.hidden).toBe(false);
+    expect(document.getElementById("marquee-size-badge")?.textContent).toBe(
+      "160 × 100",
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointerup", {
+        button: 0,
+        clientX: 260,
+        clientY: 220,
+        bubbles: true,
+      }),
+    );
+    expect(commitRegion).toHaveBeenCalledWith({
+      bounds: { x: 1100, y: 220, width: 160, height: 100 },
+    });
+
+    // Locked stage hides cursor pill, banner, and context pill while preserving locked highlight.
+    stateCb?.({
+      stage: "locked",
+      lockedBounds: { x: 1100, y: 220, width: 160, height: 100 },
+    });
+    expect(document.getElementById("a11y-banner")?.hidden).toBe(true);
+    expect(document.getElementById("cursor-pill")?.hidden).toBe(true);
+    expect(document.getElementById("context-pill")?.hidden).toBe(true);
+    expect(document.getElementById("highlight-box")?.hidden).toBe(false);
+    expect(document.getElementById("highlight-box")?.dataset.locked).toBe(
+      "true",
+    );
+
+    // Live language update updates text cleanly without throwing.
+    langCb?.(resolvePageMessages(pointChatMessages, "zh-CN"));
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.getElementById("a11y-open-btn")?.textContent).toBe(
+      zhCN.pointChat.overlayOpenSettings,
+    );
+
+    // Escape calls cancel.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+});
+
+describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdown, and WAV voice input", () => {
+  it("handles Stage 1 composer guards, Stage 2 safe Markdown + privacy badges, and 16kHz PCM16 WAV voice capture", async () => {
+    let stateCb: ((next: unknown) => void) | undefined;
+    const selectAgent = vi.fn();
+    const toggleOption = vi.fn();
+    const submit = vi.fn(async () => ({ ok: true }));
+    const cancelRun = vi.fn();
+    const repoint = vi.fn();
+    const openInMain = vi.fn();
+    const signIn = vi.fn();
+    const openPermission = vi.fn();
+    const transcribeWav = vi.fn(
+      async (_req: { audioWavBase64: string; language?: string }) => ({
+        ok: true,
+        text: "Check the error trace",
+      }),
+    );
+    const resize = vi.fn();
+    const close = vi.fn();
+
+    const baseState = {
+      stage: "composer",
+      theme: "dark",
+      platform: "darwin",
+      surface: "vibrant",
+      shadowInset: 0,
+      connected: true,
+      signedIn: true,
+      airgapEnabled: true,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      screenRecordingRelaunchRequired: false,
+      voiceAvailable: true,
+      capture: {
+        captureId: "cap-1",
+        mode: "element",
+        bounds: { x: 100, y: 100, width: 200, height: 60 },
+        appName: "VS Code",
+        windowTitle: "index.ts — LingerX",
+        role: "AXTextArea",
+        label: "Editor",
+        text: "const x = 1;",
+        surrounding: "function main() {}",
+        isSecure: false,
+        redactedFieldCount: 1,
+        secretPatternsRedacted: 2,
+        screenshotDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      },
+      includeScreenshot: true,
+      includeSurrounding: true,
+      agents: [
+        {
+          actorId: "agent-cloud",
+          displayName: "Cloud Pro",
+          isAnotherMe: true,
+          modelLabel: "claude-opus-4-6",
+          isLocal: false,
+          supportsVision: true,
+          blockedByAirgap: true,
+        },
+        {
+          actorId: "agent-local",
+          displayName: "Local Qwen",
+          isAnotherMe: false,
+          modelLabel: "qwen3-8b",
+          isLocal: true,
+          supportsVision: false,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-cloud",
+      sideChatId: null,
+      messages: [],
+      activeRun: null,
+      error: null,
+    };
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        surface: "vibrant",
+        shadowInset: 0,
+        getState: vi.fn(async () => baseState),
+        onState: (cb: (next: unknown) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        selectAgent,
+        toggleOption,
+        submit,
+        cancelRun,
+        repoint,
+        openInMain,
+        signIn,
+        openPermission,
+        transcribeWav,
+        resize,
+        close,
+      },
+    });
+
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawCard, "en");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Air-Gap blocked banner offers 1-click switch to Local Qwen.
+    const banner = document.getElementById("guard-banner")!;
+    expect(banner.hidden).toBe(false);
+    expect(banner.textContent).toContain("Air-Gap");
+    const switchBtn = banner.querySelector("button")!;
+    expect(switchBtn.textContent).toContain("Local Qwen");
+    switchBtn.click();
+    expect(selectAgent).toHaveBeenCalledWith("agent-local");
+
+    // Switch to text-only local agent -> screenshot pill auto-locks off.
+    stateCb?.({
+      ...baseState,
+      selectedAgentActorId: "agent-local",
+    });
+    const shotToggle = document.getElementById(
+      "btn-toggle-screenshot",
+    ) as HTMLButtonElement;
+    expect(shotToggle.disabled).toBe(true);
+    expect(shotToggle.getAttribute("aria-pressed")).toBe("false");
+
+    // Context Inspector expands and shows redaction notice.
+    document.getElementById("context-chip-btn")!.click();
+    const inspector = document.getElementById("context-inspector")!;
+    expect(inspector.hidden).toBe(false);
+    expect(inspector.textContent).toContain("secret patterns redacted");
+
+    // Voice capture records mock PCM frames and sends valid 16kHz RIFF WAV base64.
+    const stopTrack = vi.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: stopTrack }],
+        })),
+      },
+    });
+    let capturedHandler: ((ev: unknown) => void) | undefined;
+    class FakeAudioContext {
+      sampleRate = 48000;
+      destination = {};
+      createMediaStreamSource() {
+        return { connect: vi.fn(), disconnect: vi.fn() };
+      }
+      createScriptProcessor() {
+        const proc = {
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          set onaudioprocess(fn: (ev: unknown) => void) {
+            capturedHandler = fn;
+          },
+        };
+        return proc;
+      }
+      close = vi.fn();
+    }
+    Object.defineProperty(window, "AudioContext", {
+      configurable: true,
+      value: FakeAudioContext,
+    });
+
+    const micBtn = document.getElementById("btn-mic") as HTMLButtonElement;
+    micBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(micBtn.dataset.recording).toBe("true");
+    capturedHandler?.({
+      inputBuffer: {
+        getChannelData: () => new Float32Array([0.1, -0.2, 0.3, -0.4, 0.2, 0]),
+      },
+    });
+    micBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(stopTrack).toHaveBeenCalled();
+    expect(transcribeWav).toHaveBeenCalledOnce();
+    const wavCall = transcribeWav.mock.calls[0]![0];
+    const decoded = atob(wavCall.audioWavBase64);
+    expect(decoded.slice(0, 4)).toBe("RIFF");
+    expect(decoded.slice(8, 12)).toBe("WAVE");
+    expect(decoded.slice(36, 40)).toBe("data");
+    const input = document.getElementById(
+      "prompt-input",
+    ) as HTMLTextAreaElement;
+    expect(input.value).toBe("Check the error trace");
+
+    // IME composing Enter MUST NOT submit.
+    input.focus();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        isComposing: true,
+        bubbles: true,
+      }),
+    );
+    expect(submit).not.toHaveBeenCalled();
+
+    // Plain Enter submits cleanly.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    await Promise.resolve();
+    expect(submit).toHaveBeenCalledWith({ prompt: "Check the error trace" });
+
+    // Stage 2 chat renders safe Markdown (no injected <img> or javascript: link),
+    // code block copy button, table, Air-Gap Local privacy badge, and Stop run button.
+    stateCb?.({
+      ...baseState,
+      stage: "chat",
+      selectedAgentActorId: "agent-local",
+      sideChatId: "sc-1",
+      activeRun: {
+        runId: "run-1",
+        status: "running",
+        activityKind: "reading",
+        activityLabel: "Reading context…",
+      },
+      messages: [
+        {
+          id: "m1",
+          role: "human",
+          body: "Check the error trace",
+          createdAt: "2026-12-14T00:00:00Z",
+          captureSummary: baseState.capture,
+        },
+        {
+          id: "m2",
+          role: "agent",
+          body: [
+            "### Diagnosis",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            "| Status | **OK** |",
+            "",
+            "Avoid `<img src=x onerror=alert(1)>` and [bad](javascript:alert(1)) or [docs](https://example.com).",
+            "",
+            "```ts",
+            "const ok = true;",
+            "```",
+          ].join("\n"),
+          createdAt: "2026-12-14T00:00:01Z",
+        },
+      ],
+    });
+
+    expect(document.getElementById("chat-privacy-badge")?.textContent).toBe(
+      "Air-Gapped · 0 B outbound",
+    );
+    const stream = document.getElementById("chat-stream")!;
+    expect(stream.querySelectorAll("img")).toHaveLength(0);
+    expect(stream.querySelectorAll("table")).toHaveLength(1);
+    expect(stream.querySelectorAll(".code-copy-btn")).toHaveLength(1);
+    const links = [...stream.querySelectorAll("a")];
+    expect(links).toHaveLength(1);
+    expect(links[0]!.href).toBe("https://example.com/");
+
+    // Escape stops active run before closing window.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(cancelRun).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+
+    // Cmd+O opens in main, Cmd+Shift+P re-points.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "o", metaKey: true, bubbles: true }),
+    );
+    expect(openInMain).toHaveBeenCalledOnce();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).toHaveBeenCalledOnce();
+  });
+});

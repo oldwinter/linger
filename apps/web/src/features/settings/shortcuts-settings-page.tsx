@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import {
   desktopPlatform,
   desktopShortcuts,
+  isDesktopShell,
   type DesktopGlobalShortcutBindingState,
   type DesktopQuickNoteShortcutPatch,
   type DesktopQuickNoteShortcutState,
@@ -20,6 +21,7 @@ import {
   keyboardShortcutGroups,
   type KeyboardShortcutGroup,
 } from "./keyboard-shortcuts";
+import { PointChatSettingsCard } from "./point-chat-settings-card";
 import { SettingsPageHeading } from "./settings-page-heading";
 import { playedShortcuts, type PlayedShortcut } from "./shortcut-rehearsal";
 import { shortcutsSettingsMessages as m } from "./shortcuts-settings.messages";
@@ -399,6 +401,8 @@ export function ShortcutsSettingsPage() {
           state={desktopShortcutState}
         />
       ) : null}
+
+      {isDesktopShell() ? <PointChatSettingsCard /> : null}
 
       <ShortcutStage played={played} />
 

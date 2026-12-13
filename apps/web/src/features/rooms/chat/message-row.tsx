@@ -113,6 +113,7 @@ import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
 import { useVolatileAirlockRunReceipt } from "@/features/local-jury/volatile-airlock-store";
 import { MessageMarkdown } from "./message-markdown";
+import * as pointChat from "./point-chat-context-chip";
 
 const AgentMessageAirlockReceiptBadge = lazy(async () => ({
   default: (await import("@/features/local-jury/airlock-room-feedback"))
@@ -650,37 +651,41 @@ function ConversationMessageRow({
 
   // Keyed by position: an edited or streamed body updates in place instead
   // of remounting its Markdown, and equal bodies never collide.
-  const renderText = (block: MessageTextBlock, index: number) => (
-    <div
-      className={cn(
-        "message-row-body text-app-ink",
-        // A new Agent reply's words sweep in once its bubble has popped; a
-        // card and a person's own words only pop.
-        entering && isAgent && !card && "message-text-sweep",
-      )}
-      key={`text:${index}`}
-    >
-      <MessageMarkdown
-        authorKind={message.author.kind}
-        body={block.body}
-        segments={block.segments}
-        documentTitles={documentTitles}
-        mentions={presentationMentions}
-        onOpenActor={onOpenProfile}
-        onOpenUrl={onOpenUrl}
-        onOpenDocument={(document) =>
-          onOpenMessageFile({
-            ...document,
-            content:
-              documentTitles[document.document_id] ??
-              (typeof document.content === "string"
-                ? document.content.slice(1)
-                : ""),
-          })
-        }
-      />
-    </div>
-  );
+  const renderText = (block: MessageTextBlock, index: number) => {
+    const { cleanBody, context } = pointChat.parsePointChatContext(block.body);
+    return (
+      <div
+        className={cn(
+          "message-row-body text-app-ink",
+          // A new Agent reply's words sweep in once its bubble has popped; a
+          // card and a person's own words only pop.
+          entering && isAgent && !card && "message-text-sweep",
+        )}
+        key={`text:${index}`}
+      >
+        {context ? <pointChat.PointChatContextChip context={context} /> : null}
+        <MessageMarkdown
+          authorKind={message.author.kind}
+          body={cleanBody}
+          segments={context ? undefined : block.segments}
+          documentTitles={documentTitles}
+          mentions={presentationMentions}
+          onOpenActor={onOpenProfile}
+          onOpenUrl={onOpenUrl}
+          onOpenDocument={(document) =>
+            onOpenMessageFile({
+              ...document,
+              content:
+                documentTitles[document.document_id] ??
+                (typeof document.content === "string"
+                  ? document.content.slice(1)
+                  : ""),
+            })
+          }
+        />
+      </div>
+    );
+  };
   // What a Document-backed file shows: its current Document metadata when
   // known, otherwise the name it was attached under.
   const documentFile = (documentId: string, attachedName: string) => {
