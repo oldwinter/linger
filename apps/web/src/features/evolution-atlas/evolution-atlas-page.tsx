@@ -38,6 +38,7 @@ import {
   EVOLUTION_NODES,
   NODE_BY_ID,
   computeCausalClosure,
+  resolveCurrentVersionTag,
   type EvolutionEpochId,
   type EvolutionLineageId,
   type EvolutionNodeDefinition,
@@ -47,10 +48,23 @@ import { EvolutionStrataCanvas } from "./evolution-strata-canvas";
 
 const DEFAULT_SELECTED_NODE_ID = "network-activity-telemetry";
 
-function readDesktopVersion(): string | undefined {
+interface DesktopVersionHost {
+  readonly version?: string;
+  readonly update?: {
+    readonly getInfo?: () => Promise<{ readonly appVersion?: string }>;
+  };
+  readonly about?: {
+    readonly getInfo?: () => Promise<{ readonly appVersion?: string }>;
+  };
+}
+
+function getDesktopVersionHost(): DesktopVersionHost | undefined {
   if (typeof window === "undefined") return undefined;
-  const host = (window as { lingerDesktop?: { version?: string } })
-    .lingerDesktop;
+  return (window as { lingerDesktop?: DesktopVersionHost }).lingerDesktop;
+}
+
+function readDesktopVersion(): string | undefined {
+  const host = getDesktopVersionHost();
   return typeof host?.version === "string" ? host.version : undefined;
 }
 
@@ -91,15 +105,43 @@ export function EvolutionAtlasPage() {
     readExploredNodeState(),
   );
   const [moduleActivity] = useState(() => readModuleActivity());
+  const [runningVersion, setRunningVersion] = useState<string | undefined>(() =>
+    readDesktopVersion(),
+  );
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const epochRefs = useRef<Map<EvolutionEpochId, HTMLElement>>(new Map());
 
+  // Resolve the active app bundle version when Desktop's 2+1 updater reports
+  // a newer bundle than the Electron shell version.
+  useEffect(() => {
+    const host = getDesktopVersionHost();
+    const fetchInfo = host?.update?.getInfo ?? host?.about?.getInfo;
+    if (typeof fetchInfo !== "function") return;
+    let active = true;
+    void fetchInfo()
+      .then((info) => {
+        if (!active) return;
+        const appVer =
+          typeof info?.appVersion === "string" ? info.appVersion.trim() : "";
+        if (appVer) setRunningVersion(appVer);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const currentVersionTag = useMemo(
+    () => resolveCurrentVersionTag(runningVersion),
+    [runningVersion],
+  );
+
   // Acknowledge the current atlas edition once visited so the subtle coral
   // pulse dot in AccountMenu clears cleanly.
   useEffect(() => {
-    markEvolutionAtlasSeen(readDesktopVersion());
-  }, []);
+    markEvolutionAtlasSeen(runningVersion);
+  }, [runningVersion]);
 
   const registerEpochRef = useCallback(
     (epochId: EvolutionEpochId, element: HTMLElement | null) => {
@@ -530,22 +572,27 @@ export function EvolutionAtlasPage() {
               <EvolutionGenesisStrip
                 activeEpochId={selectedNode?.epochId}
                 awakenedCount={awakenedCount}
+                currentVersionTag={currentVersionTag}
                 onJumpEpoch={handleJumpEpoch}
                 showHorizon={showHorizon}
                 totalLandedCount={totalLandedCount}
               />
             </div>
 
-            {/* Mobile horizontal lineage chip filter */}
-            <div className="flex flex-wrap items-center gap-1.5 lg:hidden">
+            {/* Responsive wrapping lineage chip filter bar (full labels at all desktop & mobile widths) */}
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              data-testid="evolution-lineage-filter-bar"
+            >
               <button
                 aria-pressed={activeLineage === null}
                 className={cn(
-                  "cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                  "cursor-pointer whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
                   activeLineage === null
                     ? "border-app-border-strong bg-muted text-foreground"
-                    : "border-border bg-card text-muted-foreground",
+                    : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
                 )}
+                data-testid="evolution-lineage-chip-all"
                 onClick={() => setActiveLineage(null)}
                 type="button"
               >
@@ -553,25 +600,34 @@ export function EvolutionAtlasPage() {
               </button>
               {EVOLUTION_LINEAGES.map((lineage) => {
                 const active = activeLineage === lineage.id;
+                const dimmed = activeLineage !== null && !active;
                 return (
                   <button
                     aria-pressed={active}
                     className={cn(
-                      "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                      "inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
                       active
-                        ? "border-app-border-strong bg-muted text-foreground"
-                        : "border-border bg-card text-muted-foreground",
+                        ? "border-app-border-strong bg-muted text-foreground shadow-xs"
+                        : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
+                      dimmed && "opacity-60 hover:opacity-100",
                     )}
+                    data-testid={`evolution-lineage-chip-${lineage.id}`}
                     key={lineage.id}
                     onClick={() => handleToggleLineage(lineage.id)}
                     type="button"
                   >
                     <span
                       aria-hidden="true"
-                      className="size-1.5 rounded-full"
+                      className="size-2 shrink-0 rounded-full"
                       style={{ backgroundColor: lineage.svgStrokeVar }}
                     />
                     <span>{t(lineageTitleMessage(lineage.id))}</span>
+                    <kbd
+                      aria-hidden="true"
+                      className="hidden rounded border border-border bg-background px-1 font-mono text-[10px] text-muted-foreground tabular-nums lg:inline"
+                    >
+                      {lineage.shortcutKey}
+                    </kbd>
                   </button>
                 );
               })}

@@ -94,10 +94,10 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Privacy Airlock boundaries, multi-computer Tailscale Mesh, native Android Hybrid v2, and Obsidian-synced living wikis.",
   epochCraftTitle: "Clarity, Governance & Craft",
   epochCraftSubtitle:
-    "Pruning complexity, Orca work governance, end-to-end token discipline, Graphite craft, Simple/Expert modes, and Labs.",
+    "Pure Local Air-Gapped mode, Companion E2EE sync, My Helpers, Orca governance, token discipline, Graphite craft, Simple/Expert modes, and Labs.",
   epochHorizonTitle: "Evolution Horizon",
   epochHorizonSubtitle:
-    "Ready-to-land pull requests pushing toward My Helpers, modular capability packs, and portable full-machine migration.",
+    "Open pull requests exploring Another Me Crew organization and Life Wheel division of labor.",
 
   // Lineages
   lineageSovereigntyTitle: "Sovereignty",
@@ -399,14 +399,62 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   node_labs_opt_in_portal_after:
     "Opt in deliberately from Settings › Experimental features with instant rollback and zero noise in Simple mode.",
 
-  // Horizon (Open PRs)
+  // v0.6.0 Shipped & Horizon (Open PRs)
   node_horizon_my_helpers_title: "My Helpers Experience (Web & Desktop)",
   node_horizon_my_helpers_summary:
-    "Completes the cross-device My Helpers journey (One-off goal, Ongoing help, Ask anytime, Archived) atop landed core #969 & Android #968.",
+    "Completes the cross-device My Helpers journey (One-off goal, Ongoing help, Ask anytime, Archived) across Web, Desktop, and Android.",
   node_horizon_my_helpers_before:
     "Creating and organizing personal assistants exposed engineering terms like Rooms, Agents, and Automations.",
   node_horizon_my_helpers_after:
     "A calm, human-centered Helpers workspace lets anyone delegate goals without configuring low-level primitives.",
+
+  node_airgap_core_modules_title: "Pure Local Air-Gap & Core Modules",
+  node_airgap_core_modules_summary:
+    "Adds one-click loopback-only Air-Gapped mode across all four processes, per-module lifecycle switches, and on-prem enterprise policy locks.",
+  node_airgap_core_modules_before:
+    "Verifying zero off-device traffic required manual proxy rules, and optional modules stayed active even when unused.",
+  node_airgap_core_modules_after:
+    "Hard-lock outbound traffic to 0 B with live process enforcement pills and toggle core modules cleanly from Settings.",
+
+  node_companion_cloud_e2ee_title: "Companion E2EE Sync & Relay",
+  node_companion_cloud_e2ee_summary:
+    "Launches zero-knowledge 24-word E2EE sync, Cloud Time Machine snapshots, hosted Public Gardens, and Noise_XK remote relay.",
+  node_companion_cloud_e2ee_before:
+    "Cross-device sync, remote mobile reachability outside LAN/Tailscale, and hosted gardens had no unified zero-knowledge console.",
+  node_companion_cloud_e2ee_after:
+    "Manage E2EE vaults, lossless conflict resolution, 3-tier routing, and self-hosted Companion endpoints from one Settings console.",
+
+  node_local_vaults_health_checkup_title: "Zero-Copy Vaults & Model Checkup",
+  node_local_vaults_health_checkup_summary:
+    "Mounts local Obsidian vaults zero-copy with linger:// deep links and adds an end-to-end local model health checkup with 48h rollback.",
+  node_local_vaults_health_checkup_before:
+    "Sharing local note vaults required copying files, and diagnosing local inference bottlenecks took manual log tuning.",
+  node_local_vaults_health_checkup_after:
+    "Mount vaults in place, launch tasks via linger:// CLI links, and run guided 2-phase local model checkups safely.",
+
+  node_world_radio_compact_tabs_title: "World Radio & Compact Tab Strip",
+  node_world_radio_compact_tabs_summary:
+    "Introduces LingerX World Radio × Bot FM soundscapes alongside a compact right-sidebar capsule tab strip with crisp 16px glyphs.",
+  node_world_radio_compact_tabs_before:
+    "Right-sidebar tabs crowded narrow windows and background audio lacked an ambient radio companion.",
+  node_world_radio_compact_tabs_after:
+    "Switch panel views effortlessly with an active capsule + icon strip and tune into ambient World Radio while Agents work.",
+
+  node_horizon_another_me_crew_title: "Another Me Crew & Life Wheel",
+  node_horizon_another_me_crew_summary:
+    "Adds a Life Wheel 8-area Crew organizer and reversible division-of-labor advisor for structuring your personal Agent roster.",
+  node_horizon_another_me_crew_before:
+    "Deciding how to split responsibilities across multiple helpers required ad-hoc manual setup.",
+  node_horizon_another_me_crew_after:
+    "Map personal focus areas on the Life Wheel and let Another Me propose clean, reversible specialist rosters.",
+
+  node_horizon_restart_resume_l2_title: "L2 Restart-Resume Recovery Core",
+  node_horizon_restart_resume_l2_summary:
+    "Persists execution checkpoints and guardrails so interrupted Agent workflows resume deterministically across daemon restarts.",
+  node_horizon_restart_resume_l2_before:
+    "Unexpected host reboots or daemon restarts forced multi-step runs to start over from scratch.",
+  node_horizon_restart_resume_l2_after:
+    "Durable L2 recovery checkpoints pick up long-running tasks safely without repeating side effects.",
 
   node_horizon_ondemand_packs_title:
     "Modular Capability Packs & Voice Split APK",

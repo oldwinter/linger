@@ -595,7 +595,10 @@ export function CompanionSyncSection({
 
       {expert ? (
         <CompanionCard>
-          <div className="px-4 py-3">
+          <div
+            className="px-4 pt-3.5 pb-4"
+            data-testid="companion-snapshots-header"
+          >
             <div className="flex items-center gap-2">
               <Icon
                 className="text-muted-foreground"
@@ -606,7 +609,7 @@ export function CompanionSyncSection({
                 {t(m.syncSnapshotsHeading)}
               </h3>
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {t(m.syncSnapshotsDescription)}
             </p>
             {rollbackMessage ? (

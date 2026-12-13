@@ -11,11 +11,13 @@ import type { PanelTab } from "./panel-tab-types";
 
 export function PanelTabGlyph({
   badgeRingClassName = "ring-sidebar",
+  hasLabel = false,
   name,
   size = 16,
   tab,
 }: {
   badgeRingClassName?: string;
+  hasLabel?: boolean;
   name: string;
   size?: number;
   tab: Pick<PanelTab, "actorId" | "documentId" | "kind">;
@@ -42,7 +44,11 @@ export function PanelTabGlyph({
   if (tab.kind === "agentActivity" && tab.actorId) {
     return (
       <span
-        className="relative inline-flex size-4 shrink-0 items-center justify-center"
+        className={
+          hasLabel
+            ? "relative mr-1 inline-flex size-4 shrink-0 items-center justify-center"
+            : "relative inline-flex size-4 shrink-0 items-center justify-center"
+        }
         data-panel-tab-icon={iconName}
       >
         <ActorAvatar
