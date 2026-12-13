@@ -59,6 +59,8 @@ var (
 	ErrNotAuthenticated = errors.New("companion cloud session is not authenticated")
 	// ErrVaultLocked reports that the E2EE master key has not been unlocked on this device.
 	ErrVaultLocked = errors.New("companion E2EE vault is locked; unlock with your 24-word recovery phrase")
+	// ErrVaultNotFound reports that no initialized local or cloud E2EE vault header was found to unlock.
+	ErrVaultNotFound = errors.New("companion E2EE vault not found; generate a recovery phrase or provide an existing vault ID")
 	// ErrSecretStorageUnavailable reports missing secretbox key configuration for sealing local credentials.
 	ErrSecretStorageUnavailable = errors.New("local secret encryption box is unavailable")
 	// ErrInvalidConfig reports invalid Companion configuration input.
@@ -118,6 +120,8 @@ type ClientState struct {
 	AuthTokenSealed            []byte
 	MasterKeySealed            []byte
 	RecoverySalt               []byte
+	RecoveryWrappedMasterKey   []byte
+	RecoveryVerifyTag          string
 	EntitlementTokenSealed     []byte
 	CustomEntitlementPublicKey string
 	RelayURL                   string
@@ -134,9 +138,18 @@ type ClientState struct {
 
 // RelayNodeSpec describes an active Companion Relay node injected into Mobile Gateway.
 type RelayNodeSpec struct {
+	TenantID        string
+	AccountID       string
 	URL             string
 	StaticPublicKey string
 	SPKIPins        []string
+	AuthToken       string
+}
+
+// SyncTarget identifies one tenant/account eligible for background auto-sync.
+type SyncTarget struct {
+	TenantID  string
+	AccountID string
 }
 
 // SyncConflictRecord is one lossless concurrent sync conflict stored locally.

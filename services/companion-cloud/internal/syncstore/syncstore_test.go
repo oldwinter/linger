@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -319,5 +321,98 @@ func TestSnapshotTimelineAndRetentionPrune(t *testing.T) {
 	snaps, err = syncSvc.ListSnapshots(ctx, reg.User.ID, vaultID)
 	if err != nil || len(snaps) != 0 {
 		t.Fatalf("expected 0 snapshots after prune, got %d (%v)", len(snaps), err)
+	}
+}
+
+func TestListVaultsDiscoveryAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	syncSvc, authSvc, _, _ := setupSyncTestEnv(t, 10*1024*1024)
+	baseNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	syncSvc.SetClock(func() time.Time { return baseNow })
+
+	userA, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "vault-owner-a@example.com",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register user A: %v", err)
+	}
+	userB, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "vault-owner-b@example.com",
+		Password: "strong-password-456",
+	})
+	if err != nil {
+		t.Fatalf("register user B: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	syncSvc.RegisterRoutes(mux, authSvc)
+
+	getVaults := func(token string) []VaultSummary {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/sync/vaults", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/sync/vaults status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Vaults []VaultSummary `json:"vaults"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode vaults: %v", err)
+		}
+		return payload.Vaults
+	}
+
+	if got := getVaults(userA.AccessToken); len(got) != 0 {
+		t.Fatalf("initial vaults = %+v, want empty", got)
+	}
+
+	// User A creates two vaults; vault_active gets a commit so it sorts first.
+	if _, err := syncSvc.PutHeader(ctx, userA.User.ID, "cmpv_empty_01", VaultHeaderRequest{
+		WrappedVMKRecovery: "wrapped-empty",
+		KeyCheck:           "tag-empty",
+	}); err != nil {
+		t.Fatalf("put header empty: %v", err)
+	}
+	syncSvc.SetClock(func() time.Time { return baseNow.Add(time.Minute) })
+	if _, err := syncSvc.PutHeader(ctx, userA.User.ID, "cmpv_active_02", VaultHeaderRequest{
+		WrappedVMKRecovery: "wrapped-active",
+		KeyCheck:           "tag-active",
+	}); err != nil {
+		t.Fatalf("put header active: %v", err)
+	}
+	if _, _, err := syncSvc.AppendCommit(ctx, userA.User.ID, userA.User.Plan, userA.Device.ID, "cmpv_active_02", AppendCommitRequest{
+		ExpectedParentCommitID: "",
+		CommitID:               "cmt_active_1",
+		CiphertextCommit:       "Y210MQ",
+	}); err != nil {
+		t.Fatalf("append commit: %v", err)
+	}
+
+	// User B creates its own vault -> strict isolation across users.
+	if _, err := syncSvc.PutHeader(ctx, userB.User.ID, "cmpv_user_b", VaultHeaderRequest{
+		WrappedVMKRecovery: "wrapped-b",
+		KeyCheck:           "tag-b",
+	}); err != nil {
+		t.Fatalf("put header user B: %v", err)
+	}
+
+	vaultsA := getVaults(userA.AccessToken)
+	if len(vaultsA) != 2 {
+		t.Fatalf("user A vaults len = %d, want 2: %+v", len(vaultsA), vaultsA)
+	}
+	if vaultsA[0].VaultID != "cmpv_active_02" || vaultsA[0].HeadServerSeq != 1 || vaultsA[0].HeadCommitID != "cmt_active_1" {
+		t.Fatalf("primary vault = %+v, want cmpv_active_02 with seq=1", vaultsA[0])
+	}
+	if vaultsA[1].VaultID != "cmpv_empty_01" {
+		t.Fatalf("secondary vault = %+v, want cmpv_empty_01", vaultsA[1])
+	}
+
+	vaultsB := getVaults(userB.AccessToken)
+	if len(vaultsB) != 1 || vaultsB[0].VaultID != "cmpv_user_b" {
+		t.Fatalf("user B vaults = %+v, want only cmpv_user_b", vaultsB)
 	}
 }

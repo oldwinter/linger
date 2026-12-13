@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 
@@ -50,6 +49,11 @@ func (a *App) registerCompanion(cfg config.Config, deps Deps) error {
 		Logger:   a.logger,
 		Adapters: adapters,
 	})
+	if a.pool != nil {
+		a.spawnWorker(func(workerCtx context.Context) {
+			a.companion.StartAutoSync(workerCtx, 0)
+		})
+	}
 	return nil
 }
 
@@ -126,35 +130,23 @@ func (b appCompanionWikiBridge) ListWikiPages(ctx context.Context, tenantID, acc
 }
 
 func (b appCompanionWikiBridge) WriteWikiPages(ctx context.Context, tenantID, accountID string, files []companionclient.SyncFile) error {
-	if b.app == nil || b.app.documents == nil {
+	if b.app == nil || b.app.documents == nil || len(files) == 0 {
 		return nil
 	}
-	syncStore := b.app.wikiSyncStore()
-	wiki, err := syncStore.GetPersonalWiki(ctx, accountID, tenantID)
-	if errors.Is(err, document.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
+	writes := make([]document.CompanionWikiPageWrite, 0, len(files))
 	for _, f := range files {
-		if f.Deleted {
-			continue
-		}
 		cleanKey := strings.TrimLeft(strings.TrimSpace(f.Path), "/")
 		if cleanKey == "" {
 			continue
 		}
-		_, upsertErr := b.app.documents.UpsertMailWikiSource(ctx, document.UpsertWikiSourceInput{
-			TenantID:     tenantID,
-			OwnerActorID: wiki.OwnerActorID,
-			SourceKey:    "companion-sync/" + cleanKey,
-			Filename:     path.Base(cleanKey),
-			Content:      f.Content,
+		writes = append(writes, document.CompanionWikiPageWrite{
+			PageKey:  cleanKey,
+			Markdown: f.Content,
+			Deleted:  f.Deleted,
 		})
-		if upsertErr != nil {
-			return upsertErr
-		}
 	}
-	return nil
+	if len(writes) == 0 {
+		return nil
+	}
+	return b.app.documents.ApplyCompanionWikiPages(ctx, tenantID, accountID, writes)
 }

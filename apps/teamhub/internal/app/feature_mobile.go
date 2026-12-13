@@ -131,6 +131,7 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 					PublicOnly:      false,
 					SPKIPins:        node.SPKIPins,
 					StaticPublicKey: node.StaticPublicKey,
+					AuthToken:       node.AuthToken,
 				})
 			}
 		}

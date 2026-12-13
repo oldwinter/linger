@@ -319,6 +319,10 @@ components:
           type: string
           maxLength: 1024
           description: 24-word BIP-39 English recovery phrase required when action is unlock.
+        vault_id:
+          type: string
+          maxLength: 128
+          description: Optional existing E2EE vault ID to unlock when joining from another device. When omitted while authenticated, TeamHub discovers the account's primary cloud vault automatically.
     CompanionRecoveryPhraseResponse:
       type: object
       additionalProperties: false

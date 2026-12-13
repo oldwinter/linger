@@ -812,12 +812,18 @@ func TestE2E_4_ZeroConfigNoiseXKRelayAndInstantHostDeviceRevocation(t *testing.T
 		t.Fatal("mobilegateway connected despite mismatched Relay Ed25519 StaticPublicKey")
 	}
 
-	// Switch to the real pinned Ed25519 StaticPublicKey returned by /v1/relay/info -> connects through proxy to real companion-cloud /v1/host.
+	activeRelays, err := svc.ActiveRelayNodes(ctx)
+	if err != nil || len(activeRelays) != 1 || activeRelays[0].AuthToken == "" {
+		t.Fatalf("ActiveRelayNodes = %+v, err = %v", activeRelays, err)
+	}
+
+	// Switch to the real pinned Ed25519 StaticPublicKey + bearer token returned by Companion -> connects through proxy to real companion-cloud /v1/host.
 	gw.SetRelays([]mobilegateway.Relay{{
 		ID:              "relay_companion",
 		URL:             proxyWSURL,
 		Label:           "Companion Cloud Relay",
 		StaticPublicKey: relayView.StaticPublicKey,
+		AuthToken:       activeRelays[0].AuthToken,
 	}})
 	waitUntil(t, 5*time.Second, "mobilegateway RelayConnected", func() bool {
 		return gw.RelayConnected(proxyWSURL)

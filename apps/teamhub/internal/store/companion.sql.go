@@ -161,7 +161,7 @@ SELECT tenant_id, account_id, endpoint_url, mode, vault_id, device_id, device_na
        recovery_salt, entitlement_token_sealed, custom_entitlement_public_key,
        relay_url, relay_static_public_key, relay_spki_pins, last_head_commit_id,
        last_server_seq, vector_clock, last_synced_at, last_sync_error,
-       created_at, updated_at
+       created_at, updated_at, recovery_wrapped_master_key, recovery_verify_tag
 FROM public.companion_client_state
 WHERE tenant_id = $1 AND account_id = $2
 `
@@ -200,6 +200,8 @@ func (q *Queries) GetCompanionClientState(ctx context.Context, arg GetCompanionC
 		&i.LastSyncError,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RecoveryWrappedMasterKey,
+		&i.RecoveryVerifyTag,
 	)
 	return i, err
 }
@@ -359,6 +361,43 @@ func (q *Queries) ListAllCompanionSyncConflicts(ctx context.Context, arg ListAll
 			&i.ResolvedAt,
 			&i.CreatedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAutoSyncCompanionStates = `-- name: ListAutoSyncCompanionStates :many
+SELECT tenant_id, account_id
+FROM public.companion_client_state
+WHERE sync_enabled = true
+  AND air_gapped = false
+  AND mode <> 'local_only'
+  AND endpoint_url <> ''
+  AND auth_token_sealed IS NOT NULL
+  AND master_key_sealed IS NOT NULL
+ORDER BY updated_at ASC
+`
+
+type ListAutoSyncCompanionStatesRow struct {
+	TenantID  string `json:"tenant_id"`
+	AccountID string `json:"account_id"`
+}
+
+func (q *Queries) ListAutoSyncCompanionStates(ctx context.Context) ([]ListAutoSyncCompanionStatesRow, error) {
+	rows, err := q.db.Query(ctx, listAutoSyncCompanionStates)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAutoSyncCompanionStatesRow{}
+	for rows.Next() {
+		var i ListAutoSyncCompanionStatesRow
+		if err := rows.Scan(&i.TenantID, &i.AccountID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -699,14 +738,16 @@ INSERT INTO public.companion_client_state (
     sync_enabled, relay_enabled, air_gapped, auth_token_sealed, master_key_sealed,
     recovery_salt, entitlement_token_sealed, custom_entitlement_public_key,
     relay_url, relay_static_public_key, relay_spki_pins, last_head_commit_id,
-    last_server_seq, vector_clock, last_synced_at, last_sync_error, updated_at
+    last_server_seq, vector_clock, last_synced_at, last_sync_error, updated_at,
+    recovery_wrapped_master_key, recovery_verify_tag
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7,
     $8, $9, $10, $11, $12,
     $13, $14, $15,
     $16, $17, $18, $19,
-    $20, $21, $22, $23, clock_timestamp()
+    $20, $21, $22, $23, clock_timestamp(),
+    $24, $25
 )
 ON CONFLICT (tenant_id, account_id) DO UPDATE SET
     endpoint_url = EXCLUDED.endpoint_url,
@@ -730,13 +771,15 @@ ON CONFLICT (tenant_id, account_id) DO UPDATE SET
     vector_clock = EXCLUDED.vector_clock,
     last_synced_at = EXCLUDED.last_synced_at,
     last_sync_error = EXCLUDED.last_sync_error,
-    updated_at = clock_timestamp()
+    updated_at = clock_timestamp(),
+    recovery_wrapped_master_key = EXCLUDED.recovery_wrapped_master_key,
+    recovery_verify_tag = EXCLUDED.recovery_verify_tag
 RETURNING tenant_id, account_id, endpoint_url, mode, vault_id, device_id, device_name,
           sync_enabled, relay_enabled, air_gapped, auth_token_sealed, master_key_sealed,
           recovery_salt, entitlement_token_sealed, custom_entitlement_public_key,
           relay_url, relay_static_public_key, relay_spki_pins, last_head_commit_id,
           last_server_seq, vector_clock, last_synced_at, last_sync_error,
-          created_at, updated_at
+          created_at, updated_at, recovery_wrapped_master_key, recovery_verify_tag
 `
 
 type UpsertCompanionClientStateParams struct {
@@ -763,6 +806,8 @@ type UpsertCompanionClientStateParams struct {
 	VectorClock                []byte             `json:"vector_clock"`
 	LastSyncedAt               pgtype.Timestamptz `json:"last_synced_at"`
 	LastSyncError              string             `json:"last_sync_error"`
+	RecoveryWrappedMasterKey   []byte             `json:"recovery_wrapped_master_key"`
+	RecoveryVerifyTag          string             `json:"recovery_verify_tag"`
 }
 
 func (q *Queries) UpsertCompanionClientState(ctx context.Context, arg UpsertCompanionClientStateParams) (CompanionClientState, error) {
@@ -790,6 +835,8 @@ func (q *Queries) UpsertCompanionClientState(ctx context.Context, arg UpsertComp
 		arg.VectorClock,
 		arg.LastSyncedAt,
 		arg.LastSyncError,
+		arg.RecoveryWrappedMasterKey,
+		arg.RecoveryVerifyTag,
 	)
 	var i CompanionClientState
 	err := row.Scan(
@@ -818,6 +865,8 @@ func (q *Queries) UpsertCompanionClientState(ctx context.Context, arg UpsertComp
 		&i.LastSyncError,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RecoveryWrappedMasterKey,
+		&i.RecoveryVerifyTag,
 	)
 	return i, err
 }

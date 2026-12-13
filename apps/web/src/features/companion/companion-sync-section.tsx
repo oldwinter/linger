@@ -113,17 +113,32 @@ export function CompanionSyncSection({
   });
 
   const toggleSyncMutation = useMutation({
-    mutationFn: (nextEnabled: boolean) =>
-      updateCompanionConfig(client, tenantId, { sync_enabled: nextEnabled }),
+    mutationFn: async (nextEnabled: boolean) => {
+      const updated = await updateCompanionConfig(client, tenantId, {
+        sync_enabled: nextEnabled,
+      });
+      if (desktopBridge) {
+        await desktopBridge
+          .updateSettings({ companionAutoSync: nextEnabled })
+          .catch(() => undefined);
+      }
+      return updated;
+    },
     onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
   });
 
   const desktopAutoSyncMutation = useMutation({
     mutationFn: async (nextEnabled: boolean) => {
       if (!desktopBridge) return undefined;
-      return await desktopBridge.updateSettings({
+      const updated = await desktopBridge.updateSettings({
         companionAutoSync: nextEnabled,
       });
+      if (!status.air_gapped && status.mode !== "local_only") {
+        await updateCompanionConfig(client, tenantId, {
+          sync_enabled: nextEnabled,
+        });
+      }
+      return updated;
     },
     onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
   });

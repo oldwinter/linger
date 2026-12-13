@@ -16013,6 +16013,9 @@ type CompanionRecoveryPhraseRequest struct {
 
 	// Mnemonic 24-word BIP-39 English recovery phrase required when action is unlock.
 	Mnemonic *string `json:"mnemonic,omitempty"`
+
+	// VaultId Optional existing E2EE vault ID to unlock when joining from another device. When omitted while authenticated, TeamHub discovers the account's primary cloud vault automatically.
+	VaultId *string `json:"vault_id,omitempty"`
 }
 
 // CompanionRecoveryPhraseRequestAction defines model for CompanionRecoveryPhraseRequest.Action.

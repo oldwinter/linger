@@ -144,6 +144,28 @@ func (m *mockCompanionCloud) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == http.MethodGet && path == "/v1/sync/vaults" {
+		m.mu.Lock()
+		vaults := make([]CloudVaultSummary, 0, len(m.headers))
+		for vid, h := range m.headers {
+			commits := m.commits[vid]
+			var latestSeq int64
+			headID := ""
+			if len(commits) > 0 {
+				latestSeq = commits[len(commits)-1].ServerSeq
+				headID = commits[len(commits)-1].CommitID
+			}
+			vaults = append(vaults, CloudVaultSummary{
+				VaultID:       vid,
+				HeaderVersion: h.HeaderVersion,
+				HeadServerSeq: latestSeq,
+				HeadCommitID:  headID,
+			})
+		}
+		m.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"vaults": vaults})
+		return
+	}
 	if strings.HasPrefix(path, "/v1/sync/vaults/") {
 		m.handleSync(w, r)
 		return

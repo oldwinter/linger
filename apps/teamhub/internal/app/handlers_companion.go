@@ -124,9 +124,14 @@ func (a *App) initializeCompanionRecoveryPhrase(c *gin.Context) {
 	if req.Mnemonic != nil {
 		mnemonic = *req.Mnemonic
 	}
+	vaultID := ""
+	if req.VaultId != nil {
+		vaultID = strings.TrimSpace(*req.VaultId)
+	}
 	res, err := a.companion.SetupRecoveryPhrase(ctx, tenantID, accountID, companionclient.RecoveryPhraseInput{
 		Action:   string(req.Action),
 		Mnemonic: mnemonic,
+		VaultID:  vaultID,
 	})
 	if a.writeCompanionError(c, "initialize companion recovery phrase", err) {
 		return
@@ -524,6 +529,8 @@ func (a *App) writeCompanionError(c *gin.Context, action string, err error) bool
 		a.writeError(c, http.StatusBadRequest, "COMPANION_NOT_CONFIGURED", "Configure a Companion Cloud endpoint first")
 	case errors.Is(err, companionclient.ErrVaultLocked):
 		a.writeError(c, http.StatusBadRequest, "COMPANION_VAULT_LOCKED", "Unlock your E2EE vault with your 24-word recovery phrase first")
+	case errors.Is(err, companionclient.ErrVaultNotFound):
+		a.writeError(c, http.StatusNotFound, "COMPANION_VAULT_NOT_FOUND", "No initialized Companion E2EE vault was found. Generate a recovery phrase first or check the Vault ID")
 	case errors.Is(err, companionclient.ErrVerifyTagMismatch):
 		a.writeError(c, http.StatusBadRequest, "COMPANION_RECOVERY_PHRASE_MISMATCH", "The 24-word recovery phrase does not match this vault")
 	case errors.Is(err, companionclient.ErrInvalidConfig),

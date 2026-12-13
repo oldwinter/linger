@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +52,23 @@ func TestCLIKeygenAndRedeemCreate(t *testing.T) {
 	}
 	if redeemPayload.Plan != "companion_pro" || redeemPayload.Count != 3 || len(redeemPayload.Codes) != 3 {
 		t.Fatalf("unexpected redeem-create output: %+v", redeemPayload)
+	}
+}
+
+func TestDockerfileCMDAllowsEnvOverride(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	content := string(raw)
+	if !strings.Contains(content, `CMD ["serve"]`) {
+		t.Fatalf("Dockerfile must use CMD [\"serve\"] so COMPANION_MODE and listen/data-dir ENV vars are not overwritten:\n%s", content)
+	}
+	for _, flag := range []string{"--mode", "--listen", "--data-dir"} {
+		for _, line := range strings.Split(content, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "CMD ") && strings.Contains(line, flag) {
+				t.Fatalf("Dockerfile CMD must not hardcode %s (silently overrides ENV): %s", flag, line)
+			}
+		}
 	}
 }

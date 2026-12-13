@@ -257,3 +257,81 @@ func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
 		t.Fatalf("Companion Cloud received requests after Air-Gapped enabled: before=%d after=%d", hitsBeforeAirGap, cloudHits.Load())
 	}
 }
+
+func TestCompanionRecoveryPhraseHandlerVaultIDAndErrorMapping(t *testing.T) {
+	t.Parallel()
+	a, repo := newTestCompanionApp(t, companionclient.Options{})
+
+	validMnemonic, err := companioncrypto.GenerateMnemonic24()
+	if err != nil {
+		t.Fatalf("GenerateMnemonic24: %v", err)
+	}
+
+	// 1. Unlocking a missing vault_id maps ErrVaultNotFound -> HTTP 404 COMPANION_VAULT_NOT_FOUND.
+	missingBody, _ := json.Marshal(map[string]string{
+		"action":   "unlock",
+		"mnemonic": validMnemonic,
+		"vault_id": "cmpv_nonexistent",
+	})
+	c404, rec404 := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/recovery-phrase", string(missingBody))
+	a.initializeCompanionRecoveryPhrase(c404)
+	if rec404.Code != http.StatusNotFound || !strings.Contains(rec404.Body.String(), "COMPANION_VAULT_NOT_FOUND") {
+		t.Fatalf("unlock missing vault = %d %s, want 404 COMPANION_VAULT_NOT_FOUND", rec404.Code, rec404.Body.String())
+	}
+
+	// 2. Generate offline recovery phrase, lock local vault, reject wrong mnemonic (400), then unlock with vault_id (200).
+	cGen, recGen := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/recovery-phrase", `{"action":"generate"}`)
+	a.initializeCompanionRecoveryPhrase(cGen)
+	if recGen.Code != http.StatusOK {
+		t.Fatalf("generate recovery phrase = %d %s", recGen.Code, recGen.Body.String())
+	}
+	var genResp httpapi.CompanionRecoveryPhraseResponse
+	if err := json.Unmarshal(recGen.Body.Bytes(), &genResp); err != nil {
+		t.Fatal(err)
+	}
+	if !genResp.Unlocked || genResp.Mnemonic == nil || *genResp.Mnemonic == "" || genResp.VaultId == "" {
+		t.Fatalf("unexpected generate response: %+v", genResp)
+	}
+
+	st, found, err := repo.GetClientState(context.Background(), "tenant_1", "acct_1")
+	if err != nil || !found {
+		t.Fatalf("GetClientState: found=%v err=%v", found, err)
+	}
+	st.MasterKeySealed = nil
+	if _, err := repo.UpsertClientState(context.Background(), st); err != nil {
+		t.Fatalf("lock state: %v", err)
+	}
+
+	wrongMnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+	if wrongMnemonic == *genResp.Mnemonic {
+		wrongMnemonic = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote"
+	}
+	wrongBody, _ := json.Marshal(map[string]string{
+		"action":   "unlock",
+		"mnemonic": wrongMnemonic,
+		"vault_id": genResp.VaultId,
+	})
+	cWrong, recWrong := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/recovery-phrase", string(wrongBody))
+	a.initializeCompanionRecoveryPhrase(cWrong)
+	if recWrong.Code != http.StatusBadRequest {
+		t.Fatalf("unlock wrong mnemonic = %d %s, want 400", recWrong.Code, recWrong.Body.String())
+	}
+
+	okBody, _ := json.Marshal(map[string]string{
+		"action":   "unlock",
+		"mnemonic": *genResp.Mnemonic,
+		"vault_id": genResp.VaultId,
+	})
+	cOK, recOK := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/recovery-phrase", string(okBody))
+	a.initializeCompanionRecoveryPhrase(cOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("unlock valid mnemonic with vault_id = %d %s", recOK.Code, recOK.Body.String())
+	}
+	var unlockResp httpapi.CompanionRecoveryPhraseResponse
+	if err := json.Unmarshal(recOK.Body.Bytes(), &unlockResp); err != nil {
+		t.Fatal(err)
+	}
+	if !unlockResp.Unlocked || unlockResp.VaultId != genResp.VaultId || unlockResp.VerifyTag != genResp.VerifyTag {
+		t.Fatalf("unexpected unlock response: %+v (want vault=%s tag=%s)", unlockResp, genResp.VaultId, genResp.VerifyTag)
+	}
+}

@@ -23270,6 +23270,8 @@ export interface components {
       action: "generate" | "unlock";
       /** @description 24-word BIP-39 English recovery phrase required when action is unlock. */
       mnemonic?: string;
+      /** @description Optional existing E2EE vault ID to unlock when joining from another device. When omitted while authenticated, TeamHub discovers the account's primary cloud vault automatically. */
+      vault_id?: string;
     };
     CompanionRecoveryPhraseResponse: {
       vault_id: string;

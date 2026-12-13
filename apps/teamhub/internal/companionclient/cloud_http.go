@@ -101,6 +101,16 @@ type CloudVaultKDFParams struct {
 	Threads   uint8  `json:"p,omitempty"`
 }
 
+// CloudVaultSummary describes one initialized vault returned by GET /v1/sync/vaults.
+type CloudVaultSummary struct {
+	VaultID       string `json:"vault_id"`
+	HeaderVersion int    `json:"header_version,omitempty"`
+	HeadServerSeq int64  `json:"head_server_seq,omitempty"`
+	HeadCommitID  string `json:"head_commit_id,omitempty"`
+	CreatedAt     string `json:"created_at,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
+}
+
 // CloudVaultHeader is stored at GET/PUT /v1/sync/vaults/{vault_id}/header.
 type CloudVaultHeader struct {
 	VaultID              string               `json:"vault_id,omitempty"`
@@ -264,6 +274,22 @@ func (c *CloudClient) RedeemCode(ctx context.Context, endpoint, bearerToken, cod
 		return CloudEntitlementResponse{}, err
 	}
 	return out, nil
+}
+
+// ListVaults fetches GET /v1/sync/vaults so a joining device can discover
+// existing E2EE vaults owned by the authenticated Companion Cloud account.
+func (c *CloudClient) ListVaults(ctx context.Context, endpoint, bearerToken string) ([]CloudVaultSummary, error) {
+	var resp struct {
+		Vaults []CloudVaultSummary `json:"vaults"`
+	}
+	err := c.doJSON(ctx, c.syncClient, http.MethodGet, endpoint+"/v1/sync/vaults", bearerToken, nil, &resp)
+	if errors.Is(err, errCloudNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return resp.Vaults, nil
 }
 
 // GetVaultHeader fetches GET /v1/sync/vaults/{vault_id}/header.
