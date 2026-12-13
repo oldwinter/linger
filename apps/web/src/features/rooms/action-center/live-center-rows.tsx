@@ -1,0 +1,1028 @@
+import {
+  AlarmClockIcon,
+  AlertCircleIcon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  ArrowUpRight01Icon,
+  BellOffIcon,
+  Cancel01Icon,
+  CheckmarkCircle02Icon,
+  Clock01Icon,
+  PlayIcon,
+  StopIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import type { KeyboardEvent, ReactNode } from "react";
+import { Link } from "react-router";
+
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import { Icon } from "@/components/ui/icon";
+import { StatusPill } from "@/components/ui/status-pill";
+import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
+import type {
+  TeamHubNeedsYouDecisionItem,
+  TeamHubNeedsYouTrackingItem,
+  TeamHubRoomListItem,
+} from "@/features/teamhub/teamhub-types";
+import {
+  delegatedSpecialistAgent,
+  WorkItemSpecialistBadge,
+} from "@/features/work-items/work-item-delegated-specialist";
+import {
+  ExternalLinkChips,
+  formatWakeSource,
+} from "@/features/work-items/work-item-external-links";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+import { formatDateTime } from "@/lib/date-format";
+
+import { ActorAvatar } from "../members/actor-avatar";
+import { RuntimeFailureDiagnosticsDetails } from "../runtime-status/failure-diagnostics-card";
+import { AgentTaskDecisionCard } from "../task-sidebar/agent-task-sidebar/agent-task-decision-card";
+import {
+  type AgentSidebarSnoozePreset,
+  formatCompactFutureTime,
+  formatCompactRelativeTime,
+} from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
+import type {
+  TenantFailedRoomRun,
+  TenantRunningTask,
+} from "../use-room-activity";
+import { workingDuration } from "../working-duration";
+import { formatTaskElapsed } from "../working-now";
+import { SnoozePresetBar } from "./action-center-items";
+import { DrawerRoomAvatar, roomDisplayName } from "./action-center-room-avatar";
+import type {
+  ActiveRoomEntry,
+  AttentionRoomEntry,
+} from "./action-center-summary";
+import { actionCenterMessages as m } from "./action-center.messages";
+import type { LiveCenterWorkItemEntry } from "./live-center-model";
+import {
+  AgentTaskStatusIcon,
+  LIVE_CENTER_ACTION_HEIGHT as ROW_ACTION_HEIGHT,
+  LIVE_CENTER_CHIP,
+  LIVE_CENTER_CHIP_CLOSE,
+  LIVE_CENTER_HOVER_ICON_BTN,
+  LIVE_CENTER_MONO_META,
+  liveCenterRoomChatPath,
+  sidebarMessages as tm,
+} from "./live-center-ui";
+import type { SnoozePresetId } from "./use-needs-you-inbox";
+
+export function roomChatHref(
+  tenantId: string,
+  room: TeamHubRoomListItem,
+): string {
+  if (room.kind === "thread" && room.parent_room_id && room.root_message_id) {
+    return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.parent_room_id)}/chat?thread=${encodeURIComponent(room.root_message_id)}`;
+  }
+  return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.id)}/chat`;
+}
+
+export function decisionMessageHref(
+  tenantId: string,
+  decision: TeamHubNeedsYouDecisionItem,
+  roomsById: ReadonlyMap<string, TeamHubRoomListItem>,
+): string {
+  const targetRoom = roomsById.get(decision.room_id);
+  if (
+    targetRoom?.kind === "thread" &&
+    targetRoom.parent_room_id &&
+    targetRoom.root_message_id
+  ) {
+    return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(targetRoom.parent_room_id)}/chat?thread=${encodeURIComponent(targetRoom.root_message_id)}&message=${encodeURIComponent(decision.message_id)}`;
+  }
+  return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(decision.room_id)}/chat?message=${encodeURIComponent(decision.message_id)}`;
+}
+
+export function LiveCenterSectionHeader({
+  collapsed,
+  count,
+  icon,
+  onToggle,
+  title,
+}: {
+  collapsed?: boolean;
+  count?: number;
+  icon?: ReactNode;
+  onToggle?: () => void;
+  title: string;
+}) {
+  const content = (
+    <>
+      {icon}
+      <span className="truncate">{title}</span>
+      {count !== undefined && count > 0 ? (
+        <span className="text-[11px] tabular-nums text-muted-foreground/80">
+          {count}
+        </span>
+      ) : null}
+      {onToggle ? (
+        <Icon
+          className={cn(
+            "size-3 shrink-0 transition-opacity",
+            collapsed
+              ? "opacity-75"
+              : "opacity-0 group-hover/section:opacity-100",
+          )}
+          icon={collapsed ? ArrowRight01Icon : ArrowDown01Icon}
+          size={12}
+        />
+      ) : null}
+    </>
+  );
+
+  if (onToggle) {
+    return (
+      <button
+        aria-expanded={!collapsed}
+        className="group/section flex h-7 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        onClick={onToggle}
+        type="button"
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <div className="flex h-7 min-w-0 items-center gap-1.5 px-1.5 text-xs font-medium text-muted-foreground">
+      {content}
+    </div>
+  );
+}
+
+export function LiveCenterFilterChip({
+  label,
+  onRemove,
+}: {
+  label: string;
+  onRemove: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <span className={LIVE_CENTER_CHIP}>
+      <span className="min-w-0 truncate">{label}</span>
+      <button
+        aria-label={t(tm.filterRemove, { name: label })}
+        className={LIVE_CENTER_CHIP_CLOSE}
+        data-voice-risk="never"
+        onClick={onRemove}
+        type="button"
+      >
+        <Icon icon={Cancel01Icon} size={11} />
+      </button>
+    </span>
+  );
+}
+
+/**
+ * High-density cross-agent Work Item row mirroring Orca Bot Activity items.
+ * Clicking the row opens the inline detail timeline inside Live Center without
+ * switching the middle chat; jumping to the room is always an explicit action.
+ */
+export function LiveCenterWorkItemRow({
+  currentActorId,
+  entry,
+  locale,
+  nowMs,
+  onCloseItem,
+  onDecisionSubmitted,
+  onDoneItem,
+  onJumpToRoom,
+  onKeyDown,
+  onOpen,
+  onResume,
+  onSnooze,
+  pending,
+  registerRef,
+  tenantId,
+}: {
+  currentActorId?: string;
+  entry: LiveCenterWorkItemEntry;
+  locale: string;
+  nowMs: number;
+  onCloseItem?: () => void;
+  onDecisionSubmitted?: () => void;
+  onDoneItem?: () => void;
+  onJumpToRoom?: (roomId: string) => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLButtonElement>) => void;
+  onOpen: () => void;
+  onResume?: () => void;
+  onSnooze?: (preset?: AgentSidebarSnoozePreset, clear?: boolean) => void;
+  pending?: boolean;
+  registerRef?: (node: HTMLButtonElement | null) => void;
+  tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const { agentActor, decisions, group, item, roomId, roomName, snoozed } =
+    entry;
+  const isClosed = group === "closed";
+  const canResume =
+    item.state === "waiting" && !item.task_execution && Boolean(onResume);
+  const relativeTime = formatCompactRelativeTime(
+    item.updated_at,
+    nowMs,
+    locale,
+  );
+  const primaryDecision = decisions[0];
+
+  const snoozeItems: ActionMenuItem[] = onSnooze
+    ? [
+        {
+          label: t(tm.snoozeLaterToday),
+          onSelect: () => onSnooze("later_today"),
+        },
+        {
+          label: t(tm.snoozeTomorrow),
+          onSelect: () => onSnooze("tomorrow"),
+        },
+        {
+          label: t(tm.snoozeNextWeek),
+          onSelect: () => onSnooze("next_week"),
+        },
+        ...(snoozed
+          ? [
+              {
+                label: t(tm.snoozeClear),
+                onSelect: () => onSnooze(undefined, true),
+                separatorBefore: true,
+              },
+            ]
+          : []),
+      ]
+    : [];
+
+  const externalLinks = item.external_links ?? [];
+  const showMetadataLine =
+    Boolean(agentActor?.display_name) ||
+    Boolean(roomName) ||
+    Boolean(item.wait_reason) ||
+    Boolean(item.wake_source) ||
+    Boolean(entry.snoozedUntil) ||
+    Boolean(delegatedSpecialistAgent(item)) ||
+    externalLinks.length > 0;
+
+  return (
+    <div
+      className={cn(
+        "group/item relative flex flex-col gap-1.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-accent/70 has-[:focus-visible]:bg-accent/70",
+        primaryDecision &&
+          "border border-border/80 bg-card/85 px-2.5 py-2 hover:border-border-hover",
+      )}
+      data-item-number={item.number}
+      data-testid={`live-center-work-item-${item.id}`}
+      role="listitem"
+    >
+      <div className="relative flex min-w-0 items-start gap-2">
+        <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+          <AgentTaskStatusIcon
+            group={group}
+            muted={snoozed}
+            resolution={item.resolution}
+          />
+        </span>
+
+        <button
+          className="flex min-w-0 flex-1 flex-col gap-0.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onClick={onOpen}
+          onKeyDown={onKeyDown}
+          ref={registerRef}
+          title={item.title}
+          type="button"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className={LIVE_CENTER_MONO_META}>#{item.number}</span>
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-[13px] leading-5 font-medium",
+                isClosed || snoozed
+                  ? "text-muted-foreground"
+                  : "text-foreground",
+              )}
+            >
+              {item.title}
+            </span>
+            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground group-hover/item:invisible group-focus-within/item:invisible">
+              {entry.snoozedUntil
+                ? formatCompactFutureTime(entry.snoozedUntil, nowMs, locale)
+                : relativeTime}
+            </span>
+          </div>
+
+          {showMetadataLine ? (
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-4 text-muted-foreground">
+              {agentActor ? (
+                <span className="inline-flex min-w-0 items-center gap-1">
+                  <ActorAvatar
+                    actorId={agentActor.id}
+                    kind="agent"
+                    name={agentActor.display_name}
+                    showTitle={false}
+                    size="micro"
+                  />
+                  <span className="max-w-28 truncate text-foreground/75">
+                    {agentActor.display_name}
+                  </span>
+                </span>
+              ) : null}
+              {roomName && roomName !== agentActor?.display_name ? (
+                <span className="max-w-28 truncate">{roomName}</span>
+              ) : null}
+              {item.wake_source ? (
+                <span className="inline-flex items-center gap-0.5">
+                  <Icon icon={Clock01Icon} size={10} />
+                  <span>{formatWakeSource(item.wake_source, t)}</span>
+                </span>
+              ) : null}
+              <WorkItemSpecialistBadge item={item} />
+            </div>
+          ) : null}
+
+          {item.wait_reason ? (
+            <p className="line-clamp-2 text-xs leading-4 text-muted-foreground">
+              {item.wait_reason}
+            </p>
+          ) : null}
+        </button>
+
+        {/* Quiet hover/focus quick-action cluster */}
+        <span className="pointer-events-none absolute top-0 right-0 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--app-hover)_14px)] pl-4 opacity-0 transition-opacity group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100">
+          {canResume ? (
+            <button
+              aria-label={t(m.resumeWorkItem)}
+              className={LIVE_CENTER_HOVER_ICON_BTN}
+              disabled={pending}
+              onClick={onResume}
+              title={t(m.resumeWorkItem)}
+              type="button"
+            >
+              <Icon icon={PlayIcon} size={11} />
+            </button>
+          ) : null}
+          {!isClosed && onDoneItem ? (
+            <button
+              aria-label={t(tm.rowActionDone)}
+              className={LIVE_CENTER_HOVER_ICON_BTN}
+              disabled={pending}
+              onClick={onDoneItem}
+              title={t(tm.rowActionDone)}
+              type="button"
+            >
+              <Icon icon={CheckmarkCircle02Icon} size={12} />
+            </button>
+          ) : null}
+          {!isClosed && snoozeItems.length > 0 ? (
+            <ActionMenu
+              buttonClassName={LIVE_CENTER_HOVER_ICON_BTN}
+              items={snoozeItems}
+              label={t(tm.rowActionSnooze)}
+              placement="bottom-end"
+              trigger={<Icon icon={AlarmClockIcon} size={12} />}
+            />
+          ) : null}
+          {!isClosed && onCloseItem ? (
+            <button
+              aria-label={t(tm.rowActionClose)}
+              className={LIVE_CENTER_HOVER_ICON_BTN}
+              data-voice-close="true"
+              disabled={pending}
+              onClick={onCloseItem}
+              title={t(tm.rowActionClose)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={11} />
+            </button>
+          ) : null}
+          {roomId && onJumpToRoom ? (
+            <button
+              aria-label={t(m.openChatAria, { name: roomName ?? item.title })}
+              className={LIVE_CENTER_HOVER_ICON_BTN}
+              onClick={() => onJumpToRoom(roomId)}
+              title={t(m.openChatAction)}
+              type="button"
+            >
+              <Icon icon={ArrowUpRight01Icon} size={12} />
+            </button>
+          ) : null}
+        </span>
+      </div>
+
+      {externalLinks.length > 0 ? (
+        <div className="pl-6">
+          <ExternalLinkChips links={externalLinks} />
+        </div>
+      ) : null}
+
+      {primaryDecision && !snoozed ? (
+        <div className="pt-0.5">
+          <AgentTaskDecisionCard
+            currentActorId={
+              currentActorId ?? primaryDecision.card.decision_owner?.id ?? ""
+            }
+            decision={primaryDecision}
+            onResolved={onDecisionSubmitted}
+            tenantId={tenantId}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Inline Needs-You decision card directly actionable inside Live Center
+ * (1-click quick-reply options for questions, Approve/Grant/Decline for gates)
+ * plus Snooze/Unsnooze, inline detail expansion, and explicit Open chat link.
+ */
+export function LiveCenterDecisionCard({
+  currentActorId,
+  decision,
+  locale,
+  onDecisionSubmitted,
+  onInspect,
+  onNavigate,
+  onSnooze,
+  onUnsnooze,
+  pending,
+  roomsById,
+  tenantId,
+}: {
+  currentActorId?: string;
+  decision: TeamHubNeedsYouDecisionItem;
+  locale: string;
+  onDecisionSubmitted?: () => void;
+  onInspect: () => void;
+  onNavigate: () => void;
+  onSnooze?: (preset: SnoozePresetId) => Promise<void>;
+  onUnsnooze?: () => Promise<void>;
+  pending?: boolean;
+  roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
+  tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const requester = decision.card.requester;
+  const href = decisionMessageHref(tenantId, decision, roomsById);
+
+  return (
+    <div
+      className="flex flex-col gap-2 rounded-xl border border-border/85 bg-card p-2.5 transition-colors hover:border-border-hover"
+      data-testid={`live-center-decision-${decision.decision_id}`}
+      role="listitem"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <button
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onClick={onInspect}
+          title={decision.card.title || decision.room_name}
+          type="button"
+        >
+          {requester.kind === "agent" ? (
+            <ActorAvatar
+              actorId={requester.id}
+              kind="agent"
+              name={requester.display_name}
+              showTitle={false}
+              size="micro"
+            />
+          ) : null}
+          <span className="truncate text-xs font-semibold text-foreground">
+            {decision.room_name || requester.display_name}
+          </span>
+          {decision.snoozed && decision.snoozed_until ? (
+            <StatusPill tone="neutral">
+              {t(m.snoozedUntil, {
+                time: formatDateTime(decision.snoozed_until, undefined, locale),
+              })}
+            </StatusPill>
+          ) : null}
+        </button>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-1">
+          {decision.snoozed && onUnsnooze ? (
+            <button
+              className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
+              disabled={pending}
+              onClick={() => void onUnsnooze()}
+              type="button"
+            >
+              <Icon icon={BellOffIcon} size={11} />
+              <span>{t(m.unsnooze)}</span>
+            </button>
+          ) : onSnooze ? (
+            <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+          ) : null}
+
+          <Link
+            aria-label={t(m.openChatAria, { name: decision.room_name })}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground`}
+            onClick={onNavigate}
+            to={href}
+          >
+            <span>{t(m.openChatAction)}</span>
+            <Icon icon={ArrowUpRight01Icon} size={11} />
+          </Link>
+        </div>
+      </div>
+
+      <AgentTaskDecisionCard
+        currentActorId={
+          currentActorId ?? decision.card.decision_owner?.id ?? ""
+        }
+        decision={decision}
+        onResolved={onDecisionSubmitted}
+        tenantId={tenantId}
+      />
+    </div>
+  );
+}
+
+/**
+ * Compact live background task row with elapsed pulse, inline Work Item
+ * inspection, one-click Stop, and explicit Open chat link.
+ */
+export function LiveCenterRunningTaskRow({
+  now,
+  onInspectWorkItem,
+  onNavigate,
+  onStop,
+  originRoomName,
+  stopping,
+  task,
+  tenantId,
+}: {
+  now: number;
+  onInspectWorkItem?: (workItemId: string) => void;
+  onNavigate: () => void;
+  onStop?: () => Promise<void> | void;
+  originRoomName?: string;
+  stopping?: boolean;
+  task: TenantRunningTask;
+  tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const elapsed = formatTaskElapsed(task.started_at, now);
+  const waitingApproval = task.status === "waiting_for_approval";
+  const canInspect = Boolean(task.work_item_id && onInspectWorkItem);
+
+  return (
+    <div
+      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-app-surface-soft/50 p-2.5 transition-colors hover:border-border-hover"
+      data-testid={`live-center-running-task-${task.task_id}`}
+      role="listitem"
+    >
+      <div className="flex items-start gap-2">
+        <span
+          aria-hidden="true"
+          className={cn(
+            "mt-1.5 size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
+            waitingApproval ? "bg-app-warning" : "bg-app-success",
+          )}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {canInspect ? (
+              <button
+                className="min-w-0 truncate text-left text-[13px] leading-5 font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                onClick={() => onInspectWorkItem?.(task.work_item_id)}
+                type="button"
+              >
+                {task.title}
+              </button>
+            ) : (
+              <span className="min-w-0 truncate text-[13px] leading-5 font-medium text-foreground">
+                {task.title}
+              </span>
+            )}
+            <StatusPill tone={waitingApproval ? "warning" : "success"}>
+              {waitingApproval
+                ? t(m.waitingForApprovalBadge)
+                : elapsed
+                  ? t(m.runningFor, { duration: elapsed })
+                  : t(m.runningTaskBadge)}
+            </StatusPill>
+          </div>
+          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+            {[
+              task.assignee_name,
+              originRoomName
+                ? t(m.originRoomLabel, { name: originRoomName })
+                : undefined,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+          {task.latest_summary ? (
+            <p className="mt-1 line-clamp-2 text-xs leading-4 text-app-body">
+              {task.latest_summary}
+            </p>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/50 pt-1.5">
+        <div>
+          {onStop ? (
+            <button
+              aria-label={t(m.stopTaskAria, { title: task.title })}
+              className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:border-(--app-status-danger-border) hover:bg-(--app-status-danger-surface) hover:text-(--app-status-danger-text) disabled:opacity-50`}
+              data-voice-risk="confirm"
+              disabled={stopping}
+              onClick={() => void onStop()}
+              type="button"
+            >
+              <Icon icon={StopIcon} size={11} />
+              <span>{stopping ? t(m.stoppingRun) : t(m.stopRun)}</span>
+            </button>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {canInspect ? (
+            <button
+              className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground`}
+              onClick={() => onInspectWorkItem?.(task.work_item_id)}
+              type="button"
+            >
+              <span>{t(m.openTaskDetails)}</span>
+            </button>
+          ) : null}
+          <Link
+            aria-label={t(m.openChatAria, {
+              name: originRoomName ?? task.origin_room_id,
+            })}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
+            onClick={onNavigate}
+            to={liveCenterRoomChatPath(tenantId, task.origin_room_id)}
+          >
+            <span>{t(m.openChatAction)}</span>
+            <Icon icon={ArrowUpRight01Icon} size={11} />
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Compact active Room / Thread run row with live duration, Stop, and Open chat.
+ */
+export function LiveCenterActiveRoomRow({
+  entry,
+  now,
+  onNavigate,
+  onStopRoom,
+  sinceByRoomId,
+  stoppingRoomIds,
+  tenantId,
+}: {
+  entry: ActiveRoomEntry;
+  now: number;
+  onNavigate: () => void;
+  onStopRoom?: (roomId: string) => void;
+  sinceByRoomId: Readonly<Record<string, number>>;
+  stoppingRoomIds: ReadonlySet<string>;
+  tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const { room, roomRunning, threads } = entry;
+  const name = roomDisplayName(room);
+  const duration = roomRunning
+    ? workingDuration(sinceByRoomId[room.id], now)
+    : undefined;
+  const preview = room.latest_message
+    ? markdownPlainText(room.latest_message.raw_message)
+    : t(m.noLatestMessage);
+  const stopping = stoppingRoomIds.has(room.id);
+
+  return (
+    <div
+      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-app-surface-soft/50 p-2.5 transition-colors hover:border-border-hover"
+      data-testid={`live-center-active-room-${room.id}`}
+      role="listitem"
+    >
+      <div className="flex items-start gap-2">
+        <DrawerRoomAvatar room={room} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-[13px] leading-5 font-medium text-foreground">
+              {name}
+            </span>
+            {room.kind === "thread" ? (
+              <StatusPill tone="neutral">{t(m.threadBadge)}</StatusPill>
+            ) : null}
+            <StatusPill tone="info">
+              {roomRunning
+                ? duration
+                  ? t(m.workingFor, { duration: duration.short })
+                  : t(m.workingNow)
+                : t(m.threadActiveBadge)}
+            </StatusPill>
+          </div>
+          <p className="mt-0.5 truncate text-xs text-muted-foreground">
+            {preview}
+          </p>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 pt-1.5">
+        {roomRunning && onStopRoom ? (
+          <button
+            aria-label={t(m.stopRunAria, { name })}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
+            data-voice-risk="confirm"
+            disabled={stopping}
+            onClick={() => onStopRoom(room.id)}
+            type="button"
+          >
+            <Icon icon={StopIcon} size={11} />
+            <span>{stopping ? t(m.stoppingRun) : t(m.stopRun)}</span>
+          </button>
+        ) : null}
+        <Link
+          aria-label={t(m.openChatAria, { name })}
+          className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
+          onClick={onNavigate}
+          to={roomChatHref(tenantId, room)}
+        >
+          <span>{t(m.openChatAction)}</span>
+          <Icon icon={ArrowUpRight01Icon} size={11} />
+        </Link>
+      </div>
+
+      {threads.length > 0 ? (
+        <ul className="space-y-1.5 border-t border-border/50 pt-1.5 pl-3">
+          {threads.map((thread) => {
+            const threadName = roomDisplayName(thread);
+            const threadDuration = workingDuration(
+              sinceByRoomId[thread.id],
+              now,
+            );
+            const threadStopping = stoppingRoomIds.has(thread.id);
+            return (
+              <li
+                className="flex items-center justify-between gap-2 rounded-lg bg-card/65 px-2 py-1.5"
+                key={thread.id}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="truncate text-xs font-medium text-foreground">
+                      {threadName}
+                    </span>
+                    <StatusPill tone="info">
+                      {threadDuration
+                        ? t(m.workingFor, { duration: threadDuration.short })
+                        : t(m.workingNow)}
+                    </StatusPill>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {onStopRoom ? (
+                    <button
+                      aria-label={t(m.stopRunAria, { name: threadName })}
+                      className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover disabled:opacity-50`}
+                      data-voice-risk="confirm"
+                      disabled={threadStopping}
+                      onClick={() => onStopRoom(thread.id)}
+                      type="button"
+                    >
+                      <Icon icon={StopIcon} size={10} />
+                      <span>
+                        {threadStopping ? t(m.stoppingRun) : t(m.stopRun)}
+                      </span>
+                    </button>
+                  ) : null}
+                  <Link
+                    aria-label={t(m.openChatAria, { name: threadName })}
+                    className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover`}
+                    onClick={onNavigate}
+                    to={roomChatHref(tenantId, thread)}
+                  >
+                    <span>{t(m.openRoom)}</span>
+                    <Icon icon={ArrowRight01Icon} size={10} />
+                  </Link>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Attention row for failed Room/Thread runs (with structured failure
+ * diagnostics & View logs) and unread @mentions (with in-place Mark read).
+ */
+export function LiveCenterAttentionRoomRow({
+  canMarkRead,
+  entry,
+  markingReadRoomIds,
+  onMarkRead,
+  onNavigate,
+  onOpenFailedRunLogs,
+  tenantId,
+}: {
+  canMarkRead: (room: TeamHubRoomListItem) => boolean;
+  entry: AttentionRoomEntry;
+  markingReadRoomIds: ReadonlySet<string>;
+  onMarkRead: (room: TeamHubRoomListItem) => void;
+  onNavigate: () => void;
+  onOpenFailedRunLogs: (
+    failedRun: TenantFailedRoomRun,
+    targetHref?: string,
+  ) => void;
+  tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const { failed, failedRun, mentions, room, threads } = entry;
+  const name = roomDisplayName(room);
+  const href = roomChatHref(tenantId, room);
+  const marking = markingReadRoomIds.has(room.id);
+
+  return (
+    <div
+      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-2.5 transition-colors hover:border-border-hover"
+      data-testid={`live-center-attention-room-${room.id}`}
+      role="listitem"
+    >
+      <div className="flex items-start gap-2">
+        <DrawerRoomAvatar room={room} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-[13px] leading-5 font-medium text-foreground">
+              {name}
+            </span>
+            {failed ? (
+              <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
+            ) : null}
+            {mentions > 0 ? (
+              <StatusPill tone="warning">
+                {t(m.unreadMentions, { count: mentions })}
+              </StatusPill>
+            ) : null}
+          </div>
+          {failedRun ? (
+            <div className="mt-1.5">
+              <RuntimeFailureDiagnosticsDetails
+                agentDisplayName={failedRun.agent_display_name}
+                attemptCount={failedRun.attempt_count}
+                compact
+                failedAt={failedRun.failed_at}
+                failure={failedRun.failure}
+                latestActivity={failedRun.latest_activity}
+                onViewLogs={() => onOpenFailedRunLogs(failedRun, href)}
+                roomId={failedRun.room_id}
+                roomName={name}
+                runId={failedRun.run_id}
+                statusRoomId={failedRun.status_room_id}
+                visibilityKind={failedRun.visibility_kind}
+              />
+            </div>
+          ) : room.latest_message ? (
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              {markdownPlainText(room.latest_message.raw_message)}
+            </p>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 pt-1.5">
+        {mentions > 0 && canMarkRead(room) ? (
+          <button
+            aria-label={t(m.markAsReadAria, { name })}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
+            disabled={marking}
+            onClick={() => onMarkRead(room)}
+            type="button"
+          >
+            <Icon icon={Tick02Icon} size={11} />
+            <span>{marking ? t(m.markingAsRead) : t(m.markAsRead)}</span>
+          </button>
+        ) : null}
+        <Link
+          aria-label={t(m.openChatAria, { name })}
+          className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
+          onClick={onNavigate}
+          to={href}
+        >
+          <span>{t(m.openChatAction)}</span>
+          <Icon icon={ArrowUpRight01Icon} size={11} />
+        </Link>
+      </div>
+
+      {threads.length > 0 ? (
+        <ul className="space-y-1.5 border-t border-border/50 pt-1.5 pl-3">
+          {threads.map((child) => {
+            const childName = roomDisplayName(child.room);
+            const childHref = roomChatHref(tenantId, child.room);
+            const childMarking = markingReadRoomIds.has(child.room.id);
+            return (
+              <li
+                className="flex flex-col gap-1.5 rounded-lg bg-app-surface-soft/60 px-2 py-1.5"
+                key={child.room.id}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1">
+                    <span className="truncate text-xs font-medium text-foreground">
+                      {childName}
+                    </span>
+                    {child.failed ? (
+                      <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
+                    ) : null}
+                    {child.mentions > 0 ? (
+                      <StatusPill tone="warning">
+                        {t(m.unreadMentions, { count: child.mentions })}
+                      </StatusPill>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {child.mentions > 0 && canMarkRead(child.room) ? (
+                      <button
+                        aria-label={t(m.markAsReadAria, { name: childName })}
+                        className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover disabled:opacity-50`}
+                        disabled={childMarking}
+                        onClick={() => onMarkRead(child.room)}
+                        type="button"
+                      >
+                        <Icon icon={Tick02Icon} size={10} />
+                        <span>
+                          {childMarking ? t(m.markingAsRead) : t(m.markAsRead)}
+                        </span>
+                      </button>
+                    ) : null}
+                    <Link
+                      aria-label={t(m.openChatAria, { name: childName })}
+                      className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover`}
+                      onClick={onNavigate}
+                      to={childHref}
+                    >
+                      <span>{t(m.openRoom)}</span>
+                      <Icon icon={ArrowRight01Icon} size={10} />
+                    </Link>
+                  </div>
+                </div>
+                {child.failedRun ? (
+                  <RuntimeFailureDiagnosticsDetails
+                    agentDisplayName={child.failedRun.agent_display_name}
+                    attemptCount={child.failedRun.attempt_count}
+                    compact
+                    failedAt={child.failedRun.failed_at}
+                    failure={child.failedRun.failure}
+                    latestActivity={child.failedRun.latest_activity}
+                    onViewLogs={() =>
+                      onOpenFailedRunLogs(child.failedRun!, childHref)
+                    }
+                    roomId={child.failedRun.room_id}
+                    roomName={childName}
+                    runId={child.failedRun.run_id}
+                    statusRoomId={child.failedRun.status_room_id}
+                    visibilityKind={child.failedRun.visibility_kind}
+                  />
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Due tracking follow-up row from the Needs You inbox.
+ */
+export function LiveCenterDueTrackingRow({
+  item,
+  locale,
+}: {
+  item: TeamHubNeedsYouTrackingItem;
+  locale: string;
+}) {
+  return (
+    <div
+      className="flex items-start justify-between gap-2 rounded-xl border border-border/80 bg-card p-2.5 transition-colors hover:border-border-hover"
+      data-testid={`live-center-tracking-${item.id}`}
+      role="listitem"
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <Icon
+            className="shrink-0 text-app-warning"
+            icon={AlertCircleIcon}
+            size={13}
+          />
+          <span className="line-clamp-2 text-[13px] leading-5 font-medium text-foreground">
+            {item.content}
+          </span>
+        </div>
+        {item.due_text || item.due_at ? (
+          <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
+            {item.due_text || formatDateTime(item.due_at, undefined, locale)}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}

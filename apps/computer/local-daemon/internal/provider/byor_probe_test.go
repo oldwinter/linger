@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -131,5 +132,60 @@ done
 	}
 	if got := byType["hermes"]; got.Status != "incompatible" {
 		t.Fatalf("hermes old version diagnostic = %+v, want incompatible", got)
+	}
+}
+
+func TestProbeBYORAuthenticationLogsRuntimeSpecificACPErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture uses POSIX shebang")
+	}
+	root := t.TempDir()
+	cursorPath := filepath.Join(root, "cursor-agent")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      if [ "$FAIL_MODE" = "closed" ]; then
+        exit 0
+      fi
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error"}}\n'
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(cursorPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		mode    string
+		wantErr string
+	}{
+		{mode: "rpc", wantErr: `error="Cursor CLI ACP error -32603: Internal error"`},
+		{mode: "closed", wantErr: `error="Cursor CLI ACP stream closed"`},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			logged := captureProbeLog(t)
+			outcome := probeBYORAuthentication("cursor")(
+				context.Background(),
+				cursorPath,
+				map[string]string{"HOME": root, "FAIL_MODE": tc.mode},
+				5*time.Second,
+				probeOptions{attempt: 1},
+			)
+			if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" {
+				t.Fatalf("outcome = %+v, want RUNTIME_DIAGNOSTIC_FAILED error", outcome)
+			}
+			logOutput := logged.String()
+			if !strings.Contains(logOutput, "runtime_type=cursor") || !strings.Contains(logOutput, tc.wantErr) {
+				t.Fatalf("log missing expected cursor error %q:\n%s", tc.wantErr, logOutput)
+			}
+			if strings.Contains(logOutput, "Antigravity") {
+				t.Fatalf("cursor probe log mislabeled error as Antigravity:\n%s", logOutput)
+			}
+		})
 	}
 }

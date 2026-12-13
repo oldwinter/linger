@@ -122,6 +122,7 @@ export function resolveContextualRailTools({
     }
 
     case "pulse":
+    case "routines":
     case "briefing":
     case "studio":
     case "connectors":

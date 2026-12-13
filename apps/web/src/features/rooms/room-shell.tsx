@@ -64,6 +64,7 @@ import {
   OpenMobileNavigationContext,
 } from "./mobile-navigation";
 import { routeLayoutKey } from "./route-layout-key";
+import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
 import {
@@ -244,6 +245,12 @@ function RoomShellReady({
   // The shell is above the Room route, so it reads the open Room from the URL.
   const activeRoomId = useMatch("/t/:tenantId/rooms/:roomId/*")?.params.roomId;
   const onRoomRoute = useMatch("/t/:tenantId/rooms/*") !== null;
+  const lastRoomRef = useRef<{ roomId: string; tenantId: string } | null>(null);
+  useEffect(() => {
+    if (activeRoomId) {
+      lastRoomRef.current = { roomId: activeRoomId, tenantId };
+    }
+  }, [activeRoomId, tenantId]);
   const arrived = useAnotherMeArrival({
     accountId: identity.account.id,
     activeRoomId,
@@ -255,21 +262,97 @@ function RoomShellReady({
     open: boolean;
     seq: number;
     tab?: ActionCenterTab;
-  }>({ open: false, seq: 0, tab: undefined });
-  const openActionCenter = useCallback((tab?: ActionCenterTab) => {
-    setActionCenterState((current) => ({
-      open: true,
-      seq: current.seq + 1,
-      tab,
-    }));
-  }, []);
-  const setActionCenterOpen = useCallback((open: boolean) => {
-    setActionCenterState((current) =>
-      open
-        ? { open: true, seq: current.seq + 1, tab: undefined }
-        : { ...current, open: false, tab: undefined },
-    );
-  }, []);
+  }>(() => {
+    if (!onRoomRoute) return { open: false, seq: 0, tab: undefined };
+    const params = new URLSearchParams(location.search);
+    if (params.get("sidebar") === "activity") {
+      return {
+        open: true,
+        seq: 1,
+        tab: parseActionCenterTab(params.get("tab") ?? undefined),
+      };
+    }
+    return { open: false, seq: 0, tab: undefined };
+  });
+  const resolveRoomReturnPath = useCallback(() => {
+    const items = roomsQuery.data?.items ?? EMPTY_ROOMS;
+    const nonArchivedRoomIds = items
+      .filter((room) => !room.archived_at && room.kind !== "thread")
+      .map((room) => room.id);
+    const inMemoryRoomId =
+      lastRoomRef.current?.tenantId === tenantId
+        ? lastRoomRef.current.roomId
+        : undefined;
+    const preferredRoomId =
+      inMemoryRoomId &&
+      (nonArchivedRoomIds.length === 0 ||
+        nonArchivedRoomIds.includes(inMemoryRoomId))
+        ? inMemoryRoomId
+        : pickLandingRoom(
+            nonArchivedRoomIds,
+            anotherMeRoomId,
+            readLastRoom(identity.account.id, tenantId),
+          );
+    if (preferredRoomId) {
+      return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(preferredRoomId)}/chat`;
+    }
+    return `/t/${encodeURIComponent(tenantId)}/rooms`;
+  }, [anotherMeRoomId, identity.account.id, roomsQuery.data?.items, tenantId]);
+  const openActionCenter = useCallback(
+    (tab?: ActionCenterTab) => {
+      setActionCenterState((current) => ({
+        open: true,
+        seq: current.seq + 1,
+        tab,
+      }));
+      if (!onRoomRoute) {
+        void navigate(resolveRoomReturnPath());
+      }
+    },
+    [navigate, onRoomRoute, resolveRoomReturnPath],
+  );
+  const setActionCenterOpen = useCallback(
+    (open: boolean) => {
+      setActionCenterState((current) =>
+        open
+          ? { open: true, seq: current.seq + 1, tab: undefined }
+          : { ...current, open: false, tab: undefined },
+      );
+      if (open && !onRoomRoute) {
+        void navigate(resolveRoomReturnPath());
+      }
+    },
+    [navigate, onRoomRoute, resolveRoomReturnPath],
+  );
+  // Clear Live Center when navigating away from the Rooms workbench to a full
+  // page route (Library, Dashboard, Settings, etc.), while preserving it when
+  // arriving on /rooms/* from openActionCenter().
+  const prevOnRoomRouteRef = useRef(onRoomRoute);
+  useEffect(() => {
+    const wasOnRoomRoute = prevOnRoomRouteRef.current;
+    prevOnRoomRouteRef.current = onRoomRoute;
+    if (wasOnRoomRoute && !onRoomRoute) {
+      setActionCenterState((current) =>
+        current.open ? { ...current, open: false, tab: undefined } : current,
+      );
+    }
+  }, [onRoomRoute]);
+  // Support explicit ?sidebar=activity deep links when arriving on a room route.
+  const lastDeepLinkKeyRef = useRef(`${location.pathname}${location.search}`);
+  useEffect(() => {
+    const key = `${location.pathname}${location.search}`;
+    if (key === lastDeepLinkKeyRef.current) return;
+    lastDeepLinkKeyRef.current = key;
+    if (!onRoomRoute) return;
+    const params = new URLSearchParams(location.search);
+    if (params.get("sidebar") === "activity") {
+      setActionCenterState((current) => ({
+        open: true,
+        seq: current.seq + 1,
+        tab: parseActionCenterTab(params.get("tab") ?? undefined),
+      }));
+    }
+  }, [location.pathname, location.search, onRoomRoute]);
   const openActionCenterForNotification = useCallback(
     () => openActionCenter("needs-you"),
     [openActionCenter],
@@ -928,6 +1011,7 @@ function RoomShellContent({
                 onOpenSearch={openGlobalSearch}
                 pendingPathname={navigation.location?.pathname}
                 rooms={rooms}
+                simpleChat={simpleChat}
                 anotherMeRoomId={anotherMeRoomId}
                 navigationStatus={navigationStatus}
                 tenant={tenant}

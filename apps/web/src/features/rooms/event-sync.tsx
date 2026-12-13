@@ -42,11 +42,13 @@ import {
   roomContextTelemetryQueryKey,
   roomQueriesKey,
   roomQueryKey,
+  roomRoutinesQueryKey,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
   tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
+  tenantRoutinesQueryKey,
 } from "./room-queries";
 
 /**
@@ -149,6 +151,16 @@ async function applyRoomEvent(
     event.event_type === "work_item.changed"
       ? refreshWorkItems(queryClient, tenantId)
       : undefined,
+    event.event_type === "routine.changed"
+      ? refreshActiveQueries(queryClient, [
+          roomRoutinesQueryKey(tenantId, event.room_id),
+          tenantRoutinesQueryKey(tenantId),
+        ])
+      : event.event_type === "room.updated" ||
+          event.event_type === "room.deleted" ||
+          event.event_type === "room.participation.changed"
+        ? refreshActiveQueries(queryClient, [tenantRoutinesQueryKey(tenantId)])
+        : undefined,
   ]);
 }
 
@@ -177,6 +189,10 @@ async function applyInvalidation(
         }),
         refreshAgentStatus(queryClient, tenantId),
         refreshWorkItems(queryClient, tenantId),
+        refreshActiveQueries(queryClient, [
+          tenantRoutinesQueryKey(tenantId),
+          ...(hint.id ? [roomRoutinesQueryKey(tenantId, hint.id)] : []),
+        ]),
       ]);
       return;
     case "directory":
@@ -275,6 +291,7 @@ async function applyInvalidation(
       await refreshActiveQueries(queryClient, [
         externalConnectionsQueryKey(),
         tenantExternalConnectionsQueryKey(tenantId),
+        tenantRoutinesQueryKey(tenantId),
       ]);
       return;
     case "work-items":

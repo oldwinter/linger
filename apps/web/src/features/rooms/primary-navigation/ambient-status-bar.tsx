@@ -1,8 +1,8 @@
 import {
-  Activity01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
   CpuIcon,
+  Pulse01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -665,7 +665,7 @@ export function AmbientStatusBar({
             <>
               <Icon
                 className="shrink-0 opacity-70"
-                icon={Activity01Icon}
+                icon={Pulse01Icon}
                 size={12}
               />
               <span>{t(m.statusIdle)}</span>
