@@ -64,6 +64,20 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		// Room context occupancy and tenant usage telemetry read-only routes.
 		{"GET", "/v0/rooms/room_1/context-telemetry"},
 		{"GET", "/v0/tenants/tenant_1/usage-summary"},
+		// LingerX Helpers mobile routes.
+		{"GET", "/v0/tenants/tenant_1/agents/actor_1/archive-preview"},
+		{"POST", "/v0/tenants/tenant_1/agents/actor_1/archive"},
+		{"POST", "/v0/tenants/tenant_1/agents/actor_1/restore"},
+		{"GET", "/v0/tenants/tenant_1/agents/actor_1/helper-overview"},
+		{"POST", "/v0/tenants/tenant_1/agents/actor_1/goals/wi_1/complete"},
+		{"GET", "/v0/tenants/tenant_1/agents/actor_1/knowledge-sources"},
+		{"POST", "/v0/tenants/tenant_1/agents/actor_1/knowledge-sources"},
+		{"DELETE", "/v0/tenants/tenant_1/agents/actor_1/knowledge-sources/aks_1"},
+		{"POST", "/v0/tenants/tenant_1/agents/actor_1/handoffs/preview"},
+		{"POST", "/v0/tenants/tenant_1/agents/actor_1/handoffs"},
+		{"GET", "/v0/tenants/tenant_1/agents/actor_1/handoffs"},
+		{"POST", "/v0/tenants/tenant_1/helpers/intake-plan"},
+		{"POST", "/v0/tenants/tenant_1/helpers/from-conversation"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -118,6 +132,11 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"},
 		// Unexpected methods or nested paths under pinned-widgets stay blocked.
 		{"PUT", "/v0/tenants/ten_1/pinned-widgets/pw_1"},
+		// Unexpected methods or nested paths under LingerX Helpers stay blocked.
+		{"POST", "/v0/tenants/ten_1/agents/ag_1/archive-preview"},
+		{"DELETE", "/v0/tenants/ten_1/agents/ag_1/archive"},
+		{"GET", "/v0/tenants/ten_1/helpers/from-conversation"},
+		{"POST", "/v0/tenants/ten_1/agents/ag_1/knowledge-sources/aks_1"},
 		{"GET", "/v0/tenants/ten_1/pinned-widgets/pw_1/extra"},
 		{"DELETE", "/v0/tenants/ten_1/pinned-widgets"},
 		// Unexpected methods or nested paths under life-alchemy stay blocked.

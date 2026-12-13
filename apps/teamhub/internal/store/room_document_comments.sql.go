@@ -841,6 +841,15 @@ WHERE binding.document_id=$2::text
   AND binding.binding_kind='room' AND binding.status='active'
   AND binding.room_id=$3::text
   AND target.id=ANY($4::text[])
+  AND (
+    target.kind<>'agent'
+    OR EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=target.id
+        AND reg.tenant_id=target.tenant_id
+        AND reg.status='active'
+    )
+  )
 ORDER BY target.id
 `
 
@@ -899,6 +908,15 @@ JOIN active_room_members membership
  AND membership.actor_id=actor.id
 WHERE actor.tenant_id=$2::text
   AND actor.id=ANY($3::text[])
+  AND (
+    actor.kind<>'agent'
+    OR EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=actor.id
+        AND reg.tenant_id=actor.tenant_id
+        AND reg.status='active'
+    )
+  )
 ORDER BY actor.id
 `
 

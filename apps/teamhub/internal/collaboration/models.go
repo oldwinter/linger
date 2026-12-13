@@ -83,17 +83,18 @@ func roomModel(room store.Room, creator store.Actor) httpapi.Room {
 	return model
 }
 
-func directRoomModel(room store.Room, creator, peer store.Actor, peerActive bool) httpapi.Room {
+func directRoomModel(room store.Room, creator, peer store.Actor, peerActive, peerArchived bool) httpapi.Room {
 	model := roomModel(room, creator)
 	model.Kind = httpapi.RoomKindDirect
 	directPeer := ActorRef(peer)
 	model.DirectPeer = &directPeer
 	model.DirectPeerActive = &peerActive
+	model.DirectPeerArchived = &peerArchived
 	return model
 }
 
-func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive bool) httpapi.Room {
-	model := directRoomModel(room, creator, peer, peerActive)
+func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive, peerArchived bool) httpapi.Room {
+	model := directRoomModel(room, creator, peer, peerActive, peerArchived)
 	if room.SideChatOfRoomID.Valid {
 		parent := room.SideChatOfRoomID.String
 		model.SideChatOfRoomId = &parent
@@ -167,6 +168,7 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 			Kind: httpapi.ActorKind(row.DirectPeerKind), DisplayName: row.DirectPeerDisplayName,
 		}
 		model.DirectPeerActive = &row.DirectPeerActive
+		model.DirectPeerArchived = &row.DirectPeerArchived
 	}
 	if row.IsThread {
 		model.Kind = httpapi.RoomKindThread

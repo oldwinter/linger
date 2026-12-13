@@ -299,7 +299,7 @@ func (a *App) writeWorkItemError(c *gin.Context, action string, err error) bool 
 	var openWorkErr *workitem.OpenWorkError
 	switch {
 	case errors.As(err, &openWorkErr):
-		a.writeErrorWithDetails(c, http.StatusConflict, "WORK_ITEM_HAS_OPEN_WORK", openWorkErr.Error(), publicOpenWorkErrorDetails(openWorkErr))
+		a.writeWorkItemHasOpenWorkError(c, openWorkErr)
 	case errors.Is(err, workitem.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "resource was not found")
 	case errors.Is(err, workitem.ErrInvalid):
@@ -494,6 +494,10 @@ func publicHierarchyRefModel(ref workitem.HierarchyRef) httpapi.WorkItemHierarch
 		model.Resolution = &res
 	}
 	return model
+}
+
+func (a *App) writeWorkItemHasOpenWorkError(c *gin.Context, openWorkErr *workitem.OpenWorkError) {
+	a.writeErrorWithDetails(c, http.StatusConflict, "WORK_ITEM_HAS_OPEN_WORK", openWorkErr.Error(), publicOpenWorkErrorDetails(openWorkErr))
 }
 
 func publicOpenWorkErrorDetails(err *workitem.OpenWorkError) []httpapi.ErrorDetail {

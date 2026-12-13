@@ -111,6 +111,15 @@ FROM room_members membership
 JOIN actors target ON target.id=membership.actor_id AND target.tenant_id=membership.tenant_id
 WHERE membership.room_id=collaboration_membership_room_id($1::text)
   AND target.id=ANY($2::text[])
+  AND (
+    target.kind<>'agent'
+    OR EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=target.id
+        AND reg.tenant_id=target.tenant_id
+        AND reg.status='active'
+    )
+  )
 ORDER BY target.id
 FOR KEY SHARE OF membership
 `

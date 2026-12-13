@@ -256,6 +256,33 @@ JOIN rooms room
  AND room.archived_at IS NULL
 WHERE listener.poll_next_at IS NOT NULL
   AND listener.poll_next_at<=clock_timestamp()
+  AND (
+    room.direct_agent_actor_id IS NULL
+    OR EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=room.direct_agent_actor_id
+        AND reg.tenant_id=room.tenant_id
+        AND reg.status='active'
+    )
+  )
+  AND (
+    reminder.template_agent_actor_id IS NULL
+    OR EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=reminder.template_agent_actor_id
+        AND reg.tenant_id=reminder.tenant_id
+        AND reg.status='active'
+    )
+  )
+  AND (
+    reminder.mention_actor_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=reminder.mention_actor_id
+        AND reg.tenant_id=reminder.tenant_id
+        AND reg.status<>'active'
+    )
+  )
 ORDER BY listener.poll_next_at, listener.id
 `
 

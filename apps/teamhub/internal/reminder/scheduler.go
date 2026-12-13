@@ -287,22 +287,51 @@ func advanceOccurrenceTx(ctx context.Context, tx pgx.Tx, queries *store.Queries,
 	return next, nil
 }
 
-// templateAgentStatus is the registration status of a template copy's Agent:
-// "active" for a Routine without a template Agent, "" when the Agent is gone.
+// templateAgentStatus checks the registration status of every Agent bound to
+// the Routine (its template origin Agent, its Direct Room's peer Agent, and
+// any mentioned Agent). Returns "active" when all bound Agents are active or
+// no Agent is bound; returns the inactive status (or "") otherwise.
 func templateAgentStatus(ctx context.Context, queries *store.Queries, record store.RoomReminder) (string, error) {
-	if !record.TemplateAgentActorID.Valid {
-		return "active", nil
+	checkAgent := func(actorID string) (string, error) {
+		registration, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+			ActorID: actorID, TenantID: record.TenantID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		return registration.Status, nil
 	}
-	registration, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
-		ActorID: record.TemplateAgentActorID.String, TenantID: record.TenantID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+	if record.TemplateAgentActorID.Valid {
+		status, err := checkAgent(record.TemplateAgentActorID.String)
+		if err != nil || status != "active" {
+			return status, err
+		}
 	}
-	if err != nil {
+	direct, err := queries.GetDirectRoom(ctx, record.RoomID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	return registration.Status, nil
+	if err == nil && direct.TenantID == record.TenantID && direct.AgentActorID != "" {
+		status, checkErr := checkAgent(direct.AgentActorID)
+		if checkErr != nil || status != "active" {
+			return status, checkErr
+		}
+	}
+	if record.MentionActorID.Valid {
+		registration, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+			ActorID: record.MentionActorID.String, TenantID: record.TenantID,
+		})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+		if err == nil && registration.Status != "active" {
+			return registration.Status, nil
+		}
+	}
+	return "active", nil
 }
 
 // requireTemplateAgentActive guards running or enabling a template copy.

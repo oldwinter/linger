@@ -83,7 +83,8 @@ WHERE id=sqlc.arg(room_id)::text AND direct_agent_actor_id IS NOT NULL;
 -- name: GetDirectRoomPeerForAccount :one
 SELECT peer.id,peer.tenant_id,peer.kind,peer.display_name,
        peer.account_id,peer.handle,peer.created_at,
-       (registration.status='active')::boolean AS active
+       (registration.status='active')::boolean AS active,
+       (registration.status='archived')::boolean AS archived
 FROM rooms direct
 JOIN actors caller
   ON caller.id=direct.direct_human_actor_id
@@ -105,6 +106,28 @@ WHERE direct.id=sqlc.arg(room_id)::text;
 -- directly.
 SELECT coalesce((
   SELECT registration.status='active'
+  FROM rooms room
+  LEFT JOIN rooms direct
+    ON direct.id=coalesce(room.side_chat_of_room_id,room.id)
+   AND direct.tenant_id=room.tenant_id
+   AND room.side_chat_kind<>'btw'
+  LEFT JOIN active_room_members btw_agent_member
+    ON btw_agent_member.room_id=room.id
+   AND btw_agent_member.tenant_id=room.tenant_id
+   AND btw_agent_member.actor_id<>room.owner_human_actor_id
+   AND room.side_chat_kind='btw'
+  JOIN agent_registrations registration
+    ON registration.actor_id=coalesce(direct.direct_agent_actor_id,direct.channel_agent_actor_id,btw_agent_member.actor_id)
+   AND registration.tenant_id=room.tenant_id
+  WHERE room.id=sqlc.arg(room_id)::text
+  LIMIT 1
+),true)::boolean;
+
+-- name: DirectRoomPeerIsNotRevoked :one
+-- Direct Rooms of active or archived Agents remain immutable and cannot be
+-- room-archived or deleted until the Agent registration is permanently revoked.
+SELECT coalesce((
+  SELECT registration.status<>'revoked'
   FROM rooms room
   LEFT JOIN rooms direct
     ON direct.id=coalesce(room.side_chat_of_room_id,room.id)

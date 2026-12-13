@@ -26,6 +26,29 @@ func (a *App) listTenantAgents(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if status := strings.TrimSpace(c.Query("status")); status != "" {
+		switch httpapi.TenantAgentListStatusFilter(status) {
+		case httpapi.TenantAgentListStatusFilterActive, httpapi.TenantAgentListStatusFilterArchived, httpapi.TenantAgentListStatusFilterAll:
+			page.Status = status
+		default:
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "status must be active, archived, or all")
+			return
+		}
+	}
+	if purpose := strings.TrimSpace(c.Query("purpose")); purpose != "" {
+		if !agentregistry.ValidHelperPurpose(httpapi.HelperPurpose(purpose)) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "purpose is invalid")
+			return
+		}
+		page.Purpose = purpose
+	}
+	if query := strings.TrimSpace(c.Query("q")); query != "" {
+		if !utf8.ValidString(query) || utf8.RuneCountInString(query) > 120 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "search query is invalid")
+			return
+		}
+		page.Query = query
+	}
 	result, err := a.agents.ListTenantAgents(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), page)
 	if a.writeTenantAgentDirectoryError(c, err) {
 		return
@@ -105,6 +128,18 @@ func (a *App) createTenantAgent(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent avatar is invalid")
 		return
 	}
+	if request.HelperPurpose != nil && !agentregistry.ValidHelperPurpose(*request.HelperPurpose) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Helper purpose is invalid")
+		return
+	}
+	if request.HelperRule != nil {
+		rule := strings.TrimSpace(*request.HelperRule)
+		if !utf8.ValidString(rule) || utf8.RuneCountInString(rule) > 500 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Helper rule must be at most 500 characters")
+			return
+		}
+		request.HelperRule = &rule
+	}
 	request.Instructions = strings.TrimSpace(request.Instructions)
 	request.Runtime.Model = strings.TrimSpace(request.Runtime.Model)
 	agentType := httpapi.CreatableAgentTypeGeneral
@@ -135,9 +170,9 @@ func (a *App) createTenantAgent(c *gin.Context) {
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "TENANT_NOT_FOUND", "tenant was not found")
 	case errors.Is(err, agentregistry.ErrAgentLimitReached):
-		a.writeError(c, http.StatusConflict, "AGENT_LIMIT_REACHED", "you already have 500 Agents; delete one before creating another")
+		a.writeAgentLimitReachedError(c)
 	case errors.Is(err, agentregistry.ErrAgentPlacementTargetUnavailable):
-		a.writeError(c, http.StatusConflict, "AGENT_PLACEMENT_TARGET_UNAVAILABLE", agentregistry.AgentPlacementTargetUnavailableMessage)
+		a.writeAgentPlacementUnavailableError(c)
 	case errors.Is(err, agentregistry.ErrAgentTemplateNotFound):
 		a.writeError(c, http.StatusNotFound, "AGENT_TEMPLATE_NOT_FOUND", "referenced Agent template was not found")
 	case errors.Is(err, agentregistry.ErrAgentRegistrationManifestNotFound):
@@ -177,9 +212,21 @@ func (a *App) deleteTenantAgent(c *gin.Context) {
 func (a *App) updateTenantAgent(c *gin.Context) {
 	var request httpapi.TenantAgentUpdateRequest
 	if err := decodeJSON(c, &request); err != nil || request.ExpectedConfigurationRevision < 1 ||
-		(request.Name == nil && request.Description == nil && request.Instructions == nil && request.Runtime == nil) {
+		(request.Name == nil && request.Description == nil && request.Instructions == nil && request.Runtime == nil && request.HelperPurpose == nil && request.HelperRule == nil) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "an expected revision and at least one Agent change are required")
 		return
+	}
+	if request.HelperPurpose != nil && !agentregistry.ValidHelperPurpose(*request.HelperPurpose) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Helper purpose is invalid")
+		return
+	}
+	if request.HelperRule != nil {
+		rule := strings.TrimSpace(*request.HelperRule)
+		if !utf8.ValidString(rule) || utf8.RuneCountInString(rule) > 500 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Helper rule must be at most 500 characters")
+			return
+		}
+		request.HelperRule = &rule
 	}
 	if request.Name != nil {
 		name := strings.TrimSpace(*request.Name)
@@ -231,10 +278,18 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 	case errors.Is(err, agentregistry.ErrAgentUpdateUnavailable):
 		a.writeError(c, http.StatusConflict, "AGENT_UPDATE_UNAVAILABLE", "Agent cannot be edited from its current state")
 	case errors.Is(err, agentregistry.ErrAgentPlacementTargetUnavailable):
-		a.writeError(c, http.StatusConflict, "AGENT_PLACEMENT_TARGET_UNAVAILABLE", agentregistry.AgentPlacementTargetUnavailableMessage)
+		a.writeAgentPlacementUnavailableError(c)
 	case err != nil:
 		a.internalError(c, "update Agent", err)
 	default:
 		c.JSON(http.StatusOK, agent)
 	}
+}
+
+func (a *App) writeAgentLimitReachedError(c *gin.Context) {
+	a.writeError(c, http.StatusConflict, "AGENT_LIMIT_REACHED", "you already have 500 Agents; delete one before creating another")
+}
+
+func (a *App) writeAgentPlacementUnavailableError(c *gin.Context) {
+	a.writeError(c, http.StatusConflict, "AGENT_PLACEMENT_TARGET_UNAVAILABLE", agentregistry.AgentPlacementTargetUnavailableMessage)
 }

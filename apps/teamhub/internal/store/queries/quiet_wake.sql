@@ -16,6 +16,10 @@ JOIN rooms room
   ON room.id=wake.room_id
  AND room.deleted_at IS NULL
  AND room.archived_at IS NULL
+JOIN agent_registrations registration
+  ON registration.actor_id=wake.agent_actor_id
+ AND registration.tenant_id=wake.tenant_id
+ AND registration.status='active'
 WHERE wake.id=sqlc.arg(id)::text;
 
 -- name: ListUndeliveredWakes :many
@@ -25,6 +29,10 @@ JOIN rooms room
   ON room.id=wake.room_id
  AND room.deleted_at IS NULL
  AND room.archived_at IS NULL
+JOIN agent_registrations registration
+  ON registration.actor_id=wake.agent_actor_id
+ AND registration.tenant_id=wake.tenant_id
+ AND registration.status='active'
 WHERE wake.room_id=sqlc.arg(room_id)::text AND wake.delivered_at IS NULL
 ORDER BY wake.created_at, wake.id;
 
@@ -127,3 +135,9 @@ DELETE FROM proactive_pending_wakes WHERE id=sqlc.arg(id)::text AND delivered_at
 
 -- name: DeleteRoomUndeliveredWakes :exec
 DELETE FROM proactive_pending_wakes WHERE room_id=sqlc.arg(room_id)::text AND delivered_at IS NULL;
+
+-- name: DeleteAgentUndeliveredWakes :exec
+DELETE FROM proactive_pending_wakes
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND agent_actor_id=sqlc.arg(agent_actor_id)::text
+  AND delivered_at IS NULL;
