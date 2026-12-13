@@ -177,11 +177,13 @@ func TestFinishOperationClassifiesByokAuthenticationFailures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &fakeStream{}
+			var authFailures []string
 			opts := Options{
-				ComputerID:        "computer-1",
-				ControlPlane:      fakeControlPlane{stream: stream},
-				IdentityStore:     fakeStore{},
-				OperationResolver: fakeOperationResolver{},
+				ComputerID:           "computer-1",
+				ControlPlane:         fakeControlPlane{stream: stream},
+				IdentityStore:        fakeStore{},
+				OperationResolver:    fakeOperationResolver{},
+				OnRuntimeAuthFailure: func(runtimeType string) { authFailures = append(authFailures, runtimeType) },
 			}
 			if tc.gatewayMode != "" {
 				opts.ModelSource = &fakeModelSourceManager{gatewayMode: tc.gatewayMode}
@@ -226,6 +228,14 @@ func TestFinishOperationClassifiesByokAuthenticationFailures(t *testing.T) {
 			}
 			if tc.result.PublicDetail != "" && payload.Failure.Detail != tc.result.PublicDetail {
 				t.Fatalf("detail = %q, want %q", payload.Failure.Detail, tc.result.PublicDetail)
+			}
+			wantAuthCallback := tc.wantCode == "authentication_required"
+			if wantAuthCallback {
+				if len(authFailures) != 1 || authFailures[0] != tc.provider {
+					t.Fatalf("OnRuntimeAuthFailure calls = %v, want [%q]", authFailures, tc.provider)
+				}
+			} else if len(authFailures) != 0 {
+				t.Fatalf("OnRuntimeAuthFailure unexpectedly called for BYOK failure: %v", authFailures)
 			}
 		})
 	}

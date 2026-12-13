@@ -30,19 +30,48 @@ const (
 	// acpInvalidParams is the JSON-RPC invalid-params error code Antigravity
 	// returns when a requested model or thinking level is unknown or rejected.
 	acpInvalidParams = -32602
+	// defaultACPLabel identifies Antigravity when an ACP connection or error
+	// does not carry a BYOR provider display name.
+	defaultACPLabel = "Antigravity"
 )
 
 var errACPClosed = errors.New("Antigravity ACP stream closed")
+
+type acpClosedError struct {
+	label string
+}
+
+func (e acpClosedError) Error() string {
+	label := strings.TrimSpace(e.label)
+	if label == "" {
+		label = defaultACPLabel
+	}
+	return label + " ACP stream closed"
+}
+
+func (e acpClosedError) Is(target error) bool {
+	return target == errACPClosed
+}
 
 // acpError is a JSON-RPC error object.
 type acpError struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data,omitempty"`
+	label   string
+}
+
+func (e *acpError) providerLabel() string {
+	if e != nil {
+		if label := strings.TrimSpace(e.label); label != "" {
+			return label
+		}
+	}
+	return defaultACPLabel
 }
 
 func (e *acpError) Error() string {
-	return fmt.Sprintf("Antigravity ACP error %d: %s", e.Code, e.Message)
+	return fmt.Sprintf("%s ACP error %d: %s", e.providerLabel(), e.Code, e.Message)
 }
 
 // acpErrorFailure maps a JSON-RPC error returned by Antigravity ACP to a
@@ -77,6 +106,7 @@ type acpFrame struct {
 type acpConn struct {
 	writer io.Writer
 	handle func(acpFrame)
+	label  string
 
 	writeMu sync.Mutex
 	mu      sync.Mutex
@@ -87,7 +117,51 @@ type acpConn struct {
 }
 
 func newACPConn(writer io.Writer, handle func(acpFrame)) *acpConn {
-	return &acpConn{writer: writer, handle: handle, pending: map[string]func(acpFrame){}, closed: make(chan struct{})}
+	return newACPConnWithLabel(writer, handle, defaultACPLabel)
+}
+
+func newACPConnWithLabel(writer io.Writer, handle func(acpFrame), label string) *acpConn {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		label = defaultACPLabel
+	}
+	return &acpConn{
+		writer:  writer,
+		handle:  handle,
+		label:   label,
+		pending: map[string]func(acpFrame){},
+		closed:  make(chan struct{}),
+	}
+}
+
+func (c *acpConn) providerLabel() string {
+	if c != nil {
+		if label := strings.TrimSpace(c.label); label != "" {
+			return label
+		}
+	}
+	return defaultACPLabel
+}
+
+func (c *acpConn) closedError() error {
+	label := c.providerLabel()
+	if label == defaultACPLabel {
+		return errACPClosed
+	}
+	return acpClosedError{label: label}
+}
+
+func (c *acpConn) labelError(err *acpError) *acpError {
+	if err == nil {
+		return nil
+	}
+	label := c.providerLabel()
+	if err.label == label {
+		return err
+	}
+	copied := *err
+	copied.label = label
+	return &copied
 }
 
 // serve reads frames until the stream ends. It returns after closed is
@@ -99,6 +173,9 @@ func (c *acpConn) serve(reader io.Reader) {
 		var frame acpFrame
 		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
 			continue
+		}
+		if frame.Error != nil {
+			frame.Error = c.labelError(frame.Error)
 		}
 		if frame.Method == "" && len(frame.ID) > 0 {
 			c.mu.Lock()
@@ -179,7 +256,7 @@ func (c *acpConn) awaitReply(ctx context.Context, reply <-chan acpFrame, release
 	select {
 	case frame := <-reply:
 		if frame.Error != nil {
-			return nil, frame.Error
+			return nil, c.labelError(frame.Error)
 		}
 		return frame.Result, nil
 	case <-ctx.Done():
@@ -188,12 +265,12 @@ func (c *acpConn) awaitReply(ctx context.Context, reply <-chan acpFrame, release
 		select {
 		case frame := <-reply:
 			if frame.Error != nil {
-				return nil, frame.Error
+				return nil, c.labelError(frame.Error)
 			}
 			return frame.Result, nil
 		default:
 		}
-		return nil, errACPClosed
+		return nil, c.closedError()
 	}
 }
 
@@ -249,7 +326,7 @@ func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) 
 		} `json:"agentCapabilities"`
 	}
 	if json.Unmarshal(raw, &result) != nil || result.ProtocolVersion != acpProtocolVersion {
-		return acpCapabilities{}, errors.New("Antigravity ACP protocol version is unsupported")
+		return acpCapabilities{}, fmt.Errorf("%s ACP protocol version is unsupported", conn.providerLabel())
 	}
 	var caps acpCapabilities
 	if result.AgentCapabilities != nil {
@@ -358,22 +435,27 @@ func acpIsSessionNotFound(err error) bool {
 }
 
 // acpPublicErrorMessage returns a user-facing message that omits raw JSON-RPC
-// protocol error codes (such as "Antigravity ACP error -32603" or "-32602")
-// while keeping clear guidance when an error cannot be recovered automatically.
+// protocol error codes (such as "Antigravity ACP error -32603", "Cursor CLI
+// ACP error -32603", or "-32602") while keeping clear guidance when an error
+// cannot be recovered automatically.
 func acpPublicErrorMessage(fallback string, err error) string {
 	var rpc *acpError
 	if errors.As(err, &rpc) {
+		label := rpc.providerLabel()
 		lower := strings.ToLower(rpc.Message)
 		switch {
 		case strings.Contains(lower, "operation not permitted"),
 			strings.Contains(lower, "permission denied"),
 			strings.Contains(lower, "access denied"):
-			return "Antigravity could not access its local runtime files"
+			return label + " could not access its local runtime files"
 		case strings.Contains(lower, "language server failed to start"):
-			return "Antigravity language server failed to start"
+			return label + " language server failed to start"
 		case rpc.Code == acpInvalidParams && (strings.Contains(lower, "unknown model") ||
 			strings.Contains(lower, "invalid model")):
-			return "The selected Antigravity model is not available for this account. Choose an available model in Agent settings or use Antigravity default."
+			if label == defaultACPLabel {
+				return "The selected Antigravity model is not available for this account. Choose an available model in Agent settings or use Antigravity default."
+			}
+			return fmt.Sprintf("The selected %s model is not available for this account. Choose an available model in Agent settings or use the default model.", label)
 		default:
 			return fallback
 		}
