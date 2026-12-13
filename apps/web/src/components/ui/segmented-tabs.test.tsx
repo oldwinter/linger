@@ -171,4 +171,48 @@ describe("SegmentedTabs", () => {
       inline: "nearest",
     });
   });
+
+  it("renders a 2-column mobile grid that switches to wrapping inline tabs when layout is responsive (#1156)", () => {
+    function ResponsiveViews() {
+      const [value, setValue] = useState<"a" | "b" | "c" | "d">("a");
+      return (
+        <SegmentedTabs
+          items={[
+            { id: "a", label: "Commute Briefing" },
+            { id: "b", label: "Bot FM" },
+            { id: "c", label: "Voice Studio" },
+            { id: "d", label: "World Radio" },
+          ]}
+          label="Briefing workspace"
+          layout="responsive"
+          onChange={setValue}
+          value={value}
+        />
+      );
+    }
+
+    render(<ResponsiveViews />);
+    const tablist = screen.getByRole("tablist", { name: "Briefing workspace" });
+    expect(tablist).toHaveClass(
+      "grid",
+      "w-full",
+      "max-w-full",
+      "grid-cols-2",
+      "sm:inline-flex",
+      "sm:w-fit",
+      "sm:flex-wrap",
+    );
+    expect(tablist).not.toHaveClass("overflow-x-auto");
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs).toHaveLength(4);
+    for (const tab of tabs) {
+      expect(tab).toHaveClass("w-full", "min-w-0", "justify-center");
+    }
+
+    tabs[0]!.focus();
+    fireEvent.keyDown(tabs[0]!, { key: "End" });
+    expect(tabs[3]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[3]).toHaveFocus();
+  });
 });

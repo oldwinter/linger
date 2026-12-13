@@ -898,4 +898,38 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
       "\u4f60\u7684 Agent \u5df2\u5b8c\u6210\u4efb\u52a1",
     );
   });
+
+  it("lets embedded /briefing World Radio grow cleanly without bottom overflow clipping or DPR canvas feedback (#1156)", () => {
+    const cssPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../app/world-radio.css",
+    );
+    const css = readFileSync(cssPath, "utf8");
+
+    const embeddedBlock = css.match(/\.wr-stage--embedded\s*\{([^}]*)\}/u)?.[1];
+    expect(embeddedBlock).toBeDefined();
+    expect(embeddedBlock).toMatch(/^\s*height:\s*auto\s*;/mu);
+    expect(embeddedBlock).toMatch(
+      /^\s*min-height:\s*min\(74vh,\s*720px\)\s*;/mu,
+    );
+    expect(embeddedBlock).toMatch(/^\s*overflow-y:\s*visible\s*;/mu);
+    expect(embeddedBlock).toMatch(/^\s*overflow-x:\s*clip\s*;/mu);
+    expect(embeddedBlock).not.toMatch(/^\s*height:\s*min\(/mu);
+
+    const canvasBlock = css.match(/\.wr-globe-canvas\s*\{([^}]*)\}/u)?.[1];
+    expect(canvasBlock).toBeDefined();
+    expect(canvasBlock).toMatch(/position:\s*absolute\s*;/u);
+    expect(canvasBlock).toMatch(/inset:\s*0\s*;/u);
+
+    const heroBlock = css.match(/\.wr-stage-hero\s*\{([^}]*)\}/u)?.[1];
+    expect(heroBlock).toBeDefined();
+    expect(heroBlock).toMatch(/align-items:\s*stretch\s*;/u);
+
+    expect(css).toMatch(
+      /@media\s*\(max-width:\s*640px\)[\s\S]*\.wr-stage--embedded\s*\{\s*min-height:\s*0\s*;/u,
+    );
+    expect(css).toMatch(
+      /@media\s*\(max-width:\s*640px\)[\s\S]*\.wr-stage--embedded\s+\.wr-dock-actions\s*\{\s*flex-wrap:\s*wrap\s*;/u,
+    );
+  });
 });

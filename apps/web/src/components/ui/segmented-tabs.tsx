@@ -19,10 +19,20 @@ export interface SegmentedTab<K extends string> {
 export const segmentedTrackClassName =
   "inline-flex w-fit max-w-full shrink-0 items-center gap-0.5 self-start overflow-x-auto rounded-lg bg-muted p-[3px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
 
+/**
+ * Responsive segmented track for multi-tab surfaces: renders a 2-column grid
+ * below the sm breakpoint so every tab stays visible without horizontal
+ * clipping, then switches to a wrapping inline track on wider viewports.
+ */
+const responsiveSegmentedTrackClassName =
+  "grid w-full max-w-full shrink-0 grid-cols-2 items-center gap-1 self-start rounded-lg bg-muted p-[3px] sm:inline-flex sm:w-fit sm:flex-wrap sm:gap-0.5";
+
 /** One segment; the selected one is raised and nothing else about it changes, so labels never move. */
-export function segmentedItemClassName(selected: boolean) {
+export function segmentedItemClassName(selected: boolean, responsive = false) {
   return cn(
-    "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed motion-reduce:transition-none sm:px-3 sm:text-xs",
+    responsive
+      ? "inline-flex h-7 w-full min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed motion-reduce:transition-none sm:w-auto sm:shrink-0 sm:px-3 sm:text-xs"
+      : "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed motion-reduce:transition-none sm:px-3 sm:text-xs",
     selected
       ? "bg-card text-foreground shadow-sm"
       : "text-muted-foreground hover:text-foreground",
@@ -38,6 +48,7 @@ export function SegmentedTabs<K extends string>({
   disabled = false,
   items,
   label,
+  layout = "scroll",
   marked,
   onChange,
   value,
@@ -47,6 +58,11 @@ export function SegmentedTabs<K extends string>({
   items: readonly SegmentedTab<K>[];
   label: string;
   /**
+   * "scroll" keeps a single horizontally scrollable row; "responsive" switches
+   * to a 2-column grid on narrow mobile viewports and wraps cleanly if squeezed.
+   */
+  layout?: "scroll" | "responsive";
+  /**
    * The tab marked with a green dot, such as the source in use. While a tab is
    * marked every tab keeps room for the dot, so moving the mark never resizes
    * the tabs.
@@ -55,6 +71,7 @@ export function SegmentedTabs<K extends string>({
   onChange: (id: K) => void;
   value: K;
 }) {
+  const responsive = layout === "responsive";
   const tablistRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -69,7 +86,6 @@ export function SegmentedTabs<K extends string>({
       inline: "nearest",
     });
   }, [items, value]);
-
   function handleKeyDown(
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
@@ -104,7 +120,12 @@ export function SegmentedTabs<K extends string>({
   return (
     <div
       aria-label={label}
-      className={cn(segmentedTrackClassName, className)}
+      className={cn(
+        responsive
+          ? responsiveSegmentedTrackClassName
+          : segmentedTrackClassName,
+        className,
+      )}
       ref={tablistRef}
       role="tablist"
     >
@@ -113,7 +134,7 @@ export function SegmentedTabs<K extends string>({
         const tab = (
           <button
             aria-selected={selected}
-            className={segmentedItemClassName(selected)}
+            className={segmentedItemClassName(selected, responsive)}
             disabled={disabled}
             onClick={() => {
               if (disabled) return;
@@ -142,7 +163,14 @@ export function SegmentedTabs<K extends string>({
           </button>
         );
         return (
-          <span className="inline-flex shrink-0" key={item.id}>
+          <span
+            className={
+              responsive
+                ? "flex min-w-0 sm:inline-flex sm:shrink-0"
+                : "inline-flex shrink-0"
+            }
+            key={item.id}
+          >
             {item.wrap ? item.wrap(tab) : tab}
           </span>
         );
