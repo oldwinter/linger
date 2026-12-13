@@ -838,7 +838,7 @@ describe("Raw Chunk search with PG Raw BM25 fallback", () => {
       getAccessToken: async () => "memory-test-token",
     });
     try {
-      const candidates = await client.query(request("Cobalt source text"));
+      const candidates = await client.query(request("Cobalt limit"));
       expect(candidates.status).toBe("grounded");
       expect(candidates.items[0]?.content).toBeTruthy();
       const candidate = candidates.items[0]!;
