@@ -54,5 +54,57 @@ export function installUsageTelemetrySeedRoutes(
       () => ({
         items: [],
       }),
+    )
+    .on("GET", "/v0/tenants/{tenantId}/local-health/summary", () => ({
+      actionable_count: 0,
+      computers: [],
+      highest_severity: "none",
+      regressed_count: 0,
+    }))
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health",
+      ({ params }) => ({
+        active_verification: null,
+        computer_id: params.computerId!,
+        current_metrics: {
+          cold_load_rate_pct: 0,
+          error_rate_pct: 0,
+          omlx_stall_count: 0,
+          oom_stepdown_count: 0,
+          standby_reject_count: 0,
+          thermal_throttle_count: 0,
+          user_cancel_rate_pct: 0,
+          valid_turns: 0,
+        },
+        daemon_config_gen: 0,
+        engine_kind: "none",
+        health_score: 100,
+        latest_report: null,
+        online: true,
+        policy: {
+          auto_rollback_enabled: true,
+          max_auto_risk_level: "low",
+          min_sample_turns: 20,
+          mode: "recommend_only",
+          periodic_interval_hours: 168,
+          updated_at_ms: 0,
+          verification_hours: 48,
+        },
+        recent_reports: [],
+        sampling_progress: {
+          active_hours: 0,
+          min_active_hours: 24,
+          min_sample_turns: 20,
+          ready: false,
+          valid_turns: 0,
+          window_days: 7,
+        },
+        snapshots: [],
+        status: "hidden_cloud_only",
+        supported: false,
+        viewer_is_owner: true,
+        writable: false,
+      }),
     );
 }

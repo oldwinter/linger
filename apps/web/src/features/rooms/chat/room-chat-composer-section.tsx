@@ -74,6 +74,11 @@ const MeetingRoutine = lazy(async () => ({
 const ModelSetup = lazy(async () => ({
   default: (await import("../interface-mode/model-setup")).ModelSetup,
 }));
+const SimpleModeCheckupNotice = lazy(() =>
+  import("@/features/local-models/health-checkup/checkup-global-surfaces").then(
+    (mod) => ({ default: mod.SimpleModeCheckupNotice }),
+  ),
+);
 const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
 }));
@@ -863,42 +868,52 @@ export function RoomChatComposerSection({
           tenantId={tenantId}
         />
       ) : null}
-      {mode?.simple && (
-        <>
-          <mode.Invitation
-            busy={
-              agentWorking ||
-              Boolean(
-                liveDraftBody ||
-                pendingHighRiskSend ||
-                airlockOverview?.pending_decisions.length ||
-                delivery.outboxError ||
-                backgroundTasks.length ||
-                dockVisible,
-              )
-            }
-          />
-          {initialChat && (
-            <div className="mb-6 flex flex-col items-center gap-4">
-              <BrandMark decorative className="size-11 rounded-xl shadow-sm" />
-              <h2 className="text-center text-2xl font-medium tracking-tight">
-                {t(m.start)}
-              </h2>
-            </div>
-          )}
-          {issue &&
-            needsModel &&
-            directAgentRegistration?.created_by?.id === currentActorId && (
+      {mode?.simple &&
+        (() => {
+          const simpleBusy =
+            agentWorking ||
+            Boolean(
+              liveDraftBody ||
+              pendingHighRiskSend ||
+              airlockOverview?.pending_decisions.length ||
+              delivery.outboxError ||
+              backgroundTasks.length ||
+              dockVisible,
+            );
+          return (
+            <>
+              <mode.Invitation busy={simpleBusy} />
               <Suspense fallback={null}>
-                <ModelSetup
-                  computerId={issue.computer_id}
-                  computer={issue.display_name}
+                <SimpleModeCheckupNotice
+                  busy={simpleBusy}
                   tenantId={tenantId}
                 />
               </Suspense>
-            )}
-        </>
-      )}
+              {initialChat && (
+                <div className="mb-6 flex flex-col items-center gap-4">
+                  <BrandMark
+                    decorative
+                    className="size-11 rounded-xl shadow-sm"
+                  />
+                  <h2 className="text-center text-2xl font-medium tracking-tight">
+                    {t(m.start)}
+                  </h2>
+                </div>
+              )}
+              {issue &&
+                needsModel &&
+                directAgentRegistration?.created_by?.id === currentActorId && (
+                  <Suspense fallback={null}>
+                    <ModelSetup
+                      computerId={issue.computer_id}
+                      computer={issue.display_name}
+                      tenantId={tenantId}
+                    />
+                  </Suspense>
+                )}
+            </>
+          );
+        })()}
       {directAgentPeer && hasSent && (
         <div hidden={agentWorking}>
           <Suspense fallback={null}>

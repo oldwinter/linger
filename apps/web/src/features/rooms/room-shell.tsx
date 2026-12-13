@@ -773,6 +773,17 @@ function RoomShellContent({
           );
           return;
         }
+        if (
+          path === "/settings/models/checkup" ||
+          path.startsWith("/settings/models/checkup?")
+        ) {
+          const query = new URLSearchParams(path.split("?")[1] ?? "");
+          query.set("checkup", "open");
+          void navigate(
+            `/t/${encodeURIComponent(tenantId)}/settings/models?${query.toString()}`,
+          );
+          return;
+        }
         if (path === "/library/pinned-cards") {
           void navigate(
             `/t/${encodeURIComponent(tenantId)}/library/pinned-cards`,

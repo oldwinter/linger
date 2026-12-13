@@ -117,6 +117,13 @@ const LazyHerdrCoreComputerDialog = lazy(() =>
     default: module.HerdrCoreComputerDialog,
   })),
 );
+const LazyLiveCenterCheckupStrip = lazy(() =>
+  import("@/features/local-models/health-checkup/checkup-global-surfaces").then(
+    (module) => ({
+      default: module.LiveCenterCheckupStrip,
+    }),
+  ),
+);
 
 const LazyWorkItemCreateDialog = lazy(() =>
   import("@/features/work-items/work-item-create-dialog").then((module) => ({
@@ -1232,6 +1239,12 @@ export function LiveCenterPanel({
                 onNavigate={handleExplicitJump}
                 tenantId={tenantId}
               />
+              <Suspense fallback={null}>
+                <LazyLiveCenterCheckupStrip
+                  onNavigate={handleExplicitJump}
+                  tenantId={tenantId}
+                />
+              </Suspense>
             </div>
           ) : view === "needs-you" ? (
             <div className="flex flex-col gap-3.5">
@@ -1313,6 +1326,12 @@ export function LiveCenterPanel({
                 onNavigate={handleExplicitJump}
                 tenantId={tenantId}
               />
+              <Suspense fallback={null}>
+                <LazyLiveCenterCheckupStrip
+                  onNavigate={handleExplicitJump}
+                  tenantId={tenantId}
+                />
+              </Suspense>
             </div>
           ) : (
             <div className="flex flex-col gap-4">

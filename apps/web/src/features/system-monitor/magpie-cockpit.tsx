@@ -4,7 +4,7 @@ import {
   m as motionElem,
   useReducedMotion,
 } from "motion/react";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 
 import { StatusPill } from "@/components/ui/status-pill";
 import type { HerdrCoreClient } from "@/features/herdr-core/api";
@@ -35,6 +35,12 @@ import type {
   SystemTelemetryHistorySample,
   SystemTelemetrySnapshot,
 } from "./system-monitor-queries";
+
+const LazyCockpitCheckupJumpChip = lazy(() =>
+  import("@/features/local-models/health-checkup/checkup-global-surfaces").then(
+    (mod) => ({ default: mod.CockpitCheckupJumpChip }),
+  ),
+);
 
 function bottleneckTone(
   severity: SystemTelemetryBottleneck["severity"],
@@ -342,6 +348,18 @@ export function MagpieCockpit({
                     <span className="font-mono text-muted-foreground">
                       {powerThermalReadout}
                     </span>
+                  ) : null}
+                  {tenantId &&
+                  computerId &&
+                  inference.bottleneck.kind !== "idle" &&
+                  inference.bottleneck.severity !== "healthy" ? (
+                    <Suspense fallback={null}>
+                      <LazyCockpitCheckupJumpChip
+                        computerId={computerId}
+                        severity={inference.bottleneck.severity}
+                        tenantId={tenantId}
+                      />
+                    </Suspense>
                   ) : null}
                 </div>
                 <div className="mt-1.5">
