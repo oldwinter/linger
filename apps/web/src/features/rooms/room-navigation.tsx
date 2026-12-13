@@ -435,6 +435,8 @@ export function RoomNavigation({
     effectivePathname.startsWith(`${tenantPrefix}/dashboard/`) ||
     effectivePathname.startsWith(`${tenantPrefix}/work-items`);
   const routinesVisible =
+    effectivePathname === `${tenantPrefix}/automations` ||
+    effectivePathname.startsWith(`${tenantPrefix}/automations/`) ||
     effectivePathname === `${tenantPrefix}/routines` ||
     effectivePathname.startsWith(`${tenantPrefix}/routines/`);
   const briefingVisible =
@@ -721,7 +723,7 @@ export function RoomNavigation({
         case "dashboard":
           return dashboardPath(tenant.id);
         case "routines":
-          return `/t/${tenant.id}/routines`;
+          return `/t/${tenant.id}/automations`;
         case "briefing":
           return `/t/${tenant.id}/briefing`;
         case "studio":

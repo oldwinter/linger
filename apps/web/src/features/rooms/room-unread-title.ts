@@ -77,7 +77,9 @@ export function resolveShellPageTitle({
   if (section === "ideas") return t(navigationMessages.ideas);
   if (section === "goals") return t(navigationMessages.goals);
   if (section === "dashboard") return t(navigationMessages.dashboard);
-  if (section === "routines") return t(navigationMessages.routines);
+  if (section === "automations" || section === "routines") {
+    return t(navigationMessages.routines);
+  }
   if (section === "work-items") return t(roomSurfaceMessages.routeWorkItem);
   if (section === "apps") return t(navigationMessages.connectors);
   if (section === "settings") return t(roomSurfaceMessages.routeSettings);

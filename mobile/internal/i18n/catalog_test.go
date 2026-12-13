@@ -527,19 +527,24 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 		{"non-standard Open Pairing label", regexp.MustCompile("\u6253\u5f00\u914d\u5bf9")},
 		{"raw TLS pinning badge", regexp.MustCompile("TLS\\s*\u5df2\u56fa\u5b9a")},
 		{"non-standard Computer Use label", regexp.MustCompile("\u684c\u9762\u64cd\u4f5c")},
+		{"legacy Routine label in zh-Hans", regexp.MustCompile(`(?i)\bRoutines?\b`)},
+		{"non-standard Routine translation (li-cheng)", regexp.MustCompile("\u4f8b\u7a0b")},
+		{"non-standard Routine translation (ding-shi-ren-wu)", regexp.MustCompile("\u5b9a\u65f6\u4efb\u52a1")},
 		// Mobile zh-Hans consistently localizes Agent and Room to avoid mixed English/Chinese drift.
 		{"mixed English Agent in zh-Hans", regexp.MustCompile(`\bAgents?\b`)},
 		{"mixed English Room in zh-Hans", regexp.MustCompile(`\bRooms?\b`)},
 	}
 
+	placeholderRe := regexp.MustCompile(`\{[a-zA-Z0-9_]+\}`)
 	bareNoteRe := regexp.MustCompile("\u7b14\u8bb0")
 	zhMap := loadRawCatalog(t, LocaleZhHans)
 	for k, v := range zhMap {
 		if k == "@@locale" {
 			continue
 		}
+		stripped := placeholderRe.ReplaceAllString(v, "")
 		for _, pat := range disallowed {
-			if pat.re.MatchString(v) {
+			if pat.re.MatchString(stripped) {
 				t.Errorf("zh-Hans.json key %q violates glossary rule %q: %q", k, pat.rule, v)
 			}
 		}
@@ -564,6 +569,8 @@ func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
 		{"work.issues.executing_agent", "\u6267\u884c\u667a\u80fd\u4f53"},
 		{"switcher.revoke_btn", "\u64a4\u9500"},
 		{"status.revoked", "\u5df2\u64a4\u9500"},
+		{"work.tab.routines", "\u81ea\u52a8\u5316"},
+		{"work.routines.create_btn", "\u521b\u5efa\u81ea\u52a8\u5316"},
 	}
 	for _, a := range anchors {
 		got := zhMap[a.key]

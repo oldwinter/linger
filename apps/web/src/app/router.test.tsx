@@ -5,6 +5,7 @@ import {
   matchRoutes,
   RouterContextProvider,
   RouterProvider,
+  useLocation,
   type LoaderFunction,
   type RouteObject,
 } from "react-router";
@@ -113,6 +114,8 @@ describe("Web app route contract", () => {
         "profile",
         "dashboard",
         "dashboard/:workItemId",
+        "automations",
+        "routines",
         "briefing",
         "studio",
         "documents/:documentId",
@@ -756,6 +759,52 @@ describe("Web app route contract", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     expect(await screen.findByText("Previous view")).toBeVisible();
+  });
+
+  it("redirects legacy /t/:tenantId/routines to /t/:tenantId/automations while preserving query and hash", async () => {
+    const routes = createAppRoutes(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      createTestTeamHubRuntime(),
+    );
+    const tenantRoute = routes.find((route) => route.path === "/t/:tenantId");
+    const legacyRoutinesRoute = tenantRoute?.children?.find(
+      (route) => route.path === "routines",
+    );
+    expect(legacyRoutinesRoute?.element).toBeDefined();
+
+    function DestinationProbe() {
+      const location = useLocation();
+      return (
+        <output data-testid="automations-destination">
+          {`${location.pathname}${location.search}${location.hash}`}
+        </output>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: legacyRoutinesRoute!.element,
+          path: "/t/:tenantId/routines",
+        },
+        {
+          element: <DestinationProbe />,
+          path: "/t/:tenantId/automations",
+        },
+      ],
+      {
+        initialEntries: [
+          "/t/tenant-northstar/routines?status=paused&room=room-1#row-42",
+        ],
+      },
+    );
+    render(<RouterProvider router={router} />);
+
+    expect(
+      await screen.findByTestId("automations-destination"),
+    ).toHaveTextContent(
+      "/t/tenant-northstar/automations?status=paused&room=room-1#row-42",
+    );
   });
 });
 

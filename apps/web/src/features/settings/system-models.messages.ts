@@ -49,9 +49,9 @@ export const systemModelsMessages = defineMessages("systemModels", {
   workloadTriageTitle: "Event triage",
   workloadTriageDescription:
     "Pre-filters incoming external events and conversation windows before waking Another Me.",
-  workloadRoutineDefaultTitle: "Routine default",
+  workloadRoutineDefaultTitle: "Automation default",
   workloadRoutineDefaultDescription:
-    "Default lower-cost model target for background Routines unless a Routine specifies an override.",
+    "Default lower-cost model target for background Automations unless an Automation specifies an override.",
 
   // Status badges and effective target labels.
   badgeCustom: "Custom route",

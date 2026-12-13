@@ -47,6 +47,7 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
     "/dashboard",
     "/jump",
     "/apps",
+    "/automations",
     "/routines",
     "/briefing",
     "/studio",

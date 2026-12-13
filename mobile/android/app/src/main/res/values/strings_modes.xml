@@ -13,12 +13,12 @@
     <string name="mode_default">Set as default</string>
     <string name="mode_stay">Stay in Simple</string>
     <string name="mode_explore">Explore the full workspace</string>
-    <string name="mode_why_routine">Keep routines and tasks one tap away with the Work tab.</string>
+    <string name="mode_why_routine">Keep automations and tasks one tap away with the Work tab.</string>
     <string name="mode_why_terminal">Reach terminals and running tasks from the Live tab.</string>
     <string name="mode_why_jury">Use the Live tab to find agents and track their work.</string>
     <string name="mode_chats">Chats</string>
     <string name="mode_live">Runs and approvals</string>
-    <string name="mode_work">Tasks and routines</string>
+    <string name="mode_work">Tasks and automations</string>
     <string name="mode_pending">%1$d pending</string>
     <string name="mode_target_unknown">Computer unknown</string>
     <string name="mode_route_unknown">Route unknown</string>

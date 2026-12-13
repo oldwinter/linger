@@ -1,15 +1,15 @@
 import { defineMessages } from "@/i18n/messages";
 
 /**
- * The Routines panel of a Room and of an Agent, and the dialog that creates
- * or edits one. "Routine" is a product name and stays as it is.
+ * The Automations panel of a Room and of an Agent, and the dialog that creates
+ * or edits one.
  */
 export const routinesMessages = defineMessages("routines", {
-  routines: "Routines",
-  loading: "Loading routines",
-  loadFailed: "Routines could not be loaded.",
-  noRoutines: "No routines",
-  emptyTitle: "No routines in this room yet.",
+  routines: "Automations",
+  loading: "Loading automations",
+  loadFailed: "Automations could not be loaded.",
+  noRoutines: "No automations",
+  emptyTitle: "No automations in this room yet.",
   emptyBody:
     "Run something once at a set time, or daily, weekly, or every few hours.",
   watching: "Watching",
@@ -19,16 +19,16 @@ export const routinesMessages = defineMessages("routines", {
   recurring: "Recurring",
   paused: "Paused",
   done: "Done",
-  doneRoutines: "Done routines",
+  doneRoutines: "Done automations",
   badgeCron: "Cron",
   badgeEventWait: "Event wait",
-  newRoutine: "New routine",
-  editRoutine: "Edit routine",
-  deleteRoutine: "Delete routine",
-  confirmRoutineDeletion: "Confirm routine deletion",
-  confirmDeleteRoutine: "Confirm delete routine",
-  pauseRoutine: "Pause routine",
-  enableRoutine: "Enable routine",
+  newRoutine: "New automation",
+  editRoutine: "Edit automation",
+  deleteRoutine: "Delete automation",
+  confirmRoutineDeletion: "Confirm automation deletion",
+  confirmDeleteRoutine: "Confirm delete automation",
+  pauseRoutine: "Pause automation",
+  enableRoutine: "Enable automation",
   watchingApp: "Watching {app}",
   notWatchingApp: "Not watching {app}",
   // What a row says under the Routine's name: its schedule, then who it wakes.
@@ -116,18 +116,18 @@ export const routinesMessages = defineMessages("routines", {
   currentAgent: "Current Agent",
   runNow: "Run now",
   create: "Create",
-  chooseWhen: "Choose when the Routine runs.",
+  chooseWhen: "Choose when the Automation runs.",
   chooseWeekday: "Choose at least one weekday.",
   pastTimeToday:
     "That time has already passed today. Choose a later time or another day.",
   pastDateTime: "That date and time has already passed. Choose a future time.",
-  chooseFutureTime: "Choose a future time for a one-time routine.",
-  instructionRequired: "Say what the Routine should do.",
+  chooseFutureTime: "Choose a future time for a one-time automation.",
+  instructionRequired: "Say what the Automation should do.",
   minuteIntervalAgentOnly:
-    "Minute-interval routines can only be edited by an Agent.",
-  saveFailed: "Could not save routine.",
-  deleteFailed: "Could not delete routine.",
-  runFailed: "Could not run routine.",
+    "Minute-interval automations can only be edited by an Agent.",
+  saveFailed: "Could not save automation.",
+  deleteFailed: "Could not delete automation.",
+  runFailed: "Could not run automation.",
   deleteQuestion: "Delete?",
   confirmDelete: "Confirm delete",
   deleting: "Deleting…",
@@ -139,13 +139,13 @@ export const routinesMessages = defineMessages("routines", {
   couldNotHoldReminder: "Could not hold it.",
   saveChangesBeforeRunningNow: "Save changes before running now",
   saveChangesBeforeRunningNowHint: "Save changes before running now.",
-  updateFailed: "Could not update routine.",
+  updateFailed: "Could not update automation.",
   sameMinuteMergeNotice:
-    "{count} routines share the same schedule at {time}. Merge them or keep them separate.",
+    "{count} automations share the same schedule at {time}. Merge them or keep them separate.",
   roomArchivedNotice:
-    "This Room is archived. Routines are paused until you restore it.",
+    "This Room is archived. Automations are paused until you restore it.",
   mergeRoutines: "Merge",
   mergingRoutines: "Merging…",
-  mergeFailed: "Could not merge routines.",
+  mergeFailed: "Could not merge automations.",
   dismissMergeNotice: "Keep separate",
 });

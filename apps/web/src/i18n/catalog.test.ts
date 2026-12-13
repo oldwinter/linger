@@ -228,6 +228,15 @@ describe("message catalogs", () => {
       ["non-standard Open Pairing label", /\u6253\u5f00\u914d\u5bf9/u],
       ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
       ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
+      [
+        "legacy Routine label in Simplified Chinese copy",
+        /(?<!\{)\bRoutines?\b(?!\})/iu,
+      ],
+      ["non-standard Routine translation (li-cheng)", /\u4f8b\u7a0b/u],
+      [
+        "non-standard Routine translation (ding-shi-ren-wu)",
+        /\u5b9a\u65f6\u4efb\u52a1/u,
+      ],
     ];
 
     const offenders: string[] = [];
@@ -256,5 +265,46 @@ describe("message catalogs", () => {
     expect(zhCN.phones.companionGatewayToggle).toContain(
       "\u79fb\u52a8\u7aef\u4f34\u4fa3",
     );
+    expect(zhCN.navigation.routines).toBe("\u81ea\u52a8\u5316");
+    expect(zhCN.routinesHub.title).toBe("\u81ea\u52a8\u5316");
+    expect(zhCN.routinesHub.newRoutine).toBe("\u65b0\u5efa\u81ea\u52a8\u5316");
+    expect(zhCN.agentTaskSidebar.newRoutine).toBe(
+      "\u65b0\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(zhCN.interfaceMode.routines).toBe("\u81ea\u52a8\u5316");
+
+    // Ensure English Automation feature copy does not reintroduce "Routine(s)".
+    const englishAutomationNamespaces = new Set([
+      "routines",
+      "routinesHub",
+      "navigation",
+      "agentTaskSidebar",
+      "actionCenter",
+      "interfaceMode",
+      "agentInfo",
+      "agentPackage",
+      "coreModules",
+      "roomSettings",
+      "roomDeck",
+      "liveStudio",
+      "onboardingLx",
+      "systemModels",
+      "localAiTopology",
+      "usageTelemetry",
+      "vaultRecovery",
+      "webhooks",
+      "runtimeStatus",
+      "evolutionAtlas",
+    ]);
+    const englishRoutineOffenders = [...source.entries()]
+      .filter(([id, text]) => {
+        const namespace = id.split(".")[0] ?? "";
+        return (
+          englishAutomationNamespaces.has(namespace) &&
+          forms(text).some((form) => /\bRoutines?\b/iu.test(form))
+        );
+      })
+      .map(([id]) => id);
+    expect(englishRoutineOffenders).toEqual([]);
   });
 });

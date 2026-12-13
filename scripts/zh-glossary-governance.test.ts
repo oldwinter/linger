@@ -115,6 +115,15 @@ const UNIVERSAL_ZH_DISALLOWED: readonly [string, RegExp][] = [
   ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
   ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
   ["non-standard Another Me translation", /\u53e6\u4e00\u4e2a\u6211/u],
+  [
+    "legacy Routine label in Simplified Chinese copy",
+    /(?<!\{)\bRoutines?\b(?!\})/iu,
+  ],
+  ["non-standard Routine translation (li-cheng)", /\u4f8b\u7a0b/u],
+  [
+    "non-standard Routine translation (ding-shi-ren-wu)",
+    /\u5b9a\u65f6\u4efb\u52a1/u,
+  ],
   ["ASCII ellipsis in Simplified Chinese copy", /(?<![/:\-[=])\.{3}/u],
 ];
 
@@ -174,6 +183,9 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     const requiredDocTokens = [
       "LingerX",
       "Another Me",
+      "Automation",
+      "\u81ea\u52a8\u5316",
+      "\u4f8b\u7a0b",
       "\u968f\u624b\u8bb0",
       "\u79fb\u52a8\u7aef\u4f34\u4fa3",
       "\u5f00\u542f\u914d\u5bf9",
@@ -201,6 +213,16 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(webZh.workItems?.executingAgent).toBe(
       "\u6267\u884c Agent\uff1a{name}",
     );
+    expect(webZh.navigation?.routines).toBe("\u81ea\u52a8\u5316");
+    expect(webZh.routinesHub?.title).toBe("\u81ea\u52a8\u5316");
+    expect(webZh.routinesHub?.newRoutine).toBe(
+      "\u65b0\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(webZh.agentTaskSidebar?.newRoutine).toBe(
+      "\u65b0\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(webZh.interfaceMode?.routines).toBe("\u81ea\u52a8\u5316");
+    expect(webZh.routines?.newRoutine).toBe("\u65b0\u5efa\u81ea\u52a8\u5316");
   });
 
   it("enforces universal and Web/Desktop domain rules across Desktop zh-CN.json", () => {
@@ -257,6 +279,12 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     );
     expect(mobileZh["switcher.revoke_btn"]).toBe("\u64a4\u9500");
     expect(mobileZh["status.revoked"]).toBe("\u5df2\u64a4\u9500");
+    expect(mobileEn["work.tab.routines"]).toBe("Automations");
+    expect(mobileEn["work.routines.create_btn"]).toBe("Create Automation");
+    expect(mobileZh["work.tab.routines"]).toBe("\u81ea\u52a8\u5316");
+    expect(mobileZh["work.routines.create_btn"]).toBe(
+      "\u521b\u5efa\u81ea\u52a8\u5316",
+    );
   });
 
   it("enforces universal and Mobile domain rules across Android Compose values/ and values-zh-rCN/ strings*.xml", () => {
@@ -299,6 +327,17 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     );
     expect(androidZh.byKey.decisions_cli_act_widgets_desktop_pin_deny).toBe(
       "\u6682\u4e0d\u7f6e\u9876",
+    );
+    expect(androidEn.byKey.work_tab_routines).toBe("Automations");
+    expect(androidEn.byKey.work_seg_routines).toBe("Automations");
+    expect(androidEn.byKey.work_routines_create_btn).toBe("New Automation");
+    expect(androidZh.byKey.work_tab_routines).toBe("\u81ea\u52a8\u5316");
+    expect(androidZh.byKey.work_seg_routines).toBe("\u81ea\u52a8\u5316");
+    expect(androidZh.byKey.work_routines_create_btn).toBe(
+      "\u65b0\u5efa\u81ea\u52a8\u5316",
+    );
+    expect(androidZh.byKey.mode_work).toBe(
+      "\u4efb\u52a1\u4e0e\u81ea\u52a8\u5316",
     );
   });
 

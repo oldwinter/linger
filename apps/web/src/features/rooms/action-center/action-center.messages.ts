@@ -166,7 +166,7 @@ export const actionCenterMessages = defineMessages("actionCenter", {
   networkPrivacyLocalQuiet: "No recent off-device requests",
   automationsSectionTitle: "Automations & Waits",
   automationsEmpty:
-    "Scheduled Routines and active waits across your Agents will appear here.",
+    "Scheduled Automations and active waits across your Agents will appear here.",
   upNextEmpty: "No proactive suggestions right now.",
   dueTrackingTitle: "Due follow-ups",
   openChatAction: "Open chat",
@@ -180,5 +180,5 @@ export const actionCenterMessages = defineMessages("actionCenter", {
     "Try clearing a filter or searching with another term.",
   emptyScheduleTitle: "No automations or suggestions yet",
   emptyScheduleDescription:
-    "Routines, waits, and Look Around suggestions across your Agents will show up here.",
+    "Automations, waits, and Look Around suggestions across your Agents will show up here.",
 });

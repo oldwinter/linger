@@ -89,7 +89,7 @@ describe("Conversation workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "Terminals" }));
     expect(close).toHaveBeenCalledOnce();
     expect(screen.getByText("terminals")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Routines" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Automations" })).toBeNull();
     expect(readDiscovery(account)).toMatchObject({
       mode: "simple",
       actions: {},
@@ -167,7 +167,7 @@ describe("Conversation workspace", () => {
     );
     for (const name of [
       "Attach file",
-      "Routines",
+      "Automations",
       "Tasks",
       "Terminals",
       "Create a group chat",

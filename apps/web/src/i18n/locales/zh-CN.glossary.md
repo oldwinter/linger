@@ -4,30 +4,31 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 
 ## Stay in English
 
-- Product & features: `LingerX`, `TeamHub`, `Agent`, `Room`, `Runtime`, `Skill`, `Routine`, `Another Me`, `Wiki`
+- Product & features: `LingerX`, `TeamHub`, `Agent`, `Room`, `Runtime`, `Skill`, `Another Me`, `Wiki`
 - Tools & apps: `CLI`, `PowerShell`, `npm`, `Node.js`, `Claude Code`, `Codex`, `Pi`, `Antigravity`, `Lark`, `lark-cli`
 - Technical & provider terms: `API`, `URL`, `BYOK`, `PDF`, `Markdown`, `PR`, `Base URL`, `tokens`, `Dense`, `MoE`, `Read All`, `Write All`, `Issue` (Linear)
 - `Local Computer` stays English only when naming the background program; use `本地电脑` for the machine itself.
 
 ## Key Disambiguations
 
-| English                                  | Chinese                           | Disambiguation                                 |
-| ---------------------------------------- | --------------------------------- | ---------------------------------------------- |
-| Computer / Local Computer (machine)      | 电脑 / 本地电脑                   | Hardware machine, not the background program   |
-| Mobile App / Relay / Pairing / Bean      | 手机端 / 中继 / 配对 / Bean       | Matches `GLOSSARY.md`; avoid 同步服务器 / 绑定 |
-| Memory (Computer vs Agent)               | 内存 vs 记忆                      | Never mix RAM with Agent memory                |
-| Topics (Meeting vs Wiki)                 | 议题 vs 主题                      | Meeting agenda topics vs Wiki topics           |
-| Create (menu vs confirm button)          | 新建 vs 创建                      | Menu entry opens flow; button commits          |
-| Allow/Deny vs Approve/Decline            | 允许/拒绝 vs 批准/拒绝            | Permission prompt vs approval card             |
-| Token vs API key                         | 令牌 vs API 密钥                  | Session/auth token vs provider key             |
-| Read aloud / engine / model / voice      | 朗读 / 朗读引擎 / 朗读模型 / 音色 | Avoid bare `TTS 引擎` / `TTS 模型`             |
-| Dictation / Cloud dictation (Soniox)     | 听写 / 云端听写（Soniox）         | Avoid bare `Soniox 云端`                       |
-| Thinking / Thinking effort / Reasoning   | 思考深度                          | Unified across Agent settings                  |
-| Thread / Messages / Chat / Direct chat   | 话题 / 消息 / 对话 / 私聊         | Distinct UI scopes                             |
-| Library / Connectors / Space / Workspace | 资料库 / 连接器 / 空间 / 工作区   | Distinct navigation concepts                   |
-| Wake / Watch / Pause / Enable (Routine)  | 唤醒 / 监听 / 暂停 / 启用         | Routine lifecycle verbs                        |
-| Research Analyst / Code Reviewer         | 研究分析员 / 代码审查员           | Starter Agent names                            |
-| New Agent                                | 新 Agent                          | Default name of a blank general Agent          |
+| English                                    | Chinese                           | Disambiguation                                                       |
+| ------------------------------------------ | --------------------------------- | -------------------------------------------------------------------- |
+| Computer / Local Computer (machine)        | 电脑 / 本地电脑                   | Hardware machine, not the background program                         |
+| Mobile App / Relay / Pairing / Bean        | 手机端 / 中继 / 配对 / Bean       | Matches `GLOSSARY.md`; avoid 同步服务器 / 绑定                       |
+| Memory (Computer vs Agent)                 | 内存 vs 记忆                      | Never mix RAM with Agent memory                                      |
+| Topics (Meeting vs Wiki)                   | 议题 vs 主题                      | Meeting agenda topics vs Wiki topics                                 |
+| Create (menu vs confirm button)            | 新建 vs 创建                      | Menu entry opens flow; button commits                                |
+| Allow/Deny vs Approve/Decline              | 允许/拒绝 vs 批准/拒绝            | Permission prompt vs approval card                                   |
+| Token vs API key                           | 令牌 vs API 密钥                  | Session/auth token vs provider key                                   |
+| Read aloud / engine / model / voice        | 朗读 / 朗读引擎 / 朗读模型 / 音色 | Avoid bare `TTS 引擎` / `TTS 模型`                                   |
+| Dictation / Cloud dictation (Soniox)       | 听写 / 云端听写（Soniox）         | Avoid bare `Soniox 云端`                                             |
+| Thinking / Thinking effort / Reasoning     | 思考深度                          | Unified across Agent settings                                        |
+| Thread / Messages / Chat / Direct chat     | 话题 / 消息 / 对话 / 私聊         | Distinct UI scopes                                                   |
+| Library / Connectors / Space / Workspace   | 资料库 / 连接器 / 空间 / 工作区   | Distinct navigation concepts                                         |
+| Automation / Automations                   | 自动化                            | Unified product term; never `Routine` / `例程` / `例行` / `定时任务` |
+| Wake / Watch / Pause / Enable (Automation) | 唤醒 / 监听 / 暂停 / 启用         | Automation lifecycle verbs                                           |
+| Research Analyst / Code Reviewer           | 研究分析员 / 代码审查员           | Starter Agent names                                                  |
+| New Agent                                  | 新 Agent                          | Default name of a blank general Agent                                |
 
 ## Style
 
@@ -39,7 +40,7 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 
 Enforced in CI by `scripts/zh-glossary-governance.test.ts` across Web, Desktop, and Mobile (`mobile/internal/i18n/locales/zh-Hans.json`):
 
-- **Universal canonical terms**: `LingerX` (never legacy `Linger` or `linger://pair`), `Another Me` (never `Anotherme`), `Pocket Notes` -> `随手记` (never `便笺` or bare `笔记`), `Mobile Companion` -> `移动端伴侣` (never `手机伴侣`), `Open Pairing` -> `开启配对` (never `打开配对`), `Revoke` -> `撤销` (never `吊销`), `Computer use` -> `电脑操作` (never `桌面操作`).
+- **Universal canonical terms**: `LingerX` (never legacy `Linger` or `linger://pair`), `Another Me` (never `Anotherme`), `Automation` -> `自动化` (never `Routine` / `Routines`, `例程`, `例行`, or bare `定时任务`), `Pocket Notes` -> `随手记` (never `便笺` or bare `笔记`), `Mobile Companion` -> `移动端伴侣` (never `手机伴侣`), `Open Pairing` -> `开启配对` (never `打开配对`), `Revoke` -> `撤销` (never `吊销`), `Computer use` -> `电脑操作` (never `桌面操作`).
 - **Upstream legal attribution exception (`upstreamAttribution.*`)**: Product UI copy always uses `LingerX`; only the dedicated `upstreamAttribution.*` namespace may explicitly name upstream `Linger` to comply with Modified Apache License 2.0 Section 1(b).
 - **Platform domain split (`Agent` / `Room`)**: Web/Desktop keep English and forbid `智能体` / `房间`; Mobile localizes them and forbids bare English `Agent` / `Room`.
 

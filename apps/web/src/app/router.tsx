@@ -3,9 +3,11 @@ import { Compass01Icon } from "@hugeicons/core-free-icons";
 import type { QueryClient } from "@tanstack/react-query";
 import { Suspense, useEffect } from "react";
 import {
+  Navigate,
   redirect,
   type RouteObject,
   type LoaderFunction,
+  useLocation,
   useNavigate,
   useParams,
   useRouteError,
@@ -477,6 +479,10 @@ export function createAppRoutes(
         {
           ErrorBoundary: PanelRouteErrorSurface,
           lazy: lazySecondaryRoute("routines"),
+          path: "automations",
+        },
+        {
+          element: <LegacyRoutinesRedirect />,
           path: "routines",
         },
         {
@@ -1149,6 +1155,22 @@ function redirectAuthenticationError(
     clearTeamHubQueries(queryClient);
     throw redirect(loginPath);
   }
+}
+
+function LegacyRoutinesRedirect() {
+  const { tenantId } = useParams();
+  const location = useLocation();
+  const resolvedTenantId = requireRoomRouteParam(tenantId, "Tenant");
+  return (
+    <Navigate
+      replace
+      to={{
+        pathname: `/t/${encodeURIComponent(resolvedTenantId)}/automations`,
+        search: location.search,
+        hash: location.hash,
+      }}
+    />
+  );
 }
 
 function NotFoundRoute({ inShell = false }: { inShell?: boolean }) {
