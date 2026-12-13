@@ -1,0 +1,424 @@
+# Linger Enterprise On-Premises Production Compose Stack
+#
+# Core services:
+#   - postgres        (PostgreSQL 17 + pgvector, internal network only)
+#   - teamhub-migrate (one-shot database schema migration job)
+#   - teamhub         (enterprise control plane, read-only .lingerx-license, air-gapped defaults)
+#   - node-services   (agent runtime gateway, memory, wiki, document runtime)
+#   - web             (static frontend & reverse proxy gateway)
+#
+# Optional profiles:
+#   --profile tls     Internal HTTPS termination via Caddy (self-signed or corporate PKI)
+#   --profile ollama  Local Ollama OpenAI-compatible inference node
+#   --profile vllm    Local NVIDIA GPU vLLM OpenAI-compatible inference node
+#   --profile voice   Internal LiveKit SFU for on-premises voice sessions
+#
+# Validation:
+#   docker compose -f deploy/enterprise/docker-compose.enterprise.yml config --quiet
+
+name: linger-enterprise
+
+x-airgap-env: &airgap-env
+  LINGER_AIRGAPPED_MODE: "${LINGER_AIRGAPPED_MODE:-true}"
+  LINGER_DISABLE_TELEMETRY: "${LINGER_DISABLE_TELEMETRY:-true}"
+  LINGER_DISABLE_AUTO_UPDATE: "${LINGER_DISABLE_AUTO_UPDATE:-true}"
+  TZ: "${TZ:-UTC}"
+
+x-security-hardening: &security-hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  postgres:
+    image: "${POSTGRES_IMAGE:-pgvector/pgvector:0.8.6-pg17-bookworm@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f}"
+    restart: unless-stopped
+    mem_limit: "${POSTGRES_MEM_LIMIT:-4g}"
+    cpus: "${POSTGRES_CPUS:-2.0}"
+    pids_limit: 512
+    env_file:
+      - path: ./.env.enterprise
+        required: false
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-linger}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-CHANGE_ME_SET_IN_ENV_ENTERPRISE}"
+      POSTGRES_DB: "${POSTGRES_DB:-linger_enterprise}"
+      TZ: "${TZ:-UTC}"
+    volumes:
+      - linger-postgres-data:/var/lib/postgresql/data
+      - linger-postgres-logs:/var/log/postgresql
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-1GB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-3GB}
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+      - -c
+      - jit=off
+      - -c
+      - log_lock_waits=on
+      - -c
+      - log_min_duration_statement=1000
+      - -c
+      - logging_collector=on
+      - -c
+      - log_directory=/var/log/postgresql
+      - -c
+      - log_filename=postgresql-%Y-%m-%d.log
+      - -c
+      - log_truncate_on_rotation=off
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-linger} -d ${POSTGRES_DB:-linger_enterprise}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+    networks:
+      - linger-internal
+
+  teamhub-migrate:
+    image: "${LINGER_IMAGE_REGISTRY:-lingerx}/teamhub:${LINGER_VERSION:-latest}"
+    build:
+      context: ../..
+      dockerfile: apps/teamhub/Dockerfile
+    restart: "no"
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
+    <<: *security-hardening
+    entrypoint: ["teamhub-migrate"]
+    env_file:
+      - path: ./.env.enterprise
+        required: false
+    environment:
+      <<: *airgap-env
+      TEAMHUB_DATABASE_URL: "postgres://${POSTGRES_USER:-linger}:${POSTGRES_PASSWORD:-CHANGE_ME_SET_IN_ENV_ENTERPRISE}@postgres:5432/${POSTGRES_DB:-linger_enterprise}?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - linger-internal
+
+  teamhub:
+    image: "${LINGER_IMAGE_REGISTRY:-lingerx}/teamhub:${LINGER_VERSION:-latest}"
+    build:
+      context: ../..
+      dockerfile: apps/teamhub/Dockerfile
+    restart: unless-stopped
+    mem_limit: "${TEAMHUB_MEM_LIMIT:-2g}"
+    cpus: "${TEAMHUB_CPUS:-2.0}"
+    pids_limit: 512
+    <<: *security-hardening
+    env_file:
+      - path: ./.env.enterprise
+        required: false
+    environment:
+      <<: *airgap-env
+      TEAMHUB_HTTP_ADDRESS: ":8080"
+      TEAMHUB_DATABASE_URL: "postgres://${POSTGRES_USER:-linger}:${POSTGRES_PASSWORD:-CHANGE_ME_SET_IN_ENV_ENTERPRISE}@postgres:5432/${POSTGRES_DB:-linger_enterprise}?sslmode=disable"
+      TEAMHUB_NODE_SERVICES_URL: "http://node-services:4319"
+      TEAMHUB_DOCUMENT_RUNTIME_URL: "http://node-services:4321"
+      TEAMHUB_ARTIFACT_STORAGE_ROOT: "/data/artifacts"
+      TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN: "${TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN:-${WEB_PUBLIC_ORIGIN:-https://linger.corp.local}}"
+      LINGER_SECRET_SEED: "${LINGER_SECRET_SEED:-CHANGE_ME_GENERATE_32_BYTE_RANDOM_SEED}"
+      LINGER_LICENSE_PATH: "/etc/lingerx/.lingerx-license"
+      SSO_ENABLED: "${SSO_ENABLED:-false}"
+      SSO_ISSUER_URL: "${SSO_ISSUER_URL:-}"
+      SSO_CLIENT_ID: "${SSO_CLIENT_ID:-}"
+      SSO_CLIENT_SECRET: "${SSO_CLIENT_SECRET:-}"
+      SSO_REDIRECT_URL: "${SSO_REDIRECT_URL:-}"
+      SSO_ALLOW_PRIVATE_LAN_ISSUER: "${SSO_ALLOW_PRIVATE_LAN_ISSUER:-true}"
+      SSO_STATIC_JWKS_JSON: "${SSO_STATIC_JWKS_JSON:-}"
+      INFERENCE_POOL_ENABLED: "${INFERENCE_POOL_ENABLED:-true}"
+      INFERENCE_POOL_HEALTH_INTERVAL: "${INFERENCE_POOL_HEALTH_INTERVAL:-15s}"
+      INFERENCE_POOL_QUEUE_TIMEOUT: "${INFERENCE_POOL_QUEUE_TIMEOUT:-30s}"
+      LIVEKIT_API_URL: "${LIVEKIT_API_URL:-http://livekit:7880}"
+    volumes:
+      - linger-teamhub-data:/data
+      - type: bind
+        source: "${LINGERX_LICENSE_FILE:-./secrets/.lingerx-license}"
+        target: /etc/lingerx/.lingerx-license
+        read_only: true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:8080/healthz",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      teamhub-migrate:
+        condition: service_completed_successfully
+    networks:
+      - linger-internal
+
+  node-services:
+    image: "${LINGER_IMAGE_REGISTRY:-lingerx}/node-services:${LINGER_VERSION:-latest}"
+    build:
+      context: ../..
+      dockerfile: apps/node-services/Dockerfile
+    restart: unless-stopped
+    mem_limit: "${NODE_SERVICES_MEM_LIMIT:-4g}"
+    cpus: "${NODE_SERVICES_CPUS:-2.0}"
+    pids_limit: 512
+    stop_grace_period: 100s
+    <<: *security-hardening
+    env_file:
+      - path: ./.env.enterprise
+        required: false
+    environment:
+      <<: *airgap-env
+      NODE_SERVICES_ROLES: ""
+      NODE_SERVICES_HTTP_ADDRESS: "0.0.0.0:4319"
+      DOCUMENT_RUNTIME_HTTP_ADDRESS: "0.0.0.0:4321"
+      AGENT_HOME: "/data/agent/mirror"
+      COMPUTER_RELEASE_DIR: "/app/computer-release"
+      LINGER_SECRET_SEED: "${LINGER_SECRET_SEED:-CHANGE_ME_GENERATE_32_BYTE_RANDOM_SEED}"
+      TEAMHUB_BASE_URL: "http://teamhub:8080"
+      TEAMHUB_CLI_BASE_URL: "${TEAMHUB_CLI_BASE_URL:-${WEB_PUBLIC_ORIGIN:-https://linger.corp.local}}"
+      TEAMHUB_DATABASE_URL: "postgres://${POSTGRES_USER:-linger}:${POSTGRES_PASSWORD:-CHANGE_ME_SET_IN_ENV_ENTERPRISE}@postgres:5432/${POSTGRES_DB:-linger_enterprise}?sslmode=disable"
+      WEB_PUBLIC_ORIGIN: "${WEB_PUBLIC_ORIGIN:-https://linger.corp.local}"
+      LIVEKIT_URL: "${LIVEKIT_URL:-ws://livekit:7880}"
+    volumes:
+      - linger-agent-data:/data/agent
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "Promise.all([4319, 4321].map((p) => fetch('http://127.0.0.1:' + p + '/healthz'))).then((r) => { if (r.some((x) => !x.ok)) process.exit(1); }).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      teamhub:
+        condition: service_healthy
+    networks:
+      - linger-internal
+
+  web:
+    image: "${LINGER_IMAGE_REGISTRY:-lingerx}/web:${LINGER_VERSION:-latest}"
+    build:
+      context: ../..
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    mem_limit: "${WEB_MEM_LIMIT:-512m}"
+    cpus: "${WEB_CPUS:-1.0}"
+    pids_limit: 256
+    <<: *security-hardening
+    env_file:
+      - path: ./.env.enterprise
+        required: false
+    environment:
+      <<: *airgap-env
+      TEAMHUB_BASE_URL: "http://teamhub:8080"
+      TEAMHUB_DOCUMENT_RUNTIME_URL: "http://node-services:4321"
+      TEAMHUB_NODE_SERVICES_URL: "http://node-services:4319"
+    ports:
+      - "${WEB_BIND_ADDRESS:-127.0.0.1}:${WEB_HTTP_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/healthz').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      teamhub:
+        condition: service_healthy
+      node-services:
+        condition: service_healthy
+    networks:
+      - linger-internal
+
+  caddy:
+    profiles: ["tls"]
+    image: "${CADDY_IMAGE:-caddy:2.9.1-alpine}"
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: ./.env.enterprise
+        required: false
+    environment:
+      LINGER_HOSTNAME: "${LINGER_HOSTNAME:-linger.corp.local}"
+      CADDY_TLS_DIRECTIVE: "${CADDY_TLS_DIRECTIVE:-internal}"
+      TZ: "${TZ:-UTC}"
+    ports:
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:${CADDY_HTTP_PORT:-80}:80"
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:${CADDY_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./caddy/Caddyfile.internal:/etc/caddy/Caddyfile:ro
+      - "${CADDY_CERTS_DIR:-./certs}:/etc/caddy/certs:ro"
+      - linger-caddy-data:/data
+      - linger-caddy-config:/config
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:2019/config/",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    depends_on:
+      web:
+        condition: service_healthy
+    networks:
+      - linger-internal
+
+  livekit:
+    profiles: ["voice"]
+    image: "${LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.6}"
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 256
+    <<: *security-hardening
+    command:
+      - --config-body
+      - |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: false
+        logging:
+          level: info
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-CHANGE_ME_LIVEKIT_KEY}: ${LIVEKIT_API_SECRET:-CHANGE_ME_LIVEKIT_SECRET_MIN_32_BYTES}"
+      NODE_IP: "${LIVEKIT_NODE_IP:-127.0.0.1}"
+    ports:
+      - "${LIVEKIT_RTC_BIND_ADDRESS:-127.0.0.1}:7881:7881"
+      - "${LIVEKIT_RTC_BIND_ADDRESS:-127.0.0.1}:7882:7882/udp"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:7880/"]
+      interval: 10s
+      timeout: 3s
+      retries: 15
+    networks:
+      - linger-internal
+
+  ollama:
+    profiles: ["ollama"]
+    image: "${OLLAMA_IMAGE:-ollama/ollama:0.6.5}"
+    restart: unless-stopped
+    mem_limit: "${OLLAMA_MEM_LIMIT:-32g}"
+    cpus: "${OLLAMA_CPUS:-8.0}"
+    pids_limit: 1024
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_NUM_PARALLEL: "${OLLAMA_NUM_PARALLEL:-4}"
+      OLLAMA_MAX_LOADED_MODELS: "${OLLAMA_MAX_LOADED_MODELS:-2}"
+      OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-30m}"
+      TZ: "${TZ:-UTC}"
+    ports:
+      - "${OLLAMA_BIND_ADDRESS:-127.0.0.1}:${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - linger-ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - linger-internal
+
+  vllm:
+    profiles: ["vllm"]
+    image: "${VLLM_IMAGE:-vllm/vllm-openai:v0.8.2}"
+    restart: unless-stopped
+    shm_size: "${VLLM_SHM_SIZE:-16gb}"
+    mem_limit: "${VLLM_MEM_LIMIT:-48g}"
+    cpus: "${VLLM_CPUS:-8.0}"
+    pids_limit: 2048
+    environment:
+      HF_HUB_OFFLINE: "${VLLM_HF_HUB_OFFLINE:-1}"
+      TRANSFORMERS_OFFLINE: "${VLLM_HF_HUB_OFFLINE:-1}"
+      VLLM_USAGE_STATS_SERVER: "none"
+      VLLM_DO_NOT_TRACK: "1"
+      TZ: "${TZ:-UTC}"
+    command:
+      - --model
+      - "${VLLM_MODEL:-/models/default}"
+      - --served-model-name
+      - "${VLLM_SERVED_MODEL_NAME:-enterprise-llm}"
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --max-model-len
+      - "${VLLM_MAX_MODEL_LEN:-32768}"
+      - --gpu-memory-utilization
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.90}"
+    ports:
+      - "${VLLM_BIND_ADDRESS:-127.0.0.1}:${VLLM_PORT:-8000}:8000"
+    volumes:
+      - "${VLLM_MODELS_DIR:-./models}:/models:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'python3 -c "import urllib.request; urllib.request.urlopen(''http://127.0.0.1:8000/v1/models'', timeout=3)"',
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    networks:
+      - linger-internal
+
+networks:
+  linger-internal:
+    driver: bridge
+
+volumes:
+  linger-postgres-data:
+  linger-postgres-logs:
+  linger-teamhub-data:
+  linger-agent-data:
+  linger-caddy-data:
+  linger-caddy-config:
+  linger-ollama-models:
