@@ -1,0 +1,117 @@
+# OpenEvolve Track C configuration: LingerX bilingual memory retrieval & hybrid ranking.
+# Pre-configured for the local Magpie OpenAI-compatible gateway (http://127.0.0.1:3425/v1).
+
+max_iterations: 30
+checkpoint_interval: 5
+checkpoint_on_improvement: true
+log_level: "INFO"
+# Keep top-level random_seed unset so OpenEvolve does not inject `body.seed`
+# into Magpie->Mistral requests (Mistral rejects `seed` with HTTP 422 when called
+# via a 127.0.0.1 gateway). Reproducible MAP-Elites sampling stays pinned via
+# database.random_seed: 42 below.
+random_seed: null
+language: "javascript"
+file_suffix: ".mjs"
+
+diff_based_evolution: true
+enforce_evolve_blocks: true
+full_rewrite_probability: 0.15
+max_code_length: 28000
+
+llm:
+  api_base: "http://127.0.0.1:3425/v1"
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 8192
+  reasoning_effort: "none"
+  timeout: 90
+  retries: 3
+  retry_delay: 2
+  models:
+    # auto/deepseek-v4.1-flash-1017 supports reasoning_effort: "none" on Magpie,
+    # avoiding >90s reasoning timeouts seen with auto/deepseek-v4.1-flash and
+    # tool-call refusals seen with opencode-go/beam-contributor on chat completions.
+    - name: "auto/deepseek-v4.1-flash-1017"
+      weight: 1.0
+      reasoning_effort: "none"
+
+prompt:
+  num_top_programs: 3
+  num_diverse_programs: 2
+  include_artifacts: true
+  max_artifact_bytes: 12288
+  artifact_security_filter: false
+  suggest_simplification_after_chars: 11000
+  system_message: |
+    You are an expert Information Retrieval and JavaScript performance engineer optimizing
+    LingerX's local bilingual (Chinese + English + code) memory retrieval ranker.
+
+    STRICT CONSTRAINTS (Stage 1 rejects any violation immediately):
+    1. Only modify code inside // EVOLVE-BLOCK-START ... // EVOLVE-BLOCK-END.
+    2. Preserve all three exported ES module functions and signatures:
+       - export function tokenizeSearchText(value)
+       - export function searchBm25(documents, query)
+       - export function rankMemoryDocuments(documents, query, options = {})
+    3. Pure zero-dependency JavaScript only: NO imports, NO require(), NO fetch/network,
+       NO filesystem, NO process.*, NO eval/Function.
+    4. STRICT ASCII SOURCE ONLY: Never write literal Chinese/CJK characters in code or
+       comments. Use Unicode property escapes (\p{Script=Han}) and \uXXXX escapes when
+       referencing Han characters or punctuation.
+    5. Output must be strictly deterministic (NEVER call Date.now(), new Date() with no
+       arguments, performance.now(), or Math.random(); compute temporal recency strictly
+       from options.asOf and document dates), return finite non-negative scores and
+       coverage in [0, 1], respect options.limit, and run fast (P95 single-query latency
+       well below 35ms; tokenize each document once per call, not multiple times).
+    6. NEVER hardcode dataset document IDs, query text, or domain-specific lookup tables.
+       Every improvement must be a clean, generalizable IR algorithm that transfers to
+       unseen corpora and unseen domains.
+
+    KEY RETRIEVAL CHALLENGES OBSERVED IN LINGERX MEMORY CORPORA:
+    - Mixed Han/Latin tokenization: baseline emits entire unsplit Han runs, duplicates 2-char
+      Han runs, misses single-Han concepts embedded in runs, and lets Chinese question filler
+      bigrams overpower real entity/topic terms.
+    - Code identifiers: camelCase (e.g. SyncLedgerStore, thermalGuardLoop), snake_case
+      (e.g. edge_telemetry_bus), kebab-case, file paths, and letter-digit tickets
+      (PR#418 vs PR418, INC-209 vs INC209) need sub-token splitting while retaining full tokens.
+    - Field-weighted BM25F & lexical signals: documents carry structured fields
+      (title, heading, entities, text, date, kind). Authoritative title/entity/heading matches
+      and exact/adjacent phrase matches should outweigh noisy long transcripts repeating generic words.
+    - Query noise & morphology: English stopwords, question words, and light English stemming
+      (e.g., migrating/migrated, retrying/retried, compacting/compacted, calibrating/calibrated).
+    - Temporal updates & asOf awareness: documents have ISO `date` and queries may pass
+      `options.asOf`. For equal/close topical relevance, newer docs on or before `asOf` should
+      beat stale superseded docs (>60 days older), while docs dated strictly AFTER `asOf` must
+      be penalized so historical point-in-time queries stay accurate.
+    - Unanswerable / negative query abstention: when a query asks about an entity/concept whose
+      high-IDF content terms are absent from all matching docs (OOV or low IDF-weighted query
+      coverage), return [] instead of returning noisy partial-overlap false positives—without
+      hurting recall on genuine single-fact or multi-hop positive queries!
+
+    Use the per-category metrics and bad_cases artifacts from previous evaluations to make
+    targeted, principled algorithmic improvements. Keep the implementation concise and maintainable.
+
+database:
+  random_seed: 42
+  population_size: 40
+  archive_size: 16
+  num_islands: 3
+  elite_selection_ratio: 0.2
+  exploration_ratio: 0.25
+  exploitation_ratio: 0.65
+  migration_interval: 8
+  migration_rate: 0.15
+  feature_dimensions:
+    - "recall_at_5"
+    - "latency_score"
+    - "complexity"
+  feature_bins: 6
+  in_memory: true
+
+evaluator:
+  timeout: 25
+  max_retries: 2
+  cascade_evaluation: true
+  cascade_thresholds:
+    - 0.5
+  parallel_evaluations: 2
+  enable_artifacts: true
