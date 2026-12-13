@@ -1,8 +1,7 @@
 import { applyAiTuneFilterWithFallback, isAiTuneFilterEmpty } from "./ai-tuner";
 import { syncWorldRadioDesktopState } from "./desktop-bridge";
 import { classifyWmoWeatherCode, estimateLocalTime } from "./geo-math";
-import type { WorldRadioState } from "./store";
-import type { WorldRadioStation } from "./types";
+import type { WorldRadioState, WorldRadioStation } from "./types";
 
 export function isHttpsPage(): boolean {
   return (

@@ -1,3 +1,5 @@
+import type { WorldRadioAudioEngineStatus } from "./world-radio-audio-engine";
+
 export type WorldRadioSourceMode = "world-radio" | "local-ambient";
 
 export type WorldRadioGlobeThemePreference =
@@ -199,3 +201,58 @@ export type WorldRadioRecallReason =
   | "break_timer_complete";
 
 export type WorldRadioPowerEvent = "suspend" | "lock" | "resume" | "unlock";
+
+export type WorldRadioErrorCode =
+  | "all_streams_failed"
+  | "air_gapped"
+  | "no_matching_stations"
+  | null;
+
+export interface WorldRadioState {
+  readonly accountId: string | undefined;
+  readonly labEnabled: boolean;
+  readonly publicDirectoryEnabled: boolean;
+  readonly catalogLoaded: boolean;
+  readonly catalogLoading: boolean;
+  readonly catalogAttribution: string;
+  readonly catalogCountryCount: number;
+  readonly stations: readonly WorldRadioStation[];
+  readonly currentStation: WorldRadioStation | null;
+  readonly sourceMode: WorldRadioSourceMode;
+  readonly playbackStatus: WorldRadioAudioEngineStatus;
+  readonly muted: boolean;
+  readonly volume: number;
+  readonly icyTitle: string | null;
+  readonly streamBitrateKbps: number | null;
+  readonly streamBytesDown: number;
+  readonly daemonBridgeAvailable: boolean;
+  readonly daemonHasLocalAsr: boolean;
+  readonly daemonHasLocalTts: boolean;
+  readonly airGapped: boolean;
+  readonly errorCode: WorldRadioErrorCode;
+  readonly hasActiveSession: boolean;
+  readonly popoverOpen: boolean;
+  readonly globeTheme: WorldRadioGlobeThemePreference;
+  readonly languageFilterMode: WorldRadioLanguageFilterMode;
+  readonly skipKnownLanguages: readonly string[];
+  readonly learnLanguages: readonly string[];
+  readonly countryLock: string | null;
+  readonly autoRoamMinutes: WorldRadioAutoRoamMinutes;
+  readonly weatherEnabled: boolean;
+  readonly weatherByStationId: Readonly<Record<string, WorldRadioWeatherInfo>>;
+  readonly duckFactor: number;
+  readonly favorites: readonly WorldRadioFavoriteStation[];
+  readonly customStations: readonly WorldRadioStation[];
+  readonly exploredCountries: readonly string[];
+  readonly totalMinutes: number;
+  readonly aiTunePrompt: string;
+  readonly aiTuneFilter: WorldRadioAiTuneFilter;
+  readonly aiTuneChips: readonly WorldRadioAiTuneChip[];
+  readonly aiTuneBusy: boolean;
+  readonly translationBusy: boolean;
+  readonly lastTranslation: WorldRadioTranslationResult | null;
+  readonly breakState: WorldRadioBreakState;
+  readonly whisperActive: boolean;
+  readonly lastWhisperText: string | null;
+  readonly lastDesktopCommand: WorldRadioDesktopCommand | null;
+}
