@@ -236,17 +236,18 @@ describe("RoomShell Live Center state preservation", () => {
       await screen.findByText("Mobile route");
       window.dispatchEvent(new CustomEvent("linger:open-action-center"));
 
-      await waitFor(() =>
+      await waitFor(() => {
         expect(router.state.location.pathname).toMatch(
           /^\/t\/tenant-northstar\/rooms/,
-        ),
-      );
-      const panel = await screen.findByTestId("live-center-panel");
-      expect(panel).toBeVisible();
-      const sidebar = panel.closest("aside");
-      expect(sidebar).not.toBeNull();
-      expect(sidebar!.className).toContain("visible");
-      expect(sidebar!.className).toContain("translate-x-0");
+        );
+        const sidebar = document.querySelector<HTMLElement>(
+          "aside.app-navigation",
+        );
+        expect(sidebar).not.toBeNull();
+        expect(within(sidebar!).getByTestId("live-center-panel")).toBeVisible();
+        expect(sidebar!.className).toContain("visible");
+        expect(sidebar!.className).toContain("translate-x-0");
+      });
     } finally {
       localStorage.removeItem(modeStorageKey);
     }
