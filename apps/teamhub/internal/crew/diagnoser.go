@@ -23,7 +23,41 @@ const (
 	maxDiagnosisValidationRetries = 1
 	// DirectReportBoundedContentScope is the server-enforced disclosure scope attached to every direct_report role.
 	DirectReportBoundedContentScope = "Only this scenario's deliverable (no extra memory or permissions)"
+
+	draftErrDuplicateOperationID = "duplicate_operation_id"
+	draftErrDuplicateTarget      = "duplicate_operation_target"
+	draftErrMissingParent        = "missing_parent"
+	draftErrSelfHandoff          = "self_handoff"
 )
+
+type draftValidationError struct {
+	code   string
+	detail string
+}
+
+func newDraftValidationError(code, format string, args ...any) error {
+	return &draftValidationError{
+		code:   code,
+		detail: fmt.Sprintf(format, args...),
+	}
+}
+
+func (e *draftValidationError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrInvalidModelOutput.Error(), e.detail)
+}
+
+func (e *draftValidationError) Unwrap() error {
+	return ErrInvalidModelOutput
+}
+
+func (e *draftValidationError) triggersMinimalRepair() bool {
+	switch e.code {
+	case draftErrDuplicateOperationID, draftErrDuplicateTarget, draftErrMissingParent, draftErrSelfHandoff:
+		return true
+	default:
+		return false
+	}
+}
 
 // DiagnosisInput provides structured private evidence and current crew state to Another Me.
 type DiagnosisInput struct {
@@ -135,15 +169,8 @@ func (d *ModelDiagnoser) Diagnose(ctx context.Context, input DiagnosisInput) (Di
 }
 
 func shouldUseMinimalRepairSchema(validationErr error) bool {
-	if validationErr == nil {
-		return false
-	}
-	msg := strings.ToLower(validationErr.Error())
-	return strings.Contains(msg, "duplicate ") ||
-		strings.Contains(msg, "non-existent group") ||
-		strings.Contains(msg, "non-existent scenario") ||
-		strings.Contains(msg, "self-handoff") ||
-		strings.Contains(msg, "must differ from")
+	var vErr *draftValidationError
+	return errors.As(validationErr, &vErr) && vErr.triggersMinimalRepair()
 }
 
 func buildDiagnosisRepairDirective(validationErr error, minimalSingleOp bool) string {
@@ -309,10 +336,12 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 		}
 	}
 	normalizeGroupMemberOperationOverlap(draft.Operations)
-	if err := validateDraftOperationDependencies(draft.Operations, input.Groups, input.Scenarios, allOwnerHelpers); err != nil {
+	orderedResolved, simGroups, simScenarios, err := validateDraftOperationDependencies(draft.Operations, input.Groups, input.Scenarios, allOwnerHelpers)
+	if err != nil {
 		return err
 	}
 	syncEntryOnlyScenarioSummaries(draft.Operations, existingScenarios, allOwnerHelpers)
+	draft.Headline, draft.Summary = buildEffectiveChangesSummary(orderedResolved, simGroups, simScenarios, allOwnerHelpers)
 	if draft.OutOfScopeFollowups == nil {
 		draft.OutOfScopeFollowups = []httpapi.CrewOutOfScopeFollowup{}
 	}
@@ -331,9 +360,9 @@ func validateDraftOperationDependencies(
 	currentGroups []httpapi.CrewGroup,
 	currentScenarios []httpapi.CrewScenario,
 	helpers map[string]HelperRecord,
-) error {
-	if err := validateUniqueOperationTargets(ops, ErrInvalidModelOutput); err != nil {
-		return err
+) ([]ResolvedOperation, []httpapi.CrewGroup, []httpapi.CrewScenario, error) {
+	if err := validateUniqueOperationTargets(ops, ErrInvalid); err != nil {
+		return nil, nil, nil, newDraftValidationError(draftErrDuplicateTarget, "%s", strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": "))
 	}
 	resolved := make([]ResolvedOperation, 0, len(ops))
 	proposedGroups := make(map[string]struct{})
@@ -348,7 +377,7 @@ func validateDraftOperationDependencies(
 	draftSug := httpapi.CrewSuggestion{Operations: ops}
 	if err := validateSelectedOperationDependencies(draftSug, resolved, currentGroups, currentScenarios); err != nil {
 		msg := strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": ")
-		return fmt.Errorf("%w: %s", ErrInvalidModelOutput, msg)
+		return nil, nil, nil, newDraftValidationError(draftErrMissingParent, "%s", msg)
 	}
 	existingGroups := make(map[string]struct{}, len(currentGroups))
 	for _, g := range currentGroups {
@@ -365,34 +394,25 @@ func validateDraftOperationDependencies(
 		_, exists := existingGroups[gk]
 		_, proposed := proposedGroups[gk]
 		if !exists && !proposed {
-			return fmt.Errorf("%w: operation %q links scenario to non-existent group %q without a matching upsert_group", ErrInvalidModelOutput, op.OperationId, gk)
+			return nil, nil, nil, newDraftValidationError(draftErrMissingParent, "operation %q links scenario to non-existent group %q without a matching upsert_group", op.OperationId, gk)
 		}
 	}
-	// Verify every direct_report recipient in the full simulated scenario is an eligible
-	// scenario participant (entry helper or named role) so confirmed proposals are executable.
+	// Run the exact same full-proposal resolution and final touched-scenario active check
+	// used by dry-run and apply (catching retained archived entry, roles, and handoff targets
+	// as well as direct_report participant eligibility) before persisting or superseding.
 	allIDs := make([]string, 0, len(ops))
 	for _, op := range ops {
 		allIDs = append(allIDs, op.OperationId)
 	}
 	orderedResolved, err := ResolveSelectedOperations(draftSug, allIDs, nil, helpers)
 	if err != nil {
-		return fmt.Errorf("%w: %s", ErrInvalidModelOutput, err.Error())
+		return nil, nil, nil, fmt.Errorf("%w: %s", ErrInvalidModelOutput, err.Error())
 	}
-	touchedScenarios := collectTouchedScenarioKeySet(orderedResolved)
-	if len(touchedScenarios) > 0 {
-		_, simScenarios := SimulateCrewState(currentGroups, currentScenarios, orderedResolved, helpers)
-		for _, sc := range simScenarios {
-			if _, touched := touchedScenarios[sc.ScenarioKey]; !touched {
-				continue
-			}
-			for _, role := range sc.Roles {
-				if err := validateScenarioRoleHandoff(sc, role, derefStr(role.HandoffToActorId), ErrInvalidModelOutput); err != nil {
-					return err
-				}
-			}
-		}
+	simGroups, simScenarios := SimulateCrewState(currentGroups, currentScenarios, orderedResolved, helpers)
+	if err := validateTouchedScenariosActive(orderedResolved, simScenarios, helpers); err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %s", ErrInvalidModelOutput, err.Error())
 	}
-	return nil
+	return orderedResolved, simGroups, simScenarios, nil
 }
 
 // syncEntryOnlyScenarioSummaries replaces free-form model prose on entry-only upsert_scenario
@@ -457,7 +477,7 @@ func validateProposedOperation(
 		return fmt.Errorf("%w: invalid operation_id", ErrInvalidModelOutput)
 	}
 	if _, dup := seenOps[op.OperationId]; dup {
-		return fmt.Errorf("%w: duplicate operation_id %q", ErrInvalidModelOutput, op.OperationId)
+		return newDraftValidationError(draftErrDuplicateOperationID, "duplicate operation_id %q", op.OperationId)
 	}
 	seenOps[op.OperationId] = struct{}{}
 	if !validOperationKind(op.Kind) || !validEffectiveTemplateKind(op.TemplateLens) {
@@ -605,6 +625,9 @@ func validateHandoffRecipient(op httpapi.CrewProposedOperation, baseErr error) e
 	recipientID := derefStr(op.Payload.HandoffToActorId)
 	senderID := derefStr(op.TargetActorId)
 	if recipientID != "" && senderID != "" && recipientID == senderID {
+		if errors.Is(baseErr, ErrInvalidModelOutput) {
+			return newDraftValidationError(draftErrSelfHandoff, "handoff_to_actor_id must differ from target_actor_id (self-handoff is not allowed)")
+		}
 		return fmt.Errorf("%w: handoff_to_actor_id must differ from target_actor_id (self-handoff is not allowed)", baseErr)
 	}
 	if op.Payload.HandoffMode != nil && *op.Payload.HandoffMode == httpapi.CrewHandoffDirectReport {

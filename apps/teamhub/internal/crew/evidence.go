@@ -393,10 +393,20 @@ func appendWorkItemEvidence(
 					pendingDeparted = append(pendingDeparted, departedHelper{actorID: act.actorID, occurredAt: act.occurredAt})
 				}
 			case "assignment_added":
-				// Remove-then-add takeover: consume the most recent distinct departure awaiting replacement.
+				// If a previously departed helper rejoins the work item, cancel its own open
+				// departure so a later collaborator joining does not fabricate a handoff from it.
+				filtered := pendingDeparted[:0]
+				for _, dep := range pendingDeparted {
+					if dep.actorID != act.actorID {
+						filtered = append(filtered, dep)
+					}
+				}
+				pendingDeparted = filtered
+				// Remove-then-add takeover: consume the most recent distinct still-absent departure.
 				matchedIdx := -1
 				for idx := len(pendingDeparted) - 1; idx >= 0; idx-- {
-					if pendingDeparted[idx].actorID != act.actorID {
+					candID := pendingDeparted[idx].actorID
+					if _, stillActive := active[candID]; candID != act.actorID && !stillActive {
 						matchedIdx = idx
 						break
 					}

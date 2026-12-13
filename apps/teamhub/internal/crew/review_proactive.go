@@ -241,18 +241,69 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnavailable, ReasonCode: &reason}, nil
 	}
 
-	if err := queries.RecordCrewProactiveCheck(ctx, store.RecordCrewProactiveCheckParams{
+	now = s.clockNow()
+	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items)
+	if err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	txQueries := store.New(tx)
+
+	// Re-lock owner state after the model call so late/raced proactive runs never persist,
+	// supersede newer proposals, record stale fingerprints, or emit false alerts.
+	liveOwner, err := lockOwnerState(ctx, txQueries, tenantID, ownerActorID)
+	if err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
+	if !liveOwner.ProactiveEnabled {
+		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckDisabled}, nil
+	}
+	if liveOwner.SnoozedUntil.Valid && now.Before(liveOwner.SnoozedUntil.Time) {
+		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckSnoozed}, nil
+	}
+	if liveOwner.StateVersion != ownerState.StateVersion {
+		reason := "CREW_SUGGESTION_STALE"
+		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnchanged, ReasonCode: &reason}, nil
+	}
+	liveSugs, err := txQueries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	})
+	if err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
+	for _, existing := range liveSugs {
+		if existing.Status == string(httpapi.CrewSuggestionStatusProposed) && now.Before(existing.ExpiresAt.Time) {
+			return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnchanged}, nil
+		}
+	}
+	if _, err := revalidateDraftOperationsInTx(ctx, txQueries, tenantID, ownerActorID, nil, draft); err != nil {
+		if errors.Is(err, ErrHelperArchived) || errors.Is(err, ErrHelperUnavailable) || errors.Is(err, ErrSuggestionStale) {
+			reason := availabilityErrorCode(err)
+			return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckUnavailable, ReasonCode: &reason}, nil
+		}
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
+
+	if err := txQueries.RecordCrewProactiveCheck(ctx, store.RecordCrewProactiveCheckParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID, EvidenceFingerprint: evidence.EvidenceFingerprint,
 	}); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
 
 	if draft.Verdict != httpapi.CrewVerdictPropose {
+		if err := tx.Commit(ctx); err != nil {
+			return internalapi.ProactiveCrewCheckResponse{}, err
+		}
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckNoChangeNeeded}, nil
 	}
 
 	// Deduplicate against snoozed or permanently dismissed suppressions for this matter.
-	sup, supErr := queries.GetCrewSuppression(ctx, store.GetCrewSuppressionParams{
+	sup, supErr := txQueries.GetCrewSuppression(ctx, store.GetCrewSuppressionParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID, MatterKey: draft.MatterKey,
 	})
 	if supErr != nil && !errors.Is(supErr, pgx.ErrNoRows) {
@@ -260,20 +311,22 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	}
 	if supErr == nil {
 		if sup.Scope == "permanent" {
+			if err := tx.Commit(ctx); err != nil {
+				return internalapi.ProactiveCrewCheckResponse{}, err
+			}
 			return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckSuppressed}, nil
 		}
 		if sup.Scope == "snooze" && sup.UntilAt.Valid && now.Before(sup.UntilAt.Time) {
+			if err := tx.Commit(ctx); err != nil {
+				return internalapi.ProactiveCrewCheckResponse{}, err
+			}
 			return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckSnoozed}, nil
 		}
 	}
 
 	sugID := idgen.New("csug")
-	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items)
-	if err != nil {
-		return internalapi.ProactiveCrewCheckResponse{}, err
-	}
 	expiresAt := now.Add(DefaultSuggestionTTLHours * time.Hour)
-	if _, err := s.persistSuggestionTx(ctx, store.InsertCrewSuggestionParams{
+	if _, err := insertAndSupersedeSuggestionInTx(ctx, txQueries, store.InsertCrewSuggestionParams{
 		ID:                  sugID,
 		TenantID:            tenantID,
 		OwnerActorID:        ownerActorID,
@@ -290,6 +343,9 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		PayloadJson:         payloadJSON,
 		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
 	}); err != nil {
+		return internalapi.ProactiveCrewCheckResponse{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
 	return internalapi.ProactiveCrewCheckResponse{
@@ -342,6 +398,12 @@ func availabilityErrorCode(err error) string {
 		return "CREW_COMPUTER_OFFLINE"
 	case errors.Is(err, ErrInvalidModelOutput):
 		return "CREW_DIAGNOSIS_INVALID_OUTPUT"
+	case errors.Is(err, ErrHelperArchived):
+		return "CREW_HELPER_ARCHIVED"
+	case errors.Is(err, ErrHelperUnavailable):
+		return "CREW_HELPER_UNAVAILABLE"
+	case errors.Is(err, ErrSuggestionStale):
+		return "CREW_SUGGESTION_STALE"
 	default:
 		return "CREW_RUNTIME_UNAVAILABLE"
 	}

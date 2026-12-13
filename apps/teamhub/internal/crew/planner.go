@@ -102,6 +102,40 @@ func ResolveSelectedOperations(
 	if err := validateUniqueOperationTargets(selectedOps, ErrInvalid); err != nil {
 		return nil, err
 	}
+	// Reject conflicting explicit entry_agent_actor_id overrides targeting the same scenario_key
+	// across selected operations (e.g., parent vs role or two roles), independent of emission or
+	// checkbox order. Identical explicit entries or a single override beating the model default stay valid.
+	type explicitEntryChoice struct {
+		opID    string
+		actorID string
+	}
+	explicitEntryByScenario := make(map[string]explicitEntryChoice)
+	for _, item := range resolved {
+		op := item.Operation
+		if !isScenarioOperationKind(op.Kind) {
+			continue
+		}
+		ov, hasOv := overrideByID[op.OperationId]
+		if !hasOv || ov.EntryAgentActorId == nil {
+			continue
+		}
+		sk := derefStr(op.Payload.ScenarioKey)
+		if sk == "" {
+			continue
+		}
+		chosen := strings.TrimSpace(*ov.EntryAgentActorId)
+		if prev, exists := explicitEntryByScenario[sk]; exists && prev.actorID != chosen {
+			opA, opB := prev.opID, op.OperationId
+			if opA > opB {
+				opA, opB = opB, opA
+			}
+			return nil, fmt.Errorf(
+				"%w: conflicting explicit entry_agent_actor_id overrides for scenario %q (operations %q and %q)",
+				ErrInvalid, sk, opA, opB,
+			)
+		}
+		explicitEntryByScenario[sk] = explicitEntryChoice{opID: op.OperationId, actorID: chosen}
+	}
 	// Scenario-level entry_agent_actor_id and group_key belong exclusively to upsert_scenario.
 	// Selecting only set_scenario_role must never implicitly change an existing scenario's
 	// entry helper or group from raw model payload; only an explicit user EntryAgentActorId
@@ -522,6 +556,158 @@ func validateScenarioRoleHandoff(sc httpapi.CrewScenario, role httpapi.CrewScena
 		)
 	}
 	return nil
+}
+
+// buildEffectiveChangesSummary derives a plain-language headline and summary strictly from
+// the actual effective operations and final simulated crew state so confirmation previews
+// and applied revision receipts never claim handoffs or roles that are not actually configured.
+func buildEffectiveChangesSummary(
+	resolved []ResolvedOperation,
+	simGroups []httpapi.CrewGroup,
+	simScenarios []httpapi.CrewScenario,
+	helpers map[string]HelperRecord,
+) (string, string) {
+	if len(resolved) == 0 {
+		return "No crew changes selected", "No crew changes will be applied; existing tasks and helpers stay unchanged."
+	}
+	groupByKey := make(map[string]httpapi.CrewGroup, len(simGroups))
+	for _, g := range simGroups {
+		groupByKey[g.GroupKey] = g
+	}
+	scByKey := make(map[string]httpapi.CrewScenario, len(simScenarios))
+	for _, sc := range simScenarios {
+		scByKey[sc.ScenarioKey] = sc
+	}
+	touchedScenarios := collectTouchedScenarioKeySet(resolved)
+	hasDirectReport := false
+	for _, sc := range simScenarios {
+		if _, touched := touchedScenarios[sc.ScenarioKey]; !touched {
+			continue
+		}
+		for _, r := range sc.Roles {
+			if r.HandoffMode == httpapi.CrewHandoffDirectReport {
+				hasDirectReport = true
+				break
+			}
+		}
+	}
+
+	clauses := make([]string, 0, len(resolved))
+	for _, item := range resolved {
+		op := item.Operation
+		p := op.Payload
+		switch op.Kind {
+		case httpapi.CrewOpUpsertGroup:
+			gk := derefStr(p.GroupKey)
+			name := derefStr(p.GroupName)
+			members := 0
+			if g, ok := groupByKey[gk]; ok {
+				name = g.Name
+				members = len(g.MemberActorIds)
+			}
+			if name == "" {
+				name = gk
+			}
+			clauses = append(clauses, fmt.Sprintf("organize group %q (%d helpers)", name, members))
+		case httpapi.CrewOpAssignGroupMember:
+			gk := derefStr(p.GroupKey)
+			gName := gk
+			if g, ok := groupByKey[gk]; ok && g.Name != "" {
+				gName = g.Name
+			}
+			clauses = append(clauses, fmt.Sprintf("add %s to %q", helperDisplayNameOrID(derefStr(op.TargetActorId), helpers), gName))
+		case httpapi.CrewOpRemoveGroupMember:
+			gk := derefStr(p.GroupKey)
+			gName := gk
+			if g, ok := groupByKey[gk]; ok && g.Name != "" {
+				gName = g.Name
+			}
+			clauses = append(clauses, fmt.Sprintf("remove %s from %q", helperDisplayNameOrID(derefStr(op.TargetActorId), helpers), gName))
+		case httpapi.CrewOpUpsertScenario:
+			sk := derefStr(p.ScenarioKey)
+			scName := derefStr(p.ScenarioName)
+			entryID := derefStr(p.EntryAgentActorId)
+			roleCount := 0
+			if sc, ok := scByKey[sk]; ok {
+				scName = sc.Name
+				entryID = sc.EntryAgentActorId
+				roleCount = len(sc.Roles)
+			}
+			if scName == "" {
+				scName = sk
+			}
+			entryName := helperDisplayNameOrID(entryID, helpers)
+			if roleCount == 0 {
+				clauses = append(clauses, fmt.Sprintf("set %s as entry for %q (entry helper only)", entryName, scName))
+			} else {
+				clauses = append(clauses, fmt.Sprintf("set %s as entry for %q", entryName, scName))
+			}
+		case httpapi.CrewOpSetScenarioRole:
+			sk := derefStr(p.ScenarioKey)
+			actorID := derefStr(op.TargetActorId)
+			actorName := helperDisplayNameOrID(actorID, helpers)
+			scName := sk
+			mode := httpapi.CrewHandoffAskUserFirst
+			recipientID := derefStr(p.HandoffToActorId)
+			if p.HandoffMode != nil {
+				mode = *p.HandoffMode
+			}
+			if sc, ok := scByKey[sk]; ok {
+				scName = sc.Name
+				for _, r := range sc.Roles {
+					if r.ActorId == actorID {
+						mode = r.HandoffMode
+						recipientID = derefStr(r.HandoffToActorId)
+						break
+					}
+				}
+			}
+			var clause string
+			switch mode {
+			case httpapi.CrewHandoffDirectReport:
+				clause = fmt.Sprintf("%s reports directly to %s in %q", actorName, helperDisplayNameOrID(recipientID, helpers), scName)
+			case httpapi.CrewHandoffOnDemand:
+				clause = fmt.Sprintf("%s assists on demand in %q", actorName, scName)
+			default:
+				if recipientID != "" {
+					clause = fmt.Sprintf("%s asks you before passing to %s in %q", actorName, helperDisplayNameOrID(recipientID, helpers), scName)
+				} else {
+					clause = fmt.Sprintf("%s asks you first in %q", actorName, scName)
+				}
+			}
+			if entryID := derefStr(p.EntryAgentActorId); entryID != "" {
+				clause += fmt.Sprintf(" (entry: %s)", helperDisplayNameOrID(entryID, helpers))
+			}
+			clauses = append(clauses, clause)
+		case httpapi.CrewOpRemoveScenarioRole:
+			sk := derefStr(p.ScenarioKey)
+			scName := sk
+			if sc, ok := scByKey[sk]; ok && sc.Name != "" {
+				scName = sc.Name
+			}
+			clauses = append(clauses, fmt.Sprintf("remove %s from %q", helperDisplayNameOrID(derefStr(op.TargetActorId), helpers), scName))
+		}
+	}
+	joined := strings.Join(clauses, "; ")
+	headline := joined
+	if len(headline) > 0 {
+		headline = strings.ToUpper(headline[:1]) + headline[1:]
+	}
+	headline = clipRunes(headline, 160)
+	var summary string
+	if hasDirectReport {
+		summary = clipRunes(fmt.Sprintf("Applies only the effective changes: %s. Direct reports pass only this scenario's deliverable; existing tasks stay unchanged.", joined), 600)
+	} else {
+		summary = clipRunes(fmt.Sprintf("Applies only the effective changes: %s. Existing tasks and all other helpers stay unchanged.", joined), 600)
+	}
+	return headline, summary
+}
+
+func helperDisplayNameOrID(actorID string, helpers map[string]HelperRecord) string {
+	if name := helperDisplayName(actorID, helpers); name != "" {
+		return name
+	}
+	return actorID
 }
 
 // validateTouchedScenariosActive ensures every scenario modified by the selected operations

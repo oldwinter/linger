@@ -264,6 +264,46 @@ func decodeSuggestionRow(
 	return model, nil
 }
 
+// markSuggestionStaleFromScenarios flags open proposals whose touched scenarios currently
+// retain an archived or unavailable entry helper, role helper, or handoff recipient even
+// when that archived helper is not explicitly named on the operation payload.
+func markSuggestionStaleFromScenarios(
+	sug *httpapi.CrewSuggestion,
+	currentGroups []httpapi.CrewGroup,
+	currentScenarios []httpapi.CrewScenario,
+	helpers map[string]HelperRecord,
+) {
+	if sug == nil || sug.Stale || sug.Verdict != httpapi.CrewVerdictPropose || len(sug.Operations) == 0 {
+		return
+	}
+	if sug.Status != httpapi.CrewSuggestionStatusProposed && sug.Status != httpapi.CrewSuggestionStatusSnoozed {
+		return
+	}
+	allIDs := make([]string, 0, len(sug.Operations))
+	for _, op := range sug.Operations {
+		allIDs = append(allIDs, op.OperationId)
+	}
+	resolved, err := ResolveSelectedOperations(*sug, allIDs, nil, helpers)
+	if err != nil {
+		setSuggestionStaleFromErr(sug, err)
+		return
+	}
+	_, simScenarios := SimulateCrewState(currentGroups, currentScenarios, resolved, helpers)
+	setSuggestionStaleFromErr(sug, validateTouchedScenariosActive(resolved, simScenarios, helpers))
+}
+
+func setSuggestionStaleFromErr(sug *httpapi.CrewSuggestion, err error) {
+	if errors.Is(err, ErrHelperArchived) {
+		sug.Stale = true
+		r := "helper_archived"
+		sug.StaleReason = &r
+	} else if errors.Is(err, ErrHelperUnavailable) {
+		sug.Stale = true
+		r := "helper_unavailable"
+		sug.StaleReason = &r
+	}
+}
+
 func projectPreferences(state store.CrewOwnerState) httpapi.CrewPreferences {
 	preferred := make([]httpapi.CrewTemplateKind, 0, len(state.PreferredTemplates))
 	for _, t := range state.PreferredTemplates {

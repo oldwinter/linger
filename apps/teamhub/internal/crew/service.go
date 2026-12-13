@@ -148,6 +148,7 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 		if decErr != nil {
 			continue
 		}
+		markSuggestionStaleFromScenarios(&sug, groups, scenarios, helperMap)
 		if activeSuggestion == nil && sug.Status == httpapi.CrewSuggestionStatusProposed {
 			cp := sug
 			activeSuggestion = &cp
@@ -278,6 +279,7 @@ func (s *Service) DiagnoseForOwner(
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
+	now = s.clockNow()
 	sugID := idgen.New("csug")
 	expiresAt := now.Add(DefaultSuggestionTTLHours * time.Hour)
 	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items)
@@ -285,7 +287,7 @@ func (s *Service) DiagnoseForOwner(
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
-	sugRow, err := s.persistSuggestionTx(ctx, store.InsertCrewSuggestionParams{
+	sugRow, liveAllHelpers, err := s.persistValidatedSuggestionTx(ctx, store.InsertCrewSuggestionParams{
 		ID:                  sugID,
 		TenantID:            tenantID,
 		OwnerActorID:        ownerActorID,
@@ -301,13 +303,12 @@ func (s *Service) DiagnoseForOwner(
 		ModelUsed:           draft.ModelUsed,
 		PayloadJson:         payloadJSON,
 		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	})
+	}, ownerState.StateVersion, focusAreas, draft)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
-	allHelpers := mergeHelperMaps(evidence.ActiveHelpers, evidence.ArchivedHelpers)
-	model, err := decodeSuggestionRow(sugRow, ownerState.StateVersion, allHelpers, now)
+	model, err := decodeSuggestionRow(sugRow, ownerState.StateVersion, liveAllHelpers, now)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
@@ -322,16 +323,62 @@ func (s *Service) DiagnoseForOwner(
 	return resp, nil
 }
 
-func (s *Service) persistSuggestionTx(
+// revalidateDraftOperationsInTx reloads the latest helpers and crew state inside an owner-locked
+// transaction and rejects drafts invalidated by mid-flight helper archival or state drift.
+func revalidateDraftOperationsInTx(
 	ctx context.Context,
+	txQueries *store.Queries,
+	tenantID, ownerActorID string,
+	focusAreas []httpapi.CrewLifeWheelArea,
+	draft DiagnosisDraft,
+) (map[string]HelperRecord, error) {
+	_, liveAllHelpers, err := loadOwnerHelpers(ctx, txQueries, tenantID, ownerActorID)
+	if err != nil {
+		return nil, err
+	}
+	if draft.Verdict != httpapi.CrewVerdictPropose || len(draft.Operations) == 0 {
+		return liveAllHelpers, nil
+	}
+	liveGroups, liveScenarios, err := loadCrewState(ctx, txQueries, tenantID, ownerActorID)
+	if err != nil {
+		return nil, err
+	}
+	sug := httpapi.CrewSuggestion{Operations: draft.Operations}
+	if len(focusAreas) > 0 {
+		areas := append([]httpapi.CrewLifeWheelArea{}, focusAreas...)
+		sug.FocusAreas = &areas
+	}
+	allIDs := make([]string, 0, len(draft.Operations))
+	for _, op := range draft.Operations {
+		allIDs = append(allIDs, op.OperationId)
+	}
+	resolved, err := ResolveSelectedOperations(sug, allIDs, nil, liveAllHelpers)
+	if err != nil {
+		if errors.Is(err, ErrHelperArchived) || errors.Is(err, ErrHelperUnavailable) {
+			return nil, err
+		}
+		return nil, wrapConflict(ErrSuggestionStale, err.Error())
+	}
+	if err := validateSelectedOperationDependencies(sug, resolved, liveGroups, liveScenarios); err != nil {
+		return nil, wrapConflict(ErrSuggestionStale, err.Error())
+	}
+	if len(focusAreas) > 0 {
+		if err := ensureOperationsRespectFocusAreas(resolved, focusAreas, liveGroups, liveScenarios); err != nil {
+			return nil, wrapConflict(ErrSuggestionStale, err.Error())
+		}
+	}
+	_, simScenarios := SimulateCrewState(liveGroups, liveScenarios, resolved, liveAllHelpers)
+	if err := validateTouchedScenariosActive(resolved, simScenarios, liveAllHelpers); err != nil {
+		return nil, err
+	}
+	return liveAllHelpers, nil
+}
+
+func insertAndSupersedeSuggestionInTx(
+	ctx context.Context,
+	txQueries *store.Queries,
 	params store.InsertCrewSuggestionParams,
 ) (store.CrewSuggestion, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return store.CrewSuggestion{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	txQueries := store.New(tx)
 	sugRow, err := txQueries.InsertCrewSuggestion(ctx, params)
 	if err != nil {
 		return store.CrewSuggestion{}, err
@@ -341,10 +388,44 @@ func (s *Service) persistSuggestionTx(
 	}); err != nil {
 		return store.CrewSuggestion{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return store.CrewSuggestion{}, err
-	}
 	return sugRow, nil
+}
+
+func (s *Service) persistValidatedSuggestionTx(
+	ctx context.Context,
+	params store.InsertCrewSuggestionParams,
+	baseStateVersion int64,
+	focusAreas []httpapi.CrewLifeWheelArea,
+	draft DiagnosisDraft,
+) (store.CrewSuggestion, map[string]HelperRecord, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	txQueries := store.New(tx)
+	liveOwner, err := lockOwnerState(ctx, txQueries, params.TenantID, params.OwnerActorID)
+	if err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
+	if liveOwner.StateVersion != baseStateVersion {
+		return store.CrewSuggestion{}, nil, wrapConflict(
+			ErrSuggestionStale,
+			fmt.Sprintf("crew state changed from version %d to %d during diagnosis; rerun diagnosis", baseStateVersion, liveOwner.StateVersion),
+		)
+	}
+	liveAllHelpers, err := revalidateDraftOperationsInTx(ctx, txQueries, params.TenantID, params.OwnerActorID, focusAreas, draft)
+	if err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
+	sugRow, err := insertAndSupersedeSuggestionInTx(ctx, txQueries, params)
+	if err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.CrewSuggestion{}, nil, err
+	}
+	return sugRow, liveAllHelpers, nil
 }
 
 // DryRunForOwner rehearses a sample request against current vs previewed selected operations

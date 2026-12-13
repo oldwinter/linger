@@ -393,7 +393,16 @@ func TestCrewReviewN1_ArchivedHelperCleanupAndUndoProtection(t *testing.T) {
 	decode(t, body, &setupApplied)
 	scenarioID := setupApplied.Scenarios[0].Id
 
-	// 2. Archive Beta via real archive endpoint.
+	// 2. Generate a rename suggestion BEFORE archiving Beta (valid while Beta is active).
+	diagMode = "rename_leaving_archived"
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{"focus_prompt": "Rename scenario before archive"}, "")
+	if status != http.StatusOK {
+		t.Fatalf("pre-archive rename diagnose status=%d body=%s", status, body)
+	}
+	var renameDiag httpapi.CrewDiagnoseResponse
+	decode(t, body, &renameDiag)
+
+	// 3. Archive Beta via real archive endpoint.
 	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/agents/"+beta.Actor.ID+"/archive", map[string]any{
 		"expected_configuration_revision": beta.ConfigurationRevision,
 	}, "n1-archive-beta")
@@ -401,14 +410,17 @@ func TestCrewReviewN1_ArchivedHelperCleanupAndUndoProtection(t *testing.T) {
 		t.Fatalf("archive Beta status=%d body=%s", status, body)
 	}
 
-	// 3. Renaming scenario while leaving archived Beta in roles MUST fail 409 CREW_HELPER_ARCHIVED in BOTH dry-run and apply!
-	diagMode = "rename_leaving_archived"
-	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{"focus_prompt": "Rename scenario"}, "")
-	if status != http.StatusOK {
-		t.Fatalf("rename diagnose status=%d body=%s", status, body)
+	// 3a. Pre-archive rename suggestion now marks stale (helper_archived) in overview and fails
+	// 409 CREW_HELPER_ARCHIVED in BOTH dry-run and apply!
+	stOv, _, ovBody := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/crew/overview", nil, "")
+	if stOv != http.StatusOK {
+		t.Fatalf("overview after archive status=%d body=%s", stOv, ovBody)
 	}
-	var renameDiag httpapi.CrewDiagnoseResponse
-	decode(t, body, &renameDiag)
+	var ovAfterArchive httpapi.CrewOverview
+	decode(t, ovBody, &ovAfterArchive)
+	if ovAfterArchive.ActiveSuggestion == nil || !ovAfterArchive.ActiveSuggestion.Stale || ovAfterArchive.ActiveSuggestion.StaleReason == nil || *ovAfterArchive.ActiveSuggestion.StaleReason != "helper_archived" {
+		t.Fatalf("pre-archive rename suggestion must be marked stale=helper_archived in overview, got %+v", ovAfterArchive.ActiveSuggestion)
+	}
 
 	stDryRename, _, dryRenameBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/dry-run", map[string]any{
 		"sample_request":         "Run renamed scenario",
@@ -424,6 +436,12 @@ func TestCrewReviewN1_ArchivedHelperCleanupAndUndoProtection(t *testing.T) {
 	}, "n1-apply-rename")
 	if stApplyRename != http.StatusConflict || !strings.Contains(string(applyRenameBody), "CREW_HELPER_ARCHIVED") {
 		t.Fatalf("apply leaving archived role on touched scenario must return 409 CREW_HELPER_ARCHIVED, got status=%d body=%s", stApplyRename, applyRenameBody)
+	}
+
+	// 3b. Fresh post-archive rename diagnosis retaining archived Beta fails closed (502) before persistence!
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/diagnose", map[string]any{"focus_prompt": "Rename scenario after archive"}, "")
+	if status != http.StatusBadGateway || !strings.Contains(string(body), "CREW_DIAGNOSIS_INVALID_OUTPUT") {
+		t.Fatalf("post-archive diagnose retaining archived role must fail closed 502 CREW_DIAGNOSIS_INVALID_OUTPUT, got status=%d body=%s", status, body)
 	}
 
 	// 4. Diagnose proposing remove_scenario_role(archived Beta) MUST succeed (NOT 502, NOT stale!), dry-run & apply succeed, and dispatch succeeds!

@@ -173,7 +173,7 @@ func (s *Service) ApplySuggestion(
 			return ApplyResult{}, err
 		}
 	}
-	_, simScenarios := SimulateCrewState(curGroups, curScenarios, resolved, helpers)
+	simGroups, simScenarios := SimulateCrewState(curGroups, curScenarios, resolved, helpers)
 	if err := validateTouchedScenariosActive(resolved, simScenarios, helpers); err != nil {
 		return ApplyResult{}, err
 	}
@@ -220,7 +220,12 @@ func (s *Service) ApplySuggestion(
 	if suggestion.WarmNote != nil {
 		warmNote = *suggestion.WarmNote
 	}
-	revSummaryText := clipRunes(fmt.Sprintf("%s (%d changes applied)", suggestion.Headline, len(appliedOpIDs)), 300)
+	effectiveHeadline, _ := buildEffectiveChangesSummary(resolved, simGroups, simScenarios, helpers)
+	changeWord := "changes"
+	if len(appliedOpIDs) == 1 {
+		changeWord = "change"
+	}
+	revSummaryText := clipRunes(fmt.Sprintf("%s (%d %s applied)", effectiveHeadline, len(appliedOpIDs), changeWord), 300)
 	revRow, err := queries.InsertCrewRevision(ctx, store.InsertCrewRevisionParams{
 		ID:                  revisionID,
 		TenantID:            tenantID,

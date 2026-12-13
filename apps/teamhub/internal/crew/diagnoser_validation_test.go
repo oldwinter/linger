@@ -710,3 +710,156 @@ func TestCrewReviewRereviewUnit_RoleOnlyEntryProtectionAndDirectReportParticipan
 		t.Fatalf("single op_1 override must preserve explicit entry %s, got %+v", calActor, simSingle)
 	}
 }
+
+func TestShouldUseMinimalRepairSchema_StructuredErrorCodes(t *testing.T) {
+	t.Parallel()
+
+	for _, code := range []string{
+		draftErrDuplicateOperationID,
+		draftErrDuplicateTarget,
+		draftErrMissingParent,
+		draftErrSelfHandoff,
+	} {
+		err := newDraftValidationError(code, "structured test error")
+		if !errors.Is(err, ErrInvalidModelOutput) {
+			t.Fatalf("code %s must unwrap to ErrInvalidModelOutput", code)
+		}
+		if !shouldUseMinimalRepairSchema(err) {
+			t.Fatalf("code %s must trigger minimal repair schema", code)
+		}
+	}
+	nonStructural := newDraftValidationError("", "unreferenced evidence")
+	if shouldUseMinimalRepairSchema(nonStructural) {
+		t.Fatal("empty code must not trigger minimal repair schema")
+	}
+	// Prose error without structured error code must NOT trigger minimal repair schema.
+	proseOnly := errors.New("duplicate operation_id in prose only")
+	if shouldUseMinimalRepairSchema(proseOnly) {
+		t.Fatal("prose matching must never trigger minimal repair schema")
+	}
+}
+
+func TestResolveSelectedOperations_ConflictingExplicitEntryOverrides(t *testing.T) {
+	t.Parallel()
+
+	helpers := map[string]HelperRecord{
+		"actor_a": {ActorID: "actor_a", DisplayName: "Alpha", Status: "active"},
+		"actor_b": {ActorID: "actor_b", DisplayName: "Beta", Status: "active"},
+		"actor_c": {ActorID: "actor_c", DisplayName: "Gamma", Status: "active"},
+	}
+	scKey := "release_flow"
+	scName := "Release Flow"
+	tpl := httpapi.CrewEffectiveTemplateExpertPanel
+	entryA := "actor_a"
+	entryB := "actor_b"
+	entryC := "actor_c"
+	roleRev := httpapi.CrewRoleReviewer
+	modeAsk := httpapi.CrewHandoffAskUserFirst
+	respText := "Review drafts"
+	actorA := "actor_a"
+	actorB := "actor_b"
+	sug := httpapi.CrewSuggestion{
+		Operations: []httpapi.CrewProposedOperation{
+			{
+				OperationId: "op_sc", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl,
+				Payload: httpapi.CrewOperationPayload{
+					ScenarioKey: &scKey, ScenarioName: &scName, TemplateKind: &tpl, EntryAgentActorId: &entryA,
+				},
+			},
+			{
+				OperationId: "op_role_1", Kind: httpapi.CrewOpSetScenarioRole, TemplateLens: tpl, TargetActorId: &actorA,
+				Payload: httpapi.CrewOperationPayload{
+					ScenarioKey: &scKey, RoleKind: &roleRev, Responsibility: &respText, HandoffMode: &modeAsk,
+				},
+			},
+			{
+				OperationId: "op_role_2", Kind: httpapi.CrewOpSetScenarioRole, TemplateLens: tpl, TargetActorId: &actorB,
+				Payload: httpapi.CrewOperationPayload{
+					ScenarioKey: &scKey, RoleKind: &roleRev, Responsibility: &respText, HandoffMode: &modeAsk,
+				},
+			},
+		},
+	}
+
+	// Conflicting parent vs role overrides rejected in both selection orders.
+	conflictParentRole := []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc", EntryAgentActorId: &entryB},
+		{OperationId: "op_role_1", EntryAgentActorId: &entryC},
+	}
+	for _, order := range [][]string{{"op_sc", "op_role_1"}, {"op_role_1", "op_sc"}} {
+		_, err := ResolveSelectedOperations(sug, order, conflictParentRole, helpers)
+		if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "conflicting explicit entry_agent_actor_id") {
+			t.Fatalf("expected conflict error for order %v, got %v", order, err)
+		}
+	}
+
+	// Conflicting role vs role overrides rejected in both selection orders.
+	conflictRoleRole := []httpapi.CrewOperationOverride{
+		{OperationId: "op_role_1", EntryAgentActorId: &entryC},
+		{OperationId: "op_role_2", EntryAgentActorId: &entryB},
+	}
+	for _, order := range [][]string{{"op_sc", "op_role_1", "op_role_2"}, {"op_role_2", "op_role_1", "op_sc"}} {
+		_, err := ResolveSelectedOperations(sug, order, conflictRoleRole, helpers)
+		if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "conflicting explicit entry_agent_actor_id") {
+			t.Fatalf("expected conflict error for role order %v, got %v", order, err)
+		}
+	}
+
+	// Identical explicit overrides accepted and yield Beta.
+	sameOverrides := []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc", EntryAgentActorId: &entryB},
+		{OperationId: "op_role_1", EntryAgentActorId: &entryB},
+	}
+	resSame, err := ResolveSelectedOperations(sug, []string{"op_role_1", "op_sc"}, sameOverrides, helpers)
+	if err != nil {
+		t.Fatalf("identical explicit overrides must succeed, got %v", err)
+	}
+	_, simSame := SimulateCrewState(nil, nil, resSame, helpers)
+	if len(simSame) != 1 || simSame[0].EntryAgentActorId != entryB {
+		t.Fatalf("expected entry %s for identical overrides, got %+v", entryB, simSame)
+	}
+
+	// Single explicit override on role beats model default on upsert_scenario.
+	singleRoleOv := []httpapi.CrewOperationOverride{{OperationId: "op_role_1", EntryAgentActorId: &entryC}}
+	resSingle, err := ResolveSelectedOperations(sug, []string{"op_sc", "op_role_1"}, singleRoleOv, helpers)
+	if err != nil {
+		t.Fatalf("single explicit override on role must succeed, got %v", err)
+	}
+	_, simSingle := SimulateCrewState(nil, nil, resSingle, helpers)
+	if len(simSingle) != 1 || simSingle[0].EntryAgentActorId != entryC {
+		t.Fatalf("expected single explicit override %s to win over model default, got %+v", entryC, simSingle)
+	}
+}
+
+func TestBuildEffectiveChangesSummary_ReflectsActualOperationsOnly(t *testing.T) {
+	t.Parallel()
+
+	helpers := map[string]HelperRecord{
+		"actor_a": {ActorID: "actor_a", DisplayName: "Alpha", Status: "active"},
+		"actor_b": {ActorID: "actor_b", DisplayName: "Beta", Status: "active"},
+	}
+	scKey := "proj_flow"
+	scName := "Project"
+	tpl := httpapi.CrewEffectiveTemplateExpertPanel
+	entryA := "actor_a"
+	sug := httpapi.CrewSuggestion{
+		Operations: []httpapi.CrewProposedOperation{{
+			OperationId: "op_1", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl,
+			Payload: httpapi.CrewOperationPayload{
+				ScenarioKey: &scKey, ScenarioName: &scName, TemplateKind: &tpl, EntryAgentActorId: &entryA,
+			},
+		}},
+	}
+	res, err := ResolveSelectedOperations(sug, []string{"op_1"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations: %v", err)
+	}
+	simG, simS := SimulateCrewState(nil, nil, res, helpers)
+	headline, summary := buildEffectiveChangesSummary(res, simG, simS, helpers)
+	if !strings.Contains(headline, "Alpha") || !strings.Contains(summary, "Alpha") {
+		t.Fatalf("expected Alpha in grounded headline/summary: %q / %q", headline, summary)
+	}
+	if strings.Contains(strings.ToLower(headline), "direct") || strings.Contains(strings.ToLower(summary), "direct") {
+		t.Fatalf("entry-only summary must not mention direct reports: %q / %q", headline, summary)
+	}
+}
