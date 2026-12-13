@@ -103,7 +103,7 @@ export interface Observation {
 export interface LimitChange {
   readonly from: number;
   readonly to: number;
-  readonly reason: "overload" | "slower" | "faster";
+  readonly reason: "overload" | "slower" | "faster" | "recovered";
   readonly ratio?: number;
 }
 
@@ -125,6 +125,8 @@ const MIN_PROBE_OVERLAP_FRACTION = 0.3;
 const LOWER_ABOVE = 1.8;
 /** No probe for this long after the endpoint refused work. */
 const OVERLOAD_COOLDOWN_MS = 60_000;
+/** Minimum wait between recovery steps when climbing back toward range.initial. */
+const RECOVERY_STEP_MS = OVERLOAD_COOLDOWN_MS;
 /** First wait before a limit found too slow or refused is tried again; each
  * failed retry doubles it, up to the most. */
 const RETRY_CEILING_MS = 5 * 60_000;
@@ -174,9 +176,11 @@ export class AdaptiveLimit {
   #limit: number;
   #probing: number | undefined;
   #cooldownUntil = 0;
+  #overloadDropCooldownUntil = 0;
   #ceiling: number | undefined;
   #retryAt = 0;
   #retryAfterMs = RETRY_CEILING_MS;
+  #recoveryAt = 0;
   #consecutiveTransientOverloads = 0;
   readonly #latencies = new Map<string, Latencies>();
   readonly #batchBaselines = new Map<string, BatchBaseline>();
@@ -257,6 +261,38 @@ export class AdaptiveLimit {
     this.#probing = this.#limit + 1;
     this.#clearProbeWindows();
     return this.#probing;
+  }
+
+  /** Earliest timestamp when a backed-off limit (< range.initial) may step
+   * back toward range.initial, or Infinity when no recovery step is pending. */
+  nextRecoveryAt(): number {
+    if (
+      this.#isPinned ||
+      this.range.strategy === "batch_tps" ||
+      this.#probing !== undefined ||
+      this.#limit >= this.range.initial
+    ) {
+      return Infinity;
+    }
+    return Math.max(this.#cooldownUntil, this.#retryAt, this.#recoveryAt);
+  }
+
+  /** Restores one step of backed-off concurrency (< range.initial) once the
+   * overload cooldown and ceiling retry window have elapsed. */
+  recover(now: number): LimitChange | undefined {
+    this.#settleRecoveredCeiling(now);
+    const eligibleAt = this.nextRecoveryAt();
+    if (!Number.isFinite(eligibleAt) || now < eligibleAt) return undefined;
+    const cap =
+      this.#ceiling !== undefined && this.#limit < this.#ceiling
+        ? Math.min(this.range.initial, this.#ceiling)
+        : this.range.initial;
+    const target = Math.min(cap, Math.max(this.#limit + 1, this.#limit * 2));
+    if (target <= this.#limit) return undefined;
+    // Allow an immediate step-down if the restored concurrency overloads right away.
+    this.#overloadDropCooldownUntil = 0;
+    this.#recoveryAt = now + RECOVERY_STEP_MS;
+    return this.#set(target, "recovered");
   }
 
   /** Ends an in-progress probe without recording a ceiling, e.g. when higher
@@ -393,16 +429,31 @@ export class AdaptiveLimit {
       return { latency: this.#recordTelemetry(signal, endpoint.concurrency) };
     }
     if (signal.type === "overload") {
-      this.#cooldownUntil = endpoint.now + OVERLOAD_COOLDOWN_MS;
+      this.#settleRecoveredCeiling(endpoint.now);
+      this.#cooldownUntil = Math.max(
+        this.#cooldownUntil,
+        endpoint.now + OVERLOAD_COOLDOWN_MS,
+      );
       if (this.#probing !== undefined) {
         return { probeFailure: this.#failProbe("overload", endpoint.now) };
       }
+      if (this.#recoveryAt > 0 || this.#limit < this.range.initial) {
+        this.#recoveryAt = Math.max(this.#recoveryAt, this.#cooldownUntil);
+      }
+      // A lone-request rate limit (e.g. exhausted account quota) is not caused
+      // by concurrent load, and repeated failures inside one overload window
+      // belong to the same in-flight wave; back off at most once per window.
+      if (
+        (signal.reason === "rate_limit" && endpoint.concurrency.peak <= 1) ||
+        endpoint.now < this.#overloadDropCooldownUntil
+      ) {
+        return {};
+      }
+      const next = Math.max(1, Math.floor(this.#limit / 2));
+      if (next === this.#limit) return {};
+      this.#overloadDropCooldownUntil = endpoint.now + OVERLOAD_COOLDOWN_MS;
       return {
-        change: this.#lower(
-          Math.max(1, Math.floor(this.#limit / 2)),
-          "overload",
-          endpoint.now,
-        ),
+        change: this.#lower(next, "overload", endpoint.now),
       };
     }
     const perThousand =
@@ -476,6 +527,8 @@ export class AdaptiveLimit {
             this.#ceiling = undefined;
             this.#retryAfterMs = RETRY_CEILING_MS;
           }
+          this.#overloadDropCooldownUntil = 0;
+          this.#recoveryAt = 0;
           return { latency, change: this.#set(target, "faster", ratio) };
         }
         return {
@@ -514,6 +567,7 @@ export class AdaptiveLimit {
         ),
       };
     }
+    this.#settleRecoveredCeiling(endpoint.now);
     return { latency };
   }
 
@@ -535,11 +589,26 @@ export class AdaptiveLimit {
     now: number,
     ratio?: number,
   ): LimitChange | undefined {
+    this.#settleRecoveredCeiling(now);
     const from = this.#limit;
     const change = this.#set(to, reason, ratio);
     if (!change) return undefined;
+    this.#recoveryAt = 0;
     this.#recordCeiling(from, now);
     return change;
+  }
+
+  #settleRecoveredCeiling(now: number): void {
+    if (
+      this.#ceiling !== undefined &&
+      this.#limit >= this.#ceiling &&
+      this.#recoveryAt > 0 &&
+      now >= this.#recoveryAt
+    ) {
+      this.#ceiling = undefined;
+      this.#retryAfterMs = RETRY_CEILING_MS;
+      this.#recoveryAt = 0;
+    }
   }
 
   #recordCeiling(ceiling: number, now: number): void {

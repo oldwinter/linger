@@ -21,6 +21,10 @@ import {
   type ConcurrencyRange,
   type ModelSignal,
 } from "./adaptive-limit.js";
+import {
+  logModelQueueLimitChanged,
+  logModelQueueProbeFailed,
+} from "./model-queue-log.js";
 import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/types";
 import type { ModelQueueHealth } from "../../companion-health.js";
 import {
@@ -119,6 +123,9 @@ const HALF_OPEN_SUCCESS_OUTCOMES: ReadonlySet<string> = new Set([
 /** Maximum age of already-active matching background leases that may join a
  * freshly formed comparable batch cohort (e.g., Promise.all fan-out). */
 const COHORT_JOIN_WINDOW_MS = 250;
+/** Recent occupancy window inspected when an overload signal arrives so a
+ * concurrent wave whose peers just finished still registers peak >= 2. */
+const OVERLOAD_CONCURRENCY_WINDOW_MS = 5_000;
 
 function isValidConcurrency(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 1;
@@ -447,7 +454,10 @@ export class ModelQueue {
     const saturated = (state?.waiting.length ?? 0) > 0;
     const now = this.now();
     const ended = now - (signal.type === "latency" ? signal.endedMsAgo : 0);
-    const started = ended - (signal.type === "latency" ? signal.latencyMs : 0);
+    const started =
+      signal.type === "latency"
+        ? ended - signal.latencyMs
+        : ended - OVERLOAD_CONCURRENCY_WINDOW_MS;
     const concurrency = state?.occupancy.over(
       started,
       ended,
@@ -518,37 +528,23 @@ export class ModelQueue {
         ...(limit.ceiling === undefined ? {} : { ceiling: limit.ceiling }),
       });
     if (probeFailure)
-      logAgentEvent("info", "model_queue.probe_stopped", {
-        computer_id: endpoint.computerId,
-        runtime_type: endpoint.runtimeType,
-        limit: limit.value,
-        probing: probeFailure.probing,
-        outcome: "failed",
-        reason: probeFailure.reason,
-        ...(limit.ceiling === undefined ? {} : { ceiling: limit.ceiling }),
-        ...(probeFailure.ratio === undefined
-          ? {}
-          : { ratio: Math.round(probeFailure.ratio * 100) / 100 }),
-      });
+      logModelQueueProbeFailed(
+        endpoint,
+        limit.value,
+        probeFailure,
+        limit.ceiling,
+      );
     if (change) {
-      logAgentEvent("info", "model_queue.limit_changed", {
-        computer_id: endpoint.computerId,
-        runtime_type: endpoint.runtimeType,
-        from: change.from,
-        to: change.to,
-        reason: change.reason,
-        ...(limit.ceiling === undefined ? {} : { ceiling: limit.ceiling }),
-        ...(change.ratio === undefined
-          ? {}
-          : { ratio: Math.round(change.ratio * 100) / 100 }),
-      });
+      logModelQueueLimitChanged(endpoint, change, limit.ceiling);
       if (state && !options?.deferDrain) this.#drain(state);
       return;
     }
     if (
       state &&
       !options?.deferDrain &&
-      (gateCleared || (!limit.probing && limit.canStartProbe(now)))
+      (gateCleared ||
+        (!limit.probing && limit.canStartProbe(now)) ||
+        now >= limit.nextRecoveryAt())
     )
       this.#drain(state);
   }
@@ -1112,31 +1108,19 @@ export class ModelQueue {
         limit: limit.value,
       });
       if (decision.probeFailure) {
-        logAgentEvent("info", "model_queue.probe_stopped", {
-          computer_id: state.endpoint.computerId,
-          runtime_type: state.endpoint.runtimeType,
-          limit: limit.value,
-          probing: decision.probeFailure.probing,
-          outcome: "failed",
-          reason: decision.probeFailure.reason,
-          ...(limit.ceiling === undefined ? {} : { ceiling: limit.ceiling }),
-          ...(decision.probeFailure.ratio === undefined
-            ? {}
-            : { ratio: Math.round(decision.probeFailure.ratio * 100) / 100 }),
-        });
+        logModelQueueProbeFailed(
+          state.endpoint,
+          limit.value,
+          decision.probeFailure,
+          limit.ceiling,
+        );
       }
       if (decision.change) {
-        logAgentEvent("info", "model_queue.limit_changed", {
-          computer_id: state.endpoint.computerId,
-          runtime_type: state.endpoint.runtimeType,
-          from: decision.change.from,
-          to: decision.change.to,
-          reason: decision.change.reason,
-          ...(limit.ceiling === undefined ? {} : { ceiling: limit.ceiling }),
-          ...(decision.change.ratio === undefined
-            ? {}
-            : { ratio: Math.round(decision.change.ratio * 100) / 100 }),
-        });
+        logModelQueueLimitChanged(
+          state.endpoint,
+          decision.change,
+          limit.ceiling,
+        );
       }
     }
   }
@@ -1401,6 +1385,10 @@ export class ModelQueue {
     state.waiting.sort((a, b) => a.priority() - b.priority() || a.seq - b.seq);
     const limit = this.#limit(state.key, state.endpoint);
     const now = this.now();
+    const recovered = limit.recover(now);
+    if (recovered) {
+      logModelQueueLimitChanged(state.endpoint, recovered, limit.ceiling);
+    }
     state.places.reconcile(limit.value, now);
     const gate = isByokManagedRange(limit.range)
       ? this.#gates.get(state.key)
@@ -1479,6 +1467,9 @@ export class ModelQueue {
           wakeAt = Math.min(wakeAt, deadline);
         }
       }
+    }
+    if (state.waiting.some((waiter) => !isWaiterAborted(waiter))) {
+      wakeAt = Math.min(wakeAt, limit.nextRecoveryAt());
     }
     this.#wakeAt(state, wakeAt);
     this.#requestYield(state, limit);
