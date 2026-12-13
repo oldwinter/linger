@@ -16,8 +16,8 @@
     <string name="labs_feature_tear_off_desc">Tear off messages into commute cards and show Pinned Cards in More. Turning off keeps existing cards.</string>
     <string name="labs_feature_local_jury_title">Local Jury (/jury)</string>
     <string name="labs_feature_local_jury_desc">Start multi-persona local deliberation with /jury in chat. Past verdict cards remain readable when off.</string>
-    <string name="labs_feature_briefing_title">Daily Briefing companion</string>
-    <string name="labs_feature_briefing_desc">Show Daily Briefing audio companion in More.</string>
+    <string name="labs_feature_briefing_title">Daily Briefing &amp; World Radio</string>
+    <string name="labs_feature_briefing_desc">Unlock Daily Briefing audio companion and World Radio in More.</string>
     <string name="labs_feature_instant_replay_title">Instant Replay diagnostics</string>
     <string name="labs_feature_instant_replay_desc">Record and export reconnect deduplication traces from group rooms for troubleshooting.</string>
 </resources>

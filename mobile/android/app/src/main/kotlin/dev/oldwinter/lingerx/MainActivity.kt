@@ -84,6 +84,7 @@ import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.ModeHost
 import dev.oldwinter.lingerx.core.openHelpers
+import dev.oldwinter.lingerx.core.openWorldRadio
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
@@ -142,6 +143,7 @@ private sealed interface TopLevelDestination {
     data object Terminals : TopLevelDestination
     data class TerminalDetail(val address: String, val computerId: String) : TopLevelDestination
     data object Briefing : TopLevelDestination
+    data object WorldRadio : TopLevelDestination
     data object PinnedCards : TopLevelDestination
     data class SettingsDetail(val section: SettingsDetailSection) : TopLevelDestination
     data class Helpers(val route: AppRoute) : TopLevelDestination
@@ -250,7 +252,7 @@ class MainActivity : FragmentActivity() {
                             is AppRoute.Main -> if (showNavRail) 18.dp else 70.dp
                             is AppRoute.RoomChat -> if (showNavRail) 96.dp else 106.dp
                             is AppRoute.TerminalDetail -> 164.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.SettingsDetail, is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.SettingsDetail, is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> 20.dp
                             is AppRoute.HelperDetail -> 84.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
@@ -286,7 +288,7 @@ class MainActivity : FragmentActivity() {
                                             colors.canvasFlush
                                         }
                                         is AppRoute.SettingsDetail, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> colors.canvas
-                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail, is AppRoute.Briefing, is AppRoute.PinnedCards -> colors.canvasFlush
+                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards -> colors.canvasFlush
                                     }
                                     Box(
                                         modifier = Modifier
@@ -593,6 +595,7 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.Terminals -> TopLevelDestination.Terminals
     is AppRoute.TerminalDetail -> TopLevelDestination.TerminalDetail(address = address, computerId = computerId)
     is AppRoute.Briefing -> TopLevelDestination.Briefing
+    is AppRoute.WorldRadio -> TopLevelDestination.WorldRadio
     is AppRoute.PinnedCards -> TopLevelDestination.PinnedCards
     is AppRoute.SettingsDetail -> TopLevelDestination.SettingsDetail(section = section)
     is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> TopLevelDestination.Helpers(this)
@@ -603,6 +606,7 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.RoomChat -> 1f
     is TopLevelDestination.Terminals -> 1.2f
     is TopLevelDestination.Briefing -> 1.4f
+    is TopLevelDestination.WorldRadio -> 1.4f
     is TopLevelDestination.PinnedCards -> 1.4f
     is TopLevelDestination.SettingsDetail -> 1.4f
     is TopLevelDestination.Helpers -> if (route is AppRoute.HelperDetail) 1.4f else 1.2f
@@ -627,7 +631,7 @@ internal fun resolveNavigationRailTab(route: AppRoute, fallbackTab: RootTab): Ro
         is AppRoute.RoomInspector, is AppRoute.RoomChat -> RootTab.ROOMS
         else -> RootTab.LIBRARY
     }
-    is AppRoute.SettingsDetail, is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.Workspace -> RootTab.MORE
+    is AppRoute.SettingsDetail, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.Workspace -> RootTab.MORE
     is AppRoute.Search -> route.returnTab
     is AppRoute.Connect, is AppRoute.Voice -> fallbackTab
 }
@@ -747,6 +751,8 @@ private fun LingerRootRouter(
                     from is TopLevelDestination.TerminalDetail ||
                     to is TopLevelDestination.Briefing ||
                     from is TopLevelDestination.Briefing ||
+                    to is TopLevelDestination.WorldRadio ||
+                    from is TopLevelDestination.WorldRadio ||
                     to is TopLevelDestination.PinnedCards ||
                     from is TopLevelDestination.PinnedCards ||
                     to is TopLevelDestination.SettingsDetail ||
@@ -832,6 +838,7 @@ private fun LingerRootRouter(
                 is TopLevelDestination.Terminals -> "terminals"
                 is TopLevelDestination.TerminalDetail -> "terminal_detail:${dest.address}"
                 is TopLevelDestination.Briefing -> "briefing"
+                is TopLevelDestination.WorldRadio -> "world_radio"
                 is TopLevelDestination.PinnedCards -> "pinned_cards"
                 is TopLevelDestination.SettingsDetail -> "settings_detail:${dest.section.name}"
                 is TopLevelDestination.Helpers -> helpersRouteContentKey(dest.route)
@@ -905,6 +912,8 @@ private fun LingerRootRouter(
             )
 
             is TopLevelDestination.Briefing -> RenderBriefingDestination(viewModel = viewModel)
+
+            is TopLevelDestination.WorldRadio -> RenderWorldRadioDestination(viewModel = viewModel, isDark = isDark)
 
             is TopLevelDestination.PinnedCards -> RenderPinnedCardsDestination(state = state, viewModel = viewModel)
 
@@ -1272,6 +1281,7 @@ private fun FoldableWorkspaceRouter(
                                 showBackButton = true,
                             )
                             is AppRoute.Briefing -> RenderBriefingDestination(viewModel = viewModel)
+                            is AppRoute.WorldRadio -> RenderWorldRadioDestination(viewModel = viewModel, isDark = isDark)
                             is AppRoute.PinnedCards -> RenderPinnedCardsDestination(state = state, viewModel = viewModel)
                             is AppRoute.SettingsDetail -> RenderSettingsDetailDestination(
                                 state = state,
@@ -1593,7 +1603,7 @@ private fun RenderMoreDestination(
         onOpenConnect = { viewModel.openConnect(returnTo = state.route) },
         onOpenWorkspace = { viewModel.openWorkspace() },
         onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
-        onOpenBriefing = { viewModel.openBriefing() }, onOpenQuickTalk = { viewModel.openQuickTalk() },
+        onOpenBriefing = { viewModel.openBriefing() }, onOpenWorldRadio = { viewModel.openWorldRadio() }, onOpenQuickTalk = { viewModel.openQuickTalk() },
         onOpenPinnedCards = { viewModel.openPinnedCards() }, onOpenHelpers = { viewModel.openHelpers() },
         onOpenSettingsDetail = viewModel::openSettingsDetail, onDisconnect = viewModel::disconnectHost,
         onShowToast = { viewModel.showToast(it) }, selectedDetailSection = selectedDetailSection,

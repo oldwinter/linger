@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Companion More entry -->
+    <string name="world_radio_more_entry_title">世界电台</string>
+    <string name="world_radio_more_entry_subtitle">HTTPS 全球电台图集、正射地球仪与本地环境音</string>
+
+    <!-- Header & Themes -->
+    <string name="world_radio_title">世界电台</string>
+    <string name="world_radio_theme_nocturne_brass">夜曲黄铜主题</string>
+    <string name="world_radio_theme_dotscape_glass">点阵琉璃主题</string>
+    <string name="world_radio_theme_porcelain_ink">素瓷水墨主题</string>
+
+    <!-- Network Honesty & Air-Gapped -->
+    <string name="world_radio_net_streaming">音频下行 ↓ · 上行 ↑ 0 B</string>
+    <string name="world_radio_net_local_ambient">本地环境音 · 0 B</string>
+    <string name="world_radio_net_offline_blocked">离线拦截 · 0 B</string>
+    <string name="world_radio_net_idle">待机 · 0 B</string>
+    <string name="world_radio_airgap_on">纯离线已开</string>
+    <string name="world_radio_airgap_off">纯离线</string>
+
+    <!-- Status Banners -->
+    <string name="world_radio_byo_only_banner">当前构建已关闭公共电台目录，可在下方添加自定义 HTTPS 电台或 M3U 列表。</string>
+    <string name="world_radio_offline_banner">当前处于离线或纯离线模式，已拦截外部 HTTPS 电台以保持 0 B 流量。</string>
+    <string name="world_radio_retries_failed_banner">连续尝试 5 个电台均未连通，可切换为纯本地环境音或再次漫游。</string>
+    <string name="world_radio_ambient_start_cta">本地环境音</string>
+
+    <!-- Globe Telemetry -->
+    <string name="world_radio_atlas_stats">%1$d 个 HTTPS · %2$d 地区</string>
+    <string name="world_radio_passport_pill">已打卡 %1$d · %2$d 分钟</string>
+    <string name="world_radio_solar_night">夜幕</string>
+    <string name="world_radio_solar_day">白昼</string>
+
+    <!-- Now Playing Plate -->
+    <string name="world_radio_ambient_title">本地粉红噪声环境音</string>
+    <string name="world_radio_ambient_subtitle">端侧 AudioTrack 实时合成 · 0 B 网络流量</string>
+    <string name="world_radio_empty_stations">当前筛选条件下暂无可用 HTTPS 电台。</string>
+    <string name="world_radio_favorite_a11y">收藏该电台</string>
+    <string name="world_radio_unfavorite_a11y">取消收藏该电台</string>
+    <string name="world_radio_status_retrying">正在自动切换下一个电台（%1$d/%2$d）…</string>
+    <string name="world_radio_status_tuning">正在连接 HTTPS 音频流…</string>
+    <string name="world_radio_status_offline_blocked">离线或纯离线模式下已暂停外部音频流</string>
+    <string name="world_radio_status_stream_unavailable">当前电台暂不可用，点击漫游下一台继续</string>
+    <string name="world_radio_status_on_air">正在播出 · 等待 ICY 实时曲目信息</string>
+    <string name="world_radio_status_ready">就绪 · 点击播放或拨动地球仪调频</string>
+
+    <!-- Analog Dial & Transport -->
+    <string name="world_radio_dial_band_label">短波表盘</string>
+    <string name="world_radio_play_a11y">播放电台</string>
+    <string name="world_radio_pause_a11y">暂停电台</string>
+    <string name="world_radio_roam_next">漫游下一台</string>
+    <string name="world_radio_ambient_chip">环境音 0 B</string>
+
+    <!-- Offline Natural-Language Tuner -->
+    <string name="world_radio_tuner_placeholder">离线调频：深夜爵士、日语谈话、古典钢琴…</string>
+    <string name="world_radio_clear_tuner_a11y">清空调频筛选</string>
+    <string name="world_radio_preset_late_jazz">深夜爵士</string>
+    <string name="world_radio_preset_jp_talk">日语电台</string>
+    <string name="world_radio_preset_classical">古典钢琴</string>
+    <string name="world_radio_preset_nordic">北欧</string>
+    <string name="world_radio_preset_bossa">巴西爵士</string>
+    <string name="world_radio_tuner_no_matches">本地目录中暂无匹配的 HTTPS 电台。</string>
+    <string name="world_radio_tuner_match_count">本地命中 %1$d 个电台</string>
+
+    <!-- Instrument Control Chips -->
+    <string name="world_radio_lang_skip_known">默认跳过熟语</string>
+    <string name="world_radio_lang_whitelist">学习白名单</string>
+    <string name="world_radio_lang_whitelist_count">白名单（%1$d）</string>
+    <string name="world_radio_lang_all">全部语言</string>
+    <string name="world_radio_country_locked">锁定：%1$s</string>
+    <string name="world_radio_country_all">全球地区</string>
+    <string name="world_radio_favorites_chip">收藏（%1$d）</string>
+    <string name="world_radio_break_countdown">休息 %1$s</string>
+    <string name="world_radio_autoroam_active">自动漫游 %1$d 分 · %2$s</string>
+    <string name="world_radio_timers_chip">定时</string>
+    <string name="world_radio_byo_sync_chip">自定义 / 同步</string>
+    <string name="world_radio_attribution">目录来源：%1$s</string>
+
+    <!-- Country Lock Sheet -->
+    <string name="world_radio_country_sheet_title">地区锁定</string>
+    <string name="world_radio_country_sheet_sub">将漫游与地球仪信标限定在指定国家或地区</string>
+    <string name="world_radio_country_search_hint">按国家名或 ISO 代码筛选…</string>
+
+    <!-- Language Whitelist Sheet -->
+    <string name="world_radio_lang_sheet_title">学习语言白名单</string>
+    <string name="world_radio_lang_sheet_sub">选择希望沉浸收听的目标语言</string>
+    <string name="world_radio_lang_sheet_apply">应用白名单</string>
+
+    <!-- Timers Sheet -->
+    <string name="world_radio_timers_sheet_title">自动漫游与休息定时</string>
+    <string name="world_radio_timers_sheet_sub">定时自动切换下一座城市，或在休息结束时自动暂停</string>
+    <string name="world_radio_autoroam_heading">自动漫游间隔</string>
+    <string name="world_radio_break_heading">休息倒计时</string>
+    <string name="world_radio_timer_off">关闭</string>
+    <string name="world_radio_timer_minutes">%1$d 分钟</string>
+
+    <!-- BYO HTTPS & Schema v2.0 Sync Sheet -->
+    <string name="world_radio_byo_sheet_title">自定义 HTTPS 电台与同步</string>
+    <string name="world_radio_byo_sheet_sub">添加自定义 HTTPS 地址或 M3U 列表，或导出/导入 Schema v2.0 偏好</string>
+    <string name="world_radio_byo_add_heading">添加 HTTPS 电台或 M3U</string>
+    <string name="world_radio_byo_name_hint">电台名称（可选）</string>
+    <string name="world_radio_byo_url_hint">粘贴 https:// 音频流地址或 M3U 内容…</string>
+    <string name="world_radio_byo_add_action">添加 HTTPS 电台</string>
+    <string name="world_radio_byo_saved_heading">已保存的自定义 HTTPS 电台（%1$d）</string>
+    <string name="world_radio_sync_heading">偏好迁移（Schema v2.0）</string>
+    <string name="world_radio_export_action">复制导出 JSON</string>
+    <string name="world_radio_import_hint">粘贴 client_preferences.world_radio JSON…</string>
+    <string name="world_radio_import_action">导入偏好</string>
+
+    <!-- Toasts & Errors -->
+    <string name="world_radio_err_non_https">Android 仅允许播放 HTTPS 加密音频流。</string>
+    <string name="world_radio_byo_invalid_url">请输入有效的 https:// 音频流地址或 M3U 列表。</string>
+    <string name="world_radio_byo_added_toast">已添加 %1$d 个自定义 HTTPS 电台。</string>
+    <string name="world_radio_export_copied_toast">已复制世界电台偏好 JSON 到剪贴板。</string>
+    <string name="world_radio_import_ok_toast">已导入世界电台偏好。</string>
+    <string name="world_radio_import_err_toast">无法解析世界电台偏好 JSON。</string>
+    <string name="world_radio_break_done_toast">休息倒计时结束，电台已暂停。</string>
+</resources>

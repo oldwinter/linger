@@ -127,6 +127,7 @@ fun MoreScreen(
     onDisconnect: () -> Unit,
     onOpenTerminals: () -> Unit = {},
     onOpenBriefing: () -> Unit = {},
+    onOpenWorldRadio: () -> Unit = {},
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
     onOpenHelpers: (() -> Unit)? = null,
@@ -467,7 +468,7 @@ fun MoreScreen(
             }
         }
 
-        // Companion Surfaces (QuickTalk + opt-in Briefing & Pinned Cards)
+        // Companion Surfaces (QuickTalk + opt-in Briefing, World Radio & Pinned Cards)
         val labs = LocalExperimentalFeatures.current
         val simpleMode = modes?.session?.simple == true
         val showBriefingEntry = labs?.isEffectiveEnabled(ExperimentalFeatureId.VOICE_COMPANION_BOT_FM, simpleMode) == true
@@ -482,6 +483,16 @@ fun MoreScreen(
                     onClick = {
                         haptics?.tick()
                         onOpenBriefing()
+                    },
+                )
+                TownHairline(startInset = 28.dp)
+                CompanionEntryRow(
+                    iconRes = R.drawable.ic_town_globe,
+                    title = stringResource(R.string.world_radio_more_entry_title),
+                    subtitle = stringResource(R.string.world_radio_more_entry_subtitle),
+                    onClick = {
+                        haptics?.tick()
+                        onOpenWorldRadio()
                     },
                 )
                 TownHairline(startInset = 28.dp)

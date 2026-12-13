@@ -12,6 +12,7 @@ biometric = "1.1.0"
 fragment = "1.8.6"
 window = "1.4.0"
 livekit = "2.31.0"
+media3 = "1.6.1"
 junit = "4.13.2"
 
 [libraries]
@@ -48,6 +49,12 @@ androidx-window = { group = "androidx.window", name = "window", version.ref = "w
 
 # Native 16 KB page-aligned LiveKit WebRTC SDK for Live Voice microphone streaming.
 livekit-android = { group = "io.livekit", name = "livekit-android", version.ref = "livekit" }
+
+# Pure Java/Kotlin Media3 ExoPlayer + MediaSession for World Radio HTTPS audio streaming (zero native .so).
+androidx-media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
+androidx-media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
+androidx-media3-exoplayer-hls = { group = "androidx.media3", name = "media3-exoplayer-hls", version.ref = "media3" }
+androidx-media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
