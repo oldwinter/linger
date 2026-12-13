@@ -1,5 +1,6 @@
 import {
   AlertCircleIcon,
+  ArrowRight01Icon,
   ArrowUpRight01Icon,
   Bug01Icon,
   CheckmarkCircle02Icon,
@@ -11,6 +12,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useEffect, useId, useState } from "react";
+import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -275,6 +277,7 @@ export function buildTroubleshootingSummary(params: {
 export function AboutSettingsPage() {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const { tenantId } = useParams();
   const browserOrigin =
     typeof window !== "undefined" ? window.location.origin : "";
   const [host] = useState(readDesktopHost);
@@ -1385,11 +1388,12 @@ export function AboutSettingsPage() {
         </details>
       </section>
 
-      {/* Directories & Data (Desktop only) */}
-      {pathRows.length > 0 ? (
+      {/* Directories & Data */}
+      {pathRows.length > 0 || tenantId ? (
         <section
           aria-labelledby={pathsHeadingId}
           className="rounded-2xl border border-border bg-background p-6"
+          data-testid="about-directories-and-data"
         >
           <h2
             className="text-sm font-medium text-foreground"
@@ -1397,9 +1401,11 @@ export function AboutSettingsPage() {
           >
             {t(m.pathsHeading)}
           </h2>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            {t(m.pathsDescription)}
-          </p>
+          {pathRows.length > 0 ? (
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              {t(m.pathsDescription)}
+            </p>
+          ) : null}
           <div className="mt-4 divide-y divide-border/60">
             {pathRows.map((row) => (
               <div
@@ -1453,6 +1459,26 @@ export function AboutSettingsPage() {
                 </div>
               </div>
             ))}
+            {tenantId ? (
+              <div className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium text-foreground">
+                    {t(m.dataMigrationRowTitle)}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.dataMigrationRowHint)}
+                  </p>
+                </div>
+                <Link
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 self-start rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:self-center"
+                  data-testid="about-data-migration-link"
+                  to={`/t/${encodeURIComponent(tenantId)}/settings/data`}
+                >
+                  <span>{t(m.dataMigrationRowAction)}</span>
+                  <Icon icon={ArrowRight01Icon} size={13} />
+                </Link>
+              </div>
+            ) : null}
           </div>
           {pathError ? (
             <p

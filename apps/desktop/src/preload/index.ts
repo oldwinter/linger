@@ -304,6 +304,11 @@ const api: LingerDesktopApi = {
     revealInFolder: (request) =>
       ipcRenderer.invoke(IPC.artifactFilesReveal, request),
   },
+  agentPackages: {
+    savePackage: (request) => ipcRenderer.invoke(IPC.agentPackageSave, request),
+    revealSavedPackage: (savedPath) =>
+      ipcRenderer.invoke(IPC.agentPackageReveal, savedPath),
+  },
   piRuntime: {
     prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
   },

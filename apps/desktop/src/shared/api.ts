@@ -682,6 +682,47 @@ export type IMessageAction =
   | "retry_install"
   | "start_pairing";
 
+export type DesktopAgentPackageSaveCode =
+  | "CANCELLED"
+  | "INVALID_REQUEST"
+  | "FILE_TOO_LARGE"
+  | "SAVE_FAILED";
+
+export interface DesktopAgentPackageSaveRequest {
+  readonly filename: string;
+  readonly bytes: Uint8Array;
+}
+
+export type DesktopAgentPackageSaveResult =
+  | {
+      readonly ok: true;
+      readonly path: string;
+      readonly filename: string;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly ok: false;
+      readonly code: DesktopAgentPackageSaveCode;
+      readonly message?: string;
+    };
+
+export type DesktopAgentPackageRevealResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_ALLOWED" | "NOT_FOUND" | "OPEN_FAILED";
+      readonly message?: string;
+    };
+
+export interface DesktopAgentPackagesApi {
+  savePackage(
+    request: DesktopAgentPackageSaveRequest,
+  ): Promise<DesktopAgentPackageSaveResult>;
+  revealSavedPackage(
+    savedPath: string,
+  ): Promise<DesktopAgentPackageRevealResult>;
+}
+
 export interface LingerDesktopApi {
   readonly version: string;
   readonly platform: "darwin" | "win32" | "linux";
@@ -943,6 +984,9 @@ export interface LingerDesktopApi {
       request: ArtifactFileRequest,
     ): Promise<ArtifactFileActionResult>;
   };
+  // Native Save As dialog & session-scoped Reveal in Finder / Explorer for
+  // exported Agent packages (.linger-agent.zip / .linger-backup.enc).
+  readonly agentPackages?: DesktopAgentPackagesApi;
   // Silently prewarms the bundled Pi CLI once when the user opens a Pi-backed
   // Settings › Models tab for this computer. Older desktop apps lack it, so
   // the page treats it as an optional hint.
@@ -1127,6 +1171,8 @@ export const IPC = {
   artifactFilesOpenDefault: "artifact-files.open-default",
   artifactFilesDownload: "artifact-files.download",
   artifactFilesReveal: "artifact-files.reveal",
+  agentPackageSave: "agent-package.save",
+  agentPackageReveal: "agent-package.reveal",
   piRuntimePrewarm: "pi-runtime.prewarm",
   imessageStatus: "imessage.status",
   imessageStatusEvent: "imessage.status.event",
