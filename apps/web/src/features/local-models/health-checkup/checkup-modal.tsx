@@ -348,11 +348,11 @@ export function LocalModelCheckupModal({
       title={t(m.modalTitle)}
     >
       <div
-        className="workspace-scrollbar max-h-[72dvh] overflow-y-auto px-5 py-4"
+        className="workspace-scrollbar max-h-[72dvh] overflow-y-auto px-5 pt-4 pb-0"
         data-testid="local-model-checkup-modal-body"
       >
         {!overview ? (
-          <div className="space-y-3" aria-busy="true">
+          <div className="space-y-3 pb-4" aria-busy="true">
             <Skeleton className="h-14 w-full rounded-xl" />
             <Skeleton className="h-32 w-full rounded-xl" />
             <Skeleton className="h-24 w-full rounded-xl" />

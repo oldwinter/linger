@@ -82,7 +82,7 @@ export function CheckupSimpleView({
   }
 
   return (
-    <div className="space-y-4" data-testid="checkup-simple-view">
+    <div className="space-y-4 pb-4" data-testid="checkup-simple-view">
       {/* 1. Plain-language overall summary */}
       <div
         className={cn(

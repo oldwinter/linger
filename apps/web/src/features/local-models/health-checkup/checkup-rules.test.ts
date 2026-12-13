@@ -24,6 +24,7 @@ import {
   isHiddenCheckupOverview,
   MAX_SIMPLE_CARDS,
   projectSimpleCheckup,
+  rankFindings,
   resolveBottleneckLabel,
   resolveLocalAgentComputerId,
   selectAmbientTargetComputer,
@@ -472,5 +473,9 @@ describe("checkup-rules pure logic & property invariants", () => {
     );
     expect(ollamaCmds[0]?.command).toContain("OLLAMA_NUM_PARALLEL=1");
     expect(ollamaCmds[0]?.command).toContain("OLLAMA_KV_CACHE_TYPE=q8_0");
+
+    // Backward-compatible null/undefined tolerance for optional findings arrays.
+    expect(rankFindings(undefined)).toEqual([]);
+    expect(rankFindings(null)).toEqual([]);
   });
 });

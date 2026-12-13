@@ -264,16 +264,18 @@ export function LocalModelCheckupStrip({
                 tone="default"
                 totalSeconds={target}
               />
-              <span className="truncate font-medium tabular-nums text-foreground">
-                {isSimpleMode
-                  ? t(m.stripCollectingSimple, { current, target })
-                  : t(m.stripCollectingTitle)}
-              </span>
-              {!isSimpleMode ? (
-                <span className="truncate tabular-nums text-muted-foreground">
-                  {t(m.stripCollectingProgress, { current, target })}
+              <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="font-medium tabular-nums text-foreground">
+                  {isSimpleMode
+                    ? t(m.stripCollectingSimple, { current, target })
+                    : t(m.stripCollectingTitle)}
                 </span>
-              ) : null}
+                {!isSimpleMode ? (
+                  <span className="tabular-nums text-muted-foreground">
+                    {t(m.stripCollectingProgress, { current, target })}
+                  </span>
+                ) : null}
+              </div>
             </div>
             {isOwner ? (
               <Button

@@ -127,7 +127,7 @@ export function CheckupExpertView({
   const report = overview.latest_report;
   const primaryFindings = activeReportFindings(report);
   const secondaryFindings = report
-    ? rankFindings(report.secondary_findings)
+    ? rankFindings(report.secondary_findings ?? [])
     : [];
   const canOperate = overview.viewer_is_owner && !offline;
   const externalMode = readOnlyExternal || !overview.writable;
@@ -157,9 +157,10 @@ export function CheckupExpertView({
   const sampleTurns =
     report?.sample_turns ?? overview.sampling_progress.valid_turns;
   const bottleneckText = resolveBottleneckLabel(
-    report?.primary_bottleneck_code,
+    report?.primary_bottleneck_code || primaryFindings[0]?.bottleneck_code,
     t,
   );
+  const prioritizeVerification = overview.active_verification !== null;
   const bottleneckTone: "danger" | "neutral" | "success" | "warning" =
     overview.status === "critical" || overview.status === "regressed"
       ? "danger"
@@ -203,59 +204,60 @@ export function CheckupExpertView({
         data-finding-rule={finding.rule_id}
         key={finding.finding_id}
       >
-        {/* Header row */}
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            {canSelectThis ? (
-              <input
-                aria-label={t(m.selectFindingAria, {
-                  title: resolveExpertRuleTitle(finding.rule_id, t),
-                })}
-                checked={isChecked}
-                className="mt-0.5 size-4 shrink-0 cursor-pointer accent-primary"
-                disabled={applyPending}
-                onChange={() => onToggleFinding(finding.finding_id)}
-                type="checkbox"
-              />
-            ) : null}
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <StatusPill
-                  tone={finding.severity === "critical" ? "danger" : "warning"}
-                >
-                  {finding.severity === "critical"
-                    ? t(m.severityCritical)
-                    : t(m.severityAdvisory)}
+        {/* Header row: badges + dismiss on a wrappable top bar so title/summary stay full-width on mobile */}
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              {canSelectThis ? (
+                <input
+                  aria-label={t(m.selectFindingAria, {
+                    title: resolveExpertRuleTitle(finding.rule_id, t),
+                  })}
+                  checked={isChecked}
+                  className="mr-1 size-4 shrink-0 cursor-pointer accent-primary"
+                  disabled={applyPending}
+                  onChange={() => onToggleFinding(finding.finding_id)}
+                  type="checkbox"
+                />
+              ) : null}
+              <StatusPill
+                tone={finding.severity === "critical" ? "danger" : "warning"}
+              >
+                {finding.severity === "critical"
+                  ? t(m.severityCritical)
+                  : t(m.severityAdvisory)}
+              </StatusPill>
+              <StatusPill tone={riskBadge.tone}>{riskBadge.label}</StatusPill>
+              {finding.applied ? (
+                <StatusPill tone="success">
+                  {t(m.findingAppliedBadge)}
                 </StatusPill>
-                <StatusPill tone={riskBadge.tone}>{riskBadge.label}</StatusPill>
-                {finding.applied ? (
-                  <StatusPill tone="success">
-                    {t(m.findingAppliedBadge)}
-                  </StatusPill>
-                ) : null}
-              </div>
-              <h4 className="text-sm font-medium text-foreground">
-                {resolveExpertRuleTitle(finding.rule_id, t)}
-              </h4>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                {resolveExpertRuleSummary(finding.rule_id, t)}
-              </p>
+              ) : null}
             </div>
+
+            {canOperate && !finding.applied ? (
+              <Button
+                data-testid={`dismiss-finding-${finding.finding_id}`}
+                data-voice-risk="never"
+                disabled={
+                  dismissPendingId === finding.finding_id || applyPending
+                }
+                loading={dismissPendingId === finding.finding_id}
+                onClick={() => onDismissFinding(finding)}
+                size="compact"
+                tone="ghost"
+              >
+                {t(m.ignoreThisType)}
+              </Button>
+            ) : null}
           </div>
 
-          {canOperate && !finding.applied ? (
-            <Button
-              data-testid={`dismiss-finding-${finding.finding_id}`}
-              data-voice-risk="never"
-              disabled={dismissPendingId === finding.finding_id || applyPending}
-              loading={dismissPendingId === finding.finding_id}
-              onClick={() => onDismissFinding(finding)}
-              size="compact"
-              tone="ghost"
-            >
-              {t(m.ignoreThisType)}
-            </Button>
-          ) : null}
+          <h4 className="text-sm font-medium text-foreground">
+            {resolveExpertRuleTitle(finding.rule_id, t)}
+          </h4>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {resolveExpertRuleSummary(finding.rule_id, t)}
+          </p>
         </div>
 
         {/* Evidence micro-viz + metric chips */}
@@ -384,8 +386,22 @@ export function CheckupExpertView({
     );
   }
 
+  const verificationLedgerNode = (
+    <CheckupVerificationLedger
+      offline={offline}
+      onClearRollbackState={onClearRollbackState}
+      onRollback={onRollback}
+      rollbackConflict={rollbackConflict}
+      rollbackError={rollbackError}
+      rollbackPending={rollbackPending}
+      snapshots={overview.snapshots}
+      verification={overview.active_verification}
+      viewerIsOwner={overview.viewer_is_owner}
+    />
+  );
+
   return (
-    <div className="space-y-4" data-testid="checkup-expert-view">
+    <div className="space-y-4 pb-4" data-testid="checkup-expert-view">
       {/* 1. Top Header Summary Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
@@ -504,6 +520,9 @@ export function CheckupExpertView({
         </FormFeedback>
       ) : null}
 
+      {/* Elevate active 48h verification / regression ledger above the fold */}
+      {prioritizeVerification ? verificationLedgerNode : null}
+
       {/* 2. Primary Findings List */}
       {primaryFindings.length > 0 ? (
         <div className="space-y-3" data-testid="expert-findings-list">
@@ -558,120 +577,112 @@ export function CheckupExpertView({
         </div>
       ) : null}
 
-      {/* 3. Sticky Apply Confirmation Bar */}
+      {/* 3. Sticky Apply Confirmation Bar — flush with modal scrollport bottom so no content peeks underneath */}
       {anySelectable && overview.viewer_is_owner && !externalMode ? (
         <div
-          className="sticky bottom-0 z-10 space-y-2.5 rounded-xl border border-border bg-card/95 p-3.5 shadow-md backdrop-blur-xs"
+          className="sticky bottom-0 z-10 -mx-5 border-t border-border bg-card/95 px-5 py-3.5 shadow-md backdrop-blur-sm"
           data-testid="expert-sticky-apply-bar"
         >
-          {applyPending || applyStage !== "idle" ? (
-            <div
-              aria-live="polite"
-              className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"
-              data-testid="apply-step-progress"
-            >
-              {(["snapshot", "write", "verify"] as const).map((step, idx) => {
-                const active = applyStage === step;
-                const stageOrder = {
-                  idle: -1,
-                  snapshot: 0,
-                  write: 1,
-                  verify: 2,
-                };
-                const completed = stageOrder[applyStage] > idx;
-                const stepLabel =
-                  step === "snapshot"
-                    ? t(m.applyStepSnapshot)
-                    : step === "write"
-                      ? t(m.applyStepWrite)
-                      : t(m.applyStepVerify);
-                return (
-                  <span
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-medium",
-                      active
-                        ? "bg-primary/10 text-foreground"
-                        : completed
-                          ? "text-app-success"
-                          : "text-muted-foreground/75",
-                    )}
-                    key={step}
-                  >
+          <div className="space-y-2.5">
+            {applyPending || applyStage !== "idle" ? (
+              <div
+                aria-live="polite"
+                className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"
+                data-testid="apply-step-progress"
+              >
+                {(["snapshot", "write", "verify"] as const).map((step, idx) => {
+                  const active = applyStage === step;
+                  const stageOrder = {
+                    idle: -1,
+                    snapshot: 0,
+                    write: 1,
+                    verify: 2,
+                  };
+                  const completed = stageOrder[applyStage] > idx;
+                  const stepLabel =
+                    step === "snapshot"
+                      ? t(m.applyStepSnapshot)
+                      : step === "write"
+                        ? t(m.applyStepWrite)
+                        : t(m.applyStepVerify);
+                  return (
                     <span
-                      aria-hidden="true"
                       className={cn(
-                        "size-1.5 rounded-full",
+                        "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-medium",
                         active
-                          ? "bg-primary motion-safe:animate-pulse"
+                          ? "bg-primary/10 text-foreground"
                           : completed
-                            ? "bg-telemetry-ok"
-                            : "bg-border",
+                            ? "text-app-success"
+                            : "text-muted-foreground/75",
                       )}
-                    />
-                    <span>{stepLabel}</span>
-                  </span>
-                );
-              })}
-            </div>
-          ) : null}
+                      key={step}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "size-1.5 rounded-full",
+                          active
+                            ? "bg-primary motion-safe:animate-pulse"
+                            : completed
+                              ? "bg-telemetry-ok"
+                              : "bg-border",
+                        )}
+                      />
+                      <span>{stepLabel}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            ) : null}
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-xs font-medium tabular-nums text-foreground">
-                {t(m.applySelectedCount, { count: selectedWritable.length })}
-              </p>
-              <p className="text-[11px] tabular-nums text-muted-foreground">
-                {selectedWritable.length === 0
-                  ? t(m.applyHotNotice)
-                  : reloadFinding
-                    ? reloadFinding.model_id
-                      ? t(m.applyReloadNotice, {
-                          model: reloadFinding.model_id,
-                          seconds: Math.max(1, maxReloadSec || 6),
-                        })
-                      : t(m.applyReloadGenericNotice, {
-                          seconds: Math.max(1, maxReloadSec || 6),
-                        })
-                    : t(m.applyHotNotice)}
-              </p>
-            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs font-medium tabular-nums text-foreground">
+                  {t(m.applySelectedCount, { count: selectedWritable.length })}
+                </p>
+                <p className="text-[11px] tabular-nums text-muted-foreground">
+                  {selectedWritable.length === 0
+                    ? t(m.applyHotNotice)
+                    : reloadFinding
+                      ? reloadFinding.model_id
+                        ? t(m.applyReloadNotice, {
+                            model: reloadFinding.model_id,
+                            seconds: Math.max(1, maxReloadSec || 6),
+                          })
+                        : t(m.applyReloadGenericNotice, {
+                            seconds: Math.max(1, maxReloadSec || 6),
+                          })
+                      : t(m.applyHotNotice)}
+                </p>
+              </div>
 
-            <Button
-              data-testid="expert-apply-selected-button"
-              data-voice-risk="confirm"
-              disabled={
-                !canOperate || selectedWritable.length === 0 || applyPending
-              }
-              loading={applyPending}
-              onClick={onApplySelected}
-              size="compact"
-              title={offline ? t(m.offlineReadOnlyHint) : undefined}
-              tone="primary"
-            >
-              {applyPending
-                ? t(m.applyingButton)
-                : selectedWritable.length > 0
-                  ? t(m.applyButtonWithCount, {
-                      count: selectedWritable.length,
-                    })
-                  : t(m.applyButton)}
-            </Button>
+              <Button
+                data-testid="expert-apply-selected-button"
+                data-voice-risk="confirm"
+                disabled={
+                  !canOperate || selectedWritable.length === 0 || applyPending
+                }
+                loading={applyPending}
+                onClick={onApplySelected}
+                size="compact"
+                title={offline ? t(m.offlineReadOnlyHint) : undefined}
+                tone="primary"
+              >
+                {applyPending
+                  ? t(m.applyingButton)
+                  : selectedWritable.length > 0
+                    ? t(m.applyButtonWithCount, {
+                        count: selectedWritable.length,
+                      })
+                    : t(m.applyButton)}
+              </Button>
+            </div>
           </div>
         </div>
       ) : null}
 
-      {/* 4. Verification & Snapshot Ledger */}
-      <CheckupVerificationLedger
-        offline={offline}
-        onClearRollbackState={onClearRollbackState}
-        onRollback={onRollback}
-        rollbackConflict={rollbackConflict}
-        rollbackError={rollbackError}
-        rollbackPending={rollbackPending}
-        snapshots={overview.snapshots}
-        verification={overview.active_verification}
-        viewerIsOwner={overview.viewer_is_owner}
-      />
+      {/* 4. Verification & Snapshot Ledger (when no active verification is elevated above) */}
+      {!prioritizeVerification ? verificationLedgerNode : null}
 
       {/* 5. Quiet Policy Evolution Notice (no fake disabled toggle) */}
       <div

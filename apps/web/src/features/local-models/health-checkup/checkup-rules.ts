@@ -229,8 +229,9 @@ export function resolveLocalAgentComputerId(
 }
 
 export function rankFindings(
-  findings: readonly LocalHealthFinding[],
+  findings: readonly LocalHealthFinding[] | null | undefined,
 ): readonly LocalHealthFinding[] {
+  if (!findings || findings.length === 0) return [];
   return [...findings]
     .filter((item) => !item.dismissed)
     .sort((a, b) => {
@@ -865,8 +866,10 @@ export function buildExternalEngineCommands(
     "engine" | "manual_commands" | "model_id" | "param_diffs"
   >,
 ): readonly ExternalCommandItem[] {
-  if (finding.manual_commands.length > 0) {
-    return finding.manual_commands
+  const manualCommands = finding.manual_commands ?? [];
+  const paramDiffs = finding.param_diffs ?? [];
+  if (manualCommands.length > 0) {
+    return manualCommands
       .map((item) => ({
         engine: item.engine,
         labelCode: item.label_code,
@@ -874,11 +877,11 @@ export function buildExternalEngineCommands(
       }))
       .filter((item) => item.command.length > 0);
   }
-  if (finding.param_diffs.length === 0) return [];
+  if (paramDiffs.length === 0) return [];
 
   if (finding.engine === "ollama") {
     const envPairs: string[] = [];
-    for (const diff of finding.param_diffs) {
+    for (const diff of paramDiffs) {
       const envName = OLLAMA_KNOB_ENV_MAP[diff.knob_key];
       if (!envName) continue;
       const value =
@@ -901,7 +904,7 @@ export function buildExternalEngineCommands(
 
   if (finding.engine === "lmstudio") {
     const flags: string[] = [];
-    for (const diff of finding.param_diffs) {
+    for (const diff of paramDiffs) {
       if (diff.knob_key === "n_ctx" || diff.knob_key === "context_window") {
         flags.push("--context-length", escapeShellArg(diff.after_value));
       } else if (diff.knob_key === "idle_ttl_sec") {
@@ -923,7 +926,7 @@ export function buildExternalEngineCommands(
 
   if (finding.engine === "llamacpp") {
     const flags: string[] = [];
-    for (const diff of finding.param_diffs) {
+    for (const diff of paramDiffs) {
       const flag = LLAMACPP_KNOB_FLAG_MAP[diff.knob_key];
       if (!flag) continue;
       flags.push(flag, escapeShellArg(diff.after_value));
@@ -939,7 +942,7 @@ export function buildExternalEngineCommands(
     }
   }
 
-  const fallbackLines = finding.param_diffs.map((diff) => {
+  const fallbackLines = paramDiffs.map((diff) => {
     const safeKey = diff.knob_key.replace(/[^A-Za-z0-9_]/gu, "_").toUpperCase();
     return `${safeKey || "PARAM"}=${escapeShellArg(diff.after_value)}`;
   });

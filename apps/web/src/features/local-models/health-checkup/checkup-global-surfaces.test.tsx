@@ -177,8 +177,13 @@ describe("L1 global surfaces & L0 slot", () => {
     expect(notice).toBeInTheDocument();
     expect(notice.textContent ?? "").not.toMatch(FORBIDDEN_SIMPLE_JARGON_RE);
 
-    // 3. Clicking "Remind in 7 days" hides immediately and calls backend dismiss API.
-    fireEvent.click(screen.getByTestId("simple-notice-snooze-button"));
+    // 3. Real browser pointer sequence (pointerdown -> click) must NOT tear down the notice before onClick fires.
+    const snoozeButton = screen.getByTestId("simple-notice-snooze-button");
+    fireEvent.pointerDown(snoozeButton);
+    expect(
+      screen.getByTestId("simple-mode-checkup-notice"),
+    ).toBeInTheDocument();
+    fireEvent.click(snoozeButton);
     expect(screen.queryByTestId("simple-mode-checkup-notice")).toBeNull();
     await act(async () => {
       await Promise.resolve();

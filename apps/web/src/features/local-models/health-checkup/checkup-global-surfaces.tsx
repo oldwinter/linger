@@ -132,18 +132,22 @@ function SimpleModeCheckupNoticeConnected({
     openModalComputerId === null;
 
   // Strictly keyed on primitive `eligible` so parent rerenders never reset the 2.5s timer.
+  // Once revealed, user clicks inside the notice must reach their button handlers without
+  // capture-phase `pointerdown` tearing down the strip first (same contract as `mode-controls.tsx`).
   useEffect(() => {
     if (!eligible) {
       setIdleReady(false);
       return;
     }
+    let revealed = false;
     let timer = window.setTimeout(checkIdle, SIMPLE_IDLE_DEBOUNCE_MS);
     function checkIdle() {
       if (hasBlockingOverlayOrHiddenPage()) return;
+      revealed = true;
       setIdleReady(true);
     }
     function postpone() {
-      setIdleReady(false);
+      if (revealed) return;
       window.clearTimeout(timer);
       timer = window.setTimeout(checkIdle, SIMPLE_IDLE_DEBOUNCE_MS);
     }
