@@ -159,10 +159,16 @@ export function useModeMenu() {
         { label: t(m.preview), onSelect: () => mode.explore() },
       );
     if (onboarding) {
-      items.push({
-        label: t(onboardingLxEntryMessages.guideLabel),
-        onSelect: () => onboarding.openGuide({ mode: "revisit" }),
-      });
+      items.push(
+        {
+          label: t(onboardingLxEntryMessages.pairPhoneLabel),
+          onSelect: () => onboarding.openPhonePairing(),
+        },
+        {
+          label: t(onboardingLxEntryMessages.guideLabel),
+          onSelect: () => onboarding.openGuide({ mode: "revisit" }),
+        },
+      );
     }
   }
   return {
@@ -193,6 +199,10 @@ export function ModeCommands({
     },
     ...(onboarding
       ? [
+          {
+            label: t(onboardingLxEntryMessages.pairPhoneLabel),
+            onSelect: () => onboarding.openPhonePairing(),
+          },
           {
             label: t(onboardingLxEntryMessages.guideLabel),
             onSelect: () => onboarding.openGuide({ mode: "revisit" }),

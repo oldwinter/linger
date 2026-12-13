@@ -47,6 +47,11 @@ const LazyChecklistDrawer = lazy(async () => ({
   default: (await import("./checklist-drawer")).OnboardingLxChecklistDrawer,
 }));
 
+const LazyQuickPhonePairingModal = lazy(async () => ({
+  default: (await import("./quick-phone-pairing-modal"))
+    .OnboardingLxQuickPhonePairingModal,
+}));
+
 export function OnboardingLxProvider({
   accountId,
   tenantId,
@@ -94,6 +99,7 @@ export function OnboardingLxProvider({
   );
   const [modalStep, setModalStep] = useState<1 | 2>(isDesktop ? 1 : 2);
   const [checklistOpen, setChecklistOpen] = useState(false);
+  const [phonePairingOpen, setPhonePairingOpen] = useState(false);
   const autoOpenedRef = useRef(false);
   const composerRef = useRef<OnboardingLxComposerHook | null>(null);
 
@@ -152,6 +158,12 @@ export function OnboardingLxProvider({
     const offOpen = desktopApi.onOpen((request) => {
       if (!active) return;
       setChecklistOpen(false);
+      if (request.surface === "pair_phone") {
+        setModalOpen(false);
+        setPhonePairingOpen(true);
+        return;
+      }
+      setPhonePairingOpen(false);
       setModalMode(request.mode ?? "revisit");
       setModalStep(request.step ?? 1);
       setModalOpen(true);
@@ -208,12 +220,23 @@ export function OnboardingLxProvider({
       readonly step?: 1 | 2;
     }) => {
       setChecklistOpen(false);
+      setPhonePairingOpen(false);
       setModalMode(options?.mode ?? "revisit");
       setModalStep(options?.step ?? (isDesktop ? 1 : 2));
       setModalOpen(true);
     },
     [isDesktop],
   );
+
+  const openPhonePairing = useCallback(() => {
+    setChecklistOpen(false);
+    setModalOpen(false);
+    setPhonePairingOpen(true);
+  }, []);
+
+  const closePhonePairing = useCallback(() => {
+    setPhonePairingOpen(false);
+  }, []);
 
   const closeGuide = useCallback(
     (options?: { readonly skipped?: boolean }) => {
@@ -331,6 +354,7 @@ export function OnboardingLxProvider({
     (section: string) => {
       setChecklistOpen(false);
       setModalOpen(false);
+      setPhonePairingOpen(false);
       void navigate(`/t/${encodeURIComponent(tenantId)}/settings/${section}`);
     },
     [navigate, tenantId],
@@ -357,8 +381,11 @@ export function OnboardingLxProvider({
       modalMode,
       modalStep,
       checklistOpen,
+      phonePairingOpen,
       openGuide,
       closeGuide,
+      openPhonePairing,
+      closePhonePairing,
       setChecklistOpen,
       setChecklistDismissed,
       recordMilestone,
@@ -384,8 +411,11 @@ export function OnboardingLxProvider({
       modalMode,
       modalStep,
       checklistOpen,
+      phonePairingOpen,
       openGuide,
       closeGuide,
+      openPhonePairing,
+      closePhonePairing,
       setChecklistDismissed,
       recordMilestone,
       refreshRadar,
@@ -412,6 +442,11 @@ export function OnboardingLxProvider({
       {checklistOpen ? (
         <Suspense fallback={null}>
           <LazyChecklistDrawer />
+        </Suspense>
+      ) : null}
+      {phonePairingOpen ? (
+        <Suspense fallback={null}>
+          <LazyQuickPhonePairingModal />
         </Suspense>
       ) : null}
     </OnboardingLxContext>

@@ -93,6 +93,7 @@ export const trayMessages = defineMessages("tray", {
   connect: "Connect This Computer…",
   preventSleep: "Keep Awake While Idle",
   mobileCompanion: "Mobile Companion…",
+  pairPhone: "Pair Phone…",
   hudIsland: "Dynamic Island HUD",
   resetHudPosition: "Reset HUD to Top Center",
   showLogs: "Show Logs",
