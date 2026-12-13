@@ -461,7 +461,7 @@ jobs:
     timeout-minutes: 25
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      WEB_INSTALLER_OUT: ${{ runner.temp }}/web-installer-out
+      WEB_INSTALLER_OUT: ${{ github.workspace }}/.linger-runtime/web-installer-out
     steps:
       - uses: actions/checkout@v7
         with:
@@ -508,9 +508,8 @@ jobs:
           mkdir -p "$keys"
           prefix="LingerX-Installer-$RELEASE_VERSION"
           args=(
-            --bin "$WEB_INSTALLER_OUT/$prefix-macos-arm64"
-            --out-dmg "$WEB_INSTALLER_OUT/$prefix-macos-arm64.dmg"
-            --version "$RELEASE_VERSION"
+            --app-bundle "$WEB_INSTALLER_OUT/LingerX Installer.app"
+            --output-dmg "$WEB_INSTALLER_OUT/$prefix-macos-arm64.dmg"
           )
           if [ -n "$MACOS_DEVELOPER_ID_P12_BASE64" ]; then
             printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | base64 -d >"$keys/developer-id.p12"
