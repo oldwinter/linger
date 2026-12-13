@@ -804,6 +804,11 @@ fun HelperDetailScreen(
             hostName = hostName,
             errorMessage = ui.error,
             onRefreshPreview = { controller.loadCompletionPreview(helper.id, preview.goalId) },
+            onOpenTargetDetail = { targetId ->
+                completingGoal = null
+                controller.clearPreviews()
+                onOpenHelper(targetId)
+            },
             onConfirm = { summary, targetId, selectedIds, attemptKey ->
                 controller.completeGoal(
                     helperId = helper.id,

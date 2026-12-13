@@ -303,38 +303,117 @@ object HelpersOrganizer {
 
     /**
      * Zero-selection goal completion is always allowed; once any candidate item is selected,
-     * the user must explicitly choose an available permitted target helper.
+     * the user must explicitly choose an available permitted target helper that is visually
+     * distinguishable from other same-named targets.
      */
     fun canConfirmGoalCompletion(
         selectedItemIds: Set<String>,
         selectedTargetId: String?,
         targets: List<HelperHandoffTargetDto>,
-    ): Boolean = selectedItemIds.isEmpty() || resolveSelectedHandoffTarget(selectedTargetId, targets) != null
+        hostName: String = "",
+    ): Boolean {
+        if (selectedItemIds.isEmpty()) return true
+        val active = resolveSelectedHandoffTarget(selectedTargetId, targets) ?: return false
+        return !isTargetIndistinguishableDuplicate(active, targets, hostName)
+    }
+
+    /**
+     * Returns a friendly human-readable device name, or "" when the value looks like a raw
+     * IP address, host:port, URL, DNS hostname, or internal identifier.
+     */
+    fun friendlyHostDisplayName(rawHostName: String): String {
+        val trimmed = rawHostName.trim()
+        if (trimmed.isEmpty()) return ""
+        val lower = trimmed.lowercase()
+        if (lower.contains("://") || lower == "localhost" || lower.startsWith("localhost:")) return ""
+        if (lower.startsWith("actor_") || lower.startsWith("host_") || lower.startsWith("agent_")) return ""
+        if (IPV4_OR_IPV6_PATTERN.matches(trimmed) || HOST_PORT_PATTERN.matches(trimmed)) return ""
+        if (DNS_HOSTNAME_PATTERN.matches(lower)) return ""
+        return trimmed
+    }
+
+    fun hasDuplicateTargetName(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+    ): Boolean {
+        val normName = target.name.trim().lowercase()
+        return allTargets.count { it.name.trim().lowercase() == normName } > 1
+    }
 
     /**
      * Produces a user-facing distinguishing subtitle for a handoff target without ever
-     * exposing internal actor/helper IDs. Uses visible description/summary/rule and adds
-     * readable time/device context when duplicate names exist.
+     * exposing host IP/port/URLs or internal actor/helper IDs. Uses visible description,
+     * summary, rule, friendly device name, and readable time context when duplicate names exist.
      */
     fun handoffTargetSubtitle(
         target: HelperHandoffTargetDto,
         allTargets: List<HelperHandoffTargetDto>,
         hostName: String = "",
     ): String {
-        val normName = target.name.trim().lowercase()
-        val hasDuplicateName = allTargets.count { it.name.trim().lowercase() == normName } > 1
-        val detail = target.description.trim()
-            .ifBlank { target.summary.trim() }
-            .ifBlank { target.rule.trim() }
-        if (!hasDuplicateName) return detail
+        val detail = primaryTargetDetail(target)
+        if (!hasDuplicateTargetName(target, allTargets)) return detail
+        val friendlyHost = friendlyHostDisplayName(hostName)
         val timeLabel = formatReadableTimestamp(target.updatedAt)
+        return listOf(detail, friendlyHost, timeLabel)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+    }
+
+    /**
+     * Produces a short distinguishing label for the bottom confirmation summary when a
+     * duplicate-named target is chosen, so users can still verify which duplicate they picked
+     * after scrolling down. Returns "" for uniquely named targets.
+     */
+    fun handoffConfirmDetail(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+        hostName: String = "",
+    ): String {
+        if (!hasDuplicateTargetName(target, allTargets)) return ""
+        val detail = ellipsizeDetail(primaryTargetDetail(target), maxLen = 36)
+        val friendlyHost = friendlyHostDisplayName(hostName)
+        val normName = target.name.trim().lowercase()
+        val sameNamePeers = allTargets.filter { it.helperId != target.helperId && it.name.trim().lowercase() == normName }
+        val detailIsUnique = detail.isNotBlank() && sameNamePeers.none {
+            ellipsizeDetail(primaryTargetDetail(it), maxLen = 36).equals(detail, ignoreCase = true)
+        }
         val parts = buildList {
             if (detail.isNotBlank()) add(detail)
-            if (hostName.isNotBlank()) add(hostName.trim())
-            if (timeLabel.isNotBlank()) add(timeLabel)
+            if (friendlyHost.isNotBlank()) add(friendlyHost)
+            if (!detailIsUnique) {
+                val timeLabel = formatReadableTimestamp(target.updatedAt)
+                if (timeLabel.isNotBlank()) add(timeLabel)
+            }
         }
         return parts.joinToString(" · ")
     }
+
+    /**
+     * Returns true when another target shares both the same name and the exact same
+     * user-visible distinguishing subtitle, making accidental mis-handoff possible unless
+     * the user inspects or renames one of them first.
+     */
+    fun isTargetIndistinguishableDuplicate(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+        hostName: String = "",
+    ): Boolean {
+        val normName = target.name.trim().lowercase()
+        val peers = allTargets.filter {
+            it.permitted && it.helperId != target.helperId && it.name.trim().lowercase() == normName
+        }
+        if (peers.isEmpty()) return false
+        val mySub = handoffTargetSubtitle(target, allTargets, hostName).trim().lowercase()
+        return peers.any { handoffTargetSubtitle(it, allTargets, hostName).trim().lowercase() == mySub }
+    }
+
+    private fun primaryTargetDetail(target: HelperHandoffTargetDto): String =
+        target.description.trim()
+            .ifBlank { target.summary.trim() }
+            .ifBlank { target.rule.trim() }
+
+    private fun ellipsizeDetail(text: String, maxLen: Int): String =
+        if (text.length <= maxLen) text else text.take(maxLen - 1).trimEnd() + "…"
 
     private fun formatReadableTimestamp(iso: String): String {
         val raw = iso.trim()
@@ -343,4 +422,8 @@ object HelpersOrganizer {
         val timePart = raw.substring(11, 16)
         return "$datePart $timePart"
     }
+
+    private val IPV4_OR_IPV6_PATTERN = Regex("""^(\[?[0-9a-fA-F:]+\]?|\d{1,3}(\.\d{1,3}){3})(:\d+)?$""")
+    private val HOST_PORT_PATTERN = Regex("""^[^\s/:]+:\d+$""")
+    private val DNS_HOSTNAME_PATTERN = Regex("""^[a-z0-9-]+(\.[a-z0-9-]+)+$""")
 }

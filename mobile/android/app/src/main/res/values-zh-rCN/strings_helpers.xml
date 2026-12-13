@@ -15,7 +15,7 @@
     <string name="helpers_more_actions_a11y">更多助手操作</string>
     <string name="helpers_offline_banner">离线模式 · 显示已同步助手，修改会在重连后处理。</string>
     <string name="helpers_empty_title">还没有助手</string>
-    <string name="helpers_empty_body">用一句话告诉 Linger 你想办什么，再选择它帮你的方式。</string>
+    <string name="helpers_empty_body">用一句话告诉 LingerX 你想办什么，再选择它帮你的方式。</string>
     <string name="helpers_empty_search_title">没有匹配的助手</string>
     <string name="helpers_empty_search_body">换个关键词试试，或查看下方的已归档记录。</string>
     <string name="helpers_error_load">暂时无法刷新助手</string>
@@ -112,7 +112,7 @@
     <string name="helpers_detail_collab_section">参与的协作对话</string>
     <string name="helpers_detail_remove_collab">移出协作</string>
     <string name="helpers_detail_recent_chat">最近对话</string>
-    <string name="helpers_detail_composer_placeholder">给 %1$s 发消息...</string>
+    <string name="helpers_detail_composer_placeholder">给 %1$s 发消息…</string>
     <string name="helpers_detail_composer_archived">已归档助手仅供只读查看</string>
     <string name="helpers_detail_send_a11y">发送消息</string>
     <string name="helpers_detail_queued_offline_toast">已暂存到本地离线队列，重连后同步</string>
@@ -136,9 +136,14 @@
     <string name="helpers_complete_pick_target_prompt">请先在上方明确选择一位活跃接收助手，再交接已选的 %1$d 项内容。</string>
     <string name="helpers_complete_target_unavailable">之前选择的接收助手已不可用，请重新选择一位活跃助手后再交接。</string>
     <string name="helpers_complete_confirm_summary">将把已选的 %1$d 项内容交接给「%2$s」。</string>
-    <string name="helpers_complete_select_target_action">请先选接收助手</string>
+    <string name="helpers_complete_confirm_summary_with_detail">将把已选的 %1$d 项内容交接给「%2$s」（%3$s）。</string>
+    <string name="helpers_complete_duplicate_ambiguous_warning">有多位助手名称与说明完全相同，请先点「查看」核对或改名区分后再交接。</string>
+    <string name="helpers_complete_inspect_target">查看</string>
+    <string name="helpers_complete_select_target_action">先选接收助手</string>
+    <string name="helpers_complete_distinguish_first_action">先核对区分</string>
     <string name="helpers_complete_confirm">仅完成目标</string>
     <string name="helpers_complete_confirm_with_handoff">完成并交接（%1$d 项）</string>
+    <string name="helpers_complete_confirm_short_handoff">确认交接（%1$d 项）</string>
     <string name="helpers_complete_confirm_with_handoff_target">交接 %1$d 项给 %2$s</string>
     <string name="helpers_complete_done_toast">目标已完成</string>
     <string name="helpers_complete_handoff_done_toast">目标已完成，并交接了 %1$d 项内容</string>

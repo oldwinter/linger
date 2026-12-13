@@ -387,6 +387,7 @@ fun CompleteGoalSheet(
     hostName: String = "",
     errorMessage: String? = null,
     onRefreshPreview: () -> Unit = {},
+    onOpenTargetDetail: (String) -> Unit = {},
     onConfirm: (summary: String, targetHelperId: String?, selectedItemIds: List<String>, idempotencyKey: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -523,6 +524,7 @@ fun CompleteGoalSheet(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             permittedTargets.forEach { target ->
                                 val isSel = activeTarget?.helperId == target.helperId
+                                val hasDupName = HelpersOrganizer.hasDuplicateTargetName(target, permittedTargets)
                                 val targetSubtitle = HelpersOrganizer.handoffTargetSubtitle(target, permittedTargets, hostName)
                                 Row(
                                     modifier = Modifier
@@ -574,6 +576,18 @@ fun CompleteGoalSheet(
                                             )
                                         }
                                     }
+                                    if (hasDupName) {
+                                        Text(
+                                            text = stringResource(R.string.helpers_complete_inspect_target),
+                                            style = TownTheme.typography.badge,
+                                            color = colors.ink,
+                                            modifier = Modifier
+                                                .clip(TownTheme.shapes.badge)
+                                                .background(colors.muted)
+                                                .clickable(role = Role.Button) { onOpenTargetDetail(target.helperId) }
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        )
+                                    }
                                     TownBadge(label = helperKindLabel(HelperKind.fromWire(target.kind)))
                                 }
                             }
@@ -582,22 +596,40 @@ fun CompleteGoalSheet(
                 }
             }
 
-            val handoffReady = HelpersOrganizer.canConfirmGoalCompletion(selectedIds, targetHelperId, permittedTargets)
+            val targetAmbiguous = activeTarget != null &&
+                HelpersOrganizer.isTargetIndistinguishableDuplicate(activeTarget, permittedTargets, hostName)
+            val handoffReady = HelpersOrganizer.canConfirmGoalCompletion(selectedIds, targetHelperId, permittedTargets, hostName)
+            val confirmDetail = activeTarget?.let {
+                HelpersOrganizer.handoffConfirmDetail(it, permittedTargets, hostName)
+            }.orEmpty()
             if (selectedIds.isNotEmpty()) {
                 TownNoticeBanner(
-                    message = if (activeTarget != null) {
-                        stringResource(R.string.helpers_complete_confirm_summary, selectedIds.size, activeTarget.name)
-                    } else {
-                        stringResource(R.string.helpers_complete_pick_target_prompt, selectedIds.size)
+                    message = when {
+                        activeTarget == null -> stringResource(R.string.helpers_complete_pick_target_prompt, selectedIds.size)
+                        targetAmbiguous -> stringResource(R.string.helpers_complete_duplicate_ambiguous_warning)
+                        confirmDetail.isNotBlank() -> stringResource(
+                            R.string.helpers_complete_confirm_summary_with_detail,
+                            selectedIds.size,
+                            activeTarget.name,
+                            confirmDetail,
+                        )
+                        else -> stringResource(R.string.helpers_complete_confirm_summary, selectedIds.size, activeTarget.name)
                     },
                     isError = false,
-                    isWarning = activeTarget == null,
+                    isWarning = activeTarget == null || targetAmbiguous,
+                    actionLabel = if (targetAmbiguous) stringResource(R.string.helpers_complete_inspect_target) else null,
+                    onAction = if (targetAmbiguous) {
+                        { onOpenTargetDetail(activeTarget.helperId) }
+                    } else {
+                        null
+                    },
                 )
             }
             val confirmLabel = when {
                 selectedIds.isEmpty() -> stringResource(R.string.helpers_complete_confirm)
                 activeTarget == null -> stringResource(R.string.helpers_complete_select_target_action)
-                else -> stringResource(R.string.helpers_complete_confirm_with_handoff_target, selectedIds.size, activeTarget.name)
+                targetAmbiguous -> stringResource(R.string.helpers_complete_distinguish_first_action)
+                else -> stringResource(R.string.helpers_complete_confirm_short_handoff, selectedIds.size)
             }
 
             Row(

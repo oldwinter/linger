@@ -349,7 +349,7 @@ class HelpersModelsAndControllerTest {
         assertNull(HelpersOrganizer.resolveSelectedHandoffTarget(t2.helperId, listOf(t1)))
         assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), t2.helperId, listOf(t1)))
 
-        // Duplicate names are disambiguated by user-facing description/host/time without exposing internal IDs.
+        // Duplicate names are disambiguated by user-facing description/friendly host/time without exposing internal IDs or addresses.
         val sub1 = HelpersOrganizer.handoffTargetSubtitle(t1, targets, hostName = "Studio Mac")
         val sub2 = HelpersOrganizer.handoffTargetSubtitle(t2, targets, hostName = "Studio Mac")
         assertTrue(sub1.contains("Kitchen appliances") && sub1.contains("Studio Mac"))
@@ -357,6 +357,50 @@ class HelpersModelsAndControllerTest {
         assertFalse(sub1.contains("actor_first_111"))
         assertFalse(sub2.contains("actor_second_222"))
         assertTrue(sub1 != sub2)
+
+        // Raw host IP/port/URL/DNS addresses and internal IDs are omitted from subtitles and confirmation details.
+        assertEquals("", HelpersOrganizer.friendlyHostDisplayName("127.0.0.1:18580"))
+        assertEquals("", HelpersOrganizer.friendlyHostDisplayName("10.0.2.2:18580"))
+        assertEquals("", HelpersOrganizer.friendlyHostDisplayName("https://mac.tail123.ts.net"))
+        assertEquals("", HelpersOrganizer.friendlyHostDisplayName("mac.local"))
+        assertEquals("", HelpersOrganizer.friendlyHostDisplayName("localhost:18580"))
+        assertEquals("", HelpersOrganizer.friendlyHostDisplayName("actor_abc123"))
+        assertEquals("Studio Mac", HelpersOrganizer.friendlyHostDisplayName(" Studio Mac "))
+
+        val subWithAddr = HelpersOrganizer.handoffTargetSubtitle(t1, targets, hostName = "127.0.0.1:18580")
+        assertTrue(subWithAddr.contains("Kitchen appliances"))
+        assertFalse(subWithAddr.contains("127.0.0.1"))
+        assertFalse(subWithAddr.contains("18580"))
+
+        val confirm1 = HelpersOrganizer.handoffConfirmDetail(t1, targets, hostName = "127.0.0.1:18580")
+        val confirm2 = HelpersOrganizer.handoffConfirmDetail(t2, targets, hostName = "127.0.0.1:18580")
+        assertEquals("Kitchen appliances", confirm1)
+        assertEquals("Heating and plumbing", confirm2)
+        assertEquals("Kitchen appliances · Studio Mac", HelpersOrganizer.handoffConfirmDetail(t1, targets, hostName = "Studio Mac"))
+        assertEquals("", HelpersOrganizer.handoffConfirmDetail(t1, listOf(t1), hostName = "Studio Mac"))
+
+        // Completely indistinguishable duplicates (same name, description, minute, device) are flagged and blocked until distinguished.
+        val dupA = HelperHandoffTargetDto(
+            helperId = "actor_dup_a",
+            name = "Gateway Collab Helper",
+            kind = "goal",
+            description = "Shared task",
+            updatedAt = "2026-12-13T08:53:10Z",
+            permitted = true,
+        )
+        val dupB = HelperHandoffTargetDto(
+            helperId = "actor_dup_b",
+            name = "Gateway Collab Helper",
+            kind = "goal",
+            description = "Shared task",
+            updatedAt = "2026-12-13T08:53:42Z",
+            permitted = true,
+        )
+        val identicalTargets = listOf(dupA, dupB)
+        assertTrue(HelpersOrganizer.isTargetIndistinguishableDuplicate(dupA, identicalTargets, hostName = "127.0.0.1:18580"))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), dupA.helperId, identicalTargets, hostName = "127.0.0.1:18580"))
+        assertFalse(HelpersOrganizer.isTargetIndistinguishableDuplicate(t2, targets, hostName = "127.0.0.1:18580"))
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), t2.helperId, targets, hostName = "127.0.0.1:18580"))
 
         // Controller defense-in-depth: refuses to dispatch when items are selected but recipient is missing.
         val dispatcher = Dispatchers.Unconfined
