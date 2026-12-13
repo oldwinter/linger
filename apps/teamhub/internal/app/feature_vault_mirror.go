@@ -41,7 +41,7 @@ func (a *App) registerVaultMirror() {
 	mirrorRoot := strings.TrimSpace(a.cfg.VaultMirrorRoot)
 	recoveryRoot := strings.TrimSpace(a.cfg.LocalRecoveryRoot)
 	if mirrorRoot == "" || recoveryRoot == "" {
-		baseDataDir := ""
+		var baseDataDir string
 		if strings.TrimSpace(a.cfg.ArtifactStorageRoot) != "" {
 			baseDataDir = filepath.Dir(filepath.Clean(a.cfg.ArtifactStorageRoot))
 		} else {

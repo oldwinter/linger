@@ -325,11 +325,11 @@ func ParseAgentSoul(raw string) (ParsedAgentSoul, error) {
 	}
 	var rawMap map[string]any
 	if err := yaml.Unmarshal([]byte(fmRaw), &rawMap); err != nil {
-		return ParsedAgentSoul{}, fmt.Errorf("%w: invalid SOUL.md YAML frontmatter: %v", ErrInvalid, err)
+		return ParsedAgentSoul{}, fmt.Errorf("%w: invalid SOUL.md YAML frontmatter: %w", ErrInvalid, err)
 	}
 	var fm AgentSoulFrontmatter
 	if err := yaml.Unmarshal([]byte(fmRaw), &fm); err != nil {
-		return ParsedAgentSoul{}, fmt.Errorf("%w: invalid SOUL.md YAML frontmatter: %v", ErrInvalid, err)
+		return ParsedAgentSoul{}, fmt.Errorf("%w: invalid SOUL.md YAML frontmatter: %w", ErrInvalid, err)
 	}
 	if _, ok := rawMap["name"]; ok && strings.TrimSpace(fm.Name) != "" {
 		parsed.HasName = true
@@ -384,11 +384,11 @@ func ParseAgentMemory(raw string) (ParsedAgentMemory, error) {
 	}
 	var rawMap map[string]any
 	if err := yaml.Unmarshal([]byte(fmRaw), &rawMap); err != nil {
-		return ParsedAgentMemory{}, fmt.Errorf("%w: invalid MEMORY.md YAML frontmatter: %v", ErrInvalid, err)
+		return ParsedAgentMemory{}, fmt.Errorf("%w: invalid MEMORY.md YAML frontmatter: %w", ErrInvalid, err)
 	}
 	var fm AgentMemoryFrontmatter
 	if err := yaml.Unmarshal([]byte(fmRaw), &fm); err != nil {
-		return ParsedAgentMemory{}, fmt.Errorf("%w: invalid MEMORY.md YAML frontmatter: %v", ErrInvalid, err)
+		return ParsedAgentMemory{}, fmt.Errorf("%w: invalid MEMORY.md YAML frontmatter: %w", ErrInvalid, err)
 	}
 	if _, ok := rawMap["summary"]; ok {
 		parsed.HasSummary = true

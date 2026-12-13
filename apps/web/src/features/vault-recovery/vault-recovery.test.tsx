@@ -258,9 +258,9 @@ function renderPage(options?: {
 describe("VaultRecoveryPage", () => {
   it("renders external edit diff and applies local changes back to authority", async () => {
     const desktopBridge: DesktopVaultMirrorBridge = {
-      openFolder: vi.fn(async () => ({ ok: true })),
-      revealPath: vi.fn(async () => ({ ok: true })),
-      openInObsidian: vi.fn(async () => ({ ok: true })),
+      openFolder: vi.fn(async () => ({ ok: true as const })),
+      revealPath: vi.fn(async () => ({ ok: true as const })),
+      openInObsidian: vi.fn(async () => ({ ok: true as const })),
     };
     const { client } = renderPage({ desktopBridge, isExpertOverride: true });
 

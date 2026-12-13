@@ -81,11 +81,11 @@ func LoadPolicy(recoveryDir string) (Policy, error) {
 	}
 	p := DefaultPolicy()
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return DefaultPolicy(), nil
+		return DefaultPolicy(), nil //nolint:nilerr // Corrupt local config falls back to safe default retention policy.
 	}
 	validated, err := ValidatePolicy(p)
 	if err != nil {
-		return DefaultPolicy(), nil
+		return DefaultPolicy(), nil //nolint:nilerr // Out-of-bounds local config falls back to safe default retention policy.
 	}
 	return validated, nil
 }
@@ -164,7 +164,9 @@ func WriteSnapshot(recoveryDir string, input WriteSnapshotInput, policy Policy) 
 			assetSummary = append(assetSummary, file.RelativePath)
 		}
 		totalBytes += int64(len(file.Content)) + int64(len(file.StructuredJSON))
-		fmt.Fprintf(compHash, "%s|%s|%s|%s\n", file.RelativePath, file.AssetKind, contentHash, structHash)
+		if _, err := fmt.Fprintf(compHash, "%s|%s|%s|%s\n", file.RelativePath, file.AssetKind, contentHash, structHash); err != nil {
+			return SnapshotManifest{}, false, err
+		}
 	}
 	compositeSHA := hex.EncodeToString(compHash.Sum(nil))
 
@@ -460,7 +462,7 @@ func StorageStats(recoveryDir string) (int, int64, error) {
 	var totalBytes int64
 	_ = filepath.WalkDir(recoveryDir, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
-			return nil
+			return nil //nolint:nilerr // Best-effort storage stats skips unreadable or concurrently removed entries.
 		}
 		if info, statErr := d.Info(); statErr == nil {
 			totalBytes += info.Size()
@@ -598,7 +600,7 @@ func sweepUnreferencedBlobs(recoveryDir string, remaining []SnapshotSummary) (in
 	removed := 0
 	_ = filepath.WalkDir(blobsRoot, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
-			return nil
+			return nil //nolint:nilerr // Best-effort blob GC skips unreadable or concurrently removed entries.
 		}
 		name := d.Name()
 		if !strings.HasSuffix(name, ".blob") {
@@ -610,7 +612,7 @@ func sweepUnreferencedBlobs(recoveryDir string, remaining []SnapshotSummary) (in
 		}
 		rel, relErr := filepath.Rel(recoveryDir, p)
 		if relErr != nil {
-			return nil
+			return nil //nolint:nilerr // Skip entries whose relative path cannot be computed safely.
 		}
 		if err := removeContainedFileAndPruneEmptyParents(recoveryDir, filepath.ToSlash(rel)); err == nil {
 			removed++

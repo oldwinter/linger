@@ -334,6 +334,7 @@ export function RecoveryTimelinePanel({
                   </Button>
                   <Button
                     aria-label={t(m.snapshotDeleteAction)}
+                    data-voice-risk="never"
                     onClick={() => setDeleteConfirmId(selectedSnapshot.id)}
                     size="compact"
                     tone="ghost"
@@ -441,6 +442,7 @@ export function RecoveryTimelinePanel({
                 {t(m.cancel)}
               </Button>
               <Button
+                data-voice-risk="never"
                 loading={deletePending}
                 onClick={() => {
                   const target = deleteConfirmId;

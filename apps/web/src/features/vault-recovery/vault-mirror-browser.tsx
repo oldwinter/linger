@@ -396,6 +396,7 @@ export function VaultMirrorBrowser({
                           </Button>
                         ) : null}
                         <Button
+                          data-voice-risk="never"
                           loading={discardPending}
                           onClick={() =>
                             void onDiscard(detail.entry.relative_path)

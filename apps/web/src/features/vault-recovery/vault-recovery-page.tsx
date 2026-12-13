@@ -550,7 +550,9 @@ export function VaultRecoveryPage({
       ) : null}
 
       {notice ? <FormFeedback tone="success">{notice}</FormFeedback> : null}
-      {errorText ? <FormFeedback tone="error">{errorText}</FormFeedback> : null}
+      {errorText ? (
+        <FormFeedback tone="danger">{errorText}</FormFeedback>
+      ) : null}
 
       {/* Segmented Tabs */}
       <div
@@ -674,7 +676,7 @@ export function VaultRecoveryPage({
           title={t(m.snapshotCreateTitle)}
         >
           <form
-            className="space-y-2"
+            className="space-y-2 px-5"
             id="vault-recovery-create-backup-form"
             onSubmit={(e) => void handleCreateManualSnapshot(e)}
           >
