@@ -140,6 +140,7 @@ describe("route-aware window title resolution", () => {
     ["/t/tenant-northstar/goals", "Goals"],
     ["/t/tenant-northstar/dashboard", "Tasks"],
     ["/t/tenant-northstar/dashboard/wi-1", "Tasks"],
+    ["/t/tenant-northstar/routines", "Routines"],
     ["/t/tenant-northstar/apps", "Connectors"],
     ["/t/tenant-northstar/settings/general", "Settings"],
     ["/t/tenant-northstar/briefing", "Bot FM & Briefing"],

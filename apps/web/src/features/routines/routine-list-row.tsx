@@ -1,0 +1,752 @@
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  ArrowUpRight01Icon,
+  CommandLineIcon,
+  Copy01Icon,
+  Delete02Icon,
+  PencilEdit01Icon,
+  PlayIcon,
+  Plug01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useEffect, useId, useState } from "react";
+import { Link } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { Spinner } from "@/components/ui/spinner";
+import { StatusPill } from "@/components/ui/status-pill";
+import { connectedAppDisplayName } from "@/features/rooms/cards/connected-app-names";
+import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { RoomAvatar } from "@/features/rooms/members/room-avatar";
+import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
+import { formatFireStatus } from "@/features/rooms/task-sidebar/reminders-panel";
+import {
+  cadenceLabel,
+  describeCronExpression,
+  formatWhen,
+  isEditableRoutine,
+  isScheduled,
+  waitEventSourceLabel,
+} from "@/features/rooms/task-sidebar/routine-cadence";
+import type {
+  TeamHubRoomListItem,
+  TeamHubRoutine,
+  TeamHubScheduledRoutine,
+} from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import {
+  canRunRoutineNow,
+  formatRelativeTimeDelta,
+  formatTabularDateTime,
+  isRoutineDone,
+  type RoutineRoomContext,
+} from "./routines-model";
+import { routinesHubMessages as m } from "./routines-page.messages";
+import { RoutineMonoChip, routinesMessages as rm } from "./routines-shared";
+
+function fireStatusTone(
+  status: NonNullable<TeamHubRoutine["last_fire_status"]>,
+): "neutral" | "success" | "warning" {
+  switch (status) {
+    case "fired":
+    case "event_triggered":
+    case "deadline_triggered":
+      return "success";
+    case "skipped_precheck":
+    case "skipped_overlap":
+    case "skipped_inactive":
+    case "skipped_closed":
+      return "warning";
+    default:
+      return "neutral";
+  }
+}
+
+function prPausedReasonLabel(
+  reason: NonNullable<NonNullable<TeamHubRoutine["watch_pr"]>["paused_reason"]>,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (reason) {
+    case "merged":
+      return t(m.prWatchPausedMerged);
+    case "closed":
+      return t(m.prWatchPausedClosed);
+    case "ready_to_merge":
+      return t(m.prWatchPausedReadyToMerge);
+    case "needs_owner":
+      return t(m.prWatchPausedNeedsOwner);
+    case "stopped":
+      return t(m.prWatchPausedStopped);
+    case "deadline_reached":
+      return t(m.prWatchPausedDeadline);
+  }
+}
+
+function CompactRoomAvatar({ room }: { room?: TeamHubRoomListItem }) {
+  if (!room) return null;
+  if (room.kind === "direct" && room.direct_peer) {
+    return (
+      <ActorAvatar
+        actorId={room.direct_peer.id}
+        kind={room.direct_peer.kind}
+        name={room.direct_peer.display_name}
+        showTitle={false}
+        size="micro"
+      />
+    );
+  }
+  return (
+    <span className="inline-flex size-4 shrink-0 items-center justify-center overflow-hidden rounded-[20%] [&_.room-avatar]:size-4!">
+      <RoomAvatar
+        members={spokenRoomFace(
+          room.member_preview ?? [],
+          room.latest_message?.author,
+        )}
+        size="nav"
+      />
+    </span>
+  );
+}
+
+export interface RoutineListRowProps {
+  readonly context: RoutineRoomContext;
+  readonly deleting: boolean;
+  readonly nowMs: number;
+  readonly onDelete: (routine: TeamHubScheduledRoutine) => void;
+  readonly onEdit: (routine: TeamHubScheduledRoutine) => void;
+  readonly onRunNow: (routine: TeamHubScheduledRoutine) => void;
+  readonly onToggle: (routine: TeamHubRoutine) => void;
+  readonly routine: TeamHubRoutine;
+  readonly running: boolean;
+  readonly showRoomBadge: boolean;
+  readonly tenantId: string;
+  readonly toggling: boolean;
+}
+
+export function RoutineListRow({
+  context,
+  deleting,
+  nowMs,
+  onDelete,
+  onEdit,
+  onRunNow,
+  onToggle,
+  routine,
+  running,
+  showRoomBadge,
+  tenantId,
+  toggling,
+}: RoutineListRowProps) {
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const detailsId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
+    "idle",
+  );
+
+  useEffect(() => {
+    if (copyState === "idle") return;
+    const timer = window.setTimeout(() => setCopyState("idle"), 2_000);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
+
+  const scheduled = isScheduled(routine);
+  const done = isRoutineDone(routine, nowMs);
+  const archived = context.isArchived;
+  const editable =
+    scheduled && !archived && !done && isEditableRoutine(routine);
+  const runnable = canRunRoutineNow(routine, archived);
+  const deletable = scheduled && !archived;
+  const toggleDisabled = archived || done || toggling;
+  const isCron = scheduled && routine.cadence.kind === "cron";
+  const isEventWait = scheduled && routine.cadence.kind === "once_wait";
+  const isOnce = scheduled && routine.cadence.kind === "once";
+  const isListener = !scheduled;
+  const watchPr = routine.watch_pr;
+
+  const scheduleSummary = scheduled
+    ? cadenceLabel(routine.cadence, t)
+    : t(routine.enabled ? rm.watchingApp : rm.notWatchingApp, {
+        app: connectedAppDisplayName(routine.listener?.app),
+      });
+
+  const wakeSummary = !scheduled
+    ? null
+    : !routine.mention_actor_id
+      ? t(rm.wakeModeMessageOnly)
+      : context.wakeTargetName
+        ? t(rm.wakeModeAgent, { name: context.wakeTargetName })
+        : t(rm.wakeModeAnyAgent);
+
+  const instructionFirstLine =
+    routine.instruction.trim().split("\n")[0]?.trim() ?? "";
+  const showInstructionPreview =
+    scheduled &&
+    instructionFirstLine.length > 0 &&
+    instructionFirstLine.toLowerCase() !== routine.name.trim().toLowerCase();
+
+  const nextRunIso = routine.enabled
+    ? (routine.next_run_at ??
+      (isEventWait ? routine.cadence.run_at : undefined))
+    : undefined;
+  const nextRunFormatted = nextRunIso
+    ? formatTabularDateTime(nextRunIso, locale)
+    : null;
+  const nextRunRelative = nextRunIso
+    ? formatRelativeTimeDelta(nextRunIso, nowMs, locale)
+    : null;
+
+  const lastFireAtFormatted = routine.last_fire_at
+    ? formatTabularDateTime(routine.last_fire_at, locale)
+    : null;
+  const lastFireLabel = routine.last_fire_status
+    ? formatFireStatus(routine.last_fire_status, t)
+    : null;
+
+  const roomChatHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(routine.room_id)}/chat`;
+
+  const statusDotClass = archived
+    ? "bg-(--app-status-warning-text)"
+    : !routine.enabled || done
+      ? "bg-muted-foreground/50"
+      : isEventWait
+        ? "bg-(--app-info)"
+        : "bg-(--app-status-success-text)";
+
+  const switchTitle = archived
+    ? t(m.archivedSwitchHint)
+    : done
+      ? t(m.doneSwitchHint)
+      : t(routine.enabled ? rm.pauseRoutine : rm.enableRoutine);
+
+  const readableCron = isCron
+    ? describeCronExpression(routine.cadence.cron_expression, t)
+    : null;
+
+  const handleCopyCron = async () => {
+    const expr = routine.cadence?.cron_expression;
+    if (!expr) return;
+    try {
+      await navigator.clipboard.writeText(expr);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+  };
+
+  return (
+    <li
+      className={cn(
+        "group/row transition-colors duration-150",
+        expanded ? "bg-app-surface-soft/50" : "hover:bg-muted/40",
+      )}
+      data-routine-id={routine.id}
+      data-testid={`global-routine-row-${routine.id}`}
+    >
+      <div className="flex flex-col gap-2.5 px-4 py-3 lg:flex-row lg:items-center lg:gap-4">
+        {/* Left: Status indicator + title + badges + schedule/instruction */}
+        <div className="flex min-w-0 flex-1 items-start gap-3">
+          <span
+            aria-hidden="true"
+            className={cn(
+              "mt-1.5 size-2 shrink-0 rounded-full",
+              statusDotClass,
+            )}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                aria-controls={detailsId}
+                aria-expanded={expanded}
+                className={cn(
+                  "min-w-0 max-w-full truncate rounded-sm text-left text-sm font-medium leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  routine.enabled && !archived
+                    ? "text-foreground hover:text-foreground/80"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setExpanded((current) => !current)}
+                type="button"
+              >
+                {routine.name}
+              </button>
+
+              {watchPr ? (
+                <StatusPill tone={watchPr.paused_reason ? "neutral" : "info"}>
+                  {t(m.badgePrWatch)}
+                </StatusPill>
+              ) : isEventWait ? (
+                <StatusPill tone="info">{t(rm.badgeEventWait)}</StatusPill>
+              ) : isCron ? (
+                <StatusPill tone="neutral">{t(rm.badgeCron)}</StatusPill>
+              ) : isListener ? (
+                <StatusPill tone="neutral">{t(m.badgeListener)}</StatusPill>
+              ) : isOnce ? (
+                <StatusPill tone="neutral">{t(m.badgeOnce)}</StatusPill>
+              ) : null}
+
+              {done ? (
+                <StatusPill tone="neutral">{t(m.badgeDone)}</StatusPill>
+              ) : !routine.enabled ? (
+                <StatusPill tone="neutral">{t(m.badgePaused)}</StatusPill>
+              ) : null}
+
+              {archived ? (
+                <StatusPill tone="warning">
+                  {t(m.groupArchivedReadOnly)}
+                </StatusPill>
+              ) : null}
+
+              {routine.model_override ? (
+                <span
+                  className="inline-flex max-w-48 items-center truncate rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono text-[11px] leading-4 text-muted-foreground"
+                  title={routine.model_override}
+                >
+                  {routine.model_override}
+                </span>
+              ) : null}
+
+              {routine.precheck_command ? (
+                <span
+                  className="inline-flex items-center gap-1 rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
+                  title={routine.precheck_command}
+                >
+                  <Icon icon={CommandLineIcon} size={11} />
+                  <span>{t(m.badgePrecheck)}</span>
+                </span>
+              ) : null}
+            </div>
+
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-5 text-muted-foreground">
+              <span className="truncate font-medium text-foreground/80">
+                {scheduleSummary}
+              </span>
+              {wakeSummary ? (
+                <>
+                  <span aria-hidden="true" className="text-muted-foreground/60">
+                    ·
+                  </span>
+                  <span className="truncate">{wakeSummary}</span>
+                </>
+              ) : null}
+              {watchPr ? (
+                <>
+                  <span aria-hidden="true" className="text-muted-foreground/60">
+                    ·
+                  </span>
+                  <span className="truncate font-mono text-[11px] tabular-nums">
+                    {t(m.prWatchAttempts, {
+                      pr: watchPr.pr_subject,
+                      attempt: watchPr.attempt,
+                      max: watchPr.max_attempts,
+                    })}
+                  </span>
+                  {watchPr.paused_reason ? (
+                    <span className="text-[11px] text-muted-foreground">
+                      ({prPausedReasonLabel(watchPr.paused_reason, t)})
+                    </span>
+                  ) : watchPr.awaiting_push ? (
+                    <span className="text-[11px] text-(--app-status-warning-text)">
+                      ({t(m.prWatchAwaitingPush)})
+                    </span>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+
+            {showInstructionPreview ? (
+              <p className="mt-0.5 truncate text-xs leading-5 text-muted-foreground">
+                {instructionFirstLine}
+              </p>
+            ) : null}
+
+            {showRoomBadge ? (
+              <div className="mt-1.5 flex items-center gap-2">
+                <Link
+                  aria-label={t(m.openSourceRoom, { name: context.roomName })}
+                  className="inline-flex max-w-56 items-center gap-1.5 rounded-md border border-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={roomChatHref}
+                >
+                  <CompactRoomAvatar room={context.room} />
+                  <span className="truncate">{context.roomName}</span>
+                  <Icon
+                    className="shrink-0 text-muted-foreground"
+                    icon={ArrowUpRight01Icon}
+                    size={11}
+                  />
+                </Link>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Middle: Tabular-nums timing strip (Next run & Last run) */}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pl-5 text-xs tabular-nums lg:shrink-0 lg:flex-col lg:items-end lg:gap-0.5 lg:pl-0">
+          <div className="flex items-center gap-1.5 whitespace-nowrap text-foreground">
+            <span className="shrink-0 text-[11px] text-muted-foreground">
+              {t(m.nextRunLabel)}
+            </span>
+            {isListener && routine.enabled && !archived ? (
+              <span className="text-xs text-muted-foreground">
+                {t(m.nextRunListening)}
+              </span>
+            ) : nextRunFormatted && !archived ? (
+              <span className="inline-flex items-baseline gap-1.5 font-medium">
+                <span>{nextRunFormatted}</span>
+                {nextRunRelative ? (
+                  <span className="text-[11px] font-normal text-muted-foreground">
+                    {nextRunRelative}
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              <span className="text-xs text-muted-foreground">
+                {t(m.nextRunNone)}
+              </span>
+            )}
+          </div>
+
+          {lastFireLabel || lastFireAtFormatted ? (
+            <div className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
+              <span className="shrink-0">{t(m.lastRunLabel)}</span>
+              {lastFireLabel ? (
+                <span
+                  className={cn(
+                    "font-medium",
+                    routine.last_fire_status &&
+                      fireStatusTone(routine.last_fire_status) === "success"
+                      ? "text-(--app-status-success-text)"
+                      : routine.last_fire_status &&
+                          fireStatusTone(routine.last_fire_status) === "warning"
+                        ? "text-(--app-status-warning-text)"
+                        : "text-muted-foreground",
+                  )}
+                >
+                  {lastFireLabel}
+                </span>
+              ) : null}
+              {lastFireAtFormatted ? (
+                <span>
+                  {lastFireLabel ? "· " : ""}
+                  {lastFireAtFormatted}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Right: Actions & Switch */}
+        <div className="flex shrink-0 items-center justify-end gap-1 pl-5 lg:pl-0">
+          {confirmingDelete && deletable ? (
+            <div
+              aria-label={t(rm.confirmRoutineDeletion)}
+              className="flex items-center gap-1.5 rounded-lg border border-destructive/30 bg-(--app-status-danger-surface) px-2 py-1"
+              role="group"
+            >
+              <span className="text-xs font-medium text-foreground">
+                {t(rm.deleteQuestion)}
+              </span>
+              <Button
+                aria-label={t(rm.confirmDeleteRoutine)}
+                data-voice-risk="never"
+                disabled={deleting}
+                loading={deleting}
+                onClick={() => onDelete(routine)}
+                size="compact"
+                tone="danger"
+                type="button"
+              >
+                {deleting ? t(rm.deleting) : t(rm.confirmDelete)}
+              </Button>
+              <Button
+                disabled={deleting}
+                onClick={() => setConfirmingDelete(false)}
+                size="compact"
+                tone="ghost"
+                type="button"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+            </div>
+          ) : (
+            <>
+              <button
+                aria-controls={detailsId}
+                aria-expanded={expanded}
+                aria-label={t(expanded ? m.collapseAction : m.inspectAction)}
+                className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-close={expanded || undefined}
+                onClick={() => setExpanded((current) => !current)}
+                title={t(expanded ? m.collapseAction : m.inspectAction)}
+                type="button"
+              >
+                <Icon
+                  icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
+                  size={14}
+                />
+              </button>
+
+              {runnable ? (
+                <button
+                  aria-label={t(m.runNowAction)}
+                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+                  disabled={running || deleting}
+                  onClick={() => onRunNow(routine)}
+                  title={t(m.runNowAction)}
+                  type="button"
+                >
+                  {running ? (
+                    <Spinner size={13} />
+                  ) : (
+                    <Icon icon={PlayIcon} size={14} />
+                  )}
+                </button>
+              ) : isListener ? (
+                <span
+                  aria-hidden="true"
+                  className="flex size-8 items-center justify-center text-muted-foreground/40"
+                  title={t(m.listenerRunHint)}
+                >
+                  <Icon icon={Plug01Icon} size={13} />
+                </span>
+              ) : null}
+
+              {editable ? (
+                <button
+                  aria-label={t(m.editAction)}
+                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                  disabled={deleting}
+                  onClick={() => onEdit(routine)}
+                  title={t(m.editAction)}
+                  type="button"
+                >
+                  <Icon icon={PencilEdit01Icon} size={14} />
+                </button>
+              ) : null}
+
+              {deletable ? (
+                <button
+                  aria-label={t(rm.deleteRoutine)}
+                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                  data-voice-risk="never"
+                  disabled={deleting || running}
+                  onClick={() => setConfirmingDelete(true)}
+                  title={t(rm.deleteRoutine)}
+                  type="button"
+                >
+                  <Icon icon={Delete02Icon} size={14} />
+                </button>
+              ) : null}
+
+              <button
+                aria-checked={routine.enabled}
+                aria-label={t(
+                  routine.enabled ? rm.pauseRoutine : rm.enableRoutine,
+                )}
+                className="group relative inline-flex h-8 min-w-10 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={toggleDisabled}
+                onClick={() => onToggle(routine)}
+                role="switch"
+                title={switchTitle}
+                type="button"
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "relative inline-flex h-4 w-7 items-center rounded-full shadow-sm transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-ring group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-card motion-reduce:transition-none",
+                    routine.enabled ? "bg-primary" : "bg-input",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "inline-block size-3 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none",
+                      routine.enabled ? "translate-x-3.5" : "translate-x-0.5",
+                    )}
+                  />
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Expandable detail inspector */}
+      {expanded ? (
+        <div
+          className="border-t border-border/60 bg-app-surface-soft/50 px-5 py-3.5 text-xs"
+          id={detailsId}
+        >
+          <dl className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-[auto_minmax(0,1fr)]">
+            {isCron ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailCronExpression)}
+                </dt>
+                <dd className="flex flex-wrap items-center gap-2">
+                  <RoutineMonoChip>
+                    {routine.cadence.cron_expression}
+                  </RoutineMonoChip>
+                  <Button
+                    aria-label={t(rm.copyCronExpression)}
+                    onClick={() => void handleCopyCron()}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon
+                      icon={copyState === "copied" ? Tick02Icon : Copy01Icon}
+                      size={12}
+                    />
+                    <span>
+                      {copyState === "copied"
+                        ? t(commonMessages.copied)
+                        : copyState === "failed"
+                          ? t(commonMessages.copyFailed)
+                          : t(commonMessages.copy)}
+                    </span>
+                  </Button>
+                </dd>
+                {readableCron ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(rm.detailSchedule)}
+                    </dt>
+                    <dd className="font-medium text-foreground">
+                      {readableCron}
+                    </dd>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+
+            {isEventWait ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailEventSource)}
+                </dt>
+                <dd className="font-medium text-foreground">
+                  {waitEventSourceLabel(routine.cadence.wait_event_source, t)}
+                </dd>
+                {routine.cadence.wait_event_key ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(rm.detailEventKey)}
+                    </dt>
+                    <dd className="min-w-0 [overflow-wrap:anywhere]">
+                      <RoutineMonoChip>
+                        {routine.cadence.wait_event_key}
+                      </RoutineMonoChip>
+                    </dd>
+                  </>
+                ) : null}
+                {routine.cadence.wait_event_kinds?.length ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(rm.detailEventFilter)}
+                    </dt>
+                    <dd className="flex flex-wrap gap-1">
+                      {routine.cadence.wait_event_kinds.map((kind) => (
+                        <RoutineMonoChip as="span" key={kind}>
+                          {kind}
+                        </RoutineMonoChip>
+                      ))}
+                    </dd>
+                  </>
+                ) : null}
+                {routine.cadence.run_at ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(rm.detailFallbackTime)}
+                    </dt>
+                    <dd className="font-medium tabular-nums text-foreground">
+                      {formatWhen(routine.cadence.run_at)}
+                    </dd>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+
+            {scheduled ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailTimezone)}
+                </dt>
+                <dd className="font-mono text-[11px] text-foreground">
+                  {routine.cadence.timezone}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.precheck_command ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.wakeModePrecheck)}
+                </dt>
+                <dd className="min-w-0">
+                  <code className="block break-all rounded bg-card px-2 py-1 font-mono text-[11px] text-foreground ring-1 ring-border">
+                    {routine.precheck_command}
+                  </code>
+                </dd>
+              </>
+            ) : null}
+
+            {routine.model_override ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(rm.detailModelOverride)}
+                </dt>
+                <dd className="font-mono text-[11px] text-foreground">
+                  {routine.model_override}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.last_fire_status || routine.last_fire_at ? (
+              <>
+                <dt className="text-muted-foreground">{t(rm.detailLastRun)}</dt>
+                <dd className="min-w-0 tabular-nums text-foreground [overflow-wrap:anywhere]">
+                  {lastFireLabel}
+                  {lastFireAtFormatted
+                    ? `${lastFireLabel ? " · " : ""}${lastFireAtFormatted}`
+                    : null}
+                  {routine.last_fire_detail
+                    ? ` — ${routine.last_fire_detail}`
+                    : null}
+                </dd>
+              </>
+            ) : null}
+
+            <dt className="text-muted-foreground">{t(rm.instruction)}</dt>
+            <dd className="min-w-0 whitespace-pre-wrap leading-5 text-foreground [overflow-wrap:anywhere]">
+              {isListener ? t(m.listenerDescription) : routine.instruction}
+            </dd>
+          </dl>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5">
+            {scheduled && !isEditableRoutine(routine) ? (
+              <p className="text-[11px] text-muted-foreground">
+                {t(rm.agentManagedHint)}
+              </p>
+            ) : (
+              <span />
+            )}
+            <Link
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              to={roomChatHref}
+            >
+              <span>{t(m.openSourceRoom, { name: context.roomName })}</span>
+              <Icon icon={ArrowUpRight01Icon} size={12} />
+            </Link>
+          </div>
+        </div>
+      ) : null}
+    </li>
+  );
+}

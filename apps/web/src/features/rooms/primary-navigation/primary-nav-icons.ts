@@ -1,12 +1,13 @@
 import {
-  Activity01Icon,
   BookOpen01Icon,
   Building02Icon,
   CheckListIcon,
+  Clock01Icon,
   HeadphonesIcon,
   LibrariesIcon,
   Message01Icon,
   Plug01Icon,
+  Pulse01Icon,
   Sun03Icon,
 } from "@hugeicons/core-free-icons";
 
@@ -44,6 +45,10 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
     icon: CheckListIcon,
     label: navigationMessages.dashboard,
   },
+  routines: {
+    icon: Clock01Icon,
+    label: navigationMessages.routines,
+  },
   connectors: {
     icon: Plug01Icon,
     label: navigationMessages.connectors,
@@ -57,7 +62,7 @@ export const PRIMARY_NAV_PRESENTATION: Readonly<
     label: navigationMessages.studio,
   },
   "action-center": {
-    icon: Activity01Icon,
+    icon: Pulse01Icon,
     label: navigationMessages.actionCenter,
   },
 };

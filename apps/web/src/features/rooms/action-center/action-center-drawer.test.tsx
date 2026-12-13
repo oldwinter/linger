@@ -301,30 +301,26 @@ describe("ActionCenterDrawer", () => {
       </MemoryRouter>,
     );
 
-    // Needs you tab shows only Needs attention (strictly separated from Active runs).
-    expect(
-      screen.queryByRole("region", { name: "Active runs" }),
-    ).not.toBeInTheDocument();
-
-    const attentionSection = screen.getByRole("region", {
-      name: "Needs attention",
+    // All view shows both Needs you and In progress groups cleanly separated.
+    const needsYouSection = screen.getByRole("region", {
+      name: "Needs you",
     });
-    expect(within(attentionSection).getByText("Release Ops")).toBeVisible();
-    expect(within(attentionSection).getByText("Run failed")).toBeVisible();
-    expect(within(attentionSection).getByText("2 mentions")).toBeVisible();
-    expect(within(attentionSection).getByText("Design Crit")).toBeVisible();
-    expect(within(attentionSection).getByText("1 mention")).toBeVisible();
+    expect(within(needsYouSection).getByText("Release Ops")).toBeVisible();
+    expect(within(needsYouSection).getByText("Run failed")).toBeVisible();
+    expect(within(needsYouSection).getByText("2 mentions")).toBeVisible();
+    expect(within(needsYouSection).getByText("Design Crit")).toBeVisible();
+    expect(within(needsYouSection).getByText("1 mention")).toBeVisible();
 
-    // Active runs live strictly in the Running tab.
-    fireEvent.click(screen.getByRole("tab", { name: /Running/ }));
-    const activeSection = screen.getByRole("region", { name: "Active runs" });
+    // Live tab isolates active runs cleanly.
+    fireEvent.click(screen.getByRole("tab", { name: /Live/ }));
+    const activeSection = screen.getByRole("region", { name: "In progress" });
     expect(within(activeSection).getByText("Codex")).toBeVisible();
     expect(within(activeSection).getByText("Working")).toBeVisible();
     expect(
       within(activeSection).getByText("Ship the release checklist"),
     ).toBeVisible();
     const openCodex = within(activeSection).getByRole("link", {
-      name: "Open Codex",
+      name: "Open chat Codex",
     });
     expect(openCodex).toHaveAttribute(
       "href",
@@ -380,9 +376,14 @@ describe("ActionCenterDrawer", () => {
     const terminalReplyCalls: Array<{ address: string; text: string }> = [];
     const resumeCalls: Array<{ state: string; workItemId: string }> = [];
 
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
-      ...inboxState,
-    }));
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        ...inboxState,
+      }));
     runtime.server.on(
       "POST",
       "/v0/decisions/{decisionId}",
@@ -540,14 +541,15 @@ describe("ActionCenterDrawer", () => {
     );
 
     // Pending decision card appears with deep-link to Room message and inline Approve button.
-    const decisionsRegion = await screen.findByRole("region", {
-      name: "Decisions waiting on you",
+    const needsYouRegion = await screen.findByRole("region", {
+      name: "Needs you",
     });
-    expect(
-      within(decisionsRegion).getByText("Run shell command"),
-    ).toBeVisible();
-    const roomLink = within(decisionsRegion).getByRole("link", {
-      name: "Open Release Ops",
+    const decisionCard = within(needsYouRegion).getByTestId(
+      "live-center-decision-dec-perm-1",
+    );
+    expect(within(decisionCard).getByText("Run shell command")).toBeVisible();
+    const roomLink = within(decisionCard).getByRole("link", {
+      name: "Open chat Release Ops",
     });
     expect(roomLink).toHaveAttribute(
       "href",
@@ -556,10 +558,10 @@ describe("ActionCenterDrawer", () => {
 
     // Snooze preset button posts to snooze endpoint.
     fireEvent.click(
-      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", { name: "Snooze" }),
     );
     fireEvent.click(
-      within(decisionsRegion).getByRole("button", {
+      within(decisionCard).getByRole("button", {
         name: "Snooze until 1 hour",
       }),
     );
@@ -571,7 +573,7 @@ describe("ActionCenterDrawer", () => {
 
     // Inline Approve submits decision directly from the drawer.
     fireEvent.click(
-      within(decisionsRegion).getByRole("button", { name: "Allow once" }),
+      within(decisionCard).getByRole("button", { name: "Allow once" }),
     );
     await waitFor(() =>
       expect(decidedCalls).toEqual([
@@ -580,28 +582,24 @@ describe("ActionCenterDrawer", () => {
     );
 
     // Blocked herdr-core terminal shows tail and supports inline reply.
-    const terminalRegion = screen.getByRole("region", {
-      name: "Blocked terminals",
-    });
-    expect(within(terminalRegion).getByText("Codex migration")).toBeVisible();
+    expect(within(needsYouRegion).getByText("Codex migration")).toBeVisible();
     expect(
-      within(terminalRegion).getByText("Run goose up? [y/N]"),
+      within(needsYouRegion).getByText("Run goose up? [y/N]"),
     ).toBeVisible();
-    const replyInput = within(terminalRegion).getByRole("textbox", {
+    const replyInput = within(needsYouRegion).getByRole("textbox", {
       name: "Type a reply for this terminal…",
     });
     fireEvent.change(replyInput, { target: { value: "y" } });
     fireEvent.click(
-      within(terminalRegion).getByRole("button", { name: "Send reply" }),
+      within(needsYouRegion).getByRole("button", { name: "Send reply" }),
     );
     await waitFor(() =>
       expect(terminalReplyCalls).toEqual([{ address: "term-1", text: "y" }]),
     );
 
-    // Waiting tab displays waiting Work Item, wait_reason, wake_source, PR link, and Resume button.
-    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
+    // Waiting group displays waiting Work Item, wait_reason, wake_source, PR link, and Resume button.
     const waitingRegion = await screen.findByRole("region", {
-      name: "Waiting on external dependencies",
+      name: "Waiting",
     });
     expect(
       within(waitingRegion).getByText("Wait for PR #402 CI"),
@@ -621,8 +619,8 @@ describe("ActionCenterDrawer", () => {
       ]),
     );
 
-    // Snoozed tab shows snoozed decision and supports one-click Unsnooze.
-    fireEvent.click(screen.getByRole("tab", { name: /Snoozed/ }));
+    // Needs you tab shows snoozed items section and supports one-click Unsnooze.
+    fireEvent.click(screen.getByRole("tab", { name: /Needs you/ }));
     const snoozedRegion = await screen.findByRole("region", {
       name: "Snoozed items",
     });
@@ -741,36 +739,30 @@ describe("ActionCenterDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const decisionsSection = await screen.findByRole("region", {
-      name: "Decisions waiting on you",
+    const needsYouSection = await screen.findByRole("region", {
+      name: "Needs you",
     });
     expect(
-      screen.queryByRole("region", { name: "Active runs" }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(decisionsSection).getByRole("link", {
-        name: "Open Deploy checklist",
+      await within(needsYouSection).findByRole("link", {
+        name: "Open chat Deploy checklist",
       }),
     ).toHaveAttribute(
       "href",
       `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-deploy&message=msg-dec-thread`,
     );
 
-    const attentionSection = screen.getByRole("region", {
-      name: "Needs attention",
-    });
-    const threadMentionLink = within(attentionSection).getByRole("link", {
-      name: "Open API review",
+    const threadMentionLink = within(needsYouSection).getByRole("link", {
+      name: "Open chat API review",
     });
     expect(threadMentionLink).toHaveAttribute(
       "href",
       `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-review`,
     );
-    expect(within(attentionSection).getByText("Run failed")).toBeVisible();
-    expect(within(attentionSection).getByText("2 mentions")).toBeVisible();
+    expect(within(needsYouSection).getByText("Run failed")).toBeVisible();
+    expect(within(needsYouSection).getByText("2 mentions")).toBeVisible();
 
     fireEvent.click(
-      within(attentionSection).getByRole("button", {
+      within(needsYouSection).getByRole("button", {
         name: "Mark API review as read",
       }),
     );
@@ -780,14 +772,14 @@ describe("ActionCenterDrawer", () => {
       ]),
     );
 
-    // Running tab aggregates active thread runs under their parent Room.
-    fireEvent.click(screen.getByRole("tab", { name: /Running/ }));
+    // Live tab aggregates active thread runs under their parent Room.
+    fireEvent.click(screen.getByRole("tab", { name: /Live/ }));
     const activeSection = await screen.findByRole("region", {
-      name: "Active runs",
+      name: "In progress",
     });
     expect(within(activeSection).getByText("Engineering")).toBeVisible();
     const threadRunLink = within(activeSection).getByRole("link", {
-      name: "Open Deploy checklist",
+      name: "Open chat Deploy checklist",
     });
     expect(threadRunLink).toHaveAttribute(
       "href",
@@ -827,22 +819,26 @@ describe("ActionCenterDrawer", () => {
       );
 
       const dialog = screen.getByRole("dialog", { name: "Action Center" });
+      const refreshButton = within(dialog).getByRole("button", {
+        name: "Refresh",
+      });
       const closeButton = within(dialog).getByRole("button", {
         name: "Close Action Center",
       });
-      const needsYouTab = within(dialog).getByRole("tab", {
-        name: "Needs you",
+      const activeAllTab = within(dialog).getByRole("tab", {
+        name: "All",
       });
 
       expect(closeButton).toHaveFocus();
 
-      // Shift+Tab on the first focusable element wraps to the active roving tab.
+      // Focus the first focusable element: Shift+Tab wraps to the last focusable element (active tab).
+      refreshButton.focus();
       fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
-      expect(needsYouTab).toHaveFocus();
+      expect(activeAllTab).toHaveFocus();
 
       // Tab on the last focusable element wraps back to the first focusable element.
       fireEvent.keyDown(window, { key: "Tab" });
-      expect(closeButton).toHaveFocus();
+      expect(refreshButton).toHaveFocus();
 
       // Closing and unmounting restores focus to the trigger button.
       unmount();
@@ -858,15 +854,23 @@ describe("ActionCenterDrawer", () => {
     const ownerActorId = runtime.seed.identity.actors[0]!.id;
     let shouldFail = true;
 
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => {
-      if (shouldFail) {
-        return new Response(JSON.stringify({ message: "inbox unavailable" }), {
-          headers: { "content-type": "application/json" },
-          status: 503,
-        });
-      }
-      return makeSeededInbox(tenantId, ownerActorId);
-    });
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => {
+        if (shouldFail) {
+          return new Response(
+            JSON.stringify({ message: "inbox unavailable" }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 503,
+            },
+          );
+        }
+        return makeSeededInbox(tenantId, ownerActorId);
+      });
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -896,10 +900,10 @@ describe("ActionCenterDrawer", () => {
       screen.queryByText("All quiet — no active runs or alerts"),
     ).not.toBeInTheDocument();
 
-    // Waiting and Snoozed tabs also show the error state instead of calm empty state.
-    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
+    // Needs you tab also shows the error state instead of calm empty state.
+    fireEvent.click(screen.getByRole("tab", { name: /Needs you/ }));
     expect(
-      screen.queryByText("Nothing waiting right now"),
+      screen.queryByText("Nothing needs you right now"),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Could not load the Needs You inbox",
@@ -910,7 +914,7 @@ describe("ActionCenterDrawer", () => {
     fireEvent.click(
       within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }),
     );
-    expect(await screen.findByText("Wait for PR #402 CI")).toBeVisible();
+    expect(await screen.findByText("Run shell command")).toBeVisible();
   });
 
   it("dismisses SnoozePresetBar via Cancel, Escape (without closing drawer), and outside pointerdown, restoring focus to trigger", async () => {
@@ -959,45 +963,48 @@ describe("ActionCenterDrawer", () => {
     );
 
     const decisionsRegion = await screen.findByRole("region", {
-      name: "Decisions waiting on you",
+      name: "Needs you",
     });
+    const decisionCard = within(decisionsRegion).getByTestId(
+      "live-center-decision-dec-perm-1",
+    );
 
     // 1. Open presets and dismiss via Cancel button; focus returns to trigger.
     fireEvent.click(
-      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", { name: "Snooze" }),
     );
     expect(
-      within(decisionsRegion).getByRole("button", {
+      within(decisionCard).getByRole("button", {
         name: "Snooze until 1 hour",
       }),
     ).toHaveFocus();
     fireEvent.click(
-      within(decisionsRegion).getByRole("button", { name: "Cancel" }),
+      within(decisionCard).getByRole("button", { name: "Cancel" }),
     );
     expect(
-      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", { name: "Snooze" }),
     ).toHaveFocus();
 
     // 2. Open presets and press Escape: closes ONLY the preset bar, NOT the drawer.
     fireEvent.click(
-      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", { name: "Snooze" }),
     );
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(
-      within(decisionsRegion).queryByRole("button", { name: "Cancel" }),
+      within(decisionCard).queryByRole("button", { name: "Cancel" }),
     ).not.toBeInTheDocument();
     expect(
-      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", { name: "Snooze" }),
     ).toHaveFocus();
 
     // 3. Open presets and dismiss via outside pointerdown.
     fireEvent.click(
-      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+      within(decisionCard).getByRole("button", { name: "Snooze" }),
     );
     fireEvent.pointerDown(document.body);
     expect(
-      within(decisionsRegion).queryByRole("button", { name: "Cancel" }),
+      within(decisionCard).queryByRole("button", { name: "Cancel" }),
     ).not.toBeInTheDocument();
     expect(snoozeCalls).toEqual([]);
 
@@ -1062,46 +1069,37 @@ describe("ActionCenterDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const terminalRegion = await screen.findByRole("region", {
-      name: "Blocked terminals",
+    const needsYouRegion = await screen.findByRole("region", {
+      name: "Needs you",
     });
     // Localized block_kind ("Permission", never raw lowercase "permission").
-    expect(within(terminalRegion).getByText("Permission")).toBeVisible();
-    expect(within(terminalRegion).queryByText("permission")).toBeNull();
+    expect(within(needsYouRegion).getByText("Permission")).toBeVisible();
+    expect(within(needsYouRegion).queryByText("permission")).toBeNull();
 
-    // Row action controls use min-h-8 / coarse min-h-10 (never h-7).
-    const terminalSnooze = within(terminalRegion).getByRole("button", {
+    // Terminal row action controls use min-h-8 / coarse min-h-10 (never h-7).
+    const terminalSnooze = within(needsYouRegion).getAllByRole("button", {
       name: "Snooze",
-    });
+    })[1]!;
     expect(terminalSnooze.className).toContain("min-h-8");
     expect(terminalSnooze.className).toContain(
       "[@media(pointer:coarse)]:min-h-10",
     );
     expect(terminalSnooze.className).not.toContain("h-7");
 
-    // Waiting tab: localized link.status, localized wake_source, delegated specialist badge, and >=32px controls.
-    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
+    // Waiting group: localized link.status, localized wake_source, delegated specialist badge, and Resume action.
     const waitingRegion = await screen.findByRole("region", {
-      name: "Waiting on external dependencies",
+      name: "Waiting",
     });
     expect(within(waitingRegion).getByText("Checks pending")).toBeVisible();
     expect(within(waitingRegion).queryByText("checks_pending")).toBeNull();
-    expect(
-      within(waitingRegion).getByText("Wake source: Quota reset"),
-    ).toBeVisible();
+    expect(within(waitingRegion).getByText("Quota reset")).toBeVisible();
     expect(within(waitingRegion).queryByText(/quota_reset/)).toBeNull();
     expect(
       within(waitingRegion).getByText("Executing Agent: Security Auditor"),
     ).toBeVisible();
-
-    const resumeButton = within(waitingRegion).getByRole("button", {
-      name: "Resume",
-    });
-    expect(resumeButton.className).toContain("min-h-8");
-    expect(resumeButton.className).toContain(
-      "[@media(pointer:coarse)]:min-h-10",
-    );
-    expect(resumeButton.className).not.toContain("h-7");
+    expect(
+      within(waitingRegion).getByRole("button", { name: "Resume" }),
+    ).toBeInTheDocument();
 
     // Verify zh-CN localization as well.
     try {
@@ -1127,19 +1125,14 @@ describe("ActionCenterDrawer", () => {
         screen.getByText(zhCN.actionCenter.linkStatusChecksPending),
       ).toBeVisible();
       expect(
-        screen.getByText(
-          zhCN.actionCenter.wakeSourceLabel.replace(
-            "{source}",
-            zhCN.actionCenter.wakeSourceQuotaReset,
-          ),
-        ),
+        screen.getByText(zhCN.actionCenter.wakeSourceQuotaReset),
       ).toBeVisible();
     } finally {
       await setLanguage("en");
     }
   });
 
-  it("smart-lands on Running when only active runs exist, while keeping Needs you strictly separated with a jump to Running", () => {
+  it("shows active runs in All view while keeping Needs you strictly separated with a jump to Live", () => {
     const runningRoom = makeRoom("room-working", { name: "Release Runner" });
     render(
       <MemoryRouter>
@@ -1153,18 +1146,18 @@ describe("ActionCenterDrawer", () => {
       </MemoryRouter>,
     );
 
-    // Without an explicit initialTab, opening with only active runs lands directly on Running.
-    expect(screen.getByRole("tab", { name: /Running/ })).toHaveAttribute(
+    // All view opens by default and surfaces active runs immediately under In progress.
+    expect(screen.getByRole("tab", { name: /All/ })).toHaveAttribute(
       "aria-selected",
       "true",
     );
-    const activeSection = screen.getByRole("region", { name: "Active runs" });
+    const activeSection = screen.getByRole("region", { name: "In progress" });
     expect(within(activeSection).getByText("Release Runner")).toBeVisible();
 
-    // Switching to Needs you keeps it strictly separated and offers a quick jump back to Running.
+    // Switching to Needs you keeps it strictly separated and offers a quick jump to Live.
     fireEvent.click(screen.getByRole("tab", { name: /Needs you/ }));
     expect(
-      screen.queryByRole("region", { name: "Active runs" }),
+      screen.queryByRole("region", { name: "In progress" }),
     ).not.toBeInTheDocument();
     expect(screen.getByText("Nothing needs you right now")).toBeVisible();
     expect(
@@ -1172,25 +1165,30 @@ describe("ActionCenterDrawer", () => {
     ).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "View Running" }));
+    expect(screen.getByRole("tab", { name: /Live/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     expect(
-      within(screen.getByRole("region", { name: "Active runs" })).getByText(
+      within(screen.getByRole("region", { name: "In progress" })).getByText(
         "Release Runner",
       ),
     ).toBeVisible();
   });
 
-  it("renders an accessible loading skeleton on Needs you, Waiting, and Snoozed instead of flashing calm empty state while loading", async () => {
+  it("renders an accessible loading skeleton on All and Needs you instead of flashing calm empty state while loading", async () => {
     const runtime = createTestTeamHubRuntime();
     const tenantId = runtime.seed.tenant.id;
     let resolveInbox!: (payload: TeamHubNeedsYouInbox) => void;
     const inboxPromise = new Promise<TeamHubNeedsYouInbox>((resolve) => {
       resolveInbox = resolve;
     });
-    runtime.server.on(
-      "GET",
-      "/v0/tenants/{tenantId}/inbox/needs-you",
-      () => inboxPromise,
-    );
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => inboxPromise);
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -1211,31 +1209,23 @@ describe("ActionCenterDrawer", () => {
       </QueryClientProvider>,
     );
 
-    // Needs you tab shows loading skeleton, never the green checkmark empty state.
-    const needsYouSkeleton = screen.getByTestId("action-center-loading");
-    expect(needsYouSkeleton).toHaveAttribute("role", "status");
-    expect(needsYouSkeleton).toHaveAttribute("aria-busy", "true");
+    // All tab shows loading skeleton, never the calm empty state.
+    const allSkeleton = screen.getByTestId("live-center-loading");
+    expect(allSkeleton).toHaveAttribute("role", "status");
+    expect(allSkeleton).toHaveAttribute("aria-busy", "true");
     expect(
       screen.queryByText("All quiet — no active runs or alerts"),
     ).not.toBeInTheDocument();
 
-    // Waiting tab also shows loading skeleton while fetching.
-    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
-    expect(screen.getByTestId("action-center-loading")).toHaveAttribute(
+    // Needs you tab also shows loading skeleton while fetching.
+    fireEvent.click(screen.getByRole("tab", { name: /Needs you/ }));
+    expect(screen.getByTestId("live-center-loading")).toHaveAttribute(
       "aria-busy",
       "true",
     );
     expect(
-      screen.queryByText("Nothing waiting right now"),
+      screen.queryByText("Nothing needs you right now"),
     ).not.toBeInTheDocument();
-
-    // Snoozed tab also shows loading skeleton while fetching.
-    fireEvent.click(screen.getByRole("tab", { name: /Snoozed/ }));
-    expect(screen.getByTestId("action-center-loading")).toHaveAttribute(
-      "aria-busy",
-      "true",
-    );
-    expect(screen.queryByText("No snoozed items")).not.toBeInTheDocument();
 
     // Resolving with empty inbox transitions cleanly to the calm empty state.
     resolveInbox({
@@ -1245,8 +1235,10 @@ describe("ActionCenterDrawer", () => {
       herdr_terminals: [],
       waiting_work_items: [],
     });
-    expect(await screen.findByText("No snoozed items")).toBeVisible();
-    expect(screen.queryByTestId("action-center-loading")).toBeNull();
+    expect(
+      await screen.findByText("Nothing needs you right now"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("live-center-loading")).toBeNull();
   });
 
   it("provides direct Open terminal actions and navigation links for both room-bound and unbound blocked terminals", async () => {
@@ -1302,7 +1294,7 @@ describe("ActionCenterDrawer", () => {
     );
 
     const terminalRegion = await screen.findByRole("region", {
-      name: "Blocked terminals",
+      name: "Needs you",
     });
 
     // Room-bound terminal provides Open terminal button + Room Terminals tab link.
@@ -1334,7 +1326,7 @@ describe("ActionCenterDrawer", () => {
     );
   });
 
-  it("requires explicit Send on QuestionDecision inside ActionCenterDrawer and announces status after submission", async () => {
+  it("supports Orca one-click numbered quick-reply on QuestionDecision inside Live Center and announces status", async () => {
     const runtime = createTestTeamHubRuntime();
     const tenantId = runtime.seed.tenant.id;
     const ownerActorId = runtime.seed.identity.actors[0]!.id;
@@ -1447,22 +1439,16 @@ describe("ActionCenterDrawer", () => {
     );
 
     const stagingButton = await screen.findByRole("button", {
-      name: "Staging",
+      name: /Staging/,
     });
     fireEvent.click(stagingButton);
-    expect(stagingButton).toHaveAttribute("aria-pressed", "true");
-    // Must not auto-submit on click.
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(submittedAnswers).toHaveLength(0);
-
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(submittedAnswers).toHaveLength(1));
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Response sent.",
     );
   });
 
-  it("renders tenant background runningTasks in the Running tab with one-click Stop, origin Room link, and Task details link", async () => {
+  it("renders tenant background runningTasks in the Live tab with one-click Stop, origin Room link, and inline Task details button", async () => {
     const runtime = createTestTeamHubRuntime();
     const tenantId = runtime.seed.tenant.id;
     const canceled: Array<{ roomId: string; taskId: string }> = [];
@@ -1517,25 +1503,25 @@ describe("ActionCenterDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const bgSection = screen.getByRole("region", { name: "Background tasks" });
+    const bgSection = screen.getByRole("region", { name: "In progress" });
     expect(within(bgSection).getByText("Verify TeamHub API")).toBeVisible();
-    expect(within(bgSection).getByText("Build Specialist")).toBeVisible();
-    expect(within(bgSection).getByText("From Release War Room")).toBeVisible();
+    expect(
+      within(bgSection).getByText("Build Specialist · From Release War Room"),
+    ).toBeVisible();
     expect(within(bgSection).getByText("Running Go race tests")).toBeVisible();
     expect(within(bgSection).getByText("Running · 5m")).toBeVisible();
 
     expect(
-      within(bgSection).getByRole("link", { name: "Open Release War Room" }),
+      within(bgSection).getByRole("link", {
+        name: "Open chat Release War Room",
+      }),
     ).toHaveAttribute(
       "href",
       `/t/${encodeURIComponent(tenantId)}/rooms/room-origin/chat`,
     );
     expect(
-      within(bgSection).getByRole("link", { name: "Task details" }),
-    ).toHaveAttribute(
-      "href",
-      `/t/${encodeURIComponent(tenantId)}/work-items/task-ac-1`,
-    );
+      within(bgSection).getByRole("button", { name: "Task details" }),
+    ).toBeVisible();
 
     fireEvent.click(
       within(bgSection).getByRole("button", {
@@ -1617,7 +1603,7 @@ describe("ActionCenterDrawer", () => {
     fireEvent.click(trigger);
 
     const openRoomLink = screen.getByRole("link", {
-      name: "Open Release Ops",
+      name: "Open chat Release Ops",
     });
     openRoomLink.focus();
     fireEvent.click(openRoomLink);
@@ -1824,10 +1810,10 @@ describe("ActionCenterDrawer", () => {
       "aria-selected",
       "true",
     );
-    // Running tab count is 1 (originRoom is deduplicated because task-dedup-1 covers it).
-    expect(screen.getByRole("tab", { name: /Running/ })).toHaveTextContent("1");
+    // Live tab count is 1 (originRoom is deduplicated because task-dedup-1 covers it).
+    expect(screen.getByRole("tab", { name: /Live/ })).toHaveTextContent("1");
 
-    // External request switches the already-open drawer directly to Running.
+    // External request switches the already-open drawer directly to Live.
     rerender(
       <MemoryRouter>
         <ActionCenterDrawer
@@ -1842,19 +1828,27 @@ describe("ActionCenterDrawer", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole("tab", { name: /Running/ })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: /Live/ })).toHaveAttribute(
       "aria-selected",
       "true",
     );
+    const inProgressRegion = screen.getByRole("region", {
+      name: "In progress",
+    });
+    expect(inProgressRegion).toBeVisible();
     expect(
-      screen.getByRole("region", { name: "Background tasks" }),
+      within(inProgressRegion).getByTestId(
+        "live-center-running-task-task-dedup-1",
+      ),
     ).toBeVisible();
     expect(
-      screen.queryByRole("region", { name: "Active runs" }),
-    ).not.toBeInTheDocument();
+      within(inProgressRegion).queryByTestId(
+        "live-center-active-room-room-origin",
+      ),
+    ).toBeNull();
   });
 
-  it("renders a collapsible Recently completed group at the bottom of the Running tab", () => {
+  it("renders a collapsible Recently completed group at the bottom of the Live tab", () => {
     const originRoom = makeRoom("room-origin", { name: "Design Ops" });
     render(
       <MemoryRouter>
@@ -1880,16 +1874,13 @@ describe("ActionCenterDrawer", () => {
       </MemoryRouter>,
     );
 
-    const section = screen.getByTestId("action-center-recently-completed");
+    const section = screen.getByTestId("live-center-recently-completed");
     expect(section).toHaveTextContent("Recently completed");
     expect(section).toHaveTextContent("Audit Action Center");
     expect(section).toHaveTextContent("UX Reviewer");
     expect(
-      within(section).getByRole("link", { name: "Open Design Ops" }),
+      within(section).getByRole("link", { name: "Open chat Design Ops" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/rooms/room-origin/chat");
-    expect(
-      within(section).getByRole("link", { name: "Task details" }),
-    ).toHaveAttribute("href", "/t/tenant-northstar/work-items/wi-done-1");
 
     const toggle = within(section).getByRole("button", {
       name: /Recently completed/,
@@ -2090,21 +2081,22 @@ describe("ActionCenterDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const decisionsHeading = await screen.findByRole("heading", {
-      name: "Decisions waiting on you",
+    const needsYouSection = await screen.findByRole("region", {
+      name: "Needs you",
     });
-    expect(decisionsHeading).not.toHaveClass("uppercase");
-    expect(decisionsHeading).toHaveClass("font-medium");
-
-    fireEvent.click(screen.getByRole("tab", { name: /Running/ }));
-    const activeRunsHeading = screen.getByRole("heading", {
-      name: "Active runs",
+    const needsYouHeader = within(needsYouSection).getByRole("button", {
+      name: /Needs you/,
     });
-    expect(activeRunsHeading).not.toHaveClass("uppercase");
+    expect(needsYouHeader).not.toHaveClass("uppercase");
+    expect(needsYouHeader).toHaveClass("font-medium");
 
-    const recentSection = screen.getByTestId(
-      "action-center-recently-completed",
-    );
+    fireEvent.click(screen.getByRole("tab", { name: /Live/ }));
+    const inProgressSection = screen.getByRole("region", {
+      name: "In progress",
+    });
+    expect(inProgressSection.querySelector(".uppercase")).toBeNull();
+
+    const recentSection = screen.getByTestId("live-center-recently-completed");
     expect(recentSection.querySelector(".uppercase")).toBeNull();
   });
 });
