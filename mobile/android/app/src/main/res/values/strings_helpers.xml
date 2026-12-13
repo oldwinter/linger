@@ -15,7 +15,7 @@
     <string name="helpers_more_actions_a11y">Helper actions</string>
     <string name="helpers_offline_banner">Offline · Showing synced helpers. Edits wait until you reconnect.</string>
     <string name="helpers_empty_title">No helpers yet</string>
-    <string name="helpers_empty_body">Tell Linger in one sentence what you need help with, and pick how it should work for you.</string>
+    <string name="helpers_empty_body">Tell LingerX in one sentence what you need help with, and pick how it should work for you.</string>
     <string name="helpers_empty_search_title">No matching helpers</string>
     <string name="helpers_empty_search_body">Try another word or check archived helpers below.</string>
     <string name="helpers_error_load">Could not refresh helpers</string>
