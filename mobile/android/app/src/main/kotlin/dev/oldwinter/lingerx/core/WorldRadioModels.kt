@@ -23,9 +23,9 @@ data class WorldRadioStation(
     val httpsReady: Boolean = false,
     val isCustom: Boolean = false,
 ) {
-    /** Strict Android HTTPS playback eligibility check (usesCleartextTraffic stays false). */
+    /** Strict Android public HTTPS playback eligibility check (usesCleartextTraffic stays false). */
     val isPlayableOnAndroid: Boolean
-        get() = httpsReady && url.trim().startsWith("https://", ignoreCase = true)
+        get() = httpsReady && WorldRadioUrlGuard.isSafeHttpsStreamUrl(url)
 
     fun toFavoriteDto(): WorldRadioFavoriteDto = WorldRadioFavoriteDto(
         stationUuid = stationUuid,
@@ -73,7 +73,7 @@ data class WorldRadioFavoriteDto(
 ) {
     fun toStation(isCustom: Boolean = false): WorldRadioStation {
         val code = countryCode.trim().uppercase()
-        val isHttps = httpsReady && streamUrl.trim().startsWith("https://", ignoreCase = true)
+        val isHttps = httpsReady && WorldRadioUrlGuard.isSafeHttpsStreamUrl(streamUrl)
         return WorldRadioStation(
             stationUuid = stationUuid,
             name = name,
@@ -260,27 +260,23 @@ object WorldRadioM3UParser {
                 continue
             }
             val lower = line.lowercase()
-            if (lower.startsWith("http://")) {
-                rejectedNonHttps += 1
+            val validatedUrl = WorldRadioUrlGuard.validateHttpsStreamUrl(line)
+            if (validatedUrl == null) {
+                if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                    rejectedNonHttps += 1
+                }
                 pendingTitle = null
                 continue
             }
-            if (!lower.startsWith("https://")) {
+            val canonicalLower = validatedUrl.lowercase()
+            if (!seenUrls.add(canonicalLower)) {
                 pendingTitle = null
                 continue
             }
-            val host = extractHttpsHost(line)
-            if (host.isNullOrBlank()) {
-                pendingTitle = null
-                continue
-            }
-            if (!seenUrls.add(lower)) {
-                pendingTitle = null
-                continue
-            }
+            val host = extractDisplayHost(validatedUrl)
             val title = (pendingTitle ?: fallbackName.trim().takeIf { it.isNotEmpty() } ?: host).take(120)
             stations += WorldRadioStation(
-                stationUuid = "custom-${lower.hashCode().toUInt().toString(16)}",
+                stationUuid = "custom-${canonicalLower.hashCode().toUInt().toString(16)}",
                 name = title,
                 city = host,
                 country = "BYO HTTPS",
@@ -289,7 +285,7 @@ object WorldRadioM3UParser {
                 lon = 0.0,
                 language = "",
                 tags = listOf("custom", "byo"),
-                url = line,
+                url = validatedUrl,
                 bitrate = 128,
                 httpsReady = true,
                 isCustom = true,
@@ -302,18 +298,11 @@ object WorldRadioM3UParser {
         )
     }
 
-    fun isStrictHttpsUrl(raw: String): Boolean {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("https://", ignoreCase = true) || trimmed.length > 2048) return false
-        if (trimmed.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() }) return false
-        return !extractHttpsHost(trimmed).isNullOrBlank()
-    }
+    fun isStrictHttpsUrl(raw: String): Boolean = WorldRadioUrlGuard.isSafeHttpsStreamUrl(raw)
 
-    private fun extractHttpsHost(url: String): String? {
+    private fun extractDisplayHost(url: String): String {
         val withoutScheme = url.substringAfter("://", missingDelimiterValue = "")
-        if (withoutScheme.isEmpty()) return null
         val authority = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-        val hostPart = authority.substringAfterLast('@').substringBefore(':')
-        return hostPart.takeIf { it.isNotBlank() && it.contains('.') }
+        return WorldRadioUrlGuard.extractAndValidateAuthorityHost(authority) ?: authority
     }
 }

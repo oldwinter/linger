@@ -153,7 +153,19 @@ func (r *Runtime) handleWorldRadioToggleFavorite(payload json.RawMessage) (any, 
 			}
 		}
 
-		// Adding a new favorite requires a valid normalized entry.
+		// Adding a new favorite requires a valid, SSRF-safe stream URL.
+		if strings.TrimSpace(rawFav.StreamURL) == "" {
+			errCode = "INVALID_PAYLOAD"
+			return errors.New("corebridge: worldRadio.toggleFavorite requires a valid stream_url")
+		}
+		if _, valErr := config.ValidateWorldRadioStreamURL(rawFav.StreamURL, false); valErr != nil {
+			if errors.Is(valErr, config.ErrWorldRadioSSRFBlocked) || errors.Is(valErr, config.ErrWorldRadioDisallowedScheme) {
+				errCode = "INSECURE_STREAM_URL"
+			} else {
+				errCode = "INVALID_PAYLOAD"
+			}
+			return valErr
+		}
 		norm, ok := config.NormalizeWorldRadioFavorite(rawFav, false)
 		if !ok {
 			errCode = "INVALID_PAYLOAD"

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -357,5 +358,111 @@ func TestWorldRadioCrossPlatformImportMergesSafelyAndRejectsInvalidPayloads(t *t
 	}
 	if roundTrip.GlobeTheme != config.WorldRadioThemeAuto || len(roundTrip.Favorites) != 3 || len(roundTrip.CustomStations) != 1 {
 		t.Fatalf("Mobile export round-trip mismatch: %+v", roundTrip)
+	}
+}
+
+func TestWorldRadioActionsRejectSSRFIMDSCredentialsAndOversizedURLs(t *testing.T) {
+	rt, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	// Seed one valid favorite so we verify rejected calls never mutate existing state.
+	seedResp := dispatchWorldRadio(t, rt, "worldRadio.toggleFavorite", map[string]any{
+		"station_uuid": "st-valid-seed",
+		"name":         "FIP Paris",
+		"country_code": "FR",
+		"stream_url":   "https://icecast.radiofrance.fr/fip-midfi.mp3",
+		"https_ready":  true,
+	})
+	if !seedResp.OK {
+		t.Fatalf("seed favorite failed: %+v", seedResp)
+	}
+
+	oversizedHTTPIMDS := "http://169.254.169.254/latest/meta-data/" + strings.Repeat("a", 5000)
+	adversarialURLs := []string{
+		"https://127.0.0.1:8443/stream",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[::1]/stream",
+		"https://[fd00:ec2::254]/latest/meta-data/",
+		"https://[fe80::1%25en0]/stream",
+		"https://10.0.0.1/internal",
+		"https://100.100.100.200/latest/meta-data/",
+		"https://0177.0.0.1/stream",
+		"https://2130706433/stream",
+		"https://0x7f000001/stream",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://user:secretpass@radio.example.com/live.mp3",
+		"http://alice:supersecret@internal.corp/stream",
+		oversizedHTTPIMDS,
+	}
+
+	for _, badURL := range adversarialURLs {
+		customResp := dispatchWorldRadio(t, rt, "worldRadio.addCustomStation", map[string]any{
+			"name":       "Malicious Custom",
+			"stream_url": badURL,
+		})
+		if customResp.OK || customResp.Code != "INSECURE_STREAM_URL" {
+			t.Errorf("addCustomStation(%q) = %+v, want INSECURE_STREAM_URL rejection", badURL, customResp)
+		}
+
+		favResp := dispatchWorldRadio(t, rt, "worldRadio.toggleFavorite", map[string]any{
+			"station_uuid": "st-malicious",
+			"name":         "Malicious Fav",
+			"stream_url":   badURL,
+		})
+		if favResp.OK {
+			t.Errorf("toggleFavorite(%q) succeeded unexpectedly: %+v", badURL, favResp)
+		}
+	}
+
+	// Import containing only SSRF/credentialed/oversized favorites must fail closed without mutating existing prefs.
+	maliciousImport := map[string]any{
+		"schema_version": 2,
+		"client_preferences": map[string]any{
+			"world_radio": map[string]any{
+				"favorites": []map[string]any{
+					{"station_uuid": "bad-1", "name": "IMDS", "stream_url": oversizedHTTPIMDS},
+					{"station_uuid": "bad-2", "name": "Creds", "stream_url": "http://alice:supersecret@internal.corp/stream"},
+					{"station_uuid": "bad-3", "name": "Loopback", "stream_url": "https://127.0.0.1:8443/stream"},
+				},
+			},
+		},
+	}
+	maliciousBytes, _ := json.Marshal(maliciousImport)
+	impBad := dispatchWorldRadio(t, rt, "worldRadio.importPreferences", map[string]any{
+		"json": string(maliciousBytes),
+	})
+	if impBad.OK || impBad.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("importPreferences(only malicious favorites) = %+v, want INVALID_PAYLOAD", impBad)
+	}
+
+	// Mixed import retains valid public stations and strips malicious ones.
+	mixedImport := map[string]any{
+		"schema_version": 2,
+		"client_preferences": map[string]any{
+			"world_radio": map[string]any{
+				"favorites": []map[string]any{
+					{"station_uuid": "bad-imds", "name": "IMDS", "stream_url": "https://169.254.169.254/latest/meta-data/"},
+					{"station_uuid": "good-soma", "name": "SomaFM", "stream_url": "https://ice1.somafm.com/groovesalad-128-mp3", "https_ready": true},
+				},
+				"custom_stations": []map[string]any{
+					{"station_uuid": "bad-custom", "name": "AWS v6 IMDS", "stream_url": "https://[fd00:ec2::254]/latest/meta-data/"},
+					{"station_uuid": "good-custom", "name": "Swiss Jazz", "stream_url": "https://stream.srg-ssr.ch/m/rsj/mp3_128", "https_ready": true},
+				},
+			},
+		},
+	}
+	mixedBytes, _ := json.Marshal(mixedImport)
+	impMixed := dispatchWorldRadio(t, rt, "worldRadio.importPreferences", map[string]any{
+		"json": string(mixedBytes),
+	})
+	if !impMixed.OK {
+		t.Fatalf("importPreferences(mixed) failed: %+v", impMixed)
+	}
+	after := decodeWorldRadioPrefsField(t, impMixed.Data)
+	if len(after.Favorites) != 2 || len(after.CustomStations) != 1 || after.CustomStations[0].StationUUID != "good-custom" {
+		t.Fatalf("expected only valid public favorites/custom stations retained, got %+v", after)
 	}
 }

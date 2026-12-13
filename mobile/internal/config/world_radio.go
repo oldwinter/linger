@@ -178,33 +178,12 @@ func (p WorldRadioPreferences) Equal(other WorldRadioPreferences) bool {
 		slices.EqualFunc(p.CustomStations, other.CustomStations, WorldRadioFavorite.Equal)
 }
 
-// ValidateWorldRadioHTTPSURL verifies that raw is a valid HTTPS stream URL with
-// a non-empty host and no embedded control characters.
+// ValidateWorldRadioHTTPSURL verifies that raw is a valid, publicly routable
+// HTTPS stream URL bounded to 2048 bytes with no embedded credentials, control
+// characters, loopback, private, link-local, cloud metadata (IMDS), zoned IPv6,
+// or non-canonical numeric IPv4 targets.
 func ValidateWorldRadioHTTPSURL(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("config: world radio stream URL is required")
-	}
-	if len(trimmed) > 2048 {
-		return "", errors.New("config: world radio stream URL exceeds 2048 bytes")
-	}
-	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			return "", errors.New("config: world radio stream URL contains control characters")
-		}
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("config: invalid world radio stream URL: %w", err)
-	}
-	if !strings.EqualFold(parsed.Scheme, "https") {
-		return "", errors.New("config: world radio stream URL must use https://")
-	}
-	if strings.TrimSpace(parsed.Hostname()) == "" {
-		return "", errors.New("config: world radio stream URL must include a host")
-	}
-	parsed.Scheme = "https"
-	return parsed.String(), nil
+	return ValidateWorldRadioStreamURL(raw, true)
 }
 
 // IsHTTPSStreamURL reports whether raw is a syntactically valid https:// URL.
@@ -306,30 +285,16 @@ func NormalizeWorldRadioLanguageCode(raw string) string {
 	return norm
 }
 
-// NormalizeWorldRadioFavorite cleans fields, verifies HTTPS readiness, and caps
-// coordinates. If requireHTTPS is true, non-HTTPS stream URLs are rejected.
+// NormalizeWorldRadioFavorite cleans fields, verifies public-IP SSRF safety,
+// enforces the 2048-byte URL cap and no-credentials guard, verifies HTTPS
+// readiness, and caps coordinates. If requireHTTPS is true, non-HTTPS stream
+// URLs are rejected.
 func NormalizeWorldRadioFavorite(fav WorldRadioFavorite, requireHTTPS bool) (WorldRadioFavorite, bool) {
-	rawURL := strings.TrimSpace(fav.StreamURL)
-	if rawURL == "" {
+	cleanURL, err := ValidateWorldRadioStreamURL(fav.StreamURL, requireHTTPS)
+	if err != nil {
 		return WorldRadioFavorite{}, false
 	}
-	var cleanURL string
-	httpsOK := false
-	if validated, err := ValidateWorldRadioHTTPSURL(rawURL); err == nil {
-		cleanURL = validated
-		httpsOK = true
-	} else {
-		if requireHTTPS {
-			return WorldRadioFavorite{}, false
-		}
-		parsed, pErr := url.Parse(rawURL)
-		if pErr != nil || !strings.EqualFold(parsed.Scheme, "http") || strings.TrimSpace(parsed.Hostname()) == "" {
-			return WorldRadioFavorite{}, false
-		}
-		parsed.Scheme = "http"
-		cleanURL = parsed.String()
-		httpsOK = false
-	}
+	httpsOK := strings.HasPrefix(cleanURL, "https://")
 
 	uuid := strings.TrimSpace(fav.StationUUID)
 	if len(uuid) > 128 {

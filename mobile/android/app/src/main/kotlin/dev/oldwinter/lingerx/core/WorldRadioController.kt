@@ -417,6 +417,10 @@ class WorldRadioController(
     fun toggleFavorite(station: WorldRadioStation) {
         val st = _state.value
         val alreadyFav = st.prefs.isFavorited(station)
+        if (!alreadyFav && !WorldRadioUrlGuard.isSafeStreamUrl(station.url, requireHttps = false)) {
+            showToast(strings(R.string.world_radio_err_non_https), true)
+            return
+        }
         val updatedFavs = if (alreadyFav) {
             st.prefs.favorites.filterNot {
                 it.stationUuid.equals(station.stationUuid, ignoreCase = true) ||
@@ -548,7 +552,25 @@ class WorldRadioController(
                 }.getOrNull()
                 withContext(Dispatchers.Main) {
                     if (parsed != null) {
-                        applyCatalogAndPrefs(parsed, _state.value.catalogAttribution, selectInitialStation = false)
+                        val sanitized = parsed.copy(
+                            favorites = parsed.favorites.mapNotNull { fav ->
+                                val cleanUrl = WorldRadioUrlGuard.validateStreamUrl(fav.streamUrl, requireHttps = false)
+                                    ?: return@mapNotNull null
+                                fav.copy(
+                                    streamUrl = cleanUrl,
+                                    httpsReady = cleanUrl.startsWith("https://"),
+                                )
+                            }.take(200),
+                            customStations = parsed.customStations.mapNotNull { st ->
+                                val cleanUrl = WorldRadioUrlGuard.validateHttpsStreamUrl(st.streamUrl)
+                                    ?: return@mapNotNull null
+                                st.copy(
+                                    streamUrl = cleanUrl,
+                                    httpsReady = true,
+                                )
+                            }.take(200),
+                        )
+                        applyCatalogAndPrefs(sanitized, _state.value.catalogAttribution, selectInitialStation = false)
                         showToast(strings(R.string.world_radio_import_ok_toast), false)
                     } else {
                         showToast(strings(R.string.world_radio_import_err_toast), true)
@@ -721,10 +743,11 @@ class WorldRadioController(
 
     private fun applyStationToController(controller: MediaController, station: WorldRadioStation) {
         if (!station.isPlayableOnAndroid) return
+        val safeStreamUrl = WorldRadioUrlGuard.validateHttpsStreamUrl(station.url) ?: return
         val subtitle = listOf(station.city, station.country).filter { it.isNotBlank() }.joinToString(", ")
         val item = MediaItem.Builder()
             .setMediaId(station.stationUuid)
-            .setUri(station.url)
+            .setUri(safeStreamUrl)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(station.name)

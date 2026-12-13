@@ -392,4 +392,133 @@ class WorldRadioTest {
         assertEquals(WorldRadioLanguageFilterMode.WHITELIST, autoPrefs.filterModeEnum)
         assertEquals(WorldRadioLanguageFilterMode.SKIP_KNOWN, WorldRadioLanguageFilterMode.fromWireId("skip-known"))
     }
+
+    @Test
+    fun `url guard blocks SSRF IMDS loopback private zoned IPv6 non-canonical IPv4 credentials and oversized URLs`() {
+        val oversizedHttps = "https://radio.example.com/" + "a".repeat(WorldRadioUrlGuard.MAX_STREAM_URL_BYTES)
+        val oversizedHttpImds = "http://169.254.169.254/latest/meta-data/" + "x".repeat(5000)
+
+        val blockedUrls = listOf(
+            "https://127.0.0.1:8443/stream",
+            "https://127.255.255.254/stream",
+            "https://localhost:8443/stream",
+            "https://LOCALHOST./stream",
+            "https://api.localhost/stream",
+            "https://[::1]/stream",
+            "https://0.0.0.0:8443/stream",
+            "https://0.1.2.3/stream",
+            "https://[::]/stream",
+            "https://10.0.0.1/internal",
+            "https://172.16.5.4/stream",
+            "https://192.168.1.10/stream",
+            "https://100.64.0.1/stream",
+            "https://100.100.100.200/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/stream",
+            "https://[fe80::1%25en0]/stream",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://[fd00:ec2::254%25en0]/latest/meta-data/",
+            "https://[2606:4700:4700::1111%25en0]/stream",
+            "https://[fc00::1]/stream",
+            "https://[fd12:3456:789a::1]/stream",
+            "https://[fec0::1]/stream",
+            "https://224.0.0.1/stream",
+            "https://240.0.0.1/stream",
+            "https://255.255.255.255/stream",
+            "https://[ff02::1]/stream",
+            "https://[::ffff:127.0.0.1]/stream",
+            "https://[::ffff:169.254.169.254]/stream",
+            "https://[::127.0.0.1]/stream",
+            "https://[::ffff:0:127.0.0.1]/stream",
+            "https://[64:ff9b::7f00:1]/stream",
+            "https://[2002:7f00:1::]/stream",
+            "https://[2001::1]/stream",
+            "https://[2001:db8::1]/stream",
+            "https://192.0.2.1/stream",
+            "https://198.18.0.1/stream",
+            "https://198.51.100.1/stream",
+            "https://203.0.113.1/stream",
+            "https://0177.0.0.1/stream",
+            "https://2130706433/stream",
+            "https://2852039166/latest/meta-data/",
+            "https://0x7f000001/stream",
+            "https://0xa9fea9fe/latest/meta-data/",
+            "https://127.1/stream",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://instance-data.ec2.internal/latest/meta-data/",
+            "https://mac-studio.local/stream",
+            "https://service.internal/stream",
+            "https://router.home.arpa/stream",
+            "https://intranet/stream",
+            "https://user:secretpass@radio.example.com/live.mp3",
+            "https://user@radio.example.com/live.mp3",
+            "https://@radio.example.com/live.mp3",
+            "http://alice:supersecret@internal.corp/stream",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+            "ftp://93.184.216.34/stream.mp3",
+            "https://radio.example.com:0/live",
+            "https://radio.example.com:99999/live",
+            "https://radio.example.com/live\n",
+            oversizedHttps,
+            oversizedHttpImds,
+        )
+
+        for (bad in blockedUrls) {
+            assertFalse("Expected HTTPS guard to reject $bad", WorldRadioUrlGuard.isSafeHttpsStreamUrl(bad))
+            assertFalse("Expected any-scheme guard to reject $bad", WorldRadioUrlGuard.isSafeStreamUrl(bad, requireHttps = false))
+            assertFalse("Expected M3U strict HTTPS check to reject $bad", WorldRadioM3UParser.isStrictHttpsUrl(bad))
+
+            val station = WorldRadioStation(
+                stationUuid = "adv",
+                name = "Adversarial",
+                url = bad,
+                httpsReady = true,
+            )
+            assertFalse("Expected isPlayableOnAndroid=false for $bad", station.isPlayableOnAndroid)
+            val gate = WorldRadioPlaybackMachine.evaluatePlayRequest(station, isOnline = true, airGappedMode = false)
+            assertTrue("Expected playback gate Deny for $bad", gate is WorldRadioPlaybackMachine.PlaybackGateDecision.Deny)
+            assertEquals(
+                WorldRadioPlaybackReason.NON_HTTPS_BLOCKED,
+                (gate as WorldRadioPlaybackMachine.PlaybackGateDecision.Deny).reason,
+            )
+        }
+
+        // M3U parser must strip SSRF / credentialed HTTPS lines while keeping valid public HTTPS streams.
+        val adversarialM3u = """
+            #EXTM3U
+            #EXTINF:-1,Loopback Attack
+            https://127.0.0.1:8443/stream
+            #EXTINF:-1,IMDS Attack
+            https://169.254.169.254/latest/meta-data/
+            #EXTINF:-1,Embedded Creds
+            https://user:secretpass@radio.example.com/live.mp3
+            #EXTINF:-1,Valid SomaFM
+            https://ice1.somafm.com/groovesalad-128-mp3
+        """.trimIndent()
+        val m3uParsed = WorldRadioM3UParser.parse(adversarialM3u)
+        assertEquals(1, m3uParsed.stations.size)
+        assertEquals("Valid SomaFM", m3uParsed.stations.first().name)
+        assertEquals(3, m3uParsed.rejectedNonHttpsCount)
+
+        // Valid public HTTPS streams (domain, public IPv4, public IPv6, exact 2048-byte boundary) pass.
+        val exactPrefix = "https://radio.example.com/"
+        val exactMaxUrl = exactPrefix + "a".repeat(WorldRadioUrlGuard.MAX_STREAM_URL_BYTES - exactPrefix.length)
+        val allowedUrls = listOf(
+            "https://ice1.somafm.com/groovesalad-128-mp3",
+            "HTTPS://icecast.radiofrance.fr/fip-midfi.mp3",
+            "https://93.184.216.34:8443/live",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]:8443/stream",
+            "https://[::ffff:93.184.216.34]/stream",
+            exactMaxUrl,
+        )
+        for (good in allowedUrls) {
+            val validated = WorldRadioUrlGuard.validateHttpsStreamUrl(good)
+            assertNotNull("Expected valid public HTTPS URL to pass: $good", validated)
+            assertTrue(validated!!.startsWith("https://"))
+            val station = WorldRadioStation(stationUuid = "ok", name = "OK", url = good, httpsReady = true)
+            assertTrue("Expected isPlayableOnAndroid=true for $good", station.isPlayableOnAndroid)
+        }
+    }
 }
