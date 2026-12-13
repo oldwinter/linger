@@ -45,19 +45,27 @@ function parseIpv4Octets(hostname: string): number[] | undefined {
 export function isRestrictedIpv4Octets(
   a: number,
   b: number,
-  _c: number,
+  c: number,
   _d: number,
 ): boolean {
   // 0.0.0.0/8 (unspecified), 10.0.0.0/8 (RFC1918), 100.64.0.0/10 (CGNAT),
   // 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / cloud metadata),
-  // 172.16.0.0/12 (RFC1918), 192.168.0.0/16 (RFC1918), 224.0.0.0/4+ (multicast/reserved).
+  // 172.16.0.0/12 (RFC1918), 192.0.0.0/24 (IETF protocol assignments),
+  // 192.0.2.0/24 (RFC 5737 TEST-NET-1), 192.168.0.0/16 (RFC1918),
+  // 198.18.0.0/15 (RFC 2544 benchmarking / TUN fake-IP),
+  // 198.51.100.0/24 (RFC 5737 TEST-NET-2), 203.0.113.0/24 (RFC 5737 TEST-NET-3),
+  // 224.0.0.0/4+ (multicast/reserved).
   return (
     a === 0 ||
     a === 10 ||
     a === 127 ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     (a === 100 && b >= 64 && b <= 127) ||
     a >= 224
   );
@@ -148,7 +156,7 @@ function isRestrictedIpv6Bytes(bytes: Buffer): boolean {
       bytes[15]!,
     );
   }
-  // NAT64 well-known prefix (64:ff9b::/96).
+  // NAT64 well-known prefix (64:ff9b::/96, RFC 6052).
   const isNat64 =
     bytes[0] === 0x00 &&
     bytes[1] === 0x64 &&
@@ -163,12 +171,46 @@ function isRestrictedIpv6Bytes(bytes: Buffer): boolean {
       bytes[15]!,
     );
   }
-  // Unique local (fc00::/7, includes fd00:ec2::254), link-local (fe80::/10), multicast (ff00::/8).
+  // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215).
+  const isLocalNat64 =
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x64 &&
+    bytes[2] === 0xff &&
+    bytes[3] === 0x9b &&
+    bytes[4] === 0x00 &&
+    bytes[5] === 0x01;
+  if (isLocalNat64) {
+    return true;
+  }
+  // Discard-only prefix (100::/64, RFC 6666).
+  const isDiscardOnly =
+    bytes[0] === 0x01 &&
+    bytes[1] === 0x00 &&
+    bytes.subarray(2, 8).every((v) => v === 0);
+  if (isDiscardOnly) {
+    return true;
+  }
+  // Teredo IPv4-embedded tunneling prefix (2001::/32, RFC 4380).
+  const isTeredo =
+    bytes[0] === 0x20 &&
+    bytes[1] === 0x01 &&
+    bytes[2] === 0x00 &&
+    bytes[3] === 0x00;
+  if (isTeredo) {
+    return true;
+  }
+  // 6to4 IPv4-embedded prefix (2002::/16, RFC 3056 / deprecated RFC 7526).
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) {
+    return true;
+  }
+  // Unique local (fc00::/7, includes fd00:ec2::254), link-local (fe80::/10),
+  // deprecated site-local (fec0::/10), multicast (ff00::/8).
   const first = bytes[0]!;
   const second = bytes[1]!;
   return (
     (first & 0xfe) === 0xfc ||
     (first === 0xfe && (second & 0xc0) === 0x80) ||
+    (first === 0xfe && (second & 0xc0) === 0xc0) ||
     first === 0xff
   );
 }

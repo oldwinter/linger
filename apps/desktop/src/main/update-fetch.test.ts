@@ -836,6 +836,21 @@ describe("updateFetch", () => {
       "::ffff:10.0.0.1",
       "0:0:0:0:0:ffff:7f00:1",
       "64:ff9b::127.0.0.1",
+      "64:ff9b:1::7f00:1",
+      "64:ff9b:1::a9fe:a9fe",
+      "64:ff9b:1::10.0.0.1",
+      "2002:7f00:1::1",
+      "2002:a9fe:a9fe::1",
+      "2002:0a00:0001::1",
+      "2002:c0a8:0101::1",
+      "fec0::1",
+      "feff::1",
+      "100::1",
+      "2001::1",
+      "192.0.2.1",
+      "198.18.0.1",
+      "198.51.100.1",
+      "203.0.113.1",
     ]) {
       expect(isRestrictedResolvedIp(restrictedIp)).toBe(true);
     }
@@ -843,6 +858,7 @@ describe("updateFetch", () => {
       "93.184.216.34",
       "1.1.1.1",
       "2606:4700:4700::1111",
+      "2001:4860:4860::8888",
     ]) {
       expect(isRestrictedResolvedIp(publicIp)).toBe(false);
     }
@@ -853,6 +869,10 @@ describe("updateFetch", () => {
       "10.0.0.1",
       "169.254.169.254",
       "::ffff:127.0.0.1",
+      "64:ff9b:1::7f00:1",
+      "2002:a9fe:a9fe::1",
+      "fec0::1",
+      "198.18.0.1",
     ]) {
       const family = blockedIp.includes(":") ? 6 : 4;
       const safeLookup = createSafeDirectLookup(((_host, _opts, cb) => {
