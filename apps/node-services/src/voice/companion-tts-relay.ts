@@ -14,7 +14,7 @@ import {
   isClonedVoiceProfileId,
   MAX_REFERENCE_AUDIO_PATH_LENGTH,
   verifyReadableReferenceAudioFile,
-} from "./companion-tts-reference.js";
+} from "../companion-tts-reference.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 
 /**

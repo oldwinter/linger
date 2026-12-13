@@ -33,7 +33,7 @@ import {
   assertSafeReferenceAudioPathSyntax,
   isClonedVoiceProfileId,
   isSafeLocalTtsVoiceId,
-} from "../../voice/companion-tts-reference.js";
+} from "../../companion-tts-reference.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_LOCAL_TTS_REFERENCE_AUDIO_COMPUTER_VERSION,

@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { isNodeError, isWindowsReservedName } from "@linger/service-kit";
 
-import { CompanionLocalTtsReferenceError } from "../companion-local-tts.js";
+import { CompanionLocalTtsReferenceError } from "./companion-local-tts.js";
 
 export const MAX_REFERENCE_AUDIO_PATH_LENGTH = 4_096;
 export const MAX_REFERENCE_AUDIO_FILE_BYTES = 16 * 1024 * 1024;

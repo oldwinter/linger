@@ -725,7 +725,7 @@ export function VoiceCloneStudio({
           size="sm"
           title={t(m.deleteDialogTitle)}
         >
-          <p className="text-sm text-app-muted [overflow-wrap:anywhere]">
+          <p className="px-5 py-4 text-sm text-app-muted [overflow-wrap:anywhere]">
             {t(m.deleteDialogDescription, { name: deleteTarget.name })}
           </p>
         </ModalDialog>
