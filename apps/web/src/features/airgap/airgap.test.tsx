@@ -1,6 +1,11 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
+
+import { registerAirgapCloudBlockedCard } from "@/features/rooms/runtime-status/airgap-blocked-slot";
+import { RuntimeFailureDiagnosticsDetails } from "@/features/rooms/runtime-status/failure-diagnostics-card";
+import { label as networkActivityLabel } from "@/features/system-monitor/network-activity-shared";
+import { networkMessages } from "@/features/system-monitor/network-activity.messages";
 
 import { AirgapCapsule } from "./airgap-capsule";
 import {
@@ -84,5 +89,83 @@ describe("Air-Gapped Mode Web UI", () => {
     expect(screen.getByTestId("airgap-cloud-blocked-card")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("airgap-switch-local-model"));
     expect(onSwitchLocalModel).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders AirgapCloudBlockedCard inside RuntimeFailureDiagnosticsDetails for snake_case airgap_cloud_model_blocked (P0-7)", async () => {
+    registerAirgapCloudBlockedCard(AirgapCloudBlockedCard);
+    expect(
+      isAirgapCloudModelBlockedFailure({
+        detail: "provider refused: airgap_cloud_model_blocked",
+      }),
+    ).toBe(true);
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant_1/rooms/r1/chat"]}>
+        <AirgapProvider initialState={{ available: true, enabled: true }}>
+          <Routes>
+            <Route
+              element={
+                <RuntimeFailureDiagnosticsDetails
+                  failure={{
+                    code: "airgap_cloud_model_blocked",
+                    runtime_type: "pi",
+                  }}
+                />
+              }
+              path="/t/:tenantId/rooms/:roomId/chat"
+            />
+          </Routes>
+        </AirgapProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByTestId("airgap-cloud-blocked-card"),
+    ).toBeInTheDocument();
+  });
+
+  it("omits desktop and daemon pills when unmanaged in browser-only mode (P0-8)", async () => {
+    renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
+      available: true,
+      enabled: true,
+      blockedCount: 1,
+      enforcement: {
+        teamhub: "active",
+        nodeServices: "active",
+      },
+    });
+
+    fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(screen.queryByText("Desktop Shell")).not.toBeInTheDocument();
+    expect(screen.queryByText("Local Daemon")).not.toBeInTheDocument();
+    expect(screen.getByText("TeamHub")).toBeInTheDocument();
+    expect(screen.getByText("Node Services")).toBeInTheDocument();
+  });
+
+  it("maps every Air-Gap source and kind to readable network activity labels (P2-1)", () => {
+    const keys = [
+      "browser",
+      "mcp",
+      "channel",
+      "preview",
+      "updater",
+      "relay",
+      "garden",
+      "url_preview",
+      "model_download",
+      "app_update",
+      "pinned_card",
+      "diagnostics",
+      "tool",
+      "auth",
+      "control",
+      "data",
+      "companion",
+      "publish",
+    ];
+    for (const key of keys) {
+      expect(networkActivityLabel(key)).not.toBe(networkMessages.unknown);
+    }
   });
 });

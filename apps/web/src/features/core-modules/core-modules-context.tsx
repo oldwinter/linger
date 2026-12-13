@@ -14,6 +14,8 @@ import { useAirgap } from "@/features/airgap/airgap-context";
 import {
   AIRGAP_PAUSED_CORE_MODULES,
   CORE_MODULE_IDS,
+  isJumpPlaceDisabledByCoreModules,
+  isSearchCommandDisabledByCoreModules,
   type CoreModuleAvailability,
   type CoreModuleId,
   type CoreModuleRuntimeStatus,
@@ -37,6 +39,8 @@ export interface CoreModulesControl {
   readonly statuses: Readonly<Record<CoreModuleId, CoreModuleRuntimeStatus>>;
   readonly availability: Readonly<Record<CoreModuleId, CoreModuleAvailability>>;
   readonly isEnabled: (id: CoreModuleId) => boolean;
+  readonly isJumpPlaceVisible: (placeId: string) => boolean;
+  readonly isSearchCommandVisible: (commandId: string) => boolean;
   readonly setEnabled: (id: CoreModuleId, enabled: boolean) => Promise<void>;
   readonly resetDefaults: () => Promise<readonly CoreModuleId[]>;
   readonly restoreDisabled: (ids: readonly CoreModuleId[]) => Promise<void>;
@@ -58,6 +62,8 @@ const NOOP_CONTROL: CoreModulesControl = {
   statuses: DEFAULT_STATUSES,
   availability: DEFAULT_AVAILABILITY,
   isEnabled: () => true,
+  isJumpPlaceVisible: () => true,
+  isSearchCommandVisible: () => true,
   async setEnabled() {},
   async resetDefaults() {
     return [];
@@ -140,6 +146,18 @@ export function CoreModulesProvider({
     [disabledSet],
   );
 
+  const isJumpPlaceVisible = useCallback(
+    (placeId: string) =>
+      !isJumpPlaceDisabledByCoreModules(placeId, disabledSet),
+    [disabledSet],
+  );
+
+  const isSearchCommandVisible = useCallback(
+    (commandId: string) =>
+      !isSearchCommandDisabledByCoreModules(commandId, disabledSet),
+    [disabledSet],
+  );
+
   const value = useMemo<CoreModulesControl>(
     () => ({
       disabledIds,
@@ -149,6 +167,8 @@ export function CoreModulesProvider({
       statuses,
       availability,
       isEnabled,
+      isJumpPlaceVisible,
+      isSearchCommandVisible,
       setEnabled:
         initialOverride?.setEnabled ??
         actions?.setEnabled ??
@@ -172,6 +192,8 @@ export function CoreModulesProvider({
       fallbackSetEnabled,
       initialOverride,
       isEnabled,
+      isJumpPlaceVisible,
+      isSearchCommandVisible,
       statuses,
     ],
   );

@@ -61,6 +61,7 @@ type settings struct {
 	proxy   func(*http.Request) (*url.URL, error)
 	allowed func(netip.Addr) bool
 	names   resolver
+	ledger  *networkactivity.Ledger
 	// anyPort lets tests reach local servers on their random ports.
 	anyPort bool
 }
@@ -82,7 +83,12 @@ type Prober struct {
 // New returns a Prober that honors the environment's HTTP(S)_PROXY and
 // NO_PROXY.
 func New() *Prober {
-	return newProber(settings{proxy: http.ProxyFromEnvironment, allowed: publicAddress, names: net.DefaultResolver})
+	return NewWithLedger(nil)
+}
+
+// NewWithLedger returns a Prober that records Air-Gapped blocks to ledger.
+func NewWithLedger(ledger *networkactivity.Ledger) *Prober {
+	return newProber(settings{proxy: http.ProxyFromEnvironment, allowed: publicAddress, names: net.DefaultResolver, ledger: ledger})
 }
 
 func newProber(s settings) *Prober {
@@ -178,7 +184,7 @@ func newProber(s settings) *Prober {
 		proxied: &http.Client{
 			Transport: transport(
 				strictProxy,
-				airgap.WrapDialContext((&net.Dialer{Timeout: probeTimeout}).DialContext, nil, "sync", "url"),
+				airgap.WrapDialContext((&net.Dialer{Timeout: probeTimeout}).DialContext, s.ledger, "preview", "url_preview"),
 			),
 			CheckRedirect: lastResponse,
 		},
@@ -191,7 +197,7 @@ func newProber(s settings) *Prober {
 func (p *Prober) Probe(ctx context.Context, rawURL, pageScheme string) (Framing, error) {
 	if airgap.Enabled() {
 		if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
-			airgap.RecordBlocked(nil, networkactivity.Scope{}, "preview", "url_preview", parsed.Hostname())
+			airgap.RecordBlocked(p.ledger, networkactivity.Scope{}, "preview", "url_preview", parsed.Hostname())
 		}
 		return Unknown, nil
 	}

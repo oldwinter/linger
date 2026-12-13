@@ -1,8 +1,8 @@
 export type AirgapEnforcementStatus = "active" | "inactive" | "unreachable";
 
 export interface AirgapEnforcementSnapshot {
-  readonly desktop: AirgapEnforcementStatus;
-  readonly daemon: AirgapEnforcementStatus;
+  readonly desktop?: AirgapEnforcementStatus;
+  readonly daemon?: AirgapEnforcementStatus;
   readonly teamhub: AirgapEnforcementStatus;
   readonly nodeServices: AirgapEnforcementStatus;
 }

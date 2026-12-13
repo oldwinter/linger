@@ -14,6 +14,7 @@ import { z } from "zod";
 
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import { attachAirgapSessionGuard } from "./airgap-guard.js";
 import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import { supportsFramelessVoiceIsland } from "../shared/api.js";
 import {
@@ -233,6 +234,9 @@ export class HudIslandModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("hud-island"),
+    );
 
     const pages = this.#session();
     pages.protocol.handle("app", (request) => this.#serve(request));
@@ -1485,7 +1489,7 @@ export class HudIslandModule implements Module {
   }
 
   #session(): Session {
-    return session.fromPartition(PARTITION);
+    return attachAirgapSessionGuard(session.fromPartition(PARTITION));
   }
 
   get #t() {

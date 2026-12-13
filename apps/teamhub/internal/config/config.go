@@ -735,6 +735,11 @@ func applyRoutinePrecheck(cfg *Config) error {
 
 func applyAirgap(cfg *Config) {
 	setNonemptyEnvironment(&cfg.AirgapHome, "LINGER_HOME")
+	if strings.TrimSpace(cfg.AirgapHome) == "" {
+		if userHome, err := os.UserHomeDir(); err == nil && strings.TrimSpace(userHome) != "" {
+			cfg.AirgapHome = filepath.Join(strings.TrimSpace(userHome), ".linger")
+		}
+	}
 	raw := strings.TrimSpace(strings.ToLower(os.Getenv("LINGER_AIRGAP_MODE")))
 	cfg.AirgapMode = raw == "1" || raw == "true" || raw == "yes" || raw == "on"
 }

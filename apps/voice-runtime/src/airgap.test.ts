@@ -5,9 +5,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  enforceVoiceAirgapOnActiveSockets,
   isVoiceAirgapBlockedUrl,
   isVoiceAirgapEnabled,
   setVoiceAirgapEnvOverrideForTest,
+  watchVoiceCloudSocket,
 } from "./airgap.js";
 import { SonioxASRStream } from "./soniox.js";
 import { XaiLiveSession } from "./xai-live.js";
@@ -66,6 +68,43 @@ describe("voice-runtime Air-Gapped Mode guard", () => {
           history: [],
         }),
       ).rejects.toMatchObject({ code: "airgap_blocked" });
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("terminates already-open cloud voice sockets when Air-Gapped Mode turns ON", () => {
+    const tmpHome = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-airgap-voice-warm-"),
+    );
+    try {
+      const statePath = path.join(tmpHome, "airgap-state.json");
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({ version: 1, enabled: false, source: "test" }),
+      );
+      setVoiceAirgapEnvOverrideForTest({ LINGER_HOME: tmpHome });
+
+      let terminated = 0;
+      const fakeCloudSocket = {
+        terminate: () => {
+          terminated += 1;
+        },
+        close: () => undefined,
+      };
+      const unregister = watchVoiceCloudSocket(
+        fakeCloudSocket,
+        "wss://stt-rt.soniox.com/transcribe-websocket",
+      );
+      expect(terminated).toBe(0);
+
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({ version: 1, enabled: true, source: "test" }),
+      );
+      enforceVoiceAirgapOnActiveSockets();
+      expect(terminated).toBe(1);
+      unregister();
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }

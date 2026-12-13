@@ -3,9 +3,17 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { EXPERIMENTAL_FEATURE_IDS } from "@/features/labs/experimental-features";
+import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
+import { buildSearchCommands } from "@/features/search/global-search-model";
+import { translate } from "@/i18n/language";
 
-import { CORE_MODULE_IDS } from "./core-modules";
+import {
+  CORE_MODULE_IDS,
+  isJumpPlaceDisabledByCoreModules,
+  isSearchCommandDisabledByCoreModules,
+} from "./core-modules";
+import { CORE_MODULES } from "./core-modules-catalog";
 import { CoreModuleRouteGate } from "./core-module-route-gate";
 import { CoreModulesProvider } from "./core-modules-context";
 import { CoreModulesSettingsPage } from "./core-modules-settings-page";
@@ -117,5 +125,63 @@ describe("Core Modules Web feature", () => {
       screen.getByRole("button", { name: /Enable Work Dashboard/i }),
     );
     expect(screen.getByTestId("dashboard-content")).toBeInTheDocument();
+  });
+
+  it("maps valid non-404 routes and keeps jump places and search commands synchronized with disabled modules (P1-2, P1-4)", () => {
+    const byId = new Map(CORE_MODULES.map((mod) => [mod.id, mod]));
+    expect(byId.get("personal-knowledge")?.routeSuffix).toBe("/library/wiki");
+    expect(byId.get("external-connectors")?.routeSuffix).toBe("/apps");
+    expect(byId.get("terminal-workspace")?.routeSuffix).toBeUndefined();
+    expect(byId.get("room-deck")?.routeSuffix).toBe("/rooms/catch-up");
+
+    for (const mod of CORE_MODULES) {
+      const disabled = new Set([mod.id]);
+      for (const placeId of mod.jumpPlaceIds ?? []) {
+        expect(isJumpPlaceDisabledByCoreModules(placeId, disabled)).toBe(true);
+      }
+    }
+
+    expect(
+      isJumpPlaceDisabledByCoreModules(
+        "wiki-projects",
+        new Set(["personal-knowledge"]),
+      ),
+    ).toBe(true);
+    expect(
+      isSearchCommandDisabledByCoreModules(
+        "new-work-item",
+        new Set(["work-dashboard"]),
+      ),
+    ).toBe(true);
+    expect(
+      isSearchCommandDisabledByCoreModules(
+        "surprise-room",
+        new Set(["room-deck"]),
+      ),
+    ).toBe(true);
+
+    const unavailableCommands = buildSearchCommands("tenant_1", translate, {
+      airgapAvailable: false,
+      airgapEnabled: false,
+    });
+    expect(
+      unavailableCommands.find((cmd) => cmd.id === "toggle-airgap"),
+    ).toBeUndefined();
+
+    const enabledCommands = buildSearchCommands("tenant_1", translate, {
+      airgapAvailable: true,
+      airgapEnabled: true,
+    });
+    expect(
+      enabledCommands.find((cmd) => cmd.id === "toggle-airgap")?.detail,
+    ).toBe(translate(airgapCapsuleMessages.commandToggleOffDetail));
+
+    const disabledCommands = buildSearchCommands("tenant_1", translate, {
+      airgapAvailable: true,
+      airgapEnabled: false,
+    });
+    expect(
+      disabledCommands.find((cmd) => cmd.id === "toggle-airgap")?.detail,
+    ).toBe(translate(airgapCapsuleMessages.commandToggleOnDetail));
   });
 });

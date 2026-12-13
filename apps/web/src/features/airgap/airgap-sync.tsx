@@ -89,8 +89,12 @@ export default function AirgapSyncController({
         source: data.source,
         blockedCount: data.blocked_count,
         enforcement: {
-          desktop: data.enabled ? "active" : "inactive",
-          daemon: data.enabled ? "active" : "inactive",
+          ...(data.enforcement.desktop
+            ? { desktop: data.enforcement.desktop }
+            : {}),
+          ...(data.enforcement.daemon
+            ? { daemon: data.enforcement.daemon }
+            : {}),
           teamhub: data.enforcement.teamhub,
           nodeServices: data.enforcement.node_services,
         },
@@ -121,7 +125,10 @@ export default function AirgapSyncController({
             triggerSource === "tray" ||
             triggerSource === "cli" ||
             triggerSource === "deeplink" ||
-            triggerSource === "runtime"
+            triggerSource === "runtime" ||
+            triggerSource === "topbar" ||
+            triggerSource === "network-panel" ||
+            triggerSource === "command-palette"
               ? triggerSource
               : "ui";
           const data = await teamHubData(
@@ -136,8 +143,12 @@ export default function AirgapSyncController({
             source: data.source,
             blockedCount: data.blocked_count,
             enforcement: {
-              desktop: data.enabled ? "active" : "inactive",
-              daemon: data.enabled ? "active" : "inactive",
+              ...(data.enforcement.desktop
+                ? { desktop: data.enforcement.desktop }
+                : {}),
+              ...(data.enforcement.daemon
+                ? { daemon: data.enforcement.daemon }
+                : {}),
               teamhub: data.enforcement.teamhub,
               nodeServices: data.enforcement.node_services,
             },

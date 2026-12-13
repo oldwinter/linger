@@ -60,6 +60,10 @@ export interface CoreModulesTargets {
 export interface CoreModulesControllerOptions {
   readonly fetchImpl?: typeof fetch;
   readonly resolveServerUrl?: () => string | undefined;
+  readonly resolveAuthToken?: () => string | undefined;
+  readonly resolveSessionCookie?: (
+    serverUrl: string,
+  ) => Promise<string | undefined>;
   readonly resolveTargets?: () => CoreModulesTargets;
   readonly onComputerAutomationToggle?: (enabled: boolean) => void;
 }
@@ -93,6 +97,7 @@ export class CoreModulesController implements Module {
   readonly #disabled = new Set<CoreModuleId>();
   #ctx: ModuleContext | undefined;
   #updatedAt: string | undefined;
+  #syncError: string | undefined;
   #unsubscribeAirgap: (() => void) | undefined;
   #syncChain: Promise<unknown> = Promise.resolve();
 
@@ -190,6 +195,7 @@ export class CoreModulesController implements Module {
       statuses,
       availability,
       ...(this.#updatedAt ? { updatedAt: this.#updatedAt } : {}),
+      ...(this.#syncError ? { syncError: this.#syncError } : {}),
     };
   }
 
@@ -293,20 +299,44 @@ export class CoreModulesController implements Module {
   async #syncTeamHubRuntimeModules(): Promise<void> {
     const serverUrl = this.#resolveServerUrl();
     if (!serverUrl || !isAirgapPermittedUrl(serverUrl)) return;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    const token = this.#options.resolveAuthToken?.();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const cookie = await this.#options
+      .resolveSessionCookie?.(serverUrl)
+      .catch(() => undefined);
+    if (cookie) {
+      headers.Cookie = cookie;
+    }
     const fetchFn = this.#options.fetchImpl ?? fetch;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3_000);
     timer.unref?.();
     try {
       const target = new URL("/v0/local/runtime-modules", serverUrl).toString();
-      await fetchFn(target, {
+      const response = await fetchFn(target, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ disabled_ids: this.getDisabledIds() }),
         signal: controller.signal,
       });
-    } catch {
-      // Best-effort sync; Desktop persists locally and retries on next change.
+      if (!response.ok) {
+        this.#syncError = `teamhub_http_${response.status}`;
+        this.#ctx?.log.warn("core_modules.teamhub_sync_failed", {
+          status: response.status,
+        });
+        return;
+      }
+      this.#syncError = undefined;
+    } catch (error) {
+      this.#syncError = "teamhub_unreachable";
+      this.#ctx?.log.warn("core_modules.teamhub_sync_failed", {
+        error: String(error),
+      });
     } finally {
       clearTimeout(timer);
     }

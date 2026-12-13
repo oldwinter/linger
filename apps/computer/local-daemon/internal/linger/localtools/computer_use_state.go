@@ -253,3 +253,21 @@ func (m *Manager) StopAllComputerUse() {
 		}
 	}
 }
+
+// SetComputerAutomationEnabled gates future Computer Use tool advertisement and
+// Cua session opens. Disabling immediately stops active Computer Use operations
+// and terminates any embedded cua-driver child; re-enabling invalidates the
+// tool catalog cache so subsequent turns restore Computer Use seamlessly.
+func (m *Manager) SetComputerAutomationEnabled(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.computerAutomationDisabled.Store(!enabled)
+	m.catalogMu.Lock()
+	m.cached = nil
+	m.catalogMu.Unlock()
+	if !enabled {
+		m.StopAllComputerUse()
+		_ = m.stopEmbeddedCuaService(false)
+	}
+}

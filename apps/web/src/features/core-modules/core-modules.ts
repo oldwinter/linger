@@ -83,3 +83,56 @@ export function isNavItemDisabledByCoreModules(
   const mod = NAV_ITEM_TO_MODULE[navId];
   return mod !== undefined && disabledIds.has(mod);
 }
+
+const JUMP_PLACE_TO_MODULE: Readonly<Record<string, CoreModuleId>> = {
+  "catch-up": "room-deck",
+  connectors: "external-connectors",
+  dashboard: "work-dashboard",
+  goals: "personal-pulse",
+  ideas: "personal-pulse",
+  moments: "personal-pulse",
+  phones: "companion-mesh",
+  routines: "routines-proactive",
+  services: "external-connectors",
+  "surprise-room": "room-deck",
+  voice: "voice-transcription",
+  "who-is-awake": "room-deck",
+  wiki: "personal-knowledge",
+};
+
+const SEARCH_COMMAND_TO_MODULE: Readonly<Record<string, CoreModuleId>> = {
+  "capture-spark": "personal-pulse",
+  "catch-up": "room-deck",
+  connectors: "external-connectors",
+  dashboard: "work-dashboard",
+  goals: "personal-pulse",
+  ideas: "personal-pulse",
+  moments: "personal-pulse",
+  "new-goal": "personal-pulse",
+  "new-work-item": "work-dashboard",
+  "surprise-room": "room-deck",
+  "who-is-awake": "room-deck",
+  wiki: "personal-knowledge",
+};
+
+export function moduleForJumpPlace(placeId: string): CoreModuleId | undefined {
+  if (placeId.startsWith("wiki-")) return "personal-knowledge";
+  return JUMP_PLACE_TO_MODULE[placeId];
+}
+
+export function isJumpPlaceDisabledByCoreModules(
+  placeId: string,
+  disabledIds: ReadonlySet<CoreModuleId>,
+): boolean {
+  const mod = moduleForJumpPlace(placeId);
+  return mod !== undefined && disabledIds.has(mod);
+}
+
+export function isSearchCommandDisabledByCoreModules(
+  commandId: string,
+  disabledIds: ReadonlySet<CoreModuleId>,
+): boolean {
+  const mod =
+    SEARCH_COMMAND_TO_MODULE[commandId] ?? moduleForJumpPlace(commandId);
+  return mod !== undefined && disabledIds.has(mod);
+}

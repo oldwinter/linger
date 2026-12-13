@@ -132,10 +132,17 @@ export default function AirgapPopover({
         <div className="mt-1.5 grid grid-cols-2 gap-1.5">
           {(
             [
-              [t(m.processDesktop), airgap.enforcement.desktop],
-              [t(m.processDaemon), airgap.enforcement.daemon],
-              [t(m.processTeamHub), airgap.enforcement.teamhub],
-              [t(m.processNodeServices), airgap.enforcement.nodeServices],
+              ...(airgap.enforcement.desktop
+                ? [[t(m.processDesktop), airgap.enforcement.desktop] as const]
+                : []),
+              ...(airgap.enforcement.daemon
+                ? [[t(m.processDaemon), airgap.enforcement.daemon] as const]
+                : []),
+              [t(m.processTeamHub), airgap.enforcement.teamhub] as const,
+              [
+                t(m.processNodeServices),
+                airgap.enforcement.nodeServices,
+              ] as const,
             ] as const
           ).map(([name, status]) => (
             <div

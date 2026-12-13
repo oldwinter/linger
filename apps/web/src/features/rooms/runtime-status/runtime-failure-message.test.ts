@@ -32,6 +32,7 @@ describe("Runtime failure messages", () => {
   );
 
   it.each([
+    ["airgap_cloud_model_blocked", m.failureAirgapCloudModelBlocked],
     ["byok_authentication_failed", m.failureByokAuthenticationFailed],
     ["model_unavailable", m.failureModelUnavailable],
     ["model_not_offered", m.failureModelNotOffered],

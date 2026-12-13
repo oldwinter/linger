@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import WebSocket from "ws";
 
-import { isVoiceAirgapBlockedUrl } from "./airgap.js";
+import { isVoiceAirgapBlockedUrl, watchVoiceCloudSocket } from "./airgap.js";
 import { historyPairs, realtimeInstructions } from "./realtime.js";
 import {
   LiveSessionError,
@@ -394,6 +394,7 @@ export class XaiLiveSession implements LiveSession {
       handshakeTimeout: options.handshakeTimeoutMs ?? 5_000,
       agent: providerAgent(url, options.proxy),
     });
+    watchVoiceCloudSocket(socket, url.toString());
     // Fetched in parallel with the handshake; awaited once the socket is open.
     const setup: Promise<LiveSetup> =
       "setup" in options ? options.setup : Promise.resolve(options);

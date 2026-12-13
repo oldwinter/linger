@@ -51,7 +51,7 @@ func (a *App) registerVoice(cfg config.Config, deps Deps, objects artifactstore.
 	}
 	checker := deps.VoiceKeyChecker
 	if checker == nil {
-		checker = voicekey.NewHTTPChecker()
+		checker = voicekey.NewHTTPCheckerWithLedger(&a.activity.ledger)
 	}
 	if cfg.NodeServicesURL != "" && cfg.NodeServicesInternalToken != "" {
 		if a.reconcileVoiceWorkers, err = newVoiceWorkerReconciler(cfg.NodeServicesURL, cfg.NodeServicesInternalToken); err != nil {

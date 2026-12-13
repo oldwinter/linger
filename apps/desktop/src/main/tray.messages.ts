@@ -76,6 +76,13 @@ export const trayMessages = defineMessages("tray", {
     one: "Hard-locked · {count} outbound attempt blocked",
     other: "Hard-locked · {count} outbound attempts blocked",
   },
+  airgapDisableConfirmTitle: "Disable Air-Gapped Mode?",
+  airgapDisableConfirmMessage:
+    "An external link requested turning off Air-Gapped Mode.",
+  airgapDisableConfirmDetail:
+    "Turning off Air-Gapped Mode allows LingerX to resume outbound network connections (cloud models, updates, web search, and external connectors).",
+  airgapDisableConfirmKeep: "Keep Air-Gapped",
+  airgapDisableConfirmAllow: "Disable Air-Gapped Mode",
   terminalsMenu: "Terminal Workspace",
   terminalsMenuWithCount: "Terminal Workspace ({count})",
   openTerminalWorkspace: "Open Terminal Workspace…",

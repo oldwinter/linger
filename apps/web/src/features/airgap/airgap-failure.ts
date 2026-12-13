@@ -16,5 +16,7 @@ export function isAirgapCloudModelBlockedFailure(input: {
   ) {
     return true;
   }
-  return Boolean(input.detail?.includes(AIRGAP_CLOUD_MODEL_BLOCKED_CODE));
+  return Boolean(
+    input.detail?.toUpperCase().includes(AIRGAP_CLOUD_MODEL_BLOCKED_CODE),
+  );
 }

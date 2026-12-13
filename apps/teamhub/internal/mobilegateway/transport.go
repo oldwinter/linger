@@ -553,7 +553,7 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 		g.recordRelayBlocked("control", hostFromURL(endpoint))
 		return networkactivity.ErrBlocked
 	}
-	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint, g.activityLedger)
 	if err != nil {
 		return err
 	}
@@ -733,7 +733,7 @@ func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, 
 		g.recordRelayBlocked("data", hostFromURL(endpoint))
 		return nil
 	}
-	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint, g.activityLedger)
 	if err != nil {
 		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
 		return nil
@@ -762,7 +762,7 @@ func (g *Gateway) recordRelayBlocked(kind, host string) {
 	if ledger == nil {
 		ledger = &networkactivity.Device
 	}
-	ledger.RecordBlocked(networkactivity.Scope{}, networkactivity.SourceRelay, kind, host)
+	airgap.RecordBlocked(ledger, networkactivity.Scope{}, networkactivity.SourceRelay, kind, host)
 }
 
 func hostFromAddr(addr net.Addr) string {
@@ -798,7 +798,7 @@ var errRelayAddress = errors.New("relay resolves to a disallowed address")
 // private, shared address space, and non-public targets are also refused on
 // every dial so DNS rebinding cannot pivot into the computer's network. Proxy
 // stays nil so implicit environment proxies cannot bypass DialContext checks.
-func relayDialer(publicOnly bool) *websocket.Dialer {
+func relayDialer(publicOnly bool, ledger *networkactivity.Ledger) *websocket.Dialer {
 	dialer := &net.Dialer{
 		Timeout: handshakeTimeout,
 		Control: func(_, address string, _ syscall.RawConn) error {
@@ -807,7 +807,7 @@ func relayDialer(publicOnly bool) *websocket.Dialer {
 	}
 	return &websocket.Dialer{
 		HandshakeTimeout: handshakeTimeout,
-		NetDialContext:   airgap.WrapDialContext(dialer.DialContext, nil, "sync", "unknown"),
+		NetDialContext:   airgap.WrapDialContext(dialer.DialContext, ledger, networkactivity.SourceRelay, "control"),
 		Proxy:            nil,
 	}
 }

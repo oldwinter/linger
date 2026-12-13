@@ -20,7 +20,6 @@ interface DesktopEvent {
   source: string;
   kind: string;
   state: string;
-  reason?: string;
   sent: number;
   received: number;
   estimated: boolean;

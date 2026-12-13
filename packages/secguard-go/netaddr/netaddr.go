@@ -594,8 +594,20 @@ type ClientOptions struct {
 func NewHTTPClient(opts ClientOptions) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Never inherit http.ProxyFromEnvironment implicitly: an attacker or
-	// host proxy config could bypass DialContext IP validation.
-	transport.Proxy = opts.Proxy
+	// host proxy config could bypass DialContext IP validation. Under
+	// Air-Gapped Mode even an explicit caller-supplied Proxy is suppressed so
+	// loopback proxies cannot tunnel off-device traffic.
+	if opts.Proxy != nil {
+		origProxy := opts.Proxy
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			if isAirgapActive() {
+				return nil, nil
+			}
+			return origProxy(req)
+		}
+	} else {
+		transport.Proxy = nil
+	}
 	dialTimeout := opts.Timeout
 	if dialTimeout <= 0 {
 		dialTimeout = 30 * time.Second

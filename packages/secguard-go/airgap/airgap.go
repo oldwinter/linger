@@ -30,9 +30,12 @@ const (
 	EnvVar = "LINGER_AIRGAP_MODE"
 	// ErrorCodeBlocked is the stable wire error code for blocked outbound calls.
 	ErrorCodeBlocked = "AIRGAP_BLOCKED"
-	// ErrorCodeCloudModelBlocked is the stable wire error code returned when a
+	// ErrorCodeCloudModelBlocked is the stable HTTP error code returned when a
 	// cloud LLM provider or proxy is refused under Air-Gapped Mode.
 	ErrorCodeCloudModelBlocked = "AIRGAP_CLOUD_MODEL_BLOCKED"
+	// FailureCodeCloudModelBlocked is the snake_case runtime failure contract
+	// code recorded on failed Runs when Air-Gapped Mode refuses a cloud model.
+	FailureCodeCloudModelBlocked = "airgap_cloud_model_blocked"
 )
 
 // ErrBlocked aliases networkactivity.ErrBlockedByAirgap so callers can match
@@ -142,11 +145,17 @@ func EnvEnabled() bool {
 	return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
 }
 
-// StatePathForHome returns <homeDir>/airgap-state.json when homeDir is non-empty.
+// StatePathForHome returns <homeDir>/airgap-state.json when homeDir is
+// non-empty, or falls back to ~/.linger/airgap-state.json (matching Node
+// airgap-state.ts) when homeDir is empty.
 func StatePathForHome(homeDir string) string {
 	trimmed := strings.TrimSpace(homeDir)
 	if trimmed == "" {
-		return ""
+		userHome, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(userHome) == "" {
+			return ""
+		}
+		trimmed = filepath.Join(strings.TrimSpace(userHome), ".linger")
 	}
 	return filepath.Join(trimmed, StateFileName)
 }
@@ -236,7 +245,20 @@ func InitFromEnvOrFile(homeDir string) State {
 		return state
 	}
 	if path != "" {
-		if disk, found, err := ReadStateFile(path); err == nil && found {
+		disk, found, err := ReadStateFile(path)
+		if err != nil {
+			// An existing but unreadable or corrupt state file fails closed so
+			// persisted Air-Gapped Mode cannot be bypassed via truncation or
+			// corruption.
+			stateMu.Lock()
+			updatedAtStr = time.Now().UTC().Format(time.RFC3339)
+			sourceStr = "corrupt_state_fail_closed"
+			stateMu.Unlock()
+			enabledFlag.Store(true)
+			closeAllIdleConnections()
+			return Snapshot()
+		}
+		if found {
 			stateMu.Lock()
 			updatedAtStr = disk.UpdatedAt
 			sourceStr = disk.Source
@@ -299,6 +321,10 @@ func SetEnabled(enabled bool, source string, persist bool) (State, error) {
 
 	stateMu.Lock()
 	path := stateFilePath
+	if persist && path == "" {
+		path = StatePathForHome("")
+		stateFilePath = path
+	}
 	stateMu.Unlock()
 
 	if persist && path != "" {
@@ -484,6 +510,35 @@ func WrapTransport(base http.RoundTripper, ledger *networkactivity.Ledger, sourc
 	return g
 }
 
+// WrapProxy returns a Proxy selector that always suppresses proxy routing while
+// Air-Gapped Mode is enabled so local or ambient HTTP(S)_PROXY tunnels cannot
+// forward off-device traffic.
+func WrapProxy(base func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	if base == nil {
+		return nil
+	}
+	return func(req *http.Request) (*url.URL, error) {
+		if Enabled() {
+			return nil, nil
+		}
+		return base(req)
+	}
+}
+
+// GuardTransportInPlace hardens an *http.Transport in place while preserving
+// its TLSClientConfig, timeouts, and pool settings: suppresses Proxy under
+// Air-Gapped Mode, enforces pre-DNS loopback-only DialContext, registers the
+// transport for idle-pool eviction, and records blocked_by_airgap events.
+func GuardTransportInPlace(tr *http.Transport, ledger *networkactivity.Ledger, source, kind string) *http.Transport {
+	if tr == nil {
+		return nil
+	}
+	tr.Proxy = WrapProxy(tr.Proxy)
+	tr.DialContext = WrapDialContext(tr.DialContext, ledger, source, kind)
+	RegisterTransport(tr)
+	return tr
+}
+
 // InstallDefaultTransportGuard hardens http.DefaultTransport in place exactly
 // once per process while preserving its concrete *http.Transport type so every
 // http.DefaultTransport.(*http.Transport).Clone() inherits the Air-Gapped Mode
@@ -491,19 +546,7 @@ func WrapTransport(base http.RoundTripper, ledger *networkactivity.Ledger, sourc
 func InstallDefaultTransportGuard(ledger *networkactivity.Ledger, source, kind string) {
 	defaultOnce.Do(func() {
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-			RegisterTransport(dt)
-			origProxy := dt.Proxy
-			origDial := dt.DialContext
-			dt.Proxy = func(req *http.Request) (*url.URL, error) {
-				if Enabled() {
-					return nil, nil
-				}
-				if origProxy != nil {
-					return origProxy(req)
-				}
-				return nil, nil
-			}
-			dt.DialContext = WrapDialContext(origDial, ledger, source, kind)
+			GuardTransportInPlace(dt, ledger, source, kind)
 		} else if http.DefaultTransport != nil {
 			http.DefaultTransport = WrapTransport(http.DefaultTransport, ledger, source, kind)
 		}

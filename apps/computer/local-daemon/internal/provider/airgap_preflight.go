@@ -41,7 +41,7 @@ func airgapBlockedExecution(spec OperationSpec) *Execution {
 	execution.markReady()
 	resultCh <- Result{
 		Status:       "failed",
-		FailureCode:  airgap.ErrorCodeCloudModelBlocked,
+		FailureCode:  airgap.FailureCodeCloudModelBlocked,
 		Error:        err.Error(),
 		PublicDetail: err.Error(),
 	}

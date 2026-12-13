@@ -18,6 +18,7 @@ import {
   normalizeCustomHost,
   type DiscoveredAddresses,
 } from "../companion/network.js";
+import { isDesktopAirgapEnabled } from "../airgap-guard.js";
 import { loginForDedicatedSession } from "../companion/standalone.js";
 import {
   LOCAL_INSTANCE,
@@ -204,6 +205,10 @@ export class TailscaleMeshModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#airgapSuspended = isDesktopAirgapEnabled();
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
+    );
 
     const onServerChange = (): void => {
       void this.#enqueueReconcile(async () => {

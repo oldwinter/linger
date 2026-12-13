@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -164,20 +165,17 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 
 // IsAirGapped reports whether outbound Relay links are currently hard-blocked.
 func (g *Gateway) IsAirGapped() bool {
-	if g.airGapped.Load() {
+	if airgap.Enabled() || g.airGapped.Load() {
 		return true
 	}
 	return g.airGappedFn != nil && g.airGappedFn()
 }
 
 // SetAirGapped toggles the Gateway's Air-Gapped state. Turning Air-Gapped on
-// immediately closes every outbound Relay link (equivalent to SetRelays(nil)).
+// immediately cancels every active outbound Relay link while retaining the
+// configured Relay list for seamless recovery when Air-Gapped turns off.
 func (g *Gateway) SetAirGapped(blocked bool) {
 	g.airGapped.Store(blocked)
-	if blocked {
-		g.SetRelays(nil)
-		return
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.reconcileRelaysLocked()
@@ -271,6 +269,12 @@ func (g *Gateway) Run(ctx context.Context) {
 	g.runCtx = ctx
 	g.reconcileRelaysLocked()
 	g.mu.Unlock()
+	unsubAirgap := airgap.OnChange(func(_ bool) {
+		g.mu.Lock()
+		g.reconcileRelaysLocked()
+		g.mu.Unlock()
+	})
+	defer unsubAirgap()
 	defer func() {
 		g.mu.Lock()
 		g.runCtx = nil

@@ -750,6 +750,11 @@
     "about": "关于 LingerX",
     "actionCenter": "实时中心…",
     "activeRoomSubtitle": "会话运行中",
+    "airgapDisableConfirmAllow": "关闭纯本地飞行模式",
+    "airgapDisableConfirmDetail": "关闭后，LingerX 将恢复出网连接（云端模型、自动更新、联网搜索与外部连接器）。",
+    "airgapDisableConfirmKeep": "保持纯本地锁定",
+    "airgapDisableConfirmMessage": "有一个外部深链请求关闭纯本地飞行模式。",
+    "airgapDisableConfirmTitle": "确定关闭纯本地飞行模式？",
     "airgapMode": "纯本地飞行模式",
     "airgapSublabelActive": "已硬锁本机回环 · 零外联",
     "airgapSublabelBlocked": {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // The provider APIs a saved key is checked against. Tests point an
@@ -39,12 +40,20 @@ type HTTPChecker struct {
 	SonioxRealtimeURL string
 	XAIBaseURL        string
 	Client            *http.Client
+	Ledger            *networkactivity.Ledger
 }
 
 // NewHTTPChecker checks keys against the real provider APIs.
 func NewHTTPChecker() *HTTPChecker {
+	return NewHTTPCheckerWithLedger(nil)
+}
+
+// NewHTTPCheckerWithLedger checks keys against the real provider APIs while
+// recording Air-Gapped blocks to ledger.
+func NewHTTPCheckerWithLedger(ledger *networkactivity.Ledger) *HTTPChecker {
 	return &HTTPChecker{
 		SonioxBaseURL: DefaultSonioxBaseURL, SonioxRealtimeURL: DefaultSonioxRealtimeURL, XAIBaseURL: DefaultXAIBaseURL,
+		Ledger: ledger,
 		// A key never follows a redirect to another host.
 		Client: &http.Client{Timeout: checkTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -132,7 +141,7 @@ func (c *HTTPChecker) probeSonioxRealtime(ctx context.Context, key string) error
 			}
 			return http.ProxyFromEnvironment(req)
 		},
-		NetDialContext:   airgap.WrapDialContext(nil, nil, "probe", "metadata"),
+		NetDialContext:   airgap.WrapDialContext(nil, c.Ledger, "probe", "metadata"),
 		HandshakeTimeout: realtimeProbeTimeout,
 	}
 	// The key goes with the connection; Soniox deprecates it in the start

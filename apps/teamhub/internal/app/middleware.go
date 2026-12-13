@@ -213,6 +213,29 @@ func (a *App) requireSession() gin.HandlerFunc {
 	}
 }
 
+// requireLocalControlOrSession guards loopback-only local control endpoints
+// (/v0/local/airgap, /v0/local/runtime-modules). It refuses non-loopback or
+// forwarded traffic with 403, then accepts either Desktop's derived
+// TeamHubInternalToken bearer credential or an active browser session cookie.
+func (a *App) requireLocalControlOrSession() gin.HandlerFunc {
+	sessionCheck := a.requireSession()
+	return func(c *gin.Context) {
+		if !localDisplay(c.Request) {
+			a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Local runtime controls are available on this computer only")
+			c.Abort()
+			return
+		}
+		if a.cfg.TeamHubInternalToken != "" {
+			if token, ok := strictAgentBearer(c); ok &&
+				subtle.ConstantTimeCompare([]byte(token), []byte(a.cfg.TeamHubInternalToken)) == 1 {
+				c.Next()
+				return
+			}
+		}
+		sessionCheck(c)
+	}
+}
+
 func (a *App) streamSessionInvalidationCode(ctx context.Context, digest []byte) (string, error) {
 	if _, err := a.activeStreamSession(ctx, digest); err == nil {
 		return "", nil

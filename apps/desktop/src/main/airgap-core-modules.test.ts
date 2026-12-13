@@ -5,17 +5,24 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { translator } from "../i18n/language.js";
+import {
+  createAirgapDisableConfirmer,
+  resolveTeamHubLocalControlToken,
+} from "./airgap-bootstrap.js";
 import { AirgapController } from "./airgap-controller.js";
 import {
   applyAirgapChildEnv,
+  attachAirgapSessionGuard,
   checkDesktopSessionUrl,
   guardDesktopFetch,
   isDesktopAirgapEnabled,
   resetDesktopAirgapBlockedCount,
+  resolveInitialDesktopAirgapState,
   setDesktopAirgapEnabledFlag,
 } from "./airgap-guard.js";
 import { ConfigStore } from "./config.js";
 import { CoreModulesController } from "./core-modules-controller.js";
+import { uploadDiagnostics } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 import { EventBus, type ModuleContext } from "./modules.js";
 import { desktopActivity, observeDesktop } from "./network-activity.js";
@@ -383,6 +390,151 @@ describe("Desktop AirgapController & CoreModulesController", () => {
       expect(meshSuspended).toBe(false);
       expect(imessageSuspended).toBe(false);
 
+      await controller.stop();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sends derived Bearer auth to TeamHub, reports unreachable honestly, suspends iMessage, and respects CLI unlock / corrupt fail-closed", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-desktop-p0-"));
+    try {
+      const secretsDir = path.join(tmpDir, "instances", "local");
+      fs.mkdirSync(secretsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(secretsDir, "secrets.env"),
+        'LINGER_SECRET_SEED="0123456789abcdef0123456789abcdef0123456789abcdef"\n',
+      );
+      const token = resolveTeamHubLocalControlToken(tmpDir, {});
+      expect(token).toBeTruthy();
+
+      // P1-1: Explicit CLI unlock (enabled: false) in airgap-state.json wins over stale config.json.
+      const stateFile = path.join(tmpDir, "airgap-state.json");
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({ version: 1, enabled: false, source: "cli" }),
+      );
+      const cliUnlocked = resolveInitialDesktopAirgapState(
+        tmpDir,
+        {},
+        { enabled: true, source: "desktop" },
+      );
+      expect(cliUnlocked.enabled).toBe(false);
+
+      // P1-1: Corrupt airgap-state.json fails CLOSED (enabled: true).
+      fs.writeFileSync(stateFile, "{truncated-json");
+      const corrupt = resolveInitialDesktopAirgapState(
+        tmpDir,
+        {},
+        { enabled: false, source: "default" },
+      );
+      expect(corrupt.enabled).toBe(true);
+
+      // P0-1 + P0-8 + P1-3: Startup fan-out attaches Bearer token, suspends iMessage,
+      // and honestly marks missing Daemon as "unreachable" instead of "active".
+      const ctx = makeContext(tmpDir);
+      let imessageSuspended = false;
+      const authHeaders: string[] = [];
+      const controller = new AirgapController({
+        homeDir: tmpDir,
+        env: {},
+        resolveServerUrl: () => "http://127.0.0.1:4318",
+        resolveAuthToken: () => token,
+        resolveDaemon: () => undefined,
+        resolveIMessage: () => ({
+          setAirgapSuspended(s) {
+            imessageSuspended = s;
+          },
+        }),
+        fetchImpl: async (_url, init) => {
+          const headers = init?.headers as Record<string, string> | undefined;
+          if (headers?.Authorization) {
+            authHeaders.push(headers.Authorization);
+          }
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              blocked_count: 0,
+              enforcement: { teamhub: "active", node_services: "active" },
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      await controller.start(ctx);
+      expect(imessageSuspended).toBe(true);
+      expect(authHeaders).toContain(`Bearer ${token}`);
+      expect(controller.getState().enforcement.daemon).toBe("unreachable");
+      expect(controller.getState().enforcement.teamhub).toBe("active");
+
+      // P0-3: Session guard blocks off-device URLs idempotently; diagnostics upload fails closed.
+      let listener:
+        | ((d: { url: string }, cb: (r: { cancel?: boolean }) => void) => void)
+        | undefined;
+      const fakeSession = {
+        webRequest: {
+          onBeforeRequest: vi.fn((fn) => {
+            listener = fn ?? undefined;
+          }),
+        },
+      };
+      attachAirgapSessionGuard(fakeSession);
+      attachAirgapSessionGuard(fakeSession);
+      expect(fakeSession.webRequest.onBeforeRequest).toHaveBeenCalledTimes(1);
+      let cancelled = false;
+      listener?.({ url: "https://example.com/leak" }, (r) => {
+        cancelled = r.cancel === true;
+      });
+      expect(cancelled).toBe(true);
+
+      await expect(
+        uploadDiagnostics({
+          endpoint: "https://diagnostics.example.com/upload",
+          file: stateFile,
+          bytes: 16,
+          client: { version: "1.0.0", platform: "darwin" },
+        }),
+      ).rejects.toThrow(/Air-Gapped Mode/i);
+
+      // P0-1: CoreModulesController surfaces TeamHub HTTP error honestly.
+      const cm = new CoreModulesController({
+        resolveServerUrl: () => "http://127.0.0.1:4318",
+        resolveAuthToken: () => token,
+        fetchImpl: async () => new Response("unauthorized", { status: 401 }),
+        resolveTargets: () => ({}),
+      });
+      await cm.start(ctx);
+      const cmState = await cm.setEnabled("room-deck", false);
+      expect(cmState.syncError).toBe("teamhub_http_401");
+
+      // P2-2: Disable confirmer uses Desktop translator for localized labels.
+      const enTitle = translator("en");
+      const zhTitle = translator("zh-CN");
+      let shownTitleEn = "";
+      let shownTitleZh = "";
+      await createAirgapDisableConfirmer(
+        {
+          showMessageBox: async (opts) => {
+            shownTitleEn = opts.title ?? "";
+            return { response: 0, checkboxChecked: false };
+          },
+        },
+        () => enTitle,
+      )();
+      await createAirgapDisableConfirmer(
+        {
+          showMessageBox: async (opts) => {
+            shownTitleZh = opts.title ?? "";
+            return { response: 0, checkboxChecked: false };
+          },
+        },
+        () => zhTitle,
+      )();
+      expect(shownTitleEn).toBeTruthy();
+      expect(shownTitleZh).toBeTruthy();
+      expect(shownTitleZh).not.toBe(shownTitleEn);
+
+      await cm.stop();
       await controller.stop();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

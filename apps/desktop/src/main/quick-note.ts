@@ -11,6 +11,7 @@ import { z } from "zod";
 
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import { attachAirgapSessionGuard } from "./airgap-guard.js";
 import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import {
   DEFAULT_QUICK_ASK_REASONING_EFFORT,
@@ -196,6 +197,9 @@ export class QuickNoteModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
+    );
     const pages = this.#session();
     pages.protocol.handle("app", (request) => this.#serve(request));
     const fromCapture = (event: IpcMainEvent | IpcMainInvokeEvent): boolean =>
@@ -1319,7 +1323,7 @@ export class QuickNoteModule implements Module {
   }
 
   #session(): Session {
-    return session.fromPartition(PARTITION);
+    return attachAirgapSessionGuard(session.fromPartition(PARTITION));
   }
 
   get #t() {

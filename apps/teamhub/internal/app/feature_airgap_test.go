@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/urlpreview"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicekey"
@@ -159,5 +160,103 @@ func TestTeamHubAirgapZeroByteOutboundBlock(t *testing.T) {
 	}
 	if !foundAirgapBlock {
 		t.Fatalf("expected blocked_by_airgap 0-byte event in networkactivity.Device, got %+v", events)
+	}
+}
+
+func TestLocalControlMiddlewareAuthAndHonestUnreachableAndFailureContract(t *testing.T) {
+	airgap.SetStateFilePath("")
+	_, _ = airgap.SetEnabled(false, "test", false)
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
+	t.Cleanup(func() {
+		airgap.SetStateFilePath("")
+		_, _ = airgap.SetEnabled(false, "test", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+
+	a := &App{
+		cfg: config.Config{
+			TeamHubInternalToken: "desktop-local-control-secret",
+			// Intentionally leave NodeServicesURL empty to prove honest "unreachable" reporting.
+		},
+	}
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set("request_id", "test-request-id")
+		c.Next()
+	})
+	mw := a.requireLocalControlOrSession()
+	r.GET("/v0/local/airgap", mw, a.getLocalAirgapStatus)
+	r.PUT("/v0/local/airgap", mw, a.setLocalAirgapStatus)
+	r.PUT("/v0/local/runtime-modules", mw, a.setLocalRuntimeModules)
+
+	// 1. Remote caller with valid bearer token MUST still be rejected with 403.
+	remoteReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8080/v0/local/airgap", bytes.NewBufferString(`{"enabled":true}`))
+	remoteReq.RemoteAddr = "198.51.100.10:1234"
+	remoteReq.Header.Set("Authorization", "Bearer desktop-local-control-secret")
+	remoteRec := httptest.NewRecorder()
+	r.ServeHTTP(remoteRec, remoteReq)
+	if remoteRec.Code != http.StatusForbidden {
+		t.Fatalf("remote caller status = %d, want 403", remoteRec.Code)
+	}
+
+	// 2. Loopback caller with NO cookie and NO bearer MUST be rejected with 401.
+	unauthReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/v0/local/airgap", nil)
+	unauthReq.RemoteAddr = "127.0.0.1:54321"
+	unauthRec := httptest.NewRecorder()
+	r.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated loopback status = %d, want 401", unauthRec.Code)
+	}
+
+	// 3. Loopback Desktop caller with valid TeamHubInternalToken MUST succeed (200)
+	// and honestly report node_services="unreachable" when NodeServicesURL is unset.
+	authReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8080/v0/local/airgap", bytes.NewBufferString(`{"enabled":true,"source":"desktop"}`))
+	authReq.RemoteAddr = "127.0.0.1:54321"
+	authReq.Header.Set("Authorization", "Bearer desktop-local-control-secret")
+	authRec := httptest.NewRecorder()
+	r.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("authenticated Desktop PUT status = %d, body=%s", authRec.Code, authRec.Body.String())
+	}
+	var status api.AirgapStatus
+	if err := json.Unmarshal(authRec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("decode AirgapStatus: %v", err)
+	}
+	if status.Enforcement.Teamhub != api.AirgapEnforcementStatusActive {
+		t.Fatalf("teamhub enforcement = %q, want active", status.Enforcement.Teamhub)
+	}
+	if status.Enforcement.NodeServices != api.AirgapEnforcementStatusUnreachable {
+		t.Fatalf("node_services enforcement = %q, want unreachable when unconfigured", status.Enforcement.NodeServices)
+	}
+
+	// 4. Desktop bearer auth also authorizes /v0/local/runtime-modules.
+	modReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:8080/v0/local/runtime-modules", bytes.NewBufferString(`{"disabled_ids":["external-connectors"]}`))
+	modReq.RemoteAddr = "127.0.0.1:54321"
+	modReq.Header.Set("Authorization", "Bearer desktop-local-control-secret")
+	modRec := httptest.NewRecorder()
+	r.ServeHTTP(modRec, modReq)
+	if modRec.Code != http.StatusOK || !a.runtimeModules.isDisabled("external-connectors") {
+		t.Fatalf("runtime-modules PUT status=%d disabled=%v", modRec.Code, a.runtimeModules.isDisabled("external-connectors"))
+	}
+
+	// 5. PublicRuntimeFailure contract accepts airgap_cloud_model_blocked (P0-7).
+	rawFailure := json.RawMessage(`{"type":"failed","failure":{"code":"airgap_cloud_model_blocked","runtime_type":"claude","detail":"Air-Gapped Mode blocked cloud model"}}`)
+	extracted := agentruntimestate.ExtractPublicRuntimeFailure(rawFailure)
+	if extracted == nil || extracted.Code != airgap.FailureCodeCloudModelBlocked {
+		t.Fatalf("ExtractPublicRuntimeFailure rejected airgap_cloud_model_blocked: %+v", extracted)
+	}
+
+	// 6. Blocked events written to both App ledger (urlpreview) and Device ledger surface cleanly.
+	prober := urlpreview.NewWithLedger(&a.activity.ledger)
+	_, _ = prober.Probe(context.Background(), "https://example.com/a", "http")
+	airgap.RecordBlocked(nil, networkactivity.Scope{}, "model", "prompt", "api.openai.com")
+	if a.activity.ledger.BlockedCount("", networkactivity.ReasonBlockedByAirgap) == 0 {
+		t.Fatal("expected urlpreview blocked event in App ledger")
+	}
+	if networkactivity.Device.BlockedCount("", networkactivity.ReasonBlockedByAirgap) == 0 {
+		t.Fatal("expected Device blocked event")
 	}
 }

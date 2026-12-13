@@ -25,12 +25,12 @@ import { isValidSemver } from "@linger/local-installation/localmodels-active";
 import { matchLanguage, translator } from "../i18n/language.js";
 import { createWindowAgentPackages } from "./agent-packages.js";
 import {
-  createAirgapDisableConfirmer,
+  bootstrapDesktopAirgapColdBoot,
   createAirgapGuardedFetches,
+  createDesktopAirgapControllers,
+  createWebSessionCookieReader,
 } from "./airgap-bootstrap.js";
-import { AirgapController } from "./airgap-controller.js";
 import { AppMenuModule } from "./app-menu.js";
-import { CoreModulesController } from "./core-modules-controller.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
 import { ArtifactFolders } from "./artifact-folders.js";
@@ -275,6 +275,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
 
   // The default LINGER_HOME of the installer.
   const home = lingerHome();
+  bootstrapDesktopAirgapColdBoot(home, process.env, config.get().airgap, app);
   let devLocalmodels: ReturnType<typeof readDevLocalmodelsOverride>;
   try {
     devLocalmodels = readDevLocalmodelsOverride(process.env, home);
@@ -294,17 +295,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       module_dir: devLocalmodels.moduleDirectory,
       home,
     });
-  // The cookie header of the window's session for a server.
-  const webSessionCookie = async (
-    serverUrl: string,
-  ): Promise<string | undefined> => {
-    const cookies = await session.defaultSession.cookies.get({
-      url: serverUrl,
-    });
-    return cookies.length > 0
-      ? cookies.map((c) => `${c.name}=${c.value}`).join("; ")
-      : undefined;
-  };
+  const webSessionCookie = createWebSessionCookieReader(session.defaultSession);
   const loginShell = resolveLoginShell(log);
   const { outboundFetch, bundleUpdateFetch } = createAirgapGuardedFetches(
     loginShell,
@@ -354,6 +345,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   };
   const localServer = new LocalServerModule({
     home,
+    fetch: outboundFetch,
     daemonDirectory,
     daemonExecutable: activeDaemonExecutable,
     effectiveAppVersion: activeAppVersion,
@@ -446,6 +438,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     ...(process.platform === "win32" && process.arch === "x64"
       ? {
           directInstall: {
+            fetch: outboundFetch,
             downloadDirectory: path.join(userData, "driver-updates"),
             detectGpuName: detectWindowsNvidiaGpuName,
             verifyAuthenticode: verifyWindowsAuthenticode,
@@ -1119,11 +1112,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       credentials: "include",
       signal,
     });
-  const airgapController = new AirgapController({
-    homeDir: lingerHome(process.env),
-    confirmDisable: createAirgapDisableConfirmer(dialog),
-  });
-  const coreModulesController = new CoreModulesController();
+  const { airgapController, coreModulesController } =
+    createDesktopAirgapControllers({
+      homeDir: home,
+      env: process.env,
+      resolveSessionCookie: webSessionCookie,
+      dialogApi: dialog,
+      getTranslator: () => translator(config.get().language ?? "en"),
+      onStopHostDriver: () => void daemon.stopHostDriver(),
+    });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1597,6 +1594,7 @@ async function daemonEnv(
     if (value === undefined || /^(ELECTRON_|LINGER_)/i.test(name)) continue;
     env[name] = value;
   }
+  env.LINGER_HOME = lingerHome(process.env);
   for (const name of Object.values(RUNTIME_PATHS)) {
     const value = process.env[name];
     if (value) env[name] = value;

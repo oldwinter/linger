@@ -1,10 +1,18 @@
+import http from "node:http";
+import https from "node:https";
+
 import {
   AIRGAP_ENV_VAR,
   AIRGAP_REASON_BLOCKED,
   AirgapBlockedError,
+  isAirgapEnvEnabled,
   isAirgapPermittedUrl,
   sanitizeAirgapTarget,
 } from "@linger/service-kit/airgap";
+import {
+  airgapStatePathForHome,
+  readAirgapStateFileSync,
+} from "@linger/service-kit/airgap-state";
 
 export interface DesktopAirgapBlockEvent {
   readonly id: string;
@@ -118,6 +126,40 @@ export function isDesktopBrowserUrlBlocked(rawUrl: string): boolean {
   });
 }
 
+interface AirgapWebRequestSession {
+  readonly webRequest?: {
+    onBeforeRequest?: (
+      listener:
+        | ((
+            details: { readonly url: string },
+            callback: (response: { cancel?: boolean }) => void,
+          ) => void)
+        | null,
+    ) => void;
+  };
+}
+
+const guardedSessions = new WeakSet<object>();
+
+/**
+ * Idempotently installs the Air-Gapped Mode `onBeforeRequest` guard on any
+ * Electron Session partition without importing `electron` at runtime.
+ */
+export function attachAirgapSessionGuard<T extends AirgapWebRequestSession>(
+  ses: T,
+  source = "browser",
+  kind = "unknown",
+): T {
+  if (!ses || guardedSessions.has(ses)) return ses;
+  guardedSessions.add(ses);
+  ses.webRequest?.onBeforeRequest?.((details, callback) => {
+    callback({
+      cancel: !checkDesktopSessionUrl(details.url, { source, kind }),
+    });
+  });
+  return ses;
+}
+
 /**
  * Wraps a Main-process `fetch` function so non-loopback requests fail closed
  * with 0 bytes sent and record `blocked_by_airgap` whenever Air-Gapped Mode
@@ -172,4 +214,106 @@ export function applyAirgapChildEnv(
   next.no_proxy = "*";
   next[AIRGAP_ENV_VAR] = "1";
   return next;
+}
+
+export interface InitialDesktopAirgapState {
+  readonly enabled: boolean;
+  readonly source: string;
+  readonly updatedAt?: string;
+  readonly fromDisk: boolean;
+}
+
+/**
+ * Resolves authoritative cold-boot Air-Gapped Mode state before any Desktop
+ * module, Electron session, or child process starts.
+ * Precedence: LINGER_AIRGAP_MODE env > airgap-state.json (fail-closed on
+ * corrupt file; explicit CLI `enabled: false` overrides stale config.json) >
+ * config.json.
+ */
+export function resolveInitialDesktopAirgapState(
+  homeDir: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  configAirgap?: {
+    readonly enabled?: boolean;
+    readonly source?: string;
+    readonly updatedAt?: string;
+  },
+): InitialDesktopAirgapState {
+  if (isAirgapEnvEnabled(env)) {
+    return { enabled: true, source: "env", fromDisk: false };
+  }
+  const statePath = airgapStatePathForHome(homeDir);
+  const disk = readAirgapStateFileSync(statePath);
+  if (disk !== undefined) {
+    return {
+      enabled: disk.enabled,
+      source: disk.source ?? "cli",
+      ...(disk.updatedAt ? { updatedAt: disk.updatedAt } : {}),
+      fromDisk: true,
+    };
+  }
+  return {
+    enabled: configAirgap?.enabled === true,
+    source: configAirgap?.source ?? "default",
+    ...(configAirgap?.updatedAt ? { updatedAt: configAirgap.updatedAt } : {}),
+    fromDisk: false,
+  };
+}
+
+function extractNodeRequestUrl(
+  protocol: "http:" | "https:",
+  arg0: unknown,
+): string | undefined {
+  if (typeof arg0 === "string") return arg0;
+  if (arg0 instanceof URL) return arg0.toString();
+  if (!arg0 || typeof arg0 !== "object") return undefined;
+  const opts = arg0 as http.RequestOptions;
+  if (opts.socketPath) return undefined;
+  const host = (opts.hostname ?? opts.host ?? "localhost").toString();
+  const proto = (opts.protocol ?? protocol).toString();
+  const port =
+    opts.port !== undefined && !host.includes(":") ? `:${opts.port}` : "";
+  const reqPath = typeof opts.path === "string" ? opts.path : "/";
+  const formattedHost =
+    host.includes(":") && !host.startsWith("[") && !host.includes("]:")
+      ? `[${host}]`
+      : host;
+  return `${proto}//${formattedHost}${port}${reqPath.startsWith("/") ? reqPath : `/${reqPath}`}`;
+}
+
+let mainProcessGuardInstalled = false;
+
+/**
+ * Installs a process-wide fail-closed Air-Gapped guard on Electron Main's
+ * `globalThis.fetch`, `http.request`, `http.get`, `https.request`, and
+ * `https.get` so no uninjected Main-process caller can leak off-device bytes.
+ */
+export function installDesktopMainProcessAirgapGuard(): void {
+  if (mainProcessGuardInstalled) return;
+  mainProcessGuardInstalled = true;
+
+  if (typeof globalThis.fetch === "function") {
+    const baseFetch = globalThis.fetch.bind(globalThis);
+    globalThis.fetch = guardDesktopFetch(baseFetch, "sync", "unknown");
+  }
+
+  const wrapNodeReq = <T extends (...args: never[]) => http.ClientRequest>(
+    protocol: "http:" | "https:",
+    orig: T,
+  ): T =>
+    function guardedNodeRequest(this: unknown, ...args: unknown[]) {
+      if (enabled) {
+        const target = extractNodeRequestUrl(protocol, args[0]);
+        if (target && !isAirgapPermittedUrl(target)) {
+          recordDesktopAirgapBlocked("sync", "unknown", target);
+          throw new AirgapBlockedError();
+        }
+      }
+      return orig.apply(this, args as never);
+    } as unknown as T;
+
+  http.request = wrapNodeReq("http:", http.request.bind(http));
+  http.get = wrapNodeReq("http:", http.get.bind(http));
+  https.request = wrapNodeReq("https:", https.request.bind(https));
+  https.get = wrapNodeReq("https:", https.get.bind(https));
 }

@@ -9,14 +9,15 @@ import (
 // publicRoutes mounts every teamhub-public operation.
 func (a *App) publicRoutes() []contractRoute {
 	session := a.requireSession()
+	localControl := a.requireLocalControlOrSession()
 	idempotencyKeyRequired := a.requireValidIdempotencyKey
 	routes := []contractRoute{
 		route(http.MethodGet, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/v0/local/network-activity", nil, session, a.networkActivity),
-		route(http.MethodGet, "/v0/local/airgap", nil, session, a.getLocalAirgapStatus),
-		route(http.MethodPut, "/v0/local/airgap", nil, session, a.setLocalAirgapStatus),
-		route(http.MethodGet, "/v0/local/runtime-modules", nil, session, a.getLocalRuntimeModules),
-		route(http.MethodPut, "/v0/local/runtime-modules", nil, session, a.setLocalRuntimeModules),
+		route(http.MethodGet, "/v0/local/airgap", nil, localControl, a.getLocalAirgapStatus),
+		route(http.MethodPut, "/v0/local/airgap", nil, localControl, a.setLocalAirgapStatus),
+		route(http.MethodGet, "/v0/local/runtime-modules", nil, localControl, a.getLocalRuntimeModules),
+		route(http.MethodPut, "/v0/local/runtime-modules", nil, localControl, a.setLocalRuntimeModules),
 		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
 		route(http.MethodPost, "/channels/v1/:provider/:relayRouteId", nil, a.receiveExternalChannelCallback),
 		route(http.MethodPost, "/v0/account/email", nil, session, a.changeEmail),

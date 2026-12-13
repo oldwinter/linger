@@ -94,7 +94,7 @@ func (a *App) syncNodeServicesAirgap(ctx context.Context, method string, payload
 	token := strings.TrimSpace(a.cfg.NodeServicesInternalToken)
 	if baseURL == "" || token == "" {
 		if airgap.Enabled() {
-			return api.AirgapEnforcementStatusActive, 0, nil
+			return api.AirgapEnforcementStatusUnreachable, 0, nil
 		}
 		return api.AirgapEnforcementStatusInactive, 0, nil
 	}
@@ -240,6 +240,7 @@ func (a *App) setLocalAirgapStatus(c *gin.Context) {
 		a.writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not persist Air-Gapped Mode state")
 		return
 	}
+	a.syncMobileRelays(c.Request.Context())
 	nodeStatus, nodeBlocked, _ := a.syncNodeServicesAirgap(c.Request.Context(), http.MethodPut, map[string]any{
 		"enabled": input.Enabled,
 		"source":  source,
@@ -270,6 +271,9 @@ func (a *App) setLocalRuntimeModules(c *gin.Context) {
 		return
 	}
 	disabled := a.runtimeModules.setDisabled(input.DisabledIds)
+	if a.externalChannelTunnel != nil {
+		a.externalChannelTunnel.SetDisabled(a.runtimeModules.isDisabled("external-connectors"))
+	}
 	a.syncNodeServicesRuntimeModules(c.Request.Context(), disabled)
 	c.JSON(http.StatusOK, api.LocalRuntimeModulesState{
 		DisabledIds: disabled,

@@ -56,7 +56,20 @@ components:
           type: boolean
         source:
           type: string
-          enum: [ui, tray, cli, deeplink, runtime]
+          enum:
+            [
+              ui,
+              topbar,
+              network-panel,
+              command-palette,
+              desktop,
+              desktop-reconnect,
+              renderer,
+              tray,
+              cli,
+              deeplink,
+              runtime,
+            ]
     LocalRuntimeModulesState:
       type: object
       additionalProperties: false

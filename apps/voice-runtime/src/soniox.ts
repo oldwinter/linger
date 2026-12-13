@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
 
-import { isVoiceAirgapBlockedUrl } from "./airgap.js";
+import { isVoiceAirgapBlockedUrl, watchVoiceCloudSocket } from "./airgap.js";
 import {
   type ASREvent,
   type ASRProvider,
@@ -199,6 +199,7 @@ export class SonioxASRStream implements ASRStream {
       headers: { Authorization: `Bearer ${config.apiKey}` },
       agent: providerAgent(url, config.proxy),
     });
+    watchVoiceCloudSocket(socket, url);
     const stream = new SonioxASRStream(
       socket,
       config.dictation === true,

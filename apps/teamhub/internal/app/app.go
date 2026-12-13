@@ -654,7 +654,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerMCPServers(cfg); err != nil {
 		return err
 	}
-	a.urlPreview = urlpreview.New()
+	a.urlPreview = urlpreview.NewWithLedger(&a.activity.ledger)
 	a.reminders = reminder.New(a.pool)
 	if deps.ReminderPrecheckRunner != nil {
 		a.reminders.SetPrecheckRunner(deps.ReminderPrecheckRunner)

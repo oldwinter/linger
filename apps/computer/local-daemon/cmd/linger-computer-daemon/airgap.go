@@ -44,8 +44,8 @@ func (c *controlController) applyAirgapFromDesktop(enabled bool, source string) 
 }
 
 func (c *controlController) applyModuleFromDesktop(module string, enabled bool) error {
-	if module == "computer-automation" && !enabled && c.daemon != nil {
-		c.daemon.StopAllComputerUse()
+	if module == "computer-automation" && c.daemon != nil {
+		c.daemon.SetComputerAutomationEnabled(enabled)
 	}
 	return nil
 }

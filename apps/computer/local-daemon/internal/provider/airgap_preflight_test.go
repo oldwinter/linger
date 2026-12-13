@@ -91,7 +91,7 @@ func TestAirgapModelPreflightRefusesCloudAndAllowsLoopback(t *testing.T) {
 		t.Fatalf("Executor.Start returned error instead of structured failure: %v", err)
 	}
 	res := <-execution.Result
-	if res.Status != "failed" || res.FailureCode != airgap.ErrorCodeCloudModelBlocked {
+	if res.Status != "failed" || res.FailureCode != airgap.FailureCodeCloudModelBlocked {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	if !strings.Contains(res.Error, "Air-Gapped Mode") {

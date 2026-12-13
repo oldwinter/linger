@@ -1276,6 +1276,11 @@ export class ComputerDaemonModule implements Module {
     }, delay);
   }
 
+  /** Stops the Electron-hosted CuaDriver process if one is running. */
+  async stopHostDriver(): Promise<void> {
+    await this.#closeDriver();
+  }
+
   #closeDriver(): Promise<void> | undefined {
     const driver = this.#driver;
     if (!driver) return this.#closingDriver;

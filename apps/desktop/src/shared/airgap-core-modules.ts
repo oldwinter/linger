@@ -79,6 +79,7 @@ export interface DesktopCoreModulesState {
   readonly statuses: Readonly<Record<CoreModuleId, CoreModuleRuntimeStatus>>;
   readonly availability: Readonly<Record<CoreModuleId, CoreModuleAvailability>>;
   readonly updatedAt?: string;
+  readonly syncError?: string;
 }
 
 export interface DesktopAirgapApi {

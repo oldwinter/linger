@@ -15,6 +15,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 
+import { attachAirgapSessionGuard } from "./airgap-guard.js";
+
 import iconPng from "../../resources/icon.png";
 // The Linger logo with its wordmark, for the page header.
 import logoPng from "../../resources/logo-horizontal.png";
@@ -925,7 +927,7 @@ export class SetupWindowModule implements Module {
   }
 
   #session(): Session {
-    return session.fromPartition(PARTITION);
+    return attachAirgapSessionGuard(session.fromPartition(PARTITION));
   }
 
   #serve(request: Request): Response {

@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ComponentType } from "react";
 
-import { createCoreModuleRouteComponent } from "@/features/core-modules/core-module-route-gate";
+import { createCoreModuleRouteComponent } from "@/features/core-modules/route";
 import { createExperimentalRouteComponent } from "@/features/labs/route";
 
 import {
@@ -70,7 +70,10 @@ export async function loadSecondaryRoute(
       };
     case "catch-up":
       return {
-        Component: (await import("@/features/rooms/catch-up-page")).CatchUpPage,
+        Component: createCoreModuleRouteComponent("room-deck", async () => ({
+          Component: (await import("@/features/rooms/catch-up-page"))
+            .CatchUpPage,
+        })),
       };
     case "step-out":
       return {
@@ -142,13 +145,17 @@ export async function loadSecondaryRoute(
       };
     case "who-is-awake":
       return {
-        Component: (await import("@/features/rooms/who-is-awake-page"))
-          .WhoIsAwakePage,
+        Component: createCoreModuleRouteComponent("room-deck", async () => ({
+          Component: (await import("@/features/rooms/who-is-awake-page"))
+            .WhoIsAwakePage,
+        })),
       };
     case "surprise-room":
       return {
-        Component: (await import("@/features/rooms/surprise-room-page"))
-          .SurpriseRoomPage,
+        Component: createCoreModuleRouteComponent("room-deck", async () => ({
+          Component: (await import("@/features/rooms/surprise-room-page"))
+            .SurpriseRoomPage,
+        })),
       };
     case "agent-can-do":
       return {

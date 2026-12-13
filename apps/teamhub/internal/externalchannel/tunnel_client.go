@@ -23,10 +23,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -126,6 +128,8 @@ type TunnelConfig struct {
 	Routes func(ctx context.Context) ([]TunnelRoute, error)
 	// Logger receives metadata-only lifecycle logs (never secrets or payloads).
 	Logger *slog.Logger
+	// ActivityLedger receives blocked_by_airgap events for this tunnel.
+	ActivityLedger *networkactivity.Ledger
 	// HTTPClient overrides the HTTP client used for /routes, /poll, and /ack.
 	HTTPClient *http.Client
 	// Dialer overrides the WebSocket dialer used for /ws.
@@ -200,6 +204,10 @@ type TunnelClient struct {
 	writeTimeout      time.Duration
 
 	routeSyncCh chan struct{}
+
+	disabled     atomic.Bool
+	activeMu     sync.Mutex
+	activeCancel context.CancelFunc
 
 	syncMu     sync.Mutex
 	routesMu   sync.Mutex
@@ -307,6 +315,7 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 	if cfg.HTTPClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = tlsCfg.Clone()
+		airgap.GuardTransportInPlace(tr, cfg.ActivityLedger, "channel", "sync")
 		httpClient = &http.Client{
 			Transport: tr,
 			Timeout:   max(pollWait+10*time.Second, 15*time.Second),
@@ -323,11 +332,15 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 		if cloned.Transport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.TLSClientConfig = tlsCfg.Clone()
+			airgap.GuardTransportInPlace(tr, cfg.ActivityLedger, "channel", "sync")
 			cloned.Transport = tr
 		} else if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
 			trCopy := tr.Clone()
 			trCopy.TLSClientConfig = mergeTunnelTLSConfig(trCopy.TLSClientConfig, parsedPins)
+			airgap.GuardTransportInPlace(trCopy, cfg.ActivityLedger, "channel", "sync")
 			cloned.Transport = trCopy
+		} else {
+			cloned.Transport = airgap.WrapTransport(cloned.Transport, cfg.ActivityLedger, "channel", "sync")
 		}
 		httpClient = &cloned
 	}
@@ -336,12 +349,14 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 		d := *websocket.DefaultDialer
 		d.HandshakeTimeout = 10 * time.Second
 		d.TLSClientConfig = tlsCfg.Clone()
-		d.NetDialContext = airgap.WrapDialContext(d.NetDialContext, nil, "sync", "unknown")
+		d.Proxy = nil
+		d.NetDialContext = airgap.WrapDialContext(d.NetDialContext, cfg.ActivityLedger, "channel", "sync")
 		dialer = &d
 	} else {
 		d := *cfg.Dialer
 		d.TLSClientConfig = mergeTunnelTLSConfig(d.TLSClientConfig, parsedPins)
-		d.NetDialContext = airgap.WrapDialContext(d.NetDialContext, nil, "sync", "unknown")
+		d.Proxy = nil
+		d.NetDialContext = airgap.WrapDialContext(d.NetDialContext, cfg.ActivityLedger, "channel", "sync")
 		dialer = &d
 	}
 
@@ -401,6 +416,13 @@ func (c *TunnelClient) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+
+		if c.disabled.Load() {
+			if !sleepWithJitter(ctx, c.initialBackoff) {
+				return
+			}
+			continue
 		}
 
 		if time.Now().Before(preferPollUntil) {
@@ -502,8 +524,36 @@ func (c *TunnelClient) Run(ctx context.Context) {
 	}
 }
 
+// SetDisabled pauses the tunnel when the external-connectors Core Module is
+// disabled, closing any active WebSocket session immediately.
+func (c *TunnelClient) SetDisabled(disabled bool) {
+	if c == nil {
+		return
+	}
+	c.disabled.Store(disabled)
+	if disabled {
+		c.activeMu.Lock()
+		cancel := c.activeCancel
+		c.activeMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}
+}
+
 func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (int, error) {
 	sessionCtx, cancelSession := context.WithCancel(ctx)
+	c.activeMu.Lock()
+	c.activeCancel = cancelSession
+	c.activeMu.Unlock()
+	unsubAirgap := airgap.OnChange(func(enabled bool) {
+		if enabled {
+			cancelSession()
+		}
+	})
+	if airgap.Enabled() || c.disabled.Load() {
+		cancelSession()
+	}
 	var writeMu sync.Mutex
 	var wg sync.WaitGroup
 
@@ -520,6 +570,10 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 		writeMu.Unlock()
 	})
 	defer func() {
+		unsubAirgap()
+		c.activeMu.Lock()
+		c.activeCancel = nil
+		c.activeMu.Unlock()
 		cancelSession()
 		if !stopCloser() {
 			<-afterDone

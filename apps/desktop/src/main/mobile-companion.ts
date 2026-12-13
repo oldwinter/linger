@@ -18,6 +18,10 @@ import { localizePage } from "../i18n/page.js";
 import messagesHtml from "../shell/messages.html";
 import mobileCompanionHtml from "../shell/mobile-companion.html";
 import { mobileCompanionMessages } from "../shell/mobile-companion.messages.js";
+import {
+  attachAirgapSessionGuard,
+  isDesktopAirgapEnabled,
+} from "./airgap-guard.js";
 import type { LanguageModule } from "./language.js";
 import {
   MOBILE_COMPANION_IPC,
@@ -187,6 +191,10 @@ export class MobileCompanionModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#airgapSuspended = isDesktopAirgapEnabled();
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("companion-mesh"),
+    );
     this.#stopAbort = new AbortController();
     this.#hostId = ensureHostId(this.#companionDir);
 
@@ -1176,7 +1184,7 @@ export class MobileCompanionModule implements Module {
   }
 
   #session(): Session {
-    return session.fromPartition(PARTITION);
+    return attachAirgapSessionGuard(session.fromPartition(PARTITION));
   }
 
   #serve(request: Request): Response {

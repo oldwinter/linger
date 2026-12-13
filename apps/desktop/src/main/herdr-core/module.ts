@@ -56,6 +56,9 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("terminal-workspace"),
+    );
     const worktreeService = new HerdrCoreWorktreeService({
       stateDir: this.#options.stateDir,
       openPath: this.#options.openPath,

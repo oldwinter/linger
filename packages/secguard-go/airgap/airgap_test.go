@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -200,5 +202,71 @@ func TestPersistenceAndColdStartInit(t *testing.T) {
 	reloaded := InitFromEnvOrFile(home)
 	if !reloaded.Enabled || !Enabled() {
 		t.Fatalf("cold-start InitFromEnvOrFile did not restore enabled=true: %+v", reloaded)
+	}
+}
+
+func TestStatePathFallbackWhenHomeEmptyAndCorruptFileFailsClosed(t *testing.T) {
+	resetAirgapForTest(t)
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	expectedPath := filepath.Join(fakeHome, ".linger", StateFileName)
+	if got := StatePathForHome(""); got != expectedPath {
+		t.Fatalf("StatePathForHome(\"\") = %q, want %q", got, expectedPath)
+	}
+
+	// Persisting without explicit LINGER_HOME writes ~/.linger/airgap-state.json.
+	InitFromEnvOrFile("")
+	if _, err := SetEnabled(true, "cli", true); err != nil {
+		t.Fatalf("SetEnabled persist fallback: %v", err)
+	}
+	if _, err := os.Stat(expectedPath); err != nil {
+		t.Fatalf("expected state file at %s: %v", expectedPath, err)
+	}
+
+	// Corrupt existing airgap-state.json must fail CLOSED (enabled=true).
+	_, _ = SetEnabled(false, "test", false)
+	if err := os.WriteFile(expectedPath, []byte("{corrupt-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt file: %v", err)
+	}
+	reloaded := InitFromEnvOrFile("")
+	if !reloaded.Enabled || !Enabled() {
+		t.Fatalf("corrupt airgap-state.json must fail closed, got %+v", reloaded)
+	}
+}
+
+func TestNetaddrNewHTTPClientSuppressesExplicitProxyUnderAirgap(t *testing.T) {
+	resetAirgapForTest(t)
+
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := netaddr.NewHTTPClient(netaddr.ClientOptions{
+		Policy:  netaddr.PolicyPublicOnly,
+		Timeout: 2 * time.Second,
+		Proxy:   http.ProxyURL(proxyURL),
+	})
+
+	if _, err := SetEnabled(true, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	resp, reqErr := client.Get("http://198.51.100.12:8080/leak")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if reqErr == nil {
+		t.Fatal("expected Air-Gapped Mode to block proxied non-loopback request")
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("explicit loopback proxy received %d hit(s) under Air-Gapped Mode, want 0", proxyHits.Load())
 	}
 }

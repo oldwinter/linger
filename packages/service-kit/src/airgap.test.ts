@@ -101,6 +101,49 @@ describe("@linger/service-kit/airgap & strict loopback parity", () => {
         allowRendererLocalSchemes: true,
       }),
     ).toBe(false);
+    // Windows UNC file://host/share must be rejected even when allowFileScheme is true.
+    expect(
+      isAirgapPermittedUrl("file:///Users/demo/notes.md", {
+        allowFileScheme: true,
+      }),
+    ).toBe(true);
+    expect(
+      isAirgapPermittedUrl("file://evil.example/share/leak.txt", {
+        allowFileScheme: true,
+      }),
+    ).toBe(false);
+    expect(
+      isAirgapPermittedUrl("file://192.168.1.50/share/leak.txt", {
+        allowFileScheme: true,
+      }),
+    ).toBe(false);
+    expect(
+      isAirgapPermittedUrl("file:////evil.example/share", {
+        allowFileScheme: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("fails closed when an existing airgap-state.json is corrupt or truncated", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { readAirgapStateFileSync } = await import("./node/airgap-state.js");
+
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-airgap-corrupt-"),
+    );
+    try {
+      const stateFile = path.join(dir, "airgap-state.json");
+      expect(readAirgapStateFileSync(stateFile)).toBeUndefined();
+
+      fs.writeFileSync(stateFile, "{corrupt", "utf8");
+      const parsed = readAirgapStateFileSync(stateFile);
+      expect(parsed?.enabled).toBe(true);
+      expect(parsed?.source).toBe("corrupt_state_fail_closed");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("blocks non-loopback fetch with zero upstream invocations and records blocked_by_airgap", async () => {

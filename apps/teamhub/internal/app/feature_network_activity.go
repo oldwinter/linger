@@ -182,6 +182,7 @@ func (a *App) networkActivity(c *gin.Context) {
 		}
 		if string(input.Action) == "clear" {
 			a.activity.ledger.Clear("")
+			networkactivity.Device.Clear("")
 			airgap.ResetBlockedCount()
 			a.clearNodeServicesAirgapEvents(c.Request.Context())
 		}
@@ -199,14 +200,27 @@ func (a *App) networkActivity(c *gin.Context) {
 	}
 	pending, confirm := a.activity.snapshot(owner)
 	events := filter(a.activity.ledger.Snapshot(owner))
-	// Include unscoped process-level blocked_by_airgap records (for example
-	// background relay/tunnel/push blocks) and Node Services blocked events on
-	// this local computer.
-	for _, e := range a.activity.ledger.Snapshot("") {
-		if e.Reason == networkactivity.ReasonBlockedByAirgap && visible(e.Room) {
+	seen := make(map[string]struct{}, len(events))
+	for _, e := range events {
+		seen[e.ID] = struct{}{}
+	}
+	appendBlocked := func(source []networkactivity.Event) {
+		for _, e := range source {
+			if e.Reason != networkactivity.ReasonBlockedByAirgap || !visible(e.Room) {
+				continue
+			}
+			if _, dup := seen[e.ID]; dup {
+				continue
+			}
+			seen[e.ID] = struct{}{}
 			events = append(events, e)
 		}
 	}
+	// Include unscoped process-level blocked_by_airgap records (from both the
+	// App ledger and package-global Device ledger used by standalone helpers)
+	// plus Node Services blocked events on this local computer.
+	appendBlocked(a.activity.ledger.Snapshot(""))
+	appendBlocked(networkactivity.Device.Snapshot(""))
 	if _, _, nodeEvents := a.syncNodeServicesAirgap(c.Request.Context(), http.MethodGet, nil); len(nodeEvents) > 0 {
 		events = append(events, filter(nodeEvents)...)
 	}

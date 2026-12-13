@@ -146,7 +146,7 @@ export function RuntimeFailureDiagnosticsDetails({
   const locale = formatLocale(language);
   const airgapCloudBlocked =
     failure?.code?.trim().toUpperCase() === "AIRGAP_CLOUD_MODEL_BLOCKED" ||
-    Boolean(stopReason?.includes("AIRGAP_CLOUD_MODEL_BLOCKED"));
+    Boolean(stopReason?.toUpperCase().includes("AIRGAP_CLOUD_MODEL_BLOCKED"));
 
   const reason = runtimeFailureMessage(t, failure);
   const diagnostic = runtimeFailureDiagnostic(failure);

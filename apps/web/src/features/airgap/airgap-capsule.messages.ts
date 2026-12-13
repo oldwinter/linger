@@ -8,4 +8,6 @@ export const airgapCapsuleMessages = defineMessages("airgapCapsule", {
   commandToggleTitle: "Toggle Air-Gapped Mode",
   commandToggleOnDetail:
     "Hard-lock LingerX to local loopback (0 bytes off-device)",
+  commandToggleOffDetail:
+    "Currently hard-locked · turn off to resume normal network access",
 });

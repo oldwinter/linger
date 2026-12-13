@@ -157,7 +157,17 @@ export function isAirgapPermittedUrl(
     }
   }
   if (options.allowFileScheme && trimmed.toLowerCase().startsWith("file://")) {
-    return true;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "file:") return false;
+      const host = parsed.hostname.toLowerCase();
+      // Reject remote UNC hosts (file://server/share) and double-slash UNC paths.
+      if (host !== "" && host !== "localhost") return false;
+      if (parsed.pathname.startsWith("//")) return false;
+      return true;
+    } catch {
+      return false;
+    }
   }
   return isStrictLoopbackUrl(trimmed);
 }

@@ -2,7 +2,6 @@ import { existsSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 
 import {
-  isAirgapEnvEnabled,
   isAirgapPermittedUrl,
   type AirgapEnforcementStatus,
 } from "@linger/service-kit/airgap";
@@ -22,6 +21,7 @@ import {
   getDesktopAirgapBlockedCount,
   isDesktopAirgapEnabled,
   onDesktopAirgapBlocked,
+  resolveInitialDesktopAirgapState,
   setDesktopAirgapEnabledFlag,
 } from "./airgap-guard.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -36,7 +36,7 @@ export interface AirgapDaemonTarget {
 }
 
 export interface AirgapSuspendableModule {
-  setAirgapSuspended(suspended: boolean): Promise<void>;
+  setAirgapSuspended(suspended: boolean): Promise<void> | void;
 }
 
 export interface AirgapWindowTarget {
@@ -55,9 +55,14 @@ export interface AirgapControllerOptions {
   readonly confirmDisable?: () => Promise<boolean>;
   /** Optional lazy target resolvers (override ModuleHost lookup in tests). */
   readonly resolveServerUrl?: () => string | undefined;
+  readonly resolveAuthToken?: () => string | undefined;
+  readonly resolveSessionCookie?: (
+    serverUrl: string,
+  ) => Promise<string | undefined>;
   readonly resolveDaemon?: () => AirgapDaemonTarget | undefined;
   readonly resolveMobileCompanion?: () => AirgapSuspendableModule | undefined;
   readonly resolveTailscaleMesh?: () => AirgapSuspendableModule | undefined;
+  readonly resolveIMessage?: () => AirgapSuspendableModule | undefined;
   readonly resolveWindow?: () => AirgapWindowTarget | undefined;
 }
 
@@ -121,35 +126,46 @@ export class AirgapController implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     const env = this.#options.env ?? process.env;
-    const envEnabled = isAirgapEnvEnabled(env);
-    const disk = readAirgapStateFileSync(this.#stateFilePath);
     const configAirgap = ctx.config.get().airgap;
+    const initial = resolveInitialDesktopAirgapState(
+      this.#options.homeDir,
+      env,
+      configAirgap,
+    );
 
-    // Fail-closed startup precedence: env > airgap-state.json > config.json.
-    const initialEnabled =
-      envEnabled || disk?.enabled === true || configAirgap?.enabled === true;
-    const initialSource = envEnabled
-      ? "env"
-      : (disk?.source ?? configAirgap?.source ?? "default");
-    const initialUpdatedAt = disk?.updatedAt ?? configAirgap?.updatedAt;
+    setDesktopAirgapEnabledFlag(initial.enabled);
+    if (initial.fromDisk && !initial.enabled && configAirgap?.enabled) {
+      ctx.config.update({
+        airgap: {
+          enabled: false,
+          ...(initial.updatedAt ? { updatedAt: initial.updatedAt } : {}),
+          source: initial.source,
+        },
+      });
+    }
 
-    setDesktopAirgapEnabledFlag(initialEnabled);
     this.#state = {
-      enabled: initialEnabled,
-      ...(initialUpdatedAt ? { updatedAt: initialUpdatedAt } : {}),
-      source: initialSource,
+      enabled: initial.enabled,
+      ...(initial.updatedAt ? { updatedAt: initial.updatedAt } : {}),
+      source: initial.source,
       blockedCount: getDesktopAirgapBlockedCount(),
-      enforcement: defaultEnforcement(initialEnabled),
-      suspendedModules: suspendedModulesFor(initialEnabled),
+      enforcement: initial.enabled
+        ? {
+            desktop: "active",
+            daemon: "unreachable",
+            teamhub: "unreachable",
+            nodeServices: "unreachable",
+          }
+        : defaultEnforcement(false),
+      suspendedModules: suspendedModulesFor(initial.enabled),
     };
 
-    if (initialEnabled) {
+    if (initial.enabled) {
       await this.#applyLocalSuspensions(true);
-      if (!disk?.enabled && this.#stateFilePath) {
-        this.#writeStateFile(true, initialSource);
+      if (!initial.fromDisk && this.#stateFilePath) {
+        this.#writeStateFile(true, initial.source);
       }
-      // Best-effort push to already-running local services on startup.
-      void this.#fanOutToServices(true, initialSource);
+      await this.#reconcileServices(true, initial.source);
     }
 
     this.#unsubscribeBlock = onDesktopAirgapBlocked(() => {
@@ -161,10 +177,11 @@ export class AirgapController implements Module {
       this.#blockEmitTimer.unref?.();
     });
 
-    // Whenever the daemon reconnects while Airgap is ON, re-push state.
+    // Whenever the daemon reconnects while Airgap is ON, re-push state and
+    // publish the verified enforcement map.
     this.#unsubscribeDaemonConn = ctx.bus.on("computer.connection", (state) => {
       if (state === "connected" && isDesktopAirgapEnabled()) {
-        void this.#fanOutToServices(true, "desktop-reconnect");
+        void this.#reconcileServices(true, "desktop-reconnect");
       }
     });
 
@@ -292,12 +309,28 @@ export class AirgapController implements Module {
     return this.getState();
   }
 
+  async #reconcileServices(enabled: boolean, source: string): Promise<void> {
+    const enforcement = await this.#fanOutToServices(enabled, source);
+    if (isDesktopAirgapEnabled() !== enabled) return;
+    this.#state = {
+      ...this.#state,
+      blockedCount:
+        getDesktopAirgapBlockedCount() +
+        this.#remoteBlockedCount +
+        this.#daemonBlockedCount,
+      enforcement,
+    };
+    this.#ctx?.bus.emit("airgap.changed");
+  }
+
   async #applyLocalSuspensions(enabled: boolean): Promise<void> {
     const mobile = this.#resolveMobileCompanion();
     const mesh = this.#resolveTailscaleMesh();
+    const imessage = this.#resolveIMessage();
     await Promise.allSettled([
       mobile?.setAirgapSuspended(enabled),
       mesh?.setAirgapSuspended(enabled),
+      imessage?.setAirgapSuspended(enabled),
     ]);
   }
 
@@ -324,7 +357,7 @@ export class AirgapController implements Module {
     expected: AirgapEnforcementStatus,
   ): Promise<AirgapEnforcementStatus> {
     const daemon = this.#resolveDaemon();
-    if (!daemon) return expected;
+    if (!daemon) return enabled ? "unreachable" : "inactive";
     try {
       const ack = await daemon.setAirgap(enabled, source, 3_000);
       if (!ack.acked) return "unreachable";
@@ -345,7 +378,23 @@ export class AirgapController implements Module {
   }> {
     const serverUrl = this.#resolveServerUrl();
     if (!serverUrl || !isAirgapPermittedUrl(serverUrl)) {
-      return { teamhub: "inactive", nodeServices: "inactive" };
+      const fallback: AirgapEnforcementStatus = enabled
+        ? "unreachable"
+        : "inactive";
+      return { teamhub: fallback, nodeServices: fallback };
+    }
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    const token = this.#options.resolveAuthToken?.();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const cookie = await this.#options
+      .resolveSessionCookie?.(serverUrl)
+      .catch(() => undefined);
+    if (cookie) {
+      headers.Cookie = cookie;
     }
     const fetchFn = this.#options.fetchImpl ?? fetch;
     const controller = new AbortController();
@@ -355,7 +404,7 @@ export class AirgapController implements Module {
       const target = new URL("/v0/local/airgap", serverUrl).toString();
       const response = await fetchFn(target, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ enabled, source }),
         signal: controller.signal,
       });
@@ -478,6 +527,17 @@ export class AirgapController implements Module {
     }
     try {
       return this.#ctx?.get<Module>("TailscaleMesh") as unknown as
+        | AirgapSuspendableModule
+        | undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #resolveIMessage(): AirgapSuspendableModule | undefined {
+    if (this.#options.resolveIMessage) return this.#options.resolveIMessage();
+    try {
+      return this.#ctx?.get<Module>("IMessage") as unknown as
         | AirgapSuspendableModule
         | undefined;
     } catch {

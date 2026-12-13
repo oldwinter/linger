@@ -32,12 +32,35 @@ export function readAirgapStateFileSync(
   filePath: string | undefined,
 ): AirgapStateFile | undefined {
   if (!filePath?.trim()) return undefined;
+  let raw: string;
   try {
-    const raw = readFileSync(filePath, "utf8");
-    return parseAirgapStateFile(raw);
-  } catch {
-    return undefined;
+    raw = readFileSync(filePath, "utf8");
+  } catch (error) {
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : "";
+    if (code === "ENOENT") {
+      return undefined;
+    }
+    return {
+      version: 1,
+      enabled: true,
+      updatedAt: new Date().toISOString(),
+      source: "corrupt_state_fail_closed",
+    };
   }
+  const parsed = parseAirgapStateFile(raw);
+  if (!parsed) {
+    // An existing but corrupt or truncated state file fails closed.
+    return {
+      version: 1,
+      enabled: true,
+      updatedAt: new Date().toISOString(),
+      source: "corrupt_state_fail_closed",
+    };
+  }
+  return parsed;
 }
 
 export function writeAirgapStateFileAtomicSync(

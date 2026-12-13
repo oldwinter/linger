@@ -509,12 +509,20 @@ export function buildSearchPlaces(
   ];
 }
 
+export interface SearchCommandOptions {
+  readonly airgapAvailable?: boolean;
+  readonly airgapEnabled?: boolean;
+}
+
 /** Executable command-palette actions matched during search. */
 export function buildSearchCommands(
   tenantId: string,
   t: Translate = translate,
+  options?: SearchCommandOptions,
 ): SearchCommand[] {
   const encodedTenant = encodeURIComponent(tenantId);
+  const airgapAvailable = options?.airgapAvailable ?? true;
+  const airgapEnabled = options?.airgapEnabled ?? false;
   return [
     {
       action: "new-room",
@@ -647,27 +655,35 @@ export function buildSearchCommands(
       ],
       title: t(m.actionToggleAppearance),
     },
-    {
-      action: "toggle-airgap",
-      detail: t(airgapCapsuleMessages.commandToggleOnDetail),
-      id: "toggle-airgap",
-      keywords: [
-        "airgap",
-        "air-gap",
-        "airgapped",
-        "airplane",
-        "flight",
-        "offline",
-        "local",
-        "lock",
-        "privacy",
-        "\u98de\u884c\u6a21\u5f0f",
-        "\u7eaf\u672c\u5730",
-        "\u79bb\u7ebf",
-        "\u65ad\u7f51",
-      ],
-      title: t(airgapCapsuleMessages.commandToggleTitle),
-    },
+    ...(airgapAvailable
+      ? [
+          {
+            action: "toggle-airgap" as const,
+            detail: t(
+              airgapEnabled
+                ? airgapCapsuleMessages.commandToggleOffDetail
+                : airgapCapsuleMessages.commandToggleOnDetail,
+            ),
+            id: "toggle-airgap",
+            keywords: [
+              "airgap",
+              "air-gap",
+              "airgapped",
+              "airplane",
+              "flight",
+              "offline",
+              "local",
+              "lock",
+              "privacy",
+              "\u98de\u884c\u6a21\u5f0f",
+              "\u7eaf\u672c\u5730",
+              "\u79bb\u7ebf",
+              "\u65ad\u7f51",
+            ],
+            title: t(airgapCapsuleMessages.commandToggleTitle),
+          },
+        ]
+      : []),
     {
       detail: `${t(settingsMessages.title)} · ${t(settingsMessages.modules)}`,
       id: "core-modules",
