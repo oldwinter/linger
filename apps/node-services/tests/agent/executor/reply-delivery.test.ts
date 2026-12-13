@@ -165,6 +165,8 @@ describe("ReplyDelivery", () => {
     "message_read",
     "image",
     "delegation",
+    "interaction",
+    "review",
   ] as const)(
     "blocks tool-free room reply draft after %s activity executes",
     (kind) => {
@@ -211,6 +213,55 @@ describe("ReplyDelivery", () => {
           "pi",
         ),
       ).not.toHaveProperty("canDraftRoomReply");
+    },
+  );
+
+  it.each(["response", "recovery"] as const)(
+    "does not block tool-free room reply draft on non-tool %s activity",
+    (kind) => {
+      const messages = [humanMention()];
+      const delivery = new ReplyDelivery();
+      delivery.observeInputs(messages);
+      delivery.observe({
+        type: "activity.started",
+        activityId: `act-${kind}`,
+        kind,
+        title: kind === "recovery" ? "kv_cache_degraded" : "response",
+      });
+      delivery.observe({
+        type: "activity.finished",
+        activityId: `act-${kind}`,
+        outcome: "succeeded",
+      });
+
+      expect(delivery.draftBlocked).toBe(false);
+      expect(
+        stopHookInput(
+          {
+            runtime: "pi",
+            attempt: 0,
+            stopHookActive: false,
+            canDraftRoomReply: true,
+          },
+          {
+            runId: "first",
+            kind: "chat",
+            startedFreshSession: true,
+            attemptCount: 1,
+            hasYielded: false,
+            resumesAttempt: false,
+            priorAttemptInterrupted: false,
+            observedMessages: messages,
+            messages,
+          },
+          {
+            runId: "first",
+            steerOperations: new Set<Promise<void>>(),
+            replyDelivery: delivery,
+          },
+          "pi",
+        ).canDraftRoomReply,
+      ).toBe(true);
     },
   );
 

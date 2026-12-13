@@ -29,9 +29,12 @@ export class ReplyDelivery {
     }
     if (event.type === "activity.started") {
       // A question-only draft has no visibility into tool executions, workspace
-      // reads, delegated Tasks, or prior message attempts. Let the original
-      // session handle the continuation instead.
-      this.#draftBlocked = true;
+      // reads, delegated Tasks, or prior message attempts. Lifecycle activities
+      // that only track model response generation or runtime recovery do not
+      // perform side effects, so they must not suppress a first-chat draft.
+      if (event.kind !== "response" && event.kind !== "recovery") {
+        this.#draftBlocked = true;
+      }
       if (event.kind === "message" || event.kind === "message_read")
         this.#started.set(event.activityId, event.kind);
       return;
