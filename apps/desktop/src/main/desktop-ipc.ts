@@ -1353,7 +1353,9 @@ export class DesktopIpcModule implements Module {
       handleMainFrame(IPC.agentPackageSave, (request) => {
         const req = request as { bytes?: unknown; filename?: unknown } | null;
         if (
-          typeof req?.filename !== "string" ||
+          !req ||
+          typeof req !== "object" ||
+          typeof req.filename !== "string" ||
           !(req.bytes instanceof Uint8Array)
         ) {
           return { ok: false, code: "INVALID_REQUEST" } as const;
