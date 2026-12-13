@@ -9,6 +9,7 @@ interface DesktopEvent {
   source: string;
   kind: string;
   state: string;
+  reason?: string;
   sent: number;
   received: number;
   estimated: boolean;
@@ -89,6 +90,224 @@ export function recordOptionalPackActivity(
     estimated: input.estimated ?? false,
   });
 }
+
+export type CompanionActivityKind =
+  | "metadata"
+  | "sync"
+  | "entitlement"
+  | "vault";
+
+export type CompanionActivityState =
+  | "active"
+  | "sent"
+  | "receiving"
+  | "complete"
+  | "redirect"
+  | "failed"
+  | "cancelled"
+  | "blocked";
+
+export type CompanionActivityBlockReason =
+  | "air_gapped"
+  | "disabled"
+  | "unconfigured"
+  | "policy";
+
+export interface CompanionActivityInput {
+  readonly id?: string;
+  /** Companion endpoint URL or hostname; path, query, and userinfo are stripped. */
+  readonly target: string;
+  readonly boundary?: string;
+  readonly kind?: CompanionActivityKind;
+  readonly state: CompanionActivityState;
+  readonly reason?: CompanionActivityBlockReason;
+  readonly sent?: number;
+  readonly received?: number;
+  readonly estimated?: boolean;
+}
+
+export class CompanionNetworkBlockedError extends Error {
+  readonly code = "COMPANION_NETWORK_BLOCKED" as const;
+
+  constructor(readonly reason: CompanionActivityBlockReason) {
+    super(`Companion outbound request blocked (${reason})`);
+    this.name = "CompanionNetworkBlockedError";
+  }
+}
+
+function sanitizeCompanionTarget(rawTarget: string): string {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return "…";
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.$/, "");
+    return host || "…";
+  } catch {
+    if (
+      /[\s/?#@]/.test(trimmed) ||
+      [...trimmed].some((ch) => {
+        const code = ch.charCodeAt(0);
+        return code < 0x20 || code === 0x7f;
+      })
+    ) {
+      return "…";
+    }
+    return trimmed.toLowerCase().slice(0, 255) || "…";
+  }
+}
+
+function pushEvent(event: DesktopEvent): void {
+  const last = events.at(-1);
+  if (
+    last?.id === event.id &&
+    event.state === "receiving" &&
+    last.state === "receiving" &&
+    event.at - last.at < 200
+  ) {
+    last.received += event.received;
+    return;
+  }
+  prune();
+  if (events.length >= 2000) events.shift();
+  events.push(event);
+}
+
+/**
+ * Records a Desktop-side LingerX Companion metadata check, outbound request,
+ * or blocked attempt into the transparent Network Activity feed without ever
+ * retaining paths, query parameters, or credentials.
+ */
+export function recordCompanionActivity(input: CompanionActivityInput): void {
+  const target = sanitizeCompanionTarget(input.target);
+  const boundary =
+    input.boundary ??
+    (input.target.includes("://")
+      ? classifyUrlBoundary(input.target)
+      : "unknown");
+  const blocked = input.state === "blocked";
+  pushEvent({
+    id: input.id ?? randomUUID(),
+    at: Date.now(),
+    target,
+    boundary,
+    kind: input.kind ?? "metadata",
+    source: "companion",
+    state: input.state,
+    ...(input.reason ? { reason: input.reason } : {}),
+    sent: blocked ? 0 : (input.sent ?? 0),
+    received: blocked ? 0 : (input.received ?? 0),
+    estimated: blocked ? false : (input.estimated ?? false),
+  });
+}
+
+export interface ObserveCompanionFetchOptions {
+  readonly kind?: CompanionActivityKind;
+  /** Returns a structured block reason to refuse the outbound call before connecting. */
+  readonly isBlocked?: () => CompanionActivityBlockReason | undefined;
+}
+
+/**
+ * Wraps a Desktop fetch transport for Companion Cloud metadata/sync calls so
+ * every outbound request and every air-gap/policy block is recorded with safe
+ * metadata only.
+ */
+export function observeCompanionFetch(
+  request: typeof fetch,
+  options: ObserveCompanionFetchOptions = {},
+): typeof fetch {
+  const kind: CompanionActivityKind = options.kind ?? "metadata";
+  return async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const id = randomUUID();
+    const epoch = generation;
+    const target = sanitizeCompanionTarget(url.toString());
+
+    const blockReason = options.isBlocked?.();
+    if (blockReason) {
+      if (epoch === generation) {
+        recordCompanionActivity({
+          id,
+          target,
+          boundary: classifyUrlBoundary(url.toString()),
+          kind,
+          state: "blocked",
+          reason: blockReason,
+        });
+      }
+      throw new CompanionNetworkBlockedError(blockReason);
+    }
+
+    let boundary = "unknown";
+    const record = (state: CompanionActivityState, sent = 0, received = 0) => {
+      if (epoch !== generation) return;
+      recordCompanionActivity({
+        id,
+        target,
+        boundary,
+        kind,
+        state,
+        sent,
+        received,
+        estimated: sent > 0,
+      });
+    };
+
+    record("active");
+    try {
+      const response = await request(input, init);
+      boundary = peerBoundary(response, url);
+      const opening = events.find((e) => e.id === id && e.state === "active");
+      if (opening) opening.boundary = boundary;
+      record("sent", Buffer.byteLength(url.pathname + url.search));
+      const result: CompanionActivityState =
+        response.redirected || (response.status >= 300 && response.status < 400)
+          ? "redirect"
+          : response.ok
+            ? "complete"
+            : "failed";
+      if (!response.body) {
+        record(result);
+        return response;
+      }
+      const reader = response.body.getReader();
+      const body = new ReadableStream<Uint8Array>(
+        {
+          async pull(controller) {
+            try {
+              const part = await reader.read();
+              if (part.done) {
+                record(result);
+                controller.close();
+              } else {
+                record("receiving", 0, part.value.byteLength);
+                controller.enqueue(part.value);
+              }
+            } catch (error) {
+              record(init?.signal?.aborted ? "cancelled" : "failed");
+              controller.error(error);
+            }
+          },
+          cancel(reason) {
+            record(result === "redirect" ? result : "cancelled");
+            return reader.cancel(reason);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const observed = new Response(body, response);
+      for (const key of ["url", "redirected", "type"] as const)
+        Object.defineProperty(observed, key, { value: response[key] });
+      return observed;
+    } catch (error) {
+      record(init?.signal?.aborted ? "cancelled" : "failed");
+      throw error;
+    }
+  };
+}
 function peerBoundary(response: Response, url: URL) {
   const peer = peers.get(response)?.replace(/^::ffff:/, "");
   if (!peer) return "unknown";
@@ -123,7 +342,7 @@ export function desktopActivity(clear: boolean) {
 // is evidence of the intended destination only, never proof of the next hop.
 export function observeDesktop(
   request: typeof fetch,
-  source: "update" | "download" | "sync" = "update",
+  source: "update" | "download" | "sync" | "companion" = "update",
 ): typeof fetch {
   return async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
