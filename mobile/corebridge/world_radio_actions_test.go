@@ -2,6 +2,9 @@ package corebridge
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -238,5 +241,121 @@ func TestWorldRadioActionsConcurrentDispatchRace(t *testing.T) {
 	prefs := decodeWorldRadioPrefsField(t, finalResp.Data)
 	if prefs.TotalListenMinutes != 12 {
 		t.Fatalf("TotalListenMinutes = %d, want 12", prefs.TotalListenMinutes)
+	}
+}
+
+func TestWorldRadioCrossPlatformImportMergesSafelyAndRejectsInvalidPayloads(t *testing.T) {
+	rawFixture, err := os.ReadFile(filepath.Join("..", "..", "contracts", "fixtures", "world-radio-preferences-vectors.json"))
+	if err != nil {
+		t.Fatalf("read shared golden fixture: %v", err)
+	}
+	var vectors struct {
+		CanonicalV2Envelope          json.RawMessage   `json:"canonical_v2_envelope"`
+		CanonicalAutoThemeEnvelope   json.RawMessage   `json:"canonical_auto_theme_envelope"`
+		LegacyWebV1ClientPreferences json.RawMessage   `json:"legacy_web_v1_client_preferences"`
+		InvalidPayloads              []json.RawMessage `json:"invalid_payloads"`
+	}
+	if err := json.Unmarshal(rawFixture, &vectors); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+
+	rt, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	// Seed pre-existing Mobile favorite, explored country, and listen time.
+	favResp := dispatchWorldRadio(t, rt, "worldRadio.toggleFavorite", map[string]any{
+		"station_uuid": "st-berlin-local",
+		"name":         "Berlin FluxFM",
+		"country_code": "DE",
+		"city":         "Berlin",
+		"lat":          52.52,
+		"lon":          13.405,
+		"stream_url":   "https://streams.fluxfm.de/live/mp3-320/streams.fluxfm.de/",
+		"https_ready":  true,
+	})
+	if !favResp.OK {
+		t.Fatalf("seed favorite failed: %+v", favResp)
+	}
+	listenResp := dispatchWorldRadio(t, rt, "worldRadio.recordListen", map[string]any{
+		"minutes":      20,
+		"country_code": "DE",
+	})
+	if !listenResp.OK {
+		t.Fatalf("seed listen failed: %+v", listenResp)
+	}
+
+	// 1. Invalid / unrecognized payloads MUST fail closed and MUST NOT wipe existing favorites.
+	for i, bad := range append(vectors.InvalidPayloads, json.RawMessage(`"{broken json"`)) {
+		resp := dispatchWorldRadio(t, rt, "worldRadio.importPreferences", map[string]any{
+			"json": string(bad),
+		})
+		if resp.OK || resp.Code != "INVALID_PAYLOAD" {
+			t.Fatalf("invalid payload [%d] (%s) expected INVALID_PAYLOAD, got %+v", i, string(bad), resp)
+		}
+	}
+	afterBad := decodeWorldRadioPrefsField(t, dispatchWorldRadio(t, rt, "worldRadio.getPreferences", nil).Data)
+	if len(afterBad.Favorites) != 1 || afterBad.Favorites[0].StationUUID != "st-berlin-local" || afterBad.TotalListenMinutes != 20 {
+		t.Fatalf("invalid imports mutated pre-existing preferences: %+v", afterBad)
+	}
+
+	// 2. Import real Web v1 camelCase export JSON -> merges cleanly without wiping Berlin favorite.
+	impWebV1 := dispatchWorldRadio(t, rt, "worldRadio.importPreferences", map[string]any{
+		"json": string(vectors.LegacyWebV1ClientPreferences),
+	})
+	if !impWebV1.OK {
+		t.Fatalf("importPreferences(legacy Web v1) failed: %+v", impWebV1)
+	}
+	merged := decodeWorldRadioPrefsField(t, impWebV1.Data)
+	if len(merged.Favorites) != 2 || merged.Favorites[0].StationUUID != "st-berlin-local" || merged.Favorites[1].StationUUID != "st-fip-paris" {
+		t.Fatalf("expected merged favorites [st-berlin-local, st-fip-paris], got %+v", merged.Favorites)
+	}
+	if !slices.Equal(merged.ExploredCountries, []string{"DE", "FR", "JP"}) {
+		t.Fatalf("expected merged explored_countries [DE FR JP], got %v", merged.ExploredCountries)
+	}
+	if merged.GlobeTheme != config.WorldRadioThemeDotscapeGlass ||
+		merged.LanguageFilterMode != config.WorldRadioFilterWhitelist ||
+		!slices.Equal(merged.WhitelistLanguages, []string{"ja", "is"}) ||
+		!slices.Equal(merged.SkipKnownLanguages, []string{"zh", "en", "fr"}) ||
+		merged.AutoRoamMinutes != 30 ||
+		merged.TotalListenMinutes != 42 ||
+		len(merged.CustomStations) != 1 ||
+		merged.CustomStations[0].StationUUID != "custom-zurich-jazz" {
+		t.Fatalf("merged Web v1 prefs mismatch: %+v", merged)
+	}
+
+	// 3. Importing canonical auto-theme payload preserves "auto" and keeps prior favorites + max listen minutes.
+	impAuto := dispatchWorldRadio(t, rt, "worldRadio.importPreferences", map[string]any{
+		"json": string(vectors.CanonicalAutoThemeEnvelope),
+	})
+	if !impAuto.OK {
+		t.Fatalf("importPreferences(canonical auto) failed: %+v", impAuto)
+	}
+	afterAuto := decodeWorldRadioPrefsField(t, impAuto.Data)
+	if afterAuto.GlobeTheme != config.WorldRadioThemeAuto ||
+		afterAuto.LanguageFilterMode != config.WorldRadioFilterAll ||
+		afterAuto.TotalListenMinutes != 42 ||
+		len(afterAuto.Favorites) != 3 {
+		t.Fatalf("after auto import mismatch: %+v", afterAuto)
+	}
+
+	// 4. Exported Mobile JSON conforms to canonical Schema v2 envelope with all merged items.
+	expResp := dispatchWorldRadio(t, rt, "worldRadio.exportPreferences", nil)
+	if !expResp.OK {
+		t.Fatalf("exportPreferences failed: %+v", expResp)
+	}
+	rawExp, _ := json.Marshal(expResp.Data)
+	var expDTO WorldRadioExportResultDTO
+	if err := json.Unmarshal(rawExp, &expDTO); err != nil {
+		t.Fatalf("unmarshal export DTO: %v", err)
+	}
+	roundTrip, err := config.ImportWorldRadioClientPreferences([]byte(expDTO.JSON))
+	if err != nil {
+		t.Fatalf("round-trip parse Mobile export: %v", err)
+	}
+	if roundTrip.GlobeTheme != config.WorldRadioThemeAuto || len(roundTrip.Favorites) != 3 || len(roundTrip.CustomStations) != 1 {
+		t.Fatalf("Mobile export round-trip mismatch: %+v", roundTrip)
 	}
 }

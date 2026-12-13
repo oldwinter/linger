@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -242,5 +243,71 @@ func TestWorldRadioConcurrentStoreUpdatesRaceSafe(t *testing.T) {
 	final := store.WorldRadioPreferences()
 	if final.TotalListenMinutes != 16 {
 		t.Fatalf("TotalListenMinutes = %d, want 16", final.TotalListenMinutes)
+	}
+}
+
+func TestWorldRadioCrossPlatformGoldenFixturesAndRejectInvalid(t *testing.T) {
+	rawFixture, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "fixtures", "world-radio-preferences-vectors.json"))
+	if err != nil {
+		t.Fatalf("read shared golden fixture: %v", err)
+	}
+	var vectors struct {
+		CanonicalV2Envelope          json.RawMessage   `json:"canonical_v2_envelope"`
+		CanonicalAutoThemeEnvelope   json.RawMessage   `json:"canonical_auto_theme_envelope"`
+		LegacyWebV1ClientPreferences json.RawMessage   `json:"legacy_web_v1_client_preferences"`
+		LegacyMobileV2Envelope       json.RawMessage   `json:"legacy_mobile_v2_envelope"`
+		InvalidPayloads              []json.RawMessage `json:"invalid_payloads"`
+	}
+	if err := json.Unmarshal(rawFixture, &vectors); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+
+	// 1. Legacy Web v1 camelCase + kebab-case payload restores 100% losslessly.
+	webV1, err := ImportWorldRadioClientPreferences(vectors.LegacyWebV1ClientPreferences)
+	if err != nil {
+		t.Fatalf("ImportWorldRadioClientPreferences(legacy Web v1): %v", err)
+	}
+	if len(webV1.Favorites) != 1 || webV1.Favorites[0].StationUUID != "st-fip-paris" || webV1.Favorites[0].StreamURL != "https://icecast.radiofrance.fr/fip-midfi.mp3" {
+		t.Fatalf("legacy Web v1 favorites mismatch: %+v", webV1.Favorites)
+	}
+	if !slices.Equal(webV1.ExploredCountries, []string{"FR", "JP"}) {
+		t.Fatalf("legacy Web v1 explored_countries = %v, want [FR JP]", webV1.ExploredCountries)
+	}
+	if !slices.Equal(webV1.SkipKnownLanguages, []string{"zh", "en", "fr"}) {
+		t.Fatalf("legacy Web v1 skip_known_languages = %v, want [zh en fr]", webV1.SkipKnownLanguages)
+	}
+	if webV1.LanguageFilterMode != WorldRadioFilterWhitelist || !slices.Equal(webV1.WhitelistLanguages, []string{"ja", "is"}) {
+		t.Fatalf("legacy Web v1 language filter mismatch: mode=%q wl=%v", webV1.LanguageFilterMode, webV1.WhitelistLanguages)
+	}
+	if webV1.GlobeTheme != WorldRadioThemeDotscapeGlass || webV1.AutoRoamMinutes != 30 || webV1.TotalListenMinutes != 42 {
+		t.Fatalf("legacy Web v1 prefs mismatch: %+v", webV1)
+	}
+	if len(webV1.CustomStations) != 1 || webV1.CustomStations[0].StationUUID != "custom-zurich-jazz" {
+		t.Fatalf("legacy Web v1 custom_stations mismatch: %+v", webV1.CustomStations)
+	}
+
+	// 2. Canonical v2 envelope matches legacy Web v1 result identically.
+	canon, err := ImportWorldRadioClientPreferences(vectors.CanonicalV2Envelope)
+	if err != nil {
+		t.Fatalf("ImportWorldRadioClientPreferences(canonical v2): %v", err)
+	}
+	if !canon.Equal(webV1) {
+		t.Fatalf("canonical v2 vs legacy Web v1 mismatch:\ncanon: %+v\nwebV1: %+v", canon, webV1)
+	}
+
+	// 3. "auto" globe theme & "all" language filter mode are preserved safely.
+	autoPrefs, err := ImportWorldRadioClientPreferences(vectors.CanonicalAutoThemeEnvelope)
+	if err != nil {
+		t.Fatalf("ImportWorldRadioClientPreferences(auto theme): %v", err)
+	}
+	if autoPrefs.GlobeTheme != WorldRadioThemeAuto || autoPrefs.LanguageFilterMode != WorldRadioFilterAll {
+		t.Fatalf("expected globe_theme=auto and filter_mode=all, got %+v", autoPrefs)
+	}
+
+	// 4. Every invalid or unrecognized payload must return an explicit error.
+	for i, bad := range vectors.InvalidPayloads {
+		if _, err := ParseWorldRadioClientPreferences(bad); err == nil {
+			t.Fatalf("invalid_payloads[%d] (%s) succeeded unexpectedly", i, string(bad))
+		}
 	}
 }

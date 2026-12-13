@@ -377,4 +377,19 @@ class WorldRadioTest {
         assertEquals("", WorldRadioCatalogEngine.sanitizeIcyTitle("https://promo.example.com"))
         assertEquals("", WorldRadioCatalogEngine.sanitizeIcyTitle(" - "))
     }
+
+    @Test
+    fun `cross-platform globe theme and filter mode wire ids handle auto and Web aliases`() {
+        assertEquals(WorldRadioGlobeTheme.NOCTURNE_BRASS, WorldRadioGlobeTheme.fromWireId("auto", isSystemDark = true))
+        assertEquals(WorldRadioGlobeTheme.PORCELAIN_INK, WorldRadioGlobeTheme.fromWireId("auto", isSystemDark = false))
+        assertEquals(WorldRadioGlobeTheme.DOTSCAPE_GLASS, WorldRadioGlobeTheme.fromWireId("dotscape-glass"))
+        assertEquals(WorldRadioGlobeTheme.PORCELAIN_INK, WorldRadioGlobeTheme.fromWireId("porcelain-ink"))
+        assertEquals(WorldRadioGlobeTheme.NOCTURNE_BRASS, WorldRadioGlobeTheme.fromWireId("nocturne-brass"))
+
+        val autoPrefs = WorldRadioPreferencesDto(globeTheme = "auto", languageFilterMode = "learn")
+        assertEquals(WorldRadioGlobeTheme.NOCTURNE_BRASS, autoPrefs.resolveGlobeTheme(isSystemDark = true))
+        assertEquals(WorldRadioGlobeTheme.PORCELAIN_INK, autoPrefs.resolveGlobeTheme(isSystemDark = false))
+        assertEquals(WorldRadioLanguageFilterMode.WHITELIST, autoPrefs.filterModeEnum)
+        assertEquals(WorldRadioLanguageFilterMode.SKIP_KNOWN, WorldRadioLanguageFilterMode.fromWireId("skip-known"))
+    }
 }

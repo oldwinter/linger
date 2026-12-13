@@ -111,6 +111,9 @@ data class WorldRadioPreferencesDto(
     val globeThemeEnum: WorldRadioGlobeTheme
         get() = WorldRadioGlobeTheme.fromWireId(globeTheme)
 
+    fun resolveGlobeTheme(isSystemDark: Boolean): WorldRadioGlobeTheme =
+        WorldRadioGlobeTheme.fromWireId(globeTheme, isSystemDark = isSystemDark)
+
     fun isFavorited(station: WorldRadioStation?): Boolean {
         if (station == null) return false
         return favorites.any { fav ->
@@ -141,7 +144,7 @@ enum class WorldRadioLanguageFilterMode(val wireId: String) {
 
     companion object {
         fun fromWireId(raw: String?): WorldRadioLanguageFilterMode = when (raw?.trim()?.lowercase()) {
-            WHITELIST.wireId -> WHITELIST
+            WHITELIST.wireId, "learn" -> WHITELIST
             ALL.wireId -> ALL
             else -> SKIP_KNOWN
         }
@@ -154,11 +157,14 @@ enum class WorldRadioGlobeTheme(val wireId: String) {
     PORCELAIN_INK("porcelain_ink");
 
     companion object {
-        fun fromWireId(raw: String?): WorldRadioGlobeTheme = when (raw?.trim()?.lowercase()) {
-            DOTSCAPE_GLASS.wireId -> DOTSCAPE_GLASS
-            PORCELAIN_INK.wireId -> PORCELAIN_INK
-            else -> NOCTURNE_BRASS
-        }
+        fun fromWireId(raw: String?, isSystemDark: Boolean = true): WorldRadioGlobeTheme =
+            when (raw?.trim()?.lowercase()) {
+                "auto" -> defaultForSystemTheme(isSystemDark)
+                DOTSCAPE_GLASS.wireId, "dotscape-glass" -> DOTSCAPE_GLASS
+                PORCELAIN_INK.wireId, "porcelain-ink" -> PORCELAIN_INK
+                NOCTURNE_BRASS.wireId, "nocturne-brass" -> NOCTURNE_BRASS
+                else -> NOCTURNE_BRASS
+            }
 
         fun defaultForSystemTheme(isDark: Boolean): WorldRadioGlobeTheme =
             if (isDark) NOCTURNE_BRASS else PORCELAIN_INK

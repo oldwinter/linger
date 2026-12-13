@@ -551,8 +551,20 @@ describe("World Radio Phases 1-3", () => {
 
     const exported = await collectClientPreferences({ accountId });
     expect(exported.world_radio).toBeDefined();
-    expect(exported.world_radio!.exploredCountries).toEqual(["JP", "IS", "PT"]);
-    expect(exported.world_radio!.globeTheme).toBe("porcelain-ink");
+    expect(exported.world_radio!.schema_version).toBe(2);
+    expect(exported.world_radio!.explored_countries).toEqual([
+      "JP",
+      "IS",
+      "PT",
+    ]);
+    expect(exported.world_radio!.globe_theme).toBe("porcelain_ink");
+    expect(exported.world_radio!.language_filter_mode).toBe("skip_known");
+    expect(exported.world_radio!.favorites[0]?.station_uuid).toBe(
+      FALLBACK_SEED_STATIONS[0]!.id,
+    );
+    expect(exported.world_radio!.favorites[0]?.stream_url).toBe(
+      FALLBACK_SEED_STATIONS[0]!.url,
+    );
     expect(
       new TextEncoder().encode(JSON.stringify(exported.world_radio)).byteLength,
     ).toBeLessThanOrEqual(MAX_EXPORTED_WORLD_RADIO_BYTES);
@@ -568,9 +580,12 @@ describe("World Radio Phases 1-3", () => {
     expect(restored.favorites).toHaveLength(1);
     expect(restored.favorites[0]!.id).toBe(FALLBACK_SEED_STATIONS[0]!.id);
     expect(restored.exploredCountries).toEqual(["JP", "IS", "PT"]);
+    expect(restored.globeTheme).toBe("porcelain-ink");
     expect(restored.autoRoamMinutes).toBe(30);
     expect(restored.totalMinutes).toBe(42);
-    expect(exportWorldRadioPreferences(targetAccount)?.totalMinutes).toBe(42);
+    expect(
+      exportWorldRadioPreferences(targetAccount)?.total_listen_minutes,
+    ).toBe(42);
   });
 
   it("renders high-DPI 2x Landscape and Portrait postcards cleanly", async () => {

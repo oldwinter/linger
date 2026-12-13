@@ -149,13 +149,51 @@ export interface WorldRadioPersistedPreferences {
   readonly lastStationId: string | null;
 }
 
+export type CanonicalWorldRadioGlobeTheme =
+  | "auto"
+  | "nocturne_brass"
+  | "dotscape_glass"
+  | "porcelain_ink";
+
+export type CanonicalWorldRadioLanguageFilterMode =
+  | "skip_known"
+  | "whitelist"
+  | "all";
+
+export interface ExportedWorldRadioStation {
+  readonly station_uuid: string;
+  readonly name: string;
+  readonly stream_url: string;
+  readonly country_code: string;
+  readonly city: string;
+  readonly lat: number;
+  readonly lon: number;
+  readonly https_ready: boolean;
+  readonly languages?: readonly string[];
+  readonly tags?: readonly string[];
+  readonly bitrate?: number;
+  readonly codec?: string;
+  readonly saved_at_ms?: number;
+}
+
 export interface ExportedWorldRadioPreferences {
-  readonly favorites: readonly WorldRadioFavoriteStation[];
-  readonly exploredCountries: readonly string[];
-  readonly skipKnownLanguages: readonly string[];
-  readonly globeTheme: WorldRadioGlobeThemePreference;
-  readonly autoRoamMinutes: WorldRadioAutoRoamMinutes;
-  readonly totalMinutes: number;
+  readonly schema_version: 2;
+  readonly favorites: readonly ExportedWorldRadioStation[];
+  readonly explored_countries: readonly string[];
+  readonly skip_known_languages: readonly string[];
+  readonly language_filter_mode: CanonicalWorldRadioLanguageFilterMode;
+  readonly whitelist_languages: readonly string[];
+  readonly globe_theme: CanonicalWorldRadioGlobeTheme;
+  readonly auto_roam_minutes: WorldRadioAutoRoamMinutes;
+  readonly total_listen_minutes: number;
+  readonly custom_stations: readonly ExportedWorldRadioStation[];
+}
+
+export interface ExportedWorldRadioEnvelope {
+  readonly schema_version: 2;
+  readonly client_preferences: {
+    readonly world_radio: ExportedWorldRadioPreferences;
+  };
 }
 
 export interface WorldRadioDesktopState {

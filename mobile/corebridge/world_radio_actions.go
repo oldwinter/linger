@@ -349,13 +349,13 @@ func (r *Runtime) handleWorldRadioImportPreferences(payload json.RawMessage) (an
 		rawToParse = payload
 	}
 
-	imported, err := config.ImportWorldRadioClientPreferences(rawToParse)
+	patch, err := config.ParseWorldRadioClientPreferences(rawToParse)
 	if err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 
 	updated, err := r.store.UpdateWorldRadioPreferences(func(wr *config.WorldRadioPreferences) error {
-		*wr = imported
+		*wr = config.MergeWorldRadioPreferences(*wr, patch)
 		return nil
 	})
 	if err != nil {
