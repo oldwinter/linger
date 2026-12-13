@@ -46,7 +46,7 @@ func (s *Service) GetTenantAgentMemory(
 	accountID, tenantID, agentActorID string,
 ) (httpapi.AgentMemoryState, error) {
 	return executeTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (httpapi.AgentMemoryState, error) {
-		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID)
+		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID, true)
 		if err != nil {
 			return httpapi.AgentMemoryState{}, err
 		}
@@ -76,7 +76,7 @@ func (s *Service) UpdateTenantAgentMemory(
 		}
 	}
 	return executeTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (httpapi.AgentMemoryUpdateResponse, error) {
-		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID)
+		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID, false)
 		if err != nil {
 			return httpapi.AgentMemoryUpdateResponse{}, err
 		}
@@ -147,7 +147,7 @@ func (s *Service) ListTenantAgentMemoryHistory(
 		return httpapi.AgentMemoryHistoryResponse{}, ErrInvalid
 	}
 	return executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (httpapi.AgentMemoryHistoryResponse, error) {
-		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID)
+		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID, true)
 		if err != nil {
 			return httpapi.AgentMemoryHistoryResponse{}, err
 		}
@@ -195,7 +195,7 @@ func (s *Service) UndoTenantAgentMemory(
 		return httpapi.AgentMemoryUndoResponse{}, ErrInvalid
 	}
 	return executeTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (httpapi.AgentMemoryUndoResponse, error) {
-		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID)
+		target, err := resolveSponsorAgentForMemory(ctx, queries, accountID, tenantID, agentActorID, false)
 		if err != nil {
 			return httpapi.AgentMemoryUndoResponse{}, err
 		}
@@ -279,6 +279,7 @@ func resolveSponsorAgentForMemory(
 	ctx context.Context,
 	queries *store.Queries,
 	accountID, tenantID, agentActorID string,
+	allowArchived bool,
 ) (sponsorAgentMemoryTarget, error) {
 	caller, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
 		TenantID:  tenantID,
@@ -300,7 +301,8 @@ func resolveSponsorAgentForMemory(
 	if err != nil {
 		return sponsorAgentMemoryTarget{}, err
 	}
-	if row.Status != "active" || !row.AgentManagementID.Valid || row.AgentManagementID.String == "" {
+	statusAllowed := row.Status == "active" || (allowArchived && row.Status == "archived")
+	if !statusAllowed || !row.AgentManagementID.Valid || row.AgentManagementID.String == "" {
 		return sponsorAgentMemoryTarget{}, ErrNotFound
 	}
 	isSponsor := row.CreatedByActorID == caller.ID ||

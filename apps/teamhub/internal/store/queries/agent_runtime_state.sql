@@ -273,7 +273,7 @@ WHERE NOT EXISTS (
     FROM agent_registrations registration
     WHERE registration.tenant_id=context.tenant_id
       AND registration.actor_id=context.agent_actor_id
-      AND registration.status='revoked'
+      AND registration.status IN ('archived','revoked')
 )
 ORDER BY context.context_key;
 

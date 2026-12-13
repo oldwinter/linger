@@ -150,6 +150,15 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if command.item.Version != normalized.ExpectedVersion {
 		return Result[Item]{}, ErrConflict
 	}
+	hasArchivedAgent, err := command.queries.WorkItemHasArchivedAssignedAgent(ctx, store.WorkItemHasArchivedAssignedAgentParams{
+		WorkItemID: workItemID, TenantID: command.item.TenantID,
+	})
+	if err != nil {
+		return Result[Item]{}, err
+	}
+	if hasArchivedAgent {
+		return Result[Item]{}, ErrConflict
+	}
 	closeBlockers, err := enforceTransitionCloseGuardInTx(ctx, command.queries, command.item, command.actor.ID, normalized, true)
 	if err != nil {
 		return Result[Item]{}, err

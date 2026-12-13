@@ -180,6 +180,24 @@ type AgentHistoryMessage struct {
 	ResourceReferences []byte             `json:"resource_references"`
 }
 
+type AgentKnowledgeSource struct {
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	AgentActorID       string             `json:"agent_actor_id"`
+	SourceKind         string             `json:"source_kind"`
+	Title              string             `json:"title"`
+	Content            string             `json:"content"`
+	DocumentID         pgtype.Text        `json:"document_id"`
+	WikiPageKey        pgtype.Text        `json:"wiki_page_key"`
+	ProvenanceLabel    string             `json:"provenance_label"`
+	SourceHandoffID    pgtype.Text        `json:"source_handoff_id"`
+	SourceAgentActorID pgtype.Text        `json:"source_agent_actor_id"`
+	SourceWorkItemID   pgtype.Text        `json:"source_work_item_id"`
+	CreatedByActorID   string             `json:"created_by_actor_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AgentLiveHandoverReceipt struct {
 	ContextKey     string             `json:"context_key"`
 	VoiceSessionID string             `json:"voice_session_id"`
@@ -368,6 +386,10 @@ type AgentRegistration struct {
 	PendingRuntimeType            pgtype.Text        `json:"pending_runtime_type"`
 	PendingRuntimeModel           pgtype.Text        `json:"pending_runtime_model"`
 	PendingRuntimeReasoningEffort pgtype.Text        `json:"pending_runtime_reasoning_effort"`
+	ArchivedAt                    pgtype.Timestamptz `json:"archived_at"`
+	ArchivedByActorID             pgtype.Text        `json:"archived_by_actor_id"`
+	HelperPurpose                 pgtype.Text        `json:"helper_purpose"`
+	HelperRule                    string             `json:"helper_rule"`
 }
 
 type AgentRunToken struct {
@@ -1099,6 +1121,21 @@ type GoogleDirectOauthConfig struct {
 	LastError              string             `json:"last_error"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type HelperHandoff struct {
+	ID                        string             `json:"id"`
+	TenantID                  string             `json:"tenant_id"`
+	SourceAgentActorID        string             `json:"source_agent_actor_id"`
+	SourceWorkItemID          pgtype.Text        `json:"source_work_item_id"`
+	TargetAgentActorID        string             `json:"target_agent_actor_id"`
+	InitiatedByActorID        string             `json:"initiated_by_actor_id"`
+	Mode                      string             `json:"mode"`
+	ConfirmedPayloadSha256    string             `json:"confirmed_payload_sha256"`
+	ItemsJson                 []byte             `json:"items_json"`
+	CreatedKnowledgeSourceIds []string           `json:"created_knowledge_source_ids"`
+	IdempotencyKey            string             `json:"idempotency_key"`
+	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
 }
 
 type HerdrCoreTerminalAlert struct {

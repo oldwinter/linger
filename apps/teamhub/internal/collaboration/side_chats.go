@@ -963,7 +963,7 @@ func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideCha
 		DisplayName: peer.DisplayName, AccountID: peer.AccountID,
 		Handle: peer.Handle, CreatedAt: peer.CreatedAt,
 	}
-	roomProjection := sideChatRoomModel(updated, creator, peerActor, peer.Active)
+	roomProjection := sideChatRoomModel(updated, creator, peerActor, peer.Active, peer.Archived)
 	if _, err := roomevent.Append(ctx, queries, roomevent.Input{
 		TenantID:   updated.TenantID,
 		RoomID:     updated.ID,
@@ -1261,7 +1261,7 @@ func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChat
 		if creatorErr != nil {
 			return httpapi.SideChatRecapResult{}, internal("resolve Side Chat creator", creatorErr)
 		}
-		roomProjection := sideChatRoomModel(updated, creator, agent, peer.Active)
+		roomProjection := sideChatRoomModel(updated, creator, agent, peer.Active, peer.Archived)
 		if _, err := roomevent.Append(ctx, queries, roomevent.Input{
 			TenantID:   updated.TenantID,
 			RoomID:     updated.ID,
@@ -1368,7 +1368,7 @@ func maybeAutoTitleSideChat(ctx context.Context, queries *store.Queries, room st
 		DisplayName: peer.DisplayName, AccountID: peer.AccountID,
 		Handle: peer.Handle, CreatedAt: peer.CreatedAt,
 	}
-	model := sideChatRoomModel(updated, creator, peerActor, peer.Active)
+	model := sideChatRoomModel(updated, creator, peerActor, peer.Active, peer.Archived)
 	_, err = roomevent.Append(ctx, queries, roomevent.Input{
 		TenantID:   updated.TenantID,
 		RoomID:     updated.ID,

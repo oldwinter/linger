@@ -49,6 +49,16 @@ export interface AgentManagerApi<TRuntimeSettings> {
     agentId: AgentId,
     options?: AgentDeletionOptions,
   ): Promise<"deleted" | "not_found">;
+
+  /**
+   * Reconciles an Agent whose active registration disappeared from TeamHub:
+   * revocations delete persisted Execution Contexts, while reversible archives
+   * suspend local Contexts and Runners without deleting persisted Contexts.
+   */
+  deactivateInactiveAgent?(
+    agentId: AgentId,
+    options?: AgentDeletionOptions,
+  ): Promise<"deleted" | "suspended" | "not_found">;
 }
 
 export interface AgentDebugInspectionApi {

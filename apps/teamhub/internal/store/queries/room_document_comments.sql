@@ -22,6 +22,15 @@ JOIN active_room_members membership
  AND membership.actor_id=actor.id
 WHERE actor.tenant_id=sqlc.arg(tenant_id)::text
   AND actor.id=ANY(sqlc.arg(actor_ids)::text[])
+  AND (
+    actor.kind<>'agent'
+    OR EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=actor.id
+        AND reg.tenant_id=actor.tenant_id
+        AND reg.status='active'
+    )
+  )
 ORDER BY actor.id;
 
 -- name: ListCurrentDocumentCommentRoomReferenceActorsForHuman :many
@@ -44,6 +53,15 @@ WHERE binding.document_id=sqlc.arg(document_id)::text
   AND binding.binding_kind='room' AND binding.status='active'
   AND binding.room_id=sqlc.arg(room_id)::text
   AND target.id=ANY(sqlc.arg(actor_ids)::text[])
+  AND (
+    target.kind<>'agent'
+    OR EXISTS (
+      SELECT 1 FROM agent_registrations reg
+      WHERE reg.actor_id=target.id
+        AND reg.tenant_id=target.tenant_id
+        AND reg.status='active'
+    )
+  )
 ORDER BY target.id;
 
 -- name: ListCurrentDocumentCommentAgentReferenceActorsForHuman :many

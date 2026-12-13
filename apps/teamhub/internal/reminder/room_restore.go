@@ -35,35 +35,7 @@ func AdvancePastDueForRestoredRoomTx(ctx context.Context, tx pgx.Tx, tenantID, r
 			}
 			continue
 		}
-		if record.CadenceKind.String == "once" || record.CadenceKind.String == "once_wait" {
-			if _, err := queries.FinishRoomReminderSchedule(ctx, store.FinishRoomReminderScheduleParams{
-				ID:                record.ID,
-				ExpectedNextRunAt: record.NextRunAt,
-			}); err != nil {
-				return err
-			}
-			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-				ID:             record.ID,
-				LastFireStatus: "skipped_closed",
-				LastFireAt:     requiredTimestamptz(now),
-				LastFireDetail: archivedRoutineSkippedDetail,
-			}); err != nil {
-				return err
-			}
-			continue
-		}
-		next, err := nextOccurrenceAt(cadenceFromRecord(record), record.NextRunAt.Time, now)
-		if err != nil {
-			return err
-		}
-		if _, err := queries.AdvanceRoomReminderSchedule(ctx, store.AdvanceRoomReminderScheduleParams{
-			NextRunAt:         requiredTimestamptz(next),
-			ID:                record.ID,
-			ExpectedNextRunAt: record.NextRunAt,
-		}); err != nil {
-			return err
-		}
-		if err := enqueueFireTx(ctx, tx, record.ID, next); err != nil {
+		if err := advancePastDueReminderInTx(ctx, tx, queries, record, now, archivedRoutineSkippedDetail); err != nil {
 			return err
 		}
 	}
@@ -71,4 +43,40 @@ func AdvancePastDueForRestoredRoomTx(ctx context.Context, tx pgx.Tx, tenantID, r
 		RoomID:   roomID,
 		TenantID: tenantID,
 	})
+}
+
+func advancePastDueReminderInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	record store.RoomReminder,
+	now time.Time,
+	skippedDetail string,
+) error {
+	if record.CadenceKind.String == "once" || record.CadenceKind.String == "once_wait" {
+		if _, err := queries.FinishRoomReminderSchedule(ctx, store.FinishRoomReminderScheduleParams{
+			ID:                record.ID,
+			ExpectedNextRunAt: record.NextRunAt,
+		}); err != nil {
+			return err
+		}
+		return queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID:             record.ID,
+			LastFireStatus: "skipped_closed",
+			LastFireAt:     requiredTimestamptz(now),
+			LastFireDetail: skippedDetail,
+		})
+	}
+	next, err := nextOccurrenceAt(cadenceFromRecord(record), record.NextRunAt.Time, now)
+	if err != nil {
+		return err
+	}
+	if _, err := queries.AdvanceRoomReminderSchedule(ctx, store.AdvanceRoomReminderScheduleParams{
+		NextRunAt:         requiredTimestamptz(next),
+		ID:                record.ID,
+		ExpectedNextRunAt: record.NextRunAt,
+	}); err != nil {
+		return err
+	}
+	return enqueueFireTx(ctx, tx, record.ID, next)
 }

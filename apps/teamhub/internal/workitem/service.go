@@ -327,6 +327,12 @@ func resolveAssignableActors(ctx context.Context, queries *store.Queries, tenant
 	}
 	for _, actorID := range actorIDs {
 		actor := actors[actorID]
+		if actor.Kind == "agent" {
+			if err := requireActiveAgent(ctx, queries, tenantID, actor.ID); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if actor.Kind != "human" {
 			continue
 		}
@@ -341,6 +347,27 @@ func resolveAssignableActors(ctx context.Context, queries *store.Queries, tenant
 		}
 	}
 	return actors, nil
+}
+
+func requireActiveAgent(ctx context.Context, queries *store.Queries, tenantID, actorID string) error {
+	params := store.GetAgentRegistrationByActorParams{
+		ActorID:  actorID,
+		TenantID: tenantID,
+	}
+	reg, err := queries.GetAgentRegistrationByActor(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if reg.Status == "revoked" {
+		return ErrNotFound
+	}
+	if reg.Status != "active" {
+		return ErrConflict
+	}
+	return nil
 }
 
 func normalizeCreate(input CreateInput) (CreateInput, error) {

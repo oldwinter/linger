@@ -66,6 +66,17 @@ func resolveAndAdmitMessageMentions(ctx context.Context, queries *store.Queries,
 			RoomID: membershipRoomID, ActorID: target.ID,
 		})
 		if membershipErr == nil {
+			if target.Kind == "agent" {
+				_, registrationErr := queries.GetActiveAgentRegistrationForAdmission(ctx, store.GetActiveAgentRegistrationForAdmissionParams{
+					ActorID: target.ID, TenantID: tenantID,
+				})
+				if errors.Is(registrationErr, pgx.ErrNoRows) {
+					return nil, ErrInvalidMention
+				}
+				if registrationErr != nil {
+					return nil, registrationErr
+				}
+			}
 			continue
 		}
 		if !errors.Is(membershipErr, pgx.ErrNoRows) {

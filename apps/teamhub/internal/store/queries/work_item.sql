@@ -283,6 +283,18 @@ FROM work_item_assignments
 WHERE work_item_id = ANY(sqlc.arg(work_item_ids)::text[])
 ORDER BY work_item_id, assigned_at, actor_id;
 
+-- name: WorkItemHasArchivedAssignedAgent :one
+SELECT EXISTS(
+  SELECT 1
+  FROM work_item_assignments assignment
+  JOIN agent_registrations reg
+    ON reg.actor_id = assignment.actor_id
+   AND reg.tenant_id = assignment.tenant_id
+  WHERE assignment.work_item_id = sqlc.arg(work_item_id)::text
+    AND assignment.tenant_id = sqlc.arg(tenant_id)::text
+    AND reg.status = 'archived'
+)::boolean;
+
 -- name: GetWorkItemAccessGrant :one
 SELECT work_item_id, tenant_id, actor_id, granted_by_actor_id, granted_at
 FROM work_item_access_grants

@@ -773,17 +773,24 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
           );
           return;
         }
-        // A revoked Agent stops its Contexts after its Runners are removed,
-        // so stopping does not wait for an offline Computer. Removal is
-        // repeated for an Agent this process no longer knows.
+        // An archived Agent suspends its local Contexts and drops its local
+        // Runner without deleting persisted Contexts; a revoked Agent deletes
+        // persisted Contexts too. Runner removal is repeated for an Agent this
+        // process no longer knows.
         const finalizeRunners = async () => {
           await localAgentRunnerManagement?.finalizeDeletedLocalAgentRunner(
             agentId,
           );
         };
-        await api.deleteAgent(agentId, {
-          beforeIdentityRemoval: finalizeRunners,
-        });
+        if (api.deactivateInactiveAgent) {
+          await api.deactivateInactiveAgent(agentId, {
+            beforeIdentityRemoval: finalizeRunners,
+          });
+        } else {
+          await api.deleteAgent(agentId, {
+            beforeIdentityRemoval: finalizeRunners,
+          });
+        }
         await finalizeRunners();
       });
       return context.body(null, 204);

@@ -42,6 +42,23 @@ func (q *Queries) CountRoomConversationMessages(ctx context.Context, roomID stri
 	return column_1, err
 }
 
+const deleteAgentUndeliveredWakes = `-- name: DeleteAgentUndeliveredWakes :exec
+DELETE FROM proactive_pending_wakes
+WHERE tenant_id=$1::text
+  AND agent_actor_id=$2::text
+  AND delivered_at IS NULL
+`
+
+type DeleteAgentUndeliveredWakesParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+}
+
+func (q *Queries) DeleteAgentUndeliveredWakes(ctx context.Context, arg DeleteAgentUndeliveredWakesParams) error {
+	_, err := q.db.Exec(ctx, deleteAgentUndeliveredWakes, arg.TenantID, arg.AgentActorID)
+	return err
+}
+
 const deleteOldDeliveredWakes = `-- name: DeleteOldDeliveredWakes :exec
 DELETE FROM proactive_pending_wakes
 WHERE room_id=$1::text AND delivered_at < now() - interval '1 day'
@@ -151,6 +168,10 @@ JOIN rooms room
   ON room.id=wake.room_id
  AND room.deleted_at IS NULL
  AND room.archived_at IS NULL
+JOIN agent_registrations registration
+  ON registration.actor_id=wake.agent_actor_id
+ AND registration.tenant_id=wake.tenant_id
+ AND registration.status='active'
 WHERE wake.id=$1::text
 `
 
@@ -360,6 +381,10 @@ JOIN rooms room
   ON room.id=wake.room_id
  AND room.deleted_at IS NULL
  AND room.archived_at IS NULL
+JOIN agent_registrations registration
+  ON registration.actor_id=wake.agent_actor_id
+ AND registration.tenant_id=wake.tenant_id
+ AND registration.status='active'
 WHERE wake.room_id=$1::text AND wake.delivered_at IS NULL
 ORDER BY wake.created_at, wake.id
 `

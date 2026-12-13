@@ -35,6 +35,84 @@ func (e ActorKind) Valid() bool {
 	}
 }
 
+// Defines values for AgentArchiveActiveRunStatus.
+const (
+	AgentArchiveActiveRunStatusQueued   AgentArchiveActiveRunStatus = "queued"
+	AgentArchiveActiveRunStatusRunning  AgentArchiveActiveRunStatus = "running"
+	AgentArchiveActiveRunStatusSteering AgentArchiveActiveRunStatus = "steering"
+)
+
+// Valid indicates whether the value is a known member of the AgentArchiveActiveRunStatus enum.
+func (e AgentArchiveActiveRunStatus) Valid() bool {
+	switch e {
+	case AgentArchiveActiveRunStatusQueued:
+		return true
+	case AgentArchiveActiveRunStatusRunning:
+		return true
+	case AgentArchiveActiveRunStatusSteering:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentArchiveActiveRunPolicy.
+const (
+	AgentArchiveActiveRunPolicyBlock            AgentArchiveActiveRunPolicy = "block"
+	AgentArchiveActiveRunPolicyCancelAndArchive AgentArchiveActiveRunPolicy = "cancel_and_archive"
+)
+
+// Valid indicates whether the value is a known member of the AgentArchiveActiveRunPolicy enum.
+func (e AgentArchiveActiveRunPolicy) Valid() bool {
+	switch e {
+	case AgentArchiveActiveRunPolicyBlock:
+		return true
+	case AgentArchiveActiveRunPolicyCancelAndArchive:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentArchiveOpenWorkPolicy.
+const (
+	AgentArchiveOpenWorkPolicyBlock    AgentArchiveOpenWorkPolicy = "block"
+	AgentArchiveOpenWorkPolicyKeepOpen AgentArchiveOpenWorkPolicy = "keep_open"
+	AgentArchiveOpenWorkPolicyUnassign AgentArchiveOpenWorkPolicy = "unassign"
+)
+
+// Valid indicates whether the value is a known member of the AgentArchiveOpenWorkPolicy enum.
+func (e AgentArchiveOpenWorkPolicy) Valid() bool {
+	switch e {
+	case AgentArchiveOpenWorkPolicyBlock:
+		return true
+	case AgentArchiveOpenWorkPolicyKeepOpen:
+		return true
+	case AgentArchiveOpenWorkPolicyUnassign:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentArchivePendingDecisionPolicy.
+const (
+	AgentArchivePendingDecisionPolicyBlock    AgentArchivePendingDecisionPolicy = "block"
+	AgentArchivePendingDecisionPolicyKeepOpen AgentArchivePendingDecisionPolicy = "keep_open"
+)
+
+// Valid indicates whether the value is a known member of the AgentArchivePendingDecisionPolicy enum.
+func (e AgentArchivePendingDecisionPolicy) Valid() bool {
+	switch e {
+	case AgentArchivePendingDecisionPolicyBlock:
+		return true
+	case AgentArchivePendingDecisionPolicyKeepOpen:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentChangeConfirmationChangeField.
 const (
 	AgentChangeConfirmationFieldDescription AgentChangeConfirmationChangeField = "description"
@@ -2795,6 +2873,183 @@ func (e GoogleServiceAuthMode) Valid() bool {
 	case GoogleServiceAuthModeDirectOAuth:
 		return true
 	case GoogleServiceAuthModeNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperFromConversationAction.
+const (
+	HelperFromConversationActionCreateHelper HelperFromConversationAction = "create_helper"
+	HelperFromConversationActionReuseHelper  HelperFromConversationAction = "reuse_helper"
+)
+
+// Valid indicates whether the value is a known member of the HelperFromConversationAction enum.
+func (e HelperFromConversationAction) Valid() bool {
+	switch e {
+	case HelperFromConversationActionCreateHelper:
+		return true
+	case HelperFromConversationActionReuseHelper:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperHandoffItemSourceKind.
+const (
+	HelperHandoffItemSourceKindCustom          HelperHandoffItemSourceKind = "custom"
+	HelperHandoffItemSourceKindDeliverable     HelperHandoffItemSourceKind = "deliverable"
+	HelperHandoffItemSourceKindHelperRule      HelperHandoffItemSourceKind = "helper_rule"
+	HelperHandoffItemSourceKindKnowledgeNote   HelperHandoffItemSourceKind = "knowledge_note"
+	HelperHandoffItemSourceKindMemorySummary   HelperHandoffItemSourceKind = "memory_summary"
+	HelperHandoffItemSourceKindWorkItemSummary HelperHandoffItemSourceKind = "work_item_summary"
+)
+
+// Valid indicates whether the value is a known member of the HelperHandoffItemSourceKind enum.
+func (e HelperHandoffItemSourceKind) Valid() bool {
+	switch e {
+	case HelperHandoffItemSourceKindCustom:
+		return true
+	case HelperHandoffItemSourceKindDeliverable:
+		return true
+	case HelperHandoffItemSourceKindHelperRule:
+		return true
+	case HelperHandoffItemSourceKindKnowledgeNote:
+		return true
+	case HelperHandoffItemSourceKindMemorySummary:
+		return true
+	case HelperHandoffItemSourceKindWorkItemSummary:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperHandoffMode.
+const (
+	HelperHandoffModeToExistingHelper HelperHandoffMode = "to_existing_helper"
+	HelperHandoffModeToNewHelper      HelperHandoffMode = "to_new_helper"
+)
+
+// Valid indicates whether the value is a known member of the HelperHandoffMode enum.
+func (e HelperHandoffMode) Valid() bool {
+	switch e {
+	case HelperHandoffModeToExistingHelper:
+		return true
+	case HelperHandoffModeToNewHelper:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperKnowledgeSourceKind.
+const (
+	HelperKnowledgeSourceKindDocument HelperKnowledgeSourceKind = "document"
+	HelperKnowledgeSourceKindNote     HelperKnowledgeSourceKind = "note"
+	HelperKnowledgeSourceKindWikiPage HelperKnowledgeSourceKind = "wiki_page"
+)
+
+// Valid indicates whether the value is a known member of the HelperKnowledgeSourceKind enum.
+func (e HelperKnowledgeSourceKind) Valid() bool {
+	switch e {
+	case HelperKnowledgeSourceKindDocument:
+		return true
+	case HelperKnowledgeSourceKindNote:
+		return true
+	case HelperKnowledgeSourceKindWikiPage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperPurpose.
+const (
+	HelperPurposeOnDemandQa  HelperPurpose = "on_demand_qa"
+	HelperPurposeOneTimeGoal HelperPurpose = "one_time_goal"
+	HelperPurposeOngoingHelp HelperPurpose = "ongoing_help"
+)
+
+// Valid indicates whether the value is a known member of the HelperPurpose enum.
+func (e HelperPurpose) Valid() bool {
+	switch e {
+	case HelperPurposeOnDemandQa:
+		return true
+	case HelperPurposeOneTimeGoal:
+		return true
+	case HelperPurposeOngoingHelp:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperPurposeOptionFollowUpField.
+const (
+	HelperFollowUpFieldCompletionCriterion HelperPurposeOptionFollowUpField = "completion_criterion"
+	HelperFollowUpFieldReferenceSources    HelperPurposeOptionFollowUpField = "reference_sources"
+	HelperFollowUpFieldReminderPreference  HelperPurposeOptionFollowUpField = "reminder_preference"
+)
+
+// Valid indicates whether the value is a known member of the HelperPurposeOptionFollowUpField enum.
+func (e HelperPurposeOptionFollowUpField) Valid() bool {
+	switch e {
+	case HelperFollowUpFieldCompletionCriterion:
+		return true
+	case HelperFollowUpFieldReferenceSources:
+		return true
+	case HelperFollowUpFieldReminderPreference:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperReuseMode.
+const (
+	HelperReuseModeAddKnowledgeNote HelperReuseMode = "add_knowledge_note"
+	HelperReuseModeCreateGoal       HelperReuseMode = "create_goal"
+	HelperReuseModeOpenAndNote      HelperReuseMode = "open_and_note"
+	HelperReuseModeSendBriefMessage HelperReuseMode = "send_brief_message"
+)
+
+// Valid indicates whether the value is a known member of the HelperReuseMode enum.
+func (e HelperReuseMode) Valid() bool {
+	switch e {
+	case HelperReuseModeAddKnowledgeNote:
+		return true
+	case HelperReuseModeCreateGoal:
+		return true
+	case HelperReuseModeOpenAndNote:
+		return true
+	case HelperReuseModeSendBriefMessage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HelperSimilarMatchMatchReason.
+const (
+	HelperSimilarMatchReasonDescription HelperSimilarMatchMatchReason = "description_match"
+	HelperSimilarMatchReasonKnowledge   HelperSimilarMatchMatchReason = "knowledge_match"
+	HelperSimilarMatchReasonName        HelperSimilarMatchMatchReason = "name_match"
+	HelperSimilarMatchReasonRule        HelperSimilarMatchMatchReason = "rule_match"
+)
+
+// Valid indicates whether the value is a known member of the HelperSimilarMatchMatchReason enum.
+func (e HelperSimilarMatchMatchReason) Valid() bool {
+	switch e {
+	case HelperSimilarMatchReasonDescription:
+		return true
+	case HelperSimilarMatchReasonKnowledge:
+		return true
+	case HelperSimilarMatchReasonName:
+		return true
+	case HelperSimilarMatchReasonRule:
 		return true
 	default:
 		return false
@@ -9443,6 +9698,45 @@ func (e TenantAgentAvailabilityStatus) Valid() bool {
 	}
 }
 
+// Defines values for TenantAgentListStatusFilter.
+const (
+	TenantAgentListStatusFilterActive   TenantAgentListStatusFilter = "active"
+	TenantAgentListStatusFilterAll      TenantAgentListStatusFilter = "all"
+	TenantAgentListStatusFilterArchived TenantAgentListStatusFilter = "archived"
+)
+
+// Valid indicates whether the value is a known member of the TenantAgentListStatusFilter enum.
+func (e TenantAgentListStatusFilter) Valid() bool {
+	switch e {
+	case TenantAgentListStatusFilterActive:
+		return true
+	case TenantAgentListStatusFilterAll:
+		return true
+	case TenantAgentListStatusFilterArchived:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TenantAgentStatus.
+const (
+	TenantAgentStatusActive   TenantAgentStatus = "active"
+	TenantAgentStatusArchived TenantAgentStatus = "archived"
+)
+
+// Valid indicates whether the value is a known member of the TenantAgentStatus enum.
+func (e TenantAgentStatus) Valid() bool {
+	switch e {
+	case TenantAgentStatusActive:
+		return true
+	case TenantAgentStatusArchived:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TenantRunningTaskStatus.
 const (
 	TenantRunningTaskStatusRunning            TenantRunningTaskStatus = "running"
@@ -11211,6 +11505,123 @@ type ActorRef struct {
 	TenantId Id `json:"tenant_id"`
 }
 
+// AgentArchiveActiveRun defines model for AgentArchiveActiveRun.
+type AgentArchiveActiveRun struct {
+	ContextKey string `json:"context_key"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id                         `json:"room_id,omitempty"`
+	RunId  string                      `json:"run_id"`
+	Status AgentArchiveActiveRunStatus `json:"status"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId *Id `json:"task_id,omitempty"`
+}
+
+// AgentArchiveActiveRunStatus defines model for AgentArchiveActiveRun.Status.
+type AgentArchiveActiveRunStatus string
+
+// AgentArchiveActiveRunPolicy defines model for AgentArchiveActiveRunPolicy.
+type AgentArchiveActiveRunPolicy string
+
+// AgentArchiveEffects defines model for AgentArchiveEffects.
+type AgentArchiveEffects struct {
+	AutoReopensRoutinesOnRestore bool `json:"auto_reopens_routines_on_restore"`
+	PausesDirectRoutines         bool `json:"pauses_direct_routines"`
+	PreservesHistoryReadOnly     bool `json:"preserves_history_read_only"`
+	PreservesSearch              bool `json:"preserves_search"`
+	PreservesSharedRooms         bool `json:"preserves_shared_rooms"`
+	ReplaysMissedWorkOnRestore   bool `json:"replays_missed_work_on_restore"`
+}
+
+// AgentArchiveOpenWorkItem defines model for AgentArchiveOpenWorkItem.
+type AgentArchiveOpenWorkItem struct {
+	// ActiveTaskStatus A delegated Task's state. None is terminal: a Meta message wakes every state but running.
+	ActiveTaskStatus *TaskExecutionStatus `json:"active_task_status,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id     Id           `json:"id"`
+	Kind   WorkItemKind `json:"kind"`
+	Number int64        `json:"number"`
+
+	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OriginRoomId *Id           `json:"origin_room_id,omitempty"`
+	State        WorkItemState `json:"state"`
+	Title        string        `json:"title"`
+
+	// WorkRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkRoomId *Id `json:"work_room_id,omitempty"`
+}
+
+// AgentArchiveOpenWorkPolicy defines model for AgentArchiveOpenWorkPolicy.
+type AgentArchiveOpenWorkPolicy string
+
+// AgentArchivePendingDecisionPolicy defines model for AgentArchivePendingDecisionPolicy.
+type AgentArchivePendingDecisionPolicy string
+
+// AgentArchivePreview defines model for AgentArchivePreview.
+type AgentArchivePreview struct {
+	ActiveRuns []AgentArchiveActiveRun `json:"active_runs"`
+
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId          Id    `json:"agent_actor_id"`
+	CanArchiveImmediately bool  `json:"can_archive_immediately"`
+	ConfigurationRevision int64 `json:"configuration_revision"`
+
+	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DirectRoomId     *Id                            `json:"direct_room_id,omitempty"`
+	Effects          AgentArchiveEffects            `json:"effects"`
+	OpenWorkItems    []AgentArchiveOpenWorkItem     `json:"open_work_items"`
+	PendingDecisions []HelperPendingDecision        `json:"pending_decisions"`
+	RoutinesToPause  []AgentArchiveRoutineImpact    `json:"routines_to_pause"`
+	SharedRooms      []AgentArchiveSharedRoomImpact `json:"shared_rooms"`
+
+	// Status Lifecycle status of a visible Tenant Agent registration.
+	Status TenantAgentStatus `json:"status"`
+}
+
+// AgentArchiveRequest defines model for AgentArchiveRequest.
+type AgentArchiveRequest struct {
+	ActiveRunPolicy               *AgentArchiveActiveRunPolicy       `json:"active_run_policy,omitempty"`
+	ExpectedConfigurationRevision int64                              `json:"expected_configuration_revision"`
+	OpenWorkPolicy                *AgentArchiveOpenWorkPolicy        `json:"open_work_policy,omitempty"`
+	PendingDecisionPolicy         *AgentArchivePendingDecisionPolicy `json:"pending_decision_policy,omitempty"`
+}
+
+// AgentArchiveResponse defines model for AgentArchiveResponse.
+type AgentArchiveResponse struct {
+	Agent                  TenantAgent `json:"agent"`
+	CanceledRunIds         []string    `json:"canceled_run_ids"`
+	KeptOpenWorkItemIds    []Id        `json:"kept_open_work_item_ids"`
+	KeptPendingDecisionIds []Id        `json:"kept_pending_decision_ids"`
+	PausedRoutineIds       []Id        `json:"paused_routine_ids"`
+	UnassignedWorkItemIds  []Id        `json:"unassigned_work_item_ids"`
+}
+
+// AgentArchiveRoutineImpact defines model for AgentArchiveRoutineImpact.
+type AgentArchiveRoutineImpact struct {
+	CadenceKind *RoutineCadenceKind `json:"cadence_kind,omitempty"`
+	Enabled     bool                `json:"enabled"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id     `json:"id"`
+	IsListener bool   `json:"is_listener"`
+	Name       string `json:"name"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   Id     `json:"room_id"`
+	RoomName string `json:"room_name"`
+}
+
+// AgentArchiveSharedRoomImpact defines model for AgentArchiveSharedRoomImpact.
+type AgentArchiveSharedRoomImpact struct {
+	EnabledMentionRoutineCount int `json:"enabled_mention_routine_count"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   Id     `json:"room_id"`
+	RoomName string `json:"room_name"`
+}
+
 // AgentChangeConfirmationChange defines model for AgentChangeConfirmationChange.
 type AgentChangeConfirmationChange struct {
 	After string `json:"after"`
@@ -11759,6 +12170,19 @@ type AgentProfileChangedNotice struct {
 
 // AgentReasoningEffort defines model for AgentReasoningEffort.
 type AgentReasoningEffort = string
+
+// AgentRestoreRequest defines model for AgentRestoreRequest.
+type AgentRestoreRequest struct {
+	ExpectedConfigurationRevision int64 `json:"expected_configuration_revision"`
+}
+
+// AgentRestoreResponse defines model for AgentRestoreResponse.
+type AgentRestoreResponse struct {
+	Agent                TenantAgent `json:"agent"`
+	OpenWorkItemCount    int         `json:"open_work_item_count"`
+	PausedRoutineCount   int         `json:"paused_routine_count"`
+	PendingDecisionCount int         `json:"pending_decision_count"`
+}
 
 // AgentRunStatusChangedPayload An Agent Run shown in this Room changed status or committed Runtime presentation events. Clients fetch events after their last ordinal up to run.event_ordinal.
 type AgentRunStatusChangedPayload struct {
@@ -14786,6 +15210,421 @@ type GoogleDirectServiceStatus struct {
 
 // GoogleServiceAuthMode Effective authentication mode active for one Google service.
 type GoogleServiceAuthMode string
+
+// HelperConversationExtract defines model for HelperConversationExtract.
+type HelperConversationExtract struct {
+	AuthorDisplayName string `json:"author_display_name"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+	Excerpt   string    `json:"excerpt"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+}
+
+// HelperFromConversationAction defines model for HelperFromConversationAction.
+type HelperFromConversationAction string
+
+// HelperFromConversationRequest defines model for HelperFromConversationRequest.
+type HelperFromConversationRequest struct {
+	Action    HelperFromConversationAction `json:"action"`
+	AvatarKey *string                      `json:"avatar_key,omitempty"`
+
+	// Confirmed Must be true to confirm explicit user consent before creating or updating any Helper.
+	Confirmed         bool    `json:"confirmed"`
+	ConfirmedSummary  string  `json:"confirmed_summary"`
+	CreateInitialGoal *bool   `json:"create_initial_goal,omitempty"`
+	Description       *string `json:"description,omitempty"`
+	GoalTitle         *string `json:"goal_title,omitempty"`
+
+	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	HelperPurpose    *HelperPurpose `json:"helper_purpose,omitempty"`
+	HelperRule       *string        `json:"helper_rule,omitempty"`
+	InitialGoalTitle *string        `json:"initial_goal_title,omitempty"`
+	Instructions     *string        `json:"instructions,omitempty"`
+
+	// Name Required when action is create_helper.
+	Name      *string          `json:"name,omitempty"`
+	NoteTitle *string          `json:"note_title,omitempty"`
+	ReuseMode *HelperReuseMode `json:"reuse_mode,omitempty"`
+
+	// Runtime The local Runtime an Agent runs is placement.runtime_type.
+	Runtime          *AgentRuntimeConfig `json:"runtime,omitempty"`
+	SourceMessageIds *[]Id               `json:"source_message_ids,omitempty"`
+
+	// SourceRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceRoomId *Id `json:"source_room_id,omitempty"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id `json:"target_agent_actor_id,omitempty"`
+}
+
+// HelperFromConversationResponse defines model for HelperFromConversationResponse.
+type HelperFromConversationResponse struct {
+	Action                 HelperFromConversationAction `json:"action"`
+	Agent                  TenantAgent                  `json:"agent"`
+	CreatedKnowledgeSource *HelperKnowledgeSource       `json:"created_knowledge_source,omitempty"`
+	CreatedWorkItem        *WorkItem                    `json:"created_work_item,omitempty"`
+
+	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DirectRoomId Id `json:"direct_room_id"`
+
+	// PostedMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	PostedMessageId *Id `json:"posted_message_id,omitempty"`
+}
+
+// HelperGoalCompleteRequest defines model for HelperGoalCompleteRequest.
+type HelperGoalCompleteRequest struct {
+	ExpectedVersion int64 `json:"expected_version"`
+
+	// Force When true, overrides open Close Guard blockers with a required audit force_reason.
+	Force       *bool   `json:"force,omitempty"`
+	ForceReason *string `json:"force_reason,omitempty"`
+
+	// Summary Optional completion summary recorded as a Work Item deliverable and comment.
+	Summary *string `json:"summary,omitempty"`
+}
+
+// HelperGoalCompleteResponse defines model for HelperGoalCompleteResponse.
+type HelperGoalCompleteResponse struct {
+	Agent                   TenantAgent       `json:"agent"`
+	SuggestedHandoffTargets []HelperReference `json:"suggested_handoff_targets"`
+	WorkItem                WorkItem          `json:"work_item"`
+}
+
+// HelperGoalSummary defines model for HelperGoalSummary.
+type HelperGoalSummary struct {
+	// ActiveTaskStatus A delegated Task's state. None is terminal: a Meta message wakes every state but running.
+	ActiveTaskStatus *TaskExecutionStatus `json:"active_task_status,omitempty"`
+
+	// CanComplete True when state is not resolved and no open blockers prevent normal completion.
+	CanComplete  bool                  `json:"can_complete"`
+	Deliverables []WorkItemDeliverable `json:"deliverables"`
+	Description  string                `json:"description"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id     Id           `json:"id"`
+	Kind   WorkItemKind `json:"kind"`
+	Number int64        `json:"number"`
+
+	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OriginRoomId         *Id                 `json:"origin_room_id,omitempty"`
+	PendingDecisionCount int                 `json:"pending_decision_count"`
+	Resolution           *WorkItemResolution `json:"resolution,omitempty"`
+	State                WorkItemState       `json:"state"`
+	Title                string              `json:"title"`
+	UnresolvedChildCount int                 `json:"unresolved_child_count"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt  Timestamp `json:"updated_at"`
+	Version    int64     `json:"version"`
+	WaitReason *string   `json:"wait_reason,omitempty"`
+
+	// WorkRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkRoomId *Id `json:"work_room_id,omitempty"`
+}
+
+// HelperHandoff defines model for HelperHandoff.
+type HelperHandoff struct {
+	ConfirmedPayloadSha256 string `json:"confirmed_payload_sha256"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt                 Timestamp `json:"created_at"`
+	CreatedKnowledgeSourceIds []Id      `json:"created_knowledge_source_ids"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id    Id                       `json:"id"`
+	Items []HelperHandoffItemInput `json:"items"`
+	Mode  HelperHandoffMode        `json:"mode"`
+
+	// SourceAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceAgentActorId Id     `json:"source_agent_actor_id"`
+	SourceAgentName    string `json:"source_agent_name"`
+
+	// SourceWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceWorkItemId *Id `json:"source_work_item_id,omitempty"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId Id     `json:"target_agent_actor_id"`
+	TargetAgentName    string `json:"target_agent_name"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+}
+
+// HelperHandoffCandidate defines model for HelperHandoffCandidate.
+type HelperHandoffCandidate struct {
+	CandidateId       string                      `json:"candidate_id"`
+	Content           string                      `json:"content"`
+	SelectedByDefault bool                        `json:"selected_by_default"`
+	SourceKind        HelperHandoffItemSourceKind `json:"source_kind"`
+	SourceRef         *string                     `json:"source_ref,omitempty"`
+	Title             string                      `json:"title"`
+}
+
+// HelperHandoffCommitRequest defines model for HelperHandoffCommitRequest.
+type HelperHandoffCommitRequest struct {
+	ConfirmedItems         []HelperHandoffItemInput    `json:"confirmed_items"`
+	ConfirmedPayloadSha256 string                      `json:"confirmed_payload_sha256"`
+	Mode                   HelperHandoffMode           `json:"mode"`
+	NewHelper              *HelperHandoffNewHelperSpec `json:"new_helper,omitempty"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id `json:"target_agent_actor_id,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// HelperHandoffCommitResponse defines model for HelperHandoffCommitResponse.
+type HelperHandoffCommitResponse struct {
+	CreatedKnowledgeSources []HelperKnowledgeSource `json:"created_knowledge_sources"`
+	CreatedWorkItem         *WorkItem               `json:"created_work_item,omitempty"`
+
+	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DirectRoomId *Id           `json:"direct_room_id,omitempty"`
+	Handoff      HelperHandoff `json:"handoff"`
+	TargetAgent  TenantAgent   `json:"target_agent"`
+}
+
+// HelperHandoffIsolationNotice defines model for HelperHandoffIsolationNotice.
+type HelperHandoffIsolationNotice struct {
+	AltersSourceHelper bool `json:"alters_source_helper"`
+	CopiesChatHistory  bool `json:"copies_chat_history"`
+	CopiesCredentials  bool `json:"copies_credentials"`
+	CopiesRoutines     bool `json:"copies_routines"`
+}
+
+// HelperHandoffItemInput defines model for HelperHandoffItemInput.
+type HelperHandoffItemInput struct {
+	Content    string                       `json:"content"`
+	SourceKind *HelperHandoffItemSourceKind `json:"source_kind,omitempty"`
+	SourceRef  *string                      `json:"source_ref,omitempty"`
+	Title      string                       `json:"title"`
+}
+
+// HelperHandoffItemSourceKind defines model for HelperHandoffItemSourceKind.
+type HelperHandoffItemSourceKind string
+
+// HelperHandoffListResponse defines model for HelperHandoffListResponse.
+type HelperHandoffListResponse struct {
+	Items []HelperHandoff `json:"items"`
+}
+
+// HelperHandoffMode defines model for HelperHandoffMode.
+type HelperHandoffMode string
+
+// HelperHandoffNewHelperSpec defines model for HelperHandoffNewHelperSpec.
+type HelperHandoffNewHelperSpec struct {
+	AvatarKey   *string `json:"avatar_key,omitempty"`
+	Description *string `json:"description,omitempty"`
+
+	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	HelperPurpose    HelperPurpose `json:"helper_purpose"`
+	HelperRule       *string       `json:"helper_rule,omitempty"`
+	InitialGoalTitle *string       `json:"initial_goal_title,omitempty"`
+	Instructions     *string       `json:"instructions,omitempty"`
+	Name             string        `json:"name"`
+
+	// OpenDirectRoom Defaults to true.
+	OpenDirectRoom *bool `json:"open_direct_room,omitempty"`
+
+	// Runtime The local Runtime an Agent runs is placement.runtime_type.
+	Runtime *AgentRuntimeConfig `json:"runtime,omitempty"`
+}
+
+// HelperHandoffPreview defines model for HelperHandoffPreview.
+type HelperHandoffPreview struct {
+	CandidateItems  []HelperHandoffCandidate     `json:"candidate_items"`
+	ConfirmedItems  []HelperHandoffItemInput     `json:"confirmed_items"`
+	IsolationNotice HelperHandoffIsolationNotice `json:"isolation_notice"`
+	Mode            HelperHandoffMode            `json:"mode"`
+
+	// PayloadSha256 Deterministic SHA-256 confirmation digest that commitHelperHandoff requires.
+	PayloadSha256 string `json:"payload_sha256"`
+
+	// SourceAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceAgentActorId Id     `json:"source_agent_actor_id"`
+	SourceAgentName    string `json:"source_agent_name"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id     `json:"target_agent_actor_id,omitempty"`
+	TargetAgentName    *string `json:"target_agent_name,omitempty"`
+}
+
+// HelperHandoffPreviewRequest defines model for HelperHandoffPreviewRequest.
+type HelperHandoffPreviewRequest struct {
+	Mode HelperHandoffMode `json:"mode"`
+
+	// SelectedItems Explicit subset or edited items to confirm. When omitted, server proposes default non-secret candidates.
+	SelectedItems *[]HelperHandoffItemInput `json:"selected_items,omitempty"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id `json:"target_agent_actor_id,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// HelperIntakePlanRequest defines model for HelperIntakePlanRequest.
+type HelperIntakePlanRequest struct {
+	Intent string `json:"intent"`
+
+	// PreferredPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	PreferredPurpose *HelperPurpose `json:"preferred_purpose,omitempty"`
+	SourceMessageIds *[]Id          `json:"source_message_ids,omitempty"`
+
+	// SourceRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceRoomId *Id `json:"source_room_id,omitempty"`
+}
+
+// HelperIntakePlanResponse defines model for HelperIntakePlanResponse.
+type HelperIntakePlanResponse struct {
+	ConsentRequired         bool                        `json:"consent_required"`
+	ConversationExtracts    []HelperConversationExtract `json:"conversation_extracts"`
+	DefaultRuntimeAvailable bool                        `json:"default_runtime_available"`
+	PurposeOptions          []HelperPurposeOption       `json:"purpose_options"`
+
+	// SelectedPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	SelectedPurpose HelperPurpose        `json:"selected_purpose"`
+	SimilarHelpers  []HelperSimilarMatch `json:"similar_helpers"`
+}
+
+// HelperKnowledgeSource defines model for HelperKnowledgeSource.
+type HelperKnowledgeSource struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// Content Stored body for curated note entries. Omitted for document or wiki_page references.
+	Content *string `json:"content,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id `json:"document_id,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id              Id      `json:"id"`
+	ProvenanceLabel *string `json:"provenance_label,omitempty"`
+
+	// SourceAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceAgentActorId *Id `json:"source_agent_actor_id,omitempty"`
+
+	// SourceHandoffId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceHandoffId *Id                       `json:"source_handoff_id,omitempty"`
+	SourceKind      HelperKnowledgeSourceKind `json:"source_kind"`
+
+	// SourceWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceWorkItemId *Id    `json:"source_work_item_id,omitempty"`
+	Title            string `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt   Timestamp `json:"updated_at"`
+	WikiPageKey *string   `json:"wiki_page_key,omitempty"`
+}
+
+// HelperKnowledgeSourceCreateRequest defines model for HelperKnowledgeSourceCreateRequest.
+type HelperKnowledgeSourceCreateRequest struct {
+	// Content Required when source_kind is note.
+	Content *string `json:"content,omitempty"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId      *Id                       `json:"document_id,omitempty"`
+	ProvenanceLabel *string                   `json:"provenance_label,omitempty"`
+	SourceKind      HelperKnowledgeSourceKind `json:"source_kind"`
+	Title           *string                   `json:"title,omitempty"`
+
+	// WikiPageKey Required when source_kind is wiki_page. Must name a single non-wildcard Personal Wiki page owned by the Sponsor.
+	WikiPageKey *string `json:"wiki_page_key,omitempty"`
+}
+
+// HelperKnowledgeSourceKind defines model for HelperKnowledgeSourceKind.
+type HelperKnowledgeSourceKind string
+
+// HelperKnowledgeSourceListResponse defines model for HelperKnowledgeSourceListResponse.
+type HelperKnowledgeSourceListResponse struct {
+	Items []HelperKnowledgeSource `json:"items"`
+}
+
+// HelperOverview defines model for HelperOverview.
+type HelperOverview struct {
+	ActiveRunCount int         `json:"active_run_count"`
+	Agent          TenantAgent `json:"agent"`
+
+	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DirectRoomId     *Id                     `json:"direct_room_id,omitempty"`
+	Goals            []HelperGoalSummary     `json:"goals"`
+	KnowledgeSources []HelperKnowledgeSource `json:"knowledge_sources"`
+	PendingDecisions []HelperPendingDecision `json:"pending_decisions"`
+	RecentHandoffs   []HelperHandoff         `json:"recent_handoffs"`
+	Routines         []Routine               `json:"routines"`
+	SharedRoomCount  int                     `json:"shared_room_count"`
+}
+
+// HelperPendingDecision defines model for HelperPendingDecision.
+type HelperPendingDecision struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId Id `json:"decision_id"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   Id      `json:"room_id"`
+	RoomName string  `json:"room_name"`
+	Title    *string `json:"title,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+type HelperPurpose string
+
+// HelperPurposeOption defines model for HelperPurposeOption.
+type HelperPurposeOption struct {
+	CreatesEnabledRoutineByDefault bool                             `json:"creates_enabled_routine_by_default"`
+	FollowUpField                  HelperPurposeOptionFollowUpField `json:"follow_up_field"`
+
+	// Purpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	Purpose HelperPurpose `json:"purpose"`
+}
+
+// HelperPurposeOptionFollowUpField defines model for HelperPurposeOption.FollowUpField.
+type HelperPurposeOptionFollowUpField string
+
+// HelperReference defines model for HelperReference.
+type HelperReference struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId     Id      `json:"actor_id"`
+	AvatarKey   *string `json:"avatar_key,omitempty"`
+	Description *string `json:"description,omitempty"`
+
+	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DirectRoomId *Id `json:"direct_room_id,omitempty"`
+
+	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	HelperPurpose *HelperPurpose `json:"helper_purpose,omitempty"`
+	HelperRule    *string        `json:"helper_rule,omitempty"`
+	Name          string         `json:"name"`
+}
+
+// HelperReuseMode defines model for HelperReuseMode.
+type HelperReuseMode string
+
+// HelperSimilarMatch defines model for HelperSimilarMatch.
+type HelperSimilarMatch struct {
+	Helper      HelperReference               `json:"helper"`
+	MatchReason HelperSimilarMatchMatchReason `json:"match_reason"`
+}
+
+// HelperSimilarMatchMatchReason defines model for HelperSimilarMatch.MatchReason.
+type HelperSimilarMatchMatchReason string
 
 // HerdrCoreCreateTerminalRequest defines model for HerdrCoreCreateTerminalRequest.
 type HerdrCoreCreateTerminalRequest struct {
@@ -20107,6 +20946,9 @@ type Room struct {
 	DirectPeer       *ActorRef `json:"direct_peer,omitempty"`
 	DirectPeerActive *bool     `json:"direct_peer_active,omitempty"`
 
+	// DirectPeerArchived True when this Direct Room's peer Agent is archived (read-only history until restored). Omitted otherwise.
+	DirectPeerArchived *bool `json:"direct_peer_archived,omitempty"`
+
 	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
@@ -20469,6 +21311,9 @@ type RoomListItem struct {
 	Description      *string   `json:"description,omitempty"`
 	DirectPeer       *ActorRef `json:"direct_peer,omitempty"`
 	DirectPeerActive *bool     `json:"direct_peer_active,omitempty"`
+
+	// DirectPeerArchived True when this Direct Room's peer Agent is archived (read-only history until restored). Omitted otherwise.
+	DirectPeerArchived *bool `json:"direct_peer_archived,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id            Id                    `json:"id"`
@@ -22417,6 +23262,9 @@ type TenantAgent struct {
 	// AgentType Persisted Agent runtime type.
 	AgentType AgentType `json:"agent_type"`
 
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
 	// AvatarImageUrl Same-origin URL of the uploaded image shown on the avatar background when avatar_key selects an image. The URL carries the image version, so it changes whenever the image does and each version may be cached indefinitely. Omitted when the Agent has no uploaded image.
 	AvatarImageUrl *string `json:"avatar_image_url,omitempty"`
 
@@ -22425,14 +23273,26 @@ type TenantAgent struct {
 	ConfigurationRevision int64   `json:"configuration_revision"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	CreatedAt    Timestamp `json:"created_at"`
-	CreatedBy    ActorRef  `json:"created_by"`
-	Description  string    `json:"description"`
-	Instructions string    `json:"instructions"`
+	CreatedAt   Timestamp `json:"created_at"`
+	CreatedBy   ActorRef  `json:"created_by"`
+	Description string    `json:"description"`
+
+	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DirectRoomId *Id `json:"direct_room_id,omitempty"`
+
+	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	HelperPurpose *HelperPurpose `json:"helper_purpose,omitempty"`
+
+	// HelperRule Concise user-facing completion criterion, reminder preference, or reference guidance. Omitted when empty.
+	HelperRule   *string `json:"helper_rule,omitempty"`
+	Instructions string  `json:"instructions"`
 
 	// Runtime The local Runtime an Agent runs is placement.runtime_type.
 	Runtime       AgentRuntimeConfig       `json:"runtime"`
 	SkillBindings []AgentSkillRegistration `json:"skill_bindings"`
+
+	// Status Lifecycle status of a visible Tenant Agent registration.
+	Status *TenantAgentStatus `json:"status,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp `json:"updated_at"`
@@ -22490,10 +23350,19 @@ type TenantAgentCreateRequest struct {
 	AgentType *CreatableAgentType `json:"agent_type,omitempty"`
 
 	// AvatarKey Product avatar selection stored with the Agent so every Human sees the same avatar. Clients that do not recognise the key fall back to their own derived default.
-	AvatarKey    *string `json:"avatar_key,omitempty"`
-	Description  *string `json:"description,omitempty"`
+	AvatarKey   *string `json:"avatar_key,omitempty"`
+	Description *string `json:"description,omitempty"`
+
+	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	HelperPurpose *HelperPurpose `json:"helper_purpose,omitempty"`
+
+	// HelperRule Optional concise completion criterion, reminder preference, or preferred reference guidance shown on the Helper surface. Never enables a Routine automatically.
+	HelperRule   *string `json:"helper_rule,omitempty"`
 	Instructions string  `json:"instructions"`
 	Name         string  `json:"name"`
+
+	// OpenDirectRoom When true, opens or creates the Sponsor's Direct Room with the newly created Agent and returns direct_room_id on TenantAgent.
+	OpenDirectRoom *bool `json:"open_direct_room,omitempty"`
 
 	// Runtime The local Runtime an Agent runs is placement.runtime_type.
 	Runtime AgentRuntimeConfig `json:"runtime"`
@@ -22518,20 +23387,35 @@ type TenantAgentCurrentActivity struct {
 	WorkItemId *Id `json:"work_item_id,omitempty"`
 }
 
+// TenantAgentListStatusFilter Filter for listing active, archived, or all visible Tenant Agents.
+type TenantAgentListStatusFilter string
+
 // TenantAgentPage defines model for TenantAgentPage.
 type TenantAgentPage struct {
 	Items []TenantAgent `json:"items"`
 	Page  PageMeta      `json:"page"`
 }
 
+// TenantAgentStatus Lifecycle status of a visible Tenant Agent registration.
+type TenantAgentStatus string
+
 // TenantAgentUpdateRequest defines model for TenantAgentUpdateRequest.
 type TenantAgentUpdateRequest struct {
 	Description                   *string `json:"description,omitempty"`
 	ExpectedConfigurationRevision int64   `json:"expected_configuration_revision"`
 
+	// HelperPurpose Adjustable user-facing purpose of a Helper: one_time_goal (finite goal), ongoing_help (recurring follow-up with opt-in reminders), or on_demand_qa (reference-backed Q&A without automatic reminders).
+	HelperPurpose *HelperPurpose `json:"helper_purpose,omitempty"`
+
+	// HelperRule Updated Helper follow-up rule; pass empty string to clear it.
+	HelperRule *string `json:"helper_rule,omitempty"`
+
 	// Instructions Updated Agent instructions. Omit to preserve the current instructions; changes require the Sponsor and an idle Agent.
 	Instructions *string `json:"instructions,omitempty"`
 	Name         *string `json:"name,omitempty"`
+
+	// PauseRoutinesOnPurposeChange When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when leaving ongoing_help.
+	PauseRoutinesOnPurposeChange *bool `json:"pause_routines_on_purpose_change,omitempty"`
 
 	// Runtime The local Runtime an Agent runs is placement.runtime_type.
 	Runtime *AgentRuntimeConfig `json:"runtime,omitempty"`
@@ -25012,12 +25896,27 @@ type ListTenantAgentTemplatesParams struct {
 type ListTenantAgentsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Status Filter by lifecycle status (active by default; archived and all include only Sponsor-owned archived Helpers).
+	Status *TenantAgentListStatusFilter `form:"status,omitempty" json:"status,omitempty"`
+
+	// Purpose Optional filter by configured Helper purpose.
+	Purpose *HelperPurpose `form:"purpose,omitempty" json:"purpose,omitempty"`
+
+	// Q Optional case-insensitive search substring over Helper name, description, helper_rule, and knowledge source titles.
+	Q *string `form:"q,omitempty" json:"q,omitempty"`
 }
 
 // ImportTenantAgentPackageParams defines parameters for ImportTenantAgentPackage.
 type ImportTenantAgentPackageParams struct {
 	// DryRun Validate and preview the import plan without creating an Agent.
 	DryRun *bool `form:"dry_run,omitempty" json:"dry_run,omitempty"`
+}
+
+// ArchiveTenantAgentParams defines parameters for ArchiveTenantAgent.
+type ArchiveTenantAgentParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
 // GetTenantAgentAvatarImageParams defines parameters for GetTenantAgentAvatarImage.
@@ -25046,6 +25945,24 @@ type ListAgentExternalThreadContextParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// CompleteHelperGoalParams defines parameters for CompleteHelperGoal.
+type CompleteHelperGoalParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// CommitHelperHandoffParams defines parameters for CommitHelperHandoff.
+type CommitHelperHandoffParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// CreateHelperKnowledgeSourceParams defines parameters for CreateHelperKnowledgeSource.
+type CreateHelperKnowledgeSourceParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ListAgentLookAroundSuggestionsParams defines parameters for ListAgentLookAroundSuggestions.
 type ListAgentLookAroundSuggestionsParams struct {
 	Status *ListAgentLookAroundSuggestionsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
@@ -25058,6 +25975,12 @@ type ListAgentLookAroundSuggestionsParamsStatus string
 type ListTenantAgentMemoryHistoryParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// RestoreTenantAgentParams defines parameters for RestoreTenantAgent.
+type RestoreTenantAgentParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
 // DeleteAgentSkillBindingParams defines parameters for DeleteAgentSkillBinding.
@@ -25073,6 +25996,12 @@ type UploadAgentSkillPackageParams struct {
 
 // UploadTenantDocumentParams defines parameters for UploadTenantDocument.
 type UploadTenantDocumentParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// CreateOrReuseHelperFromConversationParams defines parameters for CreateOrReuseHelperFromConversation.
+type CreateOrReuseHelperFromConversationParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
@@ -25741,6 +26670,9 @@ type PreviewChatTenantAgentPackageJSONRequestBody = AgentPackagePreviewChatReque
 // UpdateTenantAgentJSONRequestBody defines body for UpdateTenantAgent for application/json ContentType.
 type UpdateTenantAgentJSONRequestBody = TenantAgentUpdateRequest
 
+// ArchiveTenantAgentJSONRequestBody defines body for ArchiveTenantAgent for application/json ContentType.
+type ArchiveTenantAgentJSONRequestBody = AgentArchiveRequest
+
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
 
@@ -25758,6 +26690,18 @@ type UpdateAgentExternalChannelBindingJSONRequestBody = ExternalChannelBindingUp
 
 // BindAgentExternalThreadWorkItemJSONRequestBody defines body for BindAgentExternalThreadWorkItem for application/json ContentType.
 type BindAgentExternalThreadWorkItemJSONRequestBody = ExternalThreadBindWorkItemRequest
+
+// CompleteHelperGoalJSONRequestBody defines body for CompleteHelperGoal for application/json ContentType.
+type CompleteHelperGoalJSONRequestBody = HelperGoalCompleteRequest
+
+// CommitHelperHandoffJSONRequestBody defines body for CommitHelperHandoff for application/json ContentType.
+type CommitHelperHandoffJSONRequestBody = HelperHandoffCommitRequest
+
+// PreviewHelperHandoffJSONRequestBody defines body for PreviewHelperHandoff for application/json ContentType.
+type PreviewHelperHandoffJSONRequestBody = HelperHandoffPreviewRequest
+
+// CreateHelperKnowledgeSourceJSONRequestBody defines body for CreateHelperKnowledgeSource for application/json ContentType.
+type CreateHelperKnowledgeSourceJSONRequestBody = HelperKnowledgeSourceCreateRequest
 
 // UpdateAgentLookAroundConfigJSONRequestBody defines body for UpdateAgentLookAroundConfig for application/json ContentType.
 type UpdateAgentLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdateRequest
@@ -25780,6 +26724,9 @@ type UpdateTenantAgentMemoryJSONRequestBody = AgentMemoryUpdateRequest
 // UndoTenantAgentMemoryJSONRequestBody defines body for UndoTenantAgentMemory for application/json ContentType.
 type UndoTenantAgentMemoryJSONRequestBody = AgentMemoryUndoRequest
 
+// RestoreTenantAgentJSONRequestBody defines body for RestoreTenantAgent for application/json ContentType.
+type RestoreTenantAgentJSONRequestBody = AgentRestoreRequest
+
 // PutAgentSkillBindingJSONRequestBody defines body for PutAgentSkillBinding for application/json ContentType.
 type PutAgentSkillBindingJSONRequestBody = AgentSkillBindingPutRequest
 
@@ -25797,6 +26744,12 @@ type CreateTenantDocumentJSONRequestBody = DocumentCreateRequest
 
 // UploadTenantDocumentMultipartRequestBody defines body for UploadTenantDocument for multipart/form-data ContentType.
 type UploadTenantDocumentMultipartRequestBody = DocumentUploadRequest
+
+// CreateOrReuseHelperFromConversationJSONRequestBody defines body for CreateOrReuseHelperFromConversation for application/json ContentType.
+type CreateOrReuseHelperFromConversationJSONRequestBody = HelperFromConversationRequest
+
+// PlanHelperIntakeJSONRequestBody defines body for PlanHelperIntake for application/json ContentType.
+type PlanHelperIntakeJSONRequestBody = HelperIntakePlanRequest
 
 // SnoozeNeedsYouInboxItemJSONRequestBody defines body for SnoozeNeedsYouInboxItem for application/json ContentType.
 type SnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxSnoozeRequest

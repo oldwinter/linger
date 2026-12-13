@@ -164,16 +164,40 @@ func tenantAgentModelWithBindings(
 	if registration.AvatarKey.Valid {
 		avatarKey = &registration.AvatarKey.String
 	}
+	var status *httpapi.TenantAgentStatus
+	if registration.Status == string(httpapi.TenantAgentStatusActive) || registration.Status == string(httpapi.TenantAgentStatusArchived) {
+		value := httpapi.TenantAgentStatus(registration.Status)
+		status = &value
+	}
+	var archivedAt *httpapi.Timestamp
+	if registration.ArchivedAt.Valid {
+		value := registration.ArchivedAt.Time
+		archivedAt = &value
+	}
+	var helperPurpose *httpapi.HelperPurpose
+	if raw, ok := helperPurposeText(registration.HelperPurpose); ok {
+		value := httpapi.HelperPurpose(raw)
+		helperPurpose = &value
+	}
+	var helperRule *string
+	if registration.HelperRule != "" {
+		value := registration.HelperRule
+		helperRule = &value
+	}
 	return httpapi.TenantAgent{
 		Actor:                 collaboration.ActorModel(actor),
 		AgentManagementId:     registration.AgentManagementID.String,
 		AgentType:             httpapi.AgentType(registration.AgentType),
+		ArchivedAt:            archivedAt,
 		Description:           registration.Description,
 		AvatarKey:             avatarKey,
 		ConfigurationRevision: registration.ConfigurationRevision,
+		HelperPurpose:         helperPurpose,
+		HelperRule:            helperRule,
 		Instructions:          registration.Instructions,
 		Runtime:               agentRuntimeConfig(registration),
 		SkillBindings:         cloneSlice(skillBindings),
+		Status:                status,
 		CreatedBy:             collaboration.ActorRef(creator),
 		CreatedAt:             registration.CreatedAt.Time,
 		UpdatedAt:             registration.UpdatedAt.Time,
@@ -224,7 +248,7 @@ func listedTenantAgentModel(
 	row store.ListTenantAgentsForAccountRow,
 	skillBindings []httpapi.AgentSkillRegistration,
 ) httpapi.TenantAgent {
-	return tenantAgentModelWithBindings(
+	model := tenantAgentModelWithBindings(
 		store.Actor{
 			ID: row.ActorID, TenantID: row.TenantID, Kind: row.AgentKind,
 			DisplayName: row.AgentDisplayName, AccountID: row.AgentAccountID,
@@ -248,9 +272,15 @@ func listedTenantAgentModel(
 			VisibilityScope:  row.VisibilityScope,
 			AgentType:        row.AgentType,
 			CreatedAt:        row.CreatedAt, UpdatedAt: row.UpdatedAt,
+			ArchivedAt: row.ArchivedAt, HelperPurpose: row.HelperPurpose, HelperRule: row.HelperRule,
 		},
 		skillBindings,
 	)
+	if row.DirectRoomID != "" {
+		directRoomID := row.DirectRoomID
+		model.DirectRoomId = &directRoomID
+	}
+	return model
 }
 
 func offlineAgentAvailability(reason httpapi.TenantAgentAvailabilityReason, summary string) httpapi.TenantAgentAvailability {
@@ -315,7 +345,7 @@ func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID,
 		if err := tx.Commit(ctx); err != nil {
 			return idempotency.Result{}, err
 		}
-		return idempotency.Result{Status: record.Status, Body: append([]byte(nil), record.Body...), Replay: true}, nil
+		return idempotentReplay(record), nil
 	}
 
 	actorID, body, err := insertTenantAgent(ctx, tx, queries, tenantID, creator.ID, request, followsAnotherMeRuntime)
@@ -329,6 +359,20 @@ func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID,
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return idempotency.Result{}, err
+	}
+	if request.OpenDirectRoom != nil && *request.OpenDirectRoom && s.collaboration != nil {
+		direct, openErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, actorID)
+		if openErr != nil {
+			return idempotency.Result{}, openErr
+		}
+		var agent httpapi.TenantAgent
+		if unmarshalErr := json.Unmarshal(body, &agent); unmarshalErr == nil {
+			directRoomID := direct.Room.Id
+			agent.DirectRoomId = &directRoomID
+			if enriched, marshalErr := json.Marshal(agent); marshalErr == nil {
+				body = enriched
+			}
+		}
 	}
 	return idempotency.Result{Status: http.StatusCreated, Body: body}, nil
 }
@@ -446,6 +490,8 @@ func agentRegistrationParams(actorID, tenantID, creatorID, agentManagementID str
 		LocalRuntimeType:        string(*request.Runtime.Placement.RuntimeType),
 		WorkspaceGrantID:        *request.Runtime.Placement.WorkspaceGrantId,
 		FollowsAnotherMeRuntime: followsAnotherMeRuntime && *request.AgentType == httpapi.CreatableAgentTypeGeneral,
+		HelperPurpose:           optionalHelperPurpose(request.HelperPurpose),
+		HelperRule:              strings.TrimSpace(optionalString(request.HelperRule)),
 	}
 }
 
@@ -470,7 +516,18 @@ func agentRegistrationFromRow(row store.GetAgentRegistrationByActorRow) store.Ag
 		AgentType:        row.AgentType,
 		CreatedAt:        row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
+		ArchivedAt:              row.ArchivedAt,
+		ArchivedByActorID:       row.ArchivedByActorID,
+		HelperPurpose:           row.HelperPurpose,
+		HelperRule:              row.HelperRule,
 	}
+}
+
+func optionalHelperPurpose(value *httpapi.HelperPurpose) pgtype.Text {
+	if value == nil || strings.TrimSpace(string(*value)) == "" {
+		return pgtype.Text{}
+	}
+	return textValue(string(*value))
 }
 
 func optionalAgentReasoningEffort(value *httpapi.AgentReasoningEffort) pgtype.Text {
