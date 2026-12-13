@@ -44,7 +44,9 @@ import {
   canRunRoutineNow,
   formatRelativeTimeDelta,
   formatTabularDateTime,
+  isListenerRoutine,
   isRoutineDone,
+  routineDisplayName,
   type RoutineRoomContext,
 } from "./routines-model";
 import { routinesHubMessages as m } from "./routines-page.messages";
@@ -68,6 +70,26 @@ function fireStatusTone(
   }
 }
 
+const KNOWN_FIRE_STATUSES = new Set<string>([
+  "fired",
+  "skipped_precheck",
+  "skipped_overlap",
+  "skipped_inactive",
+  "skipped_closed",
+  "event_triggered",
+  "deadline_triggered",
+]);
+
+function routineFireStatusLabel(
+  status: NonNullable<TeamHubRoutine["last_fire_status"]>,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  if (KNOWN_FIRE_STATUSES.has(status)) {
+    return formatFireStatus(status, t);
+  }
+  return t(m.fireStatusUnknown);
+}
+
 function prPausedReasonLabel(
   reason: NonNullable<NonNullable<TeamHubRoutine["watch_pr"]>["paused_reason"]>,
   t: ReturnType<typeof useTranslation>["t"],
@@ -85,6 +107,8 @@ function prPausedReasonLabel(
       return t(m.prWatchPausedStopped);
     case "deadline_reached":
       return t(m.prWatchPausedDeadline);
+    default:
+      return t(m.prWatchPausedOther);
   }
 }
 
@@ -95,7 +119,7 @@ function CompactRoomAvatar({ room }: { room?: TeamHubRoomListItem }) {
       <ActorAvatar
         actorId={room.direct_peer.id}
         kind={room.direct_peer.kind}
-        name={room.direct_peer.display_name}
+        name={room.direct_peer.display_name ?? ""}
         showTitle={false}
         size="micro"
       />
@@ -105,7 +129,7 @@ function CompactRoomAvatar({ room }: { room?: TeamHubRoomListItem }) {
     <span className="inline-flex size-4 shrink-0 items-center justify-center overflow-hidden rounded-[20%] [&_.room-avatar]:size-4!">
       <RoomAvatar
         members={spokenRoomFace(
-          room.member_preview ?? [],
+          Array.isArray(room.member_preview) ? room.member_preview : [],
           room.latest_message?.author,
         )}
         size="nav"
@@ -165,18 +189,20 @@ export function RoutineListRow({
     scheduled && !archived && !done && isEditableRoutine(routine);
   const runnable = canRunRoutineNow(routine, archived);
   const deletable = scheduled && !archived;
-  const toggleDisabled = archived || done || toggling;
+  const toggleDisabled = archived || done || toggling || deleting;
   const isCron = scheduled && routine.cadence.kind === "cron";
   const isEventWait = scheduled && routine.cadence.kind === "once_wait";
   const isOnce = scheduled && routine.cadence.kind === "once";
-  const isListener = !scheduled;
+  const isListener = isListenerRoutine(routine);
   const watchPr = routine.watch_pr;
 
   const scheduleSummary = scheduled
     ? cadenceLabel(routine.cadence, t)
-    : t(routine.enabled ? rm.watchingApp : rm.notWatchingApp, {
-        app: connectedAppDisplayName(routine.listener?.app),
-      });
+    : isListener
+      ? t(routine.enabled ? rm.watchingApp : rm.notWatchingApp, {
+          app: connectedAppDisplayName(routine.listener?.app),
+        })
+      : t(m.nextRunNone);
 
   const wakeSummary = !scheduled
     ? null
@@ -186,12 +212,15 @@ export function RoutineListRow({
         ? t(rm.wakeModeAgent, { name: context.wakeTargetName })
         : t(rm.wakeModeAnyAgent);
 
+  const rawInstruction =
+    typeof routine.instruction === "string" ? routine.instruction : "";
   const instructionFirstLine =
-    routine.instruction.trim().split("\n")[0]?.trim() ?? "";
+    rawInstruction.trim().split("\n")[0]?.trim() ?? "";
+  const displayName = routineDisplayName(routine, t(m.untitledAutomation));
   const showInstructionPreview =
     scheduled &&
     instructionFirstLine.length > 0 &&
-    instructionFirstLine.toLowerCase() !== routine.name.trim().toLowerCase();
+    instructionFirstLine.toLowerCase() !== displayName.toLowerCase();
 
   const nextRunIso = routine.enabled
     ? (routine.next_run_at ??
@@ -207,11 +236,12 @@ export function RoutineListRow({
   const lastFireAtFormatted = routine.last_fire_at
     ? formatTabularDateTime(routine.last_fire_at, locale)
     : null;
-  const lastFireLabel = routine.last_fire_status
-    ? formatFireStatus(routine.last_fire_status, t)
-    : null;
+  const lastFireLabel =
+    typeof routine.last_fire_status === "string" && routine.last_fire_status
+      ? routineFireStatusLabel(routine.last_fire_status, t)
+      : null;
 
-  const roomChatHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(routine.room_id)}/chat`;
+  const roomChatHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(routine.room_id ?? "")}/chat`;
 
   const statusDotClass = archived
     ? "bg-(--app-status-warning-text)"
@@ -251,7 +281,7 @@ export function RoutineListRow({
       data-routine-id={routine.id}
       data-testid={`global-routine-row-${routine.id}`}
     >
-      <div className="flex flex-col gap-2.5 px-4 py-3 lg:flex-row lg:items-center lg:gap-4">
+      <div className="flex min-w-0 flex-col gap-2.5 px-4 py-3 lg:flex-row lg:items-center lg:gap-4">
         {/* Left: Status indicator + title + badges + schedule/instruction */}
         <div className="flex min-w-0 flex-1 items-start gap-3">
           <span
@@ -262,7 +292,7 @@ export function RoutineListRow({
             )}
           />
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <button
                 aria-controls={detailsId}
                 aria-expanded={expanded}
@@ -275,7 +305,7 @@ export function RoutineListRow({
                 onClick={() => setExpanded((current) => !current)}
                 type="button"
               >
-                {routine.name}
+                {displayName}
               </button>
 
               {watchPr ? (
@@ -324,40 +354,46 @@ export function RoutineListRow({
               ) : null}
             </div>
 
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-5 text-muted-foreground">
-              <span className="truncate font-medium text-foreground/80">
+            <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs leading-5 text-muted-foreground">
+              <span className="min-w-0 max-w-full truncate font-medium text-foreground/80">
                 {scheduleSummary}
               </span>
               {wakeSummary ? (
-                <>
-                  <span aria-hidden="true" className="text-muted-foreground/60">
+                <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+                  <span
+                    aria-hidden="true"
+                    className="hidden shrink-0 text-muted-foreground/60 sm:inline"
+                  >
                     ·
                   </span>
-                  <span className="truncate">{wakeSummary}</span>
-                </>
+                  <span className="min-w-0 truncate">{wakeSummary}</span>
+                </span>
               ) : null}
               {watchPr ? (
-                <>
-                  <span aria-hidden="true" className="text-muted-foreground/60">
+                <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  <span
+                    aria-hidden="true"
+                    className="hidden shrink-0 text-muted-foreground/60 sm:inline"
+                  >
                     ·
                   </span>
-                  <span className="truncate font-mono text-[11px] tabular-nums">
+                  <span className="min-w-0 max-w-full truncate font-mono text-[11px] tabular-nums">
                     {t(m.prWatchAttempts, {
-                      pr: watchPr.pr_subject,
-                      attempt: watchPr.attempt,
-                      max: watchPr.max_attempts,
+                      pr: watchPr.pr_subject ?? "",
+                      attempt: watchPr.attempt ?? 0,
+                      max: watchPr.max_attempts ?? 0,
                     })}
                   </span>
                   {watchPr.paused_reason ? (
-                    <span className="text-[11px] text-muted-foreground">
+                    <span className="shrink-0 text-[11px] text-muted-foreground">
                       ({prPausedReasonLabel(watchPr.paused_reason, t)})
                     </span>
                   ) : watchPr.awaiting_push ? (
-                    <span className="text-[11px] text-(--app-status-warning-text)">
+                    <span className="shrink-0 text-[11px] text-(--app-status-warning-text)">
                       ({t(m.prWatchAwaitingPush)})
                     </span>
                   ) : null}
-                </>
+                </span>
               ) : null}
             </div>
 
@@ -368,14 +404,14 @@ export function RoutineListRow({
             ) : null}
 
             {showRoomBadge ? (
-              <div className="mt-1.5 flex items-center gap-2">
+              <div className="mt-1.5 flex min-w-0 items-center gap-2">
                 <Link
                   aria-label={t(m.openSourceRoom, { name: context.roomName })}
-                  className="inline-flex max-w-56 items-center gap-1.5 rounded-md border border-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:max-w-56"
                   to={roomChatHref}
                 >
                   <CompactRoomAvatar room={context.room} />
-                  <span className="truncate">{context.roomName}</span>
+                  <span className="min-w-0 truncate">{context.roomName}</span>
                   <Icon
                     className="shrink-0 text-muted-foreground"
                     icon={ArrowUpRight01Icon}
@@ -388,8 +424,8 @@ export function RoutineListRow({
         </div>
 
         {/* Middle: Tabular-nums timing strip (Next run & Last run) */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pl-5 text-xs tabular-nums lg:shrink-0 lg:flex-col lg:items-end lg:gap-0.5 lg:pl-0">
-          <div className="flex items-center gap-1.5 whitespace-nowrap text-foreground">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 pl-5 text-xs tabular-nums lg:shrink-0 lg:flex-col lg:items-end lg:gap-0.5 lg:pl-0">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-foreground">
             <span className="shrink-0 text-[11px] text-muted-foreground">
               {t(m.nextRunLabel)}
             </span>
@@ -398,7 +434,7 @@ export function RoutineListRow({
                 {t(m.nextRunListening)}
               </span>
             ) : nextRunFormatted && !archived ? (
-              <span className="inline-flex items-baseline gap-1.5 font-medium">
+              <span className="inline-flex flex-wrap items-baseline gap-1.5 font-medium">
                 <span>{nextRunFormatted}</span>
                 {nextRunRelative ? (
                   <span className="text-[11px] font-normal text-muted-foreground">
@@ -414,7 +450,7 @@ export function RoutineListRow({
           </div>
 
           {lastFireLabel || lastFireAtFormatted ? (
-            <div className="flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
               <span className="shrink-0">{t(m.lastRunLabel)}</span>
               {lastFireLabel ? (
                 <span
@@ -443,7 +479,7 @@ export function RoutineListRow({
         </div>
 
         {/* Right: Actions & Switch */}
-        <div className="flex shrink-0 items-center justify-end gap-1 pl-5 lg:pl-0">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 pl-5 lg:pl-0">
           {confirmingDelete && deletable ? (
             <div
               aria-label={t(rm.confirmRoutineDeletion)}
@@ -646,12 +682,13 @@ export function RoutineListRow({
                     </dd>
                   </>
                 ) : null}
-                {routine.cadence.wait_event_kinds?.length ? (
+                {Array.isArray(routine.cadence.wait_event_kinds) &&
+                routine.cadence.wait_event_kinds.length > 0 ? (
                   <>
                     <dt className="text-muted-foreground">
                       {t(rm.detailEventFilter)}
                     </dt>
-                    <dd className="flex flex-wrap gap-1">
+                    <dd className="flex min-w-0 flex-wrap gap-1">
                       {routine.cadence.wait_event_kinds.map((kind) => (
                         <RoutineMonoChip as="span" key={kind}>
                           {kind}
@@ -673,12 +710,14 @@ export function RoutineListRow({
               </>
             ) : null}
 
-            {scheduled ? (
+            {scheduled &&
+            typeof routine.cadence.timezone === "string" &&
+            routine.cadence.timezone.trim() ? (
               <>
                 <dt className="text-muted-foreground">
                   {t(rm.detailTimezone)}
                 </dt>
-                <dd className="font-mono text-[11px] text-foreground">
+                <dd className="min-w-0 font-mono text-[11px] text-foreground [overflow-wrap:anywhere]">
                   {routine.cadence.timezone}
                 </dd>
               </>
@@ -702,7 +741,7 @@ export function RoutineListRow({
                 <dt className="text-muted-foreground">
                   {t(rm.detailModelOverride)}
                 </dt>
-                <dd className="font-mono text-[11px] text-foreground">
+                <dd className="min-w-0 font-mono text-[11px] text-foreground [overflow-wrap:anywhere]">
                   {routine.model_override}
                 </dd>
               </>
@@ -725,24 +764,27 @@ export function RoutineListRow({
 
             <dt className="text-muted-foreground">{t(rm.instruction)}</dt>
             <dd className="min-w-0 whitespace-pre-wrap leading-5 text-foreground [overflow-wrap:anywhere]">
-              {isListener ? t(m.listenerDescription) : routine.instruction}
+              {isListener ? t(m.listenerDescription) : rawInstruction}
             </dd>
           </dl>
 
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5">
+          <div className="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5">
             {scheduled && !isEditableRoutine(routine) ? (
-              <p className="text-[11px] text-muted-foreground">
+              <p className="min-w-0 text-[11px] text-muted-foreground">
                 {t(rm.agentManagedHint)}
               </p>
             ) : (
               <span />
             )}
             <Link
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              title={t(m.openSourceRoom, { name: context.roomName })}
               to={roomChatHref}
             >
-              <span>{t(m.openSourceRoom, { name: context.roomName })}</span>
-              <Icon icon={ArrowUpRight01Icon} size={12} />
+              <span className="min-w-0 truncate">
+                {t(m.openSourceRoom, { name: context.roomName })}
+              </span>
+              <Icon className="shrink-0" icon={ArrowUpRight01Icon} size={12} />
             </Link>
           </div>
         </div>

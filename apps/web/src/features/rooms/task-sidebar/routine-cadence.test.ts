@@ -3,11 +3,20 @@ import { describe, expect, it } from "vitest";
 import {
   cadenceFromDraft,
   cadenceLabel,
-  draftFromRoutine,
   dayHeading,
+  describeCronExpression,
+  draftFromRoutine,
   emptyRoutineDraft,
   formatWhen,
+  isEditableRoutine,
+  isScheduled,
+  waitEventSourceLabel,
 } from "./routine-cadence";
+import type {
+  TeamHubRoutine,
+  TeamHubRoutineCadence,
+  TeamHubScheduledRoutine,
+} from "@/features/teamhub/teamhub-types";
 
 describe("once Routine cadence", () => {
   it("displays dates in English while using the local time", () => {
@@ -66,5 +75,71 @@ describe("minute-interval Routine cadence", () => {
     expect(() => draftFromRoutine(routine)).toThrow(
       "Minute-interval automations can only be edited by an Agent.",
     );
+  });
+});
+
+describe("null-safety and unknown enum fallbacks", () => {
+  it("treats Go JSON cadence: null as unscheduled rather than crashing", () => {
+    const nullCadenceRoutine = {
+      id: "rt-null-cadence",
+      room_id: "room-1",
+      created_by_actor_id: "actor-1",
+      name: "Null cadence",
+      instruction: "Do work",
+      cadence: null,
+      enabled: true,
+      revision: 1,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    } as unknown as TeamHubRoutine;
+
+    expect(isScheduled(nullCadenceRoutine)).toBe(false);
+    expect(
+      isScheduled({
+        ...nullCadenceRoutine,
+        cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+      }),
+    ).toBe(true);
+  });
+
+  it("falls back cleanly for unknown cadence.kind, null weekdays, and unknown wait_event_source", () => {
+    const unknownCadence = {
+      kind: "future_cadence_v99",
+      timezone: "UTC",
+    } as unknown as TeamHubRoutineCadence;
+
+    expect(cadenceLabel(unknownCadence)).toBe("Custom schedule");
+    expect(cadenceLabel(null)).toBe("Custom schedule");
+    expect(
+      cadenceLabel({
+        kind: "weekly",
+        timezone: "UTC",
+        hour: 9,
+        minute: 0,
+        weekdays: null as unknown as TeamHubRoutineCadence["weekdays"],
+      }),
+    ).toBe("Weekly · 9:00 AM");
+
+    expect(
+      isEditableRoutine({
+        cadence: unknownCadence,
+      } as unknown as TeamHubScheduledRoutine),
+    ).toBe(false);
+    expect(
+      isEditableRoutine({
+        cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+      } as unknown as TeamHubScheduledRoutine),
+    ).toBe(true);
+
+    expect(
+      waitEventSourceLabel(
+        "future_source_v99" as unknown as TeamHubRoutineCadence["wait_event_source"],
+      ),
+    ).toBe("External event");
+    expect(waitEventSourceLabel(undefined)).toBe("External event");
+    expect(waitEventSourceLabel("webhook")).toBe("Webhook");
+
+    expect(describeCronExpression(null)).toBeNull();
+    expect(formatWhen(null as unknown as string)).toBe("");
   });
 });

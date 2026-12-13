@@ -11,8 +11,12 @@ import {
   computeRoutineStats,
   filterRoutines,
   groupRoutinesByRoom,
+  isEventWaitRoutine,
+  isListenerRoutine,
   isRoutineDone,
   resolveRoutineRoomContext,
+  roomLabelFor,
+  routineDisplayName,
   selectableCreationRooms,
 } from "./routines-model";
 
@@ -321,5 +325,99 @@ describe("routines-model", () => {
     expect(ctx.roomName).toBe("Another Me");
     expect(ctx.wakeTargetName).toBe("Another Me");
     expect(ctx.isDirect).toBe(true);
+  });
+
+  it("handles Go JSON null fields across cadence, name, instruction, room.name, and agent.actor without throwing", () => {
+    const nullRoom = makeRoom({
+      id: "room-null-name",
+      name: null as unknown as string,
+      direct_peer: undefined,
+      member_preview: null as unknown as TeamHubRoomListItem["member_preview"],
+    });
+    const nullCadenceRoutine = makeRoutine({
+      id: "rt-null-cadence",
+      room_id: "room-null-name",
+      cadence: null as unknown as TeamHubRoutine["cadence"],
+      listener: undefined,
+      name: null as unknown as string,
+      instruction: null as unknown as string,
+      mention_actor_id: "actor-null",
+    });
+    const nullListenerRoutine = makeRoutine({
+      id: "rt-null-listener",
+      room_id: "room-null-name",
+      cadence: null as unknown as TeamHubRoutine["cadence"],
+      listener: { app: "gmail" },
+      name: null as unknown as string,
+      instruction: "Watch Gmail inbox",
+    });
+
+    const roomsById = new Map<string, TeamHubRoomListItem>([
+      [nullRoom.id, nullRoom],
+    ]);
+    const agentsByActorId = new Map<string, TeamHubTenantAgent>([
+      [
+        "actor-null",
+        {
+          actor: null as unknown as TeamHubTenantAgent["actor"],
+          agent_management_id: "mgmt-null",
+          status: "active",
+        } as unknown as TeamHubTenantAgent,
+      ],
+    ]);
+
+    expect(roomLabelFor(nullRoom, nullRoom.id)).toBe("room-null-name");
+    expect(selectableCreationRooms([nullRoom]).map((r) => r.id)).toEqual([
+      "room-null-name",
+    ]);
+    expect(isEventWaitRoutine(nullCadenceRoutine)).toBe(false);
+    expect(isListenerRoutine(nullCadenceRoutine)).toBe(false);
+    expect(isListenerRoutine(nullListenerRoutine)).toBe(true);
+    expect(isRoutineDone(nullCadenceRoutine, NOW_MS)).toBe(false);
+    expect(routineDisplayName(nullCadenceRoutine, "Untitled automation")).toBe(
+      "Untitled automation",
+    );
+    expect(routineDisplayName(nullListenerRoutine, "Untitled automation")).toBe(
+      "Watch Gmail inbox",
+    );
+
+    expect(
+      computeRoutineStats([nullCadenceRoutine, nullListenerRoutine], NOW_MS),
+    ).toEqual({
+      total: 2,
+      active: 2,
+      paused: 0,
+      eventWait: 0,
+      listeners: 1,
+      done: 0,
+    });
+
+    const ctx = resolveRoutineRoomContext(
+      nullCadenceRoutine,
+      roomsById,
+      agentsByActorId,
+    );
+    expect(ctx.roomName).toBe("room-null-name");
+    expect(ctx.wakeTargetName).toBeUndefined();
+
+    expect(
+      filterRoutines({
+        agentsByActorId,
+        nowMs: NOW_MS,
+        roomFilter: "all",
+        roomsById,
+        routines: [nullCadenceRoutine, nullListenerRoutine],
+        searchQuery: "gmail",
+        statusFilter: "all",
+      }).map((r) => r.id),
+    ).toEqual(["rt-null-listener"]);
+
+    const groups = groupRoutinesByRoom(
+      [nullCadenceRoutine, nullListenerRoutine],
+      roomsById,
+      NOW_MS,
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.roomName).toBe("room-null-name");
   });
 });

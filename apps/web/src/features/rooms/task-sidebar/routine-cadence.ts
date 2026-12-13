@@ -5,6 +5,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { type Translate, formatLocale, translate } from "@/i18n/language";
 
+import { routineFallbackMessages as fallbackMessages } from "@/features/routines/routine-fallback.messages";
 import { routinesMessages as m } from "./routines.messages";
 
 export const WEEKDAYS = [
@@ -47,14 +48,20 @@ export const emptyRoutineDraft = (): RoutineDraft => ({
 export function isScheduled(
   routine: TeamHubRoutine,
 ): routine is TeamHubScheduledRoutine {
-  return routine.cadence !== undefined;
+  return (
+    routine != null &&
+    routine.cadence != null &&
+    typeof routine.cadence === "object"
+  );
 }
 
 export function isEditableRoutine(routine: TeamHubScheduledRoutine): boolean {
+  const kind = routine?.cadence?.kind;
   return (
-    routine.cadence.kind !== "every_n_minutes" &&
-    routine.cadence.kind !== "cron" &&
-    routine.cadence.kind !== "once_wait"
+    kind === "daily" ||
+    kind === "weekly" ||
+    kind === "every_n_hours" ||
+    kind === "once"
   );
 }
 
@@ -62,14 +69,13 @@ export function isEditableRoutine(routine: TeamHubScheduledRoutine): boolean {
 export function isInspectableRoutine(
   routine: TeamHubScheduledRoutine,
 ): boolean {
-  return (
-    routine.cadence.kind === "cron" || routine.cadence.kind === "once_wait"
-  );
+  const kind = routine?.cadence?.kind;
+  return kind === "cron" || kind === "once_wait";
 }
 
 /** Localized display name for a `once_wait` event trigger source. */
 export function waitEventSourceLabel(
-  source: TeamHubRoutineCadence["wait_event_source"],
+  source: TeamHubRoutineCadence["wait_event_source"] | null | undefined,
   t: Translate = translate,
 ): string {
   switch (source) {
@@ -80,8 +86,9 @@ export function waitEventSourceLabel(
     case "quota_reset":
       return t(m.eventSourceQuotaReset);
     case "webhook":
-    default:
       return t(m.eventSourceWebhook);
+    default:
+      return t(fallbackMessages.eventSourceOther);
   }
 }
 
@@ -158,10 +165,10 @@ function parseCronWeekdays(
  * into a localized human-readable summary; returns `null` for complex expressions.
  */
 export function describeCronExpression(
-  expression: string | undefined,
+  expression: string | null | undefined,
   t: Translate = translate,
 ): string | null {
-  if (!expression) return null;
+  if (typeof expression !== "string" || !expression.trim()) return null;
   const parts = expression.trim().split(/\s+/u);
   if (parts.length !== 5) return null;
   const [minuteField, hourField, domField, monthField, dowField] = parts as [
@@ -228,26 +235,34 @@ export function describeCronExpression(
 export function draftFromRoutine(
   routine: TeamHubScheduledRoutine,
 ): RoutineDraft {
-  if (
-    routine.cadence.kind === "every_n_minutes" ||
-    routine.cadence.kind === "cron" ||
-    routine.cadence.kind === "once_wait"
-  ) {
+  if (!isEditableRoutine(routine)) {
     throw new Error(translate(m.minuteIntervalAgentOnly));
   }
+  const kind = routine.cadence.kind as EditableCadenceKind;
   const hour = String(routine.cadence.hour ?? 9).padStart(2, "0");
   const minute = String(routine.cadence.minute ?? 0).padStart(2, "0");
+  const weekdays =
+    Array.isArray(routine.cadence.weekdays) &&
+    routine.cadence.weekdays.length > 0
+      ? routine.cadence.weekdays
+      : (["monday"] as (typeof WEEKDAYS)[number][]);
   return {
-    instruction: routine.instruction,
-    kind: routine.cadence.kind,
+    instruction:
+      typeof routine.instruction === "string" ? routine.instruction : "",
+    kind,
     time: `${hour}:${minute}`,
-    weekdays: routine.cadence.weekdays ?? ["monday"],
+    weekdays,
     timezone:
-      routine.cadence.kind === "every_n_hours"
+      kind === "every_n_hours"
         ? Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
-        : routine.cadence.timezone,
+        : routine.cadence.timezone ||
+          Intl.DateTimeFormat().resolvedOptions().timeZone ||
+          "UTC",
     intervalHours: routine.cadence.interval_hours ?? 1,
-    runAt: routine.cadence.run_at ? localDateTime(routine.cadence.run_at) : "",
+    runAt:
+      typeof routine.cadence.run_at === "string" && routine.cadence.run_at
+        ? localDateTime(routine.cadence.run_at)
+        : "",
   };
 }
 
@@ -295,9 +310,12 @@ export function cadenceFromDraft(draft: RoutineDraft): TeamHubRoutineCadence {
  * "Mon–Fri · 9:00 AM". Times and weekday names come from Intl.
  */
 export function cadenceLabel(
-  cadence: TeamHubRoutineCadence,
+  cadence: TeamHubRoutineCadence | null | undefined,
   t: Translate = translate,
 ) {
+  if (!cadence || typeof cadence !== "object") {
+    return t(fallbackMessages.customSchedule);
+  }
   if (cadence.kind === "every_n_minutes") {
     return t(m.everyMinutes, { count: cadence.interval_minutes ?? 10 });
   }
@@ -305,7 +323,7 @@ export function cadenceLabel(
     return t(m.everyHours, { count: cadence.interval_hours ?? 1 });
   }
   if (cadence.kind === "once") {
-    return cadence.run_at
+    return typeof cadence.run_at === "string" && cadence.run_at
       ? t(m.onceAt, { when: formatWhen(cadence.run_at) })
       : t(m.once);
   }
@@ -316,8 +334,11 @@ export function cadenceLabel(
   }
   if (cadence.kind === "once_wait") {
     const source = waitEventSourceLabel(cadence.wait_event_source, t);
-    const key = cadence.wait_event_key?.trim() ?? "";
-    if (cadence.run_at) {
+    const key =
+      typeof cadence.wait_event_key === "string"
+        ? cadence.wait_event_key.trim()
+        : "";
+    if (typeof cadence.run_at === "string" && cadence.run_at) {
       return key
         ? t(m.onceWaitBy, { source, key, when: formatWhen(cadence.run_at) })
         : t(m.onceWaitSourceBy, { source, when: formatWhen(cadence.run_at) });
@@ -326,22 +347,28 @@ export function cadenceLabel(
       ? t(m.onceWait, { source, key })
       : t(m.onceWaitSource, { source });
   }
-  const time = formatClock(cadence.hour ?? 0, cadence.minute ?? 0);
-  if (cadence.kind === "daily") return t(m.dailyAt, { time });
-  const days = cadence.weekdays ?? [];
-  const ordered = WEEKDAYS.filter((day) => days.includes(day));
-  if (ordered.length === 7) return t(m.everyDayAt, { time });
-  if (ordered.join(",") === WEEKDAYS.slice(0, 5).join(",")) {
-    return t(m.mondayToFridayAt, { time });
+  if (cadence.kind === "daily") {
+    const time = formatClock(cadence.hour ?? 0, cadence.minute ?? 0);
+    return t(m.dailyAt, { time });
   }
-  if (ordered.length === 0) return t(m.weeklyAt, { time });
-  const width = ordered.length === 1 ? "long" : "short";
-  return t(m.weekdaysAt, {
-    days: ordered
-      .map((day) => weekdayName(day, width))
-      .join(t(m.weekdaySeparator)),
-    time,
-  });
+  if (cadence.kind === "weekly") {
+    const time = formatClock(cadence.hour ?? 0, cadence.minute ?? 0);
+    const days = Array.isArray(cadence.weekdays) ? cadence.weekdays : [];
+    const ordered = WEEKDAYS.filter((day) => days.includes(day));
+    if (ordered.length === 7) return t(m.everyDayAt, { time });
+    if (ordered.join(",") === WEEKDAYS.slice(0, 5).join(",")) {
+      return t(m.mondayToFridayAt, { time });
+    }
+    if (ordered.length === 0) return t(m.weeklyAt, { time });
+    const width = ordered.length === 1 ? "long" : "short";
+    return t(m.weekdaysAt, {
+      days: ordered
+        .map((day) => weekdayName(day, width))
+        .join(t(m.weekdaySeparator)),
+      time,
+    });
+  }
+  return t(fallbackMessages.customSchedule);
 }
 
 /** The name of a weekday in the language on screen, such as "Monday" or "Mon". */
@@ -357,6 +384,7 @@ export function weekdayName(
 }
 
 export function formatTimeOfDay(value: string) {
+  if (typeof value !== "string" || !value) return "";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : clockFormat().format(date);
 }
@@ -382,6 +410,7 @@ export function dayHeading(
 }
 
 export function formatWhen(value: string) {
+  if (typeof value !== "string" || !value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return new Intl.DateTimeFormat(formatLocale(), {

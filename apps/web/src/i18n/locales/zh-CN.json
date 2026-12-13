@@ -11075,6 +11075,10 @@
     "teamHubUnavailableTitle": "暂时无法连接到 LingerX",
     "viewLoadFailedTitle": "无法加载此页面"
   },
+  "routineFallbacks": {
+    "customSchedule": "自定义计划",
+    "eventSourceOther": "外部事件"
+  },
   "routines": {
     "agentManagedHint": "由 Agent 管理。你可以在这里暂停、启用或删除。",
     "appListeners": "应用监听",
@@ -11252,6 +11256,7 @@
     "filterPaused": "已暂停",
     "filterStatusLabel": "按状态筛选",
     "filterTargetLabel": "按 Agent 或 Room 筛选",
+    "fireStatusUnknown": "未知状态",
     "groupAddRoutine": "添加自动化",
     "groupArchivedBadge": "已归档",
     "groupArchivedReadOnly": "已归档 · 只读",
@@ -11279,6 +11284,7 @@
     "prWatchPausedDeadline": "已到截止时间",
     "prWatchPausedMerged": "已合并",
     "prWatchPausedNeedsOwner": "需要你处理",
+    "prWatchPausedOther": "已暂停",
     "prWatchPausedReadyToMerge": "可合并",
     "prWatchPausedStopped": "已停止",
     "refreshRoutines": "刷新自动化",
@@ -11306,6 +11312,7 @@
     "subtitle": "统一管理所有 Agent 与 Room 下的定时计划、事件等待与应用监听。",
     "title": "自动化",
     "unknownRoom": "Room",
+    "untitledAutomation": "未命名自动化",
     "viewGrouped": "按 Agent / Room 分组",
     "viewModeLabel": "视图模式",
     "viewUpcoming": "按即将执行排序"
