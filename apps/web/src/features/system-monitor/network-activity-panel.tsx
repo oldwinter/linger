@@ -6,6 +6,7 @@ import { useLocation } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useAirgap } from "@/features/airgap/airgap-context";
+import { AirgapOrgLockBadge } from "@/features/airgap/airgap-org-lock-badge";
 import { airgapMessages } from "@/features/airgap/airgap.messages";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -193,25 +194,35 @@ export default function NetworkActivityPanel({
                 />
               </span>
               <div className="min-w-0">
-                <p className="text-sm font-semibold text-foreground">
-                  {t(airgapMessages.networkStripTitle)}
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-semibold text-foreground">
+                    {t(airgapMessages.networkStripTitle)}
+                  </p>
+                  {airgap.orgPolicyLocked ? <AirgapOrgLockBadge /> : null}
+                </div>
                 <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
-                  {airgap.enabled
-                    ? t(airgapMessages.networkStripOnSummary, {
-                        count: airgap.blockedCount,
-                      })
-                    : t(airgapMessages.networkStripOffSummary)}
+                  {airgap.orgPolicyLocked
+                    ? t(airgapMessages.orgPolicyLockedNotice)
+                    : airgap.enabled
+                      ? t(airgapMessages.networkStripOnSummary, {
+                          count: airgap.blockedCount,
+                        })
+                      : t(airgapMessages.networkStripOffSummary)}
                 </p>
               </div>
             </div>
             <Button
               data-testid="network-airgap-toggle"
-              disabled={airgap.busy}
+              disabled={
+                airgap.busy || (airgap.orgPolicyLocked && airgap.enabled)
+              }
               onClick={() => void airgap.toggle("network-panel")}
               size="compact"
               tone={airgap.enabled ? "secondary" : "primary"}
             >
+              {airgap.orgPolicyLocked && airgap.enabled ? (
+                <Icon icon={LockIcon} size={12} />
+              ) : null}
               {airgap.busy
                 ? t(airgapMessages.toggleBusy)
                 : airgap.enabled

@@ -455,23 +455,26 @@ export function buildComplianceHtmlCertificate(input: {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LingerX Enterprise Compliance Certificate</title>
 <style>
+* { box-sizing: border-box; }
 body { margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #111827; background: #ffffff; font-size: 13px; line-height: 1.5; }
 .certificate { max-width: 1040px; margin: 0 auto; border: 2px solid #111827; padding: 28px 32px; }
-.header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid #111827; padding-bottom: 16px; margin-bottom: 18px; }
-.seal { border: 3px double currentColor; border-radius: 6px; padding: 10px 14px; text-align: center; min-width: 240px; font-family: ui-monospace, monospace; font-weight: 700; }
+.header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid #111827; padding-bottom: 16px; margin-bottom: 18px; }
+.seal { border: 3px double currentColor; border-radius: 6px; padding: 10px 14px; text-align: center; min-width: 240px; max-width: 100%; font-family: ui-monospace, monospace; font-weight: 700; }
 .seal-ok { background: #ecfdf5; color: #065f46; border-color: #10b981; }
 .seal-warn { background: #fffbeb; color: #92400e; border-color: #f59e0b; }
 .seal-bad { background: #fef2f2; color: #991b1b; border-color: #ef4444; }
 .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 16px 0; }
-.kpi { border: 1px solid #d1d5db; padding: 10px 12px; }
+.kpi { border: 1px solid #d1d5db; padding: 10px 12px; min-width: 0; }
 .kpi-label { font-size: 11px; color: #4b5563; text-transform: uppercase; }
-.kpi-val { font-size: 16px; font-weight: 700; font-family: ui-monospace, monospace; }
-table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12px; }
+.kpi-val { font-size: 16px; font-weight: 700; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+.table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th, td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; }
 th { background: #f9fafb; }
 .footer { margin-top: 20px; padding-top: 12px; border-top: 1px solid #d1d5db; font-size: 12px; color: #4b5563; }
-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-@media print { body { padding: 0; } .certificate { border-width: 1px; } }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; word-break: break-all; }
+@media (max-width: 720px) { body { padding: 12px; } .certificate { padding: 16px; } .seal { min-width: 0; width: 100%; } .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media print { body { padding: 0; } .certificate { border-width: 1px; } .table-wrap { overflow: visible; } }
 </style>
 </head>
 <body>
@@ -495,10 +498,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   </div>
   <p><strong>Report SHA-256:</strong> <code>${escapeHtml(report.report_sha256)}</code><br>
   <strong>Head Event Hash:</strong> <code>${escapeHtml(report.head_event_hash)}</code></p>
+  <div class="table-wrap">
   <table>
     <thead><tr><th>Seq</th><th>Timestamp (UTC)</th><th>Category</th><th>Action</th><th>Outcome</th><th>Actor</th><th>Event Hash</th></tr></thead>
     <tbody>${rowsHtml}</tbody>
   </table>
+  </div>
   <div class="footer">
     <strong>Offline cryptographic verification:</strong> <code>${escapeHtml(verifyCmd)}</code>
   </div>

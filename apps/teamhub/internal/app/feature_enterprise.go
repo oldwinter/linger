@@ -299,7 +299,7 @@ func isAuditorPermittedPath(path, method string) bool {
 	switch path {
 	case "/v0/me", "/v0/session", "/v0/session/renew", "/v0/auth/logout":
 		return true
-	case "/v0/local/network-activity":
+	case "/v0/local/network-activity", "/v0/local/airgap":
 		return method == http.MethodGet
 	}
 	if strings.HasPrefix(path, "/v0/enterprise/") {

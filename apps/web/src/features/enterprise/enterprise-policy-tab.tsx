@@ -339,7 +339,7 @@ export function EnterprisePolicyTab({
 
   return (
     <div className="flex flex-col gap-5" data-enterprise-tab-panel="policy">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 shadow-xs">
+      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card px-4 py-3 shadow-xs sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <Icon icon={LockIcon} size={16} />

@@ -39,6 +39,7 @@ const DEFAULT_AIRGAP_CONTEXT: AirgapRuntimeState = {
   available: false,
   enabled: false,
   busy: false,
+  orgPolicyLocked: false,
   blockedCount: 0,
   enforcement: defaultEnforcement(false),
   hasUnreachableProcess: false,
@@ -61,6 +62,7 @@ export function AirgapProvider({
     available: initialState?.available ?? false,
     enabled: initialState?.enabled ?? false,
     busy: initialState?.busy ?? false,
+    orgPolicyLocked: initialState?.orgPolicyLocked ?? false,
     updatedAt: initialState?.updatedAt,
     source: initialState?.source,
     blockedCount: initialState?.blockedCount ?? 0,
@@ -77,6 +79,9 @@ export function AirgapProvider({
 
   const toggle = useCallback(
     async (triggerSource = "web") => {
+      if (syncState.orgPolicyLocked && syncState.enabled) {
+        return;
+      }
       await syncState.setEnabled(!syncState.enabled, triggerSource);
     },
     [syncState],
@@ -97,6 +102,7 @@ export function AirgapProvider({
     const e = syncState.enforcement;
     return {
       ...syncState,
+      orgPolicyLocked: Boolean(syncState.orgPolicyLocked),
       hasUnreachableProcess:
         e.desktop === "unreachable" ||
         e.daemon === "unreachable" ||

@@ -1,7 +1,9 @@
 import { useCallback, useEffect } from "react";
 
+import { parseEnterpriseCustomRules } from "@/features/enterprise/enterprise-discovery";
 import { isLocalClient } from "@/features/teamhub/network-observation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 import type {
@@ -42,6 +44,17 @@ function getDesktopAirgapBridge(): DesktopAirgapBridge | undefined {
   ).lingerDesktop?.airgap;
 }
 
+function readTenantIdFromLocation(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  const match = /^\/t\/([^/]+)/u.exec(window.location.pathname);
+  if (!match?.[1]) return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
 export default function AirgapSyncController({
   onPatch,
 }: {
@@ -68,7 +81,34 @@ export default function AirgapSyncController({
     [onPatch],
   );
 
+  const refreshEnterpriseAirgapLock = useCallback(async () => {
+    if (!runtime) return;
+    const tenantId = readTenantIdFromLocation();
+    if (!tenantId) return;
+    try {
+      const policy = await teamHubData(
+        runtime.client.api.GET(
+          "/v0/tenants/{tenantId}/enterprise/security-policy",
+          {
+            params: { path: { tenantId } },
+          },
+        ),
+      );
+      const parsed = parseEnterpriseCustomRules(policy);
+      const lockedFields = policy.locked_fields ?? [];
+      const orgPolicyLocked =
+        policy.airgap_zero_egress ||
+        parsed.network_mode === "strict_airgap" ||
+        lockedFields.includes("airgap_zero_egress") ||
+        lockedFields.includes("network_mode");
+      onPatch({ orgPolicyLocked });
+    } catch {
+      onPatch({ orgPolicyLocked: false });
+    }
+  }, [onPatch, runtime]);
+
   const refresh = useCallback(async () => {
+    void refreshEnterpriseAirgapLock();
     if (desktopBridge) {
       try {
         applyDesktopPayload(await desktopBridge.getState());
@@ -107,6 +147,7 @@ export default function AirgapSyncController({
     desktopBridge,
     localHttpAvailable,
     onPatch,
+    refreshEnterpriseAirgapLock,
     runtime,
   ]);
 
@@ -153,6 +194,14 @@ export default function AirgapSyncController({
               nodeServices: data.enforcement.node_services,
             },
           });
+        }
+      } catch (error) {
+        if (
+          !nextEnabled &&
+          error instanceof TeamHubError &&
+          error.code === "POLICY_LOCKED"
+        ) {
+          onPatch({ orgPolicyLocked: true, enabled: true });
         }
       } finally {
         onPatch({ busy: false });
