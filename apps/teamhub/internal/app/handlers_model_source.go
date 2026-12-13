@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
@@ -211,6 +212,13 @@ func (a *App) switchLocalComputerModelSource(c *gin.Context) {
 	if err := decodeJSON(c, &request); err != nil || !validModelSourceSwitch(request) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Model source switch is invalid")
 		return
+	}
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		sourceKind, endpointURL := classifyModelSourceSwitch(request)
+		if err := a.enterprise.EnforceModelSourcePolicy(c.Request.Context(), c.Param("tenantId"), sourceKind, endpointURL, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise model source policy", err)
+			return
+		}
 	}
 	computer, viewerID, ok := a.ownedOnlineModelSourceComputer(c)
 	if !ok {
@@ -460,6 +468,12 @@ func (a *App) testLocalComputerModelSource(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "BYOK configuration is invalid")
 		return
 	}
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		if err := a.enterprise.EnforceModelSourcePolicy(c.Request.Context(), c.Param("tenantId"), policy.ModelSourceKindCloud, request.Byok.BaseUrl, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise BYOK test policy", err)
+			return
+		}
+	}
 	computer, _, ok := a.ownedOnlineModelSourceComputer(c)
 	if !ok {
 		return
@@ -496,6 +510,12 @@ func (a *App) listLocalComputerByokModels(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "BYOK endpoint is invalid")
 		return
 	}
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		if err := a.enterprise.EnforceModelSourcePolicy(c.Request.Context(), c.Param("tenantId"), policy.ModelSourceKindCloud, endpoint.BaseUrl, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise BYOK model list policy", err)
+			return
+		}
+	}
 	computer, _, ok := a.ownedOnlineModelSourceComputer(c)
 	if !ok {
 		return
@@ -520,6 +540,21 @@ func (a *App) listLocalComputerByokModels(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, public)
+}
+
+func classifyModelSourceSwitch(req httpapi.ModelSourceSwitchRequest) (policy.ModelSourceKind, string) {
+	switch req.Mode {
+	case httpapi.ModelSourceModeLocal:
+		return policy.ModelSourceKindLocal, ""
+	case httpapi.ModelSourceModeByok:
+		var baseURL string
+		if req.Byok != nil {
+			baseURL = req.Byok.BaseUrl
+		}
+		return policy.ModelSourceKindCloud, baseURL
+	default:
+		return policy.ModelSourceKindCloud, ""
+	}
 }
 
 func (a *App) modelSourceComputer(c *gin.Context) (agentruntimestate.LocalComputer, string, bool) {

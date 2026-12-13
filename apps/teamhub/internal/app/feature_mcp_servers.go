@@ -42,6 +42,12 @@ func (a *App) createAgentMcpServer(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "MCP server request is invalid")
 		return
 	}
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		if err := a.enterprise.EnforceMCPPolicy(c.Request.Context(), c.Param("tenantId"), request.Name, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise MCP policy", err)
+			return
+		}
+	}
 	created, err := a.mcpServers.CreateAgentServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), request)
 	if a.writeMCPServerError(c, "create Agent MCP server", err) {
 		return
@@ -55,6 +61,16 @@ func (a *App) updateAgentMcpServer(c *gin.Context) {
 	if decodeJSON(c, &request) != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "MCP server update request is invalid")
 		return
+	}
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		serverID := c.Param("mcpServerId")
+		if request.Name != nil && *request.Name != "" {
+			serverID = *request.Name
+		}
+		if err := a.enterprise.EnforceMCPPolicy(c.Request.Context(), c.Param("tenantId"), serverID, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise MCP policy", err)
+			return
+		}
 	}
 	updated, err := a.mcpServers.UpdateAgentServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), c.Param("mcpServerId"), request)
 	if a.writeMCPServerError(c, "update Agent MCP server", err) {
@@ -96,10 +112,19 @@ func (a *App) listTenantSharedMcpServers(c *gin.Context) {
 }
 
 func (a *App) createTenantSharedMcpServer(c *gin.Context) {
+	if !a.requireEnterpriseOrgAdmin(c, "shared_mcp_write_denied", "only organization administrators can manage shared MCP servers") {
+		return
+	}
 	var request httpapi.AgentMcpServerCreateRequest
 	if decodeJSON(c, &request) != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Shared MCP server request is invalid")
 		return
+	}
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		if err := a.enterprise.EnforceMCPPolicy(c.Request.Context(), c.Param("tenantId"), request.Name, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise shared MCP policy", err)
+			return
+		}
 	}
 	created, err := a.mcpServers.CreateTenantSharedServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), request)
 	if a.writeMCPServerError(c, "create Tenant shared MCP server", err) {
@@ -110,6 +135,9 @@ func (a *App) createTenantSharedMcpServer(c *gin.Context) {
 }
 
 func (a *App) deleteTenantSharedMcpServer(c *gin.Context) {
+	if !a.requireEnterpriseOrgAdmin(c, "shared_mcp_delete_denied", "only organization administrators can manage shared MCP servers") {
+		return
+	}
 	err := a.mcpServers.DeleteTenantSharedServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("mcpServerId"))
 	if a.writeMCPServerError(c, "delete Tenant shared MCP server", err) {
 		return
