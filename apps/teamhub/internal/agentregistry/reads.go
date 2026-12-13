@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
@@ -45,6 +46,14 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 	if err != nil {
 		return teamhubinternal.AgentIdentity{}, internal("resolve AnotherMe represented Human identity", err)
 	}
+	crewOwnerActorID := sponsor.ID
+	if registration.AgentType == "anotherme" && registration.RepresentedHumanActorID.Valid && registration.RepresentedHumanActorID.String != "" {
+		crewOwnerActorID = registration.RepresentedHumanActorID.String
+	}
+	crewContext, err := crew.BuildAgentCrewContext(ctx, s.queries, registration.TenantID, crewOwnerActorID, actor.ID, registration.AgentType)
+	if err != nil {
+		return teamhubinternal.AgentIdentity{}, internal("resolve Agent crew context", err)
+	}
 	return teamhubinternal.AgentIdentity{
 		AgentId:   registration.AgentManagementID.String,
 		AgentType: teamhubinternal.AgentType(registration.AgentType),
@@ -56,6 +65,7 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 			Id: sponsor.ID, DisplayName: sponsor.DisplayName,
 		},
 		RepresentedHuman: representedHuman,
+		CrewContext:      crewContext,
 	}, nil
 }
 

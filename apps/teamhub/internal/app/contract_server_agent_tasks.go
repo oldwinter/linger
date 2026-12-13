@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -44,6 +45,9 @@ func (a *App) createAgentTask(c *gin.Context) {
 	}
 	if request.WikiContext != nil {
 		input.WikiContext = *request.WikiContext
+	}
+	if request.CrewScenarioId != nil {
+		input.CrewScenarioID = *request.CrewScenarioId
 	}
 	result, err := a.taskDelegation.Create(c.Request.Context(), token, input)
 	if a.writeAgentTaskError(c, err) {
@@ -320,6 +324,10 @@ func (a *App) writeAgentTaskError(c *gin.Context, err error) bool {
 	case errors.Is(err, agentauth.ErrForbidden), errors.Is(err, taskdelegation.ErrForbidden):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden,
 			agentForbiddenMessage(err, "Only a Room's Meta can create and manage Tasks, from its Room Context"))
+	case errors.Is(err, crew.ErrScenarioNotFound):
+		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Crew scenario was not found")
+	case errors.Is(err, crew.ErrHelperArchived), errors.Is(err, crew.ErrHelperUnavailable):
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, err.Error())
 	case errors.Is(err, taskdelegation.ErrNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "No Task with this ID was delegated from this Room; run task check to list this Room's Tasks")
 	case errors.Is(err, taskdelegation.ErrConflict):

@@ -135,6 +135,7 @@ Options:
   --file <value>  Read UTF-8 body from a file or - for stdin.
   --mode <value>  Dispatch mode: "direct" (default, wakes the specialist in its Direct Room) or "task" (delegates a background Task under its identity).
   --name <value>  Optional Task title when --mode task is used (auto-derived from content when omitted).
+  --crew-scenario <value>  Optional active crew scenario ID for scenario role guidance.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -145,7 +146,7 @@ In direct mode, TeamHub resolves or creates the specialist's Direct Room with yo
 In task mode, TeamHub delegates a background Task executing under the specialist Agent's identity while routing completion callbacks back to you.
 ",
     "schema": "exit 0
-{"command":["agent","dispatch"],"description":"Wake an active General Agent owned by your Sponsor directly in its Direct Room or delegate a background Task to it.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["agent_id","content"],"properties":{"agent_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Active General Agent Actor ID owned by your Sponsor."},"content":{"type":"string","description":"Task brief or direct instruction for the target specialist Agent.","minLength":1,"maxLength":20000},"mode":{"description":"direct (default) posts a Coordinator-attributed wakeup message in the specialist Agent's Direct Room; task delegates a background Task under the specialist Agent's identity.","type":"string","enum":["direct","task"]},"name":{"type":"string","description":"Optional Task title when mode is task (auto-derived from content when omitted).","minLength":1,"maxLength":120}},"additionalProperties":false,"description":"Dispatch a Sponsor-owned specialist General Agent in its Direct Room or as a delegated background Task."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["accepted","mode","agent_id"],"properties":{"accepted":{"type":"boolean","const":true,"description":"Whether TeamHub accepted the dispatch."},"mode":{"type":"string","enum":["direct","task"],"description":"Dispatch mode that was executed."},"agent_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Dispatched specialist Agent Actor ID."},"room_id":{"description":"Target specialist Direct Room ID when mode is direct.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"Posted dispatch message ID when mode is direct.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"task_id":{"description":"Created delegated Task ID when mode is task.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"status":{"description":"Delegated Task status when mode is task.","type":"string","const":"running"},"duplicate_request":{"description":"True only when TeamHub recovered a prior committed call.","type":"boolean"}},"additionalProperties":false,"description":"Outcome of dispatching a specialist Agent."},"cli":{"usage":["teamhub agent dispatch [flags]"],"arguments":[],"options":{"--agent-id":{"description":"Exact Agent Actor ID from teamhub agent list."},"--content":{"description":"Inline Markdown body; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--file":{"description":"Read UTF-8 body from a file or - for stdin."},"--mode":{"description":"Dispatch mode: \\"direct\\" (default, wakes the specialist in its Direct Room) or \\"task\\" (delegates a background Task under its identity)."},"--name":{"description":"Optional Task title when --mode task is used (auto-derived from content when omitted)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires your Sponsor to be an active member of your current Room, and --agent-id must be an active General Agent owned by the same Sponsor.","In direct mode, TeamHub resolves or creates the specialist's Direct Room with your Sponsor and posts a Coordinator-attributed message mentioning the specialist without spoofing your Sponsor.","In task mode, TeamHub delegates a background Task executing under the specialist Agent's identity while routing completion callbacks back to you."]}}
+{"command":["agent","dispatch"],"description":"Wake an active General Agent owned by your Sponsor directly in its Direct Room or delegate a background Task to it.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["agent_id","content"],"properties":{"agent_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Active General Agent Actor ID owned by your Sponsor."},"content":{"type":"string","description":"Task brief or direct instruction for the target specialist Agent.","minLength":1,"maxLength":20000},"mode":{"description":"direct (default) posts a Coordinator-attributed wakeup message in the specialist Agent's Direct Room; task delegates a background Task under the specialist Agent's identity.","type":"string","enum":["direct","task"]},"name":{"type":"string","description":"Optional Task title when mode is task (auto-derived from content when omitted).","minLength":1,"maxLength":120},"crew_scenario_id":{"description":"Optional active crew scenario ID to attach confirmed scenario role guidance and record a task observation.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false,"description":"Dispatch a Sponsor-owned specialist General Agent in its Direct Room or as a delegated background Task."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["accepted","mode","agent_id"],"properties":{"accepted":{"type":"boolean","const":true,"description":"Whether TeamHub accepted the dispatch."},"mode":{"type":"string","enum":["direct","task"],"description":"Dispatch mode that was executed."},"agent_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Dispatched specialist Agent Actor ID."},"room_id":{"description":"Target specialist Direct Room ID when mode is direct.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"description":"Posted dispatch message ID when mode is direct.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"task_id":{"description":"Created delegated Task ID when mode is task.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"status":{"description":"Delegated Task status when mode is task.","type":"string","const":"running"},"duplicate_request":{"description":"True only when TeamHub recovered a prior committed call.","type":"boolean"}},"additionalProperties":false,"description":"Outcome of dispatching a specialist Agent."},"cli":{"usage":["teamhub agent dispatch [flags]"],"arguments":[],"options":{"--agent-id":{"description":"Exact Agent Actor ID from teamhub agent list."},"--content":{"description":"Inline Markdown body; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded."},"--file":{"description":"Read UTF-8 body from a file or - for stdin."},"--mode":{"description":"Dispatch mode: \\"direct\\" (default, wakes the specialist in its Direct Room) or \\"task\\" (delegates a background Task under its identity)."},"--name":{"description":"Optional Task title when --mode task is used (auto-derived from content when omitted)."},"--crew-scenario":{"description":"Optional active crew scenario ID for scenario role guidance."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires your Sponsor to be an active member of your current Room, and --agent-id must be an active General Agent owned by the same Sponsor.","In direct mode, TeamHub resolves or creates the specialist's Direct Room with your Sponsor and posts a Coordinator-attributed message mentioning the specialist without spoofing your Sponsor.","In task mode, TeamHub delegates a background Task executing under the specialist Agent's identity while routing completion callbacks back to you."]}}
 ",
   },
   "agent get": {
@@ -1160,6 +1161,78 @@ When a permission is missing, run teamhub computer permissions request. Never op
 ",
     "schema": "exit 0
 {"command":["computer","permissions","status"],"description":"Read the macOS privacy permissions (Screen Recording, Accessibility) of this Agent's Computer for Linger and for computer use.","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["computer_id","permissions"],"properties":{"computer_id":{"type":"string"},"permissions":{"type":"object","required":["platform","host","subjects"],"properties":{"platform":{"enum":["darwin","windows","linux"]},"host":{"enum":["desktop","standalone"]},"subjects":{"type":"array","items":{"type":"object","required":["subject","permissions"],"properties":{"subject":{"enum":["linger","computer_use"]},"permissions":{"type":"array","items":{"type":"object","required":["id","state","prompt","relaunch_required"],"properties":{"id":{"enum":["screen_recording","accessibility"]},"state":{"enum":["granted","denied","not_determined","unknown"]},"prompt":{"enum":["available","settings_only"]},"relaunch_required":{"type":"boolean"}}}}}}}}}}},"cli":{"usage":["teamhub computer permissions status"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Linger owns shell permissions. For computer use, the Computer reports Linger or CuaDriver as its permission owner.","When a permission is missing, run teamhub computer permissions request. Never operate System Settings or privacy prompts yourself."]}}
+",
+  },
+  "crew diagnose": {
+    "help": "exit 0
+teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant>] [--focus <text>] [--window-days <7-90>]
+Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).
+
+Options:
+  --template <value>  Template lens: auto, by_purpose, expert_panel, or life_assistant.
+  --focus <value>  Optional brief user goal or scenario focus (at most 400 characters).
+  --window-days <value>  Structured usage evidence window in days (7-90).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["crew","diagnose"],"description":"Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).","read_only":false,"input_schema":{"type":"object","properties":{"template_lens":{"type":"string","enum":["auto","by_purpose","expert_panel","life_assistant"]},"focus_prompt":{"type":"string","minLength":1,"maxLength":400},"window_days":{"type":"integer","minimum":7,"maximum":90}},"additionalProperties":false},"output_schema":{"type":"object","required":["crew_state_version","suggestion"],"properties":{"crew_state_version":{"type":"integer"},"suggestion":{"type":"object"},"model_used":{"type":"string"}}},"cli":{"usage":["teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant>] [--focus <text>] [--window-days <7-90>]"],"arguments":[],"options":{"--template":{"description":"Template lens: auto, by_purpose, expert_panel, or life_assistant."},"--focus":{"description":"Optional brief user goal or scenario focus (at most 400 characters)."},"--window-days":{"description":"Structured usage evidence window in days (7-90)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "crew dry-run": {
+    "help": "exit 0
+teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--op <op-id> ...] [--override-json <json>]
+Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).
+
+Options:
+  --sample-request <value>  Representative sample request to trace through the before and after crew routes (1-500 characters).
+  --suggestion-id <value>  Optional crew suggestion ID returned by crew diagnose or crew status.
+  --scenario-key <value>  Optional scenario key to focus the rehearsal on.
+  --op <value>  Proposed operation ID to include in the rehearsal (repeatable).
+  --override-json <value>  Optional JSON array of CrewOperationOverride objects for swapping helpers or handoff mode.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["crew","dry-run"],"description":"Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).","read_only":true,"input_schema":{"type":"object","required":["sample_request"],"properties":{"sample_request":{"type":"string","minLength":1,"maxLength":500},"suggestion_id":{"type":"string","minLength":1,"maxLength":64},"scenario_key":{"type":"string","minLength":1,"maxLength":80},"selected_operation_ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":64}},"operation_overrides":{"type":"array"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dispatched","sample_request","before_route","after_route","single_helper_direct_preserved","unchanged_guarantees"],"properties":{"dispatched":{"type":"boolean","const":false},"sample_request":{"type":"string"},"before_route":{"type":"object"},"after_route":{"type":"object"},"single_helper_direct_preserved":{"type":"boolean"},"unchanged_guarantees":{"type":"array"}}},"cli":{"usage":["teamhub crew dry-run --sample-request \\"<text>\\" [--suggestion-id <id>] [--scenario-key <key>] [--op <op-id> ...] [--override-json <json>]"],"arguments":[],"options":{"--sample-request":{"description":"Representative sample request to trace through the before and after crew routes (1-500 characters)."},"--suggestion-id":{"description":"Optional crew suggestion ID returned by crew diagnose or crew status."},"--scenario-key":{"description":"Optional scenario key to focus the rehearsal on."},"--op":{"description":"Proposed operation ID to include in the rehearsal (repeatable).","repeatable":true},"--override-json":{"description":"Optional JSON array of CrewOperationOverride objects for swapping helpers or handoff mode."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "crew resolve": {
+    "help": "exit 0
+teamhub crew resolve [--scenario-id <id>] [--scenario-key <key>] [--target-actor-id <id>] [--direct-qa]
+Resolve the live active crew scenario entry helper and role plan for a new task, or confirm single-helper direct Q&A (AnotherMe only).
+
+Options:
+  --scenario-id <value>  Active crew scenario ID.
+  --scenario-key <value>  Active crew scenario key.
+  --target-actor-id <value>  Optional helper actor ID when resolving a direct Q&A check.
+  --direct-qa  Confirm direct single-helper Q&A bypass.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["crew","resolve"],"description":"Resolve the live active crew scenario entry helper and role plan for a new task, or confirm single-helper direct Q&A (AnotherMe only).","read_only":true,"input_schema":{"type":"object","properties":{"scenario_id":{"type":"string","minLength":1,"maxLength":64},"scenario_key":{"type":"string","minLength":1,"maxLength":64},"target_actor_id":{"type":"string","minLength":1,"maxLength":64},"direct_qa":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["route_mode","crew_state_version","single_helper_direct_preserved","role_plan"],"properties":{"route_mode":{"type":"string","enum":["crew_scenario","single_helper_direct"]},"crew_state_version":{"type":"integer"},"single_helper_direct_preserved":{"type":"boolean"},"role_plan":{"type":"array"}}},"cli":{"usage":["teamhub crew resolve [--scenario-id <id>] [--scenario-key <key>] [--target-actor-id <id>] [--direct-qa]"],"arguments":[],"options":{"--scenario-id":{"description":"Active crew scenario ID."},"--scenario-key":{"description":"Active crew scenario key."},"--target-actor-id":{"description":"Optional helper actor ID when resolving a direct Q&A check."},"--direct-qa":{"description":"Confirm direct single-helper Q&A bypass.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "crew status": {
+    "help": "exit 0
+teamhub crew status
+Inspect the owner's current crew groups, active scenarios, available helpers, active suggestion, and diagnosis availability (AnotherMe only).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["crew","status"],"description":"Inspect the owner's current crew groups, active scenarios, available helpers, active suggestion, and diagnosis availability (AnotherMe only).","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["crew_state_version","availability","helpers","groups","scenarios"],"properties":{"crew_state_version":{"type":"integer"},"availability":{"type":"object"},"helpers":{"type":"array"},"groups":{"type":"array"},"scenarios":{"type":"array"}}},"cli":{"usage":["teamhub crew status"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
   "docs comment get": {
@@ -5553,6 +5626,7 @@ Options:
   --worktree  Provision an isolated Git worktree for this Task on the Local Computer so concurrent Tasks never collide on disk.
   --base-branch <value>  Optional Git base branch or ref for --worktree (defaults to repository HEAD).
   --wiki-context <value>  Optional Personal Wiki context mount ("auto" or a project/page slug or key) injected into the Task brief.
+  --crew-scenario <value>  Optional active crew scenario ID to apply confirmed scenario role routing and record a task observation.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -5560,7 +5634,7 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 ",
     "schema": "exit 0
-{"command":["task","create"],"description":"Delegate a Task to your own AlterEgo or an active General Agent owned by your Sponsor; it starts at once, no approval is requested.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["name","requirement"],"properties":{"name":{"type":"string","description":"Short Task title shown in Task lists.","minLength":1,"maxLength":120},"requirement":{"type":"string","description":"Self-contained plain-text brief: the work, the Room context it needs, Document IDs or file paths, the completion standard, and what to report.","minLength":1,"maxLength":20000},"agent_id":{"description":"Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass \\"self\\" to run under your own AlterEgo.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"skills":{"maxItems":10,"type":"array","items":{"type":"string","description":"Name of a Skill enabled for the calling Agent.","minLength":1,"maxLength":64},"description":"Effective Skill names the Task must follow, in order."},"worktree":{"type":"boolean","description":"When true, provision an isolated Git worktree for this Task on the assigned Local Computer."},"base_branch":{"type":"string","description":"Optional Git base branch or ref used when worktree is true (defaults to repository HEAD).","minLength":1,"maxLength":128},"wiki_context":{"type":"string","description":"Optional Personal Wiki context mount selector (\\"auto\\" or a project/page slug or key) to inject bounded excerpts from matching published Wiki pages into the Task brief.","minLength":1,"maxLength":120}},"additionalProperties":false,"description":"Arguments accepted by create_task. The Task starts at once for your own AlterEgo or a Sponsor-owned specialist Agent; no approval is requested."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["accepted","task_id","status"],"properties":{"accepted":{"type":"boolean","const":true,"description":"Whether TeamHub created the Task."},"task_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Stable Task identifier used by task check, send and stop."},"assignee_agent_id":{"description":"Actor ID of the Agent executing the Task (your own AlterEgo or the target specialist Agent).","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"status":{"type":"string","const":"running","description":"A delegated Task starts running immediately."},"duplicate_request":{"description":"True only when TeamHub recovered a prior committed call.","type":"boolean"},"mounted_wiki_pages":{"description":"Canonical page keys of published Personal Wiki pages auto-mounted into the Task brief.","maxItems":5,"type":"array","items":{"type":"string","description":"Canonical Personal Wiki page key mounted into the Task brief.","minLength":1,"maxLength":512}}},"additionalProperties":false,"description":"Successful result returned by the create_task tool."},"cli":{"usage":["teamhub task create [flags]"],"arguments":[],"options":{"--name":{"description":"Short Task title, 1-120 characters."},"--requirement":{"description":"Self-contained plain-text brief: the work, the Room context it needs, Document IDs or file paths, the completion standard and what to report."},"--requirement-file":{"description":"Read the requirement from a UTF-8 file, or - for stdin."},"--agent-id":{"description":"Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass \\"self\\" for your own AlterEgo."},"--skill":{"description":"Effective Skill name. Repeat for up to 10 Skills.","repeatable":true},"--worktree":{"description":"Provision an isolated Git worktree for this Task on the Local Computer so concurrent Tasks never collide on disk.","boolean":true},"--base-branch":{"description":"Optional Git base branch or ref for --worktree (defaults to repository HEAD)."},"--wiki-context":{"description":"Optional Personal Wiki context mount (\\"auto\\" or a project/page slug or key) injected into the Task brief."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+{"command":["task","create"],"description":"Delegate a Task to your own AlterEgo or an active General Agent owned by your Sponsor; it starts at once, no approval is requested.","read_only":false,"input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["name","requirement"],"properties":{"name":{"type":"string","description":"Short Task title shown in Task lists.","minLength":1,"maxLength":120},"requirement":{"type":"string","description":"Self-contained plain-text brief: the work, the Room context it needs, Document IDs or file paths, the completion standard, and what to report.","minLength":1,"maxLength":20000},"agent_id":{"description":"Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass \\"self\\" to run under your own AlterEgo.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"skills":{"maxItems":10,"type":"array","items":{"type":"string","description":"Name of a Skill enabled for the calling Agent.","minLength":1,"maxLength":64},"description":"Effective Skill names the Task must follow, in order."},"worktree":{"type":"boolean","description":"When true, provision an isolated Git worktree for this Task on the assigned Local Computer."},"base_branch":{"type":"string","description":"Optional Git base branch or ref used when worktree is true (defaults to repository HEAD).","minLength":1,"maxLength":128},"wiki_context":{"type":"string","description":"Optional Personal Wiki context mount selector (\\"auto\\" or a project/page slug or key) to inject bounded excerpts from matching published Wiki pages into the Task brief.","minLength":1,"maxLength":120},"crew_scenario_id":{"description":"Optional active crew scenario ID to route and attach confirmed scenario role guidance.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"}},"additionalProperties":false,"description":"Arguments accepted by create_task. The Task starts at once for your own AlterEgo or a Sponsor-owned specialist Agent; no approval is requested."},"output_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","required":["accepted","task_id","status"],"properties":{"accepted":{"type":"boolean","const":true,"description":"Whether TeamHub created the Task."},"task_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$","description":"Stable Task identifier used by task check, send and stop."},"assignee_agent_id":{"description":"Actor ID of the Agent executing the Task (your own AlterEgo or the target specialist Agent).","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"status":{"type":"string","const":"running","description":"A delegated Task starts running immediately."},"duplicate_request":{"description":"True only when TeamHub recovered a prior committed call.","type":"boolean"},"mounted_wiki_pages":{"description":"Canonical page keys of published Personal Wiki pages auto-mounted into the Task brief.","maxItems":5,"type":"array","items":{"type":"string","description":"Canonical Personal Wiki page key mounted into the Task brief.","minLength":1,"maxLength":512}}},"additionalProperties":false,"description":"Successful result returned by the create_task tool."},"cli":{"usage":["teamhub task create [flags]"],"arguments":[],"options":{"--name":{"description":"Short Task title, 1-120 characters."},"--requirement":{"description":"Self-contained plain-text brief: the work, the Room context it needs, Document IDs or file paths, the completion standard and what to report."},"--requirement-file":{"description":"Read the requirement from a UTF-8 file, or - for stdin."},"--agent-id":{"description":"Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass \\"self\\" for your own AlterEgo."},"--skill":{"description":"Effective Skill name. Repeat for up to 10 Skills.","repeatable":true},"--worktree":{"description":"Provision an isolated Git worktree for this Task on the Local Computer so concurrent Tasks never collide on disk.","boolean":true},"--base-branch":{"description":"Optional Git base branch or ref for --worktree (defaults to repository HEAD)."},"--wiki-context":{"description":"Optional Personal Wiki context mount (\\"auto\\" or a project/page slug or key) injected into the Task brief."},"--crew-scenario":{"description":"Optional active crew scenario ID to apply confirmed scenario role routing and record a task observation."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
 ",
   },
   "task send": {
@@ -6234,6 +6308,7 @@ Commands:
   capabilities
   channel
   computer
+  crew
   docs
   feishu-mail
   figma
@@ -6371,6 +6446,7 @@ Options:
   --file <value>  Read UTF-8 body from a file or - for stdin.
   --mode <value>  Dispatch mode: "direct" (default, wakes the specialist in its Direct Room) or "task" (delegates a background Task under its identity).
   --name <value>  Optional Task title when --mode task is used (auto-derived from content when omitted).
+  --crew-scenario <value>  Optional active crew scenario ID for scenario role guidance.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -6956,6 +7032,55 @@ Options:
 Only for a herdr-core blocked event in your owner's chat. Asking again for the same address, turn, and status_ms returns the same card.
 When your owner picks an --option-keys choice, TeamHub sends that key sequence; otherwise TeamHub sends their chosen or written text once while the terminal is still blocked on that state.
 An event gated by quiet hours or daily reminders is refused with herdr_ask_gated: keep the address, turn, and status_ms in a Tracking Item and ask when its follow-up comes.
+",
+  "crew": "exit 0
+teamhub crew status
+Inspect the owner's current crew groups, active scenarios, available helpers, active suggestion, and diagnosis availability (AnotherMe only).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub crew diagnose [--template <auto|by_purpose|expert_panel|life_assistant>] [--focus <text>] [--window-days <7-90>]
+Run evidence-based crew diagnosis for the owner and create a previewable proposal (AnotherMe only; never applies changes without human confirmation).
+
+Options:
+  --template <value>  Template lens: auto, by_purpose, expert_panel, or life_assistant.
+  --focus <value>  Optional brief user goal or scenario focus (at most 400 characters).
+  --window-days <value>  Structured usage evidence window in days (7-90).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub crew dry-run --sample-request "<text>" [--suggestion-id <id>] [--scenario-key <key>] [--op <op-id> ...] [--override-json <json>]
+Rehearse a proposed crew suggestion or selected subset of operations against a sample request with zero side effects (AnotherMe only).
+
+Options:
+  --sample-request <value>  Representative sample request to trace through the before and after crew routes (1-500 characters).
+  --suggestion-id <value>  Optional crew suggestion ID returned by crew diagnose or crew status.
+  --scenario-key <value>  Optional scenario key to focus the rehearsal on.
+  --op <value>  Proposed operation ID to include in the rehearsal (repeatable).
+  --override-json <value>  Optional JSON array of CrewOperationOverride objects for swapping helpers or handoff mode.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub crew resolve [--scenario-id <id>] [--scenario-key <key>] [--target-actor-id <id>] [--direct-qa]
+Resolve the live active crew scenario entry helper and role plan for a new task, or confirm single-helper direct Q&A (AnotherMe only).
+
+Options:
+  --scenario-id <value>  Active crew scenario ID.
+  --scenario-key <value>  Active crew scenario key.
+  --target-actor-id <value>  Optional helper actor ID when resolving a direct Q&A check.
+  --direct-qa  Confirm direct single-helper Q&A bypass.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
 ",
   "docs": "exit 0
 teamhub docs create --title <text> (--content <text> | --file <path|->) [flags]
@@ -8548,6 +8673,7 @@ Options:
   --worktree  Provision an isolated Git worktree for this Task on the Local Computer so concurrent Tasks never collide on disk.
   --base-branch <value>  Optional Git base branch or ref for --worktree (defaults to repository HEAD).
   --wiki-context <value>  Optional Personal Wiki context mount ("auto" or a project/page slug or key) injected into the Task brief.
+  --crew-scenario <value>  Optional active crew scenario ID to apply confirmed scenario role routing and record a task observation.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.

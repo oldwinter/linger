@@ -4,11 +4,13 @@ import type {
   TaskSkill,
 } from "../../executor/context-ref.js";
 import type {
+  AgentCrewContext,
   AgentRepresentedHuman,
   AgentSponsorIdentity,
   AgentType,
 } from "../../executor/types.js";
 import { renderAgentInstructions } from "../../prompt/agent-instructions.js";
+import { renderCrewContext } from "../../prompt/crew-context.js";
 import { renderBehaviorPattern } from "../../prompt/behavior-pattern.js";
 import type { InstructionTier } from "../../prompt/instruction-tier.js";
 import { renderCompactMetaInstructions } from "../../prompt/compact-meta-instructions.js";
@@ -54,6 +56,8 @@ interface ExecutionContextDeveloperInstructionsCommonInput {
   readonly instructionTier: InstructionTier;
   /** Shell syntax dialect matching the connected Local Computer OS. */
   readonly shellDialect?: ShellDialect;
+  /** Active confirmed crew groups and scenario roles scoped to this Agent. */
+  readonly crewContext?: AgentCrewContext;
 }
 
 export type ExecutionContextDeveloperInstructionsInput =
@@ -102,7 +106,7 @@ export function assembleExecutionContextDeveloperInstructions(
         : tier === "compact"
           ? renderCompactMetaInstructions
           : renderMetaInstructions;
-    return renderMeta({
+    const split = renderMeta({
       agentName: input.agentName,
       agentActorId: input.agentActorId,
       agentType: input.agentType,
@@ -123,6 +127,13 @@ export function assembleExecutionContextDeveloperInstructions(
       connectableAppKeys: input.connectableAppKeys,
       shellDialect,
     });
+    const crewBlock = renderCrewContext({
+      agentType: input.agentType,
+      crewContext: input.crewContext,
+    });
+    return crewBlock
+      ? { static: split.static, dynamic: `${split.dynamic}\n\n${crewBlock}` }
+      : split;
   }
   const compact = tier !== "full";
   const staticParts: string[] = [
@@ -167,6 +178,11 @@ export function assembleExecutionContextDeveloperInstructions(
       input.connectedAppKeys,
     );
     if (appSources) dynamicParts.push(appSources);
+    const crewBlock = renderCrewContext({
+      agentType: input.agentType,
+      crewContext: input.crewContext,
+    });
+    if (crewBlock) dynamicParts.push(crewBlock);
   }
   return {
     static: staticParts.join("\n\n"),

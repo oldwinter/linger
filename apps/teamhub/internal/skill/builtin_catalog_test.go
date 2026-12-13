@@ -36,8 +36,8 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Skills) != 20+importedBuiltinSkillCount {
-		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 20+importedBuiltinSkillCount)
+	if len(catalog.Skills) != 21+importedBuiltinSkillCount {
+		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 21+importedBuiltinSkillCount)
 	}
 	assertImportedBuiltinSkillDefaults(t, catalog)
 	for _, skill := range catalog.Skills {
@@ -86,7 +86,7 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	}
 
 	t.Run("active CLI guides use supported commands", func(t *testing.T) {
-		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile", "simplexai_annual_weight_scale", "simplexai_magi_reading_club"} {
+		for _, skillID := range []string{"simplexai_teamhub_files", "simplexai_collaborate", "simplexai_canvas", "simplexai_crew_advisor", "simplexai_builtin_skill_installer", "simplexai_create_meeting_minutes", "simplexai_personal_profile", "simplexai_annual_weight_scale", "simplexai_magi_reading_club"} {
 			skill := findBuiltinSkill(t, catalog, skillID)
 			current := findBuiltinManifest(t, skill, skill.BootstrapManifestID)
 			for _, file := range current.Package.Files {

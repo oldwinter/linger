@@ -195,5 +195,30 @@ export async function reviewRoom(
     if (!(await deps.client.finish(roomId, agentId, window.judged_count)))
       break;
   }
+  if (outcomes.length > 0 && deps.client.checkCrew) {
+    try {
+      const crewCheck = await deps.client.checkCrew(roomId, agentId, signal);
+      if (crewCheck) {
+        deps.logger?.log("info", "proactive.crew_checked", {
+          roomId,
+          agentId,
+          action: crewCheck.action,
+          ...(crewCheck.suggestion_id
+            ? { suggestionId: crewCheck.suggestion_id }
+            : {}),
+          ...(crewCheck.reason_code
+            ? { reasonCode: crewCheck.reason_code }
+            : {}),
+        });
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      deps.logger?.log("warn", "proactive.crew_check_failed", {
+        roomId,
+        agentId,
+        error,
+      });
+    }
+  }
   return outcomes;
 }

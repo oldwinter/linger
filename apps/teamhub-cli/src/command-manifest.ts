@@ -77,6 +77,7 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "work-item create": "allow",
   "work-item update": "allow",
   "work-item close": "allow",
+  "crew diagnose": "allow",
 };
 
 export function resolveCommandApproval(

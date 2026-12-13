@@ -16,8 +16,17 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 135 {
-		t.Fatalf("expected 135 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr) in policy table, got %d", len(all))
+	if len(all) != 139 {
+		t.Fatalf("expected 139 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 4 AnotherMe crew) in policy table, got %d", len(all))
+	}
+	for _, crewRead := range []string{"get_crew_overview", "dry_run_crew", "resolve_crew_route"} {
+		policy, ok := LookupActionPolicy(crewRead)
+		if !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed {
+			t.Fatalf("unexpected crew read policy for %q: ok=%v policy=%+v", crewRead, ok, policy)
+		}
+	}
+	if policy, ok := LookupActionPolicy("diagnose_crew"); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+		t.Fatalf("unexpected diagnose_crew policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("bind_external_thread"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.ExternalChannelWrite {
 		t.Fatalf("unexpected bind_external_thread policy: ok=%v policy=%+v", ok, policy)

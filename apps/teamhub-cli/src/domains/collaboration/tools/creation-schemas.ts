@@ -211,6 +211,11 @@ export const createTaskInputSchema = z
       max: 120,
       nonBlank: true,
     }).optional(),
+    crew_scenario_id: teamHubIdSchema
+      .optional()
+      .describe(
+        "Optional active crew scenario ID to route and attach confirmed scenario role guidance.",
+      ),
   })
   .strict()
   .refine(

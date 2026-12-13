@@ -190,11 +190,47 @@ export interface AgentRepresentedHuman extends AgentSponsorIdentity {
  */
 export type AgentCapability = "permissionReview";
 
+export interface AgentCrewGroupRef {
+  readonly id: string;
+  readonly groupKey: string;
+  readonly name: string;
+  readonly purposeSlot: string;
+  readonly memberActorIds: readonly ActorId[];
+}
+
+export interface AgentCrewScenarioRole {
+  readonly actorId: ActorId;
+  readonly displayName: string;
+  readonly roleKind: string;
+  readonly responsibility: string;
+  readonly handoffToActorId?: ActorId;
+  readonly handoffMode: string;
+  readonly ordinal: number;
+}
+
+export interface AgentCrewScenarioRef {
+  readonly id: string;
+  readonly scenarioKey: string;
+  readonly name: string;
+  readonly templateKind: string;
+  readonly entryAgentActorId: ActorId;
+  readonly singleHelperDirectPreserved: boolean;
+  readonly roles: readonly AgentCrewScenarioRole[];
+}
+
+export interface AgentCrewContext {
+  readonly crewStateVersion: number;
+  readonly singleHelperDirectPreserved: boolean;
+  readonly groups: readonly AgentCrewGroupRef[];
+  readonly scenarios: readonly AgentCrewScenarioRef[];
+}
+
 export interface ResolvedAgentIdentity {
   readonly actorId: ActorId;
   readonly agentType: AgentType;
   readonly representedHuman?: AgentRepresentedHuman;
   readonly sponsor: AgentSponsorIdentity;
+  readonly crewContext?: AgentCrewContext;
 }
 
 export interface AgentIdentityResolver {

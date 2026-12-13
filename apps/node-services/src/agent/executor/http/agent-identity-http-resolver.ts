@@ -1,4 +1,8 @@
 import type {
+  AgentCrewContext,
+  AgentCrewGroupRef,
+  AgentCrewScenarioRef,
+  AgentCrewScenarioRole,
   AgentIdentityResolver,
   AgentRepresentedHuman,
   AgentType,
@@ -143,6 +147,7 @@ const parseAgentIdentity = (
     agentType,
     context,
   });
+  const crewContext = readCrewContext(value.crew_context, context);
   return Object.freeze({
     actorId,
     agentType,
@@ -151,6 +156,119 @@ const parseAgentIdentity = (
       displayName: sponsorDisplayName,
     }),
     ...(representedHuman ? { representedHuman } : {}),
+    ...(crewContext ? { crewContext } : {}),
+  });
+};
+
+const readCrewContext = (
+  value: unknown,
+  context: { identityUrl: string; status: number },
+): AgentCrewContext | undefined => {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    throw invalidResponse(context, "crew_context must be an object");
+  }
+  const version = value.crew_state_version;
+  if (!Number.isSafeInteger(version) || Number(version) < 0) {
+    throw invalidResponse(
+      context,
+      "crew_context.crew_state_version must be a non-negative integer",
+    );
+  }
+  const rawGroups = Array.isArray(value.groups) ? value.groups : [];
+  const groups: AgentCrewGroupRef[] = [];
+  for (const item of rawGroups) {
+    if (!isRecord(item)) continue;
+    const id = readNonEmptyString(item.id);
+    const groupKey = readNonEmptyString(item.group_key);
+    const name = readNonEmptyString(item.name);
+    const purposeSlot = readNonEmptyString(item.purpose_slot);
+    if (!id || !groupKey || !name || !purposeSlot) continue;
+    const memberActorIds = Array.isArray(item.member_actor_ids)
+      ? item.member_actor_ids.filter(
+          (entry): entry is string =>
+            typeof entry === "string" && entry.length > 0,
+        )
+      : [];
+    groups.push(
+      Object.freeze({
+        id,
+        groupKey,
+        name,
+        purposeSlot,
+        memberActorIds: Object.freeze(memberActorIds),
+      }),
+    );
+  }
+  const rawScenarios = Array.isArray(value.scenarios) ? value.scenarios : [];
+  const scenarios: AgentCrewScenarioRef[] = [];
+  for (const item of rawScenarios) {
+    if (!isRecord(item)) continue;
+    const id = readNonEmptyString(item.id);
+    const scenarioKey = readNonEmptyString(item.scenario_key);
+    const name = readNonEmptyString(item.name);
+    const templateKind = readNonEmptyString(item.template_kind);
+    const entryAgentActorId = readNonEmptyString(item.entry_agent_actor_id);
+    if (!id || !scenarioKey || !name || !templateKind || !entryAgentActorId) {
+      continue;
+    }
+    const roles: AgentCrewScenarioRole[] = [];
+    if (Array.isArray(item.roles)) {
+      for (const roleItem of item.roles) {
+        if (!isRecord(roleItem)) continue;
+        const actorId = readNonEmptyString(roleItem.actor_id);
+        const displayName = readNonEmptyString(roleItem.display_name);
+        const roleKind = readNonEmptyString(roleItem.role_kind);
+        const responsibility = readNonEmptyString(roleItem.responsibility);
+        const handoffMode = readNonEmptyString(roleItem.handoff_mode);
+        const ordinal = roleItem.ordinal;
+        if (
+          !actorId ||
+          !displayName ||
+          !roleKind ||
+          !responsibility ||
+          !handoffMode ||
+          !Number.isSafeInteger(ordinal)
+        ) {
+          continue;
+        }
+        const handoffTo = readNonEmptyString(roleItem.handoff_to_actor_id);
+        roles.push(
+          Object.freeze({
+            actorId,
+            displayName,
+            roleKind,
+            responsibility,
+            ...(handoffTo ? { handoffToActorId: handoffTo } : {}),
+            handoffMode,
+            ordinal: Number(ordinal),
+          }),
+        );
+      }
+    }
+    scenarios.push(
+      Object.freeze({
+        id,
+        scenarioKey,
+        name,
+        templateKind,
+        entryAgentActorId,
+        singleHelperDirectPreserved:
+          item.single_helper_direct_preserved !== false,
+        roles: Object.freeze(roles),
+      }),
+    );
+  }
+  if (groups.length === 0 && scenarios.length === 0) {
+    return undefined;
+  }
+  return Object.freeze({
+    crewStateVersion: Number(version),
+    singleHelperDirectPreserved: value.single_helper_direct_preserved !== false,
+    groups: Object.freeze(groups),
+    scenarios: Object.freeze(scenarios),
   });
 };
 

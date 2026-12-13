@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
@@ -54,14 +55,15 @@ var (
 // CreateInput holds parameters for delegating a Task (with optional Skill
 // selection) to self or a Sponsor-owned specialist Agent.
 type CreateInput struct {
-	InvocationID string
-	Name         string
-	Requirement  string
-	AgentID      string
-	Skills       []string
-	Worktree     bool
-	BaseBranch   string
-	WikiContext  string
+	InvocationID   string
+	Name           string
+	Requirement    string
+	AgentID        string
+	Skills         []string
+	Worktree       bool
+	BaseBranch     string
+	WikiContext    string
+	CrewScenarioID string
 }
 
 // UnavailableSkillsError describes requested names outside the Agent's effective Skill set.
@@ -112,11 +114,15 @@ func (s *Service) Create(
 	input.Name = strings.TrimSpace(input.Name)
 	input.Requirement = strings.TrimSpace(input.Requirement)
 	input.AgentID = strings.TrimSpace(input.AgentID)
+	input.CrewScenarioID = strings.TrimSpace(input.CrewScenarioID)
 	if !invocationPattern.MatchString(input.InvocationID) || input.Name == "" || input.Requirement == "" ||
 		utf8.RuneCountInString(input.Name) > 120 || utf8.RuneCountInString(input.Requirement) > 20000 {
 		return CreateResult{}, ErrInvalid
 	}
 	if input.AgentID != "" && input.AgentID != "self" && !actorIDPattern.MatchString(input.AgentID) {
+		return CreateResult{}, ErrInvalid
+	}
+	if input.CrewScenarioID != "" && !actorIDPattern.MatchString(input.CrewScenarioID) {
 		return CreateResult{}, ErrInvalid
 	}
 	var err error
@@ -145,7 +151,18 @@ func (s *Service) Create(
 		return CreateResult{}, ErrForbidden
 	}
 	assigneeActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
-	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, worktreeSpec, wikiContext, input.Skills...)
+	if input.CrewScenarioID != "" && (input.AgentID == "" || input.AgentID == "self") {
+		ownerActorID := preflight.SponsorActorID
+		if preflight.UserArtifactOwnerActorID != "" {
+			ownerActorID = preflight.UserArtifactOwnerActorID
+		}
+		prePlan, pErr := crew.ResolveScenarioPlanInTx(ctx, store.New(s.pool), preflight.TenantID, ownerActorID, input.CrewScenarioID)
+		if pErr != nil {
+			return CreateResult{}, pErr
+		}
+		assigneeActorID = prePlan.EntryActorID
+	}
+	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, worktreeSpec, wikiContext, input.CrewScenarioID, input.Skills...)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -206,10 +223,35 @@ func (s *Service) Create(
 			Replay:           true,
 		}, nil
 	}
-	taskID, mountedWikiPages, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
+	var scenarioPlan *crew.ScenarioExecutionPlan
+	effectiveRequirement := input.Requirement
+	if scenarioID := input.CrewScenarioID; scenarioID != "" {
+		plan, pErr := resolveCrewPlan(ctx, queries, authorization, scenarioID)
+		if pErr != nil {
+			return CreateResult{}, pErr
+		}
+		if !scenarioContainsActor(plan, assigneeActorID) {
+			if input.AgentID != "" && input.AgentID != "self" {
+				return CreateResult{}, fmt.Errorf("%w: target agent is not part of the active crew scenario", ErrInvalid)
+			}
+			return CreateResult{}, ErrConflict
+		}
+		scenarioPlan = &plan
+		effectiveRequirement = prependCrewBriefBounded(crew.RenderScenarioBriefPrefix(plan), input.Requirement, 20000)
+	}
+	taskID, mountedWikiPages, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, input.Name, effectiveRequirement,
 		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec, wikiContext)
 	if err != nil {
 		return CreateResult{}, err
+	}
+	if scenarioPlan != nil {
+		ownerActorID := authorization.SponsorActorID
+		if authorization.UserArtifactOwnerActorID != "" {
+			ownerActorID = authorization.UserArtifactOwnerActorID
+		}
+		if _, obsErr := crew.RecordObservationInTx(ctx, queries, authorization.TenantID, ownerActorID, *scenarioPlan, "", "", "", assigneeActorID); obsErr != nil {
+			return CreateResult{}, obsErr
+		}
 	}
 	body, err := json.Marshal(persistedCreate{
 		TaskID:           taskID,
@@ -553,8 +595,8 @@ func startedByProactiveWake(ctx context.Context, queries *store.Queries, authori
 	return err == nil && source != reminder.SourceScheduled, err
 }
 
-func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, worktreeSpec taskexecution.TaskWorktreeSpec, wikiContext string, skills ...string) ([]byte, error) {
-	// Requests without cross-Agent assignment, Skills, worktree isolation, or wiki context keep the same receipt hash across upgrades.
+func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, worktreeSpec taskexecution.TaskWorktreeSpec, wikiContext, crewScenarioID string, skills ...string) ([]byte, error) {
+	// Requests without cross-Agent assignment, Skills, worktree isolation, wiki context, or crew scenario keep the same receipt hash across upgrades.
 	parts := []string{name, requirement}
 	crossAgent := assigneeActorID != "" && assigneeActorID != callerActorID
 	if crossAgent {
@@ -571,6 +613,9 @@ func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string,
 	}
 	if wikiContext != "" {
 		parts = append(parts, "\x00wiki_context", wikiContext)
+	}
+	if crewScenarioID != "" {
+		parts = append(parts, "\x00crew_scenario", crewScenarioID)
 	}
 	encoded, err := json.Marshal(parts)
 	if err != nil {

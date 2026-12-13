@@ -3921,3 +3921,92 @@ operations:
     status: exempt
     exemption_reason: human_auth_or_credentials
     notes: Interactive managed runtime setup and browser OAuth sign-in status polling on an owned Local Computer.
+  - method: GET
+    path: /v0/tenants/{tenantId}/crew/overview
+    operation_id: getCrewOverview
+    domain: crew
+    status: mapped
+    tier: A
+    mapped_cli:
+      - crew
+      - status
+    server_action: get_crew_overview
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/diagnose
+    operation_id: diagnoseCrew
+    domain: crew
+    status: mapped
+    tier: B
+    mapped_cli:
+      - crew
+      - diagnose
+    server_action: diagnose_crew
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/dry-run
+    operation_id: dryRunCrewPlan
+    domain: crew
+    status: mapped
+    tier: A
+    mapped_cli:
+      - crew
+      - dry-run
+    server_action: dry_run_crew
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/suggestions/{suggestionId}/apply
+    operation_id: applyCrewSuggestion
+    domain: crew
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Crew grouping and scenario division-of-labor changes require explicit human confirmation and can never be self-applied by an Agent.
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/suggestions/{suggestionId}/action
+    operation_id: actOnCrewSuggestion
+    domain: crew
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Snoozing, permanently dismissing, or reopening crew suggestions is an explicit human preference decision.
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/revisions/{revisionId}/undo
+    operation_id: undoCrewRevision
+    domain: crew
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Conflict-safe crew revision undo is an explicit human confirmation action.
+  - method: GET
+    path: /v0/tenants/{tenantId}/crew/revisions/{revisionId}/review
+    operation_id: getCrewRevisionReview
+    domain: crew
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Before/after revision review comparison card displayed in the human Crew UI.
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/revisions/{revisionId}/feedback
+    operation_id: submitCrewRevisionFeedback
+    domain: crew
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit human feedback rating whether an applied crew change helped or should be reverted.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/crew/preferences
+    operation_id: updateCrewPreferences
+    domain: crew
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Enabling, disabling, or snoozing proactive crew suggestions is an explicit human setting.
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/scenarios/{scenarioId}/dispatch
+    operation_id: dispatchCrewScenarioTask
+    domain: crew
+    status: mapped
+    tier: B
+    mapped_cli:
+      - agent
+      - dispatch
+    server_action: dispatch_agent
+  - method: POST
+    path: /v0/tenants/{tenantId}/crew/observations/{observationId}/outcome
+    operation_id: recordCrewTaskObservationOutcome
+    domain: crew
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Structured post-task outcome reporting from the human UI for before/after revision review.

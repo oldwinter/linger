@@ -382,4 +382,74 @@ describe("Agent identity HTTP resolver", () => {
       );
     },
   );
+
+  it("parses optional crew_context groups and scenarios cleanly", async () => {
+    const resolver = createAgentIdentityHttpResolver({
+      baseUrl: "https://teamhub.example.test",
+      serviceToken: "service-token",
+      fetch: vi.fn(async () =>
+        Response.json({
+          agent_id: "agent_anotherme",
+          agent_type: "anotherme",
+          actor: {
+            id: "actor_am",
+            kind: "agent",
+            display_name: "AnotherMe",
+          },
+          sponsor: {
+            id: "actor_owner",
+            display_name: "Alice",
+          },
+          represented_human: {
+            id: "actor_owner",
+            display_name: "Alice",
+          },
+          crew_context: {
+            crew_state_version: 2,
+            single_helper_direct_preserved: true,
+            groups: [
+              {
+                id: "cgrp_1",
+                group_key: "release_crew",
+                name: "Release Crew",
+                purpose_slot: "active_work",
+                member_actor_ids: ["actor_writer", "actor_checker"],
+              },
+            ],
+            scenarios: [
+              {
+                id: "cscn_1",
+                scenario_key: "release_review",
+                name: "Release Review",
+                template_kind: "expert_panel",
+                entry_agent_actor_id: "actor_writer",
+                single_helper_direct_preserved: true,
+                roles: [
+                  {
+                    actor_id: "actor_writer",
+                    display_name: "Writer",
+                    role_kind: "coordinator",
+                    responsibility: "Drafts weekly notes",
+                    handoff_to_actor_id: "actor_checker",
+                    handoff_mode: "ask_user_first",
+                    ordinal: 1,
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      ),
+    });
+
+    const resolved = await resolver.resolveIdentity("agent_anotherme");
+    expect(resolved.crewContext?.crewStateVersion).toBe(2);
+    expect(resolved.crewContext?.groups).toHaveLength(1);
+    expect(resolved.crewContext?.scenarios[0]?.entryAgentActorId).toBe(
+      "actor_writer",
+    );
+    expect(resolved.crewContext?.scenarios[0]?.roles[0]?.handoffMode).toBe(
+      "ask_user_first",
+    );
+  });
 });

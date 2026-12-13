@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -29,11 +30,12 @@ const (
 
 // DispatchInput describes one cross-Agent specialist mobilization request.
 type DispatchInput struct {
-	InvocationID string
-	AgentID      string
-	Content      string
-	Mode         string
-	Name         string
+	InvocationID   string
+	AgentID        string
+	Content        string
+	Mode           string
+	Name           string
+	CrewScenarioID string
 }
 
 // DispatchResult reports the committed specialist Agent dispatch outcome.
@@ -76,12 +78,14 @@ func (s *Service) Dispatch(
 	input.Content = strings.TrimSpace(input.Content)
 	input.Mode = strings.TrimSpace(input.Mode)
 	input.Name = strings.TrimSpace(input.Name)
+	input.CrewScenarioID = strings.TrimSpace(input.CrewScenarioID)
 	if input.Mode == "" {
 		input.Mode = DispatchModeDirect
 	}
 	if !invocationPattern.MatchString(input.InvocationID) ||
 		input.AgentID == "self" ||
 		!actorIDPattern.MatchString(input.AgentID) ||
+		(input.CrewScenarioID != "" && !actorIDPattern.MatchString(input.CrewScenarioID)) ||
 		input.Content == "" || utf8.RuneCountInString(input.Content) > 20000 ||
 		(input.Mode != DispatchModeDirect && input.Mode != DispatchModeTask) ||
 		utf8.RuneCountInString(input.Name) > 120 {
@@ -161,6 +165,20 @@ func (s *Service) Dispatch(
 		}, nil
 	}
 
+	var scenarioPlan *crew.ScenarioExecutionPlan
+	effectiveContent := input.Content
+	if scenarioID := input.CrewScenarioID; scenarioID != "" {
+		plan, pErr := resolveCrewPlan(ctx, queries, authorization, scenarioID)
+		if pErr != nil {
+			return DispatchResult{}, pErr
+		}
+		if !scenarioContainsActor(plan, input.AgentID) {
+			return DispatchResult{}, fmt.Errorf("%w: target agent is not part of the active crew scenario", ErrInvalid)
+		}
+		scenarioPlan = &plan
+		effectiveContent = prependCrewBriefBounded(crew.RenderScenarioBriefPrefix(plan), input.Content, 20000)
+	}
+
 	var result DispatchResult
 	var resourceID string
 	switch input.Mode {
@@ -169,7 +187,7 @@ func (s *Service) Dispatch(
 		if taskName == "" {
 			taskName = deriveDispatchTaskTitle(input.Content)
 		}
-		taskID, startErr := StartForAgentInTx(ctx, tx, authorization, input.AgentID, taskName, input.Content,
+		taskID, startErr := StartForAgentInTx(ctx, tx, authorization, input.AgentID, taskName, effectiveContent,
 			"agent_dispatch:"+operationKey(authorization, input.InvocationID))
 		if startErr != nil {
 			return DispatchResult{}, startErr
@@ -182,7 +200,7 @@ func (s *Service) Dispatch(
 		}
 		resourceID = taskID
 	case DispatchModeDirect:
-		roomID, messageID, directErr := dispatchDirectInTx(ctx, queries, authorization, input.AgentID, input.Content)
+		roomID, messageID, directErr := dispatchDirectInTx(ctx, queries, authorization, input.AgentID, effectiveContent)
 		if directErr != nil {
 			return DispatchResult{}, directErr
 		}
@@ -195,6 +213,16 @@ func (s *Service) Dispatch(
 		resourceID = messageID
 	default:
 		return DispatchResult{}, ErrInvalid
+	}
+
+	if scenarioPlan != nil {
+		ownerActorID := authorization.SponsorActorID
+		if authorization.UserArtifactOwnerActorID != "" {
+			ownerActorID = authorization.UserArtifactOwnerActorID
+		}
+		if _, obsErr := crew.RecordObservationInTx(ctx, queries, authorization.TenantID, ownerActorID, *scenarioPlan, "", result.RoomID, result.MessageID, result.AgentID); obsErr != nil {
+			return DispatchResult{}, obsErr
+		}
 	}
 
 	body, err := json.Marshal(persistedDispatch{
@@ -309,10 +337,48 @@ func deriveDispatchTaskTitle(content string) string {
 }
 
 func hashDispatchRequest(input DispatchInput) ([]byte, error) {
-	encoded, err := json.Marshal([]string{input.AgentID, input.Mode, input.Name, input.Content})
+	parts := []string{input.AgentID, input.Mode, input.Name, input.Content}
+	if input.CrewScenarioID != "" {
+		parts = append(parts, "\x00crew_scenario", input.CrewScenarioID)
+	}
+	encoded, err := json.Marshal(parts)
 	if err != nil {
 		return nil, err
 	}
 	digest := sha256.Sum256(encoded)
 	return digest[:], nil
+}
+
+func resolveCrewPlan(
+	ctx context.Context,
+	queries *store.Queries,
+	auth agentauth.Authorization,
+	scenarioID string,
+) (crew.ScenarioExecutionPlan, error) {
+	ownerActorID := auth.SponsorActorID
+	if auth.UserArtifactOwnerActorID != "" {
+		ownerActorID = auth.UserArtifactOwnerActorID
+	}
+	return crew.ResolveScenarioPlanInTx(ctx, queries, auth.TenantID, ownerActorID, scenarioID)
+}
+
+func scenarioContainsActor(plan crew.ScenarioExecutionPlan, actorID string) bool {
+	if plan.EntryActorID == actorID {
+		return true
+	}
+	for _, r := range plan.Roles {
+		if r.ActorId == actorID {
+			return true
+		}
+	}
+	return false
+}
+
+func prependCrewBriefBounded(prefix, body string, maxRunes int) string {
+	combined := prefix + "\n\n" + body
+	runes := []rune(combined)
+	if len(runes) <= maxRunes {
+		return combined
+	}
+	return string(runes[:maxRunes])
 }
