@@ -307,3 +307,92 @@ func TestParseOptionalFloatPtrRejectsNaNAndInf(t *testing.T) {
 		t.Fatalf("parseOptionalFloatPtr(12.5) = (%v, %v), want (12.5, true)", val, ok)
 	}
 }
+
+func TestHandlerSubmitRejectsEmptySchemaVersionAndForgedSHA256Digest(t *testing.T) {
+	t.Parallel()
+	r, svc := newTestRouter(t)
+
+	forgedDigest := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+	// 1. Empty schema_version with forged sha256 digest must be rejected and never persisted.
+	emptySchemaForged := validSubmission("Apple M4 Max", 64, "qwen2.5-coder-7b", "Q4_K_M", 88, 2.1, 82, 96, 95, false)
+	emptySchemaForged.SchemaVersion = ""
+	emptySchemaForged.IntegrityDigest = forgedDigest
+	body, _ := json.Marshal(emptySchemaForged)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, RouteSubmissions, bytes.NewReader(body)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty schema_version + forged digest status = %d, want 400 (body=%s)", w.Code, w.Body.String())
+	}
+
+	// 2. Empty schema_version even without digest must be rejected.
+	emptySchema := validSubmission("Apple M4 Max", 64, "qwen2.5-coder-7b", "Q4_K_M", 88, 2.1, 82, 96, 95, false)
+	emptySchema.SchemaVersion = "   "
+	body, _ = json.Marshal(emptySchema)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, RouteSubmissions, bytes.NewReader(body)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("blank schema_version status = %d, want 400 (body=%s)", w.Code, w.Body.String())
+	}
+
+	// 3. Valid schema_version with forged sha256 digest must be rejected.
+	validSchemaForged := validSubmission("Apple M4 Max", 64, "qwen2.5-coder-7b", "Q4_K_M", 88, 2.1, 82, 96, 95, false)
+	validSchemaForged.IntegrityDigest = forgedDigest
+	body, _ = json.Marshal(validSchemaForged)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, RouteSubmissions, bytes.NewReader(body)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("forged sha256 digest status = %d, want 400 (body=%s)", w.Code, w.Body.String())
+	}
+
+	// Confirm nothing was persisted.
+	lb, err := svc.Leaderboard(t.Context(), LeaderboardFilter{})
+	if err != nil {
+		t.Fatalf("leaderboard: %v", err)
+	}
+	if lb.Total != 0 {
+		t.Fatalf("forged submission persisted: total=%d, want 0", lb.Total)
+	}
+
+	// 4. Valid schema_version with matching sha256 digest succeeds.
+	good := validSubmission("Apple M4 Max", 64, "qwen2.5-coder-7b", "Q4_K_M", 88, 2.1, 82, 96, 95, false)
+	good.IntegrityDigest = computeCanonicalSHA256Digest(good)
+	body, _ = json.Marshal(good)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, RouteSubmissions, bytes.NewReader(body)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("valid submission status = %d, want 201 (body=%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestHandlerRecommendationsRejectsOutOfBoundsAndNegativeMetrics(t *testing.T) {
+	t.Parallel()
+	r, _ := newTestRouter(t)
+
+	badQueries := []string{
+		"?gpu_model=Apple+M4+Max&decode_tok_s=1e308&tok_s_per_watt=1e308&bandwidth_efficiency_pct=1e308&stability_score=1e308&json_schema_compliance_pct=1e308&tool_call_fidelity_pct=1e308",
+		"?gpu_model=Apple+M4+Max&decode_tok_s=-500",
+		"?gpu_model=Apple+M4+Max&tok_s_per_watt=-10",
+		"?gpu_model=Apple+M4+Max&bandwidth_efficiency_pct=101",
+		"?gpu_model=Apple+M4+Max&bandwidth_efficiency_pct=-0.1",
+		"?gpu_model=Apple+M4+Max&stability_score=105",
+		"?gpu_model=Apple+M4+Max&json_schema_compliance_pct=-1",
+		"?gpu_model=Apple+M4+Max&tool_call_fidelity_pct=120",
+		"?gpu_model=Apple+M4+Max&agent_composite_score=150",
+		"?gpu_model=Apple+M4+Max&memory_gb=99999",
+	}
+	for _, qs := range badQueries {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, RouteRecommendations+qs, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("recommendations %s status = %d, want 400 (body=%s)", qs, w.Code, w.Body.String())
+		}
+	}
+
+	// Valid finite non-negative bounds still succeed.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, RouteRecommendations+"?gpu_model=Apple+M4+Max&memory_gb=64&decode_tok_s=0&tok_s_per_watt=0&bandwidth_efficiency_pct=0&stability_score=100&json_schema_compliance_pct=100&tool_call_fidelity_pct=100&agent_composite_score=100", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid boundary recommendations status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+}

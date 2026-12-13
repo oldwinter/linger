@@ -43,8 +43,10 @@ var wikiContextStopWords = map[string]struct{}{
 	"with": {}, "work": {}, "would": {}, "your": {},
 }
 
-// NormalizeWikiContextSelector validates an optional Task --wiki-context
-// selector ("auto" or a project/page slug or canonical page key).
+// NormalizeWikiContextSelector validates and canonicalizes an optional Task
+// --wiki-context selector ("auto" or a project/page slug or canonical page key).
+// Degenerate inputs such as "/", ".md", or "/.md" that collapse to an empty
+// canonical key are rejected fail-closed with ErrInvalid.
 func NormalizeWikiContextSelector(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -61,20 +63,38 @@ func NormalizeWikiContextSelector(raw string) (string, error) {
 			return "", ErrInvalid
 		}
 	}
-	return trimmed, nil
+	if strings.EqualFold(trimmed, "auto") {
+		return "auto", nil
+	}
+	canonical := canonicalizeWikiContextKey(trimmed)
+	if canonical == "" {
+		return "", ErrInvalid
+	}
+	for _, segment := range strings.Split(canonical, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", ErrInvalid
+		}
+	}
+	return canonical, nil
 }
 
 // MountPersonalWikiContextInTx resolves matching published non-hidden Personal
-// Wiki pages for the Sponsor and appends a bounded context section to
-// requirement without exceeding the 20,000-rune Task requirement limit.
-// External non-Owner tainted runs never mount Sponsor Personal Wiki pages.
+// Wiki pages for ownerActorID (which MUST come from the caller's bound
+// UserArtifactOwnerActorID, never a fallback to SponsorActorID) and appends a
+// bounded context section to requirement without exceeding the 20,000-rune Task
+// requirement limit. External non-Owner tainted runs never mount Personal Wiki pages.
 func MountPersonalWikiContextInTx(
 	ctx context.Context,
 	queries *store.Queries,
 	tenantID, ownerActorID, selector, taskName, requirement string,
 	tainted bool,
 ) (string, []string, error) {
-	if selector == "" || tainted || ownerActorID == "" || queries == nil {
+	ownerActorID = strings.TrimSpace(ownerActorID)
+	normalizedSelector, err := NormalizeWikiContextSelector(selector)
+	if err != nil {
+		return requirement, nil, err
+	}
+	if normalizedSelector == "" || tainted || ownerActorID == "" || queries == nil {
 		return requirement, nil, nil
 	}
 	remainingBudget := maxTaskRequirementRunes - utf8.RuneCountInString(requirement) - 4
@@ -101,7 +121,7 @@ func MountPersonalWikiContextInTx(
 			UpdatedAt: row.UpdatedAt.Time.UTC(),
 		})
 	}
-	block, mounted := SelectAndFormatWikiContextPages(selector, taskName, requirement, candidates, blockBudget)
+	block, mounted := SelectAndFormatWikiContextPages(normalizedSelector, taskName, requirement, candidates, blockBudget)
 	if block == "" || len(mounted) == 0 {
 		return requirement, nil, nil
 	}
@@ -132,6 +152,16 @@ func SelectAndFormatWikiContextPages(
 
 	autoMode := strings.EqualFold(selector, "auto")
 	normalizedSelector := canonicalizeWikiContextKey(selector)
+	if !autoMode {
+		if normalizedSelector == "" || strings.Contains(selector, "..") || strings.ContainsRune(selector, '\\') {
+			return "", nil
+		}
+		for _, segment := range strings.Split(normalizedSelector, "/") {
+			if segment == "" || segment == "." || segment == ".." {
+				return "", nil
+			}
+		}
+	}
 	lowerSelector := strings.ToLower(normalizedSelector)
 	selectorSlug := lastPathSegment(lowerSelector)
 	autoTokens := map[string]int{}
@@ -206,11 +236,15 @@ func SelectAndFormatWikiContextPages(
 		if score < minThreshold {
 			continue
 		}
+		excerpt := compactWikiContextExcerpt(content, maxWikiContextExcerptRunes)
+		if excerpt == "" {
+			continue
+		}
 		scored = append(scored, scoredCandidate{
 			canonicalKey: canonicalKey,
 			collection:   collection,
 			title:        title,
-			excerpt:      compactWikiContextExcerpt(content, maxWikiContextExcerptRunes),
+			excerpt:      excerpt,
 			score:        score,
 			updatedAt:    cand.UpdatedAt,
 		})
@@ -265,15 +299,18 @@ func SelectAndFormatWikiContextPages(
 }
 
 func canonicalizeWikiContextKey(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimLeft(trimmed, "/")
-	if strings.HasSuffix(strings.ToLower(trimmed), ".md") {
-		trimmed = trimmed[:len(trimmed)-3]
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	trimmed = strings.Trim(trimmed, "/")
+	if trimmed == "" || trimmed == ".md" || strings.HasSuffix(trimmed, "/.md") {
+		return ""
 	}
-	if strings.HasSuffix(strings.ToLower(trimmed), "/index") {
-		trimmed = trimmed[:len(trimmed)-len("/index")]
+	if strings.HasSuffix(trimmed, ".md") {
+		trimmed = strings.TrimRight(trimmed[:len(trimmed)-3], "/")
 	}
-	return strings.TrimRight(trimmed, "/")
+	if strings.HasSuffix(trimmed, "/index") {
+		trimmed = strings.TrimRight(trimmed[:len(trimmed)-len("/index")], "/")
+	}
+	return strings.Trim(trimmed, "/")
 }
 
 func firstPathSegment(path string) string {
@@ -322,20 +359,19 @@ func extractWikiContextTitle(canonicalKey, content string) string {
 
 func compactWikiContextExcerpt(content string, maxRunes int) string {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	cleaned := make([]string, 0, len(lines))
-	inFrontmatter := false
-	for i, line := range lines {
+	startIdx := 0
+	if len(lines) > 1 && strings.TrimSpace(lines[0]) == "---" {
+		if closeIdx := findClosingFrontmatterDelimiter(lines); closeIdx > 0 {
+			startIdx = closeIdx + 1
+		} else {
+			// Leading "---" without a closing YAML frontmatter delimiter is a
+			// Markdown horizontal rule; preserve the body that follows.
+			startIdx = 1
+		}
+	}
+	cleaned := make([]string, 0, len(lines)-startIdx)
+	for _, line := range lines[startIdx:] {
 		trimmed := strings.TrimSpace(line)
-		if i == 0 && trimmed == "---" {
-			inFrontmatter = true
-			continue
-		}
-		if inFrontmatter {
-			if trimmed == "---" {
-				inFrontmatter = false
-			}
-			continue
-		}
 		if trimmed == "" {
 			if len(cleaned) > 0 && cleaned[len(cleaned)-1] != "" {
 				cleaned = append(cleaned, "")
@@ -353,6 +389,51 @@ func compactWikiContextExcerpt(content string, maxRunes int) string {
 		return joined
 	}
 	return truncateWikiContextRunes(joined, maxRunes-1) + "…"
+}
+
+func findClosingFrontmatterDelimiter(lines []string) int {
+	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "---" {
+		return -1
+	}
+	hasYAMLKey := false
+	nonEmpty := 0
+	for i := 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "---" {
+			if nonEmpty == 0 || hasYAMLKey {
+				return i
+			}
+			return -1
+		}
+		if trimmed == "" {
+			continue
+		}
+		nonEmpty++
+		if strings.HasPrefix(trimmed, "# ") || strings.HasPrefix(trimmed, "## ") || strings.HasPrefix(trimmed, "### ") {
+			return -1
+		}
+		if isYAMLFrontmatterKeyLine(lines[i]) {
+			hasYAMLKey = true
+		}
+	}
+	return -1
+}
+
+func isYAMLFrontmatterKeyLine(line string) bool {
+	if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '-' || line[0] == '#' {
+		return false
+	}
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := line[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func addWikiContextTokens(dest map[string]int, text string, weight int) {

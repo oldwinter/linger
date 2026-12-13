@@ -118,16 +118,13 @@ type WikiCandidateAnnotation struct {
 }
 
 // NormalizeWikiPageKey converts any Wiki page path (such as `/projects/foo.md`,
-// `projects/foo/index.md`, or `projects/foo`) into its canonical key
-// (`projects/foo`). It rejects path traversal, backslashes, control characters,
-// and empty or overlong keys.
+// `projects/foo/index.md`, `Projects/Foo.md/`, or `projects/foo`) into its
+// lowercase canonical key (`projects/foo`). It rejects path traversal,
+// backslashes, control characters, degenerate `.md` stems, and empty or
+// overlong keys.
 func NormalizeWikiPageKey(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimLeft(trimmed, "/")
-	if trimmed == "" || len(trimmed) > MaxWikiPageKeyBytes {
-		return "", ErrInvalidInput
-	}
-	if strings.ContainsRune(trimmed, '\\') || !utf8.ValidString(trimmed) {
+	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, '\\') {
 		return "", ErrInvalidInput
 	}
 	for _, r := range trimmed {
@@ -135,13 +132,20 @@ func NormalizeWikiPageKey(raw string) (string, error) {
 			return "", ErrInvalidInput
 		}
 	}
-	if strings.HasSuffix(strings.ToLower(trimmed), ".md") {
-		trimmed = trimmed[:len(trimmed)-3]
+	trimmed = strings.ToLower(strings.Trim(trimmed, "/"))
+	if trimmed == "" || len(trimmed) > MaxWikiPageKeyBytes {
+		return "", ErrInvalidInput
 	}
-	if strings.HasSuffix(strings.ToLower(trimmed), "/index") {
-		trimmed = trimmed[:len(trimmed)-len("/index")]
+	if trimmed == ".md" || strings.HasSuffix(trimmed, "/.md") {
+		return "", ErrInvalidInput
 	}
-	trimmed = strings.TrimRight(trimmed, "/")
+	if strings.HasSuffix(trimmed, ".md") {
+		trimmed = strings.TrimRight(trimmed[:len(trimmed)-3], "/")
+	}
+	if strings.HasSuffix(trimmed, "/index") {
+		trimmed = strings.TrimRight(trimmed[:len(trimmed)-len("/index")], "/")
+	}
+	trimmed = strings.Trim(trimmed, "/")
 	if trimmed == "" || len(trimmed) > MaxWikiPageKeyBytes {
 		return "", ErrInvalidInput
 	}

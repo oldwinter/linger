@@ -190,6 +190,9 @@ func (v *Vault) Pseudonymize(sessionID string, text string, findings []Finding) 
 
 // Lookup returns the original value for placeholder in sessionID, if present and unexpired.
 func (v *Vault) Lookup(sessionID, placeholder string) (string, bool) {
+	if v == nil {
+		return "", false
+	}
 	now := v.now()
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -216,6 +219,9 @@ func (v *Vault) Lookup(sessionID, placeholder string) (string, bool) {
 
 // HasSession reports whether sessionID currently holds any unexpired mappings.
 func (v *Vault) HasSession(sessionID string) bool {
+	if v == nil {
+		return false
+	}
 	now := v.now()
 	v.mu.RLock()
 	sess := v.sessions[sessionID]
@@ -231,10 +237,23 @@ func (v *Vault) HasSession(sessionID string) bool {
 // RehydrateText restores every known placeholder for sessionID in text and
 // returns the restored text and the count of restored placeholder occurrences.
 func (v *Vault) RehydrateText(sessionID, text string) (string, int) {
-	if text == "" || !v.HasSession(sessionID) {
+	if v == nil || text == "" || !v.HasSession(sessionID) {
 		return text, 0
 	}
 	rehydrator := NewStreamRehydrator(v, sessionID)
+	out := rehydrator.Process(text) + rehydrator.Flush()
+	return out, rehydrator.RehydratedCount()
+}
+
+// RehydrateJSONStringText restores placeholders embedded inside a JSON-encoded
+// string fragment (such as tool-call arguments or partial_json), escaping each
+// restored Vault value as JSON string content so quotes, backslashes, and
+// control characters cannot corrupt JSON syntax or inject sibling keys.
+func (v *Vault) RehydrateJSONStringText(sessionID, text string) (string, int) {
+	if v == nil || text == "" || !v.HasSession(sessionID) {
+		return text, 0
+	}
+	rehydrator := newJSONStringStreamRehydrator(v, sessionID)
 	out := rehydrator.Process(text) + rehydrator.Flush()
 	return out, rehydrator.RehydratedCount()
 }
