@@ -372,11 +372,17 @@ func (a *App) deleteAgentWebhook(c *gin.Context) {
 	})
 }
 
+type agentWebhookDeliveriesRunner func(ctx context.Context, auth webhook.Authority, hookID string, limit int) (webhook.Endpoint, []webhook.Delivery, error)
+
 func (a *App) listAgentWebhookDeliveries(c *gin.Context) {
 	auth, ok := a.agentWebhookAuthority(c, webhook.ActionWebhookDeliveries)
 	if !ok {
 		return
 	}
+	a.listAgentWebhookDeliveriesWithRunner(c, auth, a.webhooks.ListDeliveriesWithEndpoint)
+}
+
+func (a *App) listAgentWebhookDeliveriesWithRunner(c *gin.Context, auth webhook.Authority, runList agentWebhookDeliveriesRunner) {
 	var request teamhubapi.AgentWebhookDeliveriesRequest
 	if decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10), &request, "one webhook deliveries query object is required") != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook deliveries request is invalid")
@@ -390,7 +396,7 @@ func (a *App) listAgentWebhookDeliveries(c *gin.Context) {
 	if request.Limit != nil {
 		limit = *request.Limit
 	}
-	deliveries, err := a.webhooks.ListDeliveries(c.Request.Context(), auth, hookID, limit)
+	ep, deliveries, err := runList(c.Request.Context(), auth, hookID, limit)
 	if a.writeAgentWebhookError(c, "list agent webhook deliveries", err) {
 		return
 	}
@@ -400,7 +406,7 @@ func (a *App) listAgentWebhookDeliveries(c *gin.Context) {
 		if a.writeAgentWebhookError(c, "list agent webhook deliveries", err) {
 			return
 		}
-		out = append(out, agentWebhookDeliveryModel(delivery, agentHookID))
+		out = append(out, agentWebhookDeliveryModel(delivery, agentHookID, ep.Filters.SubjectFrom))
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubapi.WebhookDeliveryList{Items: out})
@@ -956,11 +962,12 @@ func publicWebhookDeliveryModel(d webhook.Delivery) httpapi.WebhookDelivery {
 	return model
 }
 
-func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string) teamhubapi.WebhookDelivery {
-	summary := d.PayloadSummary
-	if summary == nil {
-		summary = map[string]any{}
+func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string, subjectFromHints ...string) teamhubapi.WebhookDelivery {
+	realHookID := ""
+	if d.WebhookID != "" && d.WebhookID != agentWebhookID {
+		realHookID = d.WebhookID
 	}
+	summary := webhook.RedactSensitiveTokenInMap(webhook.RedactPreviewMap(d.PayloadSummary), realHookID)
 	model := teamhubapi.WebhookDelivery{
 		Id:             d.ID,
 		WebhookId:      agentWebhookID,
@@ -971,11 +978,11 @@ func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string) teamhu
 		ReceivedAt:     d.ReceivedAt,
 	}
 	if d.EventType != "" {
-		eventType := d.EventType
+		eventType := webhook.RedactSensitiveToken(webhook.RedactSubjectKey(d.EventType), realHookID)
 		model.EventType = &eventType
 	}
 	if d.SubjectKey != "" {
-		subjectKey := d.SubjectKey
+		subjectKey := webhook.RedactSensitiveToken(webhook.RedactSubjectKey(d.SubjectKey, subjectFromHints...), realHookID)
 		model.SubjectKey = &subjectKey
 	}
 	if d.ErrorCode != "" {
@@ -989,6 +996,10 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 	agentHookID, err := a.encodeAgentWebhookID(auth, result.Endpoint.ID)
 	if err != nil {
 		return teamhubapi.AgentWebhookCheckResponse{}, err
+	}
+	realHookID := ""
+	if result.Endpoint.ID != "" && result.Endpoint.ID != agentHookID {
+		realHookID = result.Endpoint.ID
 	}
 	allSubjectHints := make([]string, 0, 1+len(subjectFromHints))
 	allSubjectHints = append(allSubjectHints, result.Endpoint.Filters.SubjectFrom)
@@ -1004,7 +1015,7 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 				Reason:    failure.Reason,
 			})
 		}
-		preview := webhook.RedactPreviewMap(item.PickedPreview)
+		preview := webhook.RedactSensitiveTokenInMap(webhook.RedactPreviewMap(item.PickedPreview), realHookID)
 		entry := teamhubapi.AgentWebhookCheckItem{
 			Matched:       item.Matched,
 			Indeterminate: item.Indeterminate,
@@ -1024,7 +1035,7 @@ func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.Chec
 			entry.ReceivedAt = &ts
 		}
 		if item.SubjectKey != "" {
-			subj := webhook.RedactSubjectKey(item.SubjectKey, allSubjectHints...)
+			subj := webhook.RedactSensitiveToken(webhook.RedactSubjectKey(item.SubjectKey, allSubjectHints...), realHookID)
 			entry.SubjectKey = &subj
 		}
 		if item.Note != "" {

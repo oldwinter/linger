@@ -450,12 +450,21 @@ func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) err
 // ListDeliveries returns recent delivery records (within the 7-day retention
 // window) for an owner's webhook endpoint.
 func (s *Service) ListDeliveries(ctx context.Context, auth Authority, hookID string, limit int) ([]Delivery, error) {
+	_, deliveries, err := s.ListDeliveriesWithEndpoint(ctx, auth, hookID, limit)
+	return deliveries, err
+}
+
+// ListDeliveriesWithEndpoint returns the owning endpoint metadata alongside its
+// recent delivery records (within the 7-day retention window) so Agent API
+// presenters can apply subject_from-aware redaction without an extra lookup.
+func (s *Service) ListDeliveriesWithEndpoint(ctx context.Context, auth Authority, hookID string, limit int) (Endpoint, []Delivery, error) {
 	hookID = strings.TrimSpace(hookID)
 	if !hookIDPattern.MatchString(hookID) {
-		return nil, ErrNotFound
+		return Endpoint{}, nil, ErrNotFound
 	}
-	if _, err := s.Get(ctx, auth, hookID); err != nil {
-		return nil, err
+	ep, err := s.Get(ctx, auth, hookID)
+	if err != nil {
+		return Endpoint{}, nil, err
 	}
 	limit = clampListLimit(limit)
 	rows, err := store.New(s.pool).ListWebhookDeliveriesForOwner(ctx, store.ListWebhookDeliveriesForOwnerParams{
@@ -465,13 +474,13 @@ func (s *Service) ListDeliveries(ctx context.Context, auth Authority, hookID str
 		ListLimit:    int32(limit),
 	})
 	if err != nil {
-		return nil, err
+		return Endpoint{}, nil, err
 	}
 	out := make([]Delivery, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, deliveryFromStore(row))
 	}
-	return out, nil
+	return ep, out, nil
 }
 
 // Check performs a read-only dry-run of a webhook endpoint's declarative

@@ -24,6 +24,17 @@ const (
 	// DirectReportBoundedContentScope is the server-enforced disclosure scope attached to every direct_report role.
 	DirectReportBoundedContentScope = "Only this scenario's deliverable (no extra memory or permissions)"
 
+	// Server-enforced bounds aligned with migrations/00999_another_me_crew.sql CHECK constraints
+	// and crewDiagnosisOutputSchemaWithMode maxItems limits so invalid drafts or overrides fail
+	// cleanly at validation time instead of tripping PostgreSQL 23514/22021 errors during ApplySuggestion.
+	maxCrewOperationsPerSuggestion = 6
+	maxCrewKeyRunes                = 80
+	maxCrewNameRunes               = 80
+	maxCrewResponsibilityRunes     = 240
+	maxCrewMatterKeyRunes          = 128
+	maxCrewOperationIDRunes        = 64
+	maxCrewModelUsedRunes          = 120
+
 	draftErrDuplicateOperationID = "duplicate_operation_id"
 	draftErrDuplicateTarget      = "duplicate_operation_target"
 	draftErrMissingParent        = "missing_parent"
@@ -223,11 +234,102 @@ func ParseAndValidateDiagnosisDraft(raw []byte, input DiagnosisInput, modelUsed 
 	if err := json.Unmarshal(raw, &draft); err != nil {
 		return DiagnosisDraft{}, fmt.Errorf("%w: invalid JSON: %w", ErrInvalidModelOutput, err)
 	}
-	draft.ModelUsed = strings.TrimSpace(modelUsed)
+	draft.ModelUsed = sanitizeModelUsed(modelUsed)
 	if err := validateDiagnosisDraft(&draft, input); err != nil {
 		return DiagnosisDraft{}, err
 	}
 	return draft, nil
+}
+
+func sanitizeModelUsed(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r == 0 || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return clipRunes(b.String(), maxCrewModelUsedRunes)
+}
+
+func hasDisallowedControlOrInvalidUTF8(s string, allowMultilineWhitespace bool) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r == 0 {
+			return true
+		}
+		if allowMultilineWhitespace && (r == '\n' || r == '\r' || r == '\t') {
+			continue
+		}
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateCrewBoundedText(raw, fieldName string, maxRunes int, allowMultiline bool, baseErr error) (string, error) {
+	if hasDisallowedControlOrInvalidUTF8(raw, allowMultiline) {
+		return "", fmt.Errorf("%w: %s contains disallowed control characters or invalid UTF-8", baseErr, fieldName)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxRunes {
+		return "", fmt.Errorf("%w: %s must be 1..%d characters", baseErr, fieldName, maxRunes)
+	}
+	return trimmed, nil
+}
+
+func validateCrewOptionalText(ptr *string, fieldName string, maxRunes int, allowMultiline bool, baseErr error) error {
+	if ptr == nil {
+		return nil
+	}
+	if hasDisallowedControlOrInvalidUTF8(*ptr, allowMultiline) {
+		return fmt.Errorf("%w: %s contains disallowed control characters or invalid UTF-8", baseErr, fieldName)
+	}
+	trimmed := strings.TrimSpace(*ptr)
+	if trimmed != "" && maxRunes > 0 && utf8.RuneCountInString(trimmed) > maxRunes {
+		return fmt.Errorf("%w: %s must be at most %d characters", baseErr, fieldName, maxRunes)
+	}
+	*ptr = trimmed
+	return nil
+}
+
+func validateOperationTextConstraints(op *httpapi.CrewProposedOperation, baseErr error) error {
+	opID, err := validateCrewBoundedText(op.OperationId, "operation_id", maxCrewOperationIDRunes, false, baseErr)
+	if err != nil {
+		return err
+	}
+	op.OperationId = opID
+	if hasDisallowedControlOrInvalidUTF8(op.TargetLabel, false) {
+		return fmt.Errorf("%w: operation %q target_label contains disallowed control characters or invalid UTF-8", baseErr, op.OperationId)
+	}
+	if hasDisallowedControlOrInvalidUTF8(op.BeforeSummary, true) {
+		return fmt.Errorf("%w: operation %q before_summary contains disallowed control characters or invalid UTF-8", baseErr, op.OperationId)
+	}
+	if hasDisallowedControlOrInvalidUTF8(op.AfterSummary, true) {
+		return fmt.Errorf("%w: operation %q after_summary contains disallowed control characters or invalid UTF-8", baseErr, op.OperationId)
+	}
+	if hasDisallowedControlOrInvalidUTF8(op.ImpactScope, true) {
+		return fmt.Errorf("%w: operation %q impact_scope contains disallowed control characters or invalid UTF-8", baseErr, op.OperationId)
+	}
+	if err := validateCrewOptionalText(op.Payload.GroupKey, "group_key", maxCrewKeyRunes, false, baseErr); err != nil {
+		return err
+	}
+	if err := validateCrewOptionalText(op.Payload.GroupName, "group_name", maxCrewNameRunes, false, baseErr); err != nil {
+		return err
+	}
+	if err := validateCrewOptionalText(op.Payload.ScenarioKey, "scenario_key", maxCrewKeyRunes, false, baseErr); err != nil {
+		return err
+	}
+	if err := validateCrewOptionalText(op.Payload.ScenarioName, "scenario_name", maxCrewNameRunes, false, baseErr); err != nil {
+		return err
+	}
+	if err := validateCrewOptionalText(op.Payload.Responsibility, "responsibility", maxCrewResponsibilityRunes, false, baseErr); err != nil {
+		return err
+	}
+	return nil
 }
 
 func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
@@ -239,15 +341,55 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 	if !validEffectiveTemplateKind(draft.RecommendedTemplate) {
 		return fmt.Errorf("%w: invalid recommended_template %q", ErrInvalidModelOutput, draft.RecommendedTemplate)
 	}
-	draft.MatterKey = strings.TrimSpace(draft.MatterKey)
+	matterKey, err := validateCrewBoundedText(draft.MatterKey, "matter_key", maxCrewMatterKeyRunes, false, ErrInvalidModelOutput)
+	if err != nil {
+		return err
+	}
+	draft.MatterKey = matterKey
+	draft.ModelUsed = sanitizeModelUsed(draft.ModelUsed)
+	if hasDisallowedControlOrInvalidUTF8(draft.Headline, false) ||
+		hasDisallowedControlOrInvalidUTF8(draft.Summary, true) ||
+		hasDisallowedControlOrInvalidUTF8(draft.WarmNote, true) ||
+		hasDisallowedControlOrInvalidUTF8(draft.UncertaintyNote, true) ||
+		hasDisallowedControlOrInvalidUTF8(draft.ClarifyingQuestion, false) {
+		return fmt.Errorf("%w: draft text fields contain disallowed control characters or invalid UTF-8", ErrInvalidModelOutput)
+	}
 	draft.Headline = clipRunes(draft.Headline, 160)
 	draft.Summary = clipRunes(draft.Summary, 600)
 	draft.WarmNote = clipRunes(draft.WarmNote, 200)
 	draft.UncertaintyNote = clipRunes(draft.UncertaintyNote, 280)
 	draft.ClarifyingQuestion = clipRunes(draft.ClarifyingQuestion, 280)
-	if draft.MatterKey == "" || utf8.RuneCountInString(draft.MatterKey) > 128 ||
-		!hasMeaningfulText(draft.Headline) || !hasMeaningfulText(draft.Summary) {
+	if !hasMeaningfulText(draft.Headline) || !hasMeaningfulText(draft.Summary) {
 		return fmt.Errorf("%w: matter_key, natural headline, and summary are required", ErrInvalidModelOutput)
+	}
+	for i := range draft.SuggestedFocusPrompts {
+		if hasDisallowedControlOrInvalidUTF8(draft.SuggestedFocusPrompts[i], false) {
+			return fmt.Errorf("%w: suggested_focus_prompts[%d] contains disallowed control characters or invalid UTF-8", ErrInvalidModelOutput, i)
+		}
+		draft.SuggestedFocusPrompts[i] = clipRunes(draft.SuggestedFocusPrompts[i], 80)
+	}
+	if draft.DryRunExample != nil {
+		if hasDisallowedControlOrInvalidUTF8(draft.DryRunExample.SampleRequest, true) ||
+			hasDisallowedControlOrInvalidUTF8(draft.DryRunExample.BeforeSummary, true) {
+			return fmt.Errorf("%w: dry_run_example contains disallowed control characters or invalid UTF-8", ErrInvalidModelOutput)
+		}
+		for i, step := range draft.DryRunExample.AfterSteps {
+			if hasDisallowedControlOrInvalidUTF8(step.StepLabel, false) ||
+				(step.OperationId != nil && hasDisallowedControlOrInvalidUTF8(*step.OperationId, false)) ||
+				(step.ActorId != nil && hasDisallowedControlOrInvalidUTF8(*step.ActorId, false)) {
+				return fmt.Errorf("%w: dry_run_example.after_steps[%d] contains disallowed control characters or invalid UTF-8", ErrInvalidModelOutput, i)
+			}
+		}
+	}
+	if draft.OutOfScopeFollowups == nil {
+		draft.OutOfScopeFollowups = []httpapi.CrewOutOfScopeFollowup{}
+	}
+	for i := range draft.OutOfScopeFollowups {
+		if hasDisallowedControlOrInvalidUTF8(draft.OutOfScopeFollowups[i].Summary, true) {
+			return fmt.Errorf("%w: out_of_scope_followups[%d] contains disallowed control characters or invalid UTF-8", ErrInvalidModelOutput, i)
+		}
+		draft.OutOfScopeFollowups[i].RequiresSeparateConfirmation = true
+		draft.OutOfScopeFollowups[i].Summary = clipRunes(draft.OutOfScopeFollowups[i].Summary, 240)
 	}
 
 	hasUsageEvidence := len(input.Evidence.Items) > 0
@@ -258,6 +400,9 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 	}
 	for i := range draft.Facts {
 		fact := &draft.Facts[i]
+		if hasDisallowedControlOrInvalidUTF8(fact.Statement, true) {
+			return fmt.Errorf("%w: fact statement contains disallowed control characters or invalid UTF-8", ErrInvalidModelOutput)
+		}
 		fact.Statement = clipRunes(fact.Statement, 280)
 		if fact.Statement == "" {
 			return fmt.Errorf("%w: fact statement is empty", ErrInvalidModelOutput)
@@ -284,6 +429,9 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 	}
 	for i := range draft.Bottlenecks {
 		b := &draft.Bottlenecks[i]
+		if hasDisallowedControlOrInvalidUTF8(b.Kind, false) || hasDisallowedControlOrInvalidUTF8(b.Summary, true) {
+			return fmt.Errorf("%w: bottleneck contains disallowed control characters or invalid UTF-8", ErrInvalidModelOutput)
+		}
 		b.Kind = clipRunes(b.Kind, 64)
 		b.Summary = clipRunes(b.Summary, 280)
 		if b.Kind == "" || b.Summary == "" {
@@ -314,6 +462,9 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 	if len(draft.Operations) == 0 {
 		return fmt.Errorf("%w: propose verdict requires at least one operation", ErrInvalidModelOutput)
 	}
+	if len(draft.Operations) > maxCrewOperationsPerSuggestion {
+		return fmt.Errorf("%w: propose verdict may include at most %d operations (got %d)", ErrInvalidModelOutput, maxCrewOperationsPerSuggestion, len(draft.Operations))
+	}
 	if !hasUsageEvidence && !hasUserGoal {
 		return fmt.Errorf("%w: cannot propose changes with neither usage evidence nor a user focus_prompt", ErrInvalidModelOutput)
 	}
@@ -342,13 +493,6 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 	}
 	syncEntryOnlyScenarioSummaries(draft.Operations, existingScenarios, allOwnerHelpers)
 	draft.Headline, draft.Summary = buildEffectiveChangesSummary(orderedResolved, simGroups, simScenarios, allOwnerHelpers)
-	if draft.OutOfScopeFollowups == nil {
-		draft.OutOfScopeFollowups = []httpapi.CrewOutOfScopeFollowup{}
-	}
-	for i := range draft.OutOfScopeFollowups {
-		draft.OutOfScopeFollowups[i].RequiresSeparateConfirmation = true
-		draft.OutOfScopeFollowups[i].Summary = clipRunes(draft.OutOfScopeFollowups[i].Summary, 240)
-	}
 	return nil
 }
 
@@ -472,9 +616,8 @@ func validateProposedOperation(
 	allOwnerHelpers map[string]HelperRecord,
 	hasUsageEvidence bool,
 ) error {
-	op.OperationId = strings.TrimSpace(op.OperationId)
-	if op.OperationId == "" || utf8.RuneCountInString(op.OperationId) > 64 {
-		return fmt.Errorf("%w: invalid operation_id", ErrInvalidModelOutput)
+	if err := validateOperationTextConstraints(op, ErrInvalidModelOutput); err != nil {
+		return err
 	}
 	if _, dup := seenOps[op.OperationId]; dup {
 		return newDraftValidationError(draftErrDuplicateOperationID, "duplicate operation_id %q", op.OperationId)
@@ -572,7 +715,7 @@ func validateProposedOperation(
 	if op.Payload.HandoffMode != nil && !validHandoffMode(*op.Payload.HandoffMode) {
 		return fmt.Errorf("%w: invalid handoff_mode", ErrInvalidModelOutput)
 	}
-	if err := validateOperationRequiredPayload(op); err != nil {
+	if err := validateOperationRequiredPayload(op, ErrInvalidModelOutput); err != nil {
 		return err
 	}
 	if err := validateHandoffRecipient(*op, ErrInvalidModelOutput); err != nil {
@@ -638,27 +781,27 @@ func validateHandoffRecipient(op httpapi.CrewProposedOperation, baseErr error) e
 	return nil
 }
 
-func validateOperationRequiredPayload(op *httpapi.CrewProposedOperation) error {
+func validateOperationRequiredPayload(op *httpapi.CrewProposedOperation, baseErr error) error {
 	switch op.Kind {
 	case httpapi.CrewOpUpsertGroup:
 		if derefStr(op.Payload.GroupKey) == "" || derefStr(op.Payload.GroupName) == "" {
-			return fmt.Errorf("%w: upsert_group requires group_key and group_name", ErrInvalidModelOutput)
+			return fmt.Errorf("%w: upsert_group requires group_key and group_name", baseErr)
 		}
 	case httpapi.CrewOpAssignGroupMember, httpapi.CrewOpRemoveGroupMember:
 		if derefStr(op.Payload.GroupKey) == "" || derefStr(op.TargetActorId) == "" {
-			return fmt.Errorf("%w: %s requires group_key and target_actor_id", ErrInvalidModelOutput, op.Kind)
+			return fmt.Errorf("%w: %s requires group_key and target_actor_id", baseErr, op.Kind)
 		}
 	case httpapi.CrewOpUpsertScenario:
 		if derefStr(op.Payload.ScenarioKey) == "" || derefStr(op.Payload.ScenarioName) == "" || derefStr(op.Payload.EntryAgentActorId) == "" {
-			return fmt.Errorf("%w: upsert_scenario requires scenario_key, scenario_name, and entry_agent_actor_id", ErrInvalidModelOutput)
+			return fmt.Errorf("%w: upsert_scenario requires scenario_key, scenario_name, and entry_agent_actor_id", baseErr)
 		}
 	case httpapi.CrewOpSetScenarioRole:
 		if derefStr(op.Payload.ScenarioKey) == "" || derefStr(op.TargetActorId) == "" || derefStr(op.Payload.Responsibility) == "" {
-			return fmt.Errorf("%w: set_scenario_role requires scenario_key, target_actor_id, and responsibility", ErrInvalidModelOutput)
+			return fmt.Errorf("%w: set_scenario_role requires scenario_key, target_actor_id, and responsibility", baseErr)
 		}
 	case httpapi.CrewOpRemoveScenarioRole:
 		if derefStr(op.Payload.ScenarioKey) == "" || derefStr(op.TargetActorId) == "" {
-			return fmt.Errorf("%w: remove_scenario_role requires scenario_key and target_actor_id", ErrInvalidModelOutput)
+			return fmt.Errorf("%w: remove_scenario_role requires scenario_key and target_actor_id", baseErr)
 		}
 	}
 	return nil

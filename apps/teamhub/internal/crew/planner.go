@@ -30,6 +30,15 @@ func ResolveSelectedOperations(
 	if len(selectedIDs) == 0 {
 		return nil, fmt.Errorf("%w: at least one operation must be selected", ErrInvalid)
 	}
+	if len(suggestion.Operations) > maxCrewOperationsPerSuggestion {
+		return nil, fmt.Errorf("%w: suggestion exceeds maximum of %d operations", ErrInvalid, maxCrewOperationsPerSuggestion)
+	}
+	if len(selectedIDs) > maxCrewOperationsPerSuggestion {
+		return nil, fmt.Errorf("%w: selected_operation_ids exceeds maximum of %d operations", ErrInvalid, maxCrewOperationsPerSuggestion)
+	}
+	if len(overrides) > maxCrewOperationsPerSuggestion {
+		return nil, fmt.Errorf("%w: operation_overrides exceeds maximum of %d operations", ErrInvalid, maxCrewOperationsPerSuggestion)
+	}
 	byID := make(map[string]httpapi.CrewProposedOperation, len(suggestion.Operations))
 	indexByID := make(map[string]int, len(suggestion.Operations))
 	for i, op := range suggestion.Operations {
@@ -38,6 +47,9 @@ func ResolveSelectedOperations(
 	}
 	overrideByID := make(map[string]httpapi.CrewOperationOverride, len(overrides))
 	for _, ov := range overrides {
+		if hasDisallowedControlOrInvalidUTF8(ov.OperationId, false) {
+			return nil, fmt.Errorf("%w: override operation_id contains disallowed control characters or invalid UTF-8", ErrInvalid)
+		}
 		id := strings.TrimSpace(ov.OperationId)
 		if id == "" {
 			return nil, fmt.Errorf("%w: override operation_id is required", ErrInvalid)
@@ -53,6 +65,9 @@ func ResolveSelectedOperations(
 	explicitEntryOps := make(map[string]bool)
 	resolved := make([]ResolvedOperation, 0, len(selectedIDs))
 	for _, rawID := range selectedIDs {
+		if hasDisallowedControlOrInvalidUTF8(rawID, false) {
+			return nil, fmt.Errorf("%w: selected operation_id contains disallowed control characters or invalid UTF-8", ErrInvalid)
+		}
 		id := strings.TrimSpace(rawID)
 		if id == "" {
 			return nil, fmt.Errorf("%w: selected operation_id cannot be empty", ErrInvalid)
@@ -75,6 +90,12 @@ func ResolveSelectedOperations(
 			if entryUpdated {
 				explicitEntryOps[id] = true
 			}
+		}
+		if err := validateOperationTextConstraints(&op, ErrInvalid); err != nil {
+			return nil, err
+		}
+		if err := validateOperationRequiredPayload(&op, ErrInvalid); err != nil {
+			return nil, err
 		}
 		if err := verifyOperationHelpers(op, helpers); err != nil {
 			return nil, err
@@ -250,9 +271,9 @@ func applyOperationOverride(
 		if op.Kind != httpapi.CrewOpUpsertGroup {
 			return false, fmt.Errorf("%w: operation %q (%s) does not support group_name override", ErrInvalid, op.OperationId, op.Kind)
 		}
-		name := strings.TrimSpace(*ov.GroupName)
-		if name == "" || len([]rune(name)) > 80 {
-			return false, fmt.Errorf("%w: override group_name must be 1..80 characters", ErrInvalid)
+		name, err := validateCrewBoundedText(*ov.GroupName, "override group_name", maxCrewNameRunes, false, ErrInvalid)
+		if err != nil {
+			return false, err
 		}
 		op.Payload.GroupName = &name
 		if op.TargetKind == httpapi.CrewOpTargetGroup {

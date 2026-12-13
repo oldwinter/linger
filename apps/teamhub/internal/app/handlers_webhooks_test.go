@@ -383,3 +383,201 @@ func TestCheckAgentWebhookHTTPSizeLimitsAndDeepRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestListAgentWebhookDeliveriesRedactsCredentialsSubjectAndRealHookID(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.Config{
+			SigningKey: "test-signing-key-seed-for-webhook-deliveries",
+		},
+	}
+	auth := webhook.Authority{TenantID: "tenant_1", OwnerActorID: "actor_human", CreatedByActorID: "actor_agent"}
+	realID := "wh_0123456789abcdef0123456789abcdef"
+	handle, err := a.encodeAgentWebhookID(auth, realID)
+	if err != nil {
+		t.Fatalf("encodeAgentWebhookID: %v", err)
+	}
+	now := time.Now().UTC()
+
+	forbiddenSecrets := []string{
+		realID,
+		"/hooks/v1/",
+		"Bearer super_secret_delivery_jwt",
+		"sk_live_secret_api_key_999",
+		"whsec_delivery_signing_secret_123",
+		"whsec_subject_secret_456",
+		"raw_sensitive_subject_value_789",
+		"AKIAIOSFODNN7EXAMPLE",
+		"ghp_1234567890abcdef1234567890abcdef1234",
+		"github_pat_11AAAAAA_secret_token",
+		"Basic dXNlcjpwYXNz",
+		"sk-proj-secret1234567890",
+		"BEGIN RSA PRIVATE KEY",
+	}
+
+	runner := func(_ context.Context, _ webhook.Authority, hookID string, _ int) (webhook.Endpoint, []webhook.Delivery, error) {
+		if hookID != realID {
+			t.Fatalf("runner received hookID=%q want %q", hookID, realID)
+		}
+		ep := webhook.Endpoint{
+			ID:      realID,
+			Name:    "Delivery Hook",
+			Adapter: webhook.AdapterStandard,
+			Enabled: true,
+			Filters: webhook.FilterConfig{SubjectFrom: "auth.secret"},
+		}
+		deliveries := []webhook.Delivery{
+			{
+				ID:         "whd_secret_1",
+				WebhookID:  realID,
+				Adapter:    webhook.AdapterStandard,
+				EventType:  "push",
+				SubjectKey: "whsec_subject_secret_456",
+				Status:     "accepted",
+				HTTPStatus: 202,
+				PayloadSummary: map[string]any{
+					"action":      "opened",
+					"api_key":     "sk_live_secret_api_key_999",
+					"ingest_path": "/hooks/v1/" + realID,
+					"headers": map[string]any{
+						"Authorization": "Bearer super_secret_delivery_jwt",
+					},
+					"note":        "whsec_delivery_signing_secret_123",
+					"hook_ref":    "triggered " + realID,
+					"aws_note":    "AKIAIOSFODNN7EXAMPLE",
+					"gh_note":     "ghp_1234567890abcdef1234567890abcdef1234",
+					"gh_pat_note": "github_pat_11AAAAAA_secret_token",
+					"basic_note":  "Basic dXNlcjpwYXNz",
+					"openai_note": "sk-proj-secret1234567890",
+					"pem_note":    "-----BEGIN RSA PRIVATE KEY-----\nMIIEtest\n-----END RSA PRIVATE KEY-----",
+					"benign_note": "basic plan upgraded",
+				},
+				ReceivedAt: now,
+			},
+			{
+				ID:         "whd_secret_2",
+				WebhookID:  realID,
+				Adapter:    webhook.AdapterStandard,
+				EventType:  "whsec_delivery_signing_secret_123",
+				SubjectKey: "raw_sensitive_subject_value_789",
+				Status:     "filtered_out",
+				HTTPStatus: 202,
+				PayloadSummary: map[string]any{
+					"repository": map[string]any{"full_name": "oldwinter/linger"},
+					"items":      []any{"/hooks/v1/" + realID, realID},
+				},
+				ReceivedAt: now,
+			},
+		}
+		return ep, deliveries, nil
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/deliveries", bytes.NewBufferString(`{"webhook_id":"`+handle+`","limit":10}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	a.listAgentWebhookDeliveriesWithRunner(c, auth, runner)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("listAgentWebhookDeliveries status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control=%q want no-store", got)
+	}
+	rawBody := rec.Body.String()
+	for _, secret := range forbiddenSecrets {
+		if strings.Contains(rawBody, secret) {
+			t.Fatalf("POST /api/agent/v1/webhooks/deliveries leaked forbidden token %q in response: %s", secret, rawBody)
+		}
+	}
+
+	var resp teamhubapi.WebhookDeliveryList
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("items len=%d want 2", len(resp.Items))
+	}
+	for i, item := range resp.Items {
+		if item.WebhookId != handle || item.WebhookId == realID {
+			t.Fatalf("item[%d].webhook_id=%q want opaque handle %q (not %q)", i, item.WebhookId, handle, realID)
+		}
+		if item.SubjectKey == nil || *item.SubjectKey != webhook.RedactedPreviewValue {
+			t.Fatalf("item[%d].subject_key=%v want %q", i, item.SubjectKey, webhook.RedactedPreviewValue)
+		}
+	}
+	if resp.Items[0].PayloadSummary["action"] != "opened" || resp.Items[0].PayloadSummary["benign_note"] != "basic plan upgraded" {
+		t.Fatalf("benign fields were altered in delivery summary: %+v", resp.Items[0].PayloadSummary)
+	}
+	if resp.Items[1].EventType == nil || *resp.Items[1].EventType != webhook.RedactedPreviewValue {
+		t.Fatalf("expected secret-carrying event_type redacted, got %v", resp.Items[1].EventType)
+	}
+}
+
+func TestCheckAgentWebhookHTTPDetectsNonSensitiveKeyAWSGitHubBasicAndRawHookID(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.Config{
+			SigningKey: "test-signing-key-seed-for-webhook-check-secrets",
+		},
+	}
+	auth := webhook.Authority{TenantID: "tenant_1", OwnerActorID: "actor_human", CreatedByActorID: "actor_agent"}
+	realID := "wh_fedcba9876543210fedcba9876543210"
+	handle, err := a.encodeAgentWebhookID(auth, realID)
+	if err != nil {
+		t.Fatalf("encodeAgentWebhookID: %v", err)
+	}
+
+	runner := func(_ context.Context, _ webhook.Authority, hookID string, input webhook.CheckInput) (webhook.CheckResult, error) {
+		doc, decErr := webhook.DecodeCheckPayload(input.RawPayload)
+		if decErr != nil {
+			return webhook.CheckResult{}, decErr
+		}
+		matched, failures, subject, preview := webhook.EvaluateFilterCheck(doc, webhook.FilterConfig{})
+		return webhook.CheckResult{
+			Endpoint:     webhook.Endpoint{ID: hookID, Name: "Check Secrets", Adapter: webhook.AdapterStandard, Enabled: true},
+			Mode:         "sample",
+			TotalCount:   1,
+			MatchedCount: 1,
+			Items: []webhook.CheckItem{{
+				Matched:       matched,
+				FailedRules:   failures,
+				SubjectKey:    subject,
+				PickedPreview: preview,
+			}},
+		}, nil
+	}
+
+	payload := map[string]any{
+		"webhook_id": handle,
+		"payload": map[string]any{
+			"note":    "AKIAIOSFODNN7EXAMPLE",
+			"summary": "ghp_1234567890abcdef1234567890abcdef1234",
+			"detail":  "Basic dXNlcjpwYXNz",
+			"raw_ref": "hook " + realID,
+			"safe":    "basic plan ok",
+		},
+	}
+	body, _ := json.Marshal(payload)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/webhooks/check", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	a.checkAgentWebhookWithRunner(c, auth, runner)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Body.String()
+	for _, secret := range []string{"AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdef1234567890abcdef1234", "dXNlcjpwYXNz", realID} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("/webhooks/check leaked %q: %s", secret, raw)
+		}
+	}
+	if !strings.Contains(raw, "basic plan ok") {
+		t.Fatalf("expected benign text preserved, got: %s", raw)
+	}
+}
