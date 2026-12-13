@@ -11,7 +11,10 @@ import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.metadata.icy.IcyInfo
@@ -123,13 +126,31 @@ class WorldRadioPlaybackService : MediaSessionService() {
             .setAllowCrossProtocolRedirects(false)
             .setDefaultRequestProperties(mapOf("Icy-MetaData" to "1"))
 
+        val guardedFactory = DataSource.Factory {
+            val delegate = httpFactory.createDataSource()
+            object : DataSource by delegate {
+                override fun open(dataSpec: DataSpec): Long {
+                    val targetUrl = dataSpec.uri.toString()
+                    if (!WorldRadioUrlGuard.isSafeHttpsStreamUrl(targetUrl)) {
+                        throw HttpDataSource.HttpDataSourceException(
+                            "Blocked unsafe World Radio stream target",
+                            dataSpec,
+                            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,
+                            HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                        )
+                    }
+                    return delegate.open(dataSpec)
+                }
+            }
+        }
+
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
         val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(guardedFactory))
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()

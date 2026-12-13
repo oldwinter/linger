@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -308,6 +309,199 @@ func TestWorldRadioCrossPlatformGoldenFixturesAndRejectInvalid(t *testing.T) {
 	for i, bad := range vectors.InvalidPayloads {
 		if _, err := ParseWorldRadioClientPreferences(bad); err == nil {
 			t.Fatalf("invalid_payloads[%d] (%s) succeeded unexpectedly", i, string(bad))
+		}
+	}
+}
+
+func TestWorldRadioURLGuardRejectsSSRFIMDSCredentialsAndOversized(t *testing.T) {
+	oversizedHTTPS := "https://radio.example.com/" + strings.Repeat("a", WorldRadioMaxStreamURLLength)
+	oversizedHTTPIMDS := "http://169.254.169.254/latest/meta-data/" + strings.Repeat("x", 5000)
+
+	blockedTargets := []string{
+		"https://127.0.0.1:8443/stream",
+		"https://127.255.255.254/stream",
+		"https://localhost:8443/stream",
+		"https://LOCALHOST./stream",
+		"https://api.localhost/stream",
+		"https://[::1]/stream",
+		"https://[::1]:8443/stream",
+		"https://0.0.0.0:8443/stream",
+		"https://0.1.2.3/stream",
+		"https://[::]/stream",
+		"https://10.0.0.1/internal",
+		"https://172.16.5.4/stream",
+		"https://172.31.255.254/stream",
+		"https://192.168.1.10/stream",
+		"https://100.64.0.1/stream",
+		"https://100.100.100.200/latest/meta-data/",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://169.254.0.1/stream",
+		"https://[fe80::1]/stream",
+		"https://[fe80::1%25en0]/stream",
+		"https://[fd00:ec2::254]/latest/meta-data/",
+		"https://[fd00:ec2::254%25en0]/latest/meta-data/",
+		"https://[2606:4700:4700::1111%25en0]/stream",
+		"https://[fc00::1]/stream",
+		"https://[fd12:3456:789a::1]/stream",
+		"https://[fec0::1]/stream",
+		"https://224.0.0.1/stream",
+		"https://240.0.0.1/stream",
+		"https://255.255.255.255/stream",
+		"https://[ff02::1]/stream",
+		"https://[::ffff:127.0.0.1]/stream",
+		"https://[::ffff:169.254.169.254]/stream",
+		"https://[::127.0.0.1]/stream",
+		"https://[::ffff:0:127.0.0.1]/stream",
+		"https://[64:ff9b::7f00:1]/stream",
+		"https://[2002:7f00:1::]/stream",
+		"https://[2001::1]/stream",
+		"https://[2001:db8::1]/stream",
+		"https://192.0.2.1/stream",
+		"https://198.18.0.1/stream",
+		"https://198.51.100.1/stream",
+		"https://203.0.113.1/stream",
+		"https://0177.0.0.1/stream",
+		"https://2130706433/stream",
+		"https://2852039166/latest/meta-data/",
+		"https://0x7f000001/stream",
+		"https://0xa9fea9fe/latest/meta-data/",
+		"https://127.1/stream",
+		"https://127.0.1/stream",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://metadata.goog/computeMetadata/v1/",
+		"https://metadata.goog./computeMetadata/v1/",
+		"https://instance-data.ec2.internal/latest/meta-data/",
+		"https://metadata.azure.internal/metadata/instance",
+		"https://mac-studio.local/stream",
+		"https://service.internal/stream",
+		"https://router.home.arpa/stream",
+		"https://intranet/stream",
+		"https://user:secretpass@radio.example.com/live.mp3",
+		"https://user@radio.example.com/live.mp3",
+		"https://:secret@radio.example.com/live.mp3",
+		"https://@radio.example.com/live.mp3",
+		"http://alice:supersecret@internal.corp/stream",
+		"http://alice:supersecret@radio.example.com/stream",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:8000/stream",
+		"http://10.0.0.1/internal",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+		"file:///etc/passwd",
+		"ftp://93.184.216.34/stream.mp3",
+		"gopher://93.184.216.34/1",
+		"javascript:alert(1)",
+		"https://radio.example.com/live\r\n",
+		"https://radio.example.com:0/live",
+		"https://radio.example.com:99999/live",
+		oversizedHTTPS,
+		oversizedHTTPIMDS,
+	}
+
+	for _, raw := range blockedTargets {
+		if got, err := ValidateWorldRadioHTTPSURL(raw); err == nil {
+			t.Errorf("ValidateWorldRadioHTTPSURL(%q) = %q, want error", raw, got)
+		}
+		if fav, ok := NormalizeWorldRadioFavorite(WorldRadioFavorite{
+			StationUUID: "adv-https",
+			Name:        "Adversarial",
+			StreamURL:   raw,
+			HTTPSReady:  true,
+		}, true); ok {
+			t.Errorf("NormalizeWorldRadioFavorite(%q, requireHTTPS=true) succeeded: %+v", raw, fav)
+		}
+		if fav, ok := NormalizeWorldRadioFavorite(WorldRadioFavorite{
+			StationUUID: "adv-any",
+			Name:        "Adversarial",
+			StreamURL:   raw,
+			HTTPSReady:  false,
+		}, false); ok {
+			t.Errorf("NormalizeWorldRadioFavorite(%q, requireHTTPS=false) succeeded: %+v", raw, fav)
+		}
+		// Also verify http:// variant for every https:// adversarial URL.
+		if strings.HasPrefix(raw, "https://") {
+			httpVariant := "http://" + strings.TrimPrefix(raw, "https://")
+			if fav, ok := NormalizeWorldRadioFavorite(WorldRadioFavorite{
+				StationUUID: "adv-http-variant",
+				Name:        "Adversarial HTTP",
+				StreamURL:   httpVariant,
+			}, false); ok {
+				t.Errorf("NormalizeWorldRadioFavorite(%q, requireHTTPS=false) succeeded: %+v", httpVariant, fav)
+			}
+		}
+	}
+
+	// Valid public HTTPS stream URLs (including exact 2048-byte boundary and public IP literals) pass.
+	exactPrefix := "https://radio.example.com/"
+	exactMaxHTTPS := exactPrefix + strings.Repeat("a", WorldRadioMaxStreamURLLength-len(exactPrefix))
+	allowedHTTPS := []string{
+		"https://ice1.somafm.com/groovesalad-128-mp3",
+		"HTTPS://icecast.radiofrance.fr/fip-midfi.mp3",
+		"https://93.184.216.34:8443/live",
+		"https://[2606:2800:220:1:248:1893:25c8:1946]:8443/stream",
+		"https://[::ffff:93.184.216.34]/stream",
+		exactMaxHTTPS,
+	}
+	for _, raw := range allowedHTTPS {
+		clean, err := ValidateWorldRadioHTTPSURL(raw)
+		if err != nil {
+			t.Errorf("ValidateWorldRadioHTTPSURL(%q) returned unexpected error: %v", raw, err)
+			continue
+		}
+		if !strings.HasPrefix(clean, "https://") {
+			t.Errorf("ValidateWorldRadioHTTPSURL(%q) = %q, want canonical https://", raw, clean)
+		}
+		fav, ok := NormalizeWorldRadioFavorite(WorldRadioFavorite{
+			StationUUID: "valid-https",
+			Name:        "Valid Public Station",
+			StreamURL:   raw,
+		}, true)
+		if !ok || !fav.HTTPSReady {
+			t.Errorf("NormalizeWorldRadioFavorite(%q, true) = (%+v, %v), want ok+HTTPSReady", raw, fav, ok)
+		}
+	}
+
+	// Exact 2049-byte public HTTP URL must be rejected even with requireHTTPS=false.
+	httpOverPrefix := "http://radio.example.com/"
+	oversizedPublicHTTP := httpOverPrefix + strings.Repeat("b", WorldRadioMaxStreamURLLength-len(httpOverPrefix)+1)
+	if fav, ok := NormalizeWorldRadioFavorite(WorldRadioFavorite{
+		StationUUID: "oversized-http",
+		StreamURL:   oversizedPublicHTTP,
+	}, false); ok {
+		t.Fatalf("NormalizeWorldRadioFavorite(2049-byte http, false) succeeded: %+v", fav)
+	}
+}
+
+func TestWorldRadioURLGuardParityWithSharedNetaddrVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "packages", "secguard-go", "netaddr", "testdata", "vectors.json"))
+	if err != nil {
+		t.Fatalf("read shared netaddr vectors: %v", err)
+	}
+	var vf struct {
+		IPVectors []struct {
+			Input  string `json:"input"`
+			Public bool   `json:"public"`
+		} `json:"ip_vectors"`
+		HostVectors []struct {
+			Input           string `json:"input"`
+			PublicHostValid bool   `json:"public_host_valid"`
+		} `json:"host_vectors"`
+	}
+	if err := json.Unmarshal(raw, &vf); err != nil {
+		t.Fatalf("unmarshal shared netaddr vectors: %v", err)
+	}
+	for _, tc := range vf.IPVectors {
+		addr, parseErr := netip.ParseAddr(tc.Input)
+		if parseErr != nil {
+			t.Fatalf("ParseAddr(%q): %v", tc.Input, parseErr)
+		}
+		if got := isWorldRadioPublicIP(addr); got != tc.Public {
+			t.Errorf("isWorldRadioPublicIP(%q) = %v, want %v", tc.Input, got, tc.Public)
+		}
+	}
+	for _, tc := range vf.HostVectors {
+		got := validateWorldRadioPublicHost(tc.Input) == nil
+		if got != tc.PublicHostValid {
+			t.Errorf("validateWorldRadioPublicHost(%q) valid=%v, want %v", tc.Input, got, tc.PublicHostValid)
 		}
 	}
 }
