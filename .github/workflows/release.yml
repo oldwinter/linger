@@ -204,9 +204,14 @@ jobs:
           path: ${{ runner.temp }}/dmg-out
           skip-decompress: true
       - name: Install macOS rcodesign when Developer ID signing is configured
-        if: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' }}
+        env:
+          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
         run: |
           set -euo pipefail
+          if [ -z "$MACOS_DEVELOPER_ID_P12_BASE64" ]; then
+            echo "Skipping macOS rcodesign install: MACOS_DEVELOPER_ID_P12_BASE64 is not set."
+            exit 0
+          fi
           name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-apple-darwin"
           archive="$RUNNER_TEMP/$name.tar.gz"
           curl -fsSL --retry 3 -o "$archive" \
