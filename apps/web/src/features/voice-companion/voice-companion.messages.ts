@@ -9,6 +9,7 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   tabBriefing: "Commute Briefing",
   tabBotFm: "Bot FM",
   tabVoiceStudio: "Voice Studio",
+  tabWorldRadio: "World Radio",
   tabMeetingCoach: "Meeting Coach",
   studioHeading: "Local Voice Cloning Studio",
   studioDescription:

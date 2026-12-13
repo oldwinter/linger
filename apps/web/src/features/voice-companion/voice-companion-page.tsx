@@ -2,11 +2,20 @@ import { errorMessage } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
   AudioWave01Icon,
+  Globe02Icon,
   HeadphonesIcon,
   Mic01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useInRouterContext, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -20,6 +29,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
 import { registerBotFmExclusiveAudioListener } from "@/features/bot-fm/store";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import {
   setMeetingCoachEnabled,
   useMeetingCoachEnabled,
@@ -67,10 +77,21 @@ import type {
 import { VoiceCloneStudio } from "./voice-clone-studio";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
 
-type PrimaryWorkspaceTab = "briefing" | "bot-fm" | "studio";
+const LazyWorldRadioStage = lazy(() =>
+  import("@/features/world-radio/world-radio-page").then((mod) => ({
+    default: mod.WorldRadioPage,
+  })),
+);
+
+type PrimaryWorkspaceTab = "briefing" | "bot-fm" | "studio" | "world-radio";
 
 function parseWorkspaceTab(raw: string | null): PrimaryWorkspaceTab {
-  if (raw === "bot-fm" || raw === "briefing" || raw === "studio") {
+  if (
+    raw === "bot-fm" ||
+    raw === "briefing" ||
+    raw === "studio" ||
+    raw === "world-radio"
+  ) {
     return raw;
   }
   return "briefing";
@@ -255,6 +276,9 @@ function VoiceCompanionPageContent({
   scope: scopeProp,
 }: VoiceCompanionPageContentProps) {
   const { language, t } = useTranslation();
+  const worldRadioEnabled = useExperimentalFeature("voice-companion-bot-fm");
+  const effectiveTab: PrimaryWorkspaceTab =
+    activeTab === "world-radio" && !worldRadioEnabled ? "briefing" : activeTab;
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
   const params = useParams();
@@ -573,7 +597,7 @@ function VoiceCompanionPageContent({
     readonly isPlaying: boolean;
     readonly pauseBriefing: (briefingId: string) => void;
   }>({
-    activeTab,
+    activeTab: effectiveTab,
     briefingId: briefingQuery.data?.briefing?.manifest.id ?? null,
     isPlaying: briefingQuery.data?.briefing?.playback.kind === "playing",
     pauseBriefing: (briefingId) => {
@@ -583,14 +607,14 @@ function VoiceCompanionPageContent({
 
   useEffect(() => {
     backgroundBriefingRef.current = {
-      activeTab,
+      activeTab: effectiveTab,
       briefingId: briefingQuery.data?.briefing?.manifest.id ?? null,
       isPlaying: briefingQuery.data?.briefing?.playback.kind === "playing",
       pauseBriefing: (briefingId) => {
         controlPlayback.mutate({ briefingId, command: { action: "pause" } });
       },
     };
-  }, [activeTab, briefingQuery.data?.briefing, controlPlayback]);
+  }, [effectiveTab, briefingQuery.data?.briefing, controlPlayback]);
 
   // When the user starts Bot FM from another tab while the briefing session is
   // marked playing, pause the briefing session so returning to the Briefing tab
@@ -636,6 +660,19 @@ function VoiceCompanionPageContent({
         </>
       ),
     },
+    ...(worldRadioEnabled
+      ? [
+          {
+            id: "world-radio" as const,
+            label: (
+              <>
+                <Icon icon={Globe02Icon} size={14} />
+                <span>{t(m.tabWorldRadio)}</span>
+              </>
+            ),
+          },
+        ]
+      : []),
   ];
 
   const isLoadingInitial = showMeetingCoach
@@ -781,7 +818,7 @@ function VoiceCompanionPageContent({
         </div>
       </header>
 
-      {isLoadingInitial ? (
+      {isLoadingInitial && effectiveTab !== "world-radio" ? (
         <div
           className={
             showMeetingCoach
@@ -800,10 +837,16 @@ function VoiceCompanionPageContent({
             items={workspaceTabs}
             label={t(m.pageTitle)}
             onChange={onSelectTab}
-            value={activeTab}
+            value={effectiveTab}
           />
-          {activeTab === "bot-fm" ? (
+          {effectiveTab === "bot-fm" ? (
             <BotFmControls />
+          ) : effectiveTab === "world-radio" ? (
+            <Suspense
+              fallback={<Skeleton className="h-[620px] w-full rounded-2xl" />}
+            >
+              <LazyWorldRadioStage embedded tenantId={tenantId} />
+            </Suspense>
           ) : (
             <div className="flex flex-col items-start gap-3">
               <FormFeedback tone="danger">
@@ -832,16 +875,16 @@ function VoiceCompanionPageContent({
               : "flex min-w-0 flex-col gap-4"
           }
         >
-          {/* Primary workspace: Briefing Player & Bot FM Radio */}
+          {/* Primary workspace: Briefing Player, Bot FM Radio & World Radio Stage */}
           <div className="flex min-w-0 flex-col gap-4">
             <SegmentedTabs
               items={workspaceTabs}
               label={t(m.pageTitle)}
               onChange={onSelectTab}
-              value={activeTab}
+              value={effectiveTab}
             />
 
-            {activeTab === "briefing" ? (
+            {effectiveTab === "briefing" ? (
               <CommutePodcastPlayer
                 bargeInReceipt={bargeInReceipt}
                 chapterAudioUrl={chapterAudioUrl}
@@ -880,7 +923,7 @@ function VoiceCompanionPageContent({
                 session={briefingQuery.data?.briefing ?? null}
                 tenantId={tenantId}
               />
-            ) : activeTab === "studio" ? (
+            ) : effectiveTab === "studio" ? (
               voiceRegistryQuery.isLoading ? (
                 <Skeleton className="h-72 w-full rounded-xl" />
               ) : (
@@ -907,6 +950,12 @@ function VoiceCompanionPageContent({
                   }
                 />
               )
+            ) : effectiveTab === "world-radio" ? (
+              <Suspense
+                fallback={<Skeleton className="h-[620px] w-full rounded-2xl" />}
+              >
+                <LazyWorldRadioStage embedded tenantId={tenantId} />
+              </Suspense>
             ) : (
               <BotFmControls />
             )}

@@ -4,6 +4,7 @@ import {
   FileDownloadIcon,
   Logout01Icon,
   Moon02Icon,
+  MoonEclipseIcon,
   Orbit01Icon,
   RefreshIcon,
   Settings01Icon,
@@ -406,7 +407,7 @@ export function AccountMenu({
             <div className="px-1 py-1">
               <div
                 aria-label={t(themeMessages.appearance)}
-                className="grid grid-cols-3 gap-0.5 rounded-lg bg-app-hover p-0.5"
+                className="grid grid-cols-2 gap-0.5 rounded-lg bg-app-hover p-0.5"
                 role="radiogroup"
               >
                 {(
@@ -425,6 +426,11 @@ export function AccountMenu({
                       value: "dark",
                       label: themeMessages.dark,
                       icon: Moon02Icon,
+                    },
+                    {
+                      value: "black",
+                      label: themeMessages.black,
+                      icon: MoonEclipseIcon,
                     },
                   ] as const satisfies ReadonlyArray<{
                     readonly value: ThemePreference;

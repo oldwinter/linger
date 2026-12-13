@@ -8,6 +8,7 @@ import { subscribeMeetingResume } from "@/features/memory/meeting-resume";
 import { subscribeDesktopNotificationPause } from "@/features/rooms/desktop-notification-pause";
 import { subscribeLastRoom } from "@/features/rooms/last-room";
 import { subscribeRoomComposerDrafts } from "@/features/rooms/room-drafts";
+import { subscribeRoomDeckPreferences } from "@/features/rooms/room-deck/room-deck-preferences";
 import { subscribeRoomMentionPreferences } from "@/features/rooms/room-mention-snooze";
 import { subscribeRoomSnooze } from "@/features/rooms/room-snooze";
 import { subscribeRoomUnreadFilter } from "@/features/rooms/room-unread-filter";
@@ -26,6 +27,8 @@ import { browserPreferences } from "./browser-preferences";
 const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/rooms/last-room.ts": m.prefLastOpenedRoom,
   "features/rooms/room-drafts.ts": m.prefComposerDrafts,
+  "features/rooms/room-deck/room-deck-preferences.ts":
+    m.prefRoomDeckPreferences,
   "features/rooms/room-mention-snooze.ts": m.prefRoomMentionPreferences,
   "features/rooms/room-snooze.ts": m.prefSnoozedRooms,
   "features/rooms/room-unread-filter.ts": m.prefRoomListFilter,
@@ -63,6 +66,7 @@ export function BrowserPreferencesSettings() {
     const stops = [
       subscribeLastRoom(refresh),
       subscribeRoomComposerDrafts(refresh),
+      subscribeRoomDeckPreferences(refresh),
       subscribeRoomMentionPreferences(refresh),
       subscribeRoomSnooze(refresh),
       subscribeRoomUnreadFilter(refresh),

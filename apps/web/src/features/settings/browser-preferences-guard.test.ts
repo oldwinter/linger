@@ -135,6 +135,20 @@ describe("browser preference registry", () => {
       );
     }
   });
+
+  it("maps every registered browser preference module to a localized label in BrowserPreferencesSettings", async () => {
+    const settingsSource = await readFile(
+      join(srcRoot, "features/settings/browser-preferences-settings.tsx"),
+      "utf8",
+    );
+
+    for (const preference of browserPreferences) {
+      expect(
+        settingsSource,
+        `${preference.module} must be mapped in browserPreferenceLabels so it is localized in zh-CN`,
+      ).toContain(`"${preference.module}"`);
+    }
+  });
 });
 
 /** App module paths, relative to `src/`, that touch browser storage. */

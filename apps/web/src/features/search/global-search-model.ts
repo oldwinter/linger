@@ -729,6 +729,9 @@ export function buildSearchCommands(
         "break",
         "5 min",
         "globe",
+        "3d",
+        "\u5730\u7403",
+        "3d \u5730\u7403",
         "\u53bb\u8fdc\u65b9\u505c",
         "\u505c5\u5206\u949f",
         "\u8fdc\u65b9\u7535\u6ce2",
@@ -877,6 +880,13 @@ export function buildStartViewQuickCommands(
         id: "briefing",
         path: `/t/${encodedTenant}/briefing`,
         title: t(navigationMessages.briefing),
+      },
+      {
+        detail: t(jumpMessages.placeWorldRadioDetail),
+        experimentalFeatureId: "voice-companion-bot-fm",
+        id: "radio",
+        path: `/t/${encodedTenant}/radio`,
+        title: t(jumpMessages.placeWorldRadioTitle),
       },
       {
         detail: t(jumpMessages.placeStudioDetail),

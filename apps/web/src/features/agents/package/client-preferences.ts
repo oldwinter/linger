@@ -143,7 +143,12 @@ export async function applyImportedClientPreferences(
   if (!raw || typeof raw !== "object") return [];
   const applied: RestoredClientPreferenceKey[] = [];
 
-  if (raw.theme === "system" || raw.theme === "light" || raw.theme === "dark") {
+  if (
+    raw.theme === "system" ||
+    raw.theme === "light" ||
+    raw.theme === "dark" ||
+    raw.theme === "black"
+  ) {
     setThemePreference(raw.theme);
     applied.push("theme");
   }

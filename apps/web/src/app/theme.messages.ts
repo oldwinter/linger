@@ -8,4 +8,5 @@ export const themeMessages = defineMessages("theme", {
   system: "System",
   light: "Light",
   dark: "Dark",
+  black: "Black",
 });

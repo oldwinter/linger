@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { DeepLinkAskBanner } from "./deep-link-ask-banner";
 import { DeepLinkShellBridge } from "./deep-link-bridge";
@@ -14,6 +16,7 @@ import {
 } from "./deep-link-store";
 import { LocalVaultCitationsCard } from "./local-vault-citations-card";
 import { LocalVaultsPanel } from "./local-vaults-panel";
+import { LocalVaultsSettingsPage } from "./local-vaults-settings-page";
 import {
   buildLingerAskDeepLink,
   buildLingerVaultDeepLink,
@@ -69,6 +72,7 @@ function renderWithProviders(ui: React.ReactElement) {
 
 afterEach(() => {
   dismissPendingDeepLinkAsk();
+  resetLanguageForTest();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
 });
 
@@ -367,5 +371,69 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     expect(
       screen.getByRole("button", { name: /Reveal in (Finder|Folder)/i }),
     ).toBeTruthy();
+  });
+
+  it("renders the CLI install button without literal Markdown backticks in en and zh-CN", async () => {
+    const getCliStatus = vi.fn(async () => ({
+      ok: true,
+      supported: true,
+      installed: false,
+      onPath: false,
+      shellSnippet: 'export PATH="$HOME/.local/bin:$PATH"',
+    }));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: {
+        list: vi.fn(async () => []),
+        getCliStatus,
+        installCli: vi.fn(async () => ({
+          ok: true,
+          supported: true,
+          installed: true,
+          onPath: true,
+          shellSnippet: "",
+        })),
+      },
+    };
+
+    const enView = renderWithProviders(
+      <MemoryRouter initialEntries={["/t/ten_1/settings/knowledge-vaults"]}>
+        <Routes>
+          <Route
+            element={<LocalVaultsSettingsPage />}
+            path="/t/:tenantId/settings/knowledge-vaults"
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const enButton = await screen.findByRole("button", {
+      name: "Install linger CLI to PATH",
+    });
+    expect(enButton.textContent).not.toContain("`");
+    expect(
+      screen.getByText(
+        "Add to your shell profile if linger is not yet in PATH:",
+      ).textContent,
+    ).not.toContain("`");
+    enView.unmount();
+
+    await setLanguage("zh-CN");
+    renderWithProviders(
+      <MemoryRouter initialEntries={["/t/ten_1/settings/knowledge-vaults"]}>
+        <Routes>
+          <Route
+            element={<LocalVaultsSettingsPage />}
+            path="/t/:tenantId/settings/knowledge-vaults"
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const zhButton = await screen.findByRole("button", {
+      name: zhCN.localVaults.cliInstallButton,
+    });
+    expect(zhButton.textContent).not.toContain("`");
+    expect(zhCN.localVaults.cliInstallButton).not.toContain("`");
+    expect(zhCN.localVaults.cliPathHint).not.toContain("`");
   });
 });

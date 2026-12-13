@@ -1,6 +1,7 @@
 import {
   ComputerIcon,
   Moon02Icon,
+  MoonEclipseIcon,
   Sun02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -76,6 +77,7 @@ const THEME_OPTIONS = [
   { value: "system", label: themeMessages.system, icon: ComputerIcon },
   { value: "light", label: themeMessages.light, icon: Sun02Icon },
   { value: "dark", label: themeMessages.dark, icon: Moon02Icon },
+  { value: "black", label: themeMessages.black, icon: MoonEclipseIcon },
 ] as const satisfies ReadonlyArray<{
   readonly value: ThemePreference;
   readonly label: (typeof themeMessages)[keyof typeof themeMessages];

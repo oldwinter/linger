@@ -595,6 +595,13 @@
   max-width: 100%;
 }
 
+.wr-stage--embedded {
+  min-height: 620px;
+  height: min(74vh, 720px);
+  border-radius: 16px;
+  border: 1px solid var(--app-border);
+}
+
 .wr-stage[data-globe-theme="nocturne-brass"] {
   --wr-stage-bg: #0c0c0b;
   --wr-stage-vignette: #171511;

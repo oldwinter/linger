@@ -8,13 +8,20 @@
         try {
           var p = localStorage.getItem("linger.theme");
           var r =
-            p === "dark" || p === "light"
-              ? p
-              : window.matchMedia &&
-                  window.matchMedia("(prefers-color-scheme: dark)").matches
-                ? "dark"
-                : "light";
+            p === "dark" || p === "black"
+              ? "dark"
+              : p === "light"
+                ? "light"
+                : window.matchMedia &&
+                    window.matchMedia("(prefers-color-scheme: dark)").matches
+                  ? "dark"
+                  : "light";
           document.documentElement.dataset.theme = r;
+          if (p === "black") {
+            document.documentElement.dataset.themeVariant = "black";
+          } else {
+            delete document.documentElement.dataset.themeVariant;
+          }
           document.documentElement.style.colorScheme = r;
         } catch (e) {}
       })();

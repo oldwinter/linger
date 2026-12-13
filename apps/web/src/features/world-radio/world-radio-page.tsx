@@ -126,15 +126,28 @@ function formatLongitudeReadout(lon: number): string {
   return `${freq} MHz  \u00b7  ${Math.abs(clamped).toFixed(1)}\u00b0${hemi}`;
 }
 
+export interface WorldRadioPageProps {
+  /** Renders inside `/briefing` without a nested `<main>` landmark or Esc-to-rooms exit. */
+  readonly embedded?: boolean;
+  /** Optional tenant override when embedded inside another tenant view. */
+  readonly tenantId?: string;
+}
+
 /**
  * Fullscreen Artistic "Take a 5-min Break" World Radio Stage (`/t/:tenantId/radio`).
  * Channels Braun T3 Pocket Radio x Teenage Engineering OB-4 x Studio Puckey Radio Garden
  * x Raycast Precision Dark Glass x Japanese Archival Print Atlas.
  */
-export function WorldRadioPage() {
+export function WorldRadioPage({
+  embedded = false,
+  tenantId: tenantIdProp,
+}: WorldRadioPageProps = {}) {
   const { language, t } = useTranslation();
   const navigate = useNavigate();
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const routeTenantId = useParams().tenantId;
+  const tenantId = embedded
+    ? (tenantIdProp ?? routeTenantId ?? "")
+    : requireRoomRouteParam(tenantIdProp ?? routeTenantId, "Tenant");
   const [searchParams] = useSearchParams();
   const { resolved: appTheme } = useTheme();
   const labs = useExperimentalFeaturesControl();
@@ -143,7 +156,7 @@ export function WorldRadioPage() {
   const botFm = useBotFmState();
 
   const canQueryApi = Boolean(
-    runtime && typeof runtime.client?.api?.GET === "function",
+    tenantId && runtime && typeof runtime.client?.api?.GET === "function",
   );
   const activity = useRoomActivity(tenantId, canQueryApi);
   const needsYouInbox = useNeedsYouInbox(tenantId, canQueryApi);
@@ -333,13 +346,14 @@ export function WorldRadioPage() {
           aiInputRef.current?.blur();
           return;
         }
+        if (embedded) return;
         event.preventDefault();
         void navigate(`/t/${encodeURIComponent(tenantId)}/rooms`);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigate, postcardOpen, tenantId]);
+  }, [embedded, navigate, postcardOpen, tenantId]);
 
   const resolvedTheme = resolveWorldRadioGlobeTheme(radio.globeTheme, appTheme);
   const nowDate = useMemo(() => new Date(nowMs), [nowMs]);
@@ -384,6 +398,7 @@ export function WorldRadioPage() {
 
   const encodedTenant = encodeURIComponent(tenantId);
   const roomsHref = `/t/${encodedTenant}/rooms`;
+  const radioHref = `/t/${encodedTenant}/radio`;
   const networkHref = `/t/${encodedTenant}/settings/system?tab=network`;
   const recallTargetHref = radio.breakState.recallRoomId
     ? `/t/${encodedTenant}/rooms/${encodeURIComponent(radio.breakState.recallRoomId)}/chat`
@@ -454,21 +469,36 @@ export function WorldRadioPage() {
   const ringDashOffset =
     ringCircumference * (1 - Math.max(0, Math.min(1, bufferFill)));
 
+  const StageRoot = embedded ? "section" : "main";
+
   return (
-    <main
+    <StageRoot
       aria-label={t(m.breakStageTitle)}
-      className="wr-stage"
+      className={embedded ? "wr-stage wr-stage--embedded" : "wr-stage"}
       data-globe-theme={resolvedTheme}
       data-testid="world-radio-stage"
     >
       {/* Top Quiet HUD Rail */}
       <header className="wr-hud-top">
         <div className="wr-hud-group">
-          <Link className="wr-hud-btn" to={roomsHref}>
-            <Icon icon={ArrowLeft01Icon} size={14} />
-            <span>{t(m.backToWorkspace)}</span>
-            <kbd className="wr-kbd-hint">Esc</kbd>
-          </Link>
+          {embedded ? (
+            tenantId ? (
+              <Link
+                className="wr-hud-btn"
+                data-testid="world-radio-open-fullscreen"
+                to={radioHref}
+              >
+                <Icon icon={ArrowUpRight01Icon} size={14} />
+                <span>{t(m.openBreakStage)}</span>
+              </Link>
+            ) : null
+          ) : (
+            <Link className="wr-hud-btn" to={roomsHref}>
+              <Icon icon={ArrowLeft01Icon} size={14} />
+              <span>{t(m.backToWorkspace)}</span>
+              <kbd className="wr-kbd-hint">Esc</kbd>
+            </Link>
+          )}
 
           {/* 3-Swatch Theme Picker */}
           <div
@@ -1088,6 +1118,6 @@ export function WorldRadioPage() {
           />
         </Suspense>
       ) : null}
-    </main>
+    </StageRoot>
   );
 }

@@ -105,6 +105,10 @@ export function clearRoomDeckPreferences(): void {
   notifyPreferenceChange(PREFS_CHANGED);
 }
 
+export function subscribeRoomDeckPreferences(listener: () => void): () => void {
+  return subscribePreferenceChange(PREFS_CHANGED, listener);
+}
+
 export function useRoomDeckPreferences(accountId: string | undefined) {
   const [preferences, setPreferences] = useState<RoomDeckPreferences>(() =>
     readRoomDeckPreferences(accountId),
