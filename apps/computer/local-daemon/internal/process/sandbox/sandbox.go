@@ -183,13 +183,16 @@ type Policy struct {
 }
 
 const (
-	desktopBridgeSocketFileName = "desktop-bridge.sock"
-	desktopBridgeTokenFileName  = "desktop-bridge.token"
+	desktopBridgeSocketFileName      = "desktop-bridge.sock"
+	desktopBridgeTokenFileName       = "desktop-bridge.token"
+	legacyAntigravityAccountsDirName = "antigravity-accounts"
 )
 
 // DesktopBridgeDeniedPaths returns the filesystem paths and Unix domain socket
 // paths that must be blocked in a sandbox Policy so Runtime subprocesses
-// cannot read desktop-bridge.token or connect to desktop-bridge.sock.
+// cannot read desktop-bridge.token, connect to desktop-bridge.sock, or access
+// a residual legacy <stateDir>/antigravity-accounts credential directory on
+// upgraded hosts.
 func DesktopBridgeDeniedPaths(stateDir, socketPath string) (deniedPaths []string, deniedUnixSockets []string) {
 	addUnique := func(dst *[]string, raw string) {
 		trimmed := strings.TrimSpace(raw)
@@ -223,14 +226,15 @@ func DesktopBridgeDeniedPaths(stateDir, socketPath string) (deniedPaths []string
 		addUnique(&deniedUnixSockets, colocatedSock)
 		addUnique(&deniedPaths, colocatedSock)
 		addUnique(&deniedPaths, filepath.Join(cleanState, desktopBridgeTokenFileName))
+		addUnique(&deniedPaths, filepath.Join(cleanState, legacyAntigravityAccountsDirName))
 	}
 
 	return deniedPaths, deniedUnixSockets
 }
 
 // WithDesktopBridgeIsolation returns a copy of Policy with Desktop control
-// bridge socket and handshake token paths added to DeniedPaths and
-// DeniedUnixSockets.
+// bridge socket/token paths and the legacy <stateDir>/antigravity-accounts
+// directory added to DeniedPaths and DeniedUnixSockets.
 func (p Policy) WithDesktopBridgeIsolation(stateDir, socketPath string) Policy {
 	bridgeDeniedPaths, bridgeDeniedSockets := DesktopBridgeDeniedPaths(stateDir, socketPath)
 	out := p

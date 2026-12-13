@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -287,20 +286,9 @@ func probeAntigravityKeychainMetadata(ctx context.Context) (AntigravityKeychainM
 	return fn(ctx)
 }
 
-func antigravityKeyringUnavailablePath(appDataDir string) string {
-	if appDataDir == "" {
-		return ""
-	}
-	return filepath.Join(appDataDir, antigravityCacheDirName, AntigravityKeyringUnavailableFile)
-}
-
-func antigravityKeyringUnavailableExists(appDataDir string) bool {
-	markerPath := antigravityKeyringUnavailablePath(appDataDir)
-	if markerPath == "" {
-		return false
-	}
-	info, err := os.Stat(markerPath)
-	return err == nil && info.Mode().IsRegular()
+func antigravityKeyringUnavailableExists(environment map[string]string, appDataDir string) bool {
+	present, err := checkAntigravityKeyringUnavailableMarker(environment, appDataDir)
+	return err == nil && present
 }
 
 func isAntigravityHeadlessOrContainerEnv(environment map[string]string) bool {
@@ -345,7 +333,7 @@ func AntigravityKeychainEligibility(
 	if isAntigravityFileTokenStorageForced(environment) {
 		return false, AntigravityStorageFileStore
 	}
-	if antigravityKeyringUnavailableExists(appDataDir) {
+	if antigravityKeyringUnavailableExists(environment, appDataDir) {
 		return false, AntigravityStorageFileStore
 	}
 	if isAntigravityHeadlessOrContainerEnv(environment) {
@@ -376,9 +364,9 @@ func AntigravityCredentialProbe(environment map[string]string) (AntigravityCrede
 		if status == AntigravityKeychainFound {
 			return AntigravityStorageKeychain, revision, true
 		}
-		fileData, fileErr := readAntigravitySeedFile(appDataDir, antigravityOAuthTokenFile)
+		fileData, fileErr := readAntigravityOAuthTokenSeed(environment, appDataDir)
 		return AntigravityStorageFileStore, revision, fileErr == nil && len(bytes.TrimSpace(fileData)) > 0
 	}
-	fileData, fileErr := readAntigravitySeedFile(appDataDir, antigravityOAuthTokenFile)
+	fileData, fileErr := readAntigravityOAuthTokenSeed(environment, appDataDir)
 	return baseline, revision, fileErr == nil && len(bytes.TrimSpace(fileData)) > 0
 }

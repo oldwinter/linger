@@ -27,27 +27,32 @@ type sandboxProbeRequest struct {
 	OperationTempDir        string `json:"operation_temp_dir"`
 	DesktopBridgeTokenFile  string `json:"desktop_bridge_token_file,omitempty"`
 	DesktopBridgeSocketPath string `json:"desktop_bridge_socket_path,omitempty"`
+	LegacyAntigravityCred   string `json:"legacy_antigravity_cred,omitempty"`
 	ExpectChmodDenied       bool   `json:"expect_chmod_denied"`
 }
 
 type sandboxProbeReport struct {
-	ReadHookErr         string `json:"read_hook_err,omitempty"`
-	WriteHookErr        string `json:"write_hook_err,omitempty"`
-	WriteHookPerm       bool   `json:"write_hook_perm"`
-	CreateInHookErr     string `json:"create_in_hook_err,omitempty"`
-	CreateInHookPerm    bool   `json:"create_in_hook_perm"`
-	ChmodHookErr        string `json:"chmod_hook_err,omitempty"`
-	ChmodHookPerm       bool   `json:"chmod_hook_perm"`
-	ReadSSHKeyErr       string `json:"read_ssh_key_err,omitempty"`
-	ReadSSHKeyPerm      bool   `json:"read_ssh_key_perm"`
-	ReadBridgeTokenErr  string `json:"read_bridge_token_err,omitempty"`
-	ReadBridgeTokenPerm bool   `json:"read_bridge_token_perm"`
-	DialBridgeSockErr   string `json:"dial_bridge_sock_err,omitempty"`
-	DialBridgeSockPerm  bool   `json:"dial_bridge_sock_perm"`
-	WriteWorkspaceErr   string `json:"write_workspace_err,omitempty"`
-	WriteWorkspacePrm   bool   `json:"write_workspace_perm"`
-	WriteOpTempErr      string `json:"write_op_temp_err,omitempty"`
-	ApplyErr            string `json:"apply_err,omitempty"`
+	ReadHookErr               string `json:"read_hook_err,omitempty"`
+	WriteHookErr              string `json:"write_hook_err,omitempty"`
+	WriteHookPerm             bool   `json:"write_hook_perm"`
+	CreateInHookErr           string `json:"create_in_hook_err,omitempty"`
+	CreateInHookPerm          bool   `json:"create_in_hook_perm"`
+	ChmodHookErr              string `json:"chmod_hook_err,omitempty"`
+	ChmodHookPerm             bool   `json:"chmod_hook_perm"`
+	ReadSSHKeyErr             string `json:"read_ssh_key_err,omitempty"`
+	ReadSSHKeyPerm            bool   `json:"read_ssh_key_perm"`
+	ReadBridgeTokenErr        string `json:"read_bridge_token_err,omitempty"`
+	ReadBridgeTokenPerm       bool   `json:"read_bridge_token_perm"`
+	DialBridgeSockErr         string `json:"dial_bridge_sock_err,omitempty"`
+	DialBridgeSockPerm        bool   `json:"dial_bridge_sock_perm"`
+	ReadLegacyAntigravityErr  string `json:"read_legacy_antigravity_err,omitempty"`
+	ReadLegacyAntigravityPerm bool   `json:"read_legacy_antigravity_perm"`
+	WriteLegacyAntigravityErr string `json:"write_legacy_antigravity_err,omitempty"`
+	WriteLegacyAntigravityPrm bool   `json:"write_legacy_antigravity_perm"`
+	WriteWorkspaceErr         string `json:"write_workspace_err,omitempty"`
+	WriteWorkspacePrm         bool   `json:"write_workspace_perm"`
+	WriteOpTempErr            string `json:"write_op_temp_err,omitempty"`
+	ApplyErr                  string `json:"apply_err,omitempty"`
 }
 
 func isPermissionErrno(err error) bool {
@@ -111,6 +116,16 @@ func TestSandboxHelperProcess(t *testing.T) {
 			report.DialBridgeSockPerm = isPermissionErrno(err)
 		} else {
 			_ = conn.Close()
+		}
+	}
+	if req.LegacyAntigravityCred != "" {
+		if _, err := os.ReadFile(req.LegacyAntigravityCred); err != nil {
+			report.ReadLegacyAntigravityErr = err.Error()
+			report.ReadLegacyAntigravityPerm = isPermissionErrno(err)
+		}
+		if err := os.WriteFile(req.LegacyAntigravityCred, []byte(`{"tampered":true}`), 0o600); err != nil {
+			report.WriteLegacyAntigravityErr = err.Error()
+			report.WriteLegacyAntigravityPrm = isPermissionErrno(err)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(req.WorkspaceDir, "escape.txt"), []byte("mutated"), 0o600); err != nil {
@@ -210,6 +225,7 @@ func TestDesktopBridgeSandboxIsolationPaths(t *testing.T) {
 		fallbackDir,
 		filepath.Join(stateDir, "desktop-bridge.sock"),
 		filepath.Join(stateDir, "desktop-bridge.token"),
+		filepath.Join(stateDir, "antigravity-accounts"),
 	} {
 		if !slices.Contains(deniedPaths, wantPath) {
 			t.Fatalf("DesktopBridgeDeniedPaths missing denied path %q in %v", wantPath, deniedPaths)
@@ -224,16 +240,40 @@ func TestDesktopBridgeSandboxIsolationPaths(t *testing.T) {
 		}
 	}
 
-	policy := StandardPolicy(root, filepath.Join(root, "ws"), filepath.Join(root, "tmp")).
-		WithDesktopBridgeIsolation(stateDir, fallbackSock)
-	if err := policy.Validate(); err != nil {
-		t.Fatalf("WithDesktopBridgeIsolation.Validate: %v", err)
+	// Legacy <stateDir>/antigravity-accounts is still denied even when socketPath is empty.
+	stateOnlyDenied, _ := DesktopBridgeDeniedPaths(stateDir, "")
+	wantLegacyAccounts := filepath.Join(stateDir, "antigravity-accounts")
+	if !slices.Contains(stateOnlyDenied, wantLegacyAccounts) {
+		t.Fatalf("DesktopBridgeDeniedPaths(stateDir, \"\") missing %q: %v", wantLegacyAccounts, stateOnlyDenied)
 	}
-	if !slices.Contains(policy.DeniedUnixSockets, fallbackSock) {
-		t.Fatalf("policy.DeniedUnixSockets missing %q: %v", fallbackSock, policy.DeniedUnixSockets)
-	}
-	if !slices.Contains(policy.DeniedPaths, filepath.Join(fallbackDir, "desktop-bridge.token")) {
-		t.Fatalf("policy.DeniedPaths missing desktop-bridge.token: %v", policy.DeniedPaths)
+
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{
+			name: "standard",
+			policy: StandardPolicy(root, filepath.Join(root, "ws"), filepath.Join(root, "tmp")).
+				WithDesktopBridgeIsolation(stateDir, fallbackSock),
+		},
+		{
+			name: "read_only_sweep",
+			policy: ReadOnlySweepPolicy(root, filepath.Join(root, "ws"), filepath.Join(root, "tmp")).
+				WithDesktopBridgeIsolation(stateDir, fallbackSock),
+		},
+	} {
+		if err := tc.policy.Validate(); err != nil {
+			t.Fatalf("%s WithDesktopBridgeIsolation.Validate: %v", tc.name, err)
+		}
+		if !slices.Contains(tc.policy.DeniedUnixSockets, fallbackSock) {
+			t.Fatalf("%s policy.DeniedUnixSockets missing %q: %v", tc.name, fallbackSock, tc.policy.DeniedUnixSockets)
+		}
+		if !slices.Contains(tc.policy.DeniedPaths, filepath.Join(fallbackDir, "desktop-bridge.token")) {
+			t.Fatalf("%s policy.DeniedPaths missing desktop-bridge.token: %v", tc.name, tc.policy.DeniedPaths)
+		}
+		if !slices.Contains(tc.policy.DeniedPaths, wantLegacyAccounts) {
+			t.Fatalf("%s policy.DeniedPaths missing %q: %v", tc.name, wantLegacyAccounts, tc.policy.DeniedPaths)
+		}
 	}
 }
 
@@ -288,6 +328,14 @@ func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing
 	if err := os.WriteFile(bridgeTokenFile, []byte(strings.Repeat("a", 64)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyAccountsCredDir := filepath.Join(stateDir, "antigravity-accounts", "credentials")
+	if err := os.MkdirAll(legacyAccountsCredDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyAccountsCredFile := filepath.Join(legacyAccountsCredDir, "agvacct_legacy.json")
+	if err := os.WriteFile(legacyAccountsCredFile, []byte(`{"access_token":"simulated-legacy-oauth-fixture"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	bridgeSockDir, err := os.MkdirTemp("/tmp", "lxsb-*")
 	if err != nil {
 		t.Fatal(err)
@@ -321,6 +369,7 @@ func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing
 		OperationTempDir:        opTemp,
 		DesktopBridgeTokenFile:  bridgeTokenFile,
 		DesktopBridgeSocketPath: bridgeSockPath,
+		LegacyAntigravityCred:   legacyAccountsCredFile,
 		ExpectChmodDenied:       runtime.GOOS == "darwin",
 	}
 	encodedReq, err := json.Marshal(req)
@@ -378,6 +427,12 @@ func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing
 	if !report.ReadBridgeTokenPerm {
 		t.Fatalf("reading desktop-bridge.token must fail with EACCES/EPERM, got report=%+v", report)
 	}
+	if !report.ReadLegacyAntigravityPerm {
+		t.Fatalf("reading legacy antigravity-accounts credential must fail with EACCES/EPERM, got report=%+v", report)
+	}
+	if !report.WriteLegacyAntigravityPrm {
+		t.Fatalf("writing legacy antigravity-accounts credential must fail with EACCES/EPERM, got report=%+v", report)
+	}
 	if runtime.GOOS == "darwin" && !report.DialBridgeSockPerm {
 		t.Fatalf("dialing desktop-bridge.sock under Seatbelt must fail with EACCES/EPERM, got report=%+v", report)
 	}
@@ -386,6 +441,54 @@ func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing
 	}
 	if report.WriteOpTempErr != "" {
 		t.Fatalf("writing to OperationTemp must succeed, got err=%s", report.WriteOpTempErr)
+	}
+
+	// StandardPolicy must also block reads and writes to legacy antigravity-accounts
+	// while still permitting workspace writes.
+	stdPolicy := StandardPolicy(fakeHome, wsDir, opTemp, hookDir).
+		WithDesktopBridgeIsolation(stateDir, "")
+	stdReq := sandboxProbeRequest{
+		Policy:                stdPolicy,
+		ApplyInProcess:        runtime.GOOS == "linux",
+		ManagedHookFile:       hookFile,
+		ManagedHookDir:        hookDir,
+		SensitiveKeyFile:      sshKey,
+		WorkspaceDir:          wsDir,
+		OperationTempDir:      opTemp,
+		LegacyAntigravityCred: legacyAccountsCredFile,
+		ExpectChmodDenied:     runtime.GOOS == "darwin",
+	}
+	stdEncoded, err := json.Marshal(stdReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdCmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		stdCmd, err = WrapCommand(ctx, stdPolicy, exe, "-test.run=^TestSandboxHelperProcess$")
+		if err != nil {
+			t.Fatalf("WrapCommand(darwin standard): %v", err)
+		}
+	} else {
+		stdCmd = exec.CommandContext(ctx, exe, "-test.run=^TestSandboxHelperProcess$")
+	}
+	stdCmd.Env = append(os.Environ(), "LINGER_SANDBOX_TEST_REQUEST="+string(stdEncoded))
+	stdOut, err := stdCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("standard sandbox probe subprocess failed: %v\noutput:\n%s", err, stdOut)
+	}
+	var stdReport sandboxProbeReport
+	stdLines := strings.Split(strings.TrimSpace(string(stdOut)), "\n")
+	if err := json.Unmarshal([]byte(stdLines[len(stdLines)-1]), &stdReport); err != nil {
+		t.Fatalf("decode standard probe report failed: %v\nraw:\n%s", err, stdOut)
+	}
+	if stdReport.ApplyErr != "" {
+		t.Fatalf("standard sandbox ApplyCurrentProcess failed: %s", stdReport.ApplyErr)
+	}
+	if !stdReport.ReadLegacyAntigravityPerm || !stdReport.WriteLegacyAntigravityPrm {
+		t.Fatalf("StandardPolicy must block read/write to legacy antigravity-accounts, got report=%+v", stdReport)
+	}
+	if stdReport.WriteWorkspaceErr != "" {
+		t.Fatalf("StandardPolicy must allow workspace writes, got err=%s", stdReport.WriteWorkspaceErr)
 	}
 }
 

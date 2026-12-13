@@ -82,7 +82,7 @@ func ReadAntigravityLocalPublicIdentity(environment map[string]string) (Antigrav
 	if sourceDir == "" {
 		return AntigravityPublicIdentity{}, false
 	}
-	data, err := readAntigravitySeedFile(sourceDir, antigravityOAuthTokenFile)
+	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
 	if err != nil || len(data) == 0 {
 		return AntigravityPublicIdentity{}, false
 	}
