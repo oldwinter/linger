@@ -236,6 +236,8 @@ describe("Runner Gateway local models", () => {
     "model_invoke_delta",
     "antigravity_model_source",
     "runner_draining",
+    "model_invoke_failure_code",
+    "local_health_tuning",
   ] as const;
 
   // A Computer sends runner.local_models only when welcome names the family;

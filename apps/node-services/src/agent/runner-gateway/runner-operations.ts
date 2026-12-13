@@ -11,6 +11,7 @@ import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION,
+  FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
   FIRST_STOP_HOOK_COMPUTER_VERSION,
   findRuntimeModelOverride,
@@ -409,6 +410,7 @@ export class RunnerOperations {
     const targetForDaemon = filterOperationTargetForDaemon(
       resolvedTarget,
       connection.hello.daemon_version,
+      lease.queuedMs,
     );
     const operation: RunnerOperationState = new RunnerOperationState({
       target: targetForDaemon,
@@ -1003,7 +1005,19 @@ function yieldLowerRun(
 function filterOperationTargetForDaemon(
   target: RunnerOperationTarget,
   daemonVersion: string,
+  queueWaitMs?: number,
 ): RunnerOperationTarget {
+  const supportsQueueWaitMs = isComputerVersionAtLeast(
+    daemonVersion,
+    FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
+  );
+  const attachQueueWaitMs =
+    supportsQueueWaitMs &&
+    queueWaitMs !== undefined &&
+    Number.isFinite(queueWaitMs) &&
+    queueWaitMs >= 0;
+  const stripQueueWaitMs =
+    !supportsQueueWaitMs && target.request.queue_wait_ms !== undefined;
   const stripStopHook =
     !isComputerVersionAtLeast(
       daemonVersion,
@@ -1019,10 +1033,21 @@ function filterOperationTargetForDaemon(
       daemonVersion,
       FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
     ) && target.request.previous_session !== undefined;
-  if (!stripStopHook && !stripWorktreeIsolation && !stripPreviousSession) {
+  if (
+    !attachQueueWaitMs &&
+    !stripQueueWaitMs &&
+    !stripStopHook &&
+    !stripWorktreeIsolation &&
+    !stripPreviousSession
+  ) {
     return target;
   }
   const filteredRequest = { ...target.request };
+  if (attachQueueWaitMs) {
+    filteredRequest.queue_wait_ms = Math.trunc(queueWaitMs);
+  } else if (stripQueueWaitMs) {
+    delete filteredRequest.queue_wait_ms;
+  }
   if (stripStopHook || stripWorktreeIsolation) {
     const filteredRunContext = { ...filteredRequest.run_context };
     if (stripStopHook) {

@@ -87,6 +87,8 @@ export interface ModelLeaseResult {
 export interface ModelLease {
   /** The lease holds no active slot, including while waiting to resume. */
   readonly suspended?: boolean;
+  /** Milliseconds spent waiting in ModelQueue before admission. */
+  readonly queuedMs?: number;
   /** A sent approval or chain step keeps the place until its Runtime reply. */
   borrow(): Pick<ModelLease, "release">;
   /** Temporarily yields the model slot while waiting on background tool completion. */
