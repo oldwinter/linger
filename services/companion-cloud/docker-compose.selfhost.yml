@@ -1,0 +1,28 @@
+services:
+  companion-cloud:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lingerx-companion-cloud
+    restart: unless-stopped
+    ports:
+      - "${COMPANION_PORT:-8080}:8080"
+    environment:
+      COMPANION_MODE: self-hosted
+      COMPANION_LISTEN_ADDR: ":8080"
+      COMPANION_DATA_DIR: /var/lib/companion-cloud
+      COMPANION_PUBLIC_URL: "${COMPANION_PUBLIC_URL:-http://localhost:8080}"
+      COMPANION_RELAY_PUBLIC_URL: "${COMPANION_RELAY_PUBLIC_URL:-ws://localhost:8080}"
+      COMPANION_RELAY_REQUIRE_ENTITLEMENT: "${COMPANION_RELAY_REQUIRE_ENTITLEMENT:-false}"
+      COMPANION_TRUST_PROXY_HEADERS: "${COMPANION_TRUST_PROXY_HEADERS:-false}"
+    volumes:
+      - companion_cloud_data:/var/lib/companion-cloud
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  companion_cloud_data:
