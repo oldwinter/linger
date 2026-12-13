@@ -116,6 +116,7 @@ import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { SetupWindowModule } from "./setup-window.js";
+import * as lx from "./onboarding-lx/wire.js";
 import { loginShellEnvironment, withLoginShell } from "./shell-env.js";
 import { applyShellTheme } from "./shell-theme.js";
 import { markStartMenuShortcut } from "./start-menu-shortcut.js";
@@ -490,6 +491,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     onClosedWithoutApp: () => app.quit(),
     ...(macPermissions ? { permissions: macPermissions } : {}),
   });
+  const onboardingLx = lx.create(here, VERSION, activeDaemonExecutable);
   const language = new LanguageModule({
     systemLanguages: () => app.getPreferredSystemLanguages(),
   });
@@ -1162,6 +1164,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     releaseOrchestrator,
     diagnostics,
     setup,
+    onboardingLx,
     new QuickNoteModule({
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,

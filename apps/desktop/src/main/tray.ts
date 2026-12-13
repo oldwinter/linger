@@ -133,6 +133,7 @@ const SF_SYMBOL_BY_ICON: Readonly<
   "mobile-companion": "iphone",
   about: "info.circle",
   "evolution-atlas": "map",
+  onboarding: "sparkles.rectangle.stack",
   update: "arrow.triangle.2.circlepath",
   settings: "gearshape",
   logs: "doc.text",
@@ -837,6 +838,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "open-evolution-atlas":
         this.#navigateMain(EVOLUTION_ATLAS_NAVIGATE_PATH);
+        break;
+      case "open-onboarding":
+        ctx.bus.emit("onboarding-lx.open", { mode: "revisit" });
         break;
       case "open-settings":
         this.#navigateMain(SETTINGS_NAVIGATE_PATH);

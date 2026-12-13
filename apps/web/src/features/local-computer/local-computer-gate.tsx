@@ -241,16 +241,24 @@ export function LocalComputerGate({
             title={t(computersMessages.setUpAiApp)}
           >
             {computer && online ? (
-              <>
-                {simple && (
+              simple ? (
+                <div
+                  className="mt-2 min-w-0 space-y-3 rounded-xl border border-border bg-card p-3"
+                  data-testid="local-computer-gate-simple-card"
+                >
                   <ModelSetup
-                    tenantId={tenantId}
-                    computerId={computer.computer_id}
                     computer={computer.display_name}
+                    computerId={computer.computer_id}
+                    embedded
+                    tenantId={tenantId}
                   />
-                )}
+                  <div className="border-t border-border/70 pt-2.5">
+                    <AppSetup compact computer={computer} tenantId={tenantId} />
+                  </div>
+                </div>
+              ) : (
                 <AppSetup computer={computer} tenantId={tenantId} />
-              </>
+              )
             ) : (
               <p className="mt-1 text-xs text-muted-foreground">
                 {t(computersMessages.availableOnceOnline)}
@@ -348,9 +356,11 @@ function ConnectionStatus({
 }
 
 function AppSetup({
+  compact = false,
   computer,
   tenantId,
 }: {
+  compact?: boolean;
   computer: LocalComputer;
   tenantId: string;
 }) {
@@ -368,15 +378,19 @@ function AppSetup({
     (app) => appStatus(computer, app) === "authentication_required",
   );
   return (
-    <div className="mt-2 min-w-0 space-y-3">
-      <p className="text-xs text-muted-foreground">
-        {t(computersMessages.aiAppsHint)}
-      </p>
-      <ul className="rounded-lg border border-border">
-        {apps.map((app) => (
-          <AppRow app={app} key={app} status={appStatus(computer, app)} />
-        ))}
-      </ul>
+    <div className={compact ? "min-w-0 space-y-2.5" : "mt-2 min-w-0 space-y-3"}>
+      {compact ? null : (
+        <>
+          <p className="text-xs text-muted-foreground">
+            {t(computersMessages.aiAppsHint)}
+          </p>
+          <ul className="rounded-lg border border-border">
+            {apps.map((app) => (
+              <AppRow app={app} key={app} status={appStatus(computer, app)} />
+            ))}
+          </ul>
+        </>
+      )}
       {signIn.map((app) => (
         <div className="text-xs" key={app} role="status">
           <LocalRuntimeAuthenticationGuidance

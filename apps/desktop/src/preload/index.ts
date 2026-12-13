@@ -17,6 +17,10 @@ import {
   type PreviewViewState,
 } from "../shared/api.js";
 import type { MobileCompanionState } from "../shared/mobile-companion.js";
+import type {
+  OnboardingLxDesktopState,
+  OnboardingLxOpenRequest,
+} from "../shared/onboarding-lx.js";
 import type { TailscaleMeshState } from "../shared/tailscale-mesh.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
@@ -363,6 +367,44 @@ const api: LingerDesktopApi = {
         },
       }
     : {}),
+  // LingerX onboarding-lx
+  onboardingLx: {
+    getState: () => ipcRenderer.invoke(IPC.onboardingLxState),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: OnboardingLxDesktopState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.onboardingLxStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.onboardingLxStateEvent, listener);
+      };
+    },
+    onOpen: (callback) => {
+      const listener = (
+        _event: unknown,
+        request: OnboardingLxOpenRequest,
+      ): void => callback(request);
+      ipcRenderer.on(IPC.onboardingLxOpenEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.onboardingLxOpenEvent, listener);
+      };
+    },
+    open: (options) => ipcRenderer.invoke(IPC.onboardingLxOpen, options),
+    refreshRadar: () => ipcRenderer.invoke(IPC.onboardingLxRefreshRadar),
+    setQuickPanelShortcut: (accelerator) =>
+      ipcRenderer.invoke(IPC.onboardingLxSetQuickPanelShortcut, accelerator),
+    tryQuickPanel: () => ipcRenderer.invoke(IPC.onboardingLxTryQuickPanel),
+    setOpenAtLogin: (on) =>
+      ipcRenderer.invoke(IPC.onboardingLxSetOpenAtLogin, on),
+    setHudIsland: (on) => ipcRenderer.invoke(IPC.onboardingLxSetHudIsland, on),
+    pickReadOnlyFolder: () =>
+      ipcRenderer.invoke(IPC.onboardingLxPickReadOnlyFolder),
+    updateState: (patch) =>
+      ipcRenderer.invoke(IPC.onboardingLxUpdateState, patch),
+    cancelBackgroundDownload: () =>
+      ipcRenderer.invoke(IPC.onboardingLxCancelBackgroundDownload),
+  },
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);
