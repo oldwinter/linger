@@ -8,10 +8,14 @@ import {
   VolumeHighIcon,
   VolumeOffIcon,
 } from "@hugeicons/core-free-icons";
+import { domAnimation, LazyMotion } from "motion/react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Spinner } from "@/components/ui/spinner";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -21,6 +25,9 @@ import { roomDeckMessages as dm } from "./room-deck.messages";
 import type { RoomDeckStyle } from "./room-deck-preferences";
 
 export type RoomDeckRouteKind = "catch-up" | "surprise" | "awake";
+
+const DECK_CHIP_BUTTON_CLASS =
+  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none";
 
 /** Sculpted Raycast-grade physical keycap matching Desktop Quick Panel & HUD Island. */
 export function RoomDeckKbd({
@@ -216,7 +223,7 @@ export function RoomDeckStyleControls({
           aria-label={t(dm.soundToggleLabel)}
           aria-pressed={soundEnabled}
           className={cn(
-            "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+            DECK_CHIP_BUTTON_CLASS,
             soundEnabled
               ? "border-border-hover bg-card text-foreground shadow-sm"
               : "border-border bg-muted text-muted-foreground hover:text-foreground",
@@ -243,6 +250,153 @@ export function RoomDeckStyleControls({
 export interface ShortcutLegendItem {
   readonly keys: readonly string[];
   readonly label: string;
+}
+
+/** Shared lazy-motion canvas wrapper for Catch up, Surprise me, and Who is awake. */
+export function RoomDeckPageShell({
+  children,
+  style,
+}: {
+  children: ReactNode;
+  style: RoomDeckStyle;
+}) {
+  return (
+    <LazyMotion features={domAnimation}>
+      <main
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas px-4 py-5 sm:px-6 sm:py-6"
+        data-deck-style={style}
+      >
+        <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
+          {children}
+        </div>
+      </main>
+    </LazyMotion>
+  );
+}
+
+/** Shared horizontal switcher + style/sound controls toolbar below SubpageHeader. */
+export function RoomDeckToolbar({
+  active,
+  awakeCount,
+  onChangeStyle,
+  onToggleSound,
+  showSound = true,
+  soundEnabled,
+  style,
+  tenantId,
+  unreadCount,
+}: {
+  active: RoomDeckRouteKind;
+  awakeCount?: number;
+  onChangeStyle: (style: RoomDeckStyle) => void;
+  onToggleSound?: () => void;
+  showSound?: boolean;
+  soundEnabled: boolean;
+  style: RoomDeckStyle;
+  tenantId: string;
+  unreadCount?: number;
+}) {
+  return (
+    <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
+      <RoomDeckSwitcher
+        active={active}
+        awakeCount={awakeCount}
+        tenantId={tenantId}
+        unreadCount={unreadCount}
+      />
+      <RoomDeckStyleControls
+        onChangeStyle={onChangeStyle}
+        onToggleSound={onToggleSound}
+        showSound={showSound}
+        soundEnabled={soundEnabled}
+        style={style}
+      />
+    </div>
+  );
+}
+
+/** Shared selectable filter chip tab used across Surprise modes, Catch up scopes, and Awake filters. */
+export function RoomDeckFilterTab({
+  count,
+  dataAttr,
+  empty = false,
+  label,
+  onClick,
+  selected,
+}: {
+  count: number;
+  dataAttr?: string;
+  empty?: boolean;
+  label: string;
+  onClick: () => void;
+  selected: boolean;
+}) {
+  return (
+    <button
+      aria-selected={selected}
+      className={cn(
+        DECK_CHIP_BUTTON_CLASS,
+        selected
+          ? "border-app-focus bg-card text-foreground shadow-sm"
+          : empty
+            ? "border-border bg-muted text-muted-foreground opacity-60 hover:opacity-80"
+            : "border-border bg-muted text-muted-foreground hover:text-foreground",
+      )}
+      data-surprise-mode={dataAttr}
+      onClick={onClick}
+      role="tab"
+      type="button"
+    >
+      <span>{label}</span>
+      <span className="font-mono text-2xs opacity-75 tabular-nums">
+        {count}
+      </span>
+    </button>
+  );
+}
+
+/** Shared loading card for discovery & triage pages. */
+export function RoomDeckLoadingCard({ label }: { label: string }) {
+  return (
+    <div
+      className="flex items-center gap-2.5 rounded-2xl border border-border bg-card px-5 py-6 text-sm text-muted-foreground shadow-sm"
+      role="status"
+    >
+      <Spinner size={15} />
+      <span>{label}</span>
+    </div>
+  );
+}
+
+/** Shared error alert banner with retry action for discovery & triage pages. */
+export function RoomDeckErrorBanner({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  const t = useT();
+  return (
+    <div
+      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-app-danger-border bg-app-status-danger-surface px-5 py-4 text-sm text-destructive"
+      role="alert"
+    >
+      <span>{message}</span>
+      <Button onClick={onRetry} size="compact" tone="ghost">
+        {t(commonMessages.retry)}
+      </Button>
+    </div>
+  );
+}
+
+/** Shared framed empty-state section card for Room Deck pages. */
+export function RoomDeckEmptyCard({ children }: { children: ReactNode }) {
+  return (
+    <section className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-card p-6 shadow-sm">
+      {children}
+    </section>
+  );
 }
 
 /** Quiet Raycast-style keyboard legend footer bar. */

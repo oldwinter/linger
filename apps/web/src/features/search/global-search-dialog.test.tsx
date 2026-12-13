@@ -1322,7 +1322,6 @@ describe("Global search dialog", () => {
         name: rowPattern,
       });
       fireEvent.click(option);
-
       await waitFor(() =>
         expect(screen.getByTestId("location")).toHaveTextContent(expectedPath),
       );
@@ -1548,7 +1547,6 @@ describe("Global search dialog", () => {
         name: rowPattern,
       });
       fireEvent.click(option);
-
       await waitFor(() =>
         expect(screen.getByTestId("location")).toHaveTextContent(expectedPath),
       );

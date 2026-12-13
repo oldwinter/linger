@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 import {
   createRoomDeckSoundController,
@@ -8,7 +8,7 @@ import {
 /**
  * Manages the lifecycle of the optional Web Audio micro-soundscape controller,
  * keeping it strictly synced with the persisted sound toggle, reduced motion,
- * and Bot FM exclusive audio arbitration.
+ * and Bot FM exclusive audio arbitration without mutating refs during render.
  */
 export function useRoomDeckSound({
   enabled,
@@ -20,26 +20,37 @@ export function useRoomDeckSound({
   reducedMotion: boolean;
 }): RoomDeckSoundController {
   const onForcedMuteRef = useRef(onForcedMute);
-  onForcedMuteRef.current = onForcedMute;
-
   const controllerRef = useRef<RoomDeckSoundController | null>(null);
-  if (!controllerRef.current) {
-    controllerRef.current = createRoomDeckSoundController(() => {
+  const activeSound = enabled && !reducedMotion;
+
+  useEffect(() => {
+    onForcedMuteRef.current = onForcedMute;
+  }, [onForcedMute]);
+
+  useEffect(() => {
+    const controller = createRoomDeckSoundController(() => {
       onForcedMuteRef.current();
     });
-  }
-
-  useEffect(() => {
-    const controller = controllerRef.current;
+    controllerRef.current = controller;
+    controller.setEnabled(activeSound);
     return () => {
-      controller?.dispose();
-      controllerRef.current = null;
+      controller.dispose();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
     };
-  }, []);
+  }, [activeSound]);
 
-  useEffect(() => {
-    controllerRef.current?.setEnabled(enabled && !reducedMotion);
-  }, [enabled, reducedMotion]);
-
-  return controllerRef.current;
+  return useMemo<RoomDeckSoundController>(
+    () => ({
+      dispose: () => controllerRef.current?.dispose(),
+      playInboxZero: () => controllerRef.current?.playInboxZero(),
+      playLand: () => controllerRef.current?.playLand(),
+      playMarkRead: () => controllerRef.current?.playMarkRead(),
+      playStep: () => controllerRef.current?.playStep(),
+      playTick: (progress) => controllerRef.current?.playTick(progress),
+      setEnabled: (next) => controllerRef.current?.setEnabled(next),
+    }),
+    [],
+  );
 }

@@ -113,14 +113,11 @@ export function useRoomDeckPreferences(accountId: string | undefined) {
         | Partial<RoomDeckPreferences>
         | ((current: RoomDeckPreferences) => RoomDeckPreferences),
     ) => {
-      setPreferences((current) => {
-        const next =
-          typeof patch === "function"
-            ? patch(current)
-            : { ...current, ...patch };
-        writeRoomDeckPreferences(accountId, next);
-        return next;
-      });
+      const current = readRoomDeckPreferences(accountId);
+      const next =
+        typeof patch === "function" ? patch(current) : { ...current, ...patch };
+      writeRoomDeckPreferences(accountId, next);
+      setPreferences(next);
     },
     [accountId],
   );

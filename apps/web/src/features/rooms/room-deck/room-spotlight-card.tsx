@@ -26,6 +26,7 @@ import {
   roomNatureTint,
   type RoomDeckContextData,
 } from "./room-deck-reasons";
+import { SplitFlapPerforations } from "./room-deck-visuals";
 import { RoomQuickPeek } from "./room-quick-peek";
 
 const TOP_SHEEN_STYLE = {
@@ -199,28 +200,7 @@ export function RoomSpotlightCard({
       />
 
       {/* Split-Flap subtle filmstrip side perforations */}
-      {style === "split-flap" ? (
-        <>
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute flex flex-col justify-between opacity-60"
-            style={{ bottom: 16, left: 6, top: 16 }}
-          >
-            {[0, 1, 2, 3, 4].map((slot) => (
-              <span className="h-2 w-1 rounded-sm bg-border-hover" key={slot} />
-            ))}
-          </div>
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute flex flex-col justify-between opacity-60"
-            style={{ bottom: 16, right: 6, top: 16 }}
-          >
-            {[0, 1, 2, 3, 4].map((slot) => (
-              <span className="h-2 w-1 rounded-sm bg-border-hover" key={slot} />
-            ))}
-          </div>
-        </>
-      ) : null}
+      {style === "split-flap" ? <SplitFlapPerforations /> : null}
 
       {/* Orbital Dial subtle precision corner ticks */}
       {style === "orbital-dial" ? (
@@ -370,7 +350,7 @@ export function RoomSpotlightCard({
         </div>
 
         {/* Metadata bar: member mosaic + activity depth + Quick Peek trigger */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-app-muted">
           <div className="flex flex-wrap items-center gap-2.5">
             {!simpleMode && memberPreview.length > 1 ? (
               <span className="inline-flex items-center gap-1.5">

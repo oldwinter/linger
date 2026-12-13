@@ -9,12 +9,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import {
-  domAnimation,
-  LazyMotion,
-  m as motionElem,
-  useReducedMotion,
-} from "motion/react";
+import { m as motionElem, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
@@ -26,7 +21,6 @@ import { showToast } from "@/components/ui/toast-store";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
-import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -36,10 +30,14 @@ import { RoomAvatar } from "./members/room-avatar";
 import { roomActionsMessages as m } from "./room-actions.messages";
 import { roomDeckMessages as dm } from "./room-deck/room-deck.messages";
 import {
+  RoomDeckEmptyCard,
+  RoomDeckErrorBanner,
+  RoomDeckFilterTab,
   RoomDeckKbd,
+  RoomDeckLoadingCard,
+  RoomDeckPageShell,
   RoomDeckShortcutBar,
-  RoomDeckStyleControls,
-  RoomDeckSwitcher,
+  RoomDeckToolbar,
   type ShortcutLegendItem,
 } from "./room-deck/room-deck-chrome";
 import { useRoomDeckPreferences } from "./room-deck/room-deck-preferences";
@@ -151,9 +149,13 @@ export function SurpriseRoomPage() {
   const spinTimerRef = useRef<number | undefined>(undefined);
   const targetRoomRef = useRef<TeamHubRoomListItem | undefined>(undefined);
 
+  const handleForcedMute = useCallback(
+    () => updatePreferences({ soundEnabled: false }),
+    [updatePreferences],
+  );
   const sound = useRoomDeckSound({
     enabled: preferences.soundEnabled,
-    onForcedMute: () => updatePreferences({ soundEnabled: false }),
+    onForcedMute: handleForcedMute,
     reducedMotion,
   });
 
@@ -541,22 +543,24 @@ export function SurpriseRoomPage() {
         soundEnabled: !current.soundEnabled,
       })),
   });
-  shortcutHandlersRef.current = {
-    activeChatHref,
-    chatsPath,
-    handleMarkRead,
-    handleSkipToday,
-    handleTogglePin,
-    markReadAvailable: markReadCursor !== undefined,
-    phase,
-    spin,
-    togglePeek: () => setPeekOpen((open) => !open),
-    toggleSound: () =>
-      updatePreferences((current) => ({
-        ...current,
-        soundEnabled: !current.soundEnabled,
-      })),
-  };
+  useEffect(() => {
+    shortcutHandlersRef.current = {
+      activeChatHref,
+      chatsPath,
+      handleMarkRead,
+      handleSkipToday,
+      handleTogglePin,
+      markReadAvailable: markReadCursor !== undefined,
+      phase,
+      spin,
+      togglePeek: () => setPeekOpen((open) => !open),
+      toggleSound: () =>
+        updatePreferences((current) => ({
+          ...current,
+          soundEnabled: !current.soundEnabled,
+        })),
+    };
+  });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -833,325 +837,279 @@ export function SurpriseRoomPage() {
   );
 
   return (
-    <LazyMotion features={domAnimation}>
-      <main
-        className="min-h-0 flex-1 overflow-y-auto bg-app-canvas px-4 py-5 sm:px-6 sm:py-6"
-        data-deck-style={preferences.style}
-      >
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
-          <SubpageHeader
-            backLabel={t(m.backToChats)}
-            backTo={chatsPath}
-            description={timeOfDayGreeting(t)}
-            title={t(m.surpriseTitle)}
-          />
+    <RoomDeckPageShell style={preferences.style}>
+      <SubpageHeader
+        backLabel={t(m.backToChats)}
+        backTo={chatsPath}
+        description={timeOfDayGreeting(t)}
+        title={t(m.surpriseTitle)}
+      />
 
-          <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
-            <RoomDeckSwitcher
-              active="surprise"
-              awakeCount={onlineAgentIds.size}
-              tenantId={tenantId}
-              unreadCount={unreadTotal}
-            />
-            <RoomDeckStyleControls
-              onChangeStyle={(nextStyle) =>
-                updatePreferences({ style: nextStyle })
-              }
-              onToggleSound={() =>
-                updatePreferences((current) => ({
-                  ...current,
-                  soundEnabled: !current.soundEnabled,
-                }))
-              }
-              soundEnabled={preferences.soundEnabled}
-              style={preferences.style}
-            />
+      <RoomDeckToolbar
+        active="surprise"
+        awakeCount={onlineAgentIds.size}
+        onChangeStyle={(nextStyle) => updatePreferences({ style: nextStyle })}
+        onToggleSound={() =>
+          updatePreferences((current) => ({
+            ...current,
+            soundEnabled: !current.soundEnabled,
+          }))
+        }
+        soundEnabled={preferences.soundEnabled}
+        style={preferences.style}
+        tenantId={tenantId}
+        unreadCount={unreadTotal}
+      />
+
+      {rooms.isPending ? (
+        <RoomDeckLoadingCard label={t(m.surpriseLoading)} />
+      ) : rooms.isError ? (
+        <RoomDeckErrorBanner
+          message={t(m.surpriseLoadFailed)}
+          onRetry={() => void rooms.refetch()}
+        />
+      ) : spinableRooms.length === 0 ? (
+        <RoomDeckEmptyCard>
+          <p className="text-sm text-muted-foreground" role="status">
+            {t(m.surpriseEmpty)}
+          </p>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {interfaceMode?.createRoom ? (
+              <Button
+                onClick={() => interfaceMode.createRoom()}
+                size="compact"
+                tone="primary"
+              >
+                {t(dm.emptyCreateRoom)}
+              </Button>
+            ) : null}
+            <Link
+              className={buttonClassName({
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={whoIsAwakePath(tenantId)}
+            >
+              <Icon icon={FlashIcon} size={13} />
+              <span>{t(dm.emptyBrowseAwake)}</span>
+            </Link>
+          </div>
+        </RoomDeckEmptyCard>
+      ) : (
+        <>
+          {/* Mode filter chips & optional scope toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div
+              aria-label={t(dm.modeGroupLabel)}
+              className="flex flex-wrap items-center gap-1.5"
+              role="tablist"
+            >
+              {modeItems.map((item) => (
+                <RoomDeckFilterTab
+                  count={item.count}
+                  dataAttr={item.id}
+                  empty={item.count === 0}
+                  key={item.id}
+                  label={item.label}
+                  onClick={() => handleSelectMode(item.id)}
+                  selected={item.id === mode}
+                />
+              ))}
+            </div>
+
+            {!simpleMode &&
+            (hasChannelsInSpace ||
+              hasAnotherMeInSpace ||
+              skippedIds.length > 0) ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {hasChannelsInSpace ? (
+                  <button
+                    aria-pressed={preferences.excludeChannels}
+                    className={cn(
+                      "inline-flex h-7 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      preferences.excludeChannels
+                        ? "border-border-hover bg-card text-foreground"
+                        : "border-transparent bg-muted text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() =>
+                      updatePreferences((current) => ({
+                        ...current,
+                        excludeChannels: !current.excludeChannels,
+                      }))
+                    }
+                    type="button"
+                  >
+                    {t(dm.filterExcludeChannels)}
+                  </button>
+                ) : null}
+                {hasAnotherMeInSpace ? (
+                  <button
+                    aria-pressed={preferences.excludeAnotherMe}
+                    className={cn(
+                      "inline-flex h-7 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      preferences.excludeAnotherMe
+                        ? "border-border-hover bg-card text-foreground"
+                        : "border-transparent bg-muted text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() =>
+                      updatePreferences((current) => ({
+                        ...current,
+                        excludeAnotherMe: !current.excludeAnotherMe,
+                      }))
+                    }
+                    type="button"
+                  >
+                    {t(dm.filterExcludeAnotherMe)}
+                  </button>
+                ) : null}
+                {skippedIds.length > 0 ? (
+                  <button
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-muted px-2 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-voice-risk="confirm"
+                    onClick={handleResetSkipped}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={11} />
+                    <span>
+                      {t(dm.skippedTodayReset, {
+                        count: skippedIds.length,
+                      })}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
-          {rooms.isPending ? (
-            <div
-              className="flex items-center gap-2.5 rounded-2xl border border-border bg-card px-5 py-6 text-sm text-muted-foreground shadow-sm"
-              role="status"
-            >
-              <Spinner size={15} />
-              <span>{t(m.surpriseLoading)}</span>
-            </div>
-          ) : rooms.isError ? (
-            <div
-              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-app-danger-border bg-app-status-danger-surface px-5 py-4 text-sm text-destructive"
-              role="alert"
-            >
-              <span>{t(m.surpriseLoadFailed)}</span>
-              <Button
-                onClick={() => void rooms.refetch()}
-                size="compact"
-                tone="ghost"
-              >
-                {t(commonMessages.retry)}
-              </Button>
-            </div>
-          ) : spinableRooms.length === 0 ? (
-            <section className="flex flex-col items-start gap-4 rounded-2xl border border-border bg-card p-6 shadow-sm">
-              <p className="text-sm text-muted-foreground" role="status">
-                {t(m.surpriseEmpty)}
+          {/* Accessible status announcement */}
+          <p
+            className={cn(
+              "text-sm font-medium text-muted-foreground",
+              phase === "landed" && "text-foreground",
+            )}
+            role="status"
+          >
+            {statusHeadline}
+          </p>
+
+          {/* Empty mode state */}
+          {modeCandidates.length === 0 ? (
+            <RoomDeckEmptyCard>
+              <h2 className="text-base font-semibold text-foreground">
+                {t(dm.modeEmptyTitle)}
+              </h2>
+              <p className="text-sm text-muted-foreground">
+                {t(dm.modeEmptyBody)}
               </p>
-              <div className="flex flex-wrap items-center gap-2.5">
-                {interfaceMode?.createRoom ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {mode !== "all" ? (
                   <Button
-                    onClick={() => interfaceMode.createRoom()}
+                    onClick={() => handleSelectMode("all")}
                     size="compact"
                     tone="primary"
                   >
-                    {t(dm.emptyCreateRoom)}
+                    {t(dm.modeEmptyReset)}
                   </Button>
                 ) : null}
-                <Link
-                  className={buttonClassName({
-                    size: "compact",
-                    tone: "secondary",
-                  })}
-                  to={whoIsAwakePath(tenantId)}
-                >
-                  <Icon icon={FlashIcon} size={13} />
-                  <span>{t(dm.emptyBrowseAwake)}</span>
-                </Link>
-              </div>
-            </section>
-          ) : (
-            <>
-              {/* Mode filter chips & optional scope toggles */}
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div
-                  aria-label={t(dm.modeGroupLabel)}
-                  className="flex flex-wrap items-center gap-1.5"
-                  role="tablist"
-                >
-                  {modeItems.map((item) => {
-                    const selected = item.id === mode;
-                    const empty = item.count === 0;
-                    return (
-                      <button
-                        aria-selected={selected}
-                        className={cn(
-                          "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-                          selected
-                            ? "border-app-focus bg-card text-foreground shadow-sm"
-                            : empty
-                              ? "border-border bg-muted text-muted-foreground opacity-60 hover:opacity-80"
-                              : "border-border bg-muted text-muted-foreground hover:text-foreground",
-                        )}
-                        data-surprise-mode={item.id}
-                        key={item.id}
-                        onClick={() => handleSelectMode(item.id)}
-                        role="tab"
-                        type="button"
-                      >
-                        <span>{item.label}</span>
-                        <span className="font-mono text-2xs opacity-75 tabular-nums">
-                          {item.count}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {!simpleMode &&
-                (hasChannelsInSpace ||
-                  hasAnotherMeInSpace ||
-                  skippedIds.length > 0) ? (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {hasChannelsInSpace ? (
-                      <button
-                        aria-pressed={preferences.excludeChannels}
-                        className={cn(
-                          "inline-flex h-7 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          preferences.excludeChannels
-                            ? "border-border-hover bg-card text-foreground"
-                            : "border-transparent bg-muted text-muted-foreground hover:text-foreground",
-                        )}
-                        onClick={() =>
-                          updatePreferences((current) => ({
-                            ...current,
-                            excludeChannels: !current.excludeChannels,
-                          }))
-                        }
-                        type="button"
-                      >
-                        {t(dm.filterExcludeChannels)}
-                      </button>
-                    ) : null}
-                    {hasAnotherMeInSpace ? (
-                      <button
-                        aria-pressed={preferences.excludeAnotherMe}
-                        className={cn(
-                          "inline-flex h-7 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          preferences.excludeAnotherMe
-                            ? "border-border-hover bg-card text-foreground"
-                            : "border-transparent bg-muted text-muted-foreground hover:text-foreground",
-                        )}
-                        onClick={() =>
-                          updatePreferences((current) => ({
-                            ...current,
-                            excludeAnotherMe: !current.excludeAnotherMe,
-                          }))
-                        }
-                        type="button"
-                      >
-                        {t(dm.filterExcludeAnotherMe)}
-                      </button>
-                    ) : null}
-                    {skippedIds.length > 0 ? (
-                      <button
-                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-muted px-2 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        onClick={handleResetSkipped}
-                        type="button"
-                      >
-                        <Icon icon={Cancel01Icon} size={11} />
-                        <span>
-                          {t(dm.skippedTodayReset, {
-                            count: skippedIds.length,
-                          })}
-                        </span>
-                      </button>
-                    ) : null}
-                  </div>
+                {skippedIds.length > 0 ? (
+                  <Button
+                    data-voice-risk="confirm"
+                    onClick={handleResetSkipped}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(dm.skippedTodayReset, { count: skippedIds.length })}
+                  </Button>
                 ) : null}
               </div>
-
-              {/* Accessible status announcement */}
-              <p
-                className={cn(
-                  "text-sm font-medium text-muted-foreground",
-                  phase === "landed" && "text-foreground",
-                )}
-                role="status"
-              >
-                {statusHeadline}
-              </p>
-
-              {/* Empty mode state */}
-              {modeCandidates.length === 0 ? (
-                <section className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-card p-6 shadow-sm">
-                  <h2 className="text-base font-semibold text-foreground">
-                    {t(dm.modeEmptyTitle)}
-                  </h2>
-                  <p className="text-sm text-muted-foreground">
-                    {t(dm.modeEmptyBody)}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {mode !== "all" ? (
-                      <Button
-                        onClick={() => handleSelectMode("all")}
-                        size="compact"
-                        tone="primary"
-                      >
-                        {t(dm.modeEmptyReset)}
-                      </Button>
-                    ) : null}
-                    {skippedIds.length > 0 ? (
-                      <Button
-                        onClick={handleResetSkipped}
-                        size="compact"
-                        tone="secondary"
-                      >
-                        {t(dm.skippedTodayReset, { count: skippedIds.length })}
-                      </Button>
-                    ) : null}
-                  </div>
-                </section>
-              ) : (
-                <div className="flex flex-col gap-3.5">
-                  {/* Style-specific top visual instrument */}
-                  {preferences.style === "orbital-dial" ? (
-                    <OrbitalSurpriseDial
-                      activeRoomId={shownRoom?.id}
-                      candidates={modeCandidates}
-                      phase={phase}
-                      reducedMotion={reducedMotion}
-                      runningRoomIds={context.runningRoomIds}
-                      spinCycle={spinCycle}
-                    />
-                  ) : preferences.style === "split-flap" ? (
-                    <SplitFlapHeaderStrip
-                      code={`${String(modeCandidates.length).padStart(2, "0")} RM`}
-                      reducedMotion={reducedMotion}
-                      subtitle={currentModeLabel}
-                      tag={t(dm.flapModeTag)}
-                      title={
-                        phase === "idle"
-                          ? t(m.surpriseReady)
-                          : (shownTitle ?? t(m.surpriseSpinning))
-                      }
-                    />
-                  ) : null}
-
-                  {/* Main card stage */}
-                  {preferences.style === "index-deck" ? (
-                    <IndexDeckStack
-                      depth={Math.min(
-                        2,
-                        Math.max(0, modeCandidates.length - 1),
-                      )}
-                      reducedMotion={reducedMotion}
-                    >
-                      {stageCard}
-                    </IndexDeckStack>
-                  ) : (
-                    stageCard
-                  )}
-                </div>
-              )}
-
-              {/* Recent trail strip so fast re-spins never lose a good pick */}
-              {trailRooms.length > 0 ? (
-                <section
-                  aria-label={t(dm.trailLabel)}
-                  className="flex flex-wrap items-center gap-2 pt-1"
-                  data-testid="surprise-recent-trail"
-                >
-                  <span className="text-xs font-medium text-app-subtle">
-                    {t(dm.trailLabel)}
-                  </span>
-                  {trailRooms.map((item) => {
-                    const active =
-                      item.id === shownRoom?.id && phase === "landed";
-                    const name = surpriseRoomTitle(item);
-                    const members = Array.isArray(item.member_preview)
-                      ? item.member_preview
-                      : item.direct_peer
-                        ? [item.direct_peer]
-                        : [];
-                    return (
-                      <button
-                        className={cn(
-                          "inline-flex max-w-44 items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          active
-                            ? "border-app-focus bg-card text-foreground shadow-sm"
-                            : "border-border bg-muted text-muted-foreground hover:bg-card hover:text-foreground",
-                        )}
-                        key={item.id}
-                        onClick={() => handleSelectFromTrail(item)}
-                        title={name}
-                        type="button"
-                      >
-                        <span
-                          className="shrink-0"
-                          style={{ transform: "scale(0.75)" }}
-                        >
-                          <RoomAvatar members={members} size="nav" />
-                        </span>
-                        <span className="truncate">{name}</span>
-                      </button>
-                    );
-                  })}
-                </section>
+            </RoomDeckEmptyCard>
+          ) : (
+            <div className="flex flex-col gap-3.5">
+              {/* Style-specific top visual instrument */}
+              {preferences.style === "orbital-dial" ? (
+                <OrbitalSurpriseDial
+                  activeRoomId={shownRoom?.id}
+                  candidates={modeCandidates}
+                  phase={phase}
+                  reducedMotion={reducedMotion}
+                  runningRoomIds={context.runningRoomIds}
+                  spinCycle={spinCycle}
+                />
+              ) : preferences.style === "split-flap" ? (
+                <SplitFlapHeaderStrip
+                  code={`${String(modeCandidates.length).padStart(2, "0")} RM`}
+                  reducedMotion={reducedMotion}
+                  subtitle={currentModeLabel}
+                  tag={t(dm.flapModeTag)}
+                  title={
+                    phase === "idle"
+                      ? t(m.surpriseReady)
+                      : (shownTitle ?? t(m.surpriseSpinning))
+                  }
+                />
               ) : null}
 
-              <RoomDeckShortcutBar items={shortcutItems} />
-            </>
+              {/* Main card stage */}
+              {preferences.style === "index-deck" ? (
+                <IndexDeckStack
+                  depth={Math.min(2, Math.max(0, modeCandidates.length - 1))}
+                  reducedMotion={reducedMotion}
+                >
+                  {stageCard}
+                </IndexDeckStack>
+              ) : (
+                stageCard
+              )}
+            </div>
           )}
-        </div>
-      </main>
-    </LazyMotion>
+
+          {/* Recent trail strip so fast re-spins never lose a good pick */}
+          {trailRooms.length > 0 ? (
+            <section
+              aria-label={t(dm.trailLabel)}
+              className="flex flex-wrap items-center gap-2 pt-1"
+              data-testid="surprise-recent-trail"
+            >
+              <span className="text-xs font-medium text-app-subtle">
+                {t(dm.trailLabel)}
+              </span>
+              {trailRooms.map((item) => {
+                const active = item.id === shownRoom?.id && phase === "landed";
+                const name = surpriseRoomTitle(item);
+                const members = Array.isArray(item.member_preview)
+                  ? item.member_preview
+                  : item.direct_peer
+                    ? [item.direct_peer]
+                    : [];
+                return (
+                  <button
+                    className={cn(
+                      "inline-flex max-w-44 items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      active
+                        ? "border-app-focus bg-card text-foreground shadow-sm"
+                        : "border-border bg-muted text-muted-foreground hover:bg-card hover:text-foreground",
+                    )}
+                    key={item.id}
+                    onClick={() => handleSelectFromTrail(item)}
+                    title={name}
+                    type="button"
+                  >
+                    <span
+                      className="shrink-0"
+                      style={{ transform: "scale(0.75)" }}
+                    >
+                      <RoomAvatar members={members} size="nav" />
+                    </span>
+                    <span className="truncate">{name}</span>
+                  </button>
+                );
+              })}
+            </section>
+          ) : null}
+
+          <RoomDeckShortcutBar items={shortcutItems} />
+        </>
+      )}
+    </RoomDeckPageShell>
   );
 }

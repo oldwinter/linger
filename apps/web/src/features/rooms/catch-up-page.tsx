@@ -12,12 +12,7 @@ import {
   TickDouble02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  domAnimation,
-  LazyMotion,
-  m as motionElem,
-  useReducedMotion,
-} from "motion/react";
+import { m as motionElem, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
@@ -25,7 +20,6 @@ import { ActionMenu } from "@/components/ui/action-menu";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
-import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
 import { SubpageHeader } from "@/components/ui/subpage-header";
 import { showToast } from "@/components/ui/toast-store";
@@ -57,10 +51,14 @@ import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { roomActionsMessages as m } from "./room-actions.messages";
 import { roomDeckMessages as dm } from "./room-deck/room-deck.messages";
 import {
+  RoomDeckEmptyCard,
+  RoomDeckErrorBanner,
+  RoomDeckFilterTab,
   RoomDeckKbd,
+  RoomDeckLoadingCard,
+  RoomDeckPageShell,
   RoomDeckShortcutBar,
-  RoomDeckStyleControls,
-  RoomDeckSwitcher,
+  RoomDeckToolbar,
   type ShortcutLegendItem,
 } from "./room-deck/room-deck-chrome";
 import { useRoomDeckPreferences } from "./room-deck/room-deck-preferences";
@@ -186,9 +184,13 @@ export function CatchUpPage() {
   const started = useRef(false);
   const prevFinishedRef = useRef(false);
 
+  const handleForcedMute = useCallback(
+    () => updatePreferences({ soundEnabled: false }),
+    [updatePreferences],
+  );
   const sound = useRoomDeckSound({
     enabled: preferences.soundEnabled,
-    onForcedMute: () => updatePreferences({ soundEnabled: false }),
+    onForcedMute: handleForcedMute,
     reducedMotion,
   });
 
@@ -575,30 +577,32 @@ export function CatchUpPage() {
         soundEnabled: !curr.soundEnabled,
       })),
   });
-  shortcutRef.current = {
-    activeChatHref,
-    canMarkRead: markReadCursor !== undefined,
-    canPrev: activeIndex > 0,
-    canUndo: undoStack.length > 0,
-    chatsPath,
-    handleMarkReadAndNext,
-    handleNext,
-    handlePrevious,
-    handleTogglePin,
-    handleUndo,
-    hasCurrent: Boolean(current),
-    onOpenCurrent: () =>
-      setStats((currentStats) => ({
-        ...currentStats,
-        opened: currentStats.opened + 1,
-      })),
-    togglePeek: () => setPeekOpen((open) => !open),
-    toggleSound: () =>
-      updatePreferences((curr) => ({
-        ...curr,
-        soundEnabled: !curr.soundEnabled,
-      })),
-  };
+  useEffect(() => {
+    shortcutRef.current = {
+      activeChatHref,
+      canMarkRead: markReadCursor !== undefined,
+      canPrev: activeIndex > 0,
+      canUndo: undoStack.length > 0,
+      chatsPath,
+      handleMarkReadAndNext,
+      handleNext,
+      handlePrevious,
+      handleTogglePin,
+      handleUndo,
+      hasCurrent: Boolean(current),
+      onOpenCurrent: () =>
+        setStats((currentStats) => ({
+          ...currentStats,
+          opened: currentStats.opened + 1,
+        })),
+      togglePeek: () => setPeekOpen((open) => !open),
+      toggleSound: () =>
+        updatePreferences((curr) => ({
+          ...curr,
+          soundEnabled: !curr.soundEnabled,
+        })),
+    };
+  });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -707,623 +711,563 @@ export function CatchUpPage() {
         : { opacity: 0.92, scale: 0.98, x: 20 };
 
   return (
-    <LazyMotion features={domAnimation}>
-      <main
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas px-4 py-5 sm:px-6 sm:py-6"
-        data-deck-style={preferences.style}
-      >
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
-          <SubpageHeader
-            backLabel={t(m.backToChats)}
-            backTo={chatsPath}
-            description={t(dm.catchUpDescription)}
-            title={t(m.catchUpTitle)}
-          />
+    <RoomDeckPageShell style={preferences.style}>
+      <SubpageHeader
+        backLabel={t(m.backToChats)}
+        backTo={chatsPath}
+        description={t(dm.catchUpDescription)}
+        title={t(m.catchUpTitle)}
+      />
 
-          <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
-            <RoomDeckSwitcher
-              active="catch-up"
-              awakeCount={onlineAgentCount}
-              tenantId={tenantId}
-              unreadCount={unreadLiveRooms.length}
-            />
-            <RoomDeckStyleControls
-              onChangeStyle={(nextStyle) =>
-                updatePreferences({ style: nextStyle })
-              }
-              onToggleSound={() =>
-                updatePreferences((curr) => ({
-                  ...curr,
-                  soundEnabled: !curr.soundEnabled,
-                }))
-              }
-              soundEnabled={preferences.soundEnabled}
-              style={preferences.style}
-            />
-          </div>
+      <RoomDeckToolbar
+        active="catch-up"
+        awakeCount={onlineAgentCount}
+        onChangeStyle={(nextStyle) => updatePreferences({ style: nextStyle })}
+        onToggleSound={() =>
+          updatePreferences((curr) => ({
+            ...curr,
+            soundEnabled: !curr.soundEnabled,
+          }))
+        }
+        soundEnabled={preferences.soundEnabled}
+        style={preferences.style}
+        tenantId={tenantId}
+        unreadCount={unreadLiveRooms.length}
+      />
 
-          {identity.isError || rooms.isError ? (
+      {identity.isError || rooms.isError ? (
+        <RoomDeckErrorBanner
+          message={t(m.catchUpLoadFailed)}
+          onRetry={() => {
+            void identity.refetch();
+            void rooms.refetch();
+          }}
+        />
+      ) : !walk ? (
+        <RoomDeckLoadingCard label={t(m.catchUpLoading)} />
+      ) : walk.rooms.length > 0 && !isWalkFinished ? (
+        <>
+          {/* Scope filters, sort order, and Mark All Read escape hatch */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div
-              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-app-danger-border bg-app-status-danger-surface px-5 py-4 text-sm text-app-danger"
-              role="alert"
+              aria-label={t(dm.scopeGroupLabel)}
+              className="flex flex-wrap items-center gap-1.5"
+              role="tablist"
             >
-              <span>{t(m.catchUpLoadFailed)}</span>
-              <Button
-                onClick={() => {
-                  void identity.refetch();
-                  void rooms.refetch();
-                }}
-                size="compact"
-                tone="ghost"
-              >
-                {t(commonMessages.retry)}
-              </Button>
+              {scopeItems.map((item) => (
+                <RoomDeckFilterTab
+                  count={item.count}
+                  key={item.id}
+                  label={item.label}
+                  onClick={() => {
+                    setScope(item.id);
+                    setFilteredIndex(0);
+                    setPeekOpen(false);
+                  }}
+                  selected={item.id === scope}
+                />
+              ))}
             </div>
-          ) : !walk ? (
-            <div
-              className="flex items-center gap-2.5 rounded-2xl border border-border bg-card px-5 py-6 text-sm text-app-muted shadow-sm"
-              role="status"
-            >
-              <Spinner size={15} />
-              <span>{t(m.catchUpLoading)}</span>
-            </div>
-          ) : walk.rooms.length > 0 && !isWalkFinished ? (
-            <>
-              {/* Scope filters, sort order, and Mark All Read escape hatch */}
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!simpleMode ? (
                 <div
-                  aria-label={t(dm.scopeGroupLabel)}
-                  className="flex flex-wrap items-center gap-1.5"
-                  role="tablist"
+                  aria-label={t(dm.sortGroupLabel)}
+                  className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-muted p-0.5"
+                  role="radiogroup"
                 >
-                  {scopeItems.map((item) => {
-                    const selected = item.id === scope;
+                  {(
+                    [
+                      { id: "priority", label: t(dm.sortPriority) },
+                      { id: "list", label: t(dm.sortOriginal) },
+                    ] as const
+                  ).map((option) => {
+                    const checked = sortMode === option.id;
                     return (
                       <button
-                        aria-selected={selected}
+                        aria-checked={checked}
                         className={cn(
-                          "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-                          selected
-                            ? "border-app-focus bg-card text-foreground shadow-sm"
-                            : "border-border bg-muted text-muted-foreground hover:text-foreground",
+                          "h-7 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          checked
+                            ? "bg-card text-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground",
                         )}
-                        key={item.id}
+                        key={option.id}
                         onClick={() => {
-                          setScope(item.id);
+                          setSortMode(option.id);
                           setFilteredIndex(0);
                           setPeekOpen(false);
                         }}
-                        role="tab"
+                        role="radio"
                         type="button"
                       >
-                        <span>{item.label}</span>
-                        <span className="font-mono text-2xs opacity-75 tabular-nums">
-                          {item.count}
-                        </span>
+                        {option.label}
                       </button>
                     );
                   })}
                 </div>
+              ) : null}
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {!simpleMode ? (
-                    <div
-                      aria-label={t(dm.sortGroupLabel)}
-                      className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-muted p-0.5"
-                      role="radiogroup"
-                    >
-                      {(
-                        [
-                          { id: "priority", label: t(dm.sortPriority) },
-                          { id: "list", label: t(dm.sortOriginal) },
-                        ] as const
-                      ).map((option) => {
-                        const checked = sortMode === option.id;
-                        return (
-                          <button
-                            aria-checked={checked}
-                            className={cn(
-                              "h-7 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                              checked
-                                ? "bg-card text-foreground shadow-sm"
-                                : "text-muted-foreground hover:text-foreground",
-                            )}
-                            key={option.id}
-                            onClick={() => {
-                              setSortMode(option.id);
-                              setFilteredIndex(0);
-                              setPeekOpen(false);
-                            }}
-                            role="radio"
-                            type="button"
-                          >
-                            {option.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
+              {unreadLiveRooms.length > 0 ? (
+                <Button
+                  loading={markAllRead.running}
+                  onClick={() => setConfirmMarkAllOpen(true)}
+                  size="compact"
+                  tone="ghost"
+                >
+                  <Icon icon={TickDouble02Icon} size={13} />
+                  <span>{t(dm.markAllReadAction)}</span>
+                </Button>
+              ) : null}
+            </div>
+          </div>
 
-                  {unreadLiveRooms.length > 0 ? (
+          {orderedEntries.length === 0 ? (
+            <RoomDeckEmptyCard>
+              <h2 className="text-base font-semibold text-foreground">
+                {t(dm.scopeEmptyTitle)}
+              </h2>
+              <p className="text-sm text-muted-foreground">
+                {t(dm.scopeEmptyBody)}
+              </p>
+              <Button
+                onClick={() => {
+                  setScope("all");
+                  setFilteredIndex(0);
+                }}
+                size="compact"
+                tone="secondary"
+              >
+                {t(dm.scopeReset)}
+              </Button>
+            </RoomDeckEmptyCard>
+          ) : current && cardRoom ? (
+            <section
+              aria-label={current.name}
+              className="flex flex-col gap-3.5"
+            >
+              {/* Style-specific queue progress instrument */}
+              {preferences.style === "orbital-dial" ? (
+                <OrbitalCatchUpGauge
+                  completed={completedCount}
+                  reducedMotion={reducedMotion}
+                  total={orderedEntries.length}
+                />
+              ) : preferences.style === "split-flap" ? (
+                <SplitFlapHeaderStrip
+                  code={`${String(activeIndex + 1).padStart(2, "0")}/${String(orderedEntries.length).padStart(2, "0")}`}
+                  reducedMotion={reducedMotion}
+                  subtitle={t(dm.queueRemaining, {
+                    count: remainingAfterCurrent + 1,
+                  })}
+                  tag={t(dm.flapQueueTag)}
+                  title={current.name}
+                />
+              ) : (
+                <div className="flex items-center gap-3 px-0.5">
+                  <div className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
+                    <motionElem.div
+                      animate={{
+                        width: `${Math.round(((activeIndex + 1) / Math.max(orderedEntries.length, 1)) * 100)}%`,
+                      }}
+                      className="h-full rounded-full bg-app-focus"
+                      initial={false}
+                      transition={
+                        reducedMotion ? INSTANT_TRANSITION : CARD_STACK_SPRING
+                      }
+                    />
+                  </div>
+                  <span className="font-mono text-2xs text-app-subtle tabular-nums">
+                    {t(dm.queueRemaining, {
+                      count: remainingAfterCurrent + 1,
+                    })}
+                  </span>
+                </div>
+              )}
+
+              {/* Active triage card stage */}
+              {(() => {
+                const cardNode = (
+                  <motionElem.div
+                    animate={{
+                      opacity: 1,
+                      rotate: 0,
+                      scale: 1,
+                      x: 0,
+                      y: 0,
+                    }}
+                    initial={cardEnterInitial}
+                    key={`${current.id}-${activeIndex}-${revealKey}`}
+                    transition={
+                      reducedMotion
+                        ? INSTANT_TRANSITION
+                        : preferences.style === "split-flap"
+                          ? SPLIT_FLAP_TRANSITION
+                          : CARD_STACK_SPRING
+                    }
+                  >
+                    <RoomSpotlightCard
+                      actions={
+                        <>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {activeIndex > 0 ? (
+                              <Button
+                                onClick={handlePrevious}
+                                size="compact"
+                                tone="secondary"
+                              >
+                                <Icon icon={ArrowLeft01Icon} size={13} />
+                                <span>{t(m.previous)}</span>
+                              </Button>
+                            ) : null}
+
+                            {activeChatHref ? (
+                              <Link
+                                className={buttonClassName({
+                                  size: "compact",
+                                  tone: "primary",
+                                })}
+                                onClick={() =>
+                                  setStats((curr) => ({
+                                    ...curr,
+                                    opened: curr.opened + 1,
+                                  }))
+                                }
+                                to={activeChatHref}
+                              >
+                                <span>{t(commonMessages.open)}</span>
+                                <Icon icon={ArrowUpRight01Icon} size={13} />
+                                <RoomDeckKbd
+                                  className="hidden sm:inline-flex"
+                                  onAction
+                                >
+                                  ↵
+                                </RoomDeckKbd>
+                              </Link>
+                            ) : null}
+
+                            <Button
+                              disabled={
+                                markReadCursor === undefined ||
+                                markReadMutation.isPending
+                              }
+                              onClick={handleMarkReadAndNext}
+                              size="compact"
+                              title={
+                                markReadCursor === undefined
+                                  ? t(dm.markReadUnavailable)
+                                  : undefined
+                              }
+                              tone="secondary"
+                            >
+                              <Icon icon={Tick02Icon} size={13} />
+                              <span>{t(dm.markReadAndNext)}</span>
+                              <RoomDeckKbd className="hidden sm:inline-flex">
+                                E
+                              </RoomDeckKbd>
+                            </Button>
+
+                            <Button
+                              onClick={handleNext}
+                              size="compact"
+                              tone="secondary"
+                            >
+                              <span>
+                                {t(
+                                  activeIndex + 1 === orderedEntries.length
+                                    ? m.finish
+                                    : m.next,
+                                )}
+                              </span>
+                              <Icon icon={ArrowRight01Icon} size={13} />
+                            </Button>
+                          </div>
+
+                          {!simpleMode ? (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {accountId ? (
+                                <ActionMenu
+                                  buttonClassName={buttonClassName({
+                                    size: "compact",
+                                    tone: "ghost",
+                                  })}
+                                  items={[
+                                    {
+                                      icon: (
+                                        <Icon icon={AlarmClockIcon} size={13} />
+                                      ),
+                                      label: t(dm.snoozeHour),
+                                      onSelect: () => handleSnooze("hour"),
+                                    },
+                                    {
+                                      icon: (
+                                        <Icon icon={AlarmClockIcon} size={13} />
+                                      ),
+                                      label: t(dm.snoozeMorning),
+                                      onSelect: () => handleSnooze("morning"),
+                                    },
+                                  ]}
+                                  label={t(dm.snoozeAction)}
+                                  trigger={
+                                    <span className="inline-flex items-center gap-1">
+                                      <Icon icon={AlarmClockIcon} size={13} />
+                                      <span>{t(dm.snoozeAction)}</span>
+                                    </span>
+                                  }
+                                />
+                              ) : null}
+
+                              {currentLiveRoom ? (
+                                <Button
+                                  loading={pinMutation.isPending}
+                                  onClick={handleTogglePin}
+                                  size="compact"
+                                  tone="ghost"
+                                >
+                                  <Icon
+                                    icon={
+                                      currentLiveRoom.pinned_at
+                                        ? PinOffIcon
+                                        : PinIcon
+                                    }
+                                    size={13}
+                                  />
+                                  <span>
+                                    {currentLiveRoom.pinned_at
+                                      ? t(dm.unpinAction)
+                                      : t(dm.pinAction)}
+                                  </span>
+                                </Button>
+                              ) : null}
+
+                              {undoStack.length > 0 ? (
+                                <Button
+                                  onClick={handleUndo}
+                                  size="compact"
+                                  tone="ghost"
+                                >
+                                  <Icon
+                                    icon={ArrowTurnBackwardIcon}
+                                    size={13}
+                                  />
+                                  <span>{t(dm.undoAction)}</span>
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </>
+                      }
+                      context={context}
+                      eyebrow={
+                        <span className="font-mono text-2xs font-medium text-muted-foreground tabular-nums">
+                          {t(m.catchUpProgress, {
+                            current: activeIndex + 1,
+                            total: orderedEntries.length,
+                          })}
+                        </span>
+                      }
+                      fallbackPreview={current.preview}
+                      headerMeta={
+                        currentEntry.cleared ? (
+                          <StatusPill tone="success">
+                            {t(dm.badgeCleared)}
+                          </StatusPill>
+                        ) : undefined
+                      }
+                      onTogglePeek={() => setPeekOpen((open) => !open)}
+                      peekOpen={peekOpen}
+                      reasonLine={catchUpAttention(current, t)}
+                      reducedMotion={reducedMotion}
+                      revealKey={revealKey}
+                      room={cardRoom}
+                      simpleMode={simpleMode}
+                      style={preferences.style}
+                      tenantId={tenantId}
+                    />
+                  </motionElem.div>
+                );
+
+                return preferences.style === "index-deck" ? (
+                  <IndexDeckStack
+                    depth={Math.min(2, remainingAfterCurrent)}
+                    reducedMotion={reducedMotion}
+                  >
+                    {cardNode}
+                  </IndexDeckStack>
+                ) : (
+                  cardNode
+                );
+              })()}
+
+              <RoomDeckShortcutBar items={shortcutItems} />
+            </section>
+          ) : null}
+        </>
+      ) : (
+        /* Inbox Zero completion stage */
+        <motionElem.section
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          className={cn(
+            "relative overflow-hidden border border-border bg-card p-6 shadow-md sm:p-7",
+            preferences.style === "split-flap" ? "rounded-xl" : "rounded-2xl",
+          )}
+          data-testid="catch-up-inbox-zero"
+          initial={
+            reducedMotion ? false : { opacity: 0.92, scale: 0.985, y: 6 }
+          }
+          transition={reducedMotion ? INSTANT_TRANSITION : CARD_STACK_SPRING}
+        >
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-px"
+            style={{
+              background:
+                "linear-gradient(90deg, transparent, currentColor, transparent)",
+              opacity: 0.14,
+            }}
+          />
+          <div className="flex flex-col gap-5">
+            <div className="flex items-start gap-4">
+              <InboxZeroMedallion reducedMotion={reducedMotion} />
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <h2 className="text-xl font-semibold tracking-tight text-app-ink">
+                  {t(m.catchUpDoneTitle)}
+                </h2>
+                <p className="text-sm leading-6 text-app-muted">
+                  {walk.rooms.length === 0
+                    ? t(m.catchUpNothingNew)
+                    : t(m.catchUpWalkedChats, { count: walk.rooms.length })}
+                </p>
+                {walk.rooms.length > 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t(dm.inboxZeroSubtitle)}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+
+            {walk.rooms.length > 0 &&
+            (stats.cleared > 0 || stats.opened > 0 || stats.snoozed > 0) ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {stats.cleared > 0 ? (
+                  <StatusPill tone="success">
+                    {t(dm.inboxZeroClearedStat, { count: stats.cleared })}
+                  </StatusPill>
+                ) : null}
+                {stats.opened > 0 ? (
+                  <StatusPill tone="info">
+                    {t(dm.inboxZeroOpenedStat, { count: stats.opened })}
+                  </StatusPill>
+                ) : null}
+                {stats.snoozed > 0 ? (
+                  <StatusPill tone="neutral">
+                    {t(dm.inboxZeroSnoozedStat, { count: stats.snoozed })}
+                  </StatusPill>
+                ) : null}
+              </div>
+            ) : null}
+
+            {walk.rooms.length > 0 ? (
+              <ul className="divide-y divide-border rounded-xl border border-border bg-muted px-3.5 py-1 text-sm text-app-ink">
+                {walk.rooms.map((room) => (
+                  <li
+                    className="flex items-center justify-between gap-2 py-2"
+                    key={room.id}
+                  >
+                    <span className="truncate font-medium">{room.name}</span>
+                    {clearedIds.has(room.id) ? (
+                      <span className="shrink-0 text-xs text-app-success">
+                        {t(dm.badgeCleared)}
+                      </span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
+              {walk.rooms.length === 0 ? (
+                <>
+                  <Link
+                    className={buttonClassName({
+                      size: "compact",
+                      tone: "secondary",
+                    })}
+                    to={chatsPath}
+                  >
+                    {t(m.backToChats)}
+                  </Link>
+                  <Link
+                    className={buttonClassName({
+                      size: "compact",
+                      tone: "primary",
+                    })}
+                    to={surprisePath(tenantId)}
+                  >
+                    <Icon icon={ShuffleIcon} size={13} />
+                    <span>{t(dm.inboxZeroGoSurprise)}</span>
+                  </Link>
+                </>
+              ) : (
+                <>
+                  {kept !== "kept" && kept !== "already" ? (
                     <Button
-                      loading={markAllRead.running}
-                      onClick={() => setConfirmMarkAllOpen(true)}
+                      loading={keep.isPending}
+                      onClick={() => {
+                        const note = catchUpNote(walk.rooms, t);
+                        if (note) keep.mutate(note);
+                      }}
                       size="compact"
-                      tone="ghost"
+                      tone="primary"
                     >
-                      <Icon icon={TickDouble02Icon} size={13} />
-                      <span>{t(dm.markAllReadAction)}</span>
+                      <Icon icon={Note01Icon} size={13} />
+                      <span>{t(m.catchUpKeepInNote)}</span>
                     </Button>
                   ) : null}
-                </div>
-              </div>
-
-              {orderedEntries.length === 0 ? (
-                <section className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-card p-6 shadow-sm">
-                  <h2 className="text-base font-semibold text-foreground">
-                    {t(dm.scopeEmptyTitle)}
-                  </h2>
-                  <p className="text-sm text-muted-foreground">
-                    {t(dm.scopeEmptyBody)}
-                  </p>
-                  <Button
-                    onClick={() => {
-                      setScope("all");
-                      setFilteredIndex(0);
-                    }}
-                    size="compact"
-                    tone="secondary"
+                  <Link
+                    className={buttonClassName({
+                      size: "compact",
+                      tone: "secondary",
+                    })}
+                    to={surprisePath(tenantId)}
                   >
-                    {t(dm.scopeReset)}
+                    <Icon icon={ShuffleIcon} size={13} />
+                    <span>{t(dm.inboxZeroGoSurprise)}</span>
+                  </Link>
+                  <Button onClick={startOver} size="compact" tone="ghost">
+                    {t(m.catchUpStartOver)}
                   </Button>
-                </section>
-              ) : current && cardRoom ? (
-                <section
-                  aria-label={current.name}
-                  className="flex flex-col gap-3.5"
-                >
-                  {/* Style-specific queue progress instrument */}
-                  {preferences.style === "orbital-dial" ? (
-                    <OrbitalCatchUpGauge
-                      completed={completedCount}
-                      reducedMotion={reducedMotion}
-                      total={orderedEntries.length}
-                    />
-                  ) : preferences.style === "split-flap" ? (
-                    <SplitFlapHeaderStrip
-                      code={`${String(activeIndex + 1).padStart(2, "0")}/${String(orderedEntries.length).padStart(2, "0")}`}
-                      reducedMotion={reducedMotion}
-                      subtitle={t(dm.queueRemaining, {
-                        count: remainingAfterCurrent + 1,
-                      })}
-                      tag={t(dm.flapQueueTag)}
-                      title={current.name}
-                    />
-                  ) : (
-                    <div className="flex items-center gap-3 px-0.5">
-                      <div className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
-                        <motionElem.div
-                          animate={{
-                            width: `${Math.round(((activeIndex + 1) / Math.max(orderedEntries.length, 1)) * 100)}%`,
-                          }}
-                          className="h-full rounded-full bg-app-focus"
-                          initial={false}
-                          transition={
-                            reducedMotion
-                              ? INSTANT_TRANSITION
-                              : CARD_STACK_SPRING
-                          }
-                        />
-                      </div>
-                      <span className="font-mono text-2xs text-app-subtle tabular-nums">
-                        {t(dm.queueRemaining, {
-                          count: remainingAfterCurrent + 1,
-                        })}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Active triage card stage */}
-                  {(() => {
-                    const cardNode = (
-                      <motionElem.div
-                        animate={{
-                          opacity: 1,
-                          rotate: 0,
-                          scale: 1,
-                          x: 0,
-                          y: 0,
-                        }}
-                        initial={cardEnterInitial}
-                        key={`${current.id}-${activeIndex}-${revealKey}`}
-                        transition={
-                          reducedMotion
-                            ? INSTANT_TRANSITION
-                            : preferences.style === "split-flap"
-                              ? SPLIT_FLAP_TRANSITION
-                              : CARD_STACK_SPRING
-                        }
-                      >
-                        <RoomSpotlightCard
-                          actions={
-                            <>
-                              <div className="flex flex-wrap items-center gap-2">
-                                {activeIndex > 0 ? (
-                                  <Button
-                                    onClick={handlePrevious}
-                                    size="compact"
-                                    tone="secondary"
-                                  >
-                                    <Icon icon={ArrowLeft01Icon} size={13} />
-                                    <span>{t(m.previous)}</span>
-                                  </Button>
-                                ) : null}
-
-                                {activeChatHref ? (
-                                  <Link
-                                    className={buttonClassName({
-                                      size: "compact",
-                                      tone: "primary",
-                                    })}
-                                    onClick={() =>
-                                      setStats((curr) => ({
-                                        ...curr,
-                                        opened: curr.opened + 1,
-                                      }))
-                                    }
-                                    to={activeChatHref}
-                                  >
-                                    <span>{t(commonMessages.open)}</span>
-                                    <Icon icon={ArrowUpRight01Icon} size={13} />
-                                    <RoomDeckKbd
-                                      className="hidden sm:inline-flex"
-                                      onAction
-                                    >
-                                      ↵
-                                    </RoomDeckKbd>
-                                  </Link>
-                                ) : null}
-
-                                <Button
-                                  disabled={
-                                    markReadCursor === undefined ||
-                                    markReadMutation.isPending
-                                  }
-                                  onClick={handleMarkReadAndNext}
-                                  size="compact"
-                                  title={
-                                    markReadCursor === undefined
-                                      ? t(dm.markReadUnavailable)
-                                      : undefined
-                                  }
-                                  tone="secondary"
-                                >
-                                  <Icon icon={Tick02Icon} size={13} />
-                                  <span>{t(dm.markReadAndNext)}</span>
-                                  <RoomDeckKbd className="hidden sm:inline-flex">
-                                    E
-                                  </RoomDeckKbd>
-                                </Button>
-
-                                <Button
-                                  onClick={handleNext}
-                                  size="compact"
-                                  tone="secondary"
-                                >
-                                  <span>
-                                    {t(
-                                      activeIndex + 1 === orderedEntries.length
-                                        ? m.finish
-                                        : m.next,
-                                    )}
-                                  </span>
-                                  <Icon icon={ArrowRight01Icon} size={13} />
-                                </Button>
-                              </div>
-
-                              {!simpleMode ? (
-                                <div className="flex flex-wrap items-center gap-1">
-                                  {accountId ? (
-                                    <ActionMenu
-                                      buttonClassName={buttonClassName({
-                                        size: "compact",
-                                        tone: "ghost",
-                                      })}
-                                      items={[
-                                        {
-                                          icon: (
-                                            <Icon
-                                              icon={AlarmClockIcon}
-                                              size={13}
-                                            />
-                                          ),
-                                          label: t(dm.snoozeHour),
-                                          onSelect: () => handleSnooze("hour"),
-                                        },
-                                        {
-                                          icon: (
-                                            <Icon
-                                              icon={AlarmClockIcon}
-                                              size={13}
-                                            />
-                                          ),
-                                          label: t(dm.snoozeMorning),
-                                          onSelect: () =>
-                                            handleSnooze("morning"),
-                                        },
-                                      ]}
-                                      label={t(dm.snoozeAction)}
-                                      trigger={
-                                        <span className="inline-flex items-center gap-1">
-                                          <Icon
-                                            icon={AlarmClockIcon}
-                                            size={13}
-                                          />
-                                          <span>{t(dm.snoozeAction)}</span>
-                                        </span>
-                                      }
-                                    />
-                                  ) : null}
-
-                                  {currentLiveRoom ? (
-                                    <Button
-                                      loading={pinMutation.isPending}
-                                      onClick={handleTogglePin}
-                                      size="compact"
-                                      tone="ghost"
-                                    >
-                                      <Icon
-                                        icon={
-                                          currentLiveRoom.pinned_at
-                                            ? PinOffIcon
-                                            : PinIcon
-                                        }
-                                        size={13}
-                                      />
-                                      <span>
-                                        {currentLiveRoom.pinned_at
-                                          ? t(dm.unpinAction)
-                                          : t(dm.pinAction)}
-                                      </span>
-                                    </Button>
-                                  ) : null}
-
-                                  {undoStack.length > 0 ? (
-                                    <Button
-                                      onClick={handleUndo}
-                                      size="compact"
-                                      tone="ghost"
-                                    >
-                                      <Icon
-                                        icon={ArrowTurnBackwardIcon}
-                                        size={13}
-                                      />
-                                      <span>{t(dm.undoAction)}</span>
-                                    </Button>
-                                  ) : null}
-                                </div>
-                              ) : null}
-                            </>
-                          }
-                          context={context}
-                          eyebrow={
-                            <span className="font-mono text-2xs font-medium text-muted-foreground tabular-nums">
-                              {t(m.catchUpProgress, {
-                                current: activeIndex + 1,
-                                total: orderedEntries.length,
-                              })}
-                            </span>
-                          }
-                          fallbackPreview={current.preview}
-                          headerMeta={
-                            currentEntry.cleared ? (
-                              <StatusPill tone="success">
-                                {t(dm.badgeCleared)}
-                              </StatusPill>
-                            ) : undefined
-                          }
-                          onTogglePeek={() => setPeekOpen((open) => !open)}
-                          peekOpen={peekOpen}
-                          reasonLine={catchUpAttention(current, t)}
-                          reducedMotion={reducedMotion}
-                          revealKey={revealKey}
-                          room={cardRoom}
-                          simpleMode={simpleMode}
-                          style={preferences.style}
-                          tenantId={tenantId}
-                        />
-                      </motionElem.div>
-                    );
-
-                    return preferences.style === "index-deck" ? (
-                      <IndexDeckStack
-                        depth={Math.min(2, remainingAfterCurrent)}
-                        reducedMotion={reducedMotion}
-                      >
-                        {cardNode}
-                      </IndexDeckStack>
-                    ) : (
-                      cardNode
-                    );
-                  })()}
-
-                  <RoomDeckShortcutBar items={shortcutItems} />
-                </section>
-              ) : null}
-            </>
-          ) : (
-            /* Inbox Zero completion stage */
-            <motionElem.section
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              className={cn(
-                "relative overflow-hidden border border-border bg-card p-6 shadow-md sm:p-7",
-                preferences.style === "split-flap"
-                  ? "rounded-xl"
-                  : "rounded-2xl",
+                </>
               )}
-              data-testid="catch-up-inbox-zero"
-              initial={
-                reducedMotion ? false : { opacity: 0.92, scale: 0.985, y: 6 }
-              }
-              transition={
-                reducedMotion ? INSTANT_TRANSITION : CARD_STACK_SPRING
-              }
-            >
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 top-0 h-px"
-                style={{
-                  background:
-                    "linear-gradient(90deg, transparent, currentColor, transparent)",
-                  opacity: 0.14,
-                }}
-              />
-              <div className="flex flex-col gap-5">
-                <div className="flex items-start gap-4">
-                  <InboxZeroMedallion reducedMotion={reducedMotion} />
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <h2 className="text-xl font-semibold tracking-tight text-app-ink">
-                      {t(m.catchUpDoneTitle)}
-                    </h2>
-                    <p className="text-sm leading-6 text-app-muted">
-                      {walk.rooms.length === 0
-                        ? t(m.catchUpNothingNew)
-                        : t(m.catchUpWalkedChats, { count: walk.rooms.length })}
-                    </p>
-                    {walk.rooms.length > 0 ? (
-                      <p className="text-xs text-muted-foreground">
-                        {t(dm.inboxZeroSubtitle)}
-                      </p>
-                    ) : null}
-                  </div>
-                </div>
+            </div>
 
-                {walk.rooms.length > 0 &&
-                (stats.cleared > 0 || stats.opened > 0 || stats.snoozed > 0) ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    {stats.cleared > 0 ? (
-                      <StatusPill tone="success">
-                        {t(dm.inboxZeroClearedStat, { count: stats.cleared })}
-                      </StatusPill>
-                    ) : null}
-                    {stats.opened > 0 ? (
-                      <StatusPill tone="info">
-                        {t(dm.inboxZeroOpenedStat, { count: stats.opened })}
-                      </StatusPill>
-                    ) : null}
-                    {stats.snoozed > 0 ? (
-                      <StatusPill tone="neutral">
-                        {t(dm.inboxZeroSnoozedStat, { count: stats.snoozed })}
-                      </StatusPill>
-                    ) : null}
-                  </div>
-                ) : null}
+            {kept === "kept" || kept === "already" ? (
+              <p className="text-sm text-app-success" role="status">
+                {t(m.catchUpKeptInNote)}
+              </p>
+            ) : null}
+            {kept === "failed" ? (
+              <p className="text-sm text-app-danger" role="alert">
+                {t(m.catchUpSaveFailed)}
+              </p>
+            ) : null}
+          </div>
+        </motionElem.section>
+      )}
 
-                {walk.rooms.length > 0 ? (
-                  <ul className="divide-y divide-border rounded-xl border border-border bg-muted px-3.5 py-1 text-sm text-app-ink">
-                    {walk.rooms.map((room) => (
-                      <li
-                        className="flex items-center justify-between gap-2 py-2"
-                        key={room.id}
-                      >
-                        <span className="truncate font-medium">
-                          {room.name}
-                        </span>
-                        {clearedIds.has(room.id) ? (
-                          <span className="shrink-0 text-xs text-app-success">
-                            {t(dm.badgeCleared)}
-                          </span>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-
-                <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
-                  {walk.rooms.length === 0 ? (
-                    <>
-                      <Link
-                        className={buttonClassName({
-                          size: "compact",
-                          tone: "secondary",
-                        })}
-                        to={chatsPath}
-                      >
-                        {t(m.backToChats)}
-                      </Link>
-                      <Link
-                        className={buttonClassName({
-                          size: "compact",
-                          tone: "primary",
-                        })}
-                        to={surprisePath(tenantId)}
-                      >
-                        <Icon icon={ShuffleIcon} size={13} />
-                        <span>{t(dm.inboxZeroGoSurprise)}</span>
-                      </Link>
-                    </>
-                  ) : (
-                    <>
-                      {kept !== "kept" && kept !== "already" ? (
-                        <Button
-                          loading={keep.isPending}
-                          onClick={() => {
-                            const note = catchUpNote(walk.rooms, t);
-                            if (note) keep.mutate(note);
-                          }}
-                          size="compact"
-                          tone="primary"
-                        >
-                          <Icon icon={Note01Icon} size={13} />
-                          <span>{t(m.catchUpKeepInNote)}</span>
-                        </Button>
-                      ) : null}
-                      <Link
-                        className={buttonClassName({
-                          size: "compact",
-                          tone: "secondary",
-                        })}
-                        to={surprisePath(tenantId)}
-                      >
-                        <Icon icon={ShuffleIcon} size={13} />
-                        <span>{t(dm.inboxZeroGoSurprise)}</span>
-                      </Link>
-                      <Button onClick={startOver} size="compact" tone="ghost">
-                        {t(m.catchUpStartOver)}
-                      </Button>
-                    </>
-                  )}
-                </div>
-
-                {kept === "kept" || kept === "already" ? (
-                  <p className="text-sm text-app-success" role="status">
-                    {t(m.catchUpKeptInNote)}
-                  </p>
-                ) : null}
-                {kept === "failed" ? (
-                  <p className="text-sm text-app-danger" role="alert">
-                    {t(m.catchUpSaveFailed)}
-                  </p>
-                ) : null}
-              </div>
-            </motionElem.section>
-          )}
-        </div>
-
-        {confirmMarkAllOpen ? (
-          <ConfirmDialog
-            confirmLabel={t(dm.markAllReadConfirmButton)}
-            confirmTone="primary"
-            description={t(dm.markAllReadConfirmBody, {
-              count: unreadLiveRooms.length,
-            })}
-            onCancel={() => setConfirmMarkAllOpen(false)}
-            onConfirm={() => void handleConfirmMarkAllRead()}
-            pending={markAllRead.running}
-            title={t(dm.markAllReadConfirmTitle)}
-          />
-        ) : null}
-      </main>
-    </LazyMotion>
+      {confirmMarkAllOpen ? (
+        <ConfirmDialog
+          confirmLabel={t(dm.markAllReadConfirmButton)}
+          confirmTone="primary"
+          description={t(dm.markAllReadConfirmBody, {
+            count: unreadLiveRooms.length,
+          })}
+          onCancel={() => setConfirmMarkAllOpen(false)}
+          onConfirm={() => void handleConfirmMarkAllRead()}
+          pending={markAllRead.running}
+          title={t(dm.markAllReadConfirmTitle)}
+        />
+      ) : null}
+    </RoomDeckPageShell>
   );
 }

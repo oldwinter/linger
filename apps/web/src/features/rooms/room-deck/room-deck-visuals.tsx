@@ -18,6 +18,51 @@ const TOP_SHEEN_STYLE = {
   opacity: 0.14,
 } as const;
 
+/** Filmstrip edge sprocket perforations shared by Split-Flap cards and strips. */
+export function SplitFlapPerforations({
+  count = 5,
+  insetY = 16,
+  sides = "both",
+  slotHeight = "h-2",
+}: {
+  count?: number;
+  insetY?: number;
+  sides?: "left" | "both";
+  slotHeight?: "h-1.5" | "h-2";
+}) {
+  const slots = Array.from({ length: count }, (_, idx) => idx);
+  return (
+    <>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute flex flex-col justify-between opacity-60"
+        style={{ bottom: insetY, left: 6, top: insetY }}
+      >
+        {slots.map((slot) => (
+          <span
+            className={cn(slotHeight, "w-1 rounded-sm bg-border-hover")}
+            key={slot}
+          />
+        ))}
+      </div>
+      {sides === "both" ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute flex flex-col justify-between opacity-60"
+          style={{ bottom: insetY, right: 6, top: insetY }}
+        >
+          {slots.map((slot) => (
+            <span
+              className={cn(slotHeight, "w-1 rounded-sm bg-border-hover")}
+              key={slot}
+            />
+          ))}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * 3-layer physical depth container for the default Index Deck aesthetic.
  * Displays 0–2 crisp peeking back-cards behind the active stage card so users
@@ -338,24 +383,7 @@ export function SplitFlapHeaderStrip({
       className="relative overflow-hidden rounded-xl border border-border bg-card px-4 py-3 shadow-sm"
       data-deck-visual="split-flap"
     >
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-y-2 flex flex-col justify-between opacity-60"
-        style={{ left: 6 }}
-      >
-        {[0, 1, 2, 3].map((slot) => (
-          <span className="h-1.5 w-1 rounded-sm bg-border-hover" key={slot} />
-        ))}
-      </div>
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-y-2 flex flex-col justify-between opacity-60"
-        style={{ right: 6 }}
-      >
-        {[0, 1, 2, 3].map((slot) => (
-          <span className="h-1.5 w-1 rounded-sm bg-border-hover" key={slot} />
-        ))}
-      </div>
+      <SplitFlapPerforations count={4} insetY={8} slotHeight="h-1.5" />
 
       <div className="flex flex-wrap items-center justify-between gap-3 px-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-3">
