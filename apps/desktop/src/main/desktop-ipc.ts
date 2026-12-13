@@ -69,6 +69,10 @@ import type { IMessageModule } from "./imessage.js";
 import type { LanguageModule } from "./language.js";
 import type { LocalModelsStorageHost } from "./local-models-storage.js";
 import {
+  registerStorageIpc,
+  type VaultMirrorStorageHost,
+} from "./vault-mirror-storage.js";
+import {
   executeMagpieInstall,
   getMagpieInstallSpec,
   MAGPIE_RELEASES_URL,
@@ -399,12 +403,6 @@ const driverInstallRequestInput = z
   })
   .strict();
 
-const storageTargetPathInput = z
-  .string()
-  .min(1)
-  .max(4096)
-  .refine(noControlChars, "Path must not contain control characters");
-
 const desktopCommandInput = (label: string) =>
   z
     .unknown()
@@ -534,6 +532,7 @@ export class DesktopIpcModule implements Module {
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
+  readonly #vaultMirrorStorage: VaultMirrorStorageHost | undefined;
   readonly #artifactFiles: ArtifactFilesHost | undefined;
   readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
@@ -557,6 +556,7 @@ export class DesktopIpcModule implements Module {
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
+    vaultMirrorStorage?: VaultMirrorStorageHost;
     artifactFiles?: ArtifactFilesHost;
     agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
@@ -590,6 +590,7 @@ export class DesktopIpcModule implements Module {
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
+    this.#vaultMirrorStorage = options.vaultMirrorStorage;
     this.#artifactFiles = options.artifactFiles;
     this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
@@ -1267,19 +1268,11 @@ export class DesktopIpcModule implements Module {
       );
     }
 
-    const localModelsStorage = this.#localModelsStorage;
-    if (localModelsStorage) {
-      handleMainFrame(IPC.localModelsStorageOpenFolder, () =>
-        localModelsStorage.openFolder(),
-      );
-      handleMainFrame(IPC.localModelsStorageRevealPath, (targetPath) => {
-        const parsed = storageTargetPathInput.safeParse(targetPath);
-        if (!parsed.success) {
-          return { ok: false, code: "INVALID_PATH" } as const;
-        }
-        return localModelsStorage.revealPath(parsed.data);
-      });
-    }
+    registerStorageIpc({
+      handleMainFrame,
+      localModelsStorage: this.#localModelsStorage,
+      vaultMirrorStorage: this.#vaultMirrorStorage,
+    });
 
     const handleParsed = <T>(
       channel: string,

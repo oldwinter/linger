@@ -1,0 +1,377 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  VaultMirrorStorage,
+  storageHosts,
+  type VaultMirrorStorageFs,
+} from "./vault-mirror-storage.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempHome(): Promise<{
+  homeDir: string;
+  mirrorRoot: string;
+  ownerMirrorDir: string;
+  soulFile: string;
+}> {
+  const homeDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "linger-vault-mirror-test-"),
+  );
+  tempDirs.push(homeDir);
+  const mirrorRoot = path.join(homeDir, "data", "vault-mirror");
+  const ownerMirrorDir = path.join(mirrorRoot, "ten_demo", "act_owner");
+  const agentDir = path.join(ownerMirrorDir, "agents", "writer--123456");
+  await fs.mkdir(agentDir, { recursive: true });
+  const soulFile = path.join(agentDir, "SOUL.md");
+  await fs.writeFile(soulFile, "# Writer\n", "utf8");
+  return { homeDir, mirrorRoot, ownerMirrorDir, soulFile };
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("VaultMirrorStorage (POSIX security & containment)", () => {
+  it("opens verified mirror folder, reveals child file, and opens in Obsidian", async () => {
+    const { homeDir, ownerMirrorDir, soulFile } = await makeTempHome();
+    const openPath = vi.fn(async () => "");
+    const showItemInFolder = vi.fn();
+    const openExternal = vi.fn(async () => {});
+
+    const storage = new VaultMirrorStorage({
+      platform: "darwin",
+      resolveLocalHomeDir: () => homeDir,
+      openPath,
+      showItemInFolder,
+      openExternal,
+    });
+
+    const realOwnerDir = await fs.realpath(ownerMirrorDir);
+    const realSoulFile = await fs.realpath(soulFile);
+
+    expect(await storage.openFolder(ownerMirrorDir)).toEqual({ ok: true });
+    expect(openPath).toHaveBeenCalledExactlyOnceWith(realOwnerDir);
+
+    expect(await storage.revealPath(soulFile)).toEqual({ ok: true });
+    expect(showItemInFolder).toHaveBeenCalledExactlyOnceWith(realSoulFile);
+
+    expect(await storage.openInObsidian(ownerMirrorDir)).toEqual({ ok: true });
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(
+      `obsidian://open?path=${encodeURIComponent(realOwnerDir)}`,
+    );
+  });
+
+  it("blocks ../ traversal, sibling prefix escape, and symlink escape", async () => {
+    const { homeDir, mirrorRoot, ownerMirrorDir } = await makeTempHome();
+
+    // Sibling prefix directory: data/vault-mirror-evil
+    const siblingEvil = path.join(homeDir, "data", "vault-mirror-evil");
+    await fs.mkdir(siblingEvil, { recursive: true });
+    const siblingSecret = path.join(siblingEvil, "secret.txt");
+    await fs.writeFile(siblingSecret, "secret", "utf8");
+
+    // Local recovery dir (outside vault-mirror) must also be blocked!
+    const recoveryDir = path.join(homeDir, "data", "local-recovery");
+    await fs.mkdir(recoveryDir, { recursive: true });
+
+    // Symlink inside vault-mirror pointing outside to siblingEvil.
+    const symlinkEscape = path.join(ownerMirrorDir, "escape-link");
+    await fs.symlink(siblingEvil, symlinkEscape);
+
+    const openPath = vi.fn(async () => "");
+    const showItemInFolder = vi.fn();
+    const openExternal = vi.fn(async () => {});
+
+    const storage = new VaultMirrorStorage({
+      platform: "darwin",
+      resolveLocalHomeDir: () => homeDir,
+      openPath,
+      showItemInFolder,
+      openExternal,
+    });
+
+    // Traversal with ../
+    expect(
+      await storage.revealPath(
+        path.join(mirrorRoot, "..", "vault-mirror-evil", "secret.txt"),
+      ),
+    ).toEqual({ ok: false, code: "OUTSIDE_ROOT" });
+
+    // Sibling prefix directory
+    expect(await storage.openFolder(siblingEvil)).toEqual({
+      ok: false,
+      code: "OUTSIDE_ROOT",
+    });
+
+    // local-recovery outside vault-mirror
+    expect(await storage.openFolder(recoveryDir)).toEqual({
+      ok: false,
+      code: "OUTSIDE_ROOT",
+    });
+
+    // Symlink escape
+    expect(await storage.openFolder(symlinkEscape)).toEqual({
+      ok: false,
+      code: "OUTSIDE_ROOT",
+    });
+    expect(await storage.openInObsidian(symlinkEscape)).toEqual({
+      ok: false,
+      code: "OUTSIDE_ROOT",
+    });
+
+    expect(openPath).not.toHaveBeenCalled();
+    expect(showItemInFolder).not.toHaveBeenCalled();
+    expect(openExternal).not.toHaveBeenCalled();
+  });
+
+  it("refuses to shell.openPath or openInObsidian a macOS .app bundle directory", async () => {
+    const { homeDir, ownerMirrorDir } = await makeTempHome();
+    const fakeBundle = path.join(ownerMirrorDir, "Trojan.app");
+    await fs.mkdir(fakeBundle, { recursive: true });
+
+    const openPath = vi.fn(async () => "");
+    const showItemInFolder = vi.fn();
+    const openExternal = vi.fn(async () => {});
+
+    const storage = new VaultMirrorStorage({
+      platform: "darwin",
+      resolveLocalHomeDir: () => homeDir,
+      openPath,
+      showItemInFolder,
+      openExternal,
+    });
+
+    expect(await storage.openFolder(fakeBundle)).toEqual({
+      ok: false,
+      code: "INVALID_PATH",
+    });
+    expect(await storage.openInObsidian(fakeBundle)).toEqual({
+      ok: false,
+      code: "INVALID_PATH",
+    });
+    expect(openPath).not.toHaveBeenCalled();
+    expect(openExternal).not.toHaveBeenCalled();
+
+    // revealPath still safely reveals the bundle in Finder without executing it.
+    expect(await storage.revealPath(fakeBundle)).toEqual({ ok: true });
+    expect(showItemInFolder).toHaveBeenCalledOnce();
+  });
+
+  it("rejects relative paths, empty strings, and NUL bytes", async () => {
+    const { homeDir } = await makeTempHome();
+    const storage = new VaultMirrorStorage({
+      platform: "darwin",
+      resolveLocalHomeDir: () => homeDir,
+      openPath: async () => "",
+      showItemInFolder: () => {},
+      openExternal: async () => {},
+    });
+
+    expect(await storage.revealPath("")).toEqual({
+      ok: false,
+      code: "INVALID_PATH",
+    });
+    expect(await storage.revealPath("agents/writer/SOUL.md")).toEqual({
+      ok: false,
+      code: "INVALID_PATH",
+    });
+    expect(await storage.revealPath("/tmp/bad\0path")).toEqual({
+      ok: false,
+      code: "INVALID_PATH",
+    });
+  });
+
+  it("storageHosts resolves <activeHome>/instances/desktop/data/vault-mirror matching TeamHub ArtifactStorageRoot", async () => {
+    const staleHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-stale-home-"),
+    );
+    const activeLingerHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-active-home-"),
+    );
+    tempDirs.push(staleHome, activeLingerHome);
+
+    // Exact path TeamHub derives from ArtifactStorageRoot = <LINGER_HOME>/instances/desktop/data/artifacts:
+    // filepath.Join(filepath.Dir(ArtifactStorageRoot), "vault-mirror", tenantId, ownerActorId)
+    const artifactStorageRoot = path.join(
+      activeLingerHome,
+      "instances",
+      "desktop",
+      "data",
+      "artifacts",
+    );
+    const teamHubMirrorDir = path.join(
+      path.dirname(artifactStorageRoot),
+      "vault-mirror",
+      "ten_live",
+      "act_owner",
+    );
+    const soulFile = path.join(
+      teamHubMirrorDir,
+      "agents",
+      "Release-Writer--7a1015",
+      "SOUL.md",
+    );
+    await fs.mkdir(path.dirname(soulFile), { recursive: true });
+    await fs.writeFile(soulFile, "# Release Writer\n", "utf8");
+
+    // Wrong root missing instances/desktop must be rejected as OUTSIDE_ROOT.
+    const wrongNonInstanceMirror = path.join(
+      activeLingerHome,
+      "data",
+      "vault-mirror",
+      "ten_live",
+      "act_owner",
+    );
+    await fs.mkdir(wrongNonInstanceMirror, { recursive: true });
+
+    const openPath = vi.fn(async () => "");
+    const showItemInFolder = vi.fn();
+    const openExternal = vi.fn(async () => {});
+
+    const { vaultMirrorStorage } = storageHosts(
+      { localmodelsBaseDirectory: () => undefined },
+      {
+        home: staleHome,
+        activeHome: async () => activeLingerHome,
+      },
+      { openPath, showItemInFolder },
+      undefined,
+      openExternal,
+      { env: { DISPLAY: ":0" } },
+    );
+
+    const expectedRealDir = await fs.realpath(teamHubMirrorDir);
+    const expectedRealFile = await fs.realpath(soulFile);
+
+    expect(await vaultMirrorStorage.openFolder(teamHubMirrorDir)).toEqual({
+      ok: true,
+    });
+    expect(openPath).toHaveBeenCalledExactlyOnceWith(expectedRealDir);
+
+    expect(await vaultMirrorStorage.revealPath(soulFile)).toEqual({ ok: true });
+    expect(showItemInFolder).toHaveBeenCalledExactlyOnceWith(expectedRealFile);
+
+    expect(await vaultMirrorStorage.openInObsidian(teamHubMirrorDir)).toEqual({
+      ok: true,
+    });
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(
+      `obsidian://open?path=${encodeURIComponent(expectedRealDir)}`,
+    );
+
+    expect(await vaultMirrorStorage.openFolder(wrongNonInstanceMirror)).toEqual(
+      { ok: false, code: "OUTSIDE_ROOT" },
+    );
+  });
+});
+
+describe("VaultMirrorStorage (Windows \\\\?\\ normalization & Linux headless guard)", () => {
+  it("strips Windows extended \\\\?\\ prefix before calling shell APIs", async () => {
+    const fakeFs: VaultMirrorStorageFs = {
+      realpath: async (p) => {
+        if (p.toLowerCase().endsWith("vault-mirror")) {
+          return "\\\\?\\C:\\Users\\Alex\\.lingerx\\instances\\desktop\\data\\vault-mirror";
+        }
+        if (p.toLowerCase().endsWith("soul.md")) {
+          return "\\\\?\\C:\\Users\\Alex\\.lingerx\\instances\\desktop\\data\\vault-mirror\\ten_1\\act_1\\SOUL.md";
+        }
+        return "\\\\?\\C:\\Users\\Alex\\.lingerx\\instances\\desktop\\data\\vault-mirror\\ten_1\\act_1";
+      },
+      stat: async (p) => ({
+        isDirectory: () => !p.toLowerCase().endsWith("soul.md"),
+        isFile: () => p.toLowerCase().endsWith("soul.md"),
+      }),
+    };
+    const openPath = vi.fn(async () => "");
+    const showItemInFolder = vi.fn();
+    const openExternal = vi.fn(async () => {});
+
+    const storage = new VaultMirrorStorage({
+      platform: "win32",
+      resolveLocalHomeDir: () =>
+        "C:\\Users\\Alex\\.lingerx\\instances\\desktop",
+      fs: fakeFs,
+      openPath,
+      showItemInFolder,
+      openExternal,
+    });
+
+    expect(
+      await storage.openFolder(
+        "C:\\Users\\Alex\\.lingerx\\instances\\desktop\\data\\vault-mirror\\ten_1\\act_1",
+      ),
+    ).toEqual({ ok: true });
+    expect(openPath).toHaveBeenCalledExactlyOnceWith(
+      "C:\\Users\\Alex\\.lingerx\\instances\\desktop\\data\\vault-mirror\\ten_1\\act_1",
+    );
+
+    expect(
+      await storage.revealPath(
+        "\\\\?\\C:\\Users\\Alex\\.lingerx\\instances\\desktop\\data\\vault-mirror\\ten_1\\act_1\\SOUL.md",
+      ),
+    ).toEqual({ ok: true });
+    expect(showItemInFolder).toHaveBeenCalledExactlyOnceWith(
+      "C:\\Users\\Alex\\.lingerx\\instances\\desktop\\data\\vault-mirror\\ten_1\\act_1\\SOUL.md",
+    );
+  });
+
+  it("blocks opening folders/files on headless Linux without DISPLAY or WAYLAND_DISPLAY", async () => {
+    const fakeFs: VaultMirrorStorageFs = {
+      realpath: async (p) => p,
+      stat: async () => ({ isDirectory: () => true, isFile: () => false }),
+    };
+    const openPath = vi.fn(async () => "");
+    const openWithXdg = vi.fn(async () => {});
+    const showItemInFolder = vi.fn();
+    const openExternal = vi.fn(async () => {});
+
+    const headless = new VaultMirrorStorage({
+      platform: "linux",
+      env: {},
+      resolveLocalHomeDir: () => "/home/alex/.lingerx/instances/desktop",
+      fs: fakeFs,
+      openPath,
+      openWithXdg,
+      showItemInFolder,
+      openExternal,
+    });
+
+    const targetDir =
+      "/home/alex/.lingerx/instances/desktop/data/vault-mirror/ten_1/act_1";
+    expect(await headless.openFolder(targetDir)).toMatchObject({
+      ok: false,
+      code: "OPEN_FAILED",
+    });
+    expect(await headless.revealPath(targetDir)).toMatchObject({
+      ok: false,
+      code: "OPEN_FAILED",
+    });
+    expect(await headless.openInObsidian(targetDir)).toMatchObject({
+      ok: false,
+      code: "OPEN_FAILED",
+    });
+    expect(openWithXdg).not.toHaveBeenCalled();
+
+    // With WAYLAND_DISPLAY set, openWithXdg succeeds.
+    const wayland = new VaultMirrorStorage({
+      platform: "linux",
+      env: { WAYLAND_DISPLAY: "wayland-0" },
+      resolveLocalHomeDir: () => "/home/alex/.lingerx/instances/desktop",
+      fs: fakeFs,
+      openPath,
+      openWithXdg,
+      showItemInFolder,
+      openExternal,
+    });
+    expect(await wayland.openFolder(targetDir)).toEqual({ ok: true });
+    expect(openWithXdg).toHaveBeenCalledExactlyOnceWith(targetDir);
+  });
+});

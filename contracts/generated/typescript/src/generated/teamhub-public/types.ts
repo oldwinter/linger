@@ -8261,6 +8261,240 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/vault-mirror/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read local Agent Vault Mirror health, external edit counts, and recovery storage metrics. */
+    get: operations["getVaultMirrorStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update Vault Mirror auto-sync debounce and Local Recovery retention caps. */
+    patch: operations["updateVaultMirrorSettings"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/sync": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run an immediate incremental local mirror projection without overwriting external edits. */
+    post: operations["syncVaultMirror"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/tree": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect mirrored Markdown/YAML files and external-edit or conflict state. */
+    get: operations["getVaultMirrorTree"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/file": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read authoritative content, local disk content, and unified line diff for one mirrored file. */
+    get: operations["getVaultMirrorFile"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/apply": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Explicitly apply verified local disk edits back to authoritative TeamHub state after capturing a pre_mirror_apply snapshot. */
+    post: operations["applyVaultMirrorEdits"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/discard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Discard unapplied external edits on local disk and overwrite them with authoritative state. */
+    post: operations["discardVaultMirrorEdits"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/vault-mirror/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Download a strictly redacted ZIP archive of the readable Agent Vault Mirror. */
+    get: operations["downloadVaultMirrorArchive"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List Local Recovery time-machine snapshots newest first with cursor pagination. */
+    get: operations["listRecoverySnapshots"];
+    put?: never;
+    /** Capture a manual Local Recovery snapshot with an optional note. */
+    post: operations["createRecoverySnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect metadata and captured asset entries of one Local Recovery snapshot. */
+    get: operations["getRecoverySnapshot"];
+    put?: never;
+    post?: never;
+    /** Delete one recovery snapshot and garbage-collect unreferenced content blobs. */
+    delete: operations["deleteRecoverySnapshot"];
+    options?: never;
+    head?: never;
+    /** Update a snapshot note or pin/unpin it from retention pruning. */
+    patch: operations["updateRecoverySnapshot"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/diff": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Compute unified line-level diffs comparing a recovery snapshot against live authority or another snapshot. */
+    get: operations["diffRecoverySnapshot"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Perform a reversible one-click rollback to a snapshot after automatically creating a mandatory pre_rollback safety snapshot. */
+    post: operations["restoreRecoverySnapshot"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/companion/status": {
     parameters: {
       query?: never;
@@ -20942,6 +21176,268 @@ export interface components {
     SpawnPersonalGoalWorkItemResponse: {
       goal: components["schemas"]["PersonalGoal"];
       work_item: components["schemas"]["WorkItem"];
+    };
+    VaultMirrorPolicy: {
+      auto_sync: boolean;
+      debounce_ms: number;
+      retention_days: number;
+      max_snapshots: number;
+      /** Format: int64 */
+      max_total_bytes: number;
+    };
+    VaultMirrorStatus: {
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      is_local_installation: boolean;
+      local_mirror_path?: string;
+      local_recovery_path?: string;
+      auto_sync: boolean;
+      last_synced_at?: components["schemas"]["Timestamp"];
+      file_count: number;
+      /** Format: int64 */
+      total_mirror_bytes: number;
+      pending_external_edits: number;
+      conflict_count: number;
+      redaction_count: number;
+      snapshot_count: number;
+      /** Format: int64 */
+      recovery_total_bytes: number;
+      policy: components["schemas"]["VaultMirrorPolicy"];
+    };
+    VaultMirrorSettingsPatchRequest: {
+      auto_sync?: boolean;
+      debounce_ms?: number;
+      retention_days?: number;
+      max_snapshots?: number;
+      /** Format: int64 */
+      max_total_bytes?: number;
+    };
+    /** @description Sanitized credential redaction finding without any secret bytes. */
+    VaultMirrorRedactionFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: string;
+      masked_location: string;
+    };
+    VaultMirrorSyncResponse: {
+      status: components["schemas"]["VaultMirrorStatus"];
+      written_files: string[];
+      unchanged_files: number;
+      removed_files: string[];
+      preserved_external_edits: string[];
+      redactions: components["schemas"]["VaultMirrorRedactionFinding"][];
+    };
+    /**
+     * @description Classification of a mirrored or snapshotted asset file.
+     * @enum {string}
+     */
+    VaultMirrorAssetKind:
+      | "readme"
+      | "manifest"
+      | "user_profile"
+      | "rules"
+      | "agent_soul"
+      | "agent_memory"
+      | "agent_summary"
+      | "agent_journal"
+      | "agent_session"
+      | "agent_routines"
+      | "agent_look_around"
+      | "agent_mcps"
+      | "agent_connectors"
+      | "agent_skill_file";
+    /**
+     * @description Synchronization status comparing authoritative state, last-synced manifest baseline, and local disk bytes.
+     * @enum {string}
+     */
+    VaultMirrorFileSyncStatus:
+      | "synced"
+      | "local_modified"
+      | "conflict"
+      | "read_only_modified"
+      | "redacted_readonly"
+      | "orphaned_local_edit"
+      | "missing_on_disk";
+    VaultMirrorTreeEntry: {
+      relative_path: string;
+      asset_kind: components["schemas"]["VaultMirrorAssetKind"];
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      editable: boolean;
+      readonly_reason?: string;
+      sync_status: components["schemas"]["VaultMirrorFileSyncStatus"];
+      /** Format: int64 */
+      size_bytes: number;
+      base_revision?: string;
+      synced_sha256?: string;
+      authority_sha256?: string;
+      disk_sha256?: string;
+      redaction_count: number;
+      apply_back_blocked: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    VaultMirrorTreeResponse: {
+      status: components["schemas"]["VaultMirrorStatus"];
+      entries: components["schemas"]["VaultMirrorTreeEntry"][];
+    };
+    /** @enum {string} */
+    VaultMirrorDiffLineKind: "context" | "added" | "removed";
+    VaultMirrorDiffLine: {
+      kind: components["schemas"]["VaultMirrorDiffLineKind"];
+      old_line?: number;
+      new_line?: number;
+      text: string;
+    };
+    VaultMirrorDiffHunk: {
+      old_start: number;
+      old_count: number;
+      new_start: number;
+      new_count: number;
+      lines: components["schemas"]["VaultMirrorDiffLine"][];
+    };
+    VaultMirrorFileDetail: {
+      entry: components["schemas"]["VaultMirrorTreeEntry"];
+      authority_content: string;
+      disk_content?: string;
+      diff_hunks: components["schemas"]["VaultMirrorDiffHunk"][];
+      added_lines: number;
+      removed_lines: number;
+      redactions: components["schemas"]["VaultMirrorRedactionFinding"][];
+    };
+    VaultMirrorApplyRequest: {
+      paths?: string[];
+      force?: boolean;
+    };
+    VaultMirrorApplyConflict: {
+      relative_path: string;
+      reason: string;
+    };
+    VaultMirrorApplyResponse: {
+      safety_snapshot_id?: string;
+      applied_paths: string[];
+      conflicts: components["schemas"]["VaultMirrorApplyConflict"][];
+      blocked_secrets: components["schemas"]["VaultMirrorRedactionFinding"][];
+      status: components["schemas"]["VaultMirrorStatus"];
+    };
+    VaultMirrorDiscardRequest: {
+      paths?: string[];
+    };
+    VaultMirrorDiscardResponse: {
+      restored_paths: string[];
+      status: components["schemas"]["VaultMirrorStatus"];
+    };
+    /**
+     * @description Event or user action that created a Local Recovery snapshot.
+     * @enum {string}
+     */
+    RecoverySnapshotTrigger:
+      | "manual"
+      | "pre_soul_edit"
+      | "pre_memory_edit"
+      | "pre_profile_edit"
+      | "pre_rules_edit"
+      | "pre_routines_edit"
+      | "pre_mcp_edit"
+      | "pre_look_around_edit"
+      | "pre_skill_change"
+      | "pre_agent_import"
+      | "pre_agent_archive"
+      | "pre_agent_delete"
+      | "pre_mirror_apply"
+      | "pre_rollback"
+      | "nightly_dreaming";
+    /**
+     * @description Whether a snapshot covers the owner's full workspace or a single Agent/asset scope.
+     * @enum {string}
+     */
+    RecoverySnapshotScope: "workspace" | "asset";
+    RecoverySnapshotSummary: {
+      id: string;
+      created_at: components["schemas"]["Timestamp"];
+      trigger: components["schemas"]["RecoverySnapshotTrigger"];
+      scope: components["schemas"]["RecoverySnapshotScope"];
+      target_agent_actor_id?: components["schemas"]["Id"];
+      target_agent_name?: string;
+      note: string;
+      pinned: boolean;
+      restored_from_snapshot_id?: string;
+      composite_sha256: string;
+      asset_count: number;
+      /** Format: int64 */
+      total_bytes: number;
+      assets_summary: string[];
+      redaction_count: number;
+    };
+    RecoverySnapshotListResponse: {
+      items: components["schemas"]["RecoverySnapshotSummary"][];
+      has_more: boolean;
+      next_cursor?: components["schemas"]["Cursor"];
+      total_count: number;
+      /** Format: int64 */
+      total_bytes: number;
+    };
+    RecoverySnapshotCreateRequest: {
+      note?: string;
+      agent_id?: components["schemas"]["Id"];
+    };
+    RecoverySnapshotEntry: {
+      relative_path: string;
+      asset_kind: components["schemas"]["VaultMirrorAssetKind"];
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      base_revision?: string;
+      content_sha256: string;
+      structured_sha256?: string;
+      /** Format: int64 */
+      size_bytes: number;
+      restorable: boolean;
+      readonly_reason?: string;
+    };
+    RecoverySnapshotDetail: {
+      summary: components["schemas"]["RecoverySnapshotSummary"];
+      entries: components["schemas"]["RecoverySnapshotEntry"][];
+    };
+    RecoverySnapshotUpdateRequest: {
+      note?: string;
+      pinned?: boolean;
+    };
+    /** @enum {string} */
+    RecoveryFileDiffStatus: "added" | "removed" | "modified" | "unchanged";
+    RecoveryFileDiff: {
+      relative_path: string;
+      asset_kind: components["schemas"]["VaultMirrorAssetKind"];
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      status: components["schemas"]["RecoveryFileDiffStatus"];
+      added_lines: number;
+      removed_lines: number;
+      truncated: boolean;
+      hunks: components["schemas"]["VaultMirrorDiffHunk"][];
+    };
+    RecoverySnapshotDiffResponse: {
+      snapshot_id: string;
+      compare_to: string;
+      files: components["schemas"]["RecoveryFileDiff"][];
+      added_total: number;
+      removed_total: number;
+    };
+    RecoverySnapshotRestoreRequest: {
+      paths?: string[];
+      agent_id?: components["schemas"]["Id"];
+    };
+    RecoveryRestoreSkippedItem: {
+      relative_path: string;
+      reason: string;
+    };
+    RecoverySnapshotRestoreResponse: {
+      safety_snapshot_id: string;
+      restored_from_snapshot_id: string;
+      applied_paths: string[];
+      skipped_items: components["schemas"]["RecoveryRestoreSkippedItem"][];
+      mirror_synced_at: components["schemas"]["Timestamp"];
+      status: components["schemas"]["VaultMirrorStatus"];
     };
     /**
      * @description Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
@@ -36729,6 +37225,436 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  getVaultMirrorStatus: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Vault Mirror and Local Recovery status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateVaultMirrorSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["VaultMirrorSettingsPatchRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Vault Mirror and Local Recovery status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  syncVaultMirror: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Incremental mirror sync report. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorSyncResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getVaultMirrorTree: {
+    parameters: {
+      query?: {
+        agent_id?: components["schemas"]["Id"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Mirror file tree and sync status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorTreeResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getVaultMirrorFile: {
+    parameters: {
+      query: {
+        path: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Mirrored file content and line-level diff. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorFileDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  applyVaultMirrorEdits: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["VaultMirrorApplyRequest"];
+      };
+    };
+    responses: {
+      /** @description External local edits applied successfully. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorApplyResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Authoritative state moved since last mirror sync; retry with force=true to overwrite. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorApplyResponse"];
+        };
+      };
+      /** @description Apply blocked because secrets or redaction placeholders were detected in local edits. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorApplyResponse"];
+        };
+      };
+    };
+  };
+  discardVaultMirrorEdits: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["VaultMirrorDiscardRequest"];
+      };
+    };
+    responses: {
+      /** @description Specified local files restored from authoritative state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VaultMirrorDiscardResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  downloadVaultMirrorArchive: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deterministic redacted Vault Mirror ZIP archive. */
+      200: {
+        headers: {
+          "Content-Disposition"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/zip": string;
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listRecoverySnapshots: {
+    parameters: {
+      query?: {
+        agent_id?: components["schemas"]["Id"];
+        trigger?: components["schemas"]["RecoverySnapshotTrigger"];
+        cursor?: components["schemas"]["Cursor"];
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paginated recovery snapshots. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["RecoverySnapshotCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Manual snapshot created. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Snapshot details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDetail"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Snapshot deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RecoverySnapshotUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated snapshot details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDetail"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  diffRecoverySnapshot: {
+    parameters: {
+      query?: {
+        compare_to?: string;
+        path?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Line-level snapshot diff. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotDiffResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  restoreRecoverySnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        snapshotId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["RecoverySnapshotRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Snapshot restored and local mirror refreshed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RecoverySnapshotRestoreResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getCompanionStatus: {

@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -240,6 +241,9 @@ func (a *App) importTenantAgentPackage(c *gin.Context) {
 		return
 	}
 
+	if !dryRun {
+		a.captureVaultPreMutation(c, vaultmirror.TriggerPreAgentImport, "", "Before importing Agent package")
+	}
 	outcome, err := a.agentPackages.ImportForSponsor(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
@@ -262,6 +266,8 @@ func (a *App) importTenantAgentPackage(c *gin.Context) {
 	status := http.StatusCreated
 	if outcome.DryRun {
 		status = http.StatusOK
+	} else {
+		a.scheduleVaultMirrorSync(c)
 	}
 	c.JSON(status, publicImportResponse(outcome))
 }
@@ -654,6 +660,9 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 		opts.ImportAccountSettings = *req.ImportAccountSettings
 	}
 
+	if !opts.DryRun {
+		a.captureVaultPreMutationForTenant(c.Request.Context(), accountID, auth.TenantID, vaultmirror.TriggerPreAgentImport, "", "Before importing Agent package via CLI")
+	}
 	outcome, err := a.agentPackages.ImportForSponsor(c.Request.Context(), accountID, auth.TenantID, archiveBytes, opts)
 	if a.writeCLIAgentPackageError(c, "import Agent package", err) {
 		return
@@ -670,6 +679,8 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	status := http.StatusCreated
 	if outcome.DryRun {
 		status = http.StatusOK
+	} else {
+		a.scheduleVaultMirrorSyncForTenant(c.Request.Context(), accountID, auth.TenantID)
 	}
 	c.JSON(status, cliImportResponse(outcome))
 }

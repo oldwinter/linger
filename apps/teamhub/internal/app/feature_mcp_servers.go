@@ -8,6 +8,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -48,10 +49,12 @@ func (a *App) createAgentMcpServer(c *gin.Context) {
 			return
 		}
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreMCPEdit, c.Param("agentId"), "Before adding MCP server")
 	created, err := a.mcpServers.CreateAgentServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), request)
 	if a.writeMCPServerError(c, "create Agent MCP server", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusCreated, created)
 }
@@ -72,19 +75,23 @@ func (a *App) updateAgentMcpServer(c *gin.Context) {
 			return
 		}
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreMCPEdit, c.Param("agentId"), "Before updating MCP server")
 	updated, err := a.mcpServers.UpdateAgentServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), c.Param("mcpServerId"), request)
 	if a.writeMCPServerError(c, "update Agent MCP server", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, updated)
 }
 
 func (a *App) deleteAgentMcpServer(c *gin.Context) {
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreMCPEdit, c.Param("agentId"), "Before removing MCP server")
 	err := a.mcpServers.DeleteAgentServer(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), c.Param("mcpServerId"))
 	if a.writeMCPServerError(c, "delete Agent MCP server", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.Status(http.StatusNoContent)
 }
 
@@ -94,10 +101,12 @@ func (a *App) updateAgentMcpSettings(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "MCP settings request is invalid")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreMCPEdit, c.Param("agentId"), "Before updating MCP inheritance")
 	updated, err := a.mcpServers.SetAgentInheritShared(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), request.InheritSharedMcps)
 	if a.writeMCPServerError(c, "update Agent MCP settings", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, updated)
 }

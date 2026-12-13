@@ -5,6 +5,7 @@ import {
   BeakerIcon,
   BubbleChatIcon,
   Building03Icon,
+  Clock01Icon,
   DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
@@ -82,6 +83,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "models",
   "voice",
   "services",
+  "recovery",
   "labs",
 ]);
 
@@ -273,6 +275,11 @@ export function SettingsLayout() {
                     icon={<Icon icon={DatabaseSync01Icon} size={14} />}
                     label={t(settingsMessages.dataMigration)}
                     to="data"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Clock01Icon} size={14} />}
+                    label={t(settingsMessages.recovery)}
+                    to="recovery"
                   />
                 </div>
 

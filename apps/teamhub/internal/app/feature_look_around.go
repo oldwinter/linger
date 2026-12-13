@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -63,10 +64,12 @@ func (a *App) updateAgentLookAroundConfig(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Look Around configuration update is invalid")
 		return
 	}
+	a.captureVaultPreMutation(c, vaultmirror.TriggerPreLookAround, c.Param("agentId"), "Before updating Look Around config")
 	cfg, err := a.lookAround.UpdateConfig(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"), request)
 	if a.writeLookAroundError(c, "update Agent Look Around config", err) {
 		return
 	}
+	a.scheduleVaultMirrorSync(c)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, cfg)
 }
