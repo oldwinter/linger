@@ -43,6 +43,7 @@ import dev.oldwinter.lingerx.core.HelperDto
 import dev.oldwinter.lingerx.core.HelperKind
 import dev.oldwinter.lingerx.core.HelperRecommendationDto
 import dev.oldwinter.lingerx.core.HelpersOrganizer
+import dev.oldwinter.lingerx.core.completionBlockedReasonRes
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -429,6 +430,15 @@ fun CompleteGoalSheet(
                     onAction = onRefreshPreview,
                 )
             }
+            if (!preview.canComplete) {
+                TownNoticeBanner(
+                    message = stringResource(completionBlockedReasonRes(preview.blockedReason)),
+                    isError = false,
+                    isWarning = true,
+                    actionLabel = stringResource(R.string.helpers_complete_refresh_preview),
+                    onAction = onRefreshPreview,
+                )
+            }
             TownNoticeBanner(
                 message = stringResource(R.string.helpers_complete_stays_active, helper.name),
                 isError = false,
@@ -571,7 +581,7 @@ fun CompleteGoalSheet(
                                                 text = targetSubtitle,
                                                 style = TownTheme.typography.meta,
                                                 color = colors.inkMuted,
-                                                maxLines = 2,
+                                                maxLines = if (hasDupName) 3 else 2,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                         }
@@ -598,7 +608,7 @@ fun CompleteGoalSheet(
 
             val targetAmbiguous = activeTarget != null &&
                 HelpersOrganizer.isTargetIndistinguishableDuplicate(activeTarget, permittedTargets, hostName)
-            val handoffReady = HelpersOrganizer.canConfirmGoalCompletion(selectedIds, targetHelperId, permittedTargets, hostName)
+            val canSubmit = HelpersOrganizer.canSubmitGoalCompletion(preview, selectedIds, targetHelperId, hostName)
             val confirmDetail = activeTarget?.let {
                 HelpersOrganizer.handoffConfirmDetail(it, permittedTargets, hostName)
             }.orEmpty()
@@ -626,6 +636,7 @@ fun CompleteGoalSheet(
                 )
             }
             val confirmLabel = when {
+                !preview.canComplete -> stringResource(R.string.helpers_complete_blocked_action)
                 selectedIds.isEmpty() -> stringResource(R.string.helpers_complete_confirm)
                 activeTarget == null -> stringResource(R.string.helpers_complete_select_target_action)
                 targetAmbiguous -> stringResource(R.string.helpers_complete_distinguish_first_action)
@@ -644,7 +655,7 @@ fun CompleteGoalSheet(
                 )
                 TownPrimaryButton(
                     label = confirmLabel,
-                    enabled = !busy && handoffReady,
+                    enabled = !busy && canSubmit,
                     loading = busy,
                     onClick = {
                         onConfirm(

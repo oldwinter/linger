@@ -51,6 +51,7 @@ import dev.oldwinter.lingerx.core.HelperGoalDto
 import dev.oldwinter.lingerx.core.HelperKind
 import dev.oldwinter.lingerx.core.HelperRecoveredDraftDto
 import dev.oldwinter.lingerx.core.HelpersController
+import dev.oldwinter.lingerx.core.HelpersOrganizer
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -104,10 +105,11 @@ fun HelperDetailScreen(
     var showDeleteSheet by remember { mutableStateOf(false) }
     var showReuseSheet by remember { mutableStateOf(false) }
     var removeCollabTarget by remember { mutableStateOf<HelperCollaborationRoomDto?>(null) }
-    var completingGoal by remember { mutableStateOf<HelperGoalDto?>(null) }
+    var completingGoal by remember(helperId) { mutableStateOf<HelperGoalDto?>(null) }
     var composerText by remember(helperId) { mutableStateOf("") }
 
     LaunchedEffect(helperId) {
+        controller.clearPreviews()
         controller.loadDetail(helperId, refresh = false)
     }
 
@@ -796,7 +798,10 @@ fun HelperDetailScreen(
     }
 
     val preview = ui.completionPreview
-    if (completingGoal != null && helper != null && preview != null) {
+    val activeGoal = completingGoal
+    if (helper != null && activeGoal != null && preview != null &&
+        HelpersOrganizer.matchesCompletionPreview(preview, helper.id, activeGoal)
+    ) {
         CompleteGoalSheet(
             helper = helper,
             preview = preview,

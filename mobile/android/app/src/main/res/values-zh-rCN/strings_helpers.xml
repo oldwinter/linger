@@ -141,9 +141,14 @@
     <string name="helpers_complete_inspect_target">查看</string>
     <string name="helpers_complete_select_target_action">先选接收助手</string>
     <string name="helpers_complete_distinguish_first_action">先核对区分</string>
+    <string name="helpers_complete_blocked_action">暂不可完成</string>
+    <string name="helpers_complete_blocked_archived">已归档助手仅供只读查看，无法完成目标。</string>
+    <string name="helpers_complete_blocked_running">该目标仍有进行中的工作，请等完成后再提交。</string>
+    <string name="helpers_complete_blocked_decision">该目标还有待你决定的事项，请先处理后再完成。</string>
+    <string name="helpers_complete_blocked_default">当前暂时无法完成该目标，请先处理进行中的事项后刷新预览。</string>
     <string name="helpers_complete_confirm">仅完成目标</string>
     <string name="helpers_complete_confirm_with_handoff">完成并交接（%1$d 项）</string>
-    <string name="helpers_complete_confirm_short_handoff">确认交接（%1$d 项）</string>
+    <string name="helpers_complete_confirm_short_handoff">交接 %1$d 项</string>
     <string name="helpers_complete_confirm_with_handoff_target">交接 %1$d 项给 %2$s</string>
     <string name="helpers_complete_done_toast">目标已完成</string>
     <string name="helpers_complete_handoff_done_toast">目标已完成，并交接了 %1$d 项内容</string>

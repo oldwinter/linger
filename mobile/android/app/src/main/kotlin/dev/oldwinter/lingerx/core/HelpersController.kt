@@ -20,6 +20,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 data class HelpersUiState(
     val loading: Boolean = false,
@@ -52,8 +53,10 @@ class HelpersController(
 ) {
     private val _state = MutableStateFlow(HelpersUiState())
     val state: StateFlow<HelpersUiState> = _state.asStateFlow()
+    private val completionPreviewRequestSeq = AtomicLong(0L)
 
     fun resetForHostSwitch() {
+        completionPreviewRequestSeq.incrementAndGet()
         _state.value = HelpersUiState()
     }
 
@@ -62,6 +65,7 @@ class HelpersController(
     }
 
     fun clearPreviews() {
+        completionPreviewRequestSeq.incrementAndGet()
         _state.update { it.copy(completionPreview = null, archiveImpact = null, recommendation = null, error = null) }
     }
 
@@ -363,6 +367,7 @@ class HelpersController(
     }
 
     fun loadCompletionPreview(helperId: String, goalId: String) {
+        val reqSeq = completionPreviewRequestSeq.incrementAndGet()
         _state.update { it.copy(busyAction = "complete_preview", completionPreview = null, error = null) }
         scope.launch {
             val payload = buildJsonObject {
@@ -371,12 +376,19 @@ class HelpersController(
             }
             val resp = withContext(ioDispatcher) { dispatch("helpers.goal.completePreview", payload) }
             withContext(callbackDispatcher) {
+                if (completionPreviewRequestSeq.get() != reqSeq) return@withContext
                 _state.update { it.copy(busyAction = null) }
                 if (resp.ok && resp.data != null) {
                     val decoded = runCatching { CoreBridgeJson.decodeFromJsonElement<HelperCompletionPreviewDto>(resp.data) }.getOrNull()
                     if (decoded != null) {
-                        _state.update {
-                            it.copy(completionPreview = HelpersOrganizer.sanitizeCompletionPreview(decoded))
+                        val normalized = decoded.copy(
+                            helperId = decoded.helperId.ifBlank { helperId },
+                            goalId = decoded.goalId.ifBlank { goalId },
+                        )
+                        if (normalized.helperId.trim() == helperId.trim()) {
+                            _state.update {
+                                it.copy(completionPreview = HelpersOrganizer.sanitizeCompletionPreview(normalized))
+                            }
                         }
                     }
                 } else {
@@ -397,6 +409,17 @@ class HelpersController(
         idempotencyKey: String? = null,
         onCompleted: () -> Unit = {},
     ) {
+        val activePreview = _state.value.completionPreview
+        if (activePreview != null &&
+            activePreview.helperId.trim() == helperId.trim() &&
+            activePreview.goalId.trim() == goalId.trim() &&
+            !activePreview.canComplete
+        ) {
+            val err = strings(completionBlockedReasonRes(activePreview.blockedReason))
+            _state.update { it.copy(error = err) }
+            showToast(err, true)
+            return
+        }
         val cleanIds = selectedItemIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleanIds.isNotEmpty() && handoffTargetHelperId.isNullOrBlank()) {
             val err = strings(R.string.helpers_complete_pick_target_prompt).format(cleanIds.size)
@@ -749,4 +772,11 @@ class HelpersController(
             }
         }
     }
+}
+
+fun completionBlockedReasonRes(blockedReason: String): Int = when (blockedReason.trim().lowercase()) {
+    "helper_archived" -> R.string.helpers_complete_blocked_archived
+    "goal_running" -> R.string.helpers_complete_blocked_running
+    "decision_pending" -> R.string.helpers_complete_blocked_decision
+    else -> R.string.helpers_complete_blocked_default
 }

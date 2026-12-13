@@ -141,6 +141,11 @@
     <string name="helpers_complete_inspect_target">View</string>
     <string name="helpers_complete_select_target_action">Select recipient</string>
     <string name="helpers_complete_distinguish_first_action">Verify first</string>
+    <string name="helpers_complete_blocked_action">Cannot complete</string>
+    <string name="helpers_complete_blocked_archived">Archived helpers are read-only and cannot complete goals.</string>
+    <string name="helpers_complete_blocked_running">This goal still has running work. Wait for it to finish before completing.</string>
+    <string name="helpers_complete_blocked_decision">Resolve the pending decision on this goal before completing it.</string>
+    <string name="helpers_complete_blocked_default">This goal cannot be completed right now. Refresh the preview after resolving active work.</string>
     <string name="helpers_complete_confirm">Complete goal</string>
     <string name="helpers_complete_confirm_with_handoff">Complete &amp; hand off (%1$d)</string>
     <string name="helpers_complete_confirm_short_handoff">Hand off (%1$d)</string>

@@ -1,5 +1,8 @@
 package dev.oldwinter.lingerx.core
 
+import dev.oldwinter.lingerx.R
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -428,5 +431,296 @@ class HelpersModelsAndControllerTest {
         )
         assertEquals(0, dispatchCount)
         assertEquals("PICK_RECIPIENT_1", controller.state.value.error)
+    }
+
+    @Test
+    fun handoffLongChineseSharedPrefixAndEmojiPreservesDifferenceAndBlocksIndistinguishable() {
+        val dupName = "\u5BB6\u5EAD\u52A9\u624B"
+        val sharedPrefix =
+            "\u8D1F\u8D23\u8BB0\u5F55\u5BB6\u5EAD\u65E5\u5E38\u7528\u54C1\u548C\u5927\u4EF6\u91C7\u8D2D\u6E05\u5355" +
+                "\uFF0C\u4EE5\u53CA\u6240\u6709\u5BB6\u5EAD\u6210\u5458\u751F\u6D3B\u6D88\u8D39\u8BB0\u5F55" +
+                "\uFF0C\u8D1F\u8D23\u533A\u57DF\u4E3A"
+        val kitchen = "\u53A8\u623F"
+        val living = "\u5BA2\u5385"
+
+        val kitchenTarget = HelperHandoffTargetDto(
+            helperId = "actor_home_kitchen",
+            name = dupName,
+            kind = "ongoing",
+            description = sharedPrefix + kitchen,
+            updatedAt = "2026-12-13T08:53:10Z",
+            permitted = true,
+        )
+        val livingTarget = HelperHandoffTargetDto(
+            helperId = "actor_home_living",
+            name = dupName,
+            kind = "ongoing",
+            description = sharedPrefix + living,
+            updatedAt = "2026-12-13T08:53:42Z",
+            permitted = true,
+        )
+        val homeTargets = listOf(kitchenTarget, livingTarget)
+
+        val kitchenConfirm = HelpersOrganizer.handoffConfirmDetail(kitchenTarget, homeTargets, hostName = "127.0.0.1:18580")
+        val livingConfirm = HelpersOrganizer.handoffConfirmDetail(livingTarget, homeTargets, hostName = "127.0.0.1:18580")
+        assertTrue("Expected kitchen detail to preserve kitchen suffix: $kitchenConfirm", kitchenConfirm.contains(kitchen))
+        assertTrue("Expected living detail to preserve living suffix: $livingConfirm", livingConfirm.contains(living))
+        assertTrue("Expected distinct confirmation details: $kitchenConfirm vs $livingConfirm", kitchenConfirm != livingConfirm)
+        assertFalse(kitchenConfirm.contains("127.0.0.1"))
+        assertFalse(kitchenConfirm.contains("actor_home_kitchen"))
+
+        val kitchenSub = HelpersOrganizer.handoffTargetSubtitle(kitchenTarget, homeTargets, hostName = "127.0.0.1:18580")
+        val livingSub = HelpersOrganizer.handoffTargetSubtitle(livingTarget, homeTargets, hostName = "127.0.0.1:18580")
+        assertTrue("Expected kitchen list subtitle to preserve kitchen suffix: $kitchenSub", kitchenSub.contains(kitchen))
+        assertTrue("Expected living list subtitle to preserve living suffix: $livingSub", livingSub.contains(living))
+        assertTrue(kitchenSub != livingSub)
+        assertFalse(HelpersOrganizer.isTargetIndistinguishableDuplicate(kitchenTarget, homeTargets, hostName = "127.0.0.1:18580"))
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), kitchenTarget.helperId, homeTargets, hostName = "127.0.0.1:18580"))
+
+        // Identical long Chinese description + same minute OR missing timestamp -> MUST be blocked.
+        val sameA = kitchenTarget.copy(helperId = "actor_same_a", updatedAt = "")
+        val sameB = kitchenTarget.copy(helperId = "actor_same_b", updatedAt = "")
+        val samePair = listOf(sameA, sameB)
+        assertTrue(HelpersOrganizer.isTargetIndistinguishableDuplicate(sameA, samePair))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), sameA.helperId, samePair))
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(emptySet(), null, samePair))
+
+        // Emoji truncation safety (surrogate pairs & ZWJ family emoji at boundary, no timestamp).
+        val houseEmoji = "\uD83C\uDFE0"
+        val familyEmoji = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val flagEmoji = "\uD83C\uDDEF\uD83C\uDDF5"
+        val emojiA = HelperHandoffTargetDto(
+            helperId = "actor_emoji_a",
+            name = dupName,
+            kind = "reference",
+            description = sharedPrefix + familyEmoji,
+            updatedAt = "",
+            permitted = true,
+        )
+        val emojiB = HelperHandoffTargetDto(
+            helperId = "actor_emoji_b",
+            name = dupName,
+            kind = "reference",
+            description = sharedPrefix + flagEmoji,
+            updatedAt = "",
+            permitted = true,
+        )
+        val emojiPair = listOf(emojiA, emojiB)
+        val emojiConfirmA = HelpersOrganizer.handoffConfirmDetail(emojiA, emojiPair)
+        val emojiConfirmB = HelpersOrganizer.handoffConfirmDetail(emojiB, emojiPair)
+        assertTrue("Expected family emoji intact: $emojiConfirmA", emojiConfirmA.contains(familyEmoji))
+        assertTrue("Expected flag emoji intact: $emojiConfirmB", emojiConfirmB.contains(flagEmoji))
+        assertNoUnpairedSurrogates(emojiConfirmA)
+        assertNoUnpairedSurrogates(emojiConfirmB)
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), emojiA.helperId, emojiPair))
+
+        // Repeated identical emoji string truncated cleanly without splitting UTF-16 surrogates, and blocked.
+        val longEmojiDesc = houseEmoji.repeat(30)
+        val sameEmojiA = emojiA.copy(helperId = "actor_eq_emoji_a", description = longEmojiDesc)
+        val sameEmojiB = emojiB.copy(helperId = "actor_eq_emoji_b", description = longEmojiDesc)
+        val sameEmojiPair = listOf(sameEmojiA, sameEmojiB)
+        assertNoUnpairedSurrogates(HelpersOrganizer.handoffTargetSubtitle(sameEmojiA, sameEmojiPair))
+        assertNoUnpairedSurrogates(HelpersOrganizer.handoffConfirmDetail(sameEmojiA, sameEmojiPair))
+        assertTrue(HelpersOrganizer.isTargetIndistinguishableDuplicate(sameEmojiA, sameEmojiPair))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), sameEmojiA.helperId, sameEmojiPair))
+
+        // Middle difference inside long Chinese text is also preserved.
+        val midA = kitchenTarget.copy(helperId = "actor_mid_a", description = sharedPrefix + kitchen + sharedPrefix, updatedAt = "")
+        val midB = livingTarget.copy(helperId = "actor_mid_b", description = sharedPrefix + living + sharedPrefix, updatedAt = "")
+        val midPair = listOf(midA, midB)
+        assertTrue(HelpersOrganizer.handoffConfirmDetail(midA, midPair).contains(kitchen))
+        assertTrue(HelpersOrganizer.handoffConfirmDetail(midB, midPair).contains(living))
+        assertFalse(HelpersOrganizer.isTargetIndistinguishableDuplicate(midA, midPair))
+    }
+
+    @Test
+    fun completionPreviewIgnoresLateResponseBlocksUncapableGoalAndPreservesRetry() = runBlocking {
+        val cbDispatcher = Dispatchers.Unconfined
+        val testScope = CoroutineScope(SupervisorJob() + cbDispatcher)
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondDone = CountDownLatch(1)
+        val firstDone = CountDownLatch(1)
+        val completeCalls = mutableListOf<JsonElement?>()
+        var completeCallIdx = 0
+
+        val controller = HelpersController(
+            scope = testScope,
+            currentState = { LingerUiState(nativeCoreActive = true) },
+            refreshScopes = {},
+            showToast = { _, _ -> },
+            strings = { resId ->
+                when (resId) {
+                    R.string.helpers_complete_blocked_running -> "BLOCKED_RUNNING"
+                    R.string.helpers_complete_blocked_decision -> "BLOCKED_DECISION"
+                    R.string.helpers_complete_blocked_archived -> "BLOCKED_ARCHIVED"
+                    R.string.helpers_error_handoff_partial -> "PARTIAL_RETRY"
+                    else -> "STR_$resId"
+                }
+            },
+            dispatch = { action, payload ->
+                when (action) {
+                    "helpers.goal.completePreview" -> {
+                        val goalId = ((payload as? JsonObject)?.get("goal_id") as? JsonPrimitive)?.contentOrNull.orEmpty()
+                        if (goalId == "g_old") {
+                            firstStarted.countDown()
+                            releaseFirst.await(5, TimeUnit.SECONDS)
+                            try {
+                                ActionResponseDto(
+                                    ok = true,
+                                    data = buildJsonObject {
+                                        put("helper_id", "h_1")
+                                        put("goal_id", "g_old")
+                                        put("goal_title", "Old goal")
+                                        put("can_complete", true)
+                                    },
+                                )
+                            } finally {
+                                firstDone.countDown()
+                            }
+                        } else {
+                            try {
+                                ActionResponseDto(
+                                    ok = true,
+                                    data = buildJsonObject {
+                                        put("helper_id", "h_1")
+                                        put("goal_id", "g_new")
+                                        put("goal_title", "New goal")
+                                        put("can_complete", false)
+                                        put("blocked_reason", "goal_running")
+                                    },
+                                )
+                            } finally {
+                                secondDone.countDown()
+                            }
+                        }
+                    }
+                    "helpers.goal.complete" -> {
+                        completeCalls.add(payload)
+                        completeCallIdx++
+                        if (completeCallIdx == 1) {
+                            ActionResponseDto(ok = false, code = "GOAL_COMPLETED_HANDOFF_FAILED", message = "retry")
+                        } else {
+                            ActionResponseDto(ok = true, data = buildJsonObject { put("handed_off_count", 1) })
+                        }
+                    }
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = Dispatchers.IO,
+            callbackDispatcher = cbDispatcher,
+        )
+
+        // Start preview for g_old (slow), then switch to g_new (fast).
+        controller.loadCompletionPreview("h_1", "g_old")
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+        controller.loadCompletionPreview("h_1", "g_new")
+        assertTrue(secondDone.await(5, TimeUnit.SECONDS))
+        // Wait briefly for callback delivery on g_new, then release stale g_old.
+        var waits = 0
+        while (controller.state.value.completionPreview?.goalId != "g_new" && waits < 100) {
+            Thread.sleep(10)
+            waits++
+        }
+        assertEquals("g_new", controller.state.value.completionPreview?.goalId)
+
+        releaseFirst.countDown()
+        assertTrue(firstDone.await(5, TimeUnit.SECONDS))
+        Thread.sleep(50)
+        // Late response for g_old MUST be ignored and MUST NOT clobber g_new!
+        assertEquals("g_new", controller.state.value.completionPreview?.goalId)
+        assertFalse(controller.state.value.completionPreview?.canComplete ?: true)
+
+        // Strict helperId + goalId/workItemId matching rejects switched helpers or goals.
+        val newPreview = controller.state.value.completionPreview!!
+        assertTrue(HelpersOrganizer.matchesCompletionPreview(newPreview, "h_1", HelperGoalDto(id = "g_new")))
+        assertTrue(HelpersOrganizer.matchesCompletionPreview(newPreview, "h_1", HelperGoalDto(id = "local_1", workItemId = "g_new")))
+        assertFalse(HelpersOrganizer.matchesCompletionPreview(newPreview, "h_1", HelperGoalDto(id = "g_old")))
+        assertFalse(HelpersOrganizer.matchesCompletionPreview(newPreview, "h_other", HelperGoalDto(id = "g_new")))
+
+        // canComplete = false blocks submission even with zero handoff items selected, and controller refuses dispatch.
+        assertFalse(HelpersOrganizer.canSubmitGoalCompletion(newPreview, emptySet(), null))
+        assertEquals(R.string.helpers_complete_blocked_running, completionBlockedReasonRes("goal_running"))
+        assertEquals(R.string.helpers_complete_blocked_decision, completionBlockedReasonRes("decision_pending"))
+        assertEquals(R.string.helpers_complete_blocked_archived, completionBlockedReasonRes("helper_archived"))
+        controller.completeGoal(
+            helperId = "h_1",
+            goalId = "g_new",
+            resolutionSummary = "",
+            handoffTargetHelperId = null,
+            selectedItemIds = emptyList(),
+        )
+        assertEquals(0, completeCalls.size)
+        assertEquals("BLOCKED_RUNNING", controller.state.value.error)
+
+        // Clear previews invalidates open preview; fresh completable preview supports partial-failure retry.
+        controller.clearPreviews()
+        assertNull(controller.state.value.completionPreview)
+        val completable = HelperCompletionPreviewDto(
+            helperId = "h_1",
+            goalId = "g_ok",
+            canComplete = true,
+            previewToken = "tok_ok",
+            targets = listOf(HelperHandoffTargetDto(helperId = "h_dst", name = "Dest", permitted = true)),
+        )
+        assertTrue(HelpersOrganizer.canSubmitGoalCompletion(completable, emptySet(), null))
+        assertTrue(HelpersOrganizer.canSubmitGoalCompletion(completable, setOf("note_1"), "h_dst"))
+
+        // Simulate partial handoff failure with open preview -> retry with same idempotency key succeeds.
+        val retryController = HelpersController(
+            scope = testScope,
+            currentState = { LingerUiState(nativeCoreActive = true) },
+            refreshScopes = {},
+            showToast = { _, _ -> },
+            strings = { resId -> if (resId == R.string.helpers_error_handoff_partial) "PARTIAL_RETRY" else "STR_$resId" },
+            dispatch = { action, payload ->
+                when (action) {
+                    "helpers.goal.completePreview" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(completable),
+                    )
+                    "helpers.goal.complete" -> {
+                        completeCalls.add(payload)
+                        completeCallIdx++
+                        if (completeCallIdx == 1) {
+                            ActionResponseDto(ok = false, code = "GOAL_COMPLETED_HANDOFF_FAILED", message = "retry")
+                        } else {
+                            ActionResponseDto(ok = true, data = buildJsonObject { put("handed_off_count", 1) })
+                        }
+                    }
+                    "helpers.detail" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(HelperDetailDto(helper = HelperDto(id = "h_1", name = "Src"))),
+                    )
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = cbDispatcher,
+            callbackDispatcher = cbDispatcher,
+        )
+        retryController.loadCompletionPreview("h_1", "g_ok")
+        assertNotNull(retryController.state.value.completionPreview)
+        retryController.completeGoal("h_1", "g_ok", "Done", "h_dst", listOf("note_1"), "tok_ok", "idem_retry_1")
+        assertEquals("PARTIAL_RETRY", retryController.state.value.error)
+        assertNotNull(retryController.state.value.completionPreview)
+        assertTrue(retryController.state.value.completionPreview!!.canComplete)
+        retryController.completeGoal("h_1", "g_ok", "Done", "h_dst", listOf("note_1"), "tok_ok", "idem_retry_1")
+        assertEquals(2, completeCalls.size)
+        assertNull(retryController.state.value.error)
+        assertNull(retryController.state.value.completionPreview)
+    }
+
+    private fun assertNoUnpairedSurrogates(text: String) {
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (Character.isHighSurrogate(c)) {
+                assertTrue("Unpaired high surrogate at $i in $text", i + 1 < text.length && Character.isLowSurrogate(text[i + 1]))
+                i += 2
+            } else {
+                assertFalse("Unpaired low surrogate at $i in $text", Character.isLowSurrogate(c))
+                i += 1
+            }
+        }
     }
 }
