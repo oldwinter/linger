@@ -86,11 +86,15 @@ import dev.oldwinter.lingerx.core.PreviewVoiceMediaController
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.VoiceLiveState
 import dev.oldwinter.lingerx.core.VoiceMediaController
+import dev.oldwinter.lingerx.core.VoicePackPhase
+import dev.oldwinter.lingerx.core.VoicePackUiState
 import dev.oldwinter.lingerx.core.VoicePreparedSessionDto
 import dev.oldwinter.lingerx.core.VoiceSessionPhase
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.VoicePackActions
+import dev.oldwinter.lingerx.ui.components.VoicePackSetupCard
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
@@ -123,6 +127,8 @@ fun VoiceScreen(
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier,
     onRetry: () -> Unit = {},
+    voicePackState: VoicePackUiState = VoicePackUiState(),
+    voicePackActions: VoicePackActions = VoicePackActions(),
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -181,24 +187,47 @@ fun VoiceScreen(
     val timerText = String.format(Locale.US, "%02d:%02d", safeSeconds / 60, safeSeconds % 60)
 
     val isDemo = liveState.isDemo || preparedSession?.demo == true
-    val statusText = when (liveState.phase) {
-        VoiceSessionPhase.PREPARING, VoiceSessionPhase.CONNECTING ->
+    val needsVoicePack = !isDemo && !voicePackState.isReady
+    var sawNeedsVoicePack by remember { mutableStateOf(needsVoicePack) }
+    LaunchedEffect(needsVoicePack) {
+        if (needsVoicePack) {
+            sawNeedsVoicePack = true
+        } else if (sawNeedsVoicePack && preparedSession == null) {
+            sawNeedsVoicePack = false
+            voicePackActions.onReady()
+        }
+    }
+
+    val statusText = when {
+        needsVoicePack -> when (voicePackState.phase) {
+            VoicePackPhase.RESOLVING, VoicePackPhase.DOWNLOADING ->
+                stringResource(R.string.voice_pack_status_downloading)
+            VoicePackPhase.VERIFYING ->
+                stringResource(R.string.voice_pack_status_verifying)
+            VoicePackPhase.INSTALLING ->
+                stringResource(R.string.voice_pack_status_installing)
+            VoicePackPhase.REMOVING ->
+                stringResource(R.string.voice_pack_status_removing)
+            else ->
+                stringResource(R.string.voice_pack_status_needed)
+        }
+        liveState.phase == VoiceSessionPhase.PREPARING || liveState.phase == VoiceSessionPhase.CONNECTING ->
             stringResource(R.string.voice_live_status_connecting)
-        VoiceSessionPhase.RECONNECTING ->
+        liveState.phase == VoiceSessionPhase.RECONNECTING ->
             stringResource(R.string.voice_live_status_reconnecting)
-        VoiceSessionPhase.PERMISSION_REQUIRED, VoiceSessionPhase.PERMISSION_DENIED ->
+        liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED || liveState.phase == VoiceSessionPhase.PERMISSION_DENIED ->
             stringResource(R.string.voice_live_status_permission)
-        VoiceSessionPhase.POLICY_BLOCKED ->
+        liveState.phase == VoiceSessionPhase.POLICY_BLOCKED ->
             stringResource(R.string.voice_live_status_policy_blocked)
-        VoiceSessionPhase.ERROR ->
+        liveState.phase == VoiceSessionPhase.ERROR ->
             stringResource(R.string.voice_live_status_error)
-        VoiceSessionPhase.CONNECTED -> when {
+        liveState.phase == VoiceSessionPhase.CONNECTED -> when {
             liveState.muted -> stringResource(R.string.voice_status_muted)
             liveState.agentSpeaking -> stringResource(R.string.voice_status_speaking)
             liveState.localSpeaking -> stringResource(R.string.voice_live_status_you_speaking)
             else -> stringResource(R.string.voice_status_listening)
         }
-        VoiceSessionPhase.IDLE -> when {
+        else -> when {
             liveState.muted -> stringResource(R.string.voice_status_muted)
             isDemo && liveState.agentSpeaking -> stringResource(R.string.voice_status_speaking)
             isDemo -> stringResource(R.string.voice_status_listening)
@@ -206,19 +235,19 @@ fun VoiceScreen(
         }
     }
 
-    val statusDotColor = when (liveState.phase) {
-        VoiceSessionPhase.ERROR, VoiceSessionPhase.PERMISSION_DENIED -> colors.dangerDot
-        VoiceSessionPhase.RECONNECTING,
-        VoiceSessionPhase.POLICY_BLOCKED,
-        VoiceSessionPhase.PERMISSION_REQUIRED,
-        VoiceSessionPhase.PREPARING,
-        VoiceSessionPhase.CONNECTING,
-        -> colors.warn
-        VoiceSessionPhase.CONNECTED, VoiceSessionPhase.IDLE ->
-            if (liveState.muted) colors.dangerDot else colors.successDot
+    val statusDotColor = when {
+        needsVoicePack -> if (voicePackState.phase == VoicePackPhase.ERROR) colors.dangerDot else colors.warn
+        liveState.phase == VoiceSessionPhase.ERROR || liveState.phase == VoiceSessionPhase.PERMISSION_DENIED -> colors.dangerDot
+        liveState.phase == VoiceSessionPhase.RECONNECTING ||
+            liveState.phase == VoiceSessionPhase.POLICY_BLOCKED ||
+            liveState.phase == VoiceSessionPhase.PERMISSION_REQUIRED ||
+            liveState.phase == VoiceSessionPhase.PREPARING ||
+            liveState.phase == VoiceSessionPhase.CONNECTING -> colors.warn
+        else -> if (liveState.muted) colors.dangerDot else colors.successDot
     }
 
     val statusTextColor = when {
+        needsVoicePack -> if (voicePackState.phase == VoicePackPhase.ERROR) colors.danger else colors.warnText
         liveState.phase == VoiceSessionPhase.ERROR ||
             liveState.phase == VoiceSessionPhase.PERMISSION_DENIED ||
             liveState.muted -> colors.danger
@@ -449,7 +478,13 @@ fun VoiceScreen(
             modifier = contentMod,
             contentAlignment = if (enlarged) Alignment.CenterStart else Alignment.BottomStart,
         ) {
-            when (liveState.phase) {
+            if (needsVoicePack) {
+                VoicePackSetupCard(
+                    state = voicePackState,
+                    actions = voicePackActions,
+                    onSwitchToChat = onSwitchToKeyboard,
+                )
+            } else when (liveState.phase) {
                 VoiceSessionPhase.PERMISSION_REQUIRED, VoiceSessionPhase.PERMISSION_DENIED -> {
                     val denied = liveState.phase == VoiceSessionPhase.PERMISSION_DENIED
                     val permanentlyDenied = denied && liveState.micPermanentlyDenied
@@ -598,7 +633,7 @@ fun VoiceScreen(
         }
     }
 
-    val controlsEnabled = liveState.phase !in setOf(
+    val controlsEnabled = !needsVoicePack && liveState.phase !in setOf(
         VoiceSessionPhase.ERROR,
         VoiceSessionPhase.POLICY_BLOCKED,
         VoiceSessionPhase.PERMISSION_REQUIRED,
@@ -918,6 +953,7 @@ private fun voiceErrorMessageRes(code: String?): Int = when (code?.trim()) {
     "LIVEKIT_CONNECT_FAILED" -> R.string.voice_live_err_connect_failed
     "CONNECTION_LOST" -> R.string.voice_live_err_connection_lost
     "RUNTIME_DISCONNECTED" -> R.string.voice_live_err_runtime_disconnected
+    "VOICE_PACK_MISSING" -> R.string.voice_live_err_voice_pack_missing
     "LIVE_UNAVAILABLE" -> R.string.voice_live_policy_no_room_agent
     else -> R.string.voice_live_err_generic
 }

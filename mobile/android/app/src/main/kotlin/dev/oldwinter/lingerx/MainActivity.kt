@@ -78,6 +78,7 @@ import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.SettingsDetailSection
+import dev.oldwinter.lingerx.core.VoicePackInstallReceiver
 import dev.oldwinter.lingerx.core.pendingCount
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
@@ -91,6 +92,7 @@ import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownNavigationRail
 import dev.oldwinter.lingerx.ui.components.TownToastBar
 import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
+import dev.oldwinter.lingerx.ui.components.toActions
 import dev.oldwinter.lingerx.ui.screens.BiometricLockScreen
 import dev.oldwinter.lingerx.ui.screens.BriefingScreen
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
@@ -421,8 +423,9 @@ class MainActivity : FragmentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val tap = PushBridgeHost.extractNotificationTap(intent)
-        tap.pushPayloadJson?.let { viewModel.notifyPushOpened(it) }
-        tap.deepLinkUri?.let { viewModel.handleDeepLink(it) }
+        tap.pushPayloadJson?.let(viewModel::notifyPushOpened)
+        tap.deepLinkUri?.let(viewModel::handleDeepLink)
+        VoicePackInstallReceiver.consumeResumeRoomId(intent)?.let(viewModel::handleVoicePackResume)
     }
 
     override fun onUserInteraction() {
@@ -470,11 +473,8 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onResume() {
-        // Re-check CAMERA permission and device screen-lock availability on every resume so
-        // Android 11+ one-time revocations and System Settings changes take effect immediately.
-        refreshCameraPermission()
-        biometricAvailable = BiometricLock.isAvailable(this)
-        super.onResume()
+        refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
+        viewModel.handleVoicePackResume(); super.onResume()
     }
 
     override fun onStop() {
@@ -1578,29 +1578,22 @@ private fun RenderMoreDestination(
     selectedDetailSection: SettingsDetailSection?,
 ) {
     val settingsUi by viewModel.settings.ui.collectAsState()
+    val voicePackState by viewModel.voicePack.state.collectAsState()
     MoreScreen(
-        core = state.core,
-        settings = state.settingsScope,
-        settingsUi = settingsUi,
-        controller = viewModel.settings,
-        nativeCoreActive = state.nativeCoreActive,
+        core = state.core, settings = state.settingsScope, settingsUi = settingsUi,
+        controller = viewModel.settings, nativeCoreActive = state.nativeCoreActive,
         biometricAvailable = biometricAvailable,
-        onSelectTheme = { viewModel.setThemePreference(it) },
-        onSelectLanguage = { viewModel.setLanguagePreference(it) },
-        onToggleHaptics = { viewModel.setHapticsEnabled(it) },
-        onRefresh = { viewModel.refreshAll() },
-        onReconnect = { viewModel.reconnectActiveHost() },
+        onSelectTheme = viewModel::setThemePreference, onSelectLanguage = viewModel::setLanguagePreference,
+        onToggleHaptics = viewModel::setHapticsEnabled, onRefresh = viewModel::refreshAll,
+        onReconnect = viewModel::reconnectActiveHost,
         onOpenConnect = { viewModel.openConnect(returnTo = state.route) },
         onOpenWorkspace = { viewModel.openWorkspace() },
         onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
-        onOpenBriefing = { viewModel.openBriefing() },
-        onOpenQuickTalk = { viewModel.openQuickTalk() },
-        onOpenPinnedCards = { viewModel.openPinnedCards() },
-        onOpenHelpers = { viewModel.openHelpers() },
-        onOpenSettingsDetail = { viewModel.openSettingsDetail(it) },
-        onDisconnect = { viewModel.disconnectHost() },
-        onShowToast = { viewModel.showToast(it) },
-        selectedDetailSection = selectedDetailSection,
+        onOpenBriefing = { viewModel.openBriefing() }, onOpenQuickTalk = { viewModel.openQuickTalk() },
+        onOpenPinnedCards = { viewModel.openPinnedCards() }, onOpenHelpers = { viewModel.openHelpers() },
+        onOpenSettingsDetail = viewModel::openSettingsDetail, onDisconnect = viewModel::disconnectHost,
+        onShowToast = { viewModel.showToast(it) }, selectedDetailSection = selectedDetailSection,
+        voicePackState = voicePackState, voicePackActions = viewModel.voicePack.toActions(),
     )
 }
 
@@ -1619,7 +1612,11 @@ private fun RenderSettingsDetailDestination(
         onRefreshSettingsScope = { viewModel.refreshSettingsScope() },
         onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
         onShowUndoToast = { msg, actionLabel, onAction ->
-            viewModel.showToast(message = msg, actionLabel = actionLabel, onAction = onAction)
+            viewModel.showToast(
+                message = msg,
+                actionLabel = actionLabel,
+                onAction = onAction,
+            )
         },
         showBackButton = showBackButton,
     )
