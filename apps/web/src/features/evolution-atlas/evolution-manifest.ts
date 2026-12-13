@@ -1,0 +1,982 @@
+import type { DesktopChangelogModule } from "@/features/auth/desktop-update";
+import type { ExperimentalFeatureId } from "@/features/labs/experimental-features";
+
+export type { ExperimentalFeatureId };
+
+export const EVOLUTION_ATLAS_SCHEMA_VERSION = 1 as const;
+
+export const EVOLUTION_EPOCH_IDS = [
+  "genesis",
+  "silicon",
+  "airlock",
+  "craft",
+  "horizon",
+] as const;
+
+export type EvolutionEpochId = (typeof EVOLUTION_EPOCH_IDS)[number];
+
+export const EVOLUTION_LINEAGE_IDS = [
+  "sovereignty",
+  "craft",
+  "orchestration",
+  "workbench",
+  "knowledge",
+  "horizon",
+] as const;
+
+export type EvolutionLineageId = (typeof EVOLUTION_LINEAGE_IDS)[number];
+
+export type EvolutionNodeStatus = "released" | "on_main" | "horizon";
+export type EvolutionNodeProminence = "anchor" | "milestone";
+export type EvolutionNodeTier = "core" | "expert" | "labs" | "desktop";
+export type EvolutionPlatform = "web" | "desktop" | "android";
+
+export type EvolutionNodeAction =
+  | {
+      readonly kind: "route";
+      /** Tenant-relative path suffix starting with `/` (e.g. `/settings/models`). */
+      readonly pathSuffix: string;
+    }
+  | {
+      readonly kind: "terminal";
+    }
+  | {
+      readonly kind: "action-center";
+      readonly tab?: "needs-you" | "running";
+    }
+  | {
+      readonly kind: "command-palette";
+    }
+  | {
+      readonly kind: "lab-route";
+      readonly featureId: ExperimentalFeatureId;
+      readonly pathSuffix: string;
+    }
+  | {
+      readonly kind: "desktop-shortcut";
+      readonly shortcutHint: string;
+      readonly fallbackPathSuffix?: string;
+    }
+  | {
+      readonly kind: "external-pr";
+      readonly prNumber: number;
+    }
+  | {
+      readonly kind: "info";
+      readonly repoPath: string;
+      readonly prNumber: number;
+    };
+
+export interface GenesisTelemetry {
+  readonly upstreamRepo: string;
+  readonly forkRepo: string;
+  readonly upstreamOriginTag: string;
+  readonly upstreamOriginDate: string;
+  readonly forkBaseCommit: string;
+  readonly forkBaseDate: string;
+  readonly firstForkPr: number;
+  readonly firstForkCommit: string;
+  readonly firstForkDate: string;
+  readonly latestReleaseTag: string;
+  readonly latestReleaseDate: string;
+  readonly forkExclusiveCommits: number;
+  readonly formalReleases: number;
+  readonly upstreamSyncs: number;
+  readonly evolutionDays: number;
+  readonly mergedPrs: number;
+}
+
+export interface EvolutionEpochDefinition {
+  readonly id: EvolutionEpochId;
+  readonly numeral: string;
+  readonly versionSpan: string;
+  readonly dateSpan: string;
+  readonly isHorizon?: boolean;
+}
+
+export interface EvolutionLineageDefinition {
+  readonly id: EvolutionLineageId;
+  readonly shortcutKey: string;
+  readonly swatchFamily:
+    | "lake"
+    | "sun"
+    | "bluebell"
+    | "rain"
+    | "acorn"
+    | "lavender";
+  readonly svgStrokeVar: string;
+}
+
+export interface EvolutionNodeDefinition {
+  readonly id: string;
+  readonly epochId: EvolutionEpochId;
+  readonly lineageId: EvolutionLineageId;
+  readonly prominence: EvolutionNodeProminence;
+  readonly status: EvolutionNodeStatus;
+  readonly version: string;
+  readonly date: string;
+  readonly prs: readonly number[];
+  readonly commits: readonly string[];
+  readonly parentIds?: readonly string[];
+  readonly platforms: readonly EvolutionPlatform[];
+  readonly tier: EvolutionNodeTier;
+  readonly recentDelta?: boolean;
+  readonly labFeatureId?: ExperimentalFeatureId;
+  readonly activityModule?: DesktopChangelogModule;
+  readonly action: EvolutionNodeAction;
+}
+
+export const GENESIS_TELEMETRY: GenesisTelemetry = {
+  upstreamRepo: "simplexai-labs/linger",
+  forkRepo: "oldwinter/linger",
+  upstreamOriginTag: "desktop-v0.1.0",
+  upstreamOriginDate: "2026-11-10",
+  forkBaseCommit: "edc9f5de",
+  forkBaseDate: "2026-11-12",
+  firstForkPr: 4,
+  firstForkCommit: "28df5e91",
+  firstForkDate: "2026-11-13",
+  latestReleaseTag: "v0.5.0",
+  latestReleaseDate: "2026-12-13",
+  forkExclusiveCommits: 2069,
+  formalReleases: 20,
+  upstreamSyncs: 116,
+  evolutionDays: 30,
+  mergedPrs: 655,
+};
+
+export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
+  {
+    id: "genesis",
+    numeral: "I",
+    versionSpan: "PR #4 · v0.1.0 – v0.2.1",
+    dateSpan: "2026-11-13 – 11-29",
+  },
+  {
+    id: "silicon",
+    numeral: "II",
+    versionSpan: "v0.3.0 – v0.3.5",
+    dateSpan: "2026-12-02 – 12-06",
+  },
+  {
+    id: "airlock",
+    numeral: "III",
+    versionSpan: "v0.3.6 – v0.4.1",
+    dateSpan: "2026-12-07 – 12-10",
+  },
+  {
+    id: "craft",
+    numeral: "IV",
+    versionSpan: "v0.4.2 – v0.5.0 · main",
+    dateSpan: "2026-12-12 – 12-13",
+  },
+  {
+    id: "horizon",
+    numeral: "V",
+    versionSpan: "Open PRs",
+    dateSpan: "Upcoming",
+    isHorizon: true,
+  },
+];
+
+export const EVOLUTION_LINEAGES: readonly EvolutionLineageDefinition[] = [
+  {
+    id: "sovereignty",
+    shortcutKey: "1",
+    swatchFamily: "lake",
+    svgStrokeVar: "var(--color-lake-500)",
+  },
+  {
+    id: "craft",
+    shortcutKey: "2",
+    swatchFamily: "sun",
+    svgStrokeVar: "var(--color-sun-500)",
+  },
+  {
+    id: "orchestration",
+    shortcutKey: "3",
+    swatchFamily: "bluebell",
+    svgStrokeVar: "var(--color-bluebell-500)",
+  },
+  {
+    id: "workbench",
+    shortcutKey: "4",
+    swatchFamily: "rain",
+    svgStrokeVar: "var(--color-rain-500)",
+  },
+  {
+    id: "knowledge",
+    shortcutKey: "5",
+    swatchFamily: "acorn",
+    svgStrokeVar: "var(--color-acorn-500)",
+  },
+  {
+    id: "horizon",
+    shortcutKey: "6",
+    swatchFamily: "lavender",
+    svgStrokeVar: "var(--color-lavender-500)",
+  },
+];
+
+export const LINEAGE_BY_ID: Readonly<
+  Record<EvolutionLineageId, EvolutionLineageDefinition>
+> = Object.fromEntries(
+  EVOLUTION_LINEAGES.map((lineage) => [lineage.id, lineage]),
+) as Record<EvolutionLineageId, EvolutionLineageDefinition>;
+
+export const EPOCH_BY_ID: Readonly<
+  Record<EvolutionEpochId, EvolutionEpochDefinition>
+> = Object.fromEntries(
+  EVOLUTION_EPOCHS.map((epoch) => [epoch.id, epoch]),
+) as Record<EvolutionEpochId, EvolutionEpochDefinition>;
+
+export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
+  // =========================================================================
+  // EPOCH I · GENESIS & SOVEREIGNTY (2026-11-13 – 2026-11-29)
+  // =========================================================================
+  {
+    id: "herdr-my-rules",
+    epochId: "genesis",
+    lineageId: "orchestration",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.1.0",
+    date: "2026-11-13",
+    prs: [4],
+    commits: ["28df5e91"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/my-rules" },
+  },
+  {
+    id: "lingerx-rebrand",
+    epochId: "genesis",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.1.0",
+    date: "2026-11-25",
+    prs: [57],
+    commits: ["1089ce99"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/about" },
+  },
+  {
+    id: "mobile-companion-genesis",
+    epochId: "genesis",
+    lineageId: "horizon",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.1.0",
+    date: "2026-11-24",
+    prs: [48, 98],
+    commits: ["466a72cf", "af4060f6"],
+    platforms: ["desktop", "android"],
+    tier: "core",
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/phones" },
+  },
+  {
+    id: "formal-tla-foundation",
+    epochId: "genesis",
+    lineageId: "horizon",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.2.0",
+    date: "2026-11-26",
+    prs: [40, 68, 73],
+    commits: ["560da30c", "a517790c", "57696b25"],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    action: {
+      kind: "info",
+      repoPath: ".agents/skills/runner-operation-lifecycle",
+      prNumber: 73,
+    },
+  },
+  {
+    id: "magpie-cockpit",
+    epochId: "genesis",
+    lineageId: "sovereignty",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.2.0",
+    date: "2026-11-26",
+    prs: [71],
+    commits: ["56504501"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    activityModule: "computers",
+    action: { kind: "route", pathSuffix: "/settings/system" },
+  },
+  {
+    id: "town-dark-cmdk",
+    epochId: "genesis",
+    lineageId: "craft",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.2.0",
+    date: "2026-11-26",
+    prs: [80],
+    commits: ["ea0e222a"],
+    parentIds: ["lingerx-rebrand"],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    activityModule: "rooms",
+    action: { kind: "command-palette" },
+  },
+  {
+    id: "herdr-terminal-workbench",
+    epochId: "genesis",
+    lineageId: "workbench",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.2.0",
+    date: "2026-11-27",
+    prs: [77, 78, 82, 87],
+    commits: ["18513c52", "60c1b643"],
+    parentIds: ["herdr-my-rules"],
+    platforms: ["web", "desktop", "android"],
+    tier: "expert",
+    activityModule: "computers",
+    action: { kind: "terminal" },
+  },
+
+  // =========================================================================
+  // EPOCH II · LOCAL SILICON & MOBILIZATION (2026-12-02 – 2026-12-06)
+  // =========================================================================
+  {
+    id: "mcp-byor-pool",
+    epochId: "silicon",
+    lineageId: "sovereignty",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.3.2",
+    date: "2026-12-04",
+    prs: [252, 267],
+    commits: ["10499f42", "199bb19e"],
+    parentIds: ["magpie-cockpit"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    activityModule: "models",
+    action: { kind: "route", pathSuffix: "/settings/models?tab=subscription" },
+  },
+  {
+    id: "omlx-silicon-24gb",
+    epochId: "silicon",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.3.3",
+    date: "2026-12-05",
+    prs: [328, 330, 335, 354, 394],
+    commits: ["23f0813c", "fcabae42", "d6201a9e"],
+    parentIds: ["magpie-cockpit"],
+    platforms: ["desktop", "web"],
+    tier: "expert",
+    activityModule: "models",
+    action: { kind: "route", pathSuffix: "/settings/models?tab=local" },
+  },
+  {
+    id: "hud-island-handoff",
+    epochId: "silicon",
+    lineageId: "craft",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.3.3",
+    date: "2026-12-05",
+    prs: [371, 378, 381, 386],
+    commits: ["fba1f070", "44ae1ba9"],
+    parentIds: ["lingerx-rebrand"],
+    platforms: ["desktop", "android"],
+    tier: "desktop",
+    action: {
+      kind: "desktop-shortcut",
+      shortcutHint: "Menu Bar · Dynamic Island HUD",
+      fallbackPathSuffix: "/settings/shortcuts",
+    },
+  },
+  {
+    id: "needs-you-inbox",
+    epochId: "silicon",
+    lineageId: "orchestration",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.3.2",
+    date: "2026-12-04",
+    prs: [250, 349],
+    commits: ["d09caf66", "2a392f80"],
+    parentIds: ["herdr-my-rules"],
+    platforms: ["web", "desktop", "android"],
+    tier: "expert",
+    activityModule: "rooms",
+    action: { kind: "action-center", tab: "needs-you" },
+  },
+  {
+    id: "specialist-mobilization",
+    epochId: "silicon",
+    lineageId: "orchestration",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.3.2",
+    date: "2026-12-04",
+    prs: [230, 251, 277, 279],
+    commits: ["d50c111f", "3baed882"],
+    parentIds: ["herdr-my-rules"],
+    platforms: ["web", "desktop", "android"],
+    tier: "expert",
+    activityModule: "rooms",
+    action: { kind: "route", pathSuffix: "/rooms" },
+  },
+  {
+    id: "worktree-diff-webhooks",
+    epochId: "silicon",
+    lineageId: "workbench",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.3.2",
+    date: "2026-12-04",
+    prs: [248, 249, 316],
+    commits: ["1a1bb805", "474edf64"],
+    parentIds: ["herdr-terminal-workbench"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    activityModule: "apps",
+    action: { kind: "route", pathSuffix: "/apps?tab=webhooks" },
+  },
+  {
+    id: "living-wiki-diff",
+    epochId: "silicon",
+    lineageId: "knowledge",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.3.5",
+    date: "2026-12-06",
+    prs: [487, 498, 499],
+    commits: ["f6954572", "9434f3b7"],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    activityModule: "wiki",
+    action: { kind: "route", pathSuffix: "/library/wiki" },
+  },
+  {
+    id: "live-studio-bot-fm",
+    epochId: "silicon",
+    lineageId: "horizon",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.3.3",
+    date: "2026-12-05",
+    prs: [377, 379, 380, 384, 385],
+    commits: ["40f5b052", "a2fd9e4f"],
+    parentIds: ["mobile-companion-genesis"],
+    platforms: ["web", "desktop", "android"],
+    tier: "labs",
+    labFeatureId: "live-studio",
+    activityModule: "studio",
+    action: {
+      kind: "lab-route",
+      featureId: "live-studio",
+      pathSuffix: "/studio",
+    },
+  },
+  {
+    id: "self-evolution-ratchet",
+    epochId: "silicon",
+    lineageId: "horizon",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.3.5",
+    date: "2026-12-06",
+    prs: [474],
+    commits: ["eec90625"],
+    parentIds: ["formal-tla-foundation"],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    action: {
+      kind: "info",
+      repoPath: "docs/self-evolution.md",
+      prNumber: 474,
+    },
+  },
+
+  // =========================================================================
+  // EPOCH III · AIRLOCK, MESH & LIVING KNOWLEDGE (2026-12-07 – 2026-12-10)
+  // =========================================================================
+  {
+    id: "privacy-airlock-magpie",
+    epochId: "airlock",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.4.0",
+    date: "2026-12-09",
+    prs: [519, 528, 540, 644, 756],
+    commits: ["ce586777", "0e5c8935"],
+    parentIds: ["omlx-silicon-24gb"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/privacy-router" },
+  },
+  {
+    id: "tailscale-mesh-antigravity",
+    epochId: "airlock",
+    lineageId: "sovereignty",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.4.0",
+    date: "2026-12-09",
+    prs: [695, 696, 702, 749],
+    commits: ["64304727", "bcc9f853", "b63c27d0"],
+    parentIds: ["mcp-byor-pool"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    activityModule: "computers",
+    action: { kind: "route", pathSuffix: "/settings/computers" },
+  },
+  {
+    id: "seamless-updates-about",
+    epochId: "airlock",
+    lineageId: "craft",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.4.0",
+    date: "2026-12-09",
+    prs: [584, 586, 715, 744],
+    commits: ["32ffec8e", "4b4cf609", "3c4fedf2"],
+    parentIds: ["lingerx-rebrand"],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/about" },
+  },
+  {
+    id: "custom-rail-town-polish",
+    epochId: "airlock",
+    lineageId: "craft",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.4.1",
+    date: "2026-12-10",
+    prs: [725, 745, 797],
+    commits: ["d5d441a2", "f773e6e2"],
+    parentIds: ["town-dark-cmdk"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    activityModule: "rooms",
+    action: { kind: "route", pathSuffix: "/rooms" },
+  },
+  {
+    id: "side-chat-btw",
+    epochId: "airlock",
+    lineageId: "orchestration",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.4.1",
+    date: "2026-12-09",
+    prs: [500, 505, 747, 790],
+    commits: ["c6e932bc", "fcaa9f03"],
+    parentIds: ["specialist-mobilization"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    activityModule: "rooms",
+    action: { kind: "route", pathSuffix: "/rooms" },
+  },
+  {
+    id: "cli-parity-tierc",
+    epochId: "airlock",
+    lineageId: "workbench",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.3.10",
+    date: "2026-12-08",
+    prs: [588, 617, 661, 670],
+    commits: ["6597c029", "ac9e41c1"],
+    parentIds: ["worktree-diff-webhooks"],
+    platforms: ["web", "desktop", "android"],
+    tier: "expert",
+    activityModule: "shortcuts",
+    action: { kind: "route", pathSuffix: "/settings/shortcuts" },
+  },
+  {
+    id: "wiki-obsidian-garden",
+    epochId: "airlock",
+    lineageId: "knowledge",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.4.0",
+    date: "2026-12-09",
+    prs: [604, 726, 737, 769],
+    commits: ["fb0bd549", "b8a5c04c", "d7e03aba"],
+    parentIds: ["living-wiki-diff"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    activityModule: "wiki",
+    action: { kind: "route", pathSuffix: "/library/wiki" },
+  },
+  {
+    id: "personal-pulse-workspace",
+    epochId: "airlock",
+    lineageId: "knowledge",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.4.2",
+    date: "2026-12-12",
+    prs: [735, 810],
+    commits: ["241753de", "c37dce2f"],
+    parentIds: ["living-wiki-diff"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    activityModule: "wiki",
+    action: { kind: "route", pathSuffix: "/moments" },
+  },
+  {
+    id: "android-hybrid-v2",
+    epochId: "airlock",
+    lineageId: "horizon",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.4.0",
+    date: "2026-12-09",
+    prs: [614, 616, 751, 787, 806],
+    commits: ["0e5a9297", "09a40abc", "00c4cd54"],
+    parentIds: ["mobile-companion-genesis"],
+    platforms: ["android", "desktop"],
+    tier: "core",
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/phones" },
+  },
+  {
+    id: "harness2-rsi",
+    epochId: "airlock",
+    lineageId: "horizon",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.3.10",
+    date: "2026-12-08",
+    prs: [634],
+    commits: ["0ec62299"],
+    parentIds: ["self-evolution-ratchet"],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    action: {
+      kind: "info",
+      repoPath: "evolution/rsi/README.md",
+      prNumber: 634,
+    },
+  },
+
+  // =========================================================================
+  // EPOCH IV · CLARITY, GOVERNANCE & CRAFT (2026-12-12 – 2026-12-13)
+  // =========================================================================
+  {
+    id: "network-activity-telemetry",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.5.0",
+    date: "2026-12-12",
+    prs: [830, 831, 840, 842, 847, 872, 891],
+    commits: ["b6dc384c", "2240e1f8", "2cc62a25"],
+    parentIds: ["privacy-airlock-magpie", "tailscale-mesh-antigravity"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "computers",
+    action: { kind: "route", pathSuffix: "/settings/system?tab=network" },
+  },
+  {
+    id: "raycast-quick-panel-graphite",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.5.0",
+    date: "2026-12-12",
+    prs: [838, 839, 882, 886, 972],
+    commits: ["5c6c9933", "62ac291b", "096e62d7", "762a9653"],
+    parentIds: ["hud-island-handoff", "custom-rail-town-polish"],
+    platforms: ["desktop", "web", "android"],
+    tier: "desktop",
+    recentDelta: true,
+    activityModule: "shortcuts",
+    action: {
+      kind: "desktop-shortcut",
+      shortcutHint: "Global Hotkey · Quick Panel & HUD",
+      fallbackPathSuffix: "/settings/shortcuts",
+    },
+  },
+  {
+    id: "simple-expert-modes",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-13",
+    prs: [921, 920],
+    commits: ["646dc3ec", "f2831881"],
+    parentIds: ["custom-rail-town-polish"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/general" },
+  },
+  {
+    id: "shell-survive-harnesses",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "milestone",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-13",
+    prs: [960, 955, 956, 957, 974],
+    commits: ["bc075d25", "a9cb414f", "61ebdbcb"],
+    parentIds: ["seamless-updates-about"],
+    platforms: ["desktop", "android"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/about" },
+  },
+  {
+    id: "orca-work-items",
+    epochId: "craft",
+    lineageId: "orchestration",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.5.0",
+    date: "2026-12-12",
+    prs: [833, 884, 885],
+    commits: ["aaa17c1e", "5f45defa", "da806728"],
+    parentIds: ["needs-you-inbox"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: { kind: "route", pathSuffix: "/dashboard" },
+  },
+  {
+    id: "skills-hub-routines",
+    epochId: "craft",
+    lineageId: "orchestration",
+    prominence: "milestone",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-13",
+    prs: [829, 837, 954, 958, 973],
+    commits: ["274367fc", "abdeed67", "95a00596"],
+    parentIds: ["side-chat-btw"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: { kind: "route", pathSuffix: "/routines" },
+  },
+  {
+    id: "resumable-project-terminals",
+    epochId: "craft",
+    lineageId: "workbench",
+    prominence: "anchor",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-13",
+    prs: [883, 919],
+    commits: ["c1fce71d", "d9853d93"],
+    parentIds: ["cli-parity-tierc"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    recentDelta: true,
+    activityModule: "computers",
+    action: { kind: "terminal" },
+  },
+  {
+    id: "token-efficiency-forget",
+    epochId: "craft",
+    lineageId: "knowledge",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.5.0",
+    date: "2026-12-12",
+    prs: [832, 834, 835, 844, 845, 846, 933],
+    commits: ["d1e8e026", "b92c03e3", "8da3bc94"],
+    parentIds: ["wiki-obsidian-garden", "personal-pulse-workspace"],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "wiki",
+    action: { kind: "route", pathSuffix: "/settings/system-models" },
+  },
+  {
+    id: "labs-opt-in-portal",
+    epochId: "craft",
+    lineageId: "horizon",
+    prominence: "anchor",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-13",
+    prs: [805, 807, 875, 877, 881, 975],
+    commits: ["8fd82645", "ed951569", "79d32357"],
+    parentIds: ["live-studio-bot-fm", "android-hybrid-v2", "harness2-rsi"],
+    platforms: ["web", "desktop", "android"],
+    tier: "labs",
+    recentDelta: true,
+    labFeatureId: "tear-off-pinned-cards",
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/labs" },
+  },
+
+  {
+    id: "horizon-ondemand-packs",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "milestone",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-13",
+    prs: [982, 984],
+    commits: ["9e060e6f", "b106456e"],
+    parentIds: ["shell-survive-harnesses"],
+    platforms: ["desktop", "android"],
+    tier: "desktop",
+    recentDelta: true,
+    action: {
+      kind: "info",
+      repoPath: "apps/desktop/src/main",
+      prNumber: 982,
+    },
+  },
+  {
+    id: "horizon-agent-migration",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "milestone",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-13",
+    prs: [983],
+    commits: ["0005aa4f"],
+    parentIds: ["network-activity-telemetry"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/about" },
+  },
+
+  // =========================================================================
+  // EPOCH V · HORIZON (OPEN PRS — STRICTLY SEPARATED FROM MERGED MAIN)
+  // =========================================================================
+  {
+    id: "horizon-my-helpers",
+    epochId: "horizon",
+    lineageId: "orchestration",
+    prominence: "anchor",
+    status: "horizon",
+    version: "PR #979",
+    date: "Upcoming",
+    prs: [979, 980, 981],
+    commits: ["8a82be1f", "1cad072f"],
+    parentIds: ["skills-hub-routines"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    action: { kind: "external-pr", prNumber: 979 },
+  },
+];
+
+export const NODE_BY_ID: Readonly<Record<string, EvolutionNodeDefinition>> =
+  Object.fromEntries(EVOLUTION_NODES.map((node) => [node.id, node]));
+
+export interface CausalClosure {
+  readonly ancestors: ReadonlySet<string>;
+  readonly descendants: ReadonlySet<string>;
+  readonly all: ReadonlySet<string>;
+  readonly edgeKeys: ReadonlySet<string>;
+}
+
+export function edgeKey(parentId: string, childId: string): string {
+  return `${parentId}->${childId}`;
+}
+
+/**
+ * Computes the complete causal ancestor and descendant sets for a node so the
+ * Orbital Strata canvas can illuminate its entire evolutionary trajectory.
+ */
+export function computeCausalClosure(
+  nodeId: string,
+  nodes: readonly EvolutionNodeDefinition[] = EVOLUTION_NODES,
+): CausalClosure {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const childrenById = new Map<string, string[]>();
+  for (const node of nodes) {
+    for (const parentId of node.parentIds ?? []) {
+      const list = childrenById.get(parentId);
+      if (list) list.push(node.id);
+      else childrenById.set(parentId, [node.id]);
+    }
+  }
+
+  const ancestors = new Set<string>();
+  const edgeKeys = new Set<string>();
+  const upQueue = [nodeId];
+  while (upQueue.length > 0) {
+    const current = upQueue.pop()!;
+    const def = byId.get(current);
+    for (const parentId of def?.parentIds ?? []) {
+      edgeKeys.add(edgeKey(parentId, current));
+      if (!ancestors.has(parentId)) {
+        ancestors.add(parentId);
+        upQueue.push(parentId);
+      }
+    }
+  }
+
+  const descendants = new Set<string>();
+  const downQueue = [nodeId];
+  while (downQueue.length > 0) {
+    const current = downQueue.pop()!;
+    for (const childId of childrenById.get(current) ?? []) {
+      edgeKeys.add(edgeKey(current, childId));
+      if (!descendants.has(childId)) {
+        descendants.add(childId);
+        downQueue.push(childId);
+      }
+    }
+  }
+
+  const all = new Set<string>([nodeId, ...ancestors, ...descendants]);
+  return { ancestors, descendants, all, edgeKeys };
+}
+
+/**
+ * Returns direct and transitive ancestors ordered chronologically, then the
+ * focused node, then descendants ordered chronologically for the Inspector.
+ */
+export function buildLineageTrail(
+  nodeId: string,
+  nodes: readonly EvolutionNodeDefinition[] = EVOLUTION_NODES,
+): {
+  readonly ancestors: readonly EvolutionNodeDefinition[];
+  readonly descendants: readonly EvolutionNodeDefinition[];
+} {
+  const closure = computeCausalClosure(nodeId, nodes);
+  const indexById = new Map(nodes.map((node, index) => [node.id, index]));
+  const sortByTimeline = (ids: ReadonlySet<string>) =>
+    [...ids]
+      .map((id) => NODE_BY_ID[id])
+      .filter((item): item is EvolutionNodeDefinition => Boolean(item))
+      .sort(
+        (left, right) =>
+          (indexById.get(left.id) ?? 0) - (indexById.get(right.id) ?? 0),
+      );
+  return {
+    ancestors: sortByTimeline(closure.ancestors),
+    descendants: sortByTimeline(closure.descendants),
+  };
+}

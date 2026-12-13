@@ -24,6 +24,7 @@ describe("buildMacAppMenuTemplate", () => {
       checkForUpdates: vi.fn(),
       installUpdate: vi.fn(),
       openAbout: vi.fn(),
+      openEvolutionAtlas: vi.fn(),
       openSettings: vi.fn(),
       openActionCenter: vi.fn(),
       showMainWindow: vi.fn(),
@@ -59,6 +60,21 @@ describe("buildMacAppMenuTemplate", () => {
     expect(aboutItem).toBeDefined();
     aboutItem?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.openAbout).toHaveBeenCalledOnce();
+
+    const atlasItem = appSubmenu.find(
+      (item) => item.label === "Evolution Atlas",
+    );
+    expect(atlasItem).toBeDefined();
+    atlasItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.openEvolutionAtlas).toHaveBeenCalledOnce();
+
+    const helpMenuForAtlas = submenuOf(template, 4);
+    const helpAtlasItem = helpMenuForAtlas.find(
+      (item) => item.label === "Evolution Atlas",
+    );
+    expect(helpAtlasItem).toBeDefined();
+    helpAtlasItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.openEvolutionAtlas).toHaveBeenCalledTimes(2);
 
     const settingsItem = appSubmenu.find((item) => item.label === "Settings…");
     expect(settingsItem?.accelerator).toBe("CommandOrControl+,");
@@ -106,6 +122,8 @@ describe("buildMacAppMenuTemplate", () => {
 
     const helpSubmenu = submenuOf(template, 4);
     expect(helpSubmenu.map((item) => item.label)).toEqual([
+      "Evolution Atlas",
+      undefined,
       "Show Logs",
       "Save Diagnostics…",
     ]);

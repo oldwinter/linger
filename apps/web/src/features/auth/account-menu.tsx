@@ -4,6 +4,7 @@ import {
   FileDownloadIcon,
   Logout01Icon,
   Moon02Icon,
+  Orbit01Icon,
   RefreshIcon,
   Settings01Icon,
   Sun02Icon,
@@ -30,6 +31,10 @@ import {
   subscribeLogoutConfirmation,
 } from "@/features/auth/use-logout";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
+import {
+  hasUnseenEvolutionPulse,
+  subscribeEvolutionAtlasChange,
+} from "@/features/evolution-atlas/evolution-atlas-storage";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { isMacLikePlatform } from "@/features/search/search-shortcut";
 import type { TeamHubCurrentIdentity } from "@/features/teamhub/teamhub-types";
@@ -134,6 +139,7 @@ export function AccountMenu({
   onLogout,
   onNavigate,
   onOpenChange,
+  onOpenEvolutionAtlas,
   onOpenSettings,
   open,
   settingsOpen = false,
@@ -147,6 +153,7 @@ export function AccountMenu({
   onLogout: () => void;
   onNavigate: () => void;
   onOpenChange?: (open: boolean) => void;
+  onOpenEvolutionAtlas?: () => void;
   onOpenSettings: () => void;
   open?: boolean;
   settingsOpen?: boolean;
@@ -166,6 +173,11 @@ export function AccountMenu({
     ? t(m.localWorkspace)
     : identity.account.email;
   const desktop = useDesktopUpdate();
+  const unseenEvolutionPulse = useSyncExternalStore(
+    subscribeEvolutionAtlasChange,
+    () => hasUnseenEvolutionPulse({ desktopVersion: desktop?.version }),
+    () => false,
+  );
   const [diagnostics] = useState(desktopDiagnostics);
   const [savingDiagnostics, setSavingDiagnostics] = useState(false);
   const [diagnosticsFailed, setDiagnosticsFailed] = useState(false);
@@ -195,6 +207,24 @@ export function AccountMenu({
       onSelect: openGeneral,
     },
   ];
+
+  if (onOpenEvolutionAtlas) {
+    items.push({
+      label: t(m.evolutionAtlas),
+      icon: <Icon icon={Orbit01Icon} size={14} />,
+      trailing: unseenEvolutionPulse ? (
+        <span
+          aria-hidden="true"
+          className="block size-1.5 rounded-full bg-(--app-unread)"
+          data-testid="account-menu-evolution-dot"
+        />
+      ) : undefined,
+      onSelect: () => {
+        onNavigate();
+        onOpenEvolutionAtlas();
+      },
+    });
+  }
 
   if (diagnostics) {
     items.push({

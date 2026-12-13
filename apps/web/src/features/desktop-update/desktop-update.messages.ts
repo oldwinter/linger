@@ -74,6 +74,7 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   giftForYou: "For you",
   giftTryIt: "Try it",
   giftGotIt: "Got it",
+  giftEvolutionAtlas: "Full Evolution Atlas",
   giftMoreCount: "+{count} more",
   giftLoadError: "Could not load release notes right now. Try again later.",
   giftFallbackFixes: "This release focuses on reliability and stability fixes.",

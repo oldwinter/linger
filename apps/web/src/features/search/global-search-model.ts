@@ -365,6 +365,31 @@ export function buildSearchPlaces(
       path: `/t/${encodedTenant}/settings/about`,
       title: t(settingsMessages.about),
     },
+    {
+      detail: t(settingsMessages.about),
+      id: "evolution-atlas",
+      keywords: [
+        "evolution",
+        "atlas",
+        "evolution atlas",
+        "changelog",
+        "whats new",
+        "what's new",
+        "features",
+        "roadmap",
+        "history",
+        "milestones",
+        "fork",
+        "\u8fdb\u5316\u5730\u56fe",
+        "\u8fdb\u5316\u661f\u56fe",
+        "\u66f4\u65b0\u5730\u56fe",
+        "\u65b0\u7279\u6027",
+        "\u6f14\u8fdb",
+        "\u7248\u672c\u5386\u7a0b",
+      ],
+      path: `/t/${encodedTenant}/evolution`,
+      title: t(m.placeEvolutionAtlasTitle),
+    },
   ];
   const quickNavigationExtras: JumpPlace[] = [
     {
