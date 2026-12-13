@@ -204,6 +204,7 @@ packages = [
     "./internal/deeplink",
     "./internal/discovery",
     "./internal/edgemodel",
+    "./internal/helpers",
     "./internal/herdr",
     "./internal/i18n",
     "./internal/pushbridge",
@@ -277,6 +278,7 @@ echo "==> [2/5] Running mobile core Go vet & race tests..."
       ./internal/cache/... \
       ./internal/deeplink/... \
       ./internal/discovery/... \
+      ./internal/helpers/... \
       ./internal/herdr/... \
       ./internal/pushbridge/... \
       ./internal/qrscan/... \

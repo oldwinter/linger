@@ -1,0 +1,228 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Navigation & Entry -->
+    <string name="helpers_title">My Helpers</string>
+    <string name="helpers_entry_subtitle">Organize helpers by how they help you</string>
+    <string name="helpers_entry_count">%1$d active</string>
+    <string name="helpers_entry_count_with_archived">%1$d active · %2$d archived</string>
+    <string name="helpers_new_button">New helper</string>
+    <string name="helpers_new_short">New</string>
+    <string name="helpers_search_placeholder">Search active and archived helpers</string>
+    <string name="helpers_search_a11y">Search helpers</string>
+    <string name="helpers_search_clear_a11y">Clear search</string>
+    <string name="helpers_back_a11y">Back</string>
+    <string name="helpers_refresh_a11y">Refresh helpers</string>
+    <string name="helpers_more_actions_a11y">Helper actions</string>
+    <string name="helpers_offline_banner">Offline · Showing synced helpers. Edits wait until you reconnect.</string>
+    <string name="helpers_empty_title">No helpers yet</string>
+    <string name="helpers_empty_body">Tell Linger in one sentence what you need help with, and pick how it should work for you.</string>
+    <string name="helpers_empty_search_title">No matching helpers</string>
+    <string name="helpers_empty_search_body">Try another word or check archived helpers below.</string>
+    <string name="helpers_error_load">Could not refresh helpers</string>
+    <string name="helpers_error_runtime_required">Connect a computer with a ready model and workspace access in Computers before creating a helper.</string>
+    <string name="helpers_error_initial_goal_partial">The helper was created, but adding the initial goal failed. Tap create again to finish without duplicating the helper.</string>
+    <string name="helpers_error_create_setup_partial">The helper was created, but finishing its initial setup failed. Tap create again to retry without duplicating.</string>
+    <string name="helpers_error_handoff_stale">The handoff preview changed or expired. Refresh the preview and re-select the items you want to hand off.</string>
+    <string name="helpers_error_handoff_partial">The goal was completed, but handing off the selected items failed. Tap confirm again to retry without duplicating.</string>
+    <string name="helpers_error_handoff_mismatch">The handoff item count did not match your selection. Refresh the preview and check the target helper.</string>
+    <string name="helpers_complete_refresh_preview">Refresh preview</string>
+    <string name="helpers_retry">Retry</string>
+
+    <!-- Purpose Groups (Novice Vocabulary Only) -->
+    <string name="helpers_kind_goal">Get something done</string>
+    <string name="helpers_kind_goal_short">One-time</string>
+    <string name="helpers_kind_goal_hint">Work toward clear outcomes and wrap up cleanly</string>
+    <string name="helpers_kind_ongoing">Ongoing help</string>
+    <string name="helpers_kind_ongoing_short">Ongoing</string>
+    <string name="helpers_kind_ongoing_hint">Follow up regularly with opt-in reminders</string>
+    <string name="helpers_kind_reference">Ask anytime</string>
+    <string name="helpers_kind_reference_short">Reference</string>
+    <string name="helpers_kind_reference_hint">Keep materials ready and cite sources on demand</string>
+    <string name="helpers_archived_section">Archived</string>
+    <string name="helpers_archived_entry_title">Archived helpers (%1$d)</string>
+    <string name="helpers_archived_entry_subtitle">Read-only records and searchable history</string>
+    <string name="helpers_archived_badge">Archived · Read-only</string>
+    <string name="helpers_archived_banner">This helper is archived. Past chats and notes stay searchable and read-only until you restore it.</string>
+    <string name="helpers_archived_empty_title">No archived helpers</string>
+    <string name="helpers_archived_empty_body">Archived helpers move here out of your active list while keeping their records searchable.</string>
+
+    <!-- Status Badges -->
+    <string name="helpers_status_running">%1$d running</string>
+    <string name="helpers_status_decisions">%1$d needs you</string>
+    <string name="helpers_status_goals">%1$d open goals</string>
+    <string name="helpers_status_reminder_on">Reminder on</string>
+    <string name="helpers_status_reminder_off">Reminder off</string>
+    <string name="helpers_status_sources">%1$d notes</string>
+    <string name="helpers_status_recovered_drafts">%1$d unsent draft</string>
+
+    <!-- One-Sentence Creator & Editor -->
+    <string name="helpers_editor_new_title">New helper</string>
+    <string name="helpers_editor_edit_title">Edit helper</string>
+    <string name="helpers_editor_reuse_title">Start new goal from lessons</string>
+    <string name="helpers_editor_one_sentence_label">What should this helper help with?</string>
+    <string name="helpers_editor_one_sentence_placeholder">e.g. Compare quotes and book my dentist visit</string>
+    <string name="helpers_editor_recommended_badge">Suggested</string>
+    <string name="helpers_editor_kind_label">How should it help? (You can change this anytime)</string>
+    <string name="helpers_editor_name_label">Helper name</string>
+    <string name="helpers_editor_name_placeholder">Give this helper a clear name</string>
+    <string name="helpers_editor_description_label">What it focuses on</string>
+    <string name="helpers_editor_description_placeholder">Short summary of what matters here</string>
+    <string name="helpers_editor_rule_label">Rule or preference (optional)</string>
+    <string name="helpers_editor_rule_placeholder">e.g. Keep summaries short and confirm before booking</string>
+    <string name="helpers_followup_goal">How will you know this is done?</string>
+    <string name="helpers_followup_goal_placeholder">e.g. Top 3 options compared with prices</string>
+    <string name="helpers_followup_ongoing">How often should it check in? (Optional, stays off until you confirm)</string>
+    <string name="helpers_followup_ongoing_placeholder">e.g. Every Monday at 9:00 AM</string>
+    <string name="helpers_followup_reference">What notes or sources should it rely on?</string>
+    <string name="helpers_followup_reference_placeholder">Paste key facts or rules to reference</string>
+    <string name="helpers_match_banner_title">Similar active helper found: %1$s</string>
+    <string name="helpers_match_banner_body">Reuse this active helper instead of creating a duplicate?</string>
+    <string name="helpers_match_reuse_action">Reuse %1$s</string>
+    <string name="helpers_editor_kind_change_warning">Switching away from Ongoing help will pause %1$d active reminder(s).</string>
+    <string name="helpers_editor_kind_change_confirm">Confirm pausing reminders</string>
+    <string name="helpers_editor_reuse_privacy_note">Carries only the confirmed lessons below. Past chats, permissions, and old reminder rules are not copied.</string>
+    <string name="helpers_editor_save">Save</string>
+    <string name="helpers_editor_create">Create helper</string>
+    <string name="helpers_editor_cancel">Cancel</string>
+
+    <!-- Helper Detail Workspace -->
+    <string name="helpers_detail_change_kind_a11y">Change helper purpose</string>
+    <string name="helpers_detail_open_chat">Open chat</string>
+    <string name="helpers_detail_edit">Edit</string>
+    <string name="helpers_detail_goals_section">Goals &amp; progress</string>
+    <string name="helpers_detail_add_goal">Add goal</string>
+    <string name="helpers_detail_no_goals">No active goals yet. Add one or send a message below.</string>
+    <string name="helpers_goal_status_running">In progress (%1$d/%2$d)</string>
+    <string name="helpers_goal_status_waiting">Needs your decision</string>
+    <string name="helpers_goal_status_completed">Completed</string>
+    <string name="helpers_goal_status_idle">Ready</string>
+    <string name="helpers_goal_complete_action">Complete goal</string>
+    <string name="helpers_detail_decisions_section">Waiting for your decision</string>
+    <string name="helpers_detail_open_decision">Review in chat</string>
+    <string name="helpers_detail_reminder_section">Reminders</string>
+    <string name="helpers_detail_reminder_off_body">Reminders stay off until you explicitly turn them on.</string>
+    <string name="helpers_detail_reminder_paused_archive">Paused when archived. Turn on manually only if you still want reminders.</string>
+    <string name="helpers_detail_reminder_enable_action">Set up reminder</string>
+    <string name="helpers_detail_reminder_pause_action">Pause reminder</string>
+    <string name="helpers_detail_sources_section">Materials &amp; citations</string>
+    <string name="helpers_detail_add_source">Add material</string>
+    <string name="helpers_detail_sources_empty">No saved materials yet. Add notes or save snippets from any chat.</string>
+    <string name="helpers_detail_source_citation">Source: %1$s</string>
+    <string name="helpers_detail_source_delete_a11y">Remove material</string>
+    <string name="helpers_detail_collab_section">Shared spaces</string>
+    <string name="helpers_detail_remove_collab">Remove</string>
+    <string name="helpers_detail_recent_chat">Recent conversation</string>
+    <string name="helpers_detail_composer_placeholder">Message %1$s...</string>
+    <string name="helpers_detail_composer_archived">Archived helpers are read-only</string>
+    <string name="helpers_detail_send_a11y">Send message</string>
+    <string name="helpers_detail_queued_offline_toast">Saved to offline queue; will send when reconnected</string>
+
+    <!-- Recovered Offline Drafts (Archive Conflict Quarantine) -->
+    <string name="helpers_recovered_draft_title">Unsent offline message kept safely</string>
+    <string name="helpers_recovered_draft_body">This helper was archived on another device while you were offline. The message was not sent and will not auto-send on restore.</string>
+    <string name="helpers_recovered_draft_copy">Copy text</string>
+    <string name="helpers_recovered_draft_dismiss">Dismiss</string>
+    <string name="helpers_recovered_draft_copied_toast">Draft copied</string>
+
+    <!-- Complete Goal & Opt-In Handoff Sheet -->
+    <string name="helpers_complete_title">Complete goal</string>
+    <string name="helpers_complete_stays_active">Completing this goal keeps %1$s active for future work.</string>
+    <string name="helpers_complete_summary_label">Outcome summary (optional)</string>
+    <string name="helpers_complete_summary_placeholder">What was finished or decided?</string>
+    <string name="helpers_complete_handoff_heading">Optional handoff (nothing checked by default)</string>
+    <string name="helpers_complete_handoff_hint">Select only the specific items you want to pass to another active helper you have access to.</string>
+    <string name="helpers_complete_target_label">Send selected items to</string>
+    <string name="helpers_complete_no_targets">No other active helpers available for handoff.</string>
+    <string name="helpers_complete_pick_target_prompt">Select an active recipient helper above before handing off %1$d item(s).</string>
+    <string name="helpers_complete_target_unavailable">The previously selected recipient is no longer available. Choose another active helper before handing off.</string>
+    <string name="helpers_complete_confirm_summary">Will hand off %1$d item(s) to %2$s.</string>
+    <string name="helpers_complete_select_target_action">Select recipient</string>
+    <string name="helpers_complete_confirm">Complete goal</string>
+    <string name="helpers_complete_confirm_with_handoff">Complete &amp; hand off (%1$d)</string>
+    <string name="helpers_complete_confirm_with_handoff_target">Hand off %1$d to %2$s</string>
+    <string name="helpers_complete_done_toast">Goal completed</string>
+    <string name="helpers_complete_handoff_done_toast">Goal completed and %1$d item(s) handed off</string>
+
+    <!-- Reminder Confirmation Sheet -->
+    <string name="helpers_reminder_sheet_title">Confirm reminder</string>
+    <string name="helpers_reminder_sheet_body">Reminders only run after you confirm the schedule. You can pause them anytime.</string>
+    <string name="helpers_reminder_cadence_daily">Daily</string>
+    <string name="helpers_reminder_cadence_weekly">Weekly</string>
+    <string name="helpers_reminder_hour_label">Hour (0-23)</string>
+    <string name="helpers_reminder_minute_label">Minute (0-59)</string>
+    <string name="helpers_reminder_instruction_label">What should it check?</string>
+    <string name="helpers_reminder_confirm_toggle">Yes, turn on this reminder</string>
+    <string name="helpers_reminder_save">Confirm &amp; enable</string>
+
+    <!-- Add Goal & Add Material Sheets -->
+    <string name="helpers_add_goal_title">Add goal</string>
+    <string name="helpers_add_goal_name_label">Goal</string>
+    <string name="helpers_add_goal_name_placeholder">What should this helper accomplish?</string>
+    <string name="helpers_add_goal_done_label">Done when (optional)</string>
+    <string name="helpers_add_goal_done_placeholder">Clear finish condition</string>
+    <string name="helpers_add_goal_confirm">Add goal</string>
+    <string name="helpers_add_source_title">Add material</string>
+    <string name="helpers_add_source_name_label">Title</string>
+    <string name="helpers_add_source_name_placeholder">e.g. Warranty card or checklist</string>
+    <string name="helpers_add_source_body_label">Content</string>
+    <string name="helpers_add_source_body_placeholder">Paste notes or key facts to cite</string>
+    <string name="helpers_add_source_citation_label">Source / citation (optional)</string>
+    <string name="helpers_add_source_citation_placeholder">Where did this come from?</string>
+    <string name="helpers_add_source_confirm">Save material</string>
+
+    <!-- Save Snippet From Chat -->
+    <string name="helpers_save_snippet_action">Save to helper</string>
+    <string name="helpers_save_snippet_title">Save snippet to helper</string>
+    <string name="helpers_save_snippet_preview_label">Selected snippet</string>
+    <string name="helpers_save_snippet_mode_existing">Add to existing active helper</string>
+    <string name="helpers_save_snippet_mode_new">Create a new helper from this snippet</string>
+    <string name="helpers_save_snippet_confirm">Save to helper</string>
+    <string name="helpers_save_snippet_done_toast">Saved snippet to helper</string>
+
+    <!-- Lifecycle Separation: Archive vs Restore vs Remove Collab vs Delete -->
+    <string name="helpers_action_archive">Archive helper</string>
+    <string name="helpers_action_restore">Restore helper</string>
+    <string name="helpers_action_reuse_lessons">Reuse lessons for new goal</string>
+    <string name="helpers_action_delete">Delete permanently</string>
+
+    <string name="helpers_archive_title">Archive %1$s?</string>
+    <string name="helpers_archive_impact_readonly">Removes this helper from your active list and new assignments. Past chats and materials stay searchable and read-only.</string>
+    <string name="helpers_archive_running_warning">%1$d task(s) are currently running. Running work will never be interrupted silently—choose what to do below.</string>
+    <string name="helpers_archive_incomplete_goals">Open goals: %1$d</string>
+    <string name="helpers_archive_pending_decisions">Pending decisions: %1$d</string>
+    <string name="helpers_archive_reminders_pause">Active reminders to pause: %1$d</string>
+    <string name="helpers_archive_shared_rooms">Shared spaces unaffected: %1$d</string>
+    <string name="helpers_archive_disposition_wait">Keep active until running work finishes</string>
+    <string name="helpers_archive_disposition_stop">Stop running work and archive</string>
+    <string name="helpers_archive_keep_active_action">Keep active</string>
+    <string name="helpers_archive_confirm">Archive helper</string>
+    <string name="helpers_archive_done_toast">Helper archived</string>
+    <string name="helpers_detail_no_goals_archived">No goals recorded before archiving.</string>
+    <string name="helpers_detail_sources_empty_archived">No reference materials saved.</string>
+
+    <string name="helpers_restore_title">Restore %1$s?</string>
+    <string name="helpers_restore_body">Moves this helper back to your active list. Missed reminders or runs while archived will never backfill, and paused reminders stay off until you turn them on.</string>
+    <string name="helpers_restore_confirm">Restore helper</string>
+    <string name="helpers_restore_done_toast">Helper restored</string>
+
+    <string name="helpers_remove_collab_title">Remove from shared space?</string>
+    <string name="helpers_remove_collab_body">Removes %1$s from %2$s only. This helper stays active in My Helpers and its own history is untouched.</string>
+    <string name="helpers_remove_collab_confirm">Remove from space</string>
+    <string name="helpers_remove_collab_done_toast">Removed from shared space</string>
+
+    <string name="helpers_delete_title">Delete %1$s permanently?</string>
+    <string name="helpers_delete_body">This permanently removes the helper instead of archiving it. Type the helper name below to confirm.</string>
+    <string name="helpers_delete_running_blocked">Stop or finish running work before deleting this helper.</string>
+    <string name="helpers_delete_confirm_placeholder">Type %1$s to confirm</string>
+    <string name="helpers_delete_confirm">Delete permanently</string>
+    <string name="helpers_delete_done_toast">Helper deleted</string>
+
+    <!-- Reuse Lessons Sheet -->
+    <string name="helpers_reuse_title">Reuse lessons for a new goal</string>
+    <string name="helpers_reuse_body">Choose the specific lessons to carry forward. Past chats, permissions, and old reminder rules are never copied.</string>
+    <string name="helpers_reuse_custom_label">Or write a confirmed lesson to carry</string>
+    <string name="helpers_reuse_custom_placeholder">e.g. Always double-check cancellation terms first</string>
+    <string name="helpers_reuse_new_goal_label">New goal name</string>
+    <string name="helpers_reuse_new_goal_placeholder">What new goal are you starting?</string>
+    <string name="helpers_reuse_confirm">Create new goal</string>
+</resources>

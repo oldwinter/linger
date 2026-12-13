@@ -1,0 +1,228 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 导航与入口 -->
+    <string name="helpers_title">我的助手</string>
+    <string name="helpers_entry_subtitle">按用途整理你的助手</string>
+    <string name="helpers_entry_count">%1$d 个活跃</string>
+    <string name="helpers_entry_count_with_archived">%1$d 个活跃 · %2$d 个已归档</string>
+    <string name="helpers_new_button">新建助手</string>
+    <string name="helpers_new_short">新建</string>
+    <string name="helpers_search_placeholder">搜索活跃和已归档助手</string>
+    <string name="helpers_search_a11y">搜索助手</string>
+    <string name="helpers_search_clear_a11y">清除搜索</string>
+    <string name="helpers_back_a11y">返回</string>
+    <string name="helpers_refresh_a11y">刷新助手</string>
+    <string name="helpers_more_actions_a11y">更多助手操作</string>
+    <string name="helpers_offline_banner">离线模式 · 显示已同步助手，修改会在重连后处理。</string>
+    <string name="helpers_empty_title">还没有助手</string>
+    <string name="helpers_empty_body">用一句话告诉 Linger 你想办什么，再选择它帮你的方式。</string>
+    <string name="helpers_empty_search_title">没有匹配的助手</string>
+    <string name="helpers_empty_search_body">换个关键词试试，或查看下方的已归档记录。</string>
+    <string name="helpers_error_load">暂时无法刷新助手</string>
+    <string name="helpers_error_runtime_required">创建助手前，请先在「电脑」中连接一台已配置模型与工作区权限的设备。</string>
+    <string name="helpers_error_initial_goal_partial">助手已创建，但添加初始目标失败。可直接重试以补建目标，不会重复创建助手。</string>
+    <string name="helpers_error_create_setup_partial">助手已创建，但完成初始配置失败。可直接重试，不会重复创建助手。</string>
+    <string name="helpers_error_handoff_stale">交接预览已过期或内容有变化，请刷新预览后重新勾选要交接的条目。</string>
+    <string name="helpers_error_handoff_partial">目标已完成，但所选条目交接失败。可直接重试以完成交接，不会重复创建。</string>
+    <string name="helpers_error_handoff_mismatch">实际交接条目数量与已勾选数量不一致，请刷新预览并核对目标助手。</string>
+    <string name="helpers_complete_refresh_preview">刷新预览</string>
+    <string name="helpers_retry">重试</string>
+
+    <!-- 用途分组（仅新手友好术语） -->
+    <string name="helpers_kind_goal">办一件事</string>
+    <string name="helpers_kind_goal_short">办一件事</string>
+    <string name="helpers_kind_goal_hint">围绕明确目标推进，办完后可清晰收尾</string>
+    <string name="helpers_kind_ongoing">长期帮忙</string>
+    <string name="helpers_kind_ongoing_short">长期帮忙</string>
+    <string name="helpers_kind_ongoing_hint">持续跟进，确认后才开启提醒</string>
+    <string name="helpers_kind_reference">随时问</string>
+    <string name="helpers_kind_reference_short">随时问</string>
+    <string name="helpers_kind_reference_hint">按需查阅资料并附出处，不自动打扰</string>
+    <string name="helpers_archived_section">已归档</string>
+    <string name="helpers_archived_entry_title">已归档（%1$d）</string>
+    <string name="helpers_archived_entry_subtitle">只读历史记录，随时可搜或恢复</string>
+    <string name="helpers_archived_badge">已归档 · 只读</string>
+    <string name="helpers_archived_banner">该助手已归档。历史对话和资料仍可搜索和只读查看，恢复后才能继续发消息。</string>
+    <string name="helpers_archived_empty_title">没有已归档助手</string>
+    <string name="helpers_archived_empty_body">归档后的助手会移出活跃列表，但历史记录仍会保留在这里供搜索查阅。</string>
+
+    <!-- 状态标签 -->
+    <string name="helpers_status_running">%1$d 项进行中</string>
+    <string name="helpers_status_decisions">%1$d 项待你决定</string>
+    <string name="helpers_status_goals">%1$d 个未完成目标</string>
+    <string name="helpers_status_reminder_on">提醒已开启</string>
+    <string name="helpers_status_reminder_off">提醒未开启</string>
+    <string name="helpers_status_sources">%1$d 份资料</string>
+    <string name="helpers_status_recovered_drafts">%1$d 条未发草稿</string>
+
+    <!-- 一句话新建与编辑 -->
+    <string name="helpers_editor_new_title">新建助手</string>
+    <string name="helpers_editor_edit_title">编辑助手</string>
+    <string name="helpers_editor_reuse_title">用经验新开目标</string>
+    <string name="helpers_editor_one_sentence_label">一句话说说想让它帮你做什么</string>
+    <string name="helpers_editor_one_sentence_placeholder">例如：帮我比较体检套餐并整理注意事项</string>
+    <string name="helpers_editor_recommended_badge">推荐</string>
+    <string name="helpers_editor_kind_label">用途（随时可改）</string>
+    <string name="helpers_editor_name_label">助手名称</string>
+    <string name="helpers_editor_name_placeholder">给助手起个好记的名字</string>
+    <string name="helpers_editor_description_label">它主要负责什么</string>
+    <string name="helpers_editor_description_placeholder">简短描述你想让它关注的内容</string>
+    <string name="helpers_editor_rule_label">长期规则或偏好（可选）</string>
+    <string name="helpers_editor_rule_placeholder">例如：回答尽量简短，涉及付款前先问我</string>
+    <string name="helpers_followup_goal">做到什么程度算办完？</string>
+    <string name="helpers_followup_goal_placeholder">例如：整理出 3 个可选方案并列出价格</string>
+    <string name="helpers_followup_ongoing">希望怎么跟进或提醒？（可选，需你确认后才会开启）</string>
+    <string name="helpers_followup_ongoing_placeholder">例如：每周一上午 9 点汇总一次</string>
+    <string name="helpers_followup_reference">有哪些资料或规则想先放进去？</string>
+    <string name="helpers_followup_reference_placeholder">粘贴重要说明或常用资料</string>
+    <string name="helpers_match_banner_title">已有相似活跃助手：%1$s</string>
+    <string name="helpers_match_banner_body">要直接复用这位助手，还是新建一个？</string>
+    <string name="helpers_match_reuse_action">复用 %1$s</string>
+    <string name="helpers_editor_kind_change_warning">改出「长期帮忙」后会暂停 %1$d 个已开启的提醒。</string>
+    <string name="helpers_editor_kind_change_confirm">确认暂停提醒并更改用途</string>
+    <string name="helpers_editor_reuse_privacy_note">仅携带下方你确认的经验，不会带入旧聊天、权限或旧提醒条件。</string>
+    <string name="helpers_editor_save">保存</string>
+    <string name="helpers_editor_create">创建助手</string>
+    <string name="helpers_editor_cancel">取消</string>
+
+    <!-- 助手详情 -->
+    <string name="helpers_detail_change_kind_a11y">更改助手用途</string>
+    <string name="helpers_detail_open_chat">进入完整对话</string>
+    <string name="helpers_detail_edit">编辑</string>
+    <string name="helpers_detail_goals_section">目标与进度</string>
+    <string name="helpers_detail_add_goal">新开目标</string>
+    <string name="helpers_detail_no_goals">还没有进行中的目标，可以新开目标或直接发消息。</string>
+    <string name="helpers_goal_status_running">进行中（%1$d/%2$d）</string>
+    <string name="helpers_goal_status_waiting">待你决定</string>
+    <string name="helpers_goal_status_completed">已完成</string>
+    <string name="helpers_goal_status_idle">准备就绪</string>
+    <string name="helpers_goal_complete_action">完成目标</string>
+    <string name="helpers_detail_decisions_section">待你决定</string>
+    <string name="helpers_detail_open_decision">去对话中处理</string>
+    <string name="helpers_detail_reminder_section">提醒设置</string>
+    <string name="helpers_detail_reminder_off_body">默认关闭，只有你明确确认后才会开启提醒。</string>
+    <string name="helpers_detail_reminder_paused_archive">归档时已暂停提醒。恢复后不会自动重启，如需提醒请手动开启。</string>
+    <string name="helpers_detail_reminder_enable_action">设置提醒</string>
+    <string name="helpers_detail_reminder_pause_action">暂停提醒</string>
+    <string name="helpers_detail_sources_section">资料与出处</string>
+    <string name="helpers_detail_add_source">添加资料</string>
+    <string name="helpers_detail_sources_empty">还没有保存的资料，可手动添加或从对话片段保存。</string>
+    <string name="helpers_detail_source_citation">出处：%1$s</string>
+    <string name="helpers_detail_source_delete_a11y">移除资料</string>
+    <string name="helpers_detail_collab_section">参与的协作对话</string>
+    <string name="helpers_detail_remove_collab">移出协作</string>
+    <string name="helpers_detail_recent_chat">最近对话</string>
+    <string name="helpers_detail_composer_placeholder">给 %1$s 发消息...</string>
+    <string name="helpers_detail_composer_archived">已归档助手仅供只读查看</string>
+    <string name="helpers_detail_send_a11y">发送消息</string>
+    <string name="helpers_detail_queued_offline_toast">已暂存到本地离线队列，重连后同步</string>
+
+    <!-- 离线归档冲突隔离草稿 -->
+    <string name="helpers_recovered_draft_title">离线期间未发送的消息已安全保留</string>
+    <string name="helpers_recovered_draft_body">你在离线期间，该助手已在其他设备被归档。这条消息未被发出，恢复助手后也不会自动重发。</string>
+    <string name="helpers_recovered_draft_copy">复制内容</string>
+    <string name="helpers_recovered_draft_dismiss">知道了</string>
+    <string name="helpers_recovered_draft_copied_toast">已复制草稿</string>
+
+    <!-- 完成目标与默认不勾选的交接预览 -->
+    <string name="helpers_complete_title">完成目标</string>
+    <string name="helpers_complete_stays_active">完成该目标后，%1$s 仍保持活跃，随时可以继续帮其他事。</string>
+    <string name="helpers_complete_summary_label">结果小结（可选）</string>
+    <string name="helpers_complete_summary_placeholder">记录最终结论或收获</string>
+    <string name="helpers_complete_handoff_heading">可选交接条目（默认全部不勾选）</string>
+    <string name="helpers_complete_handoff_hint">仅会交接你手动勾选的条目，且只能交给你有权限的活跃助手。</string>
+    <string name="helpers_complete_target_label">交接给哪位助手</string>
+    <string name="helpers_complete_no_targets">暂无其他可交接的活跃助手。</string>
+    <string name="helpers_complete_pick_target_prompt">请先在上方明确选择一位活跃接收助手，再交接已选的 %1$d 项内容。</string>
+    <string name="helpers_complete_target_unavailable">之前选择的接收助手已不可用，请重新选择一位活跃助手后再交接。</string>
+    <string name="helpers_complete_confirm_summary">将把已选的 %1$d 项内容交接给「%2$s」。</string>
+    <string name="helpers_complete_select_target_action">请先选接收助手</string>
+    <string name="helpers_complete_confirm">仅完成目标</string>
+    <string name="helpers_complete_confirm_with_handoff">完成并交接（%1$d 项）</string>
+    <string name="helpers_complete_confirm_with_handoff_target">交接 %1$d 项给 %2$s</string>
+    <string name="helpers_complete_done_toast">目标已完成</string>
+    <string name="helpers_complete_handoff_done_toast">目标已完成，并交接了 %1$d 项内容</string>
+
+    <!-- 提醒确认弹窗 -->
+    <string name="helpers_reminder_sheet_title">确认开启提醒</string>
+    <string name="helpers_reminder_sheet_body">只有你明确确认后才会按计划提醒，随时可以暂停。</string>
+    <string name="helpers_reminder_cadence_daily">每天</string>
+    <string name="helpers_reminder_cadence_weekly">每周</string>
+    <string name="helpers_reminder_hour_label">小时（0-23）</string>
+    <string name="helpers_reminder_minute_label">分钟（0-59）</string>
+    <string name="helpers_reminder_instruction_label">提醒时要检查什么？</string>
+    <string name="helpers_reminder_confirm_toggle">我确认开启这条提醒</string>
+    <string name="helpers_reminder_save">确认开启</string>
+
+    <!-- 新开目标与添加资料弹窗 -->
+    <string name="helpers_add_goal_title">新开目标</string>
+    <string name="helpers_add_goal_name_label">目标内容</string>
+    <string name="helpers_add_goal_name_placeholder">这次想让它办成什么？</string>
+    <string name="helpers_add_goal_done_label">完成标准（可选）</string>
+    <string name="helpers_add_goal_done_placeholder">做到什么程度算完成</string>
+    <string name="helpers_add_goal_confirm">添加目标</string>
+    <string name="helpers_add_source_title">添加资料</string>
+    <string name="helpers_add_source_name_label">标题</string>
+    <string name="helpers_add_source_name_placeholder">例如：保修说明或核对清单</string>
+    <string name="helpers_add_source_body_label">内容</string>
+    <string name="helpers_add_source_body_placeholder">粘贴希望它参考和引用的内容</string>
+    <string name="helpers_add_source_citation_label">出处说明（可选）</string>
+    <string name="helpers_add_source_citation_placeholder">这条资料来自哪里？</string>
+    <string name="helpers_add_source_confirm">保存资料</string>
+
+    <!-- 从对话保存片段 -->
+    <string name="helpers_save_snippet_action">保存到助手</string>
+    <string name="helpers_save_snippet_title">将对话片段保存到助手</string>
+    <string name="helpers_save_snippet_preview_label">已选片段</string>
+    <string name="helpers_save_snippet_mode_existing">保存到已有活跃助手</string>
+    <string name="helpers_save_snippet_mode_new">用这段内容新建助手</string>
+    <string name="helpers_save_snippet_confirm">确认保存</string>
+    <string name="helpers_save_snippet_done_toast">已保存到助手</string>
+
+    <!-- 生命周期分离：归档 / 恢复 / 移出协作 / 永久删除 -->
+    <string name="helpers_action_archive">归档助手</string>
+    <string name="helpers_action_restore">恢复助手</string>
+    <string name="helpers_action_reuse_lessons">用经验新开目标</string>
+    <string name="helpers_action_delete">永久删除</string>
+
+    <string name="helpers_archive_title">归档「%1$s」？</string>
+    <string name="helpers_archive_impact_readonly">归档后会从活跃列表和新分派中移除，原有对话与资料保留为可搜只读。</string>
+    <string name="helpers_archive_running_warning">当前有 %1$d 项任务正在进行中，不会默默中断，请明确选择处置方式。</string>
+    <string name="helpers_archive_incomplete_goals">未完成目标：%1$d 项</string>
+    <string name="helpers_archive_pending_decisions">待你决定：%1$d 项</string>
+    <string name="helpers_archive_reminders_pause">将暂停已开启提醒：%1$d 条</string>
+    <string name="helpers_archive_shared_rooms">不受影响的协作对话：%1$d 个</string>
+    <string name="helpers_archive_disposition_wait">先保持活跃，等当前工作做完</string>
+    <string name="helpers_archive_disposition_stop">停止进行中的工作并归档</string>
+    <string name="helpers_archive_keep_active_action">保持活跃</string>
+    <string name="helpers_archive_confirm">确认归档</string>
+    <string name="helpers_archive_done_toast">助手已归档</string>
+    <string name="helpers_detail_no_goals_archived">归档前暂无记录的目标。</string>
+    <string name="helpers_detail_sources_empty_archived">暂无保存的资料。</string>
+
+    <string name="helpers_restore_title">恢复「%1$s」？</string>
+    <string name="helpers_restore_body">恢复后会回到活跃列表。归档期间错过的计划不会补跑，暂停的提醒也不会自动重新开启。</string>
+    <string name="helpers_restore_confirm">确认恢复</string>
+    <string name="helpers_restore_done_toast">助手已恢复</string>
+
+    <string name="helpers_remove_collab_title">移出协作对话？</string>
+    <string name="helpers_remove_collab_body">仅将「%1$s」移出「%2$s」，该助手仍保留在我的助手中，原记录不受影响。</string>
+    <string name="helpers_remove_collab_confirm">确认移出</string>
+    <string name="helpers_remove_collab_done_toast">已移出该协作对话</string>
+
+    <string name="helpers_delete_title">永久删除「%1$s」？</string>
+    <string name="helpers_delete_body">删除无法恢复（如果只是暂时不用，建议选择归档）。请输入完整助手名称以确认。</string>
+    <string name="helpers_delete_running_blocked">请先等待或停止正在进行中的工作，再删除该助手。</string>
+    <string name="helpers_delete_confirm_placeholder">输入「%1$s」以确认删除</string>
+    <string name="helpers_delete_confirm">永久删除</string>
+    <string name="helpers_delete_done_toast">助手已删除</string>
+
+    <!-- 用经验新开目标弹窗 -->
+    <string name="helpers_reuse_title">用经验新开目标</string>
+    <string name="helpers_reuse_body">勾选你想带入的明确经验。旧聊天记录、权限和旧提醒条件都不会被带入。</string>
+    <string name="helpers_reuse_custom_label">或手写一条要带入的经验</string>
+    <string name="helpers_reuse_custom_placeholder">例如：下决定前先核对退改规则</string>
+    <string name="helpers_reuse_new_goal_label">新目标名称</string>
+    <string name="helpers_reuse_new_goal_placeholder">这次想办成什么新目标？</string>
+    <string name="helpers_reuse_confirm">用确认的经验创建</string>
+</resources>

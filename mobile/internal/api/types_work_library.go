@@ -8,8 +8,10 @@ import (
 // --- Agents, Skills, Templates, Local Computers, Local Models & BYOK ---
 
 type AgentRuntimePlacement struct {
-	ComputerID  *string `json:"computer_id,omitempty"`
-	RuntimeType string  `json:"runtime_type,omitempty"`
+	Type             string  `json:"type,omitempty"`
+	ComputerID       *string `json:"computer_id,omitempty"`
+	RuntimeType      string  `json:"runtime_type,omitempty"`
+	WorkspaceGrantID *string `json:"workspace_grant_id,omitempty"`
 }
 
 type AgentRuntimeConfig struct {
@@ -28,6 +30,11 @@ type TenantAgent struct {
 	Actor                 Actor                    `json:"actor"`
 	AgentManagementID     string                   `json:"agent_management_id"`
 	AgentType             string                   `json:"agent_type"`
+	Status                string                   `json:"status,omitempty"`
+	ArchivedAt            *time.Time               `json:"archived_at,omitempty"`
+	HelperPurpose         *string                  `json:"helper_purpose,omitempty"`
+	HelperRule            *string                  `json:"helper_rule,omitempty"`
+	DirectRoomID          *string                  `json:"direct_room_id,omitempty"`
 	AvatarImageURL        *string                  `json:"avatar_image_url,omitempty"`
 	AvatarKey             *string                  `json:"avatar_key,omitempty"`
 	ConfigurationRevision int64                    `json:"configuration_revision"`
@@ -111,8 +118,10 @@ type LocalComputerRuntime struct {
 }
 
 type LocalComputerWorkspaceGrant struct {
-	Path string `json:"path"`
-	Mode string `json:"mode,omitempty"`
+	GrantID string `json:"grant_id,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Mode    string `json:"mode,omitempty"`
 }
 
 type LocalComputer struct {
@@ -373,6 +382,13 @@ type WorkItemAssignment struct {
 	Actor      ActorRef  `json:"actor"`
 	AssignedBy *ActorRef `json:"assigned_by,omitempty"`
 	AssignedAt time.Time `json:"assigned_at"`
+}
+
+type WorkItemDeliverable struct {
+	Kind    string  `json:"kind"`
+	Label   string  `json:"label"`
+	Ref     *string `json:"ref,omitempty"`
+	Summary *string `json:"summary,omitempty"`
 }
 
 type WorkItemTaskExecutionSummary struct {

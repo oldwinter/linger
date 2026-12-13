@@ -243,6 +243,7 @@ fun RoomChatScreen(
     showBackButton: Boolean = true,
     replayCore: CoreScopeDto? = null,
     scopedDraft: MutableState<String>? = null,
+    helpersController: dev.oldwinter.lingerx.core.HelpersController? = null,
 ) {
     val modes = LocalModes.current
     val simple = modes?.session?.simple == true
@@ -271,6 +272,7 @@ fun RoomChatScreen(
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var actionTargetMessage by remember(detail.roomId) { mutableStateOf<MessageDto?>(null) }
     var forwardTargetMessage by remember(detail.roomId) { mutableStateOf<MessageDto?>(null) }
+    var saveToHelperMessage by remember(detail.roomId) { mutableStateOf<MessageDto?>(null) }
     var htmlPreviewTarget by remember { mutableStateOf<HtmlPreviewTarget?>(null) }
     var showJurySheet by remember { mutableStateOf(false) }
     var showContextSheet by remember(detail.roomId) { mutableStateOf(false) }
@@ -1151,6 +1153,13 @@ fun RoomChatScreen(
             } else {
                 null
             },
+            onSaveToHelper = helpersController?.let {
+                {
+                    actionTargetMessage = null
+                    it.loadHelpers(refresh = false)
+                    saveToHelperMessage = target
+                }
+            },
             onForward = {
                 actionTargetMessage = null
                 forwardTargetMessage = target
@@ -1174,6 +1183,45 @@ fun RoomChatScreen(
                 copyMessageText(target)
             },
         )
+    }
+
+    saveToHelperMessage?.let { target ->
+        val hc = helpersController
+        if (hc != null) {
+            val helpersUi by hc.state.collectAsState()
+            val activeHelpers = remember(helpersUi.scope.helpers) {
+                helpersUi.scope.helpers.filter { !it.isArchived }
+            }
+            val snippet = target.rawMessage.ifBlank {
+                target.segments.orEmpty().joinToString("") { it.content }
+            }
+            SaveSnippetToHelperSheet(
+                snippetText = snippet,
+                activeHelpers = activeHelpers,
+                busy = helpersUi.busyAction == "save_snippet",
+                onSaveToExisting = { helperId, title, content ->
+                    hc.saveConversationSnippet(
+                        action = "reuse_helper",
+                        sourceRoomId = detail.roomId,
+                        sourceMessageId = target.id,
+                        confirmedSummary = content,
+                        targetHelperId = helperId,
+                        noteTitle = title,
+                    ) { saveToHelperMessage = null }
+                },
+                onCreateNewFromSnippet = { name, kind, content ->
+                    hc.saveConversationSnippet(
+                        action = "create_helper",
+                        sourceRoomId = detail.roomId,
+                        sourceMessageId = target.id,
+                        confirmedSummary = content,
+                        newHelperName = name,
+                        newHelperKind = kind,
+                    ) { saveToHelperMessage = null }
+                },
+                onDismiss = { saveToHelperMessage = null },
+            )
+        }
     }
 
     forwardTargetMessage?.let { target ->

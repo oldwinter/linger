@@ -51,6 +51,7 @@ type CacheStats struct {
 	Embeddings    int64
 	MemoryEntries int64
 	WikiNodes     int64
+	Helpers       int64
 }
 
 // Store wraps one per-host cache database.
@@ -196,13 +197,25 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("cache: migrate: %w", err)
 	}
 
-	// Migration v2: ensure pocket_notes uses composite PRIMARY KEY (tenant_id, note_date)
-	// so multi-tenant accounts sharing one cache never collide on the same calendar day.
-	var maxVer int64
-	if rows, qErr := s.db.Query(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`); qErr == nil && len(rows.Values) > 0 {
-		maxVer, _ = rows.Values[0][0].(int64)
+	// Check which migrations have been applied by version so partial or rolled-back
+	// test migrations (e.g. re-running v4 after v5 exists) execute cleanly.
+	applied := map[int64]bool{}
+	if rows, qErr := s.db.Query(ctx, `SELECT version FROM schema_migrations`); qErr == nil {
+		for _, row := range rows.Values {
+			if len(row) > 0 {
+				if v, ok := row[0].(int64); ok && v > 0 {
+					applied[v] = true
+				}
+			}
+		}
+	} else if rows, qErr := s.db.Query(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`); qErr == nil && len(rows.Values) > 0 {
+		if maxVer, ok := rows.Values[0][0].(int64); ok {
+			for v := int64(1); v <= maxVer; v++ {
+				applied[v] = true
+			}
+		}
 	}
-	if maxVer < 2 {
+	if !applied[2] {
 		v2 := []Statement{
 			{SQL: `CREATE TABLE IF NOT EXISTS pocket_notes_v2 (
 				tenant_id TEXT NOT NULL,
@@ -225,7 +238,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	// Migration v3: compact on-device quantized embedding vector store plus
 	// offline Personal Memory and Personal Wiki tables for hybrid RRF search
 	// and offline Mini Emergency Another Me grounding.
-	if maxVer < 3 {
+	if !applied[3] {
 		v3 := []Statement{
 			{SQL: `CREATE TABLE IF NOT EXISTS entity_embeddings (
 				entity_type TEXT NOT NULL,
@@ -271,7 +284,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	// A v3 upsert could replace the payload and indexes but leave room_id
 	// unchanged. Require agreement with the cached directory before inferring
 	// a source. Newer pages carry explicit sources, including shared Rooms.
-	if maxVer < 4 {
+	if !applied[4] {
 		v4 := []Statement{
 			{SQL: `CREATE TABLE IF NOT EXISTS routine_pages (
 				tenant_id TEXT NOT NULL,
@@ -303,6 +316,38 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if err := s.db.Transaction(ctx, v4); err != nil {
 			return fmt.Errorf("cache: migrate v4: %w", err)
+		}
+	}
+	// Migration v5: per-host offline read cache for My Helpers (strictly a
+	// server-synced mirror, never a second source of truth) plus quarantined
+	// offline drafts whose targets were archived remotely.
+	if !applied[5] {
+		v5 := []Statement{
+			{SQL: `CREATE TABLE IF NOT EXISTS helpers_cache (
+				tenant_id TEXT NOT NULL,
+				helper_id TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				name TEXT NOT NULL,
+				archived INTEGER NOT NULL DEFAULT 0,
+				payload_json TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (tenant_id, helper_id)
+			)`},
+			{SQL: `CREATE TABLE IF NOT EXISTS helper_recovered_drafts (
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				helper_id TEXT NOT NULL,
+				room_id TEXT NOT NULL,
+				idempotency_key TEXT NOT NULL UNIQUE,
+				text TEXT NOT NULL,
+				reason_code TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			)`},
+			{SQL: `CREATE INDEX IF NOT EXISTS idx_helper_recovered_drafts_tenant ON helper_recovered_drafts(tenant_id, created_at DESC)`},
+			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
+		}
+		if err := s.db.Transaction(ctx, v5); err != nil {
+			return fmt.Errorf("cache: migrate v5: %w", err)
 		}
 	}
 	return nil
@@ -824,6 +869,24 @@ func (s *Store) DrainOutboxForTarget(ctx context.Context, kind, target string, s
 	return s.drainItems(ctx, items, sendFn, true)
 }
 
+// DrainOutboxFiltered replays only outbox items of kind for which matchFn returns true,
+// leaving non-matching items (for example other tenants) completely untouched.
+func (s *Store) DrainOutboxFiltered(
+	ctx context.Context,
+	kind string,
+	matchFn func(OutboxItem) bool,
+	sendFn func(context.Context, OutboxItem) error,
+) (int, error) {
+	items, err := s.ListOutboxByKind(ctx, kind)
+	if err != nil {
+		return 0, err
+	}
+	if matchFn != nil {
+		items = slices.DeleteFunc(items, func(item OutboxItem) bool { return !matchFn(item) })
+	}
+	return s.drainItems(ctx, items, sendFn, false)
+}
+
 // MaxOutboxAttempts caps retry attempts for a single outbox entry before it is
 // quarantined/removed so a poison-pill mutation cannot head-of-line block newer writes forever.
 const MaxOutboxAttempts = 5
@@ -918,6 +981,9 @@ func (s *Store) Stats(ctx context.Context) (CacheStats, error) {
 	if st.WikiNodes, err = count("wiki_nodes"); err != nil {
 		return st, err
 	}
+	if st.Helpers, err = count("helpers_cache"); err != nil {
+		return st, err
+	}
 	return st, nil
 }
 
@@ -942,6 +1008,7 @@ func (s *Store) Clear(ctx context.Context) error {
 		{SQL: `DELETE FROM entity_embeddings`},
 		{SQL: `DELETE FROM memory_entries`},
 		{SQL: `DELETE FROM wiki_nodes`},
+		{SQL: `DELETE FROM helpers_cache`},
 	}
 	err := s.db.Transaction(ctx, stmts)
 	return err

@@ -47,15 +47,17 @@ type Runtime struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu         sync.RWMutex
-	closed     bool
-	inflight   sync.WaitGroup
-	systemDark bool
-	osLocale   string
-	httpClient *http.Client
-	demo       *demoState
-	work       *workActionState
-	stopOnce   sync.Once
+	mu              sync.RWMutex
+	closed          bool
+	inflight        sync.WaitGroup
+	systemDark      bool
+	osLocale        string
+	httpClient      *http.Client
+	demo            *demoState
+	work            *workActionState
+	createAttempts  map[string]*pendingHelperCreateAttempt
+	handoffAttempts map[string]*pendingGoalHandoffAttempt
+	stopOnce        sync.Once
 }
 
 // Start boots the Linger shared Go core from JSON StartConfig and attaches host.
@@ -173,7 +175,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 		PushProvider:            rt.pushProv,
 		AndroidProgressNotifier: progressNotifier,
 		OnNotify: func() {
-			rt.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
+			rt.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "helpers", "settings")
 		},
 		OnNavigate: func(tab int, path string) {
 			rt.emitEvent(EventEnvelope{
@@ -327,7 +329,7 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 		if code == "" {
 			code = classifyErrorCode(err)
 		}
-		return r.encodeActionErr(req.ID, code, err.Error()), err
+		return r.encodeActionErr(req.ID, code, err.Error(), data), err
 	}
 	rev := r.coalescer.Rev()
 	out, mErr := json.Marshal(ActionResponse{
@@ -665,7 +667,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			return nil, "", err
 		}
 		r.disableDemoIfActive()
-		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"connected": true}, "", nil
 
 	case "host.reconnect":
@@ -683,7 +685,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.mu.Lock()
 		r.httpClient = nil
 		r.mu.Unlock()
-		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"disconnected": true}, "", nil
 
 	case "host.refresh":
@@ -693,7 +695,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := r.store.RefreshActiveHost(ctx); err != nil {
 			return nil, "", err
 		}
-		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"refreshed": true}, "", nil
 
 	case "host.probe":
@@ -786,7 +788,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.media != nil {
 			_ = r.media.clear()
 		}
-		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "settings")
+		r.coalescer.MarkDirty("core", "hosts", "rooms", "live", "work", "library", "helpers", "settings")
 		return map[string]any{"unpaired": true}, "", nil
 
 	case "companion.devices":
@@ -1496,6 +1498,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if data, code, handled, err := r.dispatchSettingsDepthAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
+		if data, code, handled, err := r.dispatchHelpersAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }
@@ -1584,7 +1589,7 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 		case sc == "work":
 			data["work"] = WorkScopeDTO{
 				WorkItems:   nonNilSlice(snap.WorkItems),
-				Routines:    nonNilSlice(snap.Routines),
+				Routines:    nonNilSlice(filterGlobalRoutinesForActiveHelpers(snap, snap.Routines)),
 				PocketNotes: nonNilSlice(snap.PocketNotes),
 			}
 
@@ -1603,6 +1608,9 @@ func (r *Runtime) Snapshot(scopeJSON []byte) ([]byte, error) {
 				SkillManifests:    nonNilSlice(snap.SkillManifests),
 				ActorAvatars:      BuildActorAvatarMap(agents, actors, nil, nil),
 			}
+
+		case sc == "helpers":
+			data["helpers"] = r.buildHelpersScope(snap)
 
 		case sc == "settings":
 			hosts := snap.Hosts
@@ -1834,19 +1842,16 @@ func (r *Runtime) demoSendMessage(roomID, text string) (api.Message, bool, error
 	return msg, true, err
 }
 
-func (r *Runtime) encodeActionErr(id, code, message string) []byte {
+func (r *Runtime) encodeActionErr(id, code, message string, data ...any) []byte {
 	var rev uint64
 	if r != nil && r.coalescer != nil {
 		rev = r.coalescer.Rev()
 	}
-	raw, _ := json.Marshal(ActionResponse{
-		V:       SchemaVersion,
-		ID:      id,
-		OK:      false,
-		Rev:     rev,
-		Code:    code,
-		Message: message,
-	})
+	var payload any
+	if len(data) > 0 {
+		payload = data[0]
+	}
+	raw, _ := json.Marshal(ActionResponse{V: SchemaVersion, ID: id, OK: false, Rev: rev, Code: code, Message: message, Data: payload})
 	return raw
 }
 

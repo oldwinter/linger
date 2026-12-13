@@ -123,6 +123,7 @@ fun MoreScreen(
     onOpenBriefing: () -> Unit = {},
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
+    onOpenHelpers: (() -> Unit)? = null,
     onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -203,6 +204,14 @@ fun MoreScreen(
             SettingsCard(verticalPadding = 2.dp, horizontalPadding = 0.dp) {
                 ModeMenuRow()
                 ExploreEntry()
+                if (onOpenHelpers != null) {
+                    TownHairline()
+                    TownSheetActionRow(
+                        iconRes = R.drawable.ic_town_sparkles,
+                        label = stringResource(R.string.helpers_title),
+                        onClick = onOpenHelpers,
+                    )
+                }
                 if (modes.session.simple) {
                     TownHairline()
                     TownSheetActionRow(

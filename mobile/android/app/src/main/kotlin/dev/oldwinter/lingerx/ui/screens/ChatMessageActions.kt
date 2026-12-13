@@ -192,6 +192,7 @@ fun MessageActionsSheet(
     onReact: (reactionId: String) -> Unit,
     onTogglePin: () -> Unit,
     onTearOff: (() -> Unit)? = null,
+    onSaveToHelper: (() -> Unit)? = null,
     onForward: () -> Unit,
     onReplyInThread: () -> Unit,
     onCopyText: () -> Unit,
@@ -284,6 +285,13 @@ fun MessageActionsSheet(
             onClick = onForward,
         )
 
+        if (hasCopyableText && onSaveToHelper != null) {
+            TownSheetActionRow(
+                iconRes = R.drawable.ic_town_sparkles,
+                label = stringResource(R.string.helpers_save_snippet_action),
+                onClick = onSaveToHelper,
+            )
+        }
         if (hasCopyableText && onTearOff != null) {
             TownSheetActionRow(
                 iconRes = R.drawable.ic_town_pin,

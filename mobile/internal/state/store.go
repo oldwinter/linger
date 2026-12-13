@@ -18,6 +18,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
+	"github.com/oldwinter/linger/mobile/internal/helpers"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
@@ -125,6 +126,8 @@ type Snapshot struct {
 	PinnedWidgetsLoading       bool
 	PinnedWidgetsErr           string
 	PinnedWidgetsSyncedAt      time.Time
+	Helpers                    []helpers.Helper
+	HelperRecoveredDrafts      []helpers.RecoveredDraft
 }
 
 // Options configures AppStore construction.
@@ -240,6 +243,7 @@ type AppStore struct {
 	offlineViewingCache bool
 	actors              []api.Actor
 	agents              []api.TenantAgent
+	allHelperAgents     []api.TenantAgent
 	agentAvailability   map[string]api.TenantAgentAvailabilitySnapshot
 	skillManifests      []api.SkillManifest
 	modelSource         *api.ModelSourceView
@@ -294,6 +298,11 @@ type AppStore struct {
 	pinnedWidgetsErr          string
 	pinnedWidgetsSyncedAt     time.Time
 	pinnedWidgetsMutGen       uint64
+
+	helpers               []helpers.Helper
+	helperRecoveredDrafts []helpers.RecoveredDraft
+	helperRestoreInFlight map[string]bool
+	helperBackend         HelperBackend
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -353,6 +362,7 @@ func NewAppStore(opts Options) *AppStore {
 		runPresEvents:         map[string][]api.RuntimePresentationEvent{},
 		workingRoomIDs:        map[string]bool{},
 		hostProbes:            map[string]HostProbeResult{},
+		helperRestoreInFlight: map[string]bool{},
 		edgeModel:             edgemodel.New(prefs.EdgeAI),
 		pushMgr: pushbridge.NewManager(pushbridge.Options{
 			ConfigStore:             cfgStore,
@@ -639,6 +649,8 @@ func (s *AppStore) Snapshot() Snapshot {
 		PinnedWidgetsLoading:       s.pinnedWidgetsLoading,
 		PinnedWidgetsErr:           s.pinnedWidgetsErr,
 		PinnedWidgetsSyncedAt:      s.pinnedWidgetsSyncedAt,
+		Helpers:                    cloneHelpers(s.helpers),
+		HelperRecoveredDrafts:      append([]helpers.RecoveredDraft(nil), s.helperRecoveredDrafts...),
 	}
 }
 
@@ -1042,6 +1054,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetStudioStateLocked()
 	s.resetPinnedWidgetsLocked()
+	s.resetHelpersStateLocked()
 	s.identity = nil
 	s.identityHostID = profile.ID
 	prevConnectCancel := s.connectCancel
@@ -1350,6 +1363,7 @@ func (s *AppStore) Disconnect() {
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetStudioStateLocked()
 	s.resetPinnedWidgetsLocked()
+	s.resetHelpersStateLocked()
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
@@ -1486,6 +1500,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	var modelSource *api.ModelSourceView
 	var actors []api.Actor
 	var agents []api.TenantAgent
+	var allAgents []api.TenantAgent
 	var avail []api.TenantAgentAvailabilitySnapshot
 	var skills []api.SkillManifest
 	var needsYouAvailable bool
@@ -1500,8 +1515,11 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	var studioSyncedAt time.Time
 	var pinnedList *api.PinnedWidgetListResponse
 	var pinnedSyncedAt time.Time
+	var backendHelpers []helpers.Helper
+	var backendHelpersLoaded bool
 	s.mu.RLock()
 	pinnedStartGen := s.pinnedWidgetsMutGen
+	helperBackend := s.helperBackend
 	s.mu.RUnlock()
 
 	if tenantID != "" {
@@ -1560,8 +1578,18 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 			}
 		})
 		runBounded(func() {
-			if ag, aErr := client.ListTenantAgents(ctx, tenantID); aErr == nil {
+			if ag, aErr := client.ListTenantAgentsFiltered(ctx, tenantID, "all", "", ""); aErr == nil {
+				allAgents = ag.Items
+				activeOnly := make([]api.TenantAgent, 0, len(ag.Items))
+				for _, item := range ag.Items {
+					if !strings.EqualFold(strings.TrimSpace(item.Status), "archived") && item.ArchivedAt == nil {
+						activeOnly = append(activeOnly, item)
+					}
+				}
+				agents = activeOnly
+			} else if ag, fallbackErr := client.ListTenantAgents(ctx, tenantID); fallbackErr == nil {
 				agents = ag.Items
+				allAgents = ag.Items
 			}
 		})
 		runBounded(func() {
@@ -1615,6 +1643,14 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 				docs = dp.Items
 			}
 		})
+		if helperBackend != nil {
+			runBounded(func() {
+				if hs, supported, hErr := helperBackend.ListHelpers(ctx, client, tenantID); hErr == nil && supported {
+					backendHelpers = hs
+					backendHelpersLoaded = true
+				}
+			})
+		}
 		wg.Wait()
 	} else {
 		if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
@@ -1671,6 +1707,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
 	s.actors = actors
 	s.agents = agents
+	s.allHelperAgents = allAgents
 	s.agentAvailability = make(map[string]api.TenantAgentAvailabilitySnapshot, len(avail))
 	for _, av := range avail {
 		s.agentAvailability[av.ActorID] = av
@@ -1719,6 +1756,14 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		}
 	}
 	s.rebuildPendingDecisionsLocked()
+	var freshHelpers []helpers.Helper
+	if backendHelpersLoaded {
+		s.helpers = cloneHelpers(backendHelpers)
+		s.attachRecoveredDraftsLocked()
+		freshHelpers = cloneHelpers(s.helpers)
+	} else {
+		freshHelpers = s.rebuildHelpersFromStateLocked()
+	}
 	if !s.rttPinned {
 		s.rttMs = int(client.LastRTT().Milliseconds())
 	}
@@ -1744,6 +1789,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		_ = cs.UpsertWorkItems(ctx, workItems)
 		if tenantID != "" {
 			_ = cs.UpsertPocketNotes(ctx, tenantID, notes)
+			_ = cs.ReplaceHelpers(ctx, tenantID, freshHelpers)
 		}
 		_ = cs.UpsertDocuments(ctx, docs)
 		if localModels != nil {
@@ -2086,8 +2132,12 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		_ = cs.SyncRoutines(ctx, tenantID, pages, rts)
 	}
 	var notes []api.PocketNote
+	var cachedHelpers []helpers.Helper
+	var recoveredDrafts []helpers.RecoveredDraft
 	if tenantID != "" {
 		notes, _ = cs.ListPocketNotes(ctx, tenantID)
+		cachedHelpers, _ = cs.ListHelpers(ctx, tenantID)
+		recoveredDrafts, _ = cs.ListRecoveredDrafts(ctx, tenantID)
 	}
 	stats, _ := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
@@ -2111,6 +2161,11 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	if len(notes) > 0 && len(s.pocketNotes) == 0 {
 		s.pocketNotes = notes
+	}
+	s.helperRecoveredDrafts = recoveredDrafts
+	if len(cachedHelpers) > 0 && len(s.helpers) == 0 {
+		s.helpers = cachedHelpers
+		s.attachRecoveredDraftsLocked()
 	}
 	s.cacheStats = stats
 	s.pendingHandoffs = len(handoffs)

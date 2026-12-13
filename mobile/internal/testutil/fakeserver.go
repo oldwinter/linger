@@ -374,6 +374,12 @@ func NewFakeServer(useTLS bool) (*FakeServer, error) {
 					Status: "ready",
 					Models: []api.AgentModel{{ID: "qwen3-4b:Q4_K_M", Label: "Qwen3 4B"}},
 				}},
+				WorkspaceGrants: []api.LocalComputerWorkspaceGrant{{
+					GrantID: "grant_mac_1",
+					Label:   "Workspace",
+					Path:    "/Users/demo/workspace",
+					Mode:    "workspace-write",
+				}},
 			},
 		},
 		LocalModels: api.LocalModelsView{
