@@ -2772,14 +2772,46 @@
         return Math.min(396, height);
       };
 
+      const RADIO_RECALL_REASON_KEYS = {
+        agent_completed: "radioRecallReasonAgentCompleted",
+        needs_you: "radioRecallReasonNeedsYou",
+        break_timer_complete: "radioRecallReasonBreakTimerComplete",
+      };
+
+      const RADIO_WEATHER_WORD_KEYS = {
+        clear: "radioWeatherClear",
+        cloudy: "radioWeatherCloudy",
+        fog: "radioWeatherFog",
+        drizzle: "radioWeatherDrizzle",
+        rain: "radioWeatherRain",
+        snow: "radioWeatherSnow",
+        storm: "radioWeatherStorm",
+      };
+
+      const formatRadioRecallReason = (raw) => {
+        const trimmed = typeof raw === "string" ? raw.trim() : "";
+        if (!trimmed) return "";
+        const key = RADIO_RECALL_REASON_KEYS[trimmed];
+        return key ? t(key) : trimmed;
+      };
+
+      const formatRadioWeatherLabel = (raw) => {
+        const trimmed = typeof raw === "string" ? raw.trim() : "";
+        if (!trimmed) return "";
+        return trimmed.replace(
+          /\b(clear|cloudy|fog|drizzle|rain|snow|storm)\b/gi,
+          (word) => {
+            const key = RADIO_WEATHER_WORD_KEYS[word.toLowerCase()];
+            return key ? t(key) : word;
+          },
+        );
+      };
+
       const renderWorldRadioCard = (radio) => {
         const recalled = Boolean(radio.breakMode?.recalled);
         radioRecallBanner.hidden = !recalled;
         if (recalled) {
-          const reason =
-            typeof radio.breakMode?.recallReason === "string"
-              ? radio.breakMode.recallReason.trim()
-              : "";
+          const reason = formatRadioRecallReason(radio.breakMode?.recallReason);
           radioRecallReason.hidden = !reason;
           radioRecallReason.textContent = reason;
         } else {
@@ -2801,7 +2833,7 @@
 
         const clockWeather = [
           (radio.localTime || "").trim(),
-          (radio.weatherLabel || "").trim(),
+          formatRadioWeatherLabel(radio.weatherLabel),
         ]
           .filter(Boolean)
           .join(" · ");
@@ -2825,7 +2857,16 @@
             ? t("radioSourceLocalAmbientAirGap")
             : t("radioSourceLocalAmbient");
         } else {
-          radioSourceBadge.textContent = t("radioSourceWorldRadio");
+          const kbps =
+            typeof radio.bitrateKbps === "number" &&
+            Number.isFinite(radio.bitrateKbps) &&
+            radio.bitrateKbps > 0
+              ? Math.round(radio.bitrateKbps)
+              : 0;
+          radioSourceBadge.textContent =
+            kbps > 0
+              ? t("radioSourceWorldRadioBitrate", { kbps })
+              : t("radioSourceWorldRadio");
         }
 
         const watchingCount =

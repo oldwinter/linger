@@ -64,6 +64,13 @@ export function WorldRadioMiniBarEnhancement({
     return () => clearInterval(timer);
   }, []);
 
+  // Never leave a stale popoverOpen=true flag when the mini-bar hides or unmounts.
+  useEffect(() => {
+    return () => {
+      setWorldRadioPopoverOpen(false);
+    };
+  }, []);
+
   const station = radio.currentStation;
   const isRadioPlaying =
     radio.sourceMode === "world-radio" && radio.playbackStatus === "playing";
@@ -109,7 +116,9 @@ export function WorldRadioMiniBarEnhancement({
           <span className="wr-minibar-icy">
             {radio.playbackStatus === "buffering"
               ? t(m.statusBuffering)
-              : (radio.icyTitle ?? station.name)}
+              : radio.playbackStatus === "paused"
+                ? t(m.statusPaused)
+                : (radio.icyTitle ?? station.name)}
           </span>
         </button>
       ) : null}
@@ -139,7 +148,7 @@ export function WorldRadioMiniBarEnhancement({
 
       <button
         aria-label={t(m.languageFilterLabel)}
-        className="wr-minibar-icon-btn"
+        className="wr-minibar-icon-btn wr-minibar-secondary-btn"
         data-active={radio.languageFilterMode !== "all"}
         onClick={cycleLanguageFilter}
         title={t(m.languageFilterLabel)}
@@ -152,7 +161,7 @@ export function WorldRadioMiniBarEnhancement({
         <button
           aria-label={isFavorite ? t(m.favoriteRemove) : t(m.favoriteAdd)}
           aria-pressed={isFavorite}
-          className="wr-minibar-icon-btn"
+          className="wr-minibar-icon-btn wr-minibar-secondary-btn"
           data-active={isFavorite}
           data-voice-risk={isFavorite ? "never" : undefined}
           onClick={() => toggleWorldRadioFavorite(station)}

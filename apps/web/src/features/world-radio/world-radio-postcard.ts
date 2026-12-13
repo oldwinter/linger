@@ -92,13 +92,47 @@ function drawArcText(
   ctx.restore();
 }
 
+export interface WorldRadioPostcardCopy {
+  readonly isZh: boolean;
+  readonly sealTop: string;
+  readonly sealBottom: string;
+  readonly dispatchLabel: string;
+  readonly footerAttribution: string;
+}
+
+// Repository source files are English-only; Simplified Chinese postcard copy uses \uXXXX escapes.
+export function formatWorldRadioPostcardCopy(
+  locale: string | undefined,
+  exploredCountriesCount: number,
+  dateStamp: string,
+): WorldRadioPostcardCopy {
+  const isZh = (locale ?? "").trim().toLowerCase().startsWith("zh");
+  const count = Math.max(1, Math.floor(exploredCountriesCount));
+  if (isZh) {
+    return {
+      isZh: true,
+      sealTop: "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2",
+      sealBottom: `\u5df2\u62b5\u8fbe ${count} \u56fd \u00b7 ${dateStamp}`,
+      dispatchLabel: "\u8fdc\u65b9\u7535\u6ce2\u90ae\u6233",
+      footerAttribution: "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2\u56fe\u96c6",
+    };
+  }
+  const unit = count === 1 ? "COUNTRY" : "COUNTRIES";
+  return {
+    isZh: false,
+    sealTop: "LINGERX WORLD RADIO",
+    sealBottom: `${count} ${unit} \u00b7 ${dateStamp}`,
+    dispatchLabel: "ARCHIVAL DISPATCH",
+    footerAttribution: "LINGERX \u00b7 WORLD RADIO ATLAS",
+  };
+}
+
 function drawSpecimenSeal(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
   radius: number,
-  exploredCountriesCount: number,
-  dateStamp: string,
+  copy: WorldRadioPostcardCopy,
   strokeColor: string,
 ): void {
   ctx.save();
@@ -130,10 +164,12 @@ function drawSpecimenSeal(
   ctx.lineTo(cx, cy + 11);
   ctx.stroke();
 
-  ctx.font = "500 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = copy.isZh
+    ? '500 8px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
+    : "500 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
   drawArcText(
     ctx,
-    "LINGERX WORLD RADIO",
+    copy.sealTop,
     cx,
     cy,
     radius - 13.5,
@@ -141,10 +177,9 @@ function drawSpecimenSeal(
     -Math.PI * 0.16,
     false,
   );
-  const bottomText = `${Math.max(1, exploredCountriesCount)} COUNTRIES \u00b7 ${dateStamp}`;
   drawArcText(
     ctx,
-    bottomText,
+    copy.sealBottom,
     cx,
     cy,
     radius - 13.5,
@@ -326,6 +361,17 @@ export async function renderWorldRadioPostcard(
     options.locale ?? "en",
   );
   const dateStamp = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}.${String(now.getDate()).padStart(2, "0")}`;
+  const copy = formatWorldRadioPostcardCopy(
+    options.locale,
+    options.exploredCountriesCount,
+    dateStamp,
+  );
+  const sansFont = copy.isZh
+    ? '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Geist Variable", system-ui, sans-serif'
+    : '"Geist Variable", system-ui, sans-serif';
+  const metaFont = copy.isZh
+    ? '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-monospace, SFMono-Regular, Menlo, monospace'
+    : "ui-monospace, SFMono-Regular, Menlo, monospace";
 
   ctx.save();
   ctx.scale(dpr, dpr);
@@ -401,9 +447,9 @@ export async function renderWorldRadioPostcard(
 
     ctx.textAlign = "left";
     ctx.fillStyle = palette.inkMuted;
-    ctx.font = '500 13px "Geist Variable", system-ui, sans-serif';
+    ctx.font = `500 13px ${sansFont}`;
     ctx.fillText(
-      `${countryName.toUpperCase()}  \u00b7  ${coordsText}`,
+      `${copy.isZh ? countryName : countryName.toUpperCase()}  \u00b7  ${coordsText}`,
       leftX + 52,
       78,
     );
@@ -451,12 +497,12 @@ export async function renderWorldRadioPostcard(
     ctx.fillStyle = palette.ink;
     ctx.fillText(localClock.hhmm, leftX, 386);
 
-    ctx.font = "400 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = `400 13px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;
     const telemetry = [
       options.weatherLabel,
-      `${options.station.bitrate} KBPS ${options.station.codec}`,
-      "ARCHIVAL DISPATCH",
+      `${options.station.bitrate} kbps ${options.station.codec}`,
+      copy.dispatchLabel,
     ]
       .filter(Boolean)
       .join("  \u00b7  ");
@@ -468,15 +514,14 @@ export async function renderWorldRadioPostcard(
       leftX + 62,
       height - 108,
       54,
-      options.exploredCountriesCount,
-      dateStamp,
+      copy,
       palette.sealStroke,
     );
 
     // Subtle footer attribution
-    ctx.font = "400 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = `400 11px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;
-    ctx.fillText("LINGERX \u00b7 WORLD RADIO ATLAS", leftX + 140, height - 104);
+    ctx.fillText(copy.footerAttribution, leftX + 140, height - 104);
   } else {
     // Portrait 1080x1350 archival poster layout
     drawGlobeOnContext(
@@ -505,9 +550,9 @@ export async function renderWorldRadioPostcard(
 
     ctx.textAlign = "left";
     ctx.fillStyle = palette.inkMuted;
-    ctx.font = "500 14px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = `500 14px ${sansFont}`;
     ctx.fillText(
-      `${countryName.toUpperCase()}  \u00b7  ${coordsText}`,
+      `${copy.isZh ? countryName : countryName.toUpperCase()}  \u00b7  ${coordsText}`,
       leftX + 56,
       75,
     );
@@ -551,11 +596,12 @@ export async function renderWorldRadioPostcard(
     ctx.fillStyle = palette.ink;
     ctx.fillText(localClock.hhmm, leftX, 1172);
 
-    ctx.font = "400 15px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = `400 15px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;
     const telemetry = [
       options.weatherLabel,
-      `${options.station.bitrate} KBPS ${options.station.codec}`,
+      `${options.station.bitrate} kbps ${options.station.codec}`,
+      copy.dispatchLabel,
     ]
       .filter(Boolean)
       .join("  \u00b7  ");
@@ -566,14 +612,13 @@ export async function renderWorldRadioPostcard(
       width - 148,
       height - 154,
       64,
-      options.exploredCountriesCount,
-      dateStamp,
+      copy,
       palette.sealStroke,
     );
 
-    ctx.font = "400 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = `400 12px ${metaFont}`;
     ctx.fillStyle = palette.inkMuted;
-    ctx.fillText("LINGERX \u00b7 WORLD RADIO ATLAS", leftX, height - 76);
+    ctx.fillText(copy.footerAttribution, leftX, height - 76);
   }
 
   // Subtle 2.5% procedural paper grain overlay

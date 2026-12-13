@@ -217,6 +217,9 @@ export class WorldRadioModule implements Module, WorldRadioHost {
       city: next.city,
       countryCode: next.countryCode,
       localTime: next.localTime,
+      ...(next.bitrateKbps !== undefined
+        ? { bitrateKbps: next.bitrateKbps }
+        : {}),
       ...(next.icyTitle !== undefined ? { icyTitle: next.icyTitle } : {}),
       ...(next.weatherLabel !== undefined
         ? { weatherLabel: next.weatherLabel }

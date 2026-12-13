@@ -208,6 +208,7 @@ export interface WorldRadioDesktopState {
   readonly city: string;
   readonly countryCode: string;
   readonly localTime: string;
+  readonly bitrateKbps?: number;
   readonly icyTitle?: string;
   readonly weatherLabel?: string;
   readonly breakMode?: {

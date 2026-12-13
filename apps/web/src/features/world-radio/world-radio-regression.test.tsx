@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -10,7 +14,8 @@ import {
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { resetBotFmForTest } from "@/features/bot-fm/store";
+import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
+import { getBotFmState, resetBotFmForTest } from "@/features/bot-fm/store";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setWorldRadioFetchForTest } from "@/features/teamhub/world-radio-client";
@@ -28,9 +33,16 @@ import {
   resetWorldRadioForTest,
   setWorldRadioAudioEngineFactoryForTest,
   setWorldRadioCountryLock,
+  setWorldRadioMuted,
+  setWorldRadioPopoverOpen,
   tuneWorldRadioStation,
 } from "./store";
-import type { WorldRadioStation } from "./types";
+import {
+  formatDesktopRecallReason,
+  formatDesktopWeatherLabel,
+  syncWorldRadioDesktopSnapshot,
+} from "./store-helpers";
+import type { WorldRadioDesktopState, WorldRadioStation } from "./types";
 import {
   createWorldRadioAudioEngine,
   type WorldRadioAudioEngine,
@@ -38,6 +50,10 @@ import {
 } from "./world-radio-audio-engine";
 import { WorldRadioGlobe } from "./world-radio-globe";
 import { WorldRadioPage } from "./world-radio-page";
+import {
+  formatWorldRadioPostcardCopy,
+  renderWorldRadioPostcard,
+} from "./world-radio-postcard";
 
 function makeTestStation(
   id: string,
@@ -631,5 +647,255 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     expect(chipRow.textContent).toContain("\u7235\u58eb");
     expect(chipRow.textContent).toContain("\u65e5\u672c");
     expect(chipRow.textContent).not.toMatch(/\b(?:Local|Jazz|Lang|Exclude)\b/u);
+  });
+
+  it("keeps 390px mobile mini-bar overflow-contained, syncs mute in 1 click, and preserves resumable paused mini-bar + popover cleanup (#1127)", async () => {
+    const mockEngine = createDelayedSingletonAudioEngine(10);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-1/chat"]}>
+          <BotFmMiniBar tenantId="tenant-a" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // Tune pure World Radio (Bot FM itself was never started: botFm.hasActiveSession === false).
+    await act(async () => {
+      initWorldRadioSession({ accountId: "acc-1127", labEnabled: true });
+      await tuneWorldRadioStation(FALLBACK_SEED_STATIONS[0]!, {
+        playStatic: false,
+      });
+    });
+
+    const miniBar = await screen.findByTestId("bot-fm-mini-bar");
+    expect(miniBar).toHaveClass("overflow-hidden");
+    expect(miniBar).toHaveClass("min-w-0");
+    expect(miniBar).toHaveClass("max-w-full");
+
+    const stationBtn = await screen.findByTestId("world-radio-minibar-station");
+    expect(stationBtn.parentElement).toHaveClass("overflow-hidden");
+    expect(stationBtn.parentElement).toHaveClass("min-w-0");
+
+    // Verify CSS enforces overflow clipping & narrow-viewport collapse of non-core badges.
+    const cssPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../app/world-radio.css",
+    );
+    const css = readFileSync(cssPath, "utf8");
+    expect(css).toMatch(
+      /\.wr-minibar-station-btn\s*\{[^}]*overflow:\s*hidden/u,
+    );
+    expect(css).toMatch(
+      /@media\s*\(max-width:\s*767\.98px\)[\s\S]*\.wr-minibar-pill\s*\{\s*display:\s*none/u,
+    );
+    expect(css).toMatch(
+      /@media\s*\(max-width:\s*640px\)[\s\S]*\.wr-minibar-secondary-btn\s*\{\s*display:\s*none/u,
+    );
+
+    // 1. Mute on /radio stage -> mini-bar reflects muted state immediately and unmutes in ONE click.
+    act(() => {
+      setWorldRadioMuted(true);
+    });
+    expect(getWorldRadioState().muted).toBe(true);
+    expect(getBotFmState().muted).toBe(true);
+
+    const muteBtn = screen.getByRole("button", { name: "Unmute Bot FM" });
+    expect(muteBtn).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(muteBtn);
+    expect(getWorldRadioState().muted).toBe(false);
+    expect(getBotFmState().muted).toBe(false);
+    expect(screen.getByRole("button", { name: "Mute Bot FM" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    // 2. Open Popover in pure World Radio mode and click Pause inside Popover:
+    // mini-bar MUST stay mounted with a Play resume button and Dismiss button.
+    act(() => {
+      setWorldRadioPopoverOpen(true);
+    });
+    const popover = await screen.findByTestId("world-radio-popover");
+    expect(popover).toBeVisible();
+
+    const popoverPauseBtn = screen.getByRole("button", {
+      name: "Pause World Radio",
+    });
+    fireEvent.click(popoverPauseBtn);
+
+    expect(getWorldRadioState().playbackStatus).toBe("paused");
+    expect(getBotFmState().worldRadioActive).toBe(false);
+    expect(getBotFmState().worldRadioHasSession).toBe(true);
+    expect(screen.getByTestId("bot-fm-mini-bar")).toBeVisible();
+    expect(screen.getByTestId("bot-fm-mini-bar")).toHaveAttribute(
+      "data-bot-fm-status",
+      "paused",
+    );
+
+    // Clicking primary Play on the paused pure-World-Radio mini-bar resumes World Radio (NOT Bot FM).
+    const miniBarPlayBtn = screen.getByRole("button", {
+      name: "Play Bot FM",
+    });
+    await act(async () => {
+      fireEvent.click(miniBarPlayBtn);
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(getWorldRadioState().playbackStatus).toBe("playing");
+    expect(getBotFmState().enabled).toBe(false);
+
+    // Pause again, then click Dismiss (X): unmounts mini-bar AND resets popoverOpen to false.
+    fireEvent.click(screen.getByRole("button", { name: "Pause World Radio" }));
+    const dismissBtn = screen.getByRole("button", { name: "Hide Bot FM bar" });
+    fireEvent.click(dismissBtn);
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+    expect(getWorldRadioState().popoverOpen).toBe(false);
+
+    // Resuming via global shortcut MUST NOT unexpectedly reopen the old Popover.
+    await act(async () => {
+      window.dispatchEvent(new Event("linger:world-radio-toggle"));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(await screen.findByTestId("bot-fm-mini-bar")).toBeVisible();
+    expect(getWorldRadioState().popoverOpen).toBe(false);
+    expect(screen.queryByTestId("world-radio-popover")).toBeNull();
+  });
+
+  it("localizes travel postcard canvas text and Desktop HUD weather/recall/bitrate payloads (#1127)", async () => {
+    // 1. Travel postcard copy & English singular/plural grammar
+    const enSingle = formatWorldRadioPostcardCopy("en", 1, "2026.12.14");
+    expect(enSingle.sealTop).toBe("LINGERX WORLD RADIO");
+    expect(enSingle.sealBottom).toBe("1 COUNTRY \u00b7 2026.12.14");
+    expect(enSingle.dispatchLabel).toBe("ARCHIVAL DISPATCH");
+
+    const enPlural = formatWorldRadioPostcardCopy("en", 5, "2026.12.14");
+    expect(enPlural.sealBottom).toBe("5 COUNTRIES \u00b7 2026.12.14");
+
+    const zhCopy = formatWorldRadioPostcardCopy("zh-CN", 1, "2026.12.14");
+    expect(zhCopy.sealTop).toBe("LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2");
+    expect(zhCopy.sealBottom).toBe(
+      "\u5df2\u62b5\u8fbe 1 \u56fd \u00b7 2026.12.14",
+    );
+    expect(zhCopy.dispatchLabel).toBe("\u8fdc\u65b9\u7535\u6ce2\u90ae\u6233");
+    expect(zhCopy.footerAttribution).toBe(
+      "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2\u56fe\u96c6",
+    );
+
+    // Capture Canvas2D fillText calls during zh-CN postcard rendering.
+    const drawnTexts: string[] = [];
+    const fakeCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      arc: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      clip: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      createPattern: vi.fn(() => null),
+      createImageData: vi.fn((w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+      })),
+      putImageData: vi.fn(),
+      measureText: vi.fn((txt: string) => ({ width: txt.length * 8 })),
+      fillText: vi.fn((txt: string) => {
+        drawnTexts.push(String(txt));
+      }),
+      font: "",
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      textAlign: "left",
+      textBaseline: "alphabetic",
+    };
+
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockReturnValue(
+      fakeCtx as unknown as CanvasRenderingContext2D,
+    );
+
+    await renderWorldRadioPostcard(canvas, {
+      station: FALLBACK_SEED_STATIONS[0]!,
+      theme: "nocturne-brass",
+      format: "landscape",
+      exploredCountriesCount: 1,
+      locale: "zh-CN",
+      weatherLabel: "18\u00b0C \u6674\u6717",
+      now: new Date("2026-12-14T12:00:00Z"),
+    });
+
+    const combined = drawnTexts.join("");
+    expect(combined).toContain("\u8fdc\u65b9\u7535\u6ce2\u90ae\u6233");
+    expect(combined).toContain(
+      "LingerX \u00b7 \u8fdc\u65b9\u7535\u6ce2\u56fe\u96c6",
+    );
+    expect(combined).toContain("\u5df2\u62b5\u8fbe 1 \u56fd");
+    expect(combined).not.toContain("LINGERX WORLD RADIO");
+    expect(combined).not.toContain("COUNTRIES");
+    expect(combined).not.toContain("ARCHIVAL DISPATCH");
+
+    // 2. Desktop snapshot helpers localize weather + recall enum + bitrate in zh-CN & en.
+    expect(formatDesktopWeatherLabel(18, 0, "zh-CN")).toBe(
+      "18\u00b0C \u6674\u6717",
+    );
+    expect(formatDesktopWeatherLabel(18, 0, "en")).toBe("18\u00b0C Clear");
+    expect(formatDesktopRecallReason("agent_completed", "zh-CN")).toBe(
+      "\u4f60\u7684 Agent \u5df2\u5b8c\u6210\u4efb\u52a1",
+    );
+    expect(formatDesktopRecallReason("agent_completed", "en")).toBe(
+      "Your Agent finished its task",
+    );
+
+    await setLanguage("zh-CN");
+    const synced: WorldRadioDesktopState[] = [];
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        syncState: (payload: WorldRadioDesktopState) => {
+          synced.push(payload);
+        },
+      },
+    };
+    const baseState = getWorldRadioState();
+    const st = FALLBACK_SEED_STATIONS[0]!;
+    syncWorldRadioDesktopSnapshot({
+      ...baseState,
+      labEnabled: true,
+      currentStation: st,
+      playbackStatus: "playing",
+      streamBitrateKbps: 128,
+      weatherByStationId: {
+        [st.id]: {
+          temperatureC: 18,
+          weatherCode: 0,
+          isDay: true,
+          fetchedAtMs: Date.now(),
+        },
+      },
+      breakState: {
+        ...baseState.breakState,
+        active: false,
+        recalled: true,
+        recallReason: "agent_completed",
+      },
+    });
+    expect(synced).toHaveLength(1);
+    expect(synced[0]!.bitrateKbps).toBe(128);
+    expect(synced[0]!.weatherLabel).toBe("18\u00b0C \u6674\u6717");
+    expect(synced[0]!.breakMode?.recallReason).toBe(
+      "\u4f60\u7684 Agent \u5df2\u5b8c\u6210\u4efb\u52a1",
+    );
   });
 });

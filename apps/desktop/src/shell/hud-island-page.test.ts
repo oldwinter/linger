@@ -963,7 +963,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       "Nujabes — Feather",
     );
     expect(document.getElementById("radio-source-badge")?.textContent).toBe(
-      "Audio ↓ · ↑ 0 B",
+      "Audio stream · ↑ 0 B",
     );
     expect(document.getElementById("radio-watching-badge")?.textContent).toBe(
       "Break · Watching 2 Agents",
@@ -1024,6 +1024,35 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
 
     document.getElementById("radio-recall-return-btn")!.click();
     expect(hud.worldRadioAction).toHaveBeenLastCalledWith("break_recall");
+
+    // Bitrate-equipped world-radio stream renders explicit kbps badge without dangling arrow placeholder.
+    hud.pushState(
+      defaultSnapshot({
+        state: "ambient",
+        theme: "dark",
+        worldRadio: {
+          enabled: true,
+          playing: true,
+          buffering: false,
+          muted: false,
+          sourceMode: "world-radio",
+          airGapped: false,
+          stationId: "jp-tokyo-jwave",
+          stationName: "J-Wave 81.3",
+          city: "Tokyo",
+          countryCode: "JP",
+          localTime: "03:14",
+          bitrateKbps: 128,
+        },
+      }),
+    );
+    document
+      .getElementById("island")!
+      .dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+    vi.advanceTimersByTime(180);
+    expect(document.getElementById("radio-source-badge")?.textContent).toBe(
+      "Audio ↓ 128 kbps · ↑ 0 B",
+    );
 
     // Strict priority: needs_you ALWAYS obscures radio pill & mini-card!
     hud.pushState(
@@ -1087,5 +1116,110 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(document.getElementById("drop-panel")?.hidden).toBe(false);
     expect(document.getElementById("radio-panel")?.hidden).toBe(true);
     expect(document.getElementById("radio-iso-keycap")?.hidden).toBe(true);
+  });
+
+  it("localizes zh-CN World Radio recall enums, raw WMO weather labels, and bitrate badges (#1127)", async () => {
+    vi.useFakeTimers();
+    const hud = mountHudIsland({
+      language: "zh-CN",
+      initialSnapshot: defaultSnapshot({
+        state: "ambient",
+        theme: "dark",
+        worldRadio: {
+          enabled: true,
+          playing: true,
+          buffering: false,
+          muted: false,
+          sourceMode: "world-radio",
+          airGapped: false,
+          stationId: "jp-tokyo-jwave",
+          stationName: "J-Wave 81.3",
+          city: "Tokyo",
+          countryCode: "JP",
+          localTime: "03:14",
+          bitrateKbps: 128,
+          weatherLabel: "18\u00b0C clear",
+          breakMode: {
+            active: true,
+            watchingCount: 1,
+            recalled: true,
+            recallReason: "agent_completed",
+          },
+        },
+      }),
+    });
+    await Promise.resolve();
+
+    expect(document.getElementById("radio-panel")?.hidden).toBe(false);
+    expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
+      "\u4f60\u7684 Agent \u5df2\u5b8c\u6210\u4efb\u52a1",
+    );
+    expect(
+      document.getElementById("radio-card-clock-weather")?.textContent,
+    ).toBe("03:14 \u00b7 18\u00b0C \u6674\u6717");
+    expect(document.getElementById("radio-source-badge")?.textContent).toBe(
+      "\u97f3\u9891 \u2193 128 kbps \u00b7 \u2191 0 B",
+    );
+
+    hud.pushState(
+      defaultSnapshot({
+        state: "ambient",
+        theme: "dark",
+        worldRadio: {
+          enabled: true,
+          playing: true,
+          buffering: false,
+          muted: false,
+          sourceMode: "world-radio",
+          airGapped: false,
+          stationId: "jp-tokyo-jwave",
+          stationName: "J-Wave 81.3",
+          city: "Tokyo",
+          countryCode: "JP",
+          localTime: "03:14",
+          breakMode: {
+            active: true,
+            watchingCount: 1,
+            recalled: true,
+            recallReason: "needs_you",
+          },
+        },
+      }),
+    );
+    expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
+      "\u6709 Agent \u9700\u8981\u4f60\u5904\u7406",
+    );
+    expect(document.getElementById("radio-source-badge")?.textContent).toBe(
+      "\u97f3\u9891\u6d41 \u00b7 \u2191 0 B",
+    );
+
+    hud.pushState(
+      defaultSnapshot({
+        state: "ambient",
+        theme: "dark",
+        worldRadio: {
+          enabled: true,
+          playing: true,
+          buffering: false,
+          muted: false,
+          sourceMode: "world-radio",
+          airGapped: false,
+          stationId: "jp-tokyo-jwave",
+          stationName: "J-Wave 81.3",
+          city: "Tokyo",
+          countryCode: "JP",
+          localTime: "03:14",
+          breakMode: {
+            active: true,
+            watchingCount: 0,
+            recalled: true,
+            recallReason: "break_timer_complete",
+          },
+        },
+      }),
+    );
+    expect(document.getElementById("radio-recall-reason")?.textContent).toBe(
+      "\u4f11\u6574\u8ba1\u65f6\u5df2\u7ed3\u675f",
+    );
   });
 });

@@ -43,6 +43,7 @@ export interface BotFmState {
   readonly hasActiveSession: boolean;
   readonly pausedForExclusiveAudio: boolean;
   readonly worldRadioActive: boolean;
+  readonly worldRadioHasSession: boolean;
 }
 
 export interface BotFmActivitySignal {
@@ -81,12 +82,15 @@ const INITIAL_STATE: BotFmState = {
   hasActiveSession: false,
   pausedForExclusiveAudio: false,
   worldRadioActive: false,
+  worldRadioHasSession: false,
 };
 
 export interface WorldRadioAudioBridge {
   readonly isPlaying: () => boolean;
   readonly isActiveSession: () => boolean;
+  readonly isMuted?: () => boolean;
   readonly pauseForExclusiveAudio: () => boolean;
+  readonly dismissMiniBar?: () => void;
   readonly resetSession: () => void;
   readonly setMuted: (muted: boolean) => void;
   readonly handleActivitySignal: (
@@ -108,12 +112,18 @@ export function registerWorldRadioAudioBridge(
   bridge: WorldRadioAudioBridge | null,
 ): () => void {
   worldRadioBridge = bridge;
+  if (bridge?.isMuted && !state.enabled) {
+    const radioMuted = bridge.isMuted();
+    if (state.muted !== radioMuted) {
+      setState({ muted: radioMuted });
+    }
+  }
   return () => {
     if (worldRadioBridge === bridge) {
       worldRadioBridge = null;
       worldRadioPlaying = false;
-      if (state.worldRadioActive) {
-        setState({ worldRadioActive: false });
+      if (state.worldRadioActive || state.worldRadioHasSession) {
+        setState({ worldRadioActive: false, worldRadioHasSession: false });
       } else {
         emit();
       }
@@ -121,11 +131,49 @@ export function registerWorldRadioAudioBridge(
   };
 }
 
-/** Called by World Radio when its live stream starts or stops so shared hooks stay synchronized. */
-export function notifyWorldRadioPlaybackActive(active: boolean): void {
-  if (worldRadioPlaying === active && state.worldRadioActive === active) return;
+/** Called by World Radio when its live stream starts, pauses, or ends so shared hooks stay synchronized. */
+export function notifyWorldRadioPlaybackActive(
+  active: boolean,
+  options?: { readonly hasSession?: boolean },
+): void {
+  const nextHasSession = active
+    ? (options?.hasSession ?? true)
+    : (options?.hasSession ?? false);
+  const nextBarDismissed = active ? false : state.barDismissed;
+  if (
+    worldRadioPlaying === active &&
+    state.worldRadioActive === active &&
+    state.worldRadioHasSession === nextHasSession &&
+    state.barDismissed === nextBarDismissed
+  ) {
+    return;
+  }
   worldRadioPlaying = active;
-  setState({ worldRadioActive: active });
+  setState({
+    worldRadioActive: active,
+    worldRadioHasSession: nextHasSession,
+    ...(active ? { barDismissed: false } : {}),
+  });
+}
+
+/** Mirrors mute toggles originating on the /radio stage or Desktop HUD back into Bot FM state. */
+export function syncBotFmMutedFromWorldRadio(muted: boolean): void {
+  if (state.muted === muted) return;
+  if (engineInstance && state.enabled) {
+    engineInstance.updateConfig({
+      ambientEnabled: state.ambientEnabled,
+      ambientVolume: state.ambientVolume,
+      muted,
+    });
+  }
+  const nextStatus = state.enabled
+    ? mapAudioStatus(
+        engineInstance?.getStatus() ?? "playing",
+        state.enabled,
+        muted,
+      )
+    : state.audioStatus;
+  setState({ muted, audioStatus: nextStatus });
 }
 
 /** Triggers registered competing-audio pause listeners when World Radio claims audio focus. */
@@ -470,8 +518,13 @@ export async function resumeSuspendedBotFm(): Promise<BotFmAudioStatus> {
 }
 
 export function toggleBotFmMute(): void {
-  const nextMuted = !state.muted;
-  worldRadioBridge?.setMuted(nextMuted);
+  const currentMuted =
+    (state.worldRadioActive || state.worldRadioHasSession) &&
+    !state.enabled &&
+    worldRadioBridge?.isMuted
+      ? worldRadioBridge.isMuted()
+      : state.muted;
+  const nextMuted = !currentMuted;
   if (engineInstance && state.enabled) {
     engineInstance.updateConfig({
       ambientEnabled: state.ambientEnabled,
@@ -487,6 +540,7 @@ export function toggleBotFmMute(): void {
       )
     : "off";
   setState({ muted: nextMuted, audioStatus: nextStatus });
+  worldRadioBridge?.setMuted(nextMuted);
 }
 
 export function setBotFmAmbientEnabled(ambientEnabled: boolean): void {
@@ -528,10 +582,14 @@ export function dismissBotFmBar(): void {
   } else if (engineInstance) {
     engineInstance.stop();
   }
+  worldRadioBridge?.dismissMiniBar?.();
+  worldRadioPlaying = false;
   engineActive = false;
   setState({
     barDismissed: true,
     hasActiveSession: false,
+    worldRadioActive: false,
+    worldRadioHasSession: false,
     audioStatus: "off",
     djSpeaking: false,
     pausedForExclusiveAudio: false,
