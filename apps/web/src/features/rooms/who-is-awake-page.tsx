@@ -56,6 +56,7 @@ import {
   tenantRoomsQueryOptions,
 } from "./room-queries";
 import { roomChatPath } from "./room-routes";
+import { shellExtrasMessages } from "./shell-extras.messages";
 import { useRoomActivity } from "./use-room-activity";
 import {
   arrangeAwakeAgents,
@@ -82,7 +83,7 @@ export function WhoIsAwakePage() {
     enabled: canQuery,
     retry: false,
   });
-  const accountId = identity.data?.account.id;
+  const accountId = identity.data?.account?.id;
   const { preferences, updatePreferences } = useRoomDeckPreferences(accountId);
 
   const agents = useQuery(tenantAgentsQueryOptions(client, tenantId));
@@ -119,7 +120,7 @@ export function WhoIsAwakePage() {
     () =>
       new Map(
         roomItems.flatMap((room) =>
-          room?.direct_peer &&
+          room?.direct_peer?.id &&
           !room.archived_at &&
           room.participation !== "left"
             ? [[room.direct_peer.id, room.id] as const]
@@ -152,17 +153,31 @@ export function WhoIsAwakePage() {
             (snapshot?.availability
               ? availabilitySummary(snapshot.availability, t)
               : undefined);
+          const rawName = agent.actor.display_name;
+          const displayName =
+            typeof rawName === "string" && rawName.trim().length > 0
+              ? rawName
+              : t(shellExtrasMessages.unknownActor);
           return [
             {
               actorId: agent.actor.id,
-              avatarKey: agent.avatar_key,
-              description: agent.description?.trim() || undefined,
+              avatarKey:
+                typeof agent.avatar_key === "string"
+                  ? agent.avatar_key
+                  : undefined,
+              description:
+                typeof agent.description === "string"
+                  ? agent.description.trim() || undefined
+                  : undefined,
               label: snapshot?.availability
                 ? availabilityLabel(snapshot.availability, t)
                 : t(m.whoIsAwakeStatusUnavailable),
               local: isLocalRuntimeAgent(agent, snapshot),
-              model: agent.runtime?.model || undefined,
-              name: agent.actor.display_name,
+              model:
+                typeof agent.runtime?.model === "string" && agent.runtime.model
+                  ? agent.runtime.model
+                  : undefined,
+              name: displayName,
               online: snapshot?.availability?.status === "online",
               roomId,
               skillsCount: Array.isArray(agent.skill_bindings)
@@ -443,7 +458,7 @@ export function WhoIsAwakePage() {
                         </div>
 
                         {secondaryLine ? (
-                          <p className="line-clamp-2 break-words text-xs leading-5 text-muted-foreground">
+                          <p className="line-clamp-2 break-words [overflow-wrap:anywhere] text-xs leading-5 text-muted-foreground">
                             {secondaryLine}
                           </p>
                         ) : null}

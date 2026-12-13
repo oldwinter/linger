@@ -270,4 +270,56 @@ describe("Who is awake", () => {
       document.querySelector('[data-deck-visual="split-flap"]'),
     ).not.toBeNull();
   });
+
+  it("renders cleanly when agent.actor.display_name and optional fields are Go JSON null (#999)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const baseAgent = runtime.seed.tenantAgents[0]!;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          ...baseAgent,
+          actor: {
+            ...baseAgent.actor,
+            display_name: null as unknown as string,
+            id: "actor-null-name",
+          },
+          avatar_key: null as unknown as string,
+          description: null as unknown as string,
+          runtime: { model: null as unknown as string },
+        },
+        baseAgent,
+      ],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agent-availability",
+      () => ({
+        items: [
+          availability("actor-null-name", "online", "Online"),
+          availability(baseAgent.actor.id, "offline", "Offline"),
+        ],
+        page: { has_more: false },
+      }),
+    );
+
+    const router = createMemoryRouter(
+      [{ element: <WhoIsAwakePage />, path: "/t/:tenantId/awake" }],
+      { initialEntries: ["/t/tenant-northstar/awake"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("1 is awake.")).toBeVisible();
+    expect(screen.getByText("Unknown member")).toBeVisible();
+  });
 });

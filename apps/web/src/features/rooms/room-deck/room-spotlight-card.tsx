@@ -17,6 +17,7 @@ import { formatUpdatedAt } from "@/lib/date-format";
 import { ChannelBrandIcon } from "../channel-icon";
 import { ActorAvatar } from "../members/actor-avatar";
 import { RoomAvatar } from "../members/room-avatar";
+import { shellExtrasMessages } from "../shell-extras.messages";
 import { surpriseRoomTitle } from "../surprise-room";
 import { roomDeckMessages as dm } from "./room-deck.messages";
 import type { RoomDeckStyle } from "./room-deck-preferences";
@@ -94,9 +95,15 @@ export function RoomSpotlightCard({
 }: RoomSpotlightCardProps) {
   const translation = useTranslation();
   const { t } = translation;
-  const title = surpriseRoomTitle(room);
+  const rawTitle = surpriseRoomTitle(room);
+  const title =
+    (typeof rawTitle === "string" && rawTitle.trim()) ||
+    (typeof room.name === "string" && room.name.trim()) ||
+    room.id;
   const directAgent =
-    room.kind === "direct" && room.direct_peer?.kind === "agent"
+    room.kind === "direct" &&
+    room.direct_peer?.kind === "agent" &&
+    room.direct_peer.id
       ? context.agentByActorId.get(room.direct_peer.id)
       : undefined;
   const tintHex = roomNatureTint(room, directAgent);
@@ -112,22 +119,38 @@ export function RoomSpotlightCard({
   );
   const displayPreview =
     latestMessageText ||
-    fallbackPreview ||
-    room.description ||
-    directAgent?.description ||
+    (typeof fallbackPreview === "string" ? fallbackPreview : "") ||
+    (typeof room.description === "string" ? room.description : "") ||
+    (typeof directAgent?.description === "string"
+      ? directAgent.description
+      : "") ||
     "";
   const isMessageQuote = Boolean(latestMessageText || fallbackPreview);
 
-  const memberPreview = Array.isArray(room.member_preview)
+  const rawMembers = Array.isArray(room.member_preview)
     ? room.member_preview
     : room.direct_peer
       ? [room.direct_peer]
       : [];
+  const memberPreview = rawMembers
+    .filter((member): member is NonNullable<typeof member> =>
+      Boolean(member?.id),
+    )
+    .map((member) => ({
+      ...member,
+      display_name:
+        typeof member.display_name === "string" ? member.display_name : "",
+      kind: member.kind === "agent" ? ("agent" as const) : ("human" as const),
+    }));
 
-  const kindLabel = room.channel
-    ? room.channel === "wechat"
+  const normalizedChannel =
+    typeof room.channel === "string" ? room.channel.trim().toLowerCase() : "";
+  const kindLabel = normalizedChannel
+    ? normalizedChannel === "wechat"
       ? t(dm.kindChannelWeChat)
-      : t(dm.kindChannelIMessage)
+      : normalizedChannel === "imessage"
+        ? t(dm.kindChannelIMessage)
+        : t(dm.kindChannelExternal)
     : room.kind === "direct"
       ? room.direct_peer?.kind === "agent"
         ? t(dm.kindDirect)
@@ -136,6 +159,19 @@ export function RoomSpotlightCard({
 
   const isSingleAgentDm =
     room.kind === "direct" && room.direct_peer?.kind === "agent";
+  const latestAuthor = room.latest_message?.author ?? undefined;
+  const latestAuthorDisplayName =
+    typeof latestAuthor?.display_name === "string"
+      ? latestAuthor.display_name
+      : "";
+  const latestAuthorLabel =
+    latestAuthorDisplayName.trim() || t(shellExtrasMessages.unknownActor);
+  const latestAuthorKind = latestAuthor?.kind === "agent" ? "agent" : "human";
+  const latestCreatedAt =
+    typeof room.latest_message?.created_at === "string" &&
+    room.latest_message.created_at.length > 0
+      ? room.latest_message.created_at
+      : undefined;
 
   return (
     <article
@@ -229,8 +265,8 @@ export function RoomSpotlightCard({
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {eyebrow}
             <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-2xs font-medium text-secondary-foreground">
-              {room.channel ? (
-                <ChannelBrandIcon channel={room.channel} size={12} />
+              {normalizedChannel ? (
+                <ChannelBrandIcon channel={normalizedChannel} size={12} />
               ) : (
                 <Icon
                   className="opacity-75"
@@ -271,7 +307,11 @@ export function RoomSpotlightCard({
                 avatarKey={directAgent?.avatar_key}
                 cheer={cheerTick}
                 kind="agent"
-                name={room.direct_peer.display_name}
+                name={
+                  typeof room.direct_peer.display_name === "string"
+                    ? room.direct_peer.display_name
+                    : title
+                }
                 showTitle={false}
                 size="card"
               />
@@ -318,27 +358,33 @@ export function RoomSpotlightCard({
               {isMessageQuote && room.latest_message ? (
                 <div className="mb-1.5 flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
-                    <ActorAvatar
-                      actorId={room.latest_message.author.id}
-                      kind={room.latest_message.author.kind}
-                      name={room.latest_message.author.display_name}
-                      showTitle={false}
-                      size="xxs"
-                    />
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {room.latest_message.author.display_name}
-                    </span>
-                  </div>
-                  <span className="shrink-0 text-2xs text-app-subtle">
-                    {formatUpdatedAt(
-                      room.latest_message.created_at,
-                      undefined,
-                      translation,
+                    {latestAuthor ? (
+                      <>
+                        <ActorAvatar
+                          actorId={latestAuthor.id}
+                          kind={latestAuthorKind}
+                          name={latestAuthorDisplayName}
+                          showTitle={false}
+                          size="xxs"
+                        />
+                        <span className="truncate text-xs font-medium text-foreground">
+                          {latestAuthorLabel}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="truncate text-xs font-medium text-muted-foreground">
+                        {t(shellExtrasMessages.unknownActor)}
+                      </span>
                     )}
-                  </span>
+                  </div>
+                  {latestCreatedAt ? (
+                    <span className="shrink-0 text-2xs text-app-subtle">
+                      {formatUpdatedAt(latestCreatedAt, undefined, translation)}
+                    </span>
+                  ) : null}
                 </div>
               ) : null}
-              <p className="line-clamp-4 break-words text-sm leading-6 text-foreground">
+              <p className="line-clamp-4 break-words [overflow-wrap:anywhere] text-sm leading-6 text-foreground">
                 {displayPreview}
               </p>
             </>
@@ -391,7 +437,7 @@ export function RoomSpotlightCard({
             <button
               aria-expanded={peekOpen}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "inline-flex min-h-10 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0 sm:px-2 sm:py-1",
                 peekOpen
                   ? "bg-muted text-foreground"
                   : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -419,7 +465,7 @@ export function RoomSpotlightCard({
 
         {/* Primary & secondary actions footer */}
         {actions ? (
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5 border-t border-border pt-4">
+          <div className="mt-5 flex min-w-0 flex-wrap items-center justify-between gap-2.5 border-t border-border pt-4">
             {actions}
           </div>
         ) : null}

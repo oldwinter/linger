@@ -28,4 +28,20 @@ describe("who is awake", () => {
       "2 are awake.",
     );
   });
+
+  it("sorts safely when an agent name is null or undefined at runtime (#999)", () => {
+    const arranged = arrangeAwakeAgents([
+      {
+        actorId: "actor-null",
+        label: "Online",
+        name: null as unknown as string,
+        online: true,
+      },
+      agent("Codex", true),
+    ]);
+    expect(arranged.map((item) => item.actorId)).toEqual([
+      "actor-null",
+      "Codex",
+    ]);
+  });
 });

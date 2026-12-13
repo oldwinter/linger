@@ -40,34 +40,45 @@ export interface CatchUpQueueEntry {
 
 /** Chats with new messages or mentions, in list order. Thread, archived, and left rooms stay out. */
 export function beginCatchUp(
-  rooms: readonly TeamHubRoomListItem[],
+  rooms: readonly TeamHubRoomListItem[] | null | undefined,
 ): CatchUpWalk {
+  const safeRooms = Array.isArray(rooms) ? rooms : [];
   return {
     index: 0,
-    rooms: rooms.flatMap((room) => {
+    rooms: safeRooms.flatMap((room) => {
       if (
+        !room?.id ||
         room.kind === "thread" ||
         room.archived_at ||
         room.participation === "left"
       ) {
         return [];
       }
-      if (room.unread_message_count === 0 && room.unread_mention_count === 0) {
+      const unreadMessages = room.unread_message_count ?? 0;
+      const unreadMentions = room.unread_mention_count ?? 0;
+      if (unreadMessages === 0 && unreadMentions === 0) {
         return [];
       }
-      const preview = room.latest_message
-        ? markdownPlainText(room.latest_message.raw_message).trim()
-        : "";
+      const rawMessage = room.latest_message?.raw_message;
+      const preview =
+        typeof rawMessage === "string"
+          ? markdownPlainText(rawMessage).trim()
+          : "";
+      const directPeerName =
+        typeof room.direct_peer?.display_name === "string"
+          ? room.direct_peer.display_name
+          : "";
+      const roomName = typeof room.name === "string" ? room.name : "";
       return [
         {
           id: room.id,
-          name: room.direct_peer?.display_name || room.name,
+          name: directPeerName || roomName || room.id,
           preview:
             preview.length > previewLimit
               ? `${preview.slice(0, previewLimit)}…`
               : preview,
-          unreadMentions: room.unread_mention_count,
-          unreadMessages: room.unread_message_count,
+          unreadMentions,
+          unreadMessages,
         },
       ];
     }),
@@ -203,7 +214,9 @@ export function catchUpNote(
 ): string {
   if (rooms.length === 0) return "";
   const lines = rooms.map((room) => {
-    const preview = room.preview.replace(/\s+/gu, " ").trim();
+    const preview = (typeof room.preview === "string" ? room.preview : "")
+      .replace(/\s+/gu, " ")
+      .trim();
     return preview ? `- ${room.name}: ${preview}` : `- ${room.name}`;
   });
   return [t(m.catchUpNoteHeading), "", ...lines].join("\n");

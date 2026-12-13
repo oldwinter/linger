@@ -15,6 +15,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { shellExtrasMessages } from "../shell-extras.messages";
 import {
   roomDocumentsQueryOptions,
   roomMessagesInfiniteQueryOptions,
@@ -80,11 +81,14 @@ export function RoomQuickPeek({
 
   const rawItems =
     messages.data?.pages.flatMap((page) =>
-      Array.isArray(page.items) ? page.items : [],
+      Array.isArray(page?.items) ? page.items : [],
     ) ?? [];
 
   const conversationItems = rawItems
-    .filter((item) => item.message_kind !== "agent_runtime")
+    .filter(
+      (item): item is NonNullable<typeof item> =>
+        Boolean(item?.id) && item.message_kind !== "agent_runtime",
+    )
     .sort((left, right) => (left.room_seq ?? 0) - (right.room_seq ?? 0))
     .slice(-PEEK_MESSAGE_COUNT);
 
@@ -163,13 +167,26 @@ export function RoomQuickPeek({
           <ul className="divide-y divide-border">
             {conversationItems.map((message) => {
               const snippet = cleanRoomMessagePreview(message.raw_message, 220);
+              const author = message.author ?? undefined;
+              const authorName =
+                typeof author?.display_name === "string"
+                  ? author.display_name
+                  : "";
+              const authorLabel =
+                authorName.trim() || t(shellExtrasMessages.unknownActor);
+              const authorKind = author?.kind === "agent" ? "agent" : "human";
+              const createdAt =
+                typeof message.created_at === "string" &&
+                message.created_at.length > 0
+                  ? message.created_at
+                  : undefined;
               return (
                 <li className="flex items-start gap-2.5 py-2" key={message.id}>
                   <span className="mt-0.5 shrink-0">
                     <ActorAvatar
-                      actorId={message.author.id}
-                      kind={message.author.kind}
-                      name={message.author.display_name}
+                      actorId={author?.id}
+                      kind={authorKind}
+                      name={authorName}
                       showTitle={false}
                       size="xxs"
                     />
@@ -177,17 +194,15 @@ export function RoomQuickPeek({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="truncate text-xs font-medium text-foreground">
-                        {message.author.display_name}
+                        {authorLabel}
                       </span>
-                      <span className="shrink-0 text-2xs text-app-subtle">
-                        {formatUpdatedAt(
-                          message.created_at,
-                          undefined,
-                          translation,
-                        )}
-                      </span>
+                      {createdAt ? (
+                        <span className="shrink-0 text-2xs text-app-subtle">
+                          {formatUpdatedAt(createdAt, undefined, translation)}
+                        </span>
+                      ) : null}
                     </div>
-                    <p className="mt-0.5 break-words text-xs leading-5 text-secondary-foreground">
+                    <p className="mt-0.5 break-words [overflow-wrap:anywhere] text-xs leading-5 text-secondary-foreground">
                       {snippet || "—"}
                     </p>
                   </div>

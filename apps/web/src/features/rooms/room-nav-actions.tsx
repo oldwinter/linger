@@ -214,6 +214,11 @@ export function useRoomMarkRead(tenantId: string) {
   });
 }
 
+export interface MarkAllRoomsReadResult extends MarkAllRoomsReadReport {
+  readonly acknowledgedRoomIds: readonly string[];
+  readonly failedRoomIds: readonly string[];
+}
+
 /**
  * Marks every unread Room read through the row's own request, a few at a time.
  * Each acknowledgement patches its row at once, and the report counts only what
@@ -231,35 +236,47 @@ export function useMarkAllRoomsRead(tenantId: string) {
   }>();
   const [report, setReport] = useState<MarkAllRoomsReadReport>();
 
-  async function markAll(rooms: readonly TeamHubRoomListItem[]) {
+  async function markAll(
+    rooms: readonly TeamHubRoomListItem[],
+  ): Promise<MarkAllRoomsReadResult | undefined> {
     const targets = markAllRoomsReadTargets(rooms);
-    if (targets.length === 0 || runningRef.current) return;
+    if (targets.length === 0 || runningRef.current) return undefined;
     runningRef.current = true;
     setRunning(true);
     setReport(undefined);
     setProgress({ completed: 0, total: targets.length });
+    const acknowledgedRoomIds: string[] = [];
     try {
       await queryClient.cancelQueries({ queryKey });
-      setReport(
-        await markAllRoomsRead(
-          targets,
-          (target) => markRoomReadRequest(client, target),
-          (settlement) => {
-            if (settlement.acknowledgement) {
-              applyRoomReadState(
-                queryClient,
-                queryKey,
-                settlement.acknowledgement.roomId,
-                settlement.acknowledgement.readThroughRoomSeq,
-              );
-            }
-            setProgress({
-              completed: settlement.completed,
-              total: settlement.total,
-            });
-          },
-        ),
+      const nextReport = await markAllRoomsRead(
+        targets,
+        (target) => markRoomReadRequest(client, target),
+        (settlement) => {
+          if (settlement.acknowledgement) {
+            acknowledgedRoomIds.push(settlement.acknowledgement.roomId);
+            applyRoomReadState(
+              queryClient,
+              queryKey,
+              settlement.acknowledgement.roomId,
+              settlement.acknowledgement.readThroughRoomSeq,
+            );
+          }
+          setProgress({
+            completed: settlement.completed,
+            total: settlement.total,
+          });
+        },
       );
+      setReport(nextReport);
+      const acknowledgedSet = new Set(acknowledgedRoomIds);
+      const failedRoomIds = targets
+        .map((target) => target.roomId)
+        .filter((roomId) => !acknowledgedSet.has(roomId));
+      return {
+        ...nextReport,
+        acknowledgedRoomIds,
+        failedRoomIds,
+      };
     } finally {
       runningRef.current = false;
       setRunning(false);

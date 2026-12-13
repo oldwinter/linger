@@ -30,7 +30,9 @@ export function arrangeAwakeAgents(agents: readonly AwakeAgent[]) {
       return left.working ? -1 : 1;
     }
     if (left.online !== right.online) return left.online ? -1 : 1;
-    return left.name.localeCompare(right.name);
+    const leftName = typeof left.name === "string" ? left.name : "";
+    const rightName = typeof right.name === "string" ? right.name : "";
+    return leftName.localeCompare(rightName);
   });
 }
 

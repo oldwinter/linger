@@ -51,6 +51,7 @@ import {
 import {
   INDEX_DECK_SPRING,
   INSTANT_TRANSITION,
+  isInteractiveControlElement,
   prefersReducedMotion,
   shouldIgnoreDeckShortcut,
   SPLIT_FLAP_TRANSITION,
@@ -111,7 +112,7 @@ export function SurpriseRoomPage() {
     enabled: canQuery,
     retry: false,
   });
-  const accountId = identity.data?.account.id;
+  const accountId = identity.data?.account?.id;
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const agents = useQuery({
     ...tenantAgentsQueryOptions(client, tenantId),
@@ -150,6 +151,7 @@ export function SurpriseRoomPage() {
   const spinRunIdRef = useRef(0);
   const spinTimerRef = useRef<number | undefined>(undefined);
   const targetRoomRef = useRef<TeamHubRoomListItem | undefined>(undefined);
+  const markReadInFlightRef = useRef(false);
 
   const handleForcedMute = useCallback(
     () => updatePreferences({ soundEnabled: false }),
@@ -173,8 +175,27 @@ export function SurpriseRoomPage() {
     };
   }, []);
 
-  const allRooms = useMemo(
-    () => (Array.isArray(rooms.data?.items) ? rooms.data.items : []),
+  const allRooms = useMemo<TeamHubRoomListItem[]>(
+    () =>
+      (Array.isArray(rooms.data?.items) ? rooms.data.items : [])
+        .filter((item): item is TeamHubRoomListItem => Boolean(item?.id))
+        .map((item): TeamHubRoomListItem => {
+          const safeName = typeof item.name === "string" ? item.name : "";
+          const normalized: TeamHubRoomListItem = {
+            ...item,
+            name: safeName,
+          };
+          if (item.direct_peer) {
+            normalized.direct_peer = {
+              ...item.direct_peer,
+              display_name:
+                typeof item.direct_peer.display_name === "string"
+                  ? item.direct_peer.display_name
+                  : safeName,
+            };
+          }
+          return normalized;
+        }),
     [rooms.data?.items],
   );
   const spinableRooms = useMemo(() => roomsToSpin(allRooms), [allRooms]);
@@ -475,7 +496,7 @@ export function SurpriseRoomPage() {
   }, [tenantId]);
 
   const handleTogglePin = useCallback(() => {
-    if (!shownRoom || phase !== "landed") return;
+    if (!shownRoom || phase !== "landed" || pinMutation.isPending) return;
     const nextPinned = !shownRoom.pinned_at;
     const title = surpriseRoomTitle(shownRoom);
     pinMutation.mutate(
@@ -499,10 +520,17 @@ export function SurpriseRoomPage() {
   const markReadCursor = shownRoom ? roomMarkReadCursor(shownRoom) : undefined;
 
   const handleMarkRead = useCallback(() => {
-    if (!shownRoom || markReadCursor === undefined || phase !== "landed") {
+    if (
+      !shownRoom ||
+      markReadCursor === undefined ||
+      phase !== "landed" ||
+      markReadMutation.isPending ||
+      markReadInFlightRef.current
+    ) {
       return;
     }
     const title = surpriseRoomTitle(shownRoom);
+    markReadInFlightRef.current = true;
     markReadMutation.mutate(
       { roomId: shownRoom.id, throughRoomSeq: markReadCursor },
       {
@@ -511,6 +539,9 @@ export function SurpriseRoomPage() {
             message: t(dm.markReadFailed, { title }),
             tone: "danger",
           });
+        },
+        onSettled: () => {
+          markReadInFlightRef.current = false;
         },
         onSuccess: () => {
           sound.playMarkRead();
@@ -532,10 +563,13 @@ export function SurpriseRoomPage() {
   const shortcutHandlersRef = useRef({
     activeChatHref,
     chatsPath,
+    closePeek: () => setPeekOpen(false),
     handleMarkRead,
     handleSkipToday,
     handleTogglePin,
-    markReadAvailable: markReadCursor !== undefined,
+    markReadAvailable:
+      markReadCursor !== undefined && !markReadMutation.isPending,
+    peekOpen,
     phase,
     spin,
     togglePeek: () => setPeekOpen((open) => !open),
@@ -549,10 +583,13 @@ export function SurpriseRoomPage() {
     shortcutHandlersRef.current = {
       activeChatHref,
       chatsPath,
+      closePeek: () => setPeekOpen(false),
       handleMarkRead,
       handleSkipToday,
       handleTogglePin,
-      markReadAvailable: markReadCursor !== undefined,
+      markReadAvailable:
+        markReadCursor !== undefined && !markReadMutation.isPending,
+      peekOpen,
       phase,
       spin,
       togglePeek: () => setPeekOpen((open) => !open),
@@ -571,6 +608,12 @@ export function SurpriseRoomPage() {
       const lower = event.key.toLowerCase();
 
       if (event.code === "Space" || event.key === " ") {
+        if (
+          isInteractiveControlElement(document.activeElement) ||
+          isInteractiveControlElement(event.target)
+        ) {
+          return;
+        }
         event.preventDefault();
         handlers.spin();
         return;
@@ -580,15 +623,22 @@ export function SurpriseRoomPage() {
         handlers.phase === "landed" &&
         handlers.activeChatHref
       ) {
-        const activeTag = (document.activeElement as HTMLElement | null)
-          ?.tagName;
-        if (activeTag === "BUTTON" || activeTag === "A") return;
+        if (
+          isInteractiveControlElement(document.activeElement) ||
+          isInteractiveControlElement(event.target)
+        ) {
+          return;
+        }
         event.preventDefault();
         void navigate(handlers.activeChatHref);
         return;
       }
       if (event.key === "Escape") {
         event.preventDefault();
+        if (handlers.peekOpen) {
+          handlers.closePeek();
+          return;
+        }
         void navigate(handlers.chatsPath);
         return;
       }
@@ -602,13 +652,15 @@ export function SurpriseRoomPage() {
         handlers.handleTogglePin();
         return;
       }
-      if (
-        lower === "e" &&
-        handlers.phase === "landed" &&
-        handlers.markReadAvailable
-      ) {
-        event.preventDefault();
-        handlers.handleMarkRead();
+      if (lower === "e") {
+        if (
+          handlers.phase === "landed" &&
+          handlers.markReadAvailable &&
+          !markReadInFlightRef.current
+        ) {
+          event.preventDefault();
+          handlers.handleMarkRead();
+        }
         return;
       }
       if (lower === "x" && handlers.phase === "landed") {
@@ -668,6 +720,8 @@ export function SurpriseRoomPage() {
   const currentModeLabel =
     modeItems.find((item) => item.id === mode)?.label ?? t(dm.modeAll);
 
+  const goToLabel = t(m.surpriseGoTo, { title: shownTitle ?? "" });
+
   const stageCard = shownRoom ? (
     <motionElem.div
       animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -702,21 +756,33 @@ export function SurpriseRoomPage() {
         actions={
           phase === "landed" && activeChatHref ? (
             <>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                 <Link
-                  className={buttonClassName({ tone: "primary" })}
+                  aria-label={goToLabel}
+                  className={cn(
+                    buttonClassName({ tone: "primary" }),
+                    "min-w-0 max-w-full sm:max-w-56",
+                  )}
+                  title={goToLabel}
                   to={activeChatHref}
                 >
-                  <span>{t(m.surpriseGoTo, { title: shownTitle ?? "" })}</span>
-                  <Icon icon={ArrowUpRight01Icon} size={14} />
-                  <RoomDeckKbd className="hidden sm:inline-flex" onAction>
+                  <span className="min-w-0 truncate">{goToLabel}</span>
+                  <Icon
+                    className="shrink-0"
+                    icon={ArrowUpRight01Icon}
+                    size={14}
+                  />
+                  <RoomDeckKbd
+                    className="hidden shrink-0 sm:inline-flex"
+                    onAction
+                  >
                     ↵
                   </RoomDeckKbd>
                 </Link>
                 <Button onClick={spin} tone="secondary" type="button">
-                  <Icon icon={ShuffleIcon} size={14} />
+                  <Icon className="shrink-0" icon={ShuffleIcon} size={14} />
                   <span>{t(m.surpriseSpinAgain)}</span>
-                  <RoomDeckKbd className="hidden sm:inline-flex">
+                  <RoomDeckKbd className="hidden shrink-0 sm:inline-flex">
                     Space
                   </RoomDeckKbd>
                 </Button>
@@ -928,7 +994,7 @@ export function SurpriseRoomPage() {
                   <button
                     aria-pressed={preferences.excludeChannels}
                     className={cn(
-                      "inline-flex h-7 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "inline-flex min-h-10 items-center rounded-md border px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 sm:min-h-0 sm:px-2",
                       preferences.excludeChannels
                         ? "border-border-hover bg-card text-foreground"
                         : "border-transparent bg-muted text-muted-foreground hover:text-foreground",
@@ -948,7 +1014,7 @@ export function SurpriseRoomPage() {
                   <button
                     aria-pressed={preferences.excludeAnotherMe}
                     className={cn(
-                      "inline-flex h-7 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "inline-flex min-h-10 items-center rounded-md border px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 sm:min-h-0 sm:px-2",
                       preferences.excludeAnotherMe
                         ? "border-border-hover bg-card text-foreground"
                         : "border-transparent bg-muted text-muted-foreground hover:text-foreground",
@@ -966,7 +1032,7 @@ export function SurpriseRoomPage() {
                 ) : null}
                 {skippedIds.length > 0 ? (
                   <button
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-muted px-2 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex min-h-10 items-center gap-1 rounded-md border border-border bg-muted px-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 sm:min-h-0 sm:px-2"
                     data-voice-risk="confirm"
                     onClick={handleResetSkipped}
                     type="button"
@@ -986,7 +1052,7 @@ export function SurpriseRoomPage() {
           {/* Accessible status announcement */}
           <p
             className={cn(
-              "text-sm font-medium text-muted-foreground",
+              "min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-sm font-medium text-muted-foreground",
               phase === "landed" && "text-foreground",
             )}
             role="status"
@@ -1031,6 +1097,7 @@ export function SurpriseRoomPage() {
               {preferences.style === "orbital-dial" ? (
                 <OrbitalSurpriseDial
                   activeRoomId={shownRoom?.id}
+                  activeRoomTitle={shownTitle}
                   candidates={modeCandidates}
                   phase={phase}
                   reducedMotion={reducedMotion}
@@ -1039,7 +1106,7 @@ export function SurpriseRoomPage() {
                 />
               ) : preferences.style === "split-flap" ? (
                 <SplitFlapHeaderStrip
-                  code={`${String(modeCandidates.length).padStart(2, "0")} RM`}
+                  code={t(dm.flapRoomCount, { count: modeCandidates.length })}
                   reducedMotion={reducedMotion}
                   subtitle={currentModeLabel}
                   tag={t(dm.flapModeTag)}
@@ -1078,15 +1145,31 @@ export function SurpriseRoomPage() {
               {trailRooms.map((item) => {
                 const active = item.id === shownRoom?.id && phase === "landed";
                 const name = surpriseRoomTitle(item);
-                const members = Array.isArray(item.member_preview)
-                  ? item.member_preview
-                  : item.direct_peer
-                    ? [item.direct_peer]
-                    : [];
+                const members = (
+                  Array.isArray(item.member_preview)
+                    ? item.member_preview
+                    : item.direct_peer
+                      ? [item.direct_peer]
+                      : []
+                )
+                  .filter((member): member is NonNullable<typeof member> =>
+                    Boolean(member?.id),
+                  )
+                  .map((member) => ({
+                    ...member,
+                    display_name:
+                      typeof member.display_name === "string"
+                        ? member.display_name
+                        : "",
+                    kind:
+                      member.kind === "agent"
+                        ? ("agent" as const)
+                        : ("human" as const),
+                  }));
                 return (
                   <button
                     className={cn(
-                      "inline-flex max-w-44 items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "inline-flex min-h-10 max-w-44 items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0",
                       active
                         ? "border-app-focus bg-card text-foreground shadow-sm"
                         : "border-border bg-muted text-muted-foreground hover:bg-card hover:text-foreground",

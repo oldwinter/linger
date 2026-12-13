@@ -32,9 +32,11 @@ import {
 import { RoomHeaderMenu } from "./room-header-menu";
 import {
   AgentRowMenu,
+  type MarkAllRoomsReadResult,
   NavRowInlineRename,
   RoomMentionMenu,
   useAgentRename,
+  useMarkAllRoomsRead,
 } from "./room-nav-actions";
 import { tenantAgentsQueryKey, tenantRoomsQueryKey } from "./room-queries";
 
@@ -268,6 +270,73 @@ describe("Mark as read", () => {
         queryClient.getQueryData<TeamHubRoomPage>(roomsKey)?.items[0],
       ).toMatchObject({ read_through_room_seq: 12 }),
     );
+  });
+
+  it("returns exact acknowledged and failed Room IDs from useMarkAllRoomsRead (#999)", async () => {
+    const server = new TeamHubTestServer().allowUnhandledRoutes();
+    server.on("PUT", readStatePath, ({ body, params }) => {
+      if (params.roomId === "room-other") {
+        return teamHubErrorResponse(500, "INTERNAL_ERROR", "Backend error");
+      }
+      const update = body as ReadStateRequest["body"];
+      return {
+        read_through_room_seq: update.through_room_seq,
+        room_id: params.roomId,
+        updated_at: "2026-11-15T09:00:00Z",
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const rooms: TeamHubRoomListItem[] = [
+      directRoom(),
+      { ...otherRoom(), latest_message: latestMessage(9) },
+    ];
+    queryClient.setQueryData<TeamHubRoomPage>(roomsKey, {
+      items: rooms,
+      page: { has_more: false },
+    });
+
+    let capturedResult: MarkAllRoomsReadResult | undefined;
+    function MarkAllHarness() {
+      const markAll = useMarkAllRoomsRead(tenantId);
+      return (
+        <button
+          onClick={() => {
+            void markAll.markAll(rooms).then((res) => {
+              capturedResult = res;
+            });
+          }}
+          type="button"
+        >
+          Run mark all
+        </button>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
+          <MarkAllHarness />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Run mark all" }));
+
+    await waitFor(() => expect(capturedResult).toBeDefined());
+    expect(capturedResult).toEqual({
+      acknowledgedRoomIds: ["room-direct"],
+      failed: 1,
+      failedRoomIds: ["room-other"],
+      message: "1 marked read, 1 failed.",
+      read: 1,
+    });
+
+    const updatedPage = queryClient.getQueryData<TeamHubRoomPage>(roomsKey)!;
+    expect(updatedPage.items[0]?.unread_message_count).toBe(0);
+    expect(updatedPage.items[1]?.unread_message_count).toBe(2);
   });
 });
 

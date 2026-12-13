@@ -27,7 +27,7 @@ import type { RoomDeckStyle } from "./room-deck-preferences";
 export type RoomDeckRouteKind = "catch-up" | "surprise" | "awake";
 
 const DECK_CHIP_BUTTON_CLASS =
-  "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none";
+  "inline-flex min-h-10 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:h-8 sm:min-h-0";
 
 /** Sculpted Raycast-grade physical keycap matching Desktop Quick Panel & HUD Island. */
 export function RoomDeckKbd({
@@ -117,7 +117,7 @@ export function RoomDeckSwitcher({
           <Link
             aria-current={selected ? "page" : undefined}
             className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+              "inline-flex min-h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:h-7 sm:min-h-0",
               selected
                 ? "bg-card text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
@@ -196,7 +196,7 @@ export function RoomDeckStyleControls({
             <button
               aria-checked={checked}
               className={cn(
-                "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                "inline-flex min-h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:h-7 sm:min-h-0",
                 checked
                   ? "bg-card text-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground",
@@ -224,6 +224,7 @@ export function RoomDeckStyleControls({
           aria-pressed={soundEnabled}
           className={cn(
             DECK_CHIP_BUTTON_CLASS,
+            "min-w-10 justify-center sm:min-w-0",
             soundEnabled
               ? "border-border-hover bg-card text-foreground shadow-sm"
               : "border-border bg-muted text-muted-foreground hover:text-foreground",
@@ -266,7 +267,7 @@ export function RoomDeckPageShell({
         className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas px-4 py-5 sm:px-6 sm:py-6"
         data-deck-style={style}
       >
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
+        <div className="mx-auto flex w-full min-w-0 max-w-2xl flex-col gap-4">
           {children}
         </div>
       </main>
