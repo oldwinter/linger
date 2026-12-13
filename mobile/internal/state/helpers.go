@@ -63,6 +63,62 @@ func (s *AppStore) Helpers() []helpers.Helper {
 	return cloneHelpers(s.helpers)
 }
 
+// ReconcileHelperReceipt merges an authoritative server-created helper receipt
+// into the active host's in-memory helper projection when a post-create refresh
+// fails or returns an incomplete snapshot. Strictly guarded by client identity
+// and tenantID so a stale receipt can never leak across hosts or tenants.
+func (s *AppStore) ReconcileHelperReceipt(client *api.Client, tenantID string, h helpers.Helper) bool {
+	hid := strings.TrimSpace(h.ID)
+	tid := strings.TrimSpace(tenantID)
+	if client == nil || hid == "" || tid == "" {
+		return false
+	}
+	reconciled := h
+	reconciled.Goals = append([]helpers.Goal(nil), h.Goals...)
+	reconciled.PendingDecisions = append([]helpers.PendingDecision(nil), h.PendingDecisions...)
+	reconciled.Reminders = append([]helpers.Reminder(nil), h.Reminders...)
+	reconciled.Sources = append([]helpers.SourceNote(nil), h.Sources...)
+	reconciled.CollaborationRooms = append([]helpers.CollaborationRoom(nil), h.CollaborationRooms...)
+	reconciled.RecoveredDrafts = append([]helpers.RecoveredDraft(nil), h.RecoveredDrafts...)
+
+	s.mu.Lock()
+	if s.client != client || (s.tenantID != "" && s.tenantID != tid) {
+		s.mu.Unlock()
+		return false
+	}
+	// Advance refresh sequence so any older in-flight RefreshActiveHost started
+	// before this reconciliation cannot overwrite the authoritative receipt.
+	s.refreshSeq++
+	s.appliedRefreshSeq = s.refreshSeq
+	updated := false
+	next := make([]helpers.Helper, 0, len(s.helpers)+1)
+	for _, cur := range s.helpers {
+		if cur.ID == hid || (reconciled.AgentID != "" && cur.AgentID == reconciled.AgentID) {
+			next = append(next, reconciled)
+			updated = true
+		} else {
+			next = append(next, cur)
+		}
+	}
+	if !updated {
+		next = append(next, reconciled)
+	}
+	sort.Slice(next, func(i, j int) bool {
+		if next[i].IsArchived() != next[j].IsArchived() {
+			return !next[i].IsArchived()
+		}
+		if !next[i].UpdatedAt.Equal(next[j].UpdatedAt) {
+			return next[i].UpdatedAt.After(next[j].UpdatedAt)
+		}
+		return next[i].Name < next[j].Name
+	})
+	s.helpers = next
+	s.attachRecoveredDraftsLocked()
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
 // HelperRecoveredDrafts returns quarantined offline drafts for the active host.
 func (s *AppStore) HelperRecoveredDrafts() []helpers.RecoveredDraft {
 	s.mu.RLock()
@@ -608,6 +664,27 @@ func ProjectHelpersFromRaw(
 		return out[i].Name < out[j].Name
 	})
 	return out
+}
+
+// MapWorkItemToGoal maps an authoritative TeamHub WorkItem into a Helper Goal.
+func MapWorkItemToGoal(wi api.WorkItem, hasPendingDecision bool) helpers.Goal {
+	status := mapWorkItemToGoalStatus(wi, hasPendingDecision)
+	parallelRunning := 0
+	if status == "running" {
+		parallelRunning = 1
+	}
+	return helpers.Goal{
+		ID:              wi.ID,
+		WorkItemID:      wi.ID,
+		Title:           wi.Title,
+		Description:     wi.Description,
+		DoneCriteria:    wi.Description,
+		Status:          status,
+		ParallelRunning: parallelRunning,
+		ParallelTotal:   max(parallelRunning, 1),
+		Summary:         wi.Description,
+		UpdatedAt:       wi.UpdatedAt,
+	}
 }
 
 func mapWorkItemToGoalStatus(wi api.WorkItem, hasPendingDecision bool) string {

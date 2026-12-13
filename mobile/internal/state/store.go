@@ -177,6 +177,8 @@ type AppStore struct {
 	connSessionCancel  context.CancelFunc
 	refreshRunning     bool
 	refreshPending     bool
+	refreshSeq         uint64
+	appliedRefreshSeq  uint64
 	pendingRoutines    routineRooms
 	routineSession     *routineSession
 	streamSeen         bool
@@ -1456,11 +1458,23 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	return s.refreshActiveHost(ctx, nil)
 }
 
+func (s *AppStore) isRefreshSuperseded(connGen uint64, client *api.Client, seq uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.connGen != connGen || s.client != client || seq < s.appliedRefreshSeq
+}
+
 func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) error {
-	client, connGen := s.activeClientAndGen()
+	s.mu.Lock()
+	client := s.client
+	connGen := s.connGen
 	if client == nil {
+		s.mu.Unlock()
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
+	s.refreshSeq++
+	myRefreshSeq := s.refreshSeq
+	s.mu.Unlock()
 
 	me, err := client.GetMe(ctx)
 	if err != nil {
@@ -1492,7 +1506,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	var runningTasks []api.TenantRunningTask
 	runningRoomSet := map[string]bool{}
 	var workItems []api.WorkItem
-	var roomsLoaded, directoryComplete bool
+	var roomsLoaded, directoryComplete, agentsLoaded, workItemsLoaded bool
 	var notes []api.PocketNote
 	var docs []api.Document
 	var computers []api.LocalComputer
@@ -1587,9 +1601,11 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 					}
 				}
 				agents = activeOnly
+				agentsLoaded = true
 			} else if ag, fallbackErr := client.ListTenantAgents(ctx, tenantID); fallbackErr == nil {
 				agents = ag.Items
 				allAgents = ag.Items
+				agentsLoaded = true
 			}
 		})
 		runBounded(func() {
@@ -1605,6 +1621,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		runBounded(func() {
 			if wp, wErr := client.ListWorkItems(ctx, tenantID, "", 50, ""); wErr == nil {
 				workItems = wp.Items
+				workItemsLoaded = true
 			}
 		})
 		runBounded(func() {
@@ -1658,6 +1675,10 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		}
 	}
 
+	if s.isRefreshSuperseded(connGen, client, myRefreshSeq) {
+		return nil
+	}
+
 	// Reconcile membership even on directory or unrelated invalidations.
 	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
 		return err
@@ -1682,6 +1703,10 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		s.mu.Unlock()
 		return context.Canceled
 	}
+	if myRefreshSeq < s.appliedRefreshSeq {
+		s.mu.Unlock()
+		return nil
+	}
 	// Pairing may select another profile before it replaces this client.
 	// Only persist the identity for the host bound to this generation.
 	current, err := s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, tenantID)
@@ -1693,10 +1718,18 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		s.mu.Unlock()
 		return context.Canceled
 	}
+	s.appliedRefreshSeq = myRefreshSeq
 	s.identity = &me
 	s.tenants = tenants
 	if !roomsLoaded && tenantID == s.tenantID {
 		rooms = append([]api.RoomListItem(nil), s.rooms...)
+	}
+	if !agentsLoaded && tenantID == s.tenantID {
+		agents = append([]api.TenantAgent(nil), s.agents...)
+		allAgents = append([]api.TenantAgent(nil), s.allHelperAgents...)
+	}
+	if !workItemsLoaded && tenantID == s.tenantID {
+		workItems = append([]api.WorkItem(nil), s.workItems...)
 	}
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
@@ -1780,7 +1813,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		// Re-verify generation before touching SQLite cache so a concurrent
 		// Disconnect() cannot race with cache writes or stats updates.
 		s.mu.RLock()
-		stillCurrent := s.connGen == connGen && s.client == client && s.cacheStore == cs
+		stillCurrent := s.connGen == connGen && s.client == client && s.cacheStore == cs && myRefreshSeq >= s.appliedRefreshSeq
 		s.mu.RUnlock()
 		if !stillCurrent {
 			return context.Canceled

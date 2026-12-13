@@ -14,19 +14,32 @@ import (
 )
 
 type pendingHelperCreateAttempt struct {
+	hostKey      string
 	tenantID     string
 	name         string
 	kind         helpers.Kind
 	createdAgent api.TenantAgent
 	agentID      string
 	directRoomID string
+	createdGoal  *api.WorkItem
 	goalCreated  bool
 	reminderDone bool
 	sourceDone   bool
 	updatedAt    time.Time
 }
 
-func (r *Runtime) lookupCreateAttempt(key, tenantID, name string, kind helpers.Kind) *pendingHelperCreateAttempt {
+func helperCreateHostKey(snap state.Snapshot, client *api.Client) string {
+	var hostID, baseURL string
+	if snap.ActiveHost != nil {
+		hostID = strings.TrimSpace(snap.ActiveHost.ID)
+	}
+	if client != nil {
+		baseURL = strings.TrimSpace(client.BaseURL())
+	}
+	return hostID + "|" + baseURL
+}
+
+func (r *Runtime) lookupCreateAttempt(key, hostKey, tenantID, name string, kind helpers.Kind) *pendingHelperCreateAttempt {
 	if key == "" {
 		return nil
 	}
@@ -36,10 +49,14 @@ func (r *Runtime) lookupCreateAttempt(key, tenantID, name string, kind helpers.K
 	if att == nil {
 		return nil
 	}
-	if att.tenantID != tenantID || att.name != name || att.kind != kind {
+	if att.hostKey != hostKey || att.tenantID != tenantID || att.name != name || att.kind != kind {
 		return nil
 	}
 	cp := *att
+	if att.createdGoal != nil {
+		wiCopy := *att.createdGoal
+		cp.createdGoal = &wiCopy
+	}
 	return &cp
 }
 
@@ -67,7 +84,205 @@ func (r *Runtime) saveCreateAttempt(key string, att pendingHelperCreateAttempt) 
 		}
 	}
 	cp := att
+	if att.createdGoal != nil {
+		wiCopy := *att.createdGoal
+		cp.createdGoal = &wiCopy
+	}
 	r.createAttempts[key] = &cp
+}
+
+type helperCreateReceipt struct {
+	client       *api.Client
+	hostKey      string
+	tenantID     string
+	fallbackName string
+	fallbackKind helpers.Kind
+	fallbackDesc string
+	fallbackRule string
+	agent        api.TenantAgent
+	directRoomID string
+	createdGoal  *api.WorkItem
+}
+
+func helperHasGoal(h helpers.Helper, goalID string) bool {
+	gid := strings.TrimSpace(goalID)
+	if gid == "" {
+		return false
+	}
+	for _, g := range h.Goals {
+		if g.ID == gid || g.WorkItemID == gid {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) isSameHelperHostTenant(snap state.Snapshot, client *api.Client, hostKey, tenantID string) bool {
+	if client == nil || r.store.Client() != client {
+		return false
+	}
+	if helperCreateHostKey(snap, client) != hostKey {
+		return false
+	}
+	return snap.TenantID == "" || snap.TenantID == tenantID
+}
+
+// reconcileCreatedHelperMutation refreshes store state after a helper creation
+// and preserves authoritative server receipts (created agent, direct room ID,
+// and initial goal) when RefreshActiveHost fails transiently or returns a stale
+// / incomplete projection. Never fabricates unreturned fields and never applies
+// a receipt after the active host or tenant has changed.
+func (r *Runtime) reconcileCreatedHelperMutation(ctx context.Context, rec helperCreateReceipt) (helpers.Helper, state.Snapshot) {
+	agentID := strings.TrimSpace(rec.agent.Actor.ID)
+	directRoomID := strings.TrimSpace(rec.directRoomID)
+	if directRoomID == "" && rec.agent.DirectRoomID != nil {
+		directRoomID = strings.TrimSpace(*rec.agent.DirectRoomID)
+	}
+	createdGoalID := ""
+	if rec.createdGoal != nil {
+		createdGoalID = strings.TrimSpace(rec.createdGoal.ID)
+	}
+
+	needsReceipt := func(h helpers.Helper, found bool) bool {
+		if !found {
+			return true
+		}
+		if directRoomID != "" && strings.TrimSpace(h.RoomID) == "" {
+			return true
+		}
+		if createdGoalID != "" && !helperHasGoal(h, createdGoalID) {
+			return true
+		}
+		return false
+	}
+
+	readCandidate := func() (helpers.Helper, bool, state.Snapshot, bool) {
+		snap := r.store.Snapshot()
+		same := r.isSameHelperHostTenant(snap, rec.client, rec.hostKey, rec.tenantID)
+		if !same {
+			return helpers.Helper{}, false, snap, false
+		}
+		h, found := findHelperInSnapshot(snap, agentID)
+		return h, found, snap, true
+	}
+
+	refreshErr := r.store.RefreshActiveHost(ctx)
+	h, found, snap, sameHostTenant := readCandidate()
+	if refreshErr == nil && sameHostTenant && needsReceipt(h, found) && ctx.Err() == nil {
+		// One bounded re-refresh to absorb server-side read lag before merging
+		// the authoritative receipts directly.
+		_ = r.store.RefreshActiveHost(ctx)
+		h, found, snap, sameHostTenant = readCandidate()
+	}
+
+	if needsReceipt(h, found) {
+		if !found {
+			displayName := strings.TrimSpace(rec.agent.Actor.DisplayName)
+			if displayName == "" {
+				displayName = strings.TrimSpace(rec.fallbackName)
+			}
+			kind := rec.fallbackKind
+			if rec.agent.HelperPurpose != nil {
+				if parsed, ok := helpers.NormalizeKind(*rec.agent.HelperPurpose); ok {
+					kind = parsed
+				}
+			}
+			desc := strings.TrimSpace(rec.agent.Description)
+			if desc == "" {
+				desc = strings.TrimSpace(rec.fallbackDesc)
+			}
+			rule := strings.TrimSpace(rec.fallbackRule)
+			if rec.agent.HelperRule != nil && strings.TrimSpace(*rec.agent.HelperRule) != "" {
+				rule = strings.TrimSpace(*rec.agent.HelperRule)
+			}
+			avatarKey := ""
+			if rec.agent.AvatarKey != nil {
+				avatarKey = *rec.agent.AvatarKey
+			}
+			avatarURL := ""
+			if rec.agent.AvatarImageURL != nil {
+				avatarURL = *rec.agent.AvatarImageURL
+			}
+			h = helpers.Helper{
+				ID:                 agentID,
+				TenantID:           rec.tenantID,
+				AgentID:            agentID,
+				Name:               displayName,
+				Kind:               kind,
+				Description:        desc,
+				Rule:               rule,
+				AvatarKey:          avatarKey,
+				AvatarImageURL:     avatarURL,
+				UpdatedAt:          rec.agent.UpdatedAt,
+				Goals:              []helpers.Goal{},
+				PendingDecisions:   []helpers.PendingDecision{},
+				Reminders:          []helpers.Reminder{},
+				Sources:            []helpers.SourceNote{},
+				CollaborationRooms: []helpers.CollaborationRoom{},
+				RecoveredDrafts:    []helpers.RecoveredDraft{},
+				CanDelete:          rec.agent.AgentType != "another_me",
+			}
+		}
+
+		if directRoomID != "" && strings.TrimSpace(h.RoomID) == "" {
+			h.RoomID = directRoomID
+			hasRoom := false
+			for _, cr := range h.CollaborationRooms {
+				if cr.RoomID == directRoomID {
+					hasRoom = true
+					break
+				}
+			}
+			if !hasRoom {
+				primary := helpers.CollaborationRoom{
+					RoomID:      directRoomID,
+					RoomName:    h.Name,
+					RoomKind:    "direct",
+					CanRemove:   false,
+					IsPrimaryDM: true,
+				}
+				nextRooms := make([]helpers.CollaborationRoom, 0, len(h.CollaborationRooms)+1)
+				nextRooms = append(nextRooms, primary)
+				nextRooms = append(nextRooms, h.CollaborationRooms...)
+				h.CollaborationRooms = nextRooms
+			}
+		}
+
+		if createdGoalID != "" && !helperHasGoal(h, createdGoalID) {
+			goal := state.MapWorkItemToGoal(*rec.createdGoal, len(h.PendingDecisions) > 0)
+			nextGoals := make([]helpers.Goal, 0, len(h.Goals)+1)
+			nextGoals = append(nextGoals, h.Goals...)
+			nextGoals = append(nextGoals, goal)
+			h.Goals = nextGoals
+			activeGoals := 0
+			runningGoals := 0
+			for _, g := range h.Goals {
+				if g.Status != "completed" {
+					activeGoals++
+				}
+				if g.Status == "running" || g.ParallelRunning > 0 {
+					runningGoals++
+				}
+			}
+			h.ActiveGoalCount = activeGoals
+			if runningGoals > h.RunningCount {
+				h.RunningCount = runningGoals
+			}
+			if !goal.UpdatedAt.IsZero() && goal.UpdatedAt.After(h.UpdatedAt) {
+				h.UpdatedAt = goal.UpdatedAt
+			}
+		}
+
+		if sameHostTenant && agentID != "" && r.store.ReconcileHelperReceipt(rec.client, rec.tenantID, h) {
+			snap = r.store.Snapshot()
+			if reconciled, ok := findHelperInSnapshot(snap, agentID); ok {
+				h = reconciled
+			}
+		}
+	}
+
+	r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
+	return h, snap
 }
 
 // HelperDetailDTO is returned by helpers.detail.
@@ -426,6 +641,7 @@ func (r *Runtime) handleHelpersFromConversationCommit(ctx context.Context, paylo
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
+	hostKey := helperCreateHostKey(r.store.Snapshot(), client)
 
 	req := api.HelperFromConversationRequest{
 		Confirmed:         true,
@@ -468,10 +684,22 @@ func (r *Runtime) handleHelpersFromConversationCommit(ctx context.Context, paylo
 
 	resp, err := client.CreateOrReuseHelperFromConversation(ctx, tenantID, req, strings.TrimSpace(p.IdempotencyKey))
 	if err == nil {
-		_ = r.store.RefreshActiveHost(ctx)
-		r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
-		snap := r.store.Snapshot()
-		h, _ := findHelperInSnapshot(snap, resp.Agent.Actor.ID)
+		fallbackKind, _ := helpers.NormalizeKind(p.Kind)
+		if fallbackKind == "" {
+			fallbackKind = helpers.KindGoal
+		}
+		h, snap := r.reconcileCreatedHelperMutation(ctx, helperCreateReceipt{
+			client:       client,
+			hostKey:      hostKey,
+			tenantID:     tenantID,
+			fallbackName: strings.TrimSpace(p.Name),
+			fallbackKind: fallbackKind,
+			fallbackDesc: summary,
+			fallbackRule: strings.TrimSpace(p.Rule),
+			agent:        resp.Agent,
+			directRoomID: resp.DirectRoomID,
+			createdGoal:  resp.CreatedWorkItem,
+		})
 		return map[string]any{
 			"action":         resp.Action,
 			"helper":         h,
@@ -551,6 +779,7 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 	if err != nil {
 		return nil, "NOT_CONNECTED", err
 	}
+	hostKey := helperCreateHostKey(r.store.Snapshot(), client)
 
 	// If reusing confirmed lessons from an existing (active or archived) helper,
 	// prefer the authoritative server preview+commit handoff API with SHA-256 verification.
@@ -596,27 +825,22 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 					},
 				}, strings.TrimSpace(p.IdempotencyKey))
 				if cErr == nil {
-					_ = r.store.RefreshActiveHost(ctx)
-					r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
-					after := r.store.Snapshot()
-					createdID := strings.TrimSpace(commitResp.TargetAgent.Actor.ID)
-					h, exists := findHelperInSnapshot(after, createdID)
-					if !exists {
-						dm := ""
-						if commitResp.DirectRoomID != nil {
-							dm = *commitResp.DirectRoomID
-						}
-						h = helpers.Helper{
-							ID:          createdID,
-							TenantID:    tenantID,
-							AgentID:     createdID,
-							RoomID:      dm,
-							Name:        name,
-							Kind:        kind,
-							Description: strings.TrimSpace(p.Description),
-							Rule:        strings.TrimSpace(p.Rule),
-						}
+					dm := ""
+					if commitResp.DirectRoomID != nil {
+						dm = strings.TrimSpace(*commitResp.DirectRoomID)
 					}
+					h, after := r.reconcileCreatedHelperMutation(ctx, helperCreateReceipt{
+						client:       client,
+						hostKey:      hostKey,
+						tenantID:     tenantID,
+						fallbackName: name,
+						fallbackKind: kind,
+						fallbackDesc: strings.TrimSpace(p.Description),
+						fallbackRule: strings.TrimSpace(p.Rule),
+						agent:        commitResp.TargetAgent,
+						directRoomID: dm,
+						createdGoal:  commitResp.CreatedWorkItem,
+					})
 					return HelperMutationDTO{
 						Helper:       h,
 						Helpers:      nonNilSlice(after.Helpers),
@@ -645,7 +869,7 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 	// On partial-failure retries sharing the same idempotency_key, resume from the
 	// already-created helper so retries NEVER duplicate the helper or its initial goal.
 	var att pendingHelperCreateAttempt
-	if prevAtt := r.lookupCreateAttempt(baseKey, tenantID, name, kind); prevAtt != nil {
+	if prevAtt := r.lookupCreateAttempt(baseKey, hostKey, tenantID, name, kind); prevAtt != nil {
 		att = *prevAtt
 	} else {
 		rtCfg := resolveDefaultHelperRuntime(ctx, client, tenantID, r.store.Snapshot(), p.ComputerID, p.Model)
@@ -684,6 +908,7 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 			}
 		}
 		att = pendingHelperCreateAttempt{
+			hostKey:      hostKey,
 			tenantID:     tenantID,
 			name:         name,
 			kind:         kind,
@@ -718,7 +943,8 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 		if directRoomID != "" {
 			wiIn.OriginRoomID = &directRoomID
 		}
-		if _, wiErr := client.CreateWorkItemIdempotent(ctx, tenantID, wiIn, goalKey); wiErr != nil {
+		createdWI, wiErr := client.CreateWorkItemIdempotent(ctx, tenantID, wiIn, goalKey)
+		if wiErr != nil {
 			_ = r.store.RefreshActiveHost(ctx)
 			r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
 			return map[string]any{
@@ -731,6 +957,8 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 				"underlying_code": classifyHelperAPIError(wiErr),
 			}, "HELPER_CREATED_INITIAL_GOAL_FAILED", fmt.Errorf("corebridge: helper created, but creating initial goal failed: %w", wiErr)
 		}
+		wiCopy := createdWI
+		att.createdGoal = &wiCopy
 		att.goalCreated = true
 		r.saveCreateAttempt(baseKey, att)
 	}
@@ -812,27 +1040,18 @@ func (r *Runtime) handleHelpersCreate(ctx context.Context, payload json.RawMessa
 		r.saveCreateAttempt(baseKey, att)
 	}
 
-	_ = r.store.RefreshActiveHost(ctx)
-	r.coalescer.MarkDirty("helpers", "rooms", "work", "library")
-	snap := r.store.Snapshot()
-	h, found := findHelperInSnapshot(snap, agentID)
-	if !found {
-		displayName := strings.TrimSpace(createdAgent.Actor.DisplayName)
-		if displayName == "" {
-			displayName = name
-		}
-		h = helpers.Helper{
-			ID:          agentID,
-			TenantID:    tenantID,
-			AgentID:     agentID,
-			RoomID:      directRoomID,
-			Name:        displayName,
-			Kind:        kind,
-			Description: createdAgent.Description,
-			Rule:        strings.TrimSpace(p.Rule),
-			UpdatedAt:   createdAgent.UpdatedAt,
-		}
-	}
+	h, snap := r.reconcileCreatedHelperMutation(ctx, helperCreateReceipt{
+		client:       client,
+		hostKey:      hostKey,
+		tenantID:     tenantID,
+		fallbackName: name,
+		fallbackKind: kind,
+		fallbackDesc: strings.TrimSpace(p.Description),
+		fallbackRule: strings.TrimSpace(p.Rule),
+		agent:        createdAgent,
+		directRoomID: directRoomID,
+		createdGoal:  att.createdGoal,
+	})
 	return HelperMutationDTO{
 		Helper:       h,
 		Helpers:      nonNilSlice(snap.Helpers),
