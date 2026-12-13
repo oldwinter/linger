@@ -12627,8 +12627,7 @@
     "linkUpstreamRepo": "Linger 上游仓库",
     "linkUpstreamRepoHint": "simplexai-labs/linger — 原始开源项目。",
     "open": "打开",
-    "poweredByLinger": "基于 Linger 构建",
-    "railTooltip": "基于 Linger 构建 · © 2026 SIMPLEX AI TECHNOLOGIES PTE. LTD. — 查看开源许可与版权归属"
+    "poweredByLinger": "基于 Linger 构建"
   },
   "urlPreview": {
     "checkingSite": "正在确认这个网站能否在应用内显示。",

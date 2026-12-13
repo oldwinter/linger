@@ -1,5 +1,3 @@
-import { useNavigate } from "react-router";
-
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -91,46 +89,5 @@ export function UpstreamAttributionFooter({
         </a>
       </span>
     </div>
-  );
-}
-
-/** Lightweight sidebar rail attribution entry linking to Settings › About. */
-export function UpstreamAttributionRailItem({
-  expanded,
-  inert = false,
-  onSelect,
-  to,
-}: {
-  readonly expanded: boolean;
-  readonly inert?: boolean;
-  readonly onSelect?: () => void;
-  readonly to: string;
-}) {
-  const navigate = useNavigate();
-  const t = useT();
-  const tooltip = t(m.railTooltip);
-  return (
-    <button
-      aria-label={tooltip}
-      className={cn(
-        "flex cursor-pointer items-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-        expanded
-          ? "h-7 w-full min-w-0 justify-start gap-2 px-2 text-left text-xs"
-          : "size-8 justify-center",
-      )}
-      data-upstream-attribution="rail"
-      onClick={() => {
-        onSelect?.();
-        void navigate(to);
-      }}
-      tabIndex={inert ? -1 : undefined}
-      title={tooltip}
-      type="button"
-    >
-      <UpstreamLingerMark className="size-4 rounded-sm" decorative />
-      {expanded ? (
-        <span className="min-w-0 flex-1 truncate">{t(m.poweredByLinger)}</span>
-      ) : null}
-    </button>
   );
 }
