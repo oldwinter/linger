@@ -534,6 +534,106 @@ class HelpersModelsAndControllerTest {
     }
 
     @Test
+    fun handoffCanonicalUnicodeNfcEquivalenceAndWhitespaceAcrossNameAndDetail() {
+        val dupName = "\u5BB6\u5EAD\u52A9\u624B"
+        val cafeNfc = "Caf\u00E9"
+        val cafeNfd = "Cafe\u0301"
+
+        // Exact QA case: same name, same minute, NFC vs NFD description -> visually identical, MUST block.
+        val descNfc = HelperHandoffTargetDto(
+            helperId = "actor_cafe_nfc",
+            name = dupName,
+            kind = "ongoing",
+            description = cafeNfc,
+            updatedAt = "2026-12-13T08:53:10Z",
+            permitted = true,
+        )
+        val descNfd = HelperHandoffTargetDto(
+            helperId = "actor_cafe_nfd",
+            name = dupName,
+            kind = "ongoing",
+            description = cafeNfd,
+            updatedAt = "2026-12-13T08:53:42Z",
+            permitted = true,
+        )
+        val descPair = listOf(descNfc, descNfd)
+        assertTrue(HelpersOrganizer.hasDuplicateTargetName(descNfc, descPair))
+        assertTrue(HelpersOrganizer.hasDuplicateTargetName(descNfd, descPair))
+        assertTrue(HelpersOrganizer.isTargetIndistinguishableDuplicate(descNfc, descPair))
+        assertTrue(HelpersOrganizer.isTargetIndistinguishableDuplicate(descNfd, descPair))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("n1"), descNfc.helperId, descPair))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("n1"), descNfd.helperId, descPair))
+        // Original DTO fields and IDs remain untouched.
+        assertEquals("actor_cafe_nfd", descNfd.helperId)
+        assertEquals(cafeNfd, descNfd.description)
+
+        // Name canonical NFC + internal whitespace equivalence groups both targets together.
+        val nameNfc = HelperHandoffTargetDto(
+            helperId = "actor_name_nfc",
+            name = "$cafeNfc   Notes",
+            kind = "reference",
+            description = "House   list",
+            updatedAt = "2026-12-13T08:53:10Z",
+            permitted = true,
+        )
+        val nameNfd = HelperHandoffTargetDto(
+            helperId = "actor_name_nfd",
+            name = "$cafeNfd Notes",
+            kind = "reference",
+            description = "House list",
+            updatedAt = "2026-12-13T08:53:42Z",
+            permitted = true,
+        )
+        val namePair = listOf(nameNfc, nameNfd)
+        assertTrue(HelpersOrganizer.hasDuplicateTargetName(nameNfc, namePair))
+        assertTrue(HelpersOrganizer.hasDuplicateTargetName(nameNfd, namePair))
+        assertTrue(HelpersOrganizer.isTargetIndistinguishableDuplicate(nameNfc, namePair))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("n1"), nameNfc.helperId, namePair))
+
+        // Canonical-equivalent names with genuinely distinct details remain selectable and distinguishable.
+        val kitchen = "\u53A8\u623F"
+        val living = "\u5BA2\u5385"
+        val distinctPair = listOf(
+            nameNfc.copy(description = kitchen),
+            nameNfd.copy(description = living),
+        )
+        assertTrue(HelpersOrganizer.hasDuplicateTargetName(distinctPair[0], distinctPair))
+        assertEquals(kitchen, HelpersOrganizer.handoffConfirmDetail(distinctPair[0], distinctPair))
+        assertEquals(living, HelpersOrganizer.handoffConfirmDetail(distinctPair[1], distinctPair))
+        assertFalse(HelpersOrganizer.isTargetIndistinguishableDuplicate(distinctPair[0], distinctPair))
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(setOf("n1"), distinctPair[0].helperId, distinctPair))
+
+        // Long shared prefix containing NFC vs NFD + distinct Chinese or emoji suffix preserves the real visual diff.
+        val tailPrefix = "\u8D1F\u8D23\u8BB0\u5F55\u5BB6\u5EAD\u65E5\u5E38\u7528\u54C1\u548C\u5927\u4EF6\u91C7\u8D2D\u6E05\u5355\uFF0C\u8D1F\u8D23\u533A\u57DF\u4E3A"
+        val longA = descNfc.copy(helperId = "actor_long_a", description = "$cafeNfc $tailPrefix$kitchen")
+        val longB = descNfd.copy(helperId = "actor_long_b", description = "$cafeNfd $tailPrefix$living")
+        val longPair = listOf(longA, longB)
+        assertTrue(HelpersOrganizer.handoffConfirmDetail(longA, longPair).contains(kitchen))
+        assertTrue(HelpersOrganizer.handoffConfirmDetail(longB, longPair).contains(living))
+        assertFalse(HelpersOrganizer.isTargetIndistinguishableDuplicate(longA, longPair))
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(setOf("n1"), longA.helperId, longPair))
+
+        // Long shared prefix with NFC vs NFD and identical suffix -> blocked.
+        val longEqPair = listOf(longA, longB.copy(description = "$cafeNfd $tailPrefix$kitchen"))
+        assertTrue(HelpersOrganizer.isTargetIndistinguishableDuplicate(longEqPair[0], longEqPair))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("n1"), longEqPair[0].helperId, longEqPair))
+
+        // Distinct emojis after NFC vs NFD prefix remain distinguishable without splitting surrogates.
+        val houseEmoji = "\uD83C\uDFE0"
+        val couchEmoji = "\uD83D\uDECB\uFE0F"
+        val emojiA = descNfc.copy(helperId = "actor_em_a", description = "$cafeNfc $tailPrefix$houseEmoji", updatedAt = "")
+        val emojiB = descNfd.copy(helperId = "actor_em_b", description = "$cafeNfd $tailPrefix$couchEmoji", updatedAt = "")
+        val emojiPair = listOf(emojiA, emojiB)
+        val emConfirmA = HelpersOrganizer.handoffConfirmDetail(emojiA, emojiPair)
+        val emConfirmB = HelpersOrganizer.handoffConfirmDetail(emojiB, emojiPair)
+        assertTrue(emConfirmA.contains(houseEmoji))
+        assertTrue(emConfirmB.contains(couchEmoji))
+        assertNoUnpairedSurrogates(emConfirmA)
+        assertNoUnpairedSurrogates(emConfirmB)
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(setOf("n1"), emojiA.helperId, emojiPair))
+    }
+
+    @Test
     fun completionPreviewIgnoresLateResponseBlocksUncapableGoalAndPreservesRetry() = runBlocking {
         val cbDispatcher = Dispatchers.Unconfined
         val testScope = CoroutineScope(SupervisorJob() + cbDispatcher)

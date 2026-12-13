@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.core
 
 import java.text.BreakIterator
+import java.text.Normalizer
 import java.util.Locale
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -370,10 +371,7 @@ object HelpersOrganizer {
     fun hasDuplicateTargetName(
         target: HelperHandoffTargetDto,
         allTargets: List<HelperHandoffTargetDto>,
-    ): Boolean {
-        val normName = target.name.trim().lowercase()
-        return allTargets.count { it.permitted && it.name.trim().lowercase() == normName } > 1
-    }
+    ): Boolean = sameNamePermittedPeers(target, allTargets).isNotEmpty()
 
     /**
      * Produces a user-facing distinguishing subtitle for a handoff target without ever
@@ -409,9 +407,10 @@ object HelpersOrganizer {
         if (peers.isEmpty()) return ""
         val excerpt = distinguishingTargetExcerpt(target, peers)
         val friendlyHost = friendlyHostDisplayName(hostName)
-        val excerptIsUnique = excerpt.isNotBlank() && peers.none { peer ->
+        val excerptKey = normalizeComparable(excerpt)
+        val excerptIsUnique = excerptKey.isNotEmpty() && peers.none { peer ->
             val peerPeers = sameNamePermittedPeers(peer, allTargets)
-            distinguishingTargetExcerpt(peer, peerPeers).equals(excerpt, ignoreCase = true)
+            normalizeComparable(distinguishingTargetExcerpt(peer, peerPeers)) == excerptKey
         }
         val parts = buildList {
             if (excerpt.isNotBlank()) add(excerpt)
@@ -448,28 +447,30 @@ object HelpersOrganizer {
         target: HelperHandoffTargetDto,
         allTargets: List<HelperHandoffTargetDto>,
     ): List<HelperHandoffTargetDto> {
-        val normName = target.name.trim().lowercase()
+        val normName = normalizeComparable(target.name)
         return allTargets.filter {
-            it.permitted && it.helperId != target.helperId && it.name.trim().lowercase() == normName
+            it.permitted && it.helperId != target.helperId && normalizeComparable(it.name) == normName
         }
     }
 
     private fun primaryTargetDetail(target: HelperHandoffTargetDto): String =
-        collapseWhitespace(target.description)
-            .ifBlank { collapseWhitespace(target.summary) }
-            .ifBlank { collapseWhitespace(target.rule) }
+        canonicalDisplayText(target.description)
+            .ifBlank { canonicalDisplayText(target.summary) }
+            .ifBlank { canonicalDisplayText(target.rule) }
 
     private fun bestDistinguishingRawDetail(
         target: HelperHandoffTargetDto,
         sameNamePeers: List<HelperHandoffTargetDto>,
     ): String {
         val primary = primaryTargetDetail(target)
-        val primaryCollides = primary.isBlank() || sameNamePeers.any {
-            primaryTargetDetail(it).equals(primary, ignoreCase = true)
+        val primaryKey = normalizeComparable(primary)
+        val primaryCollides = primaryKey.isEmpty() || sameNamePeers.any {
+            normalizeComparable(primaryTargetDetail(it)) == primaryKey
         }
         if (!primaryCollides) return primary
-        for (fallback in listOf(collapseWhitespace(target.summary), collapseWhitespace(target.rule))) {
-            if (fallback.isNotBlank() && !fallback.equals(primary, ignoreCase = true)) {
+        for (fallback in listOf(canonicalDisplayText(target.summary), canonicalDisplayText(target.rule))) {
+            val fallbackKey = normalizeComparable(fallback)
+            if (fallbackKey.isNotEmpty() && fallbackKey != primaryKey) {
                 return fallback
             }
         }
@@ -483,12 +484,13 @@ object HelpersOrganizer {
     ): String {
         val raw = bestDistinguishingRawDetail(target, sameNamePeers)
         if (raw.isEmpty()) return ""
+        val rawKey = normalizeComparable(raw)
         val graphemes = splitGraphemes(raw)
         if (displayUnitsOf(graphemes, 0, graphemes.size) <= maxUnits) return raw
 
         val peerTexts = sameNamePeers
             .map { bestDistinguishingRawDetail(it, listOf(target) + sameNamePeers.filter { p -> p.helperId != it.helperId }) }
-            .filter { it.isNotBlank() && !it.equals(raw, ignoreCase = true) }
+            .filter { it.isNotBlank() && normalizeComparable(it) != rawKey }
         if (peerTexts.isEmpty()) return takeHeadWithinUnits(graphemes, maxUnits)
 
         val peerGraphemes = peerTexts.map { splitGraphemes(it) }
@@ -590,7 +592,7 @@ object HelpersOrganizer {
     private fun commonPrefixGraphemesIgnoreCase(a: List<String>, b: List<String>): Int {
         val limit = minOf(a.size, b.size)
         var i = 0
-        while (i < limit && a[i].equals(b[i], ignoreCase = true)) {
+        while (i < limit && a[i].lowercase(Locale.ROOT) == b[i].lowercase(Locale.ROOT)) {
             i++
         }
         return i
@@ -599,8 +601,14 @@ object HelpersOrganizer {
     private fun collapseWhitespace(text: String): String =
         text.trim().replace(WHITESPACE_PATTERN, " ")
 
+    private fun canonicalDisplayText(text: String): String {
+        val collapsed = collapseWhitespace(text)
+        if (collapsed.isEmpty()) return ""
+        return Normalizer.normalize(collapsed, Normalizer.Form.NFC)
+    }
+
     private fun normalizeComparable(text: String): String =
-        collapseWhitespace(text).lowercase()
+        canonicalDisplayText(text).lowercase(Locale.ROOT)
 
     private fun formatReadableTimestamp(iso: String): String {
         val raw = iso.trim()
