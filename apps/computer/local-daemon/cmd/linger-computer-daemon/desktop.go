@@ -31,32 +31,39 @@ const desktopPermissionTimeout = 10 * time.Second
 // answers permission requests.
 const desktopPermissionsFeature = "permissions.v1"
 
+// desktopBridgeProtocolVersion is the control-socket wire protocol version
+// advertised by this Daemon so newly launched Desktop shells can gate safe
+// live-reattach compatibility fail-closed across updates.
+const desktopBridgeProtocolVersion = 1
+
 // desktopIdentity identifies the running Daemon binary and computer instance so
 // a newly launched Desktop shell can verify compatibility and schedule an idle
 // binary rotation after an app update.
 type desktopIdentity struct {
-	PID            int
-	ExecutablePath string
-	BinarySHA256   string
-	AppVersion     string
-	DaemonVersion  string
-	ComputerID     string
+	PID                   int
+	ExecutablePath        string
+	BinarySHA256          string
+	AppVersion            string
+	DaemonVersion         string
+	ComputerID            string
+	BridgeProtocolVersion int
 }
 
 // desktopStatus is one JSON line a Desktop-owned Daemon writes to stdout or the
 // Desktop control socket.
 type desktopStatus struct {
-	Type               string                      `json:"type"`
-	GatewayState       string                      `json:"gateway_state"`
-	ActiveOperations   int                         `json:"active_operations"`
-	ActiveModelInvokes int                         `json:"active_model_invokes"`
-	ComputerUseApps    []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
-	PID                int                         `json:"pid,omitempty"`
-	ExecutablePath     string                      `json:"executable_path,omitempty"`
-	BinarySHA256       string                      `json:"binary_sha256,omitempty"`
-	AppVersion         string                      `json:"app_version,omitempty"`
-	DaemonVersion      string                      `json:"daemon_version,omitempty"`
-	ComputerID         string                      `json:"computer_id,omitempty"`
+	Type                  string                      `json:"type"`
+	GatewayState          string                      `json:"gateway_state"`
+	ActiveOperations      int                         `json:"active_operations"`
+	ActiveModelInvokes    int                         `json:"active_model_invokes"`
+	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
+	PID                   int                         `json:"pid,omitempty"`
+	ExecutablePath        string                      `json:"executable_path,omitempty"`
+	BinarySHA256          string                      `json:"binary_sha256,omitempty"`
+	AppVersion            string                      `json:"app_version,omitempty"`
+	DaemonVersion         string                      `json:"daemon_version,omitempty"`
+	ComputerID            string                      `json:"computer_id,omitempty"`
+	BridgeProtocolVersion int                         `json:"bridge_protocol_version,omitempty"`
 }
 
 type desktopStatusSource interface {
@@ -77,16 +84,17 @@ type desktopPermissionRequest struct {
 // desktopLine is any line the Desktop app writes to the Daemon's stdin or
 // Desktop control socket.
 type desktopLine struct {
-	Type        string                        `json:"type"`
-	AuthToken   string                        `json:"auth_token,omitempty"`
-	Features    []string                      `json:"features"`
-	ID          string                        `json:"id"`
-	OK          bool                          `json:"ok"`
-	Permissions []localtools.LingerPermission `json:"permissions"`
-	Error       string                        `json:"error"`
-	Reason      string                        `json:"reason"`
-	BundleID    string                        `json:"bundle_id"`
-	PID         int                           `json:"pid"`
+	Type                  string                        `json:"type"`
+	AuthToken             string                        `json:"auth_token,omitempty"`
+	BridgeProtocolVersion int                           `json:"bridge_protocol_version,omitempty"`
+	Features              []string                      `json:"features"`
+	ID                    string                        `json:"id"`
+	OK                    bool                          `json:"ok"`
+	Permissions           []localtools.LingerPermission `json:"permissions"`
+	Error                 string                        `json:"error"`
+	Reason                string                        `json:"reason"`
+	BundleID              string                        `json:"bundle_id"`
+	PID                   int                           `json:"pid"`
 }
 
 // desktopChannel is the stdio channel to the Desktop app that runs this
@@ -264,12 +272,13 @@ func computeDesktopIdentity(executablePath, appVersion, daemonVersion, computerI
 		resolved = evaluated
 	}
 	return desktopIdentity{
-		PID:            os.Getpid(),
-		ExecutablePath: resolved,
-		BinarySHA256:   hashFileSHA256(resolved),
-		AppVersion:     appVersion,
-		DaemonVersion:  daemonVersion,
-		ComputerID:     computerID,
+		PID:                   os.Getpid(),
+		ExecutablePath:        resolved,
+		BinarySHA256:          hashFileSHA256(resolved),
+		AppVersion:            appVersion,
+		DaemonVersion:         daemonVersion,
+		ComputerID:            computerID,
+		BridgeProtocolVersion: desktopBridgeProtocolVersion,
 	}
 }
 
@@ -291,17 +300,18 @@ func hashFileSHA256(path string) string {
 
 func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) desktopStatus {
 	return desktopStatus{
-		Type:               "status",
-		GatewayState:       source.GatewayState(),
-		ActiveOperations:   source.ActiveOperationCount(),
-		ActiveModelInvokes: source.ActiveModelInvokeCount(),
-		ComputerUseApps:    source.ActiveComputerUseApps(),
-		PID:                identity.PID,
-		ExecutablePath:     identity.ExecutablePath,
-		BinarySHA256:       identity.BinarySHA256,
-		AppVersion:         identity.AppVersion,
-		DaemonVersion:      identity.DaemonVersion,
-		ComputerID:         identity.ComputerID,
+		Type:                  "status",
+		GatewayState:          source.GatewayState(),
+		ActiveOperations:      source.ActiveOperationCount(),
+		ActiveModelInvokes:    source.ActiveModelInvokeCount(),
+		ComputerUseApps:       source.ActiveComputerUseApps(),
+		PID:                   identity.PID,
+		ExecutablePath:        identity.ExecutablePath,
+		BinarySHA256:          identity.BinarySHA256,
+		AppVersion:            identity.AppVersion,
+		DaemonVersion:         identity.DaemonVersion,
+		ComputerID:            identity.ComputerID,
+		BridgeProtocolVersion: identity.BridgeProtocolVersion,
 	}
 }
 
@@ -359,7 +369,8 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 		a.BinarySHA256 != b.BinarySHA256 ||
 		a.AppVersion != b.AppVersion ||
 		a.DaemonVersion != b.DaemonVersion ||
-		a.ComputerID != b.ComputerID {
+		a.ComputerID != b.ComputerID ||
+		a.BridgeProtocolVersion != b.BridgeProtocolVersion {
 		return false
 	}
 	if len(a.ComputerUseApps) != len(b.ComputerUseApps) {

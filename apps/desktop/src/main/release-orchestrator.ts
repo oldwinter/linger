@@ -64,6 +64,11 @@ export interface ReleaseOrchestratorHooks {
   // Maximum time an automatic waiting backend update stays busy before arming
   // the admission drain fence so continuous background tasks cannot livelock it.
   readonly drainFenceAfterMs?: number;
+  // Natural-idle mode: when true, V2 backend updates waiting for active work
+  // do NOT proactively arm the admission drain fence, allowing new Agent turns
+  // to run uninterrupted until tasks naturally reach 0 + idleDebounceMs (unless
+  // the user explicitly requests manual drain).
+  readonly naturalIdleMode?: boolean;
   // Gracefully stops active operations when the user chooses to apply a
   // waiting backend service update immediately instead of waiting for drain.
   readonly stopActiveOperations?: () => Promise<void>;
@@ -587,6 +592,9 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#state.kind !== "waiting" || !this.#state.diff.requiresDrain) {
       return;
     }
+    if (this.#hooks.naturalIdleMode) {
+      return;
+    }
     const isManual = this.#waitingSource === "manual";
     const delayMs = isManual
       ? 0
@@ -624,6 +632,7 @@ export class ReleaseOrchestratorModule implements Module {
     this.#clearIdleDebounceTimer();
     if (this.#shuttingDown || !this.#ctx) return;
     if (
+      !this.#hooks.naturalIdleMode &&
       delayOverrideMs === undefined &&
       this.#state.kind === "waiting" &&
       this.#state.diff.requiresDrain &&

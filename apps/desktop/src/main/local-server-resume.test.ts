@@ -2917,4 +2917,157 @@ describe("LocalServerModule warm restart fast path", () => {
       await f.host.stop("quit");
     }
   });
+
+  it("defers a Shell source upgrade when active detached work runs on a reachable prior server and applies it later on demand", async () => {
+    const root = tempDirectory();
+    const home = path.join(root, "home");
+    const installerDirectory = path.join(root, "installer");
+    mkdirSync(installerDirectory, { recursive: true });
+    // Existing installation runs version 0.16.19 from an older source directory.
+    const oldRepo = createValidRepo(path.join(root, "old-source"));
+    // Pre-stage the newer valid source directory directly at `<home>/desktop/source/<sha16>`.
+    const newSha = "2".repeat(64);
+    const newRepo = path.join(home, "desktop", "source", newSha.slice(0, 16));
+    mkdirSync(path.join(newRepo, "scripts"), { recursive: true });
+    writeFileSync(
+      path.join(newRepo, "package.json"),
+      JSON.stringify({ name: "linger" }),
+    );
+    writeFileSync(
+      path.join(newRepo, "scripts", "source-native.mjs"),
+      "// stub\n",
+    );
+    writeFileSync(
+      path.join(installerDirectory, "installer.js"),
+      `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const countFile = path.join(__dirname, "resume-count.txt");
+        const count = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8")) : 0;
+        fs.writeFileSync(countFile, String(count + 1));
+        process.stdout.write(JSON.stringify({ code: 0, details: { origin: "http://localhost:3000", source: ${JSON.stringify(newRepo)} } }) + "\\n");
+      `,
+    );
+    writeFileSync(
+      path.join(installerDirectory, "package.json"),
+      '{"type":"commonjs"}',
+    );
+    const node = path.join(home, "desktop", "node", `v${NODE_RUNTIME_VERSION}`);
+    mkdirSync(path.join(node, "bin"), { recursive: true });
+    fixtureNode(path.join(node, "bin", "node"));
+
+    mkdirSync(path.join(home, "desktop"), { recursive: true });
+    writeFileSync(
+      path.join(home, "desktop", "local-server.json"),
+      JSON.stringify({
+        home,
+        repo: oldRepo,
+        origin: "http://localhost:3000",
+        version: "0.16.19",
+      }),
+    );
+    writeAppliedInstance(home, true);
+
+    const deferredCalls: Array<{
+      readonly runningVersion?: string;
+      readonly targetVersion: string;
+    }> = [];
+    const logs: Array<{
+      level: string;
+      event: string;
+      fields?: Record<string, unknown>;
+    }> = [];
+    const setServer = vi.fn(() => true);
+    const bus = new EventBus();
+    const config = new ConfigStore(path.join(root, "config.json"), {
+      serverUrl: "http://localhost:3000",
+      computerId: "cmp_1",
+    });
+
+    const module = new LocalServerModule({
+      home,
+      version: "0.16.20",
+      installerDirectory,
+      platform: "linux",
+      arch: "x64",
+      pollMs: 10,
+      sourceArchive: {
+        url: "https://example.invalid/source.tar.gz",
+        sha256: newSha,
+      },
+      signIn: async () => {},
+      fetch: async () => new Response("ok", { status: 200 }),
+      waitForActiveDetachedWork: async () => ({
+        activeWork: 2,
+        attachedVersion: "0.16.19",
+        pendingBinaryRotation: true,
+      }),
+      onDeferredSourceUpgrade: (info) => deferredCalls.push(info),
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          ...stubModule("WindowManager"),
+          setServer,
+          hide: vi.fn(),
+          loadServer: vi.fn(),
+          showStarting: vi.fn(),
+          showUpdating: vi.fn(),
+          showStartFailed: vi.fn(),
+        } as never,
+        {
+          ...stubModule("Enrollment"),
+          unenroll: vi.fn(async () => {}),
+        } as never,
+        module,
+      ],
+      {
+        config,
+        bus,
+        log: {
+          info: (event, fields) => logs.push({ level: "info", event, fields }),
+          warn: (event, fields) => logs.push({ level: "warn", event, fields }),
+          error: (event, fields) =>
+            logs.push({ level: "error", event, fields }),
+        },
+      },
+    );
+
+    await host.start();
+    try {
+      await waitForInstaller(() => expect(module.status().phase).toBe("ready"));
+      // Installer --resume must NOT have been spawned while detached work was active!
+      expect(
+        existsSync(path.join(installerDirectory, "resume-count.txt")),
+      ).toBe(false);
+      expect(module.hasDeferredSourceUpgrade()).toBe(true);
+      expect(deferredCalls).toEqual([
+        { runningVersion: "0.16.19", targetVersion: "0.16.20" },
+      ]);
+      expect(
+        logs.find((e) => e.event === "local_server.source_update_deferred"),
+      ).toMatchObject({
+        fields: {
+          active_work: 2,
+          from_version: "0.16.19",
+          target_version: "0.16.20",
+        },
+      });
+      expect(setServer).toHaveBeenCalledWith(
+        "http://localhost:3000",
+        "http://localhost:3000",
+        { reason: "resume_ready" },
+      );
+
+      // Once idle, coordinator calls applyDeferredSourceUpgrade() which runs the installer.
+      await module.applyDeferredSourceUpgrade();
+      expect(module.hasDeferredSourceUpgrade()).toBe(false);
+      expect(
+        readFileSync(path.join(installerDirectory, "resume-count.txt"), "utf8"),
+      ).toBe("1");
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

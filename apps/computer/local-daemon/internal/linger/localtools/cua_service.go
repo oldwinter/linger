@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // Cua's ordinary `mcp` auto-launch prompts for OS permissions. Launch the
@@ -31,6 +32,9 @@ func (m *Manager) ensureCuaService(ctx context.Context) (string, error) {
 	m.cuaLaunch.Lock()
 	defer m.cuaLaunch.Unlock()
 	if m.options.CuaEmbedded {
+		if m.options.CuaSocket == "" {
+			return m.ensureDaemonHostedEmbeddedCuaLocked(ctx)
+		}
 		socket := m.options.CuaSocket
 		if err := privatefs.CheckPath(filepath.Dir(socket), "directory", true); err != nil {
 			return "", fmt.Errorf("embedded Cua socket directory: %w", err)
@@ -118,6 +122,205 @@ func cuaSocketListening(socket string) bool {
 func (m *Manager) cuaServiceDirectory() string {
 	sum := sha256.Sum256([]byte(m.options.StateDirectory + "\x00" + m.options.CuaPath))
 	return filepath.Join("/tmp", fmt.Sprintf("linger-cua-%d-%s", os.Getuid(), hex.EncodeToString(sum[:8])))
+}
+
+// cuaEmbeddedDirectory holds the daemon-hosted embedded `cua-driver` socket and
+// pid file in a private 0700 path within macOS's 104-byte Unix sun_path limit.
+func (m *Manager) cuaEmbeddedDirectory() string {
+	sum := sha256.Sum256([]byte("embedded\x00" + m.options.StateDirectory + "\x00" + m.options.CuaPath))
+	return filepath.Join("/tmp", fmt.Sprintf("linger-cua-emb-%d-%s", os.Getuid(), hex.EncodeToString(sum[:8])))
+}
+
+const cuaEmbeddedCodesignRequirement = `-R=identifier "cua-driver" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "YCK386LBJ7"`
+
+func (m *Manager) verifyEmbeddedCuaBinary(ctx context.Context, executable string) error {
+	if m.verifyCuaBinaryFn != nil {
+		return m.verifyCuaBinaryFn(ctx, executable)
+	}
+	info, err := os.Lstat(executable)
+	if err != nil {
+		return fmt.Errorf("stat embedded Cua binary: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("embedded Cua binary must be a regular file")
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(verifyCtx, "/usr/bin/codesign", "--verify", "--strict", cuaEmbeddedCodesignRequirement, executable)
+	cmd.Env = []string{}
+	if err := process.Run(verifyCtx, cmd, time.Second); err != nil {
+		return fmt.Errorf("verify embedded Cua code signature: %w", err)
+	}
+	return nil
+}
+
+// ensureDaemonHostedEmbeddedCuaLocked supervises the signed macOS embedded
+// `cua-driver` child inside the detached Daemon so Computer Use remains
+// attributed to Linger while surviving Desktop shell updates uninterrupted.
+// Caller holds m.cuaLaunch.
+func (m *Manager) ensureDaemonHostedEmbeddedCuaLocked(ctx context.Context) (string, error) {
+	if !filepath.IsAbs(m.options.CuaPath) {
+		return "", errors.New("daemon-hosted embedded Cua requires an absolute CuaPath")
+	}
+	m.cuaEmbeddedMu.Lock()
+	if m.cuaEmbeddedStopped {
+		m.cuaEmbeddedMu.Unlock()
+		return "", errors.New("Cua manager is closing")
+	}
+	if m.cuaEmbeddedCmd != nil && m.cuaEmbeddedSocket != "" && cuaSocketListening(m.cuaEmbeddedSocket) {
+		sock := m.cuaEmbeddedSocket
+		m.cuaEmbeddedMu.Unlock()
+		return sock, nil
+	}
+	m.cuaEmbeddedMu.Unlock()
+
+	// Clean up any stale prior child or socket files before launching a fresh one.
+	_ = m.stopEmbeddedCuaService(false)
+
+	executable, err := filepath.EvalSymlinks(m.options.CuaPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve embedded Cua binary: %w", err)
+	}
+	if err := m.verifyEmbeddedCuaBinary(ctx, executable); err != nil {
+		return "", err
+	}
+
+	directory := m.cuaEmbeddedDirectory()
+	if err := privatefs.EnsureDir(directory); err != nil {
+		return "", err
+	}
+	socket := filepath.Join(directory, "driver.sock")
+	pidFile := filepath.Join(directory, "driver.pid")
+	_ = os.Remove(socket)
+	_ = os.Remove(pidFile)
+
+	args := []string{
+		"serve",
+		"--embedded",
+		"--socket", socket,
+		"--pid-file", pidFile,
+	}
+	themeDir := cuaCursorThemeDir(executable)
+	if themeDir != "" {
+		args = append(args, "--cursor-theme", lingerCursorThemeID)
+	}
+	home, _ := os.UserHomeDir()
+	env := []string{
+		"CUA_DRIVER_PARENT_LIVENESS_STDIN=1",
+		"CUA_DRIVER_EMBEDDED=1",
+		"HOME=" + home,
+		"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+		"CUA_TELEMETRY_ENABLED=false",
+		"CUA_DRIVER_RS_UPDATE_CHECK=0",
+		"CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=0",
+	}
+	if themeDir != "" {
+		env = append(env, "CUA_DRIVER_CURSOR_THEME_DIR="+themeDir)
+	}
+
+	cmd := exec.Command(executable, args...)
+	cmd.Dir = m.options.StateDirectory
+	cmd.Env = env
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return "", fmt.Errorf("open embedded Cua stdin pipe: %w", err)
+	}
+	if err := process.Start(cmd); err != nil {
+		_ = stdin.Close()
+		return "", fmt.Errorf("start embedded Cua driver: %w", err)
+	}
+	done := make(chan struct{})
+	m.cuaEmbeddedMu.Lock()
+	if m.cuaEmbeddedStopped {
+		m.cuaEmbeddedMu.Unlock()
+		_ = stdin.Close()
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = cmd.Wait()
+		process.Release(cmd)
+		_ = os.RemoveAll(directory)
+		return "", errors.New("Cua manager is closing")
+	}
+	m.cuaEmbeddedCmd = cmd
+	m.cuaEmbeddedIn = stdin
+	m.cuaEmbeddedDir = directory
+	m.cuaEmbeddedSocket = socket
+	m.cuaEmbeddedDone = done
+	m.cuaEmbeddedMu.Unlock()
+
+	go func() {
+		_ = cmd.Wait()
+		process.Release(cmd)
+		m.cuaEmbeddedMu.Lock()
+		if m.cuaEmbeddedCmd == cmd {
+			m.cuaEmbeddedCmd = nil
+			m.cuaEmbeddedIn = nil
+			m.cuaEmbeddedSocket = ""
+			m.cuaEmbeddedDone = nil
+		}
+		m.cuaEmbeddedMu.Unlock()
+		close(done)
+	}()
+
+	readyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		if cuaSocketListening(socket) {
+			return socket, nil
+		}
+		select {
+		case <-done:
+			_ = m.stopEmbeddedCuaService(false)
+			return "", errors.New("embedded Cua driver exited before socket became ready")
+		case <-readyCtx.Done():
+			_ = m.stopEmbeddedCuaService(false)
+			return "", errors.New("embedded Cua socket readiness timed out")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// stopEmbeddedCuaService gracefully closes the daemon-hosted embedded
+// `cua-driver` child (closing its parent-liveness stdin pipe, with SIGTERM and
+// SIGKILL fallback) and removes its private socket directory so normal Quit or
+// daemon rotation never leaves orphan driver processes.
+func (m *Manager) stopEmbeddedCuaService(permanent bool) error {
+	m.cuaEmbeddedMu.Lock()
+	if permanent {
+		m.cuaEmbeddedStopped = true
+	}
+	cmd := m.cuaEmbeddedCmd
+	stdin := m.cuaEmbeddedIn
+	done := m.cuaEmbeddedDone
+	dir := m.cuaEmbeddedDir
+	m.cuaEmbeddedCmd = nil
+	m.cuaEmbeddedIn = nil
+	m.cuaEmbeddedSocket = ""
+	m.cuaEmbeddedDone = nil
+	if permanent {
+		m.cuaEmbeddedDir = ""
+	}
+	m.cuaEmbeddedMu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil && done != nil {
+		select {
+		case <-done:
+		case <-time.After(1500 * time.Millisecond):
+			_ = process.Signal(cmd, syscall.SIGTERM)
+			select {
+			case <-done:
+			case <-time.After(1500 * time.Millisecond):
+				_ = process.Signal(cmd, syscall.SIGKILL)
+				<-done
+			}
+		}
+	}
+	if dir != "" {
+		return os.RemoveAll(dir)
+	}
+	return nil
 }
 
 // stopCuaService ends the service this installation launched so it does not
@@ -295,10 +498,14 @@ func (m *Manager) stopCuaGrant() {
 }
 
 // RestartCua stops the CuaDriver service; the next Cua call starts a new one.
-// A trusted embedding host owns its service, so it is left running.
+// An external embedding host that supplied CuaSocket owns its service, so it is
+// left running; a daemon-hosted embedded child is restarted cleanly here.
 func (m *Manager) RestartCua() error {
 	_ = m.closeIdleCua(false)
 	if m.options.CuaEmbedded {
+		if m.options.CuaSocket == "" {
+			return m.stopEmbeddedCuaService(false)
+		}
 		return nil
 	}
 	return m.stopCuaService()

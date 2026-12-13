@@ -6972,6 +6972,217 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
   });
 });
 
+describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", () => {
+  const signedRelease = (
+    version: string,
+    extra: {
+      requiresCleanRestart?: boolean;
+      minCompatibleBridgeProtocol?: number;
+      minCompatibleBackendVersion?: string;
+    } = {},
+  ) => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const file = `LingerX-${version}-macos-arm64.app.tar.gz`;
+    const manifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version,
+        ...(extra.requiresCleanRestart !== undefined
+          ? { requiresCleanRestart: extra.requiresCleanRestart }
+          : {}),
+        ...(extra.minCompatibleBridgeProtocol !== undefined
+          ? { minCompatibleBridgeProtocol: extra.minCompatibleBridgeProtocol }
+          : {}),
+        ...(extra.minCompatibleBackendVersion !== undefined
+          ? { minCompatibleBackendVersion: extra.minCompatibleBackendVersion }
+          : {}),
+        packages: {
+          "darwin-arm64": {
+            file,
+            sha256: createHash("sha256").update(PACKAGE).digest("hex"),
+            size: PACKAGE.length,
+          },
+        },
+      }),
+    );
+    const files: Record<string, Buffer> = {
+      [`${RELEASES}/download/desktop-channel-stable/manifest.json`]: manifest,
+      [`${RELEASES}/download/desktop-channel-stable/manifest.json.sig`]:
+        Buffer.from(sign(null, manifest, privateKey).toString("base64")),
+      [`${RELEASES}/download/v${version}/${file}`]: PACKAGE,
+    };
+    const requested: string[] = [];
+    const fetch = (async (url: URL) => {
+      requested.push(url.toString());
+      const content = files[url.toString()];
+      return content
+        ? new Response(new Uint8Array(content))
+        : new Response("missing", { status: 404 });
+    }) as unknown as typeof globalThis.fetch;
+    return {
+      fetch,
+      files,
+      requested,
+      publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+    };
+  };
+
+  it("installs immediately without waiting, draining, or stopping tasks when canSurviveShellRestart is eligible", async () => {
+    const feed = signedRelease("0.20.0");
+    const enterDrain = vi.fn();
+    const exitDrain = vi.fn();
+    const stopTasks = vi.fn(async () => {});
+    const canSurvive = vi.fn(() => ({ eligible: true as const }));
+    const { updater, host, setRunning, setModelInvokes, restarts, bundle } =
+      await setup(feed, {
+        enterUpdateDrain: enterDrain,
+        exitUpdateDrain: exitDrain,
+        stopTasksBeforeUpdate: stopTasks,
+        canSurviveShellRestart: canSurvive,
+      });
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.20.0" });
+
+      setRunning(2);
+      setModelInvokes(1);
+
+      await updater.install({ userInitiated: true });
+
+      expect(canSurvive).toHaveBeenCalledOnce();
+      expect(enterDrain).not.toHaveBeenCalled();
+      expect(exitDrain).not.toHaveBeenCalled();
+      expect(stopTasks).not.toHaveBeenCalled();
+      expect(restarts()).toBe(1);
+      expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+        PACKAGE.toString("utf8"),
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("fails closed to waiting with waitingReason when manifest requiresCleanRestart or survival check declines", async () => {
+    // Case 1: manifest explicitly marks requiresCleanRestart: true.
+    {
+      const feed = signedRelease("0.21.0", { requiresCleanRestart: true });
+      const stopTasks = vi.fn(async () => {});
+      const canSurvive = vi.fn(() => ({ eligible: true as const }));
+      const { updater, host, setRunning, restarts } = await setup(feed, {
+        stopTasksBeforeUpdate: stopTasks,
+        canSurviveShellRestart: canSurvive,
+      });
+      try {
+        await updater.check();
+        setRunning(1);
+
+        await updater.install({ userInitiated: true });
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.21.0",
+          waitingReason: "breaking_update",
+        });
+        expect(stopTasks).not.toHaveBeenCalled();
+        expect(restarts()).toBe(0);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // Case 2: runtime not yet staged in safe directory -> unsafe_runtime_path.
+    {
+      const feed = signedRelease("0.22.0");
+      const stopTasks = vi.fn(async () => {});
+      const { updater, host, setRunning, restarts } = await setup(feed, {
+        stopTasksBeforeUpdate: stopTasks,
+        canSurviveShellRestart: () => ({
+          eligible: false,
+          reason: "unsafe_runtime_path",
+        }),
+      });
+      try {
+        await updater.check();
+        setRunning(1);
+
+        await updater.install({ userInitiated: true });
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.22.0",
+          waitingReason: "unsafe_runtime_path",
+        });
+        expect(stopTasks).not.toHaveBeenCalled();
+        expect(restarts()).toBe(0);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+  });
+
+  it("defers removing .LingerX-old-* bundles while canCleanupReplacedBundles returns false and cleans on requestDeferredCleanup", async () => {
+    const feed = signedRelease("0.23.0");
+    let allowCleanup = false;
+    const root = tempDirectory();
+    const applications = path.join(root, "Applications");
+    const bundle = path.join(applications, "LingerX.app");
+    const downloads = path.join(root, "updates");
+    const staleOld = path.join(applications, ".LingerX-old-12345");
+    const staleOldInDownloads = path.join(downloads, ".LingerX-old-67890");
+    mkdirSync(bundle, { recursive: true });
+    mkdirSync(staleOld, { recursive: true });
+    mkdirSync(staleOldInDownloads, { recursive: true });
+    writeFileSync(path.join(bundle, "version"), "0.22.0");
+    writeFileSync(path.join(staleOld, "marker"), "old-bundle");
+    writeFileSync(
+      path.join(staleOldInDownloads, "marker"),
+      "old-bundle-in-downloads",
+    );
+
+    const runtime = {
+      ...stubModule("ComputerDaemon"),
+      running: () => 0,
+      modelInvokes: () => 0,
+    } as unknown as ComputerDaemonModule;
+    const updater = new UpdaterModule({
+      version: "0.22.0",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: bundle },
+      downloadDirectory: downloads,
+      logDirectory: path.join(root, "logs"),
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      announce: () => {},
+      fetch: feed.fetch,
+      publicKey: feed.publicKey,
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+      canCleanupReplacedBundles: () => allowCleanup,
+    });
+    const host = testHost([stubModule("Config"), runtime, updater], {
+      autoInstallUpdatesWhenIdle: false,
+    });
+    await host.start();
+    try {
+      // Held during startup while old background services may still be active.
+      await new Promise((resolve) => realSetTimeout(resolve, 40));
+      expect(existsSync(staleOld)).toBe(true);
+      expect(existsSync(staleOldInDownloads)).toBe(true);
+
+      // Releasing the lease and requesting deferred cleanup removes both stale bundles.
+      allowCleanup = true;
+      updater.requestDeferredCleanup();
+      await waitFor(
+        () => !existsSync(staleOld) && !existsSync(staleOldInDownloads),
+      );
+      expect(existsSync(staleOld)).toBe(false);
+      expect(existsSync(staleOldInDownloads)).toBe(false);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+});
+
 const waitFor = async (condition: () => boolean): Promise<void> => {
   for (let i = 0; i < 100; i++) {
     if (condition()) return;

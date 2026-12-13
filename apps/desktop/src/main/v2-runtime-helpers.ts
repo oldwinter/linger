@@ -71,15 +71,9 @@ export function resolveToolsNodePath(
     }
   }
 
-  if (options.resourcesPath) {
-    candidates.push(
-      path.join(options.resourcesPath, "runtime", "bin", nodeExe),
-    );
-    if (platform === "win32") {
-      candidates.push(path.join(options.resourcesPath, "runtime", nodeExe));
-    }
-  }
-
+  // Prefer the isolated `<home>/desktop/node/v<ver>/` copy before the
+  // in-bundle `resources/runtime/bin/node` so detached background daemons,
+  // bundled Pi, and teamhub-cli never hold handles inside `.app` or `<installDir>`.
   const desktopNodeRoot = path.join(options.home, "desktop", "node");
   const installedVersions = [...listDir(desktopNodeRoot)].sort((a, b) =>
     b.localeCompare(a, undefined, { numeric: true }),
@@ -91,10 +85,43 @@ export function resolveToolsNodePath(
     }
   }
 
+  if (options.resourcesPath) {
+    candidates.push(
+      path.join(options.resourcesPath, "runtime", "bin", nodeExe),
+    );
+    if (platform === "win32") {
+      candidates.push(path.join(options.resourcesPath, "runtime", nodeExe));
+    }
+  }
+
   for (const candidate of candidates) {
     if (exists(candidate)) return candidate;
   }
   return undefined;
+}
+
+/**
+ * Resolves the isolated Node.js executable for `LINGER_CLI_NODE_PATH` (used by
+ * `linger-teamhub-launcher`). Prefers staged `<home>/infra/node` and
+ * `<home>/desktop/node` copies so background Agent tool invocations never depend
+ * on `LingerX` / `LingerX.exe` (`process.execPath`) during shell replacement.
+ * Falls back to `fallbackExecPath` only when no isolated Node exists on disk.
+ */
+export function resolveIsolatedCliNodePath(
+  options: ResolveToolsNodePathOptions & {
+    readonly fallbackExecPath?: string;
+  },
+): string | undefined {
+  const isolated = resolveToolsNodePath({
+    ...options,
+    resourcesPath: undefined,
+  });
+  if (isolated) return isolated;
+  if (options.resourcesPath) {
+    const bundled = resolveToolsNodePath(options);
+    if (bundled) return bundled;
+  }
+  return options.fallbackExecPath;
 }
 
 export interface ResolveColdStartDaemonLaunchOptions {

@@ -5,6 +5,7 @@ import {
   framelessVoiceIslandInset,
   supportsFramelessVoiceIsland,
   type ComputerStatus,
+  type DeferredBackgroundUpgradeState,
   type DesktopDriverInstallState,
   type DesktopPocketNoteUpdateEvent,
   type DesktopQuickNoteShortcutState,
@@ -133,6 +134,24 @@ const api: LingerDesktopApi = {
     getGuardReport: () => ipcRenderer.invoke(IPC.updateGetGuardReport),
     rollbackToPreviousVersion: () =>
       ipcRenderer.invoke(IPC.updateRollbackToVersion),
+    getDeferredBackgroundUpgrade: () =>
+      ipcRenderer.invoke(IPC.updateDeferredState),
+    onDeferredBackgroundUpgrade: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DeferredBackgroundUpgradeState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.updateDeferredStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.updateDeferredStateEvent, listener);
+      };
+    },
+    drainAndSwitchBackgroundEngine: () =>
+      ipcRenderer.invoke(IPC.updateDeferredDrain),
+    cancelBackgroundEngineDrain: () =>
+      ipcRenderer.invoke(IPC.updateDeferredCancelDrain),
+    forceSwitchBackgroundEngine: () =>
+      ipcRenderer.invoke(IPC.updateDeferredForceSwitch),
   },
   about: {
     getInfo: () => ipcRenderer.invoke(IPC.aboutInfo),

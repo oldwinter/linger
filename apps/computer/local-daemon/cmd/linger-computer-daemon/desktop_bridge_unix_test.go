@@ -840,3 +840,38 @@ func TestDesktopBridgeSocketPathSymmetryAndFallbackHierarchy(t *testing.T) {
 		t.Fatal("expected fail-closed error for non-sticky world-writable tmpDir")
 	}
 }
+
+func TestDesktopBridgeProtocolVersionInStatusAndHandshakeValidation(t *testing.T) {
+	dir := shortTempSocketDir(t)
+	socketPath := filepath.Join(dir, "state", "desktop-bridge.sock")
+
+	source := &fakeStatusSource{state: "connected", active: 0}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	bridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:     socketPath,
+		StatusInterval: 15 * time.Millisecond,
+		OrphanTimeout:  5 * time.Second,
+	})
+	if err := bridge.Start(ctx, source, func(string) { cancel() }); err != nil {
+		t.Fatalf("bridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	// Valid hello receives bridge_protocol_version == 1 on status frame.
+	client := dialBridgeClient(t, socketPath)
+	st := client.nextStatus(t, 2*time.Second)
+	if st.BridgeProtocolVersion != desktopBridgeProtocolVersion {
+		t.Fatalf("BridgeProtocolVersion = %d, want %d", st.BridgeProtocolVersion, desktopBridgeProtocolVersion)
+	}
+
+	// Negative bridge_protocol_version on hello is rejected (connection closed).
+	bad := dialBridgeClientRaw(t, socketPath)
+	token := readBridgeToken(t, socketPath)
+	bad.send(t, `{"type":"hello","auth_token":"`+token+`","bridge_protocol_version":-1}`)
+	_ = bad.conn.SetReadDeadline(time.Now().Add(time.Second))
+	if bad.scanner.Scan() {
+		t.Fatalf("expected connection rejection for negative bridge_protocol_version, got %q", bad.scanner.Text())
+	}
+}

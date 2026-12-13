@@ -168,6 +168,7 @@ import {
   sameOrigin,
 } from "./navigation.js";
 import { humanTenant, type EnrollmentModule } from "./enrollment.js";
+import { prestageRuntimeFromUpdateBundle } from "./runtime-staging.js";
 import { compareVersions, isRestrictedNetworkHost } from "./update-manifest.js";
 import { systemProxy } from "./system-proxy.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -612,6 +613,20 @@ export interface LocalServerOptions {
   readonly loginShellEnv?: Promise<
     Readonly<Record<string, string>> | undefined
   >;
+  // Checks whether an already-attached detached Daemon currently has active
+  // background work so `#resumeInner()` defers a Shell source-update restart
+  // instead of restarting `teamhub`/`node-services` and orphan-cancelling runs.
+  readonly waitForActiveDetachedWork?: () => Promise<{
+    readonly activeWork: number;
+    readonly attachedVersion?: string;
+    readonly pendingBinaryRotation?: boolean;
+  }>;
+  // Invoked whenever `#resumeInner()` defers a Shell source upgrade because
+  // active detached tasks are running on the healthy prior local server.
+  readonly onDeferredSourceUpgrade?: (info: {
+    readonly runningVersion?: string;
+    readonly targetVersion: string;
+  }) => void;
   // How often the running server the window shows is checked, and how long
   // one that does not answer gets to come back by itself before a resume;
   // WATCH_MS and UNREACHABLE_GRACE_MS by default.
@@ -812,9 +827,13 @@ interface PrestageTask {
 export class LocalServerModule implements Module {
   readonly name = "LocalServer";
   readonly dependsOn = ["WindowManager", "Enrollment"];
-  // Wait for ReleaseOrchestrator when hosted together so `beforeResume()`
-  // crash recovery always observes an initialized orchestrator context.
-  readonly startAfter = ["ReleaseOrchestrator"];
+  // Wait for ReleaseOrchestrator, ComputerDaemon, and DeferredBackgroundUpgrade
+  // so startup crash recovery and active-task detection complete before resume.
+  readonly startAfter = [
+    "ReleaseOrchestrator",
+    "ComputerDaemon",
+    "DeferredBackgroundUpgrade",
+  ];
   readonly #options: LocalServerOptions;
   #ctx: ModuleContext | undefined;
   #phase: LocalServerPhase = "idle";
@@ -827,6 +846,7 @@ export class LocalServerModule implements Module {
   #attempt = 0;
   #origin: string | undefined;
   #resuming = false;
+  #deferredSourceUpgradePending = false;
   #activeResume: Promise<void> | undefined;
   #activeReconcile: Promise<void> | undefined;
   #busyCount = 0;
@@ -1673,6 +1693,12 @@ export class LocalServerModule implements Module {
         effectiveSignal,
       ),
       this.#prepareUpdateNode(installerDirectory, effectiveSignal),
+      prestageRuntimeFromUpdateBundle({
+        home: record.home,
+        stagedBundle,
+        platform: this.#options.platform ?? process.platform,
+        signal: effectiveSignal,
+      }),
     ]);
     effectiveSignal.throwIfAborted();
     const rejected = results.find((result) => result.status === "rejected");
@@ -6227,18 +6253,48 @@ export class LocalServerModule implements Module {
 
   // Runs the installer headless against the saved instance; it starts only
   // the services that are not running and asks for nothing. When this app
+  hasDeferredSourceUpgrade(): boolean {
+    return this.#deferredSourceUpgradePending;
+  }
+
+  /**
+   * Executes a previously deferred Shell source/backend upgrade once active
+   * detached tasks have drained (or after explicit user force-switch).
+   */
+  async applyDeferredSourceUpgrade(): Promise<void> {
+    const record = await this.#readRecord();
+    if (!record) {
+      this.#deferredSourceUpgradePending = false;
+      return;
+    }
+    this.#deferredSourceUpgradePending = false;
+    await this.#resume(record, this.#abort.signal, {
+      allowDeferSourceUpdate: false,
+    });
+  }
+
+  // Starts the services from an earlier install and points the window at them.
+  // The services can still be running, so the installer is fast; when this app
   // brings a newer source package (it was installed over an older one), the
-  // services move to it first: the window and the Computer already are this
-  // version, and the older services would serve the older interface.
-  #resume(record: LocalRecord, signal: AbortSignal): Promise<void> {
-    const task = this.#resumeInner(record, signal).finally(() => {
+  // services move to it first unless active detached tasks are running on the
+  // healthy older server, in which case the upgrade defers until idle.
+  #resume(
+    record: LocalRecord,
+    signal: AbortSignal,
+    options?: { readonly allowDeferSourceUpdate?: boolean },
+  ): Promise<void> {
+    const task = this.#resumeInner(record, signal, options).finally(() => {
       if (this.#activeResume === task) this.#activeResume = undefined;
     });
     this.#activeResume = task;
     return task;
   }
 
-  async #resumeInner(record: LocalRecord, signal: AbortSignal): Promise<void> {
+  async #resumeInner(
+    record: LocalRecord,
+    signal: AbortSignal,
+    options?: { readonly allowDeferSourceUpdate?: boolean },
+  ): Promise<void> {
     const retryingFromFailed = this.#phase === "failed";
     this.#cancelBackgroundReconcile();
     let currentRecord = record;
@@ -6257,6 +6313,58 @@ export class LocalServerModule implements Module {
       let repoValid: boolean | undefined;
       let keysAlreadyAdopted = false;
       if (update) {
+        // When a newer Shell launches while a detached Daemon still runs active
+        // agent tasks on the healthy prior local server, defer restarting
+        // `teamhub`/`node-services`/`web` until idle so RunnerGateway never
+        // resets its in-memory operation table and orphan-cancels live runs.
+        if (
+          options?.allowDeferSourceUpdate !== false &&
+          this.#options.waitForActiveDetachedWork
+        ) {
+          const detached: {
+            readonly activeWork: number;
+            readonly attachedVersion?: string;
+            readonly pendingBinaryRotation?: boolean;
+          } = await this.#options
+            .waitForActiveDetachedWork()
+            .catch(() => ({ activeWork: 0 }));
+          signal.throwIfAborted();
+          if (
+            detached.activeWork > 0 &&
+            (await this.#reachable(currentRecord.origin))
+          ) {
+            signal.throwIfAborted();
+            this.#deferredSourceUpgradePending = true;
+            this.#ready(
+              currentRecord.origin,
+              currentRecord.origin,
+              "resume_ready",
+            );
+            await this.#syncLocalGateway(
+              currentRecord.home,
+              currentRecord.origin,
+              currentRecord.origin,
+            );
+            signal.throwIfAborted();
+            this.#set("ready", "LingerX is running on this computer.");
+            this.#ctx?.log.info("local_server.source_update_deferred", {
+              active_work: detached.activeWork,
+              from_version: currentRecord.version ?? detached.attachedVersion,
+              target_version: this.#options.version,
+              ms: Date.now() - startedAt,
+            });
+            this.#options.onDeferredSourceUpgrade?.({
+              ...(currentRecord.version || detached.attachedVersion
+                ? {
+                    runningVersion:
+                      currentRecord.version ?? detached.attachedVersion,
+                  }
+                : {}),
+              targetVersion: this.#options.version,
+            });
+            return;
+          }
+        }
         // The services restart even if they still answer. A same-version
         // bundle refresh shows Starting instead of claiming a new version.
         if (versionChanged) {

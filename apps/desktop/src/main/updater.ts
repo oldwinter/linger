@@ -42,6 +42,7 @@ import type {
   DesktopRollbackResult,
   DesktopRollbackUnavailableReason,
   DesktopSigningInfo,
+  DesktopUpdateWaitingReason,
   UpdateScope,
 } from "../shared/api.js";
 import type { BundleStoreModule } from "./bundle-store.js";
@@ -111,7 +112,11 @@ export type UpdateState =
     }
   | { readonly kind: "ready"; readonly version: string }
   // Restart was chosen while tasks ran; it happens once they finish.
-  | { readonly kind: "waiting"; readonly version: string }
+  | {
+      readonly kind: "waiting";
+      readonly version: string;
+      readonly waitingReason?: DesktopUpdateWaitingReason;
+    }
   | { readonly kind: "installing"; readonly version: string }
   // A newer release that is either waiting for manual download
   // (`downloadPending: true`, when auto-download is off) or must be downloaded
@@ -184,6 +189,23 @@ export interface UpdateRollbackHooks {
   }) => Promise<void> | void;
 }
 
+export interface ShellRestartSurvivalRequest {
+  readonly targetVersion: string;
+  readonly requiresCleanRestart?: boolean;
+  readonly minCompatibleBridgeProtocol?: number;
+  readonly minCompatibleBackendVersion?: string;
+}
+
+export type ShellRestartSurvivalAssessment =
+  | { readonly eligible: true }
+  | {
+      readonly eligible: false;
+      readonly reason: Exclude<
+        DesktopUpdateWaitingReason,
+        "active_tasks" | "voice_active"
+      >;
+    };
+
 export interface UpdaterOptions {
   readonly version: string;
   readonly platform: string;
@@ -219,6 +241,16 @@ export interface UpdaterOptions {
   // Maximum time an automatic "waiting" update stays busy before arming the
   // admission drain fence so continuous background tasks cannot livelock it.
   readonly drainFenceAfterMs?: number;
+  // Evaluates whether this Shell update can restart Electron immediately while
+  // keeping detached background services and active Agent harnesses running.
+  // Omitted defaults to fail-closed (waits for active tasks to finish).
+  readonly canSurviveShellRestart?: (
+    request: ShellRestartSurvivalRequest,
+  ) => ShellRestartSurvivalAssessment | Promise<ShellRestartSurvivalAssessment>;
+  // Returns false while an attached older daemon/backend still leases replaced
+  // `.LingerX-old-*` bundles so startup cleanup defers removing them until
+  // deferred background rotation finishes.
+  readonly canCleanupReplacedBundles?: () => boolean;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -287,14 +319,20 @@ export type SpawnSetup = (
 // a locked file, then closes; /relaunch starts Linger after.
 export const SETUP_ARGS = ["/update", "/relaunch"] as const;
 
+interface StagedCompatMetadata {
+  readonly requiresCleanRestart?: boolean;
+  readonly minCompatibleBridgeProtocol?: number;
+  readonly minCompatibleBackendVersion?: string;
+}
+
 type StagedUpdate =
-  | {
+  | ({
       readonly mode: "app-bundle";
       readonly path: string;
       readonly version: string;
       readonly pkg: UpdatePackage;
-    }
-  | {
+    } & StagedCompatMetadata)
+  | ({
       readonly mode: "windows-archive";
       readonly path: string;
       readonly installDir: string;
@@ -302,13 +340,13 @@ type StagedUpdate =
       readonly pkg: UpdatePackage;
       readonly helperSha256: string;
       readonly exeSha256: string;
-    }
-  | {
+    } & StagedCompatMetadata)
+  | ({
       readonly mode: "windows-setup";
       readonly path: string;
       readonly version: string;
       readonly pkg: UpdatePackage;
-    };
+    } & StagedCompatMetadata);
 
 const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
@@ -1726,6 +1764,7 @@ export class UpdaterModule implements Module {
   #cleanupTimer: NodeJS.Timeout | undefined;
   #cleanupOnce: Promise<void> | undefined;
   #cleanupRunning = false;
+  #deferredReplacedCleanup = false;
   #checking: Promise<void> | undefined;
   #checkAbort: AbortController | undefined;
   #activeCheckAbort: AbortController | undefined;
@@ -1759,6 +1798,7 @@ export class UpdaterModule implements Module {
   #drainFenceTimer: NodeJS.Timeout | undefined;
   #drainFenceArmed = false;
   #waitingSource: "auto" | "manual" | undefined;
+  #waitingSurvivesActiveWork = false;
   #cooldownTimer: NodeJS.Timeout | undefined;
   #rollingBack: Promise<DesktopRollbackResult> | undefined;
 
@@ -2017,12 +2057,62 @@ export class UpdaterModule implements Module {
       this.#releaseDrainFence();
     }
     this.#waitingSource = undefined;
+    this.#waitingSurvivesActiveWork = false;
   }
 
-  #scheduleIdleInstall(version: string, delayOverrideMs?: number): void {
+  async #assessShellRestartSurvival(
+    version: string,
+  ): Promise<ShellRestartSurvivalAssessment> {
+    if (!this.#options.canSurviveShellRestart) {
+      return { eligible: false, reason: "platform_unsupported" };
+    }
+    const staged = this.#staged;
+    if (staged && staged.version === version && staged.requiresCleanRestart) {
+      return { eligible: false, reason: "breaking_update" };
+    }
+    const compat =
+      staged && staged.version === version
+        ? {
+            ...(staged.requiresCleanRestart !== undefined
+              ? { requiresCleanRestart: staged.requiresCleanRestart }
+              : {}),
+            ...(staged.minCompatibleBridgeProtocol !== undefined
+              ? {
+                  minCompatibleBridgeProtocol:
+                    staged.minCompatibleBridgeProtocol,
+                }
+              : {}),
+            ...(staged.minCompatibleBackendVersion !== undefined
+              ? {
+                  minCompatibleBackendVersion:
+                    staged.minCompatibleBackendVersion,
+                }
+              : {}),
+          }
+        : {};
+    try {
+      return await Promise.resolve(
+        this.#options.canSurviveShellRestart({
+          targetVersion: version,
+          ...compat,
+        }),
+      );
+    } catch {
+      return { eligible: false, reason: "incompatible_protocol" };
+    }
+  }
+
+  #scheduleIdleInstall(
+    version: string,
+    delayOverrideMs?: number,
+    options?: { readonly surviveActiveWork?: boolean },
+  ): void {
     this.#clearIdleDebounceTimer();
     if (this.#stopped || !this.#ctx) return;
+    const surviveActiveWork =
+      options?.surviveActiveWork ?? this.#waitingSurvivesActiveWork;
     if (
+      !surviveActiveWork &&
       delayOverrideMs === undefined &&
       (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0)
     ) {
@@ -2032,12 +2122,16 @@ export class UpdaterModule implements Module {
     const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
     this.#idleDebounceTimer = setTimeout(() => {
       this.#idleDebounceTimer = undefined;
-      void this.#tryFinishIdleWait(generation, version);
+      void this.#tryFinishIdleWait(generation, version, surviveActiveWork);
     }, delayMs);
     this.#idleDebounceTimer.unref?.();
   }
 
-  async #tryFinishIdleWait(generation: number, version: string): Promise<void> {
+  async #tryFinishIdleWait(
+    generation: number,
+    version: string,
+    surviveActiveWork = false,
+  ): Promise<void> {
     if (
       this.#stopped ||
       !this.#ctx ||
@@ -2053,7 +2147,32 @@ export class UpdaterModule implements Module {
       return;
     }
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (this.#activeWorkCount(runtime) > 0) return;
+    const activeWork = this.#activeWorkCount(runtime);
+    let canSurvive = false;
+    if (activeWork > 0) {
+      if (!surviveActiveWork) return;
+      const assessment = await this.#assessShellRestartSurvival(version);
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (!assessment.eligible) {
+        this.#waitingSurvivesActiveWork = false;
+        this.#setState({
+          kind: "waiting",
+          version,
+          waitingReason: assessment.reason,
+        });
+        this.#scheduleDrainFence(version);
+        return;
+      }
+      canSurvive = true;
+    }
     if (this.#options.isVoiceIdle) {
       const voiceIdle = await Promise.resolve(this.#options.isVoiceIdle())
         .then(Boolean)
@@ -2072,11 +2191,12 @@ export class UpdaterModule implements Module {
         this.#setState({ kind: "ready", version });
         return;
       }
-      if (this.#activeWorkCount(runtime) > 0) return;
+      if (!canSurvive && this.#activeWorkCount(runtime) > 0) return;
       if (!voiceIdle) {
         this.#scheduleIdleInstall(
           version,
           Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+          { surviveActiveWork: canSurvive },
         );
         return;
       }
@@ -2093,21 +2213,46 @@ export class UpdaterModule implements Module {
           running: runtime.running(),
           forced: false,
         });
-        this.#scheduleIdleInstall(version, remainingCooldownMs);
+        this.#scheduleIdleInstall(version, remainingCooldownMs, {
+          surviveActiveWork: canSurvive,
+        });
         return;
       }
     }
-    await this.#executeInstall(version, false);
+    await this.#executeInstall(version, false, {
+      surviveActiveWork: canSurvive && this.#activeWorkCount(runtime) > 0,
+    });
   }
 
-  #enterWaiting(version: string, source: "auto" | "manual"): void {
+  #enterWaiting(
+    version: string,
+    source: "auto" | "manual",
+    waitingReason?: DesktopUpdateWaitingReason,
+    options?: { readonly surviveActiveWork?: boolean },
+  ): void {
     if (this.#stopped || !this.#ctx) return;
     this.#prepareAbort?.abort();
     this.#clearWaitListener();
     this.#clearIdleDebounceTimer();
     this.#waitingSource = source;
-    if (this.#state.kind !== "waiting" || this.#state.version !== version) {
-      this.#setState({ kind: "waiting", version });
+    const surviveActiveWork = options?.surviveActiveWork === true;
+    this.#waitingSurvivesActiveWork = surviveActiveWork;
+    const effectiveWaitingReason =
+      waitingReason && waitingReason !== "active_tasks"
+        ? waitingReason
+        : undefined;
+    if (
+      this.#state.kind !== "waiting" ||
+      this.#state.version !== version ||
+      this.#state.waitingReason !== effectiveWaitingReason
+    ) {
+      this.#setState({
+        kind: "waiting",
+        version,
+        ...(effectiveWaitingReason
+          ? { waitingReason: effectiveWaitingReason }
+          : {}),
+      });
     }
     const onActivity = (): void => {
       if (
@@ -2119,11 +2264,16 @@ export class UpdaterModule implements Module {
         return;
       }
       const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-      if (this.#activeWorkCount(runtime) > 0) {
+      if (
+        !this.#waitingSurvivesActiveWork &&
+        this.#activeWorkCount(runtime) > 0
+      ) {
         this.#clearIdleDebounceTimer();
         return;
       }
-      this.#scheduleIdleInstall(version);
+      this.#scheduleIdleInstall(version, undefined, {
+        surviveActiveWork: this.#waitingSurvivesActiveWork,
+      });
     };
     const offActivity = this.#ctx.bus.on("runtime.activity", onActivity);
     const offModelActivity = this.#ctx.bus.on(
@@ -2133,10 +2283,12 @@ export class UpdaterModule implements Module {
     this.#waitOffs.push(offActivity, offModelActivity);
     this.#unsubscribe.push(offActivity, offModelActivity);
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (this.#activeWorkCount(runtime) === 0) {
-      this.#scheduleIdleInstall(version);
+    if (surviveActiveWork || this.#activeWorkCount(runtime) === 0) {
+      this.#scheduleIdleInstall(version, undefined, { surviveActiveWork });
     }
-    this.#scheduleDrainFence(version);
+    if (!surviveActiveWork) {
+      this.#scheduleDrainFence(version);
+    }
   }
 
   // Cancels a deferred "waiting for tasks" update and returns to "ready" so
@@ -2413,11 +2565,15 @@ export class UpdaterModule implements Module {
         return;
       }
       const activeWork = this.#activeWorkCount(runtime);
-      if (activeWork > 0 || voiceBusy) {
+      if (voiceBusy) {
         if (this.#state.kind === "waiting") {
           this.#waitingSource = "manual";
-          this.#scheduleDrainFence(version);
-          if (activeWork === 0 && voiceBusy && !this.#idleDebounceTimer) {
+          this.#setState({
+            kind: "waiting",
+            version,
+            waitingReason: "voice_active",
+          });
+          if (activeWork === 0 && !this.#idleDebounceTimer) {
             this.#scheduleIdleInstall(
               version,
               Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
@@ -2425,13 +2581,55 @@ export class UpdaterModule implements Module {
           }
           return;
         }
-        this.#enterWaiting(version, "manual");
-        if (activeWork === 0 && voiceBusy && !this.#idleDebounceTimer) {
+        this.#enterWaiting(version, "manual", "voice_active");
+        if (activeWork === 0 && !this.#idleDebounceTimer) {
           this.#scheduleIdleInstall(
             version,
             Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
           );
         }
+        return;
+      }
+      if (activeWork > 0) {
+        const survival = await this.#assessShellRestartSurvival(version);
+        if (
+          this.#stopped ||
+          !this.#ctx ||
+          (this.#state.kind !== "ready" && this.#state.kind !== "waiting")
+        ) {
+          return;
+        }
+        if (survival.eligible) {
+          this.#ctx.log.info("update.installing_with_live_background_tasks", {
+            version,
+            running: runtime.running(),
+            model_invokes:
+              typeof runtime.modelInvokes === "function"
+                ? runtime.modelInvokes()
+                : 0,
+            user_initiated: userInitiated,
+          });
+          await this.#executeInstall(version, false, {
+            surviveActiveWork: true,
+          });
+          return;
+        }
+        const waitingReason: DesktopUpdateWaitingReason | undefined = this
+          .#options.canSurviveShellRestart
+          ? survival.reason
+          : undefined;
+        if (this.#state.kind === "waiting") {
+          this.#waitingSource = "manual";
+          this.#waitingSurvivesActiveWork = false;
+          this.#setState({
+            kind: "waiting",
+            version,
+            ...(waitingReason ? { waitingReason } : {}),
+          });
+          this.#scheduleDrainFence(version);
+          return;
+        }
+        this.#enterWaiting(version, "manual", waitingReason);
         return;
       }
     }
@@ -2631,7 +2829,11 @@ export class UpdaterModule implements Module {
     }
   }
 
-  async #executeInstall(version: string, force: boolean): Promise<void> {
+  async #executeInstall(
+    version: string,
+    force: boolean,
+    options?: { readonly surviveActiveWork?: boolean },
+  ): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
     if (this.#rollingBack) {
       this.#ctx.log.warn("update.install_blocked_by_rollback", {
@@ -2641,19 +2843,22 @@ export class UpdaterModule implements Module {
       return;
     }
     if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
+    const surviveActiveWork = options?.surviveActiveWork === true;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
     this.#activeCheckAbort?.abort();
     this.#prepareAbort?.abort();
-    this.#clearWaitState({ keepDrainFence: true });
+    this.#clearWaitState({ keepDrainFence: !surviveActiveWork });
     this.#setState({ kind: "installing", version });
     this.#ctx.log.info("update.installing", {
       version,
       reason: "update_install",
       ...(force ? { forced: true } : {}),
+      ...(surviveActiveWork ? { survive_active_work: true } : {}),
     });
     let interruptedRuns = 0;
     if (
       force &&
+      !surviveActiveWork &&
       this.#activeWorkCount(runtime) > 0 &&
       this.#options.stopTasksBeforeUpdate
     ) {
@@ -2873,6 +3078,23 @@ export class UpdaterModule implements Module {
       let replaced: StagedUpdate | undefined;
       let committed = false;
       try {
+        const manifestCompat: StagedCompatMetadata = {
+          ...(manifest.requiresCleanRestart !== undefined
+            ? { requiresCleanRestart: manifest.requiresCleanRestart }
+            : {}),
+          ...(manifest.minCompatibleBridgeProtocol !== undefined
+            ? {
+                minCompatibleBridgeProtocol:
+                  manifest.minCompatibleBridgeProtocol,
+              }
+            : {}),
+          ...(manifest.minCompatibleBackendVersion !== undefined
+            ? {
+                minCompatibleBackendVersion:
+                  manifest.minCompatibleBackendVersion,
+              }
+            : {}),
+        };
         if (install.kind === "app-bundle") {
           const reusedPath = await this.#findReusableStagedAppBundle(
             install.appBundle,
@@ -2890,6 +3112,7 @@ export class UpdaterModule implements Module {
               path: reusedPath,
               version,
               pkg: selectedPkg,
+              ...manifestCompat,
             };
           }
         }
@@ -2995,6 +3218,7 @@ export class UpdaterModule implements Module {
               path: stagedPath,
               version,
               pkg: selectedPkg,
+              ...manifestCompat,
             };
           } else if (archivePkg && install.installDir) {
             let extractedWin: {
@@ -3022,6 +3246,7 @@ export class UpdaterModule implements Module {
               pkg: selectedPkg,
               helperSha256: extractedWin.helperSha256,
               exeSha256: extractedWin.exeSha256,
+              ...manifestCompat,
             };
           } else {
             staged = {
@@ -3029,6 +3254,7 @@ export class UpdaterModule implements Module {
               path: file,
               version,
               pkg: selectedPkg,
+              ...manifestCompat,
             };
           }
         }
@@ -3085,6 +3311,29 @@ export class UpdaterModule implements Module {
         !this.#autoInstallDismissedVersions.has(version)
       ) {
         const runtime = ctx.get<ComputerDaemonModule>("ComputerDaemon");
+        const activeWork = this.#activeWorkCount(runtime);
+        const survival =
+          activeWork > 0
+            ? await this.#assessShellRestartSurvival(version)
+            : {
+                eligible: false as const,
+                reason: "platform_unsupported" as const,
+              };
+        if (
+          this.#stopped ||
+          this.#generation !== generation ||
+          this.#state.kind !== "ready" ||
+          this.#state.version !== version
+        ) {
+          return;
+        }
+        const surviveAuto = activeWork > 0 && survival.eligible;
+        const waitingReason: DesktopUpdateWaitingReason | undefined =
+          activeWork > 0 &&
+          !survival.eligible &&
+          this.#options.canSurviveShellRestart
+            ? survival.reason
+            : undefined;
         ctx.log.info("update.auto_install_waiting", {
           version,
           running: runtime.running(),
@@ -3093,8 +3342,12 @@ export class UpdaterModule implements Module {
               ? runtime.modelInvokes()
               : 0,
           debounce_ms: this.#idleDebounceMs(),
+          ...(surviveAuto ? { survive_active_work: true } : {}),
+          ...(waitingReason ? { waiting_reason: waitingReason } : {}),
         });
-        this.#enterWaiting(version, "auto");
+        this.#enterWaiting(version, "auto", waitingReason, {
+          surviveActiveWork: surviveAuto,
+        });
       }
     } catch (error) {
       if (installTookOver()) return;
@@ -4494,6 +4747,24 @@ export class UpdaterModule implements Module {
     return false;
   }
 
+  /**
+   * Releases a startup hold on `.LingerX-old-*` / `.Linger-old-*` bundle
+   * cleanup once deferred background daemon/backend rotation completes.
+   */
+  requestDeferredCleanup(): void {
+    if (this.#stopped || !this.#deferredReplacedCleanup) return;
+    if (
+      this.#options.canCleanupReplacedBundles &&
+      !this.#options.canCleanupReplacedBundles()
+    ) {
+      return;
+    }
+    this.#deferredReplacedCleanup = false;
+    void this.#cleanup({
+      preserveVerifiedNewer: this.#allowPreserveStaged,
+    });
+  }
+
   #scheduleCleanup(generation: number, delayMs: number): void {
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
@@ -4603,6 +4874,9 @@ export class UpdaterModule implements Module {
       isWindows ? value.toLowerCase() : value;
     const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
     const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
+    const allowReplacedBundleCleanup = this.#options.canCleanupReplacedBundles
+      ? this.#options.canCleanupReplacedBundles()
+      : true;
     try {
       const downloadInfo = await lstat(this.#options.downloadDirectory);
       if (downloadInfo.isSymbolicLink() || !downloadInfo.isDirectory()) {
@@ -4612,6 +4886,12 @@ export class UpdaterModule implements Module {
       } else {
         for (const name of await readdir(this.#options.downloadDirectory)) {
           const normalized = normalize(name);
+          if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
+            if (!allowReplacedBundleCleanup) {
+              this.#deferredReplacedCleanup = true;
+              continue;
+            }
+          }
           if (
             preserveVerifiedNewer &&
             install &&
@@ -4653,6 +4933,10 @@ export class UpdaterModule implements Module {
         for (const name of await readdir(swapParent)) {
           const normalized = normalize(name);
           if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
+            if (!allowReplacedBundleCleanup) {
+              this.#deferredReplacedCleanup = true;
+              continue;
+            }
             collect(path.join(swapParent, name));
           } else if (
             stagedPrefixes.some((prefix) => normalized.startsWith(prefix))

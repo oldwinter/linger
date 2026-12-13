@@ -42,11 +42,33 @@ export interface BundleStoreOptions {
    * import in Thin Client mode when connected to a remote server).
    */
   readonly shouldImportSeed?: () => Promise<boolean> | boolean;
+  /**
+   * Optional predicate returning true when a newer Shell seed should be staged
+   * into `releases/<version>/release.json` + `state/pending-shell-seed.json`
+   * WITHOUT overwriting `state/current.json` yet (for example while a detached
+   * older daemon/backend is still finishing active agent tasks).
+   */
+  readonly shouldDeferSeedCommit?: (info: {
+    readonly currentVersion: string;
+    readonly seedVersion: string;
+  }) => Promise<boolean> | boolean;
+  /**
+   * Optional lease predicate returning active module keys (e.g. `backend/<id>`)
+   * or absolute store paths that `gc()` must never remove while live processes
+   * still depend on them.
+   */
+  readonly getProtectedStoreKeys?: () => readonly string[];
 }
 
 export interface GcOptions {
   readonly nowMs?: number;
   readonly minAgeMs?: number;
+  /** Additional `<moduleId>/<artifactId>` keys pinned by active background processes. */
+  readonly protectedModules?: readonly string[];
+  /** Additional release version strings pinned by active background processes. */
+  readonly protectedReleases?: readonly string[];
+  /** When true, skips removing modules and releases while a deferred upgrade is pending. */
+  readonly skipWhileDeferred?: boolean;
 }
 
 export interface GcResult {
@@ -194,8 +216,10 @@ async function extractTarZstArchive(
 export class BundleStoreModule implements Module {
   readonly name = "BundleStore";
   readonly dependsOn = ["Config"];
+  readonly startAfter = ["ComputerDaemon"];
   readonly #options: BundleStoreOptions;
   #ctx: ModuleContext | undefined;
+  #deferredSeedVersion: string | undefined;
 
   constructor(options: BundleStoreOptions) {
     this.#options = options;
@@ -332,12 +356,22 @@ export class BundleStoreModule implements Module {
     }
     const current = await this.readCurrent();
     if (current && compareVersions(seed.appVersion, current.appVersion) <= 0) {
+      await this.clearDeferredSeed().catch(() => undefined);
       return false;
     }
 
     await this.#ensureDirectories();
 
-    await this.importSeed(this.#options.seedDirectory);
+    const deferCommit =
+      current !== undefined &&
+      Boolean(
+        await this.#options.shouldDeferSeedCommit?.({
+          currentVersion: current.appVersion,
+          seedVersion: seed.appVersion,
+        }),
+      );
+
+    await this.importSeed(this.#options.seedDirectory, { deferCommit });
     return true;
   }
 
@@ -355,8 +389,61 @@ export class BundleStoreModule implements Module {
 
   async stop(): Promise<void> {}
 
-  #pointerPath(kind: "current" | "pending" | "previous"): string {
+  #pointerPath(
+    kind: "current" | "pending" | "previous" | "pending-shell-seed",
+  ): string {
     return path.join(this.stateDir, `${kind}.json`);
+  }
+
+  deferredSeedVersion(): string | undefined {
+    return this.#deferredSeedVersion;
+  }
+
+  async readDeferredSeed(): Promise<ReleasePointer | undefined> {
+    const pointer = await readJsonIfExists(
+      this.#pointerPath("pending-shell-seed"),
+      parseReleasePointer,
+    );
+    this.#deferredSeedVersion = pointer?.appVersion;
+    return pointer;
+  }
+
+  async clearDeferredSeed(): Promise<void> {
+    this.#deferredSeedVersion = undefined;
+    await rm(this.#pointerPath("pending-shell-seed"), { force: true });
+  }
+
+  /**
+   * Promotes a staged Shell seed (`state/pending-shell-seed.json`) into
+   * `state/current.json` once active detached tasks have drained and the
+   * backend + daemon have rotated to the new release.
+   */
+  async commitDeferredSeed(
+    expectedVersion?: string,
+  ): Promise<ReleasePointer | undefined> {
+    const deferred = await this.readDeferredSeed();
+    if (!deferred) return undefined;
+    if (expectedVersion && deferred.appVersion !== expectedVersion) {
+      return undefined;
+    }
+    const existingCurrent = await this.readCurrent();
+    if (existingCurrent && existingCurrent.appVersion !== deferred.appVersion) {
+      await writeJsonAtomic(this.#pointerPath("previous"), existingCurrent);
+    }
+    const now = new Date().toISOString();
+    const confirmed: ReleasePointer = {
+      ...deferred,
+      updatedAt: now,
+      confirmedAt: now,
+    };
+    await writeJsonAtomic(this.#pointerPath("current"), confirmed);
+    await rm(this.#pointerPath("pending-shell-seed"), { force: true });
+    this.#deferredSeedVersion = undefined;
+    this.#ctx?.log.info("bundle_store.deferred_seed_committed", {
+      appVersion: confirmed.appVersion,
+      ...(existingCurrent ? { fromVersion: existingCurrent.appVersion } : {}),
+    });
+    return confirmed;
   }
 
   #denylistPath(): string {
@@ -514,7 +601,10 @@ export class BundleStoreModule implements Module {
    * `release.json` + `state/current.json` with zero archive extraction) and
    * legacy offline archive seeds (`mode !== "shell-baseline"`).
    */
-  async importSeed(seedDir: string): Promise<LocalReleaseDescriptor> {
+  async importSeed(
+    seedDir: string,
+    options: { readonly deferCommit?: boolean } = {},
+  ): Promise<LocalReleaseDescriptor> {
     const manifestPath = path.join(seedDir, "seed-manifest.json");
     const seed = JSON.parse(
       await readBoundedRegularText(
@@ -625,12 +715,23 @@ export class BundleStoreModule implements Module {
     };
     await this.writeReleaseDescriptor(descriptor);
     const now = new Date().toISOString();
-    await writeJsonAtomic(this.#pointerPath("current"), {
+    const pointer: ReleasePointer = {
       appVersion: seed.appVersion,
       releaseFile: `releases/${seed.appVersion}/release.json`,
       updatedAt: now,
-      confirmedAt: now,
-    } satisfies ReleasePointer);
+      ...(options.deferCommit ? {} : { confirmedAt: now }),
+    };
+    if (options.deferCommit) {
+      await writeJsonAtomic(this.#pointerPath("pending-shell-seed"), pointer);
+      this.#deferredSeedVersion = seed.appVersion;
+      this.#ctx?.log.info("bundle_store.seed_staged_deferred", {
+        appVersion: seed.appVersion,
+        mode: seed.mode ?? "archive",
+      });
+      return descriptor;
+    }
+    await writeJsonAtomic(this.#pointerPath("current"), pointer);
+    await this.clearDeferredSeed().catch(() => undefined);
     this.#ctx?.log.info("bundle_store.seed_imported", {
       appVersion: seed.appVersion,
       mode: seed.mode ?? "archive",
@@ -831,6 +932,13 @@ export class BundleStoreModule implements Module {
    * Never follows symlinks when traversing or removing entries.
    */
   async gc(options: GcOptions = {}): Promise<GcResult> {
+    if (options.skipWhileDeferred && (await this.readDeferredSeed())) {
+      return {
+        removedReleases: [],
+        removedModules: [],
+        removedNodeDeps: [],
+      };
+    }
     const nowMs = options.nowMs ?? Date.now();
     const minAgeMs = options.minAgeMs ?? DEFAULT_GC_MIN_AGE_MS;
 
@@ -838,10 +946,14 @@ export class BundleStoreModule implements Module {
       await this.readCurrent(),
       await this.readPrevious(),
       await this.readPending(),
+      await this.readDeferredSeed(),
     ].filter((p): p is ReleasePointer => p !== undefined);
 
-    const pinnedReleases = new Set<string>();
-    const pinnedModules = new Set<string>();
+    const pinnedReleases = new Set<string>(options.protectedReleases ?? []);
+    const pinnedModules = new Set<string>([
+      ...(options.protectedModules ?? []),
+      ...(this.#options.getProtectedStoreKeys?.() ?? []),
+    ]);
     const pinnedNodeDeps = new Set<string>();
 
     for (const ptr of pointers) {
@@ -905,6 +1017,10 @@ export class BundleStoreModule implements Module {
     const removedModules: string[] = [];
     if (await isRealDirectory(this.storeDir)) {
       for (const modId of await readdir(this.storeDir).catch(() => [])) {
+        // `<home>/store/runtime/` holds content-addressed detached daemon,
+        // computer-tools, and teamhub-cli assets managed with live-process
+        // leases by `pruneStagedRuntimes()` — never blindly swept here.
+        if (modId === "runtime") continue;
         const modRoot = path.join(this.storeDir, modId);
         if (!(await isRealDirectory(modRoot))) continue;
         for (const artifactId of await readdir(modRoot).catch(() => [])) {

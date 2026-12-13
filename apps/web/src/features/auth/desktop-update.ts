@@ -241,6 +241,36 @@ export type DesktopRollbackResult =
       readonly manualRecoveryHint?: string;
     };
 
+export type DesktopUpdateWaitingReason =
+  | "active_tasks"
+  | "voice_active"
+  | "breaking_update"
+  | "unsafe_runtime_path"
+  | "platform_unsupported"
+  | "incompatible_protocol"
+  | "incompatible_backend"
+  | "daemon_not_detachable";
+
+export type DeferredBackgroundUpgradeMode = "natural_idle" | "draining";
+
+export type DeferredBackgroundUpgradePhase =
+  | "idle"
+  | "pending"
+  | "switching"
+  | "failed";
+
+export interface DeferredBackgroundUpgradeState {
+  readonly phase: DeferredBackgroundUpgradePhase;
+  readonly mode: DeferredBackgroundUpgradeMode;
+  readonly runningVersion?: string;
+  readonly targetVersion?: string;
+  readonly activeOperations: number;
+  readonly activeModelInvokes: number;
+  readonly pendingComponents: readonly ("backend" | "daemon" | "seed")[];
+  readonly debounceEndsAt?: string;
+  readonly error?: string;
+}
+
 export type DesktopUpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking" }
@@ -254,6 +284,7 @@ export type DesktopUpdateState =
       readonly version: string;
       readonly scope?: DesktopUpdateScope;
       readonly action?: DesktopUpdateActionKind;
+      readonly waitingReason?: DesktopUpdateWaitingReason;
       readonly downloadPending?: boolean;
       readonly packageSize?: number;
       readonly progress?: DesktopUpdateProgress;
@@ -280,6 +311,13 @@ export interface DesktopUpdateApi {
   markChangelogSeen?(version: string): Promise<DesktopVersionInfo>;
   getGuardReport?(): Promise<DesktopUpdateGuardReport>;
   rollbackToPreviousVersion?(): Promise<DesktopRollbackResult>;
+  getDeferredBackgroundUpgrade?(): Promise<DeferredBackgroundUpgradeState>;
+  onDeferredBackgroundUpgrade?(
+    callback: (state: DeferredBackgroundUpgradeState) => void,
+  ): () => void;
+  drainAndSwitchBackgroundEngine?(): Promise<void>;
+  cancelBackgroundEngineDrain?(): Promise<void>;
+  forceSwitchBackgroundEngine?(): Promise<void>;
 }
 
 export interface DesktopShellUpdateHost {

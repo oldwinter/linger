@@ -22,6 +22,7 @@ import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
+import type { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
@@ -743,6 +744,10 @@ export class DesktopIpcModule implements Module {
     const orchestrator = optionalModule<ReleaseOrchestratorModule>(
       "ReleaseOrchestrator",
     );
+    const deferredUpgrade =
+      optionalModule<DeferredBackgroundUpgradeCoordinator>(
+        "DeferredBackgroundUpgrade",
+      );
 
     handle(IPC.settingsGet, () => settings());
     handle(IPC.settingsSet, (patch) => {
@@ -1182,6 +1187,25 @@ export class DesktopIpcModule implements Module {
         } as const;
       }
     });
+    const deferredUpgradeState = () =>
+      deferredUpgrade?.state() ?? {
+        phase: "idle" as const,
+        mode: "natural_idle" as const,
+        activeOperations: daemon.running(),
+        activeModelInvokes:
+          typeof daemon.modelInvokes === "function" ? daemon.modelInvokes() : 0,
+        pendingComponents: [] as const,
+      };
+    handle(IPC.updateDeferredState, () => deferredUpgradeState());
+    handle(IPC.updateDeferredDrain, () => {
+      deferredUpgrade?.requestDrainAndSwitch();
+    });
+    handle(IPC.updateDeferredCancelDrain, () => {
+      deferredUpgrade?.cancelDrain();
+    });
+    handle(IPC.updateDeferredForceSwitch, async () => {
+      await deferredUpgrade?.forceSwitchNow();
+    });
     handle(IPC.aboutInfo, () => aboutInfo());
     handle(IPC.aboutRevealPath, async (rawTarget) => {
       const target: DesktopAboutPathTarget =
@@ -1488,6 +1512,9 @@ export class DesktopIpcModule implements Module {
     const pushUpdate = (): void => {
       sendToWindow(IPC.updateStateEvent, mergedUpdateState());
     };
+    const pushDeferredUpgrade = (): void => {
+      sendToWindow(IPC.updateDeferredStateEvent, deferredUpgradeState());
+    };
     const pushSettings = (): void => {
       sendToWindow(IPC.settingsEvent, settings());
     };
@@ -1504,6 +1531,7 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("update.changed", pushUpdate),
       ctx.bus.on("update.progress", pushUpdate),
       ctx.bus.on("bundle.update_changed", pushUpdate),
+      ctx.bus.on("deferred-upgrade.changed", pushDeferredUpgrade),
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),

@@ -19,6 +19,7 @@ import type {
   ComputerUseApp,
 } from "./computer-daemon.js";
 import { configuredUpdateFeedUrl } from "./config.js";
+import type { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
@@ -185,6 +186,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", onUpdateChanged),
       ctx.bus.on("bundle.update_changed", onUpdateChanged),
+      ctx.bus.on("deferred-upgrade.changed", () => this.#refresh()),
       ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
       () => {
@@ -364,6 +366,10 @@ export class TrayModule implements Module, DesktopTrayHost {
     const hudIsland = this.#optional<HudIslandModule>("HudIsland");
     const status = this.#status();
     const update = precomputedUpdate ?? this.#mergedUpdateState();
+    const deferredUpgrade =
+      this.#optional<DeferredBackgroundUpgradeCoordinator>(
+        "DeferredBackgroundUpgrade",
+      )?.state();
     const items = trayMenu(
       {
         status,
@@ -371,6 +377,7 @@ export class TrayModule implements Module, DesktopTrayHost {
         enrolled: !!this.#ctx!.config.get().computerId,
         computerUseApps: this.#computerUseApps(),
         update,
+        ...(deferredUpgrade ? { deferredUpgrade } : {}),
         canSendDiagnostics:
           !!this.#ctx!.get<DiagnosticsModule>("Diagnostics").uploadUrl(),
         hudIslandVisible: hudIsland?.isEnabled() ?? false,
@@ -526,6 +533,49 @@ export class TrayModule implements Module, DesktopTrayHost {
         void ctx.get<UpdaterModule>("Updater").check();
         void this.#optional<BundleUpdaterModule>("BundleUpdater")?.check();
         break;
+      case "drain-background-engine":
+        this.#optional<DeferredBackgroundUpgradeCoordinator>(
+          "DeferredBackgroundUpgrade",
+        )?.requestDrainAndSwitch();
+        break;
+      case "cancel-background-engine-drain":
+        this.#optional<DeferredBackgroundUpgradeCoordinator>(
+          "DeferredBackgroundUpgrade",
+        )?.cancelDrain();
+        break;
+      case "force-switch-background-engine": {
+        const coordinator =
+          this.#optional<DeferredBackgroundUpgradeCoordinator>(
+            "DeferredBackgroundUpgrade",
+          );
+        if (!coordinator) break;
+        const current = coordinator.state();
+        const win =
+          this.#optional<WindowManagerModule>("WindowManager")?.window();
+        const confirmOptions = {
+          type: "warning" as const,
+          buttons: [
+            this.#t(trayMessages.deferredEngineForceConfirmOk),
+            this.#t(trayMessages.deferredEngineForceConfirmCancel),
+          ],
+          defaultId: 1,
+          cancelId: 1,
+          message: this.#t(trayMessages.deferredEngineForceConfirmTitle),
+          detail: this.#t(trayMessages.deferredEngineForceConfirmDetail, {
+            version: current.targetVersion ?? "",
+          }),
+        };
+        void (
+          win && !win.isDestroyed() && win.isVisible()
+            ? dialog.showMessageBox(win, confirmOptions)
+            : dialog.showMessageBox(confirmOptions)
+        ).then(({ response }) => {
+          if (response === 0) {
+            void coordinator.forceSwitchNow();
+          }
+        });
+        break;
+      }
       case "show-logs":
       case "save-diagnostics": {
         const diagnostics = ctx.get<DiagnosticsModule>("Diagnostics");

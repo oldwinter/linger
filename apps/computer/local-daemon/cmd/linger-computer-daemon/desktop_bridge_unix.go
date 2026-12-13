@@ -306,6 +306,9 @@ type desktopBridge struct {
 }
 
 func newDesktopBridge(opts desktopBridgeOptions) *desktopBridge {
+	if opts.Identity.BridgeProtocolVersion == 0 {
+		opts.Identity.BridgeProtocolVersion = desktopBridgeProtocolVersion
+	}
 	interval := opts.StatusInterval
 	if interval <= 0 {
 		interval = desktopStatusInterval
@@ -668,6 +671,10 @@ func (b *desktopBridge) authenticateHandshake(conn net.Conn, lines *bufio.Scanne
 	}
 	if line.Type != "hello" {
 		slog.Warn("desktop_bridge.handshake_unexpected_type", "type", line.Type)
+		return desktopLine{}, false
+	}
+	if line.BridgeProtocolVersion < 0 {
+		slog.Warn("desktop_bridge.handshake_invalid_protocol_version", "version", line.BridgeProtocolVersion)
 		return desktopLine{}, false
 	}
 	if len(line.AuthToken) != len(expectedToken) || subtle.ConstantTimeCompare([]byte(line.AuthToken), []byte(expectedToken)) != 1 {

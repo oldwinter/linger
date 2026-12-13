@@ -1,0 +1,252 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
+import { EventBus, type Module, type ModuleContext } from "./modules.js";
+
+function createHarness(options: {
+  readonly running?: number;
+  readonly modelInvokes?: number;
+  readonly pendingRotation?: boolean;
+  readonly idleDebounceMs?: number;
+  readonly drainSettleMs?: number;
+  readonly isVoiceIdle?: () => boolean;
+  readonly onBackend?: () => Promise<void>;
+  readonly onRotate?: () => Promise<void>;
+  readonly onSeed?: (target?: string) => Promise<void>;
+  readonly onCompleted?: (info: {
+    readonly targetVersion?: string;
+    readonly components: readonly ("backend" | "daemon" | "seed")[];
+  }) => Promise<void> | void;
+}) {
+  let running = options.running ?? 0;
+  let modelInvokes = options.modelInvokes ?? 0;
+  let pendingRotation = options.pendingRotation ?? false;
+  const drainEvents: string[] = [];
+  const interrupted: string[] = [];
+  const bus = new EventBus();
+
+  const fakeDaemon = {
+    name: "ComputerDaemon",
+    dependsOn: [],
+    start: async () => {},
+    stop: async () => {},
+    running: () => running,
+    modelInvokes: () => modelInvokes,
+    pendingBinaryRotation: () => pendingRotation,
+    attachedAppVersion: () => "0.16.20",
+    expectedAppVersion: () => "0.16.21",
+    enterUpdateDrain: (reason: string) => {
+      drainEvents.push(`enter:${reason}`);
+    },
+    exitUpdateDrain: () => {
+      drainEvents.push("exit");
+    },
+    interruptActiveForUpdate: async (reason: string) => {
+      interrupted.push(reason);
+      running = 0;
+      modelInvokes = 0;
+      bus.emit("runtime.activity", 0);
+      bus.emit("runtime.model_activity", 0);
+    },
+  };
+
+  const modules = new Map<string, Module>([["ComputerDaemon", fakeDaemon]]);
+
+  const ctx: ModuleContext = {
+    config: {
+      get: () => ({}),
+      update: () => ({}),
+    } as unknown as ModuleContext["config"],
+    log: {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+      flushSync: vi.fn(),
+    } as unknown as ModuleContext["log"],
+    bus,
+    get: <T extends Module>(name: string) => modules.get(name) as T,
+  };
+
+  const coordinator = new DeferredBackgroundUpgradeCoordinator({
+    idleDebounceMs: options.idleDebounceMs ?? 40,
+    drainSettleMs: options.drainSettleMs ?? 10,
+    isVoiceIdle: options.isVoiceIdle,
+    applyDeferredBackendUpgrade: options.onBackend,
+    rotateDaemonBinary: async () => {
+      await options.onRotate?.();
+      pendingRotation = false;
+    },
+    commitDeferredSeed: options.onSeed,
+    onSwitchCompleted: options.onCompleted,
+  });
+
+  return {
+    bus,
+    ctx,
+    coordinator,
+    drainEvents,
+    interrupted,
+    setWork(nextRunning: number, nextModelInvokes: number) {
+      running = nextRunning;
+      modelInvokes = nextModelInvokes;
+      bus.emit("runtime.activity", running);
+      bus.emit("runtime.model_activity", modelInvokes);
+    },
+  };
+}
+
+describe("DeferredBackgroundUpgradeCoordinator", () => {
+  it("waits in natural_idle without arming drain, resets debounce on new tasks, and atomically switches once idle", async () => {
+    const order: string[] = [];
+    const harness = createHarness({
+      running: 1,
+      modelInvokes: 1,
+      pendingRotation: true,
+      idleDebounceMs: 60,
+      onBackend: async () => {
+        order.push("backend");
+      },
+      onRotate: async () => {
+        order.push("daemon");
+      },
+      onSeed: async (v) => {
+        order.push(`seed:${v}`);
+      },
+      onCompleted: ({ targetVersion, components }) => {
+        order.push(`done:${targetVersion}:${components.join(",")}`);
+      },
+    });
+
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.16.20",
+      targetVersion: "0.16.21",
+    });
+    harness.coordinator.registerPending({
+      component: "seed",
+      runningVersion: "0.16.20",
+      targetVersion: "0.16.21",
+    });
+
+    expect(harness.coordinator.state()).toMatchObject({
+      phase: "pending",
+      mode: "natural_idle",
+      runningVersion: "0.16.20",
+      targetVersion: "0.16.21",
+      activeOperations: 1,
+      activeModelInvokes: 1,
+      pendingComponents: ["backend", "daemon", "seed"],
+    });
+    // Natural-idle mode must NEVER proactively block new tasks with drain_enter.
+    expect(harness.drainEvents).toEqual([]);
+
+    // Dropping running to 0 while modelInvokes is still 1 must NOT switch.
+    harness.setWork(0, 1);
+    await new Promise((r) => setTimeout(r, 90));
+    expect(order).toEqual([]);
+    expect(harness.coordinator.state().phase).toBe("pending");
+
+    // Reaching 0/0 starts debounce; a new task arriving mid-debounce resets it cleanly.
+    harness.setWork(0, 0);
+    expect(harness.coordinator.state().debounceEndsAt).toBeDefined();
+    await new Promise((r) => setTimeout(r, 20));
+    harness.setWork(1, 0);
+    expect(harness.coordinator.state().debounceEndsAt).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(order).toEqual([]);
+
+    // Finally drop to 0/0 and allow debounce to complete -> atomic ordered switch.
+    harness.setWork(0, 0);
+    await vi.waitFor(() =>
+      expect(harness.coordinator.state().phase).toBe("idle"),
+    );
+    expect(order).toEqual([
+      "backend",
+      "daemon",
+      "seed:0.16.21",
+      "done:0.16.21:backend,daemon,seed",
+    ]);
+    expect(harness.drainEvents).toEqual(["enter:update_install", "exit"]);
+    await harness.coordinator.stop();
+  });
+
+  it("supports manual drainAndSwitch, cancelDrain, and confirmed forceSwitchNow", async () => {
+    const order: string[] = [];
+    const harness = createHarness({
+      running: 2,
+      modelInvokes: 0,
+      idleDebounceMs: 5_000,
+      drainSettleMs: 10,
+      onBackend: async () => {
+        order.push("backend");
+      },
+      onRotate: async () => {
+        order.push("daemon");
+      },
+    });
+
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      targetVersion: "0.16.22",
+    });
+    harness.coordinator.registerPending({
+      component: "daemon",
+      targetVersion: "0.16.22",
+    });
+
+    harness.coordinator.requestDrainAndSwitch();
+    expect(harness.coordinator.state().mode).toBe("draining");
+    expect(harness.drainEvents).toEqual(["enter:update_install"]);
+
+    harness.coordinator.cancelDrain();
+    expect(harness.coordinator.state().mode).toBe("natural_idle");
+    expect(harness.drainEvents).toEqual(["enter:update_install", "exit"]);
+
+    const ok = await harness.coordinator.forceSwitchNow();
+    expect(ok).toBe(true);
+    expect(harness.interrupted).toEqual(["update_install"]);
+    expect(order).toEqual(["backend", "daemon"]);
+    expect(harness.coordinator.state().phase).toBe("idle");
+    await harness.coordinator.stop();
+  });
+
+  it("records failed phase, releases drain fence, and recovers on retry", async () => {
+    let failOnce = true;
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 20,
+      drainSettleMs: 5,
+      onBackend: async () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("temporary local-server error");
+        }
+      },
+    });
+
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      targetVersion: "0.16.23",
+    });
+
+    await vi.waitFor(() =>
+      expect(harness.coordinator.state().phase).toBe("failed"),
+    );
+    expect(harness.coordinator.state().error).toContain(
+      "temporary local-server error",
+    );
+    expect(harness.drainEvents).toEqual(["enter:update_install", "exit"]);
+
+    // Retrying via manual drain switches cleanly once healthy.
+    harness.coordinator.requestDrainAndSwitch();
+    await vi.waitFor(() =>
+      expect(harness.coordinator.state().phase).toBe("idle"),
+    );
+    await harness.coordinator.stop();
+  });
+});
