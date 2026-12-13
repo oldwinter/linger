@@ -83,8 +83,9 @@ export function OnboardingLxQuickPhonePairingModal() {
   const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pairedBannerName, setPairedBannerName] = useState<string | null>(null);
+  const [knownRelayIds, setKnownRelayIds] =
+    useState<ReadonlySet<string> | null>(null);
 
-  const knownRelayIdsRef = useRef<Set<string> | null>(null);
   const milestoneMarkedRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
 
@@ -125,15 +126,16 @@ export function OnboardingLxQuickPhonePairingModal() {
   );
 
   // Snapshot existing Relay phone IDs once the initial list resolves.
-  if (phonesQuery.data && knownRelayIdsRef.current === null) {
-    knownRelayIdsRef.current = new Set(relayPhones.map((item) => item.id));
-  }
+  useEffect(() => {
+    if (phonesQuery.data && knownRelayIds === null) {
+      setKnownRelayIds(new Set(relayPhones.map((item) => item.id)));
+    }
+  }, [knownRelayIds, phonesQuery.data, relayPhones]);
 
   const newRelayPhone = useMemo(() => {
-    const known = knownRelayIdsRef.current;
-    if (!known) return undefined;
-    return relayPhones.find((item) => !known.has(item.id));
-  }, [relayPhones]);
+    if (!knownRelayIds) return undefined;
+    return relayPhones.find((item) => !knownRelayIds.has(item.id));
+  }, [knownRelayIds, relayPhones]);
 
   const shouldLoadRelayCode = !pairedBannerName && !newRelayPhone;
   const relayCodeQuery = useQuery({
@@ -222,18 +224,17 @@ export function OnboardingLxQuickPhonePairingModal() {
     };
   }, []);
 
-  const closeRef = useRef(onboarding.closePhonePairing);
-  closeRef.current = onboarding.closePhonePairing;
+  const { closePhonePairing } = onboarding;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        closeRef.current();
+        closePhonePairing();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  }, [closePhonePairing]);
 
   const approveMutation = useMutation({
     mutationFn: (phoneId: string) => approvePairedPhone(client, phoneId),
@@ -689,6 +690,7 @@ export function OnboardingLxQuickPhonePairingModal() {
             <span>{t(m.quickPairAdvancedSettings)}</span>
           </button>
           <Button
+            data-voice-close=""
             onClick={onboarding.closePhonePairing}
             size="compact"
             tone="ghost"
@@ -745,7 +747,7 @@ function PendingRelayApprovalView({
       <div className="flex items-center justify-center gap-2 pt-1">
         <Button
           data-testid="quick-pair-relay-reject"
-          data-voice-risk="never"
+          data-voice-risk="confirm"
           disabled={busy}
           onClick={onReject}
           tone="secondary"

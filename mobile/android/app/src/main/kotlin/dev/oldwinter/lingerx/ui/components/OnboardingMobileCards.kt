@@ -259,8 +259,8 @@ private fun launchDesktopSetupShareSheet(
     if (launched) return true
 
     runCatching {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboard?.setPrimaryClip(ClipData.newPlainText(subject, body))
+        context.getSystemService(ClipboardManager::class.java)
+            ?.setPrimaryClip(ClipData.newPlainText(subject, body))
     }
     return false
 }
