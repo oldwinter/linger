@@ -8,6 +8,7 @@ import (
 	"time"
 )
 
+// Vault mirror and Local Recovery filenames, schema versions, and policy limits.
 const (
 	// ManifestSchemaVersion identifies the vault-mirror manifest.json layout.
 	ManifestSchemaVersion = 1
@@ -62,6 +63,7 @@ var (
 // AssetKind classifies one mirrored or snapshotted asset file.
 type AssetKind string
 
+// Supported AssetKind values for mirrored and snapshotted files.
 const (
 	AssetKindReadme      AssetKind = "readme"
 	AssetKindManifest    AssetKind = "manifest"
@@ -82,6 +84,7 @@ const (
 // FileSyncStatus describes the relationship between authority, manifest baseline, and disk.
 type FileSyncStatus string
 
+// Supported FileSyncStatus values describing authority vs disk state.
 const (
 	SyncStatusSynced            FileSyncStatus = "synced"
 	SyncStatusLocalModified     FileSyncStatus = "local_modified"
@@ -95,6 +98,7 @@ const (
 // SnapshotTrigger names the cause of a Local Recovery snapshot.
 type SnapshotTrigger string
 
+// Supported SnapshotTrigger values naming why a snapshot was created.
 const (
 	TriggerManual          SnapshotTrigger = "manual"
 	TriggerPreSoulEdit     SnapshotTrigger = "pre_soul_edit"
@@ -116,6 +120,7 @@ const (
 // SnapshotScope distinguishes full-workspace snapshots from single-asset snapshots.
 type SnapshotScope string
 
+// Supported SnapshotScope values for workspace-wide vs single-asset snapshots.
 const (
 	ScopeWorkspace SnapshotScope = "workspace"
 	ScopeAsset     SnapshotScope = "asset"
@@ -227,6 +232,7 @@ type TreeEntry struct {
 // DiffLineKind marks one line inside a unified diff hunk.
 type DiffLineKind string
 
+// Supported DiffLineKind values for unified diff hunks.
 const (
 	DiffLineContext DiffLineKind = "context"
 	DiffLineAdded   DiffLineKind = "added"
