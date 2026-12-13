@@ -10057,7 +10057,9 @@
     "attachToAnotherme": "为 Another Me 消息添加附件",
     "backToActivity": "返回活动",
     "browseSharedFiles": "浏览这个对话中共享的文件",
+    "closeOtherTabs": "关闭其他标签页",
     "closeTab": "关闭 {title}",
+    "closeThisTab": "关闭此标签页",
     "collaboration": "协作",
     "collaborationHint": "Agent 的职责与关系",
     "documents": "文档",
@@ -10105,6 +10107,13 @@
     "sharedDocumentCount": {
       "other": "{count} 个共享文档"
     },
+    "tabActionsMenu": "{title} 的操作",
+    "tabStatusAwaitingConfirm": "待确认",
+    "tabStatusFailed": "失败",
+    "tabStatusRunning": "运行中",
+    "tabTooltipAwaitingConfirm": "{title} · 待确认",
+    "tabTooltipFailed": "{title} · 失败",
+    "tabTooltipRunning": "{title} · 运行中",
     "taskLoadFailedBody": "无法加载完整的 Room 历史。",
     "taskLoadFailedTitle": "无法加载任务",
     "taskLoadingBody": "正在查找 Room 历史…",
