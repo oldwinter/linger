@@ -585,3 +585,61 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 		t.Fatalf("structured output extension missing oMLX cache-store-off hook:\n%s", rawStructured)
 	}
 }
+
+func TestPiModelInvokeEnvironmentPreservesTrustedToolsNodePathOnly(t *testing.T) {
+	piDir := t.TempDir()
+	scratch := t.TempDir()
+	trustedNode := filepath.Join(t.TempDir(), "store", "runtime", "node", "abcdef0123456789", "node")
+	untrustedNode := filepath.Join(t.TempDir(), "evil", "node")
+
+	env, err := piModelInvokeEnvironment(
+		ModelInvokeRuntime{
+			Environment: map[string]string{
+				"PI_CODING_AGENT_DIR":    piDir,
+				"LINGER_TOOLS_NODE_PATH": trustedNode,
+				"LINGER_RUNNER_TOKEN":    "secret-token",
+			},
+		},
+		ModelInvokeRequest{
+			Environment: map[string]string{
+				"LINGER_TOOLS_NODE_PATH": untrustedNode,
+				"LINGER_SECRET":          "must-strip",
+			},
+		},
+		scratch,
+	)
+	if err != nil {
+		t.Fatalf("piModelInvokeEnvironment failed: %v", err)
+	}
+	if got := env["LINGER_TOOLS_NODE_PATH"]; got != trustedNode {
+		t.Fatalf("LINGER_TOOLS_NODE_PATH = %q, want trusted %q", got, trustedNode)
+	}
+	for _, forbidden := range []string{"LINGER_RUNNER_TOKEN", "LINGER_SECRET"} {
+		if _, leaked := env[forbidden]; leaked {
+			t.Fatalf("%s leaked into Pi model invoke environment", forbidden)
+		}
+	}
+
+	// Untrusted request LINGER_TOOLS_NODE_PATH must be stripped when installed
+	// environment does not provide a trusted absolute path.
+	envWithoutTrusted, err := piModelInvokeEnvironment(
+		ModelInvokeRuntime{
+			Environment: map[string]string{
+				"PI_CODING_AGENT_DIR":    piDir,
+				"LINGER_TOOLS_NODE_PATH": "relative/node",
+			},
+		},
+		ModelInvokeRequest{
+			Environment: map[string]string{
+				"LINGER_TOOLS_NODE_PATH": untrustedNode,
+			},
+		},
+		scratch,
+	)
+	if err != nil {
+		t.Fatalf("piModelInvokeEnvironment without trusted node failed: %v", err)
+	}
+	if got, exists := envWithoutTrusted["LINGER_TOOLS_NODE_PATH"]; exists {
+		t.Fatalf("untrusted or relative LINGER_TOOLS_NODE_PATH leaked: %q", got)
+	}
+}

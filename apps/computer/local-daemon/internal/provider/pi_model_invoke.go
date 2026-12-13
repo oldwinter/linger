@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
@@ -21,7 +22,14 @@ func piModelInvokeEnvironment(installed ModelInvokeRuntime, request ModelInvokeR
 			baseEnv[key] = value
 		}
 	}
-	return localworkspace.PiSourceEnvironment(modelInvokeEnvironment(baseEnv, scratch))
+	scrubbed := modelInvokeEnvironment(baseEnv, scratch)
+	// Preserve the daemon-validated LINGER_TOOLS_NODE_PATH from installed.Environment
+	// (never from request.Environment) so bundled/staged Pi runs in shared-Node
+	// layouts without a sibling runtime/bin/node.
+	if toolsNode := strings.TrimSpace(localworkspace.EnvLookup(installed.Environment, "LINGER_TOOLS_NODE_PATH")); toolsNode != "" && filepath.IsAbs(toolsNode) {
+		scrubbed["LINGER_TOOLS_NODE_PATH"] = toolsNode
+	}
+	return localworkspace.PiSourceEnvironment(scrubbed)
 }
 
 func invokePiModel(
