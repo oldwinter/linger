@@ -281,7 +281,7 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 
 func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCatalog bool) (*cuaSession, []tool, error) {
 	if !filepath.IsAbs(m.options.CuaPath) {
-		return nil, nil, errors.New("managed Cua driver is not installed; repair the Computer installation")
+		return nil, nil, errors.New("managed Cua driver is not installed; install the optional Computer Use capability pack in Settings > Optional Capability Packs or repair the Computer installation")
 	}
 	environment := append(append([]string{}, m.env...), cuaQuietEnvironment...)
 	arguments := []string{"mcp", "--direct"}

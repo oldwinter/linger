@@ -58,6 +58,9 @@ func (m *Manager) CallLiveBrowser(ctx context.Context, tenantID, ownerID, agentI
 	}
 	session := m.liveSessions[key]
 	if session == nil {
+		if !m.HasManagedBrowserTools() {
+			return nil, ErrManagedBrowserToolsNotInstalled
+		}
 		if len(m.liveSessions) >= 16 {
 			return nil, errors.New("too many browser sessions")
 		}
