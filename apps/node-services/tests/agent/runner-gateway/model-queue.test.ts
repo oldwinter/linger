@@ -608,8 +608,8 @@ describe("ModelQueue", () => {
     const occupancy = vi.spyOn(Occupancy.prototype, "record");
     try {
       const first = await queue.acquire(codex, run("first"), signal);
-      const borrower = first.borrow();
       first.suspend();
+      const borrower = first.borrow();
       const holder = await queue.acquire(codex, run("holder"), signal);
       const controller = new AbortController();
       const resuming = first.resume(controller.signal);

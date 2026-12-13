@@ -40,10 +40,11 @@ const (
 // Installation describes a discovered herdr-core (hc) binary and its default
 // session transport.
 type Installation struct {
-	Executable string
-	Socket     string
-	Session    string
-	Transport  TransportKind
+	Executable  string
+	Socket      string
+	Session     string
+	Transport   TransportKind
+	stateSocket string
 }
 
 // Locate finds hc or herdr-core on the user's terminal PATH and resolves its
@@ -62,9 +63,10 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 	session := SessionName(environment)
 	if goos == "windows" {
 		return Installation{
-			Executable: executable,
-			Session:    session,
-			Transport:  TransportConnectStdio,
+			Executable:  executable,
+			Session:     session,
+			Transport:   TransportConnectStdio,
+			stateSocket: resolveStateSocketForOS(goos, environment, session),
 		}, true
 	}
 	socket := SocketPath(environment)
@@ -73,10 +75,11 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 		transport = TransportConnectStdio
 	}
 	return Installation{
-		Executable: executable,
-		Socket:     socket,
-		Session:    session,
-		Transport:  transport,
+		Executable:  executable,
+		Socket:      socket,
+		Session:     session,
+		Transport:   transport,
+		stateSocket: socket,
 	}, true
 }
 
@@ -123,7 +126,9 @@ func (i Installation) Version(ctx context.Context) string {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(probeCtx, i.Executable, "--version").Output()
+	cmd := exec.CommandContext(probeCtx, i.Executable, "--version")
+	hideSubprocessWindow(cmd)
+	output, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -145,7 +150,10 @@ func (i Installation) Running() bool {
 
 // ProbeStatus queries server.status without starting a stopped core. On Unix
 // sockets it checks socket presence before dialing; on connect_stdio (Windows)
-// it runs the read-only `hc server status --json`, which never starts a core.
+// it first verifies that existing daemon state files (socket, pipe, pid, or
+// lock) are present before invoking `hc server status --json`, because
+// hc 0.1.21+ auto-starts a daemon when probed against an uninitialized state
+// directory.
 func (i Installation) ProbeStatus(ctx context.Context) (*StatusResult, error) {
 	if i.Transport == TransportUnixSocket {
 		if !i.Running() {
@@ -160,9 +168,13 @@ func (i Installation) ProbeStatus(ctx context.Context) (*StatusResult, error) {
 	if i.Executable == "" {
 		return nil, errors.New("herdr-core executable is not configured")
 	}
+	if !i.hasExistingState() {
+		return nil, os.ErrNotExist
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, i.Executable, "server", "status", "--json")
+	hideSubprocessWindow(cmd)
 	if i.Session != "" && i.Session != DefaultSession {
 		cmd.Env = append(os.Environ(), "HC_SESSION="+i.Session)
 	}
@@ -175,6 +187,139 @@ func (i Installation) ProbeStatus(ctx context.Context) (*StatusResult, error) {
 		return nil, fmt.Errorf("decode herdr-core status: %w", err)
 	}
 	return &status, nil
+}
+
+func (i Installation) hasExistingState() bool {
+	session := i.Session
+	if !isValidSessionName(session) {
+		session = DefaultSession
+	}
+	socketPath := i.stateSocket
+	if socketPath == "" {
+		socketPath = resolveStateSocketForOS(runtime.GOOS, osEnvMap(), session)
+	}
+	return hasExistingHerdrCoreStateWith(runtime.GOOS, socketPath, session, func(candidate string) bool {
+		_, err := os.Stat(candidate)
+		return err == nil
+	})
+}
+
+func osEnvMap() map[string]string {
+	raw := os.Environ()
+	env := make(map[string]string, len(raw))
+	for _, entry := range raw {
+		if key, val, ok := strings.Cut(entry, "="); ok {
+			env[key] = val
+		}
+	}
+	return env
+}
+
+func isSafeStateAbsForOS(goos, candidate string) bool {
+	if candidate == "" || len(candidate) > 4096 || strings.ContainsFunc(candidate, unicode.IsControl) {
+		return false
+	}
+	if goos == "windows" {
+		// Require local drive-absolute paths; reject relative, UNC, and device paths.
+		return len(candidate) >= 3 &&
+			((candidate[0] >= 'a' && candidate[0] <= 'z') || (candidate[0] >= 'A' && candidate[0] <= 'Z')) &&
+			candidate[1] == ':' &&
+			(candidate[2] == '\\' || candidate[2] == '/')
+	}
+	return strings.HasPrefix(candidate, "/") && !strings.HasPrefix(candidate, "//")
+}
+
+func joinStatePathForOS(goos string, parts ...string) string {
+	if goos != "windows" {
+		return filepath.Join(parts...)
+	}
+	var cleaned []string
+	for index, part := range parts {
+		trimmed := strings.TrimRight(part, `\/`)
+		if index > 0 {
+			trimmed = strings.TrimLeft(trimmed, `\/`)
+		}
+		if trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	return strings.Join(cleaned, `\`)
+}
+
+func dirStatePathForOS(goos, fullPath string) string {
+	if goos != "windows" {
+		return filepath.Dir(fullPath)
+	}
+	idx := strings.LastIndexAny(fullPath, `\/`)
+	if idx <= 0 {
+		return ""
+	}
+	return fullPath[:idx]
+}
+
+func resolveStateSocketForOS(goos string, environment map[string]string, session string) string {
+	if !isValidSessionName(session) {
+		session = DefaultSession
+	}
+	if override := strings.TrimSpace(lookupEnv(goos, environment, "HC_SOCKET")); isSafeStateAbsForOS(goos, override) {
+		return override
+	}
+	if goos == "windows" {
+		localAppData := strings.TrimSpace(lookupEnv(goos, environment, "LOCALAPPDATA"))
+		if !isSafeStateAbsForOS(goos, localAppData) {
+			home := strings.TrimSpace(lookupEnv(goos, environment, "USERPROFILE"))
+			if !isSafeStateAbsForOS(goos, home) {
+				home = strings.TrimSpace(lookupEnv(goos, environment, "HOME"))
+			}
+			if !isSafeStateAbsForOS(goos, home) {
+				return ""
+			}
+			localAppData = joinStatePathForOS(goos, home, "AppData", "Local")
+		}
+		return joinStatePathForOS(goos, localAppData, "herdr-core", session, session+".sock")
+	}
+	if xdg := strings.TrimSpace(lookupEnv(goos, environment, "XDG_STATE_HOME")); isSafeStateAbsForOS(goos, xdg) {
+		return filepath.Join(xdg, "herdr-core", session, session+".sock")
+	}
+	if home := strings.TrimSpace(lookupEnv(goos, environment, "HOME")); isSafeStateAbsForOS(goos, home) {
+		return filepath.Join(home, ".local", "state", "herdr-core", session, session+".sock")
+	}
+	return ""
+}
+
+func stateFileCandidatesForOS(goos, socketPath, session string) []string {
+	if socketPath == "" {
+		return nil
+	}
+	if !isValidSessionName(session) {
+		session = DefaultSession
+	}
+	stateDir := dirStatePathForOS(goos, socketPath)
+	if stateDir == "" {
+		return nil
+	}
+	candidates := []string{
+		socketPath,
+		joinStatePathForOS(goos, stateDir, session+".pid"),
+		joinStatePathForOS(goos, stateDir, "server.pid"),
+		joinStatePathForOS(goos, stateDir, "pid"),
+		joinStatePathForOS(goos, stateDir, session+".lock"),
+		joinStatePathForOS(goos, stateDir, "server.lock"),
+		joinStatePathForOS(goos, stateDir, "lock"),
+	}
+	if goos == "windows" {
+		candidates = append(candidates, joinStatePathForOS(goos, stateDir, session+".pipe"))
+	}
+	return candidates
+}
+
+func hasExistingHerdrCoreStateWith(goos, socketPath, session string, exists func(string) bool) bool {
+	for _, candidate := range stateFileCandidatesForOS(goos, socketPath, session) {
+		if exists(candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 // Client returns a Client configured to talk to this Installation.

@@ -1,8 +1,12 @@
 // Persistent owner of one native service group. Only redacted lines reach disk.
 import { spawn } from "node:child_process";
-import { constants, closeSync, existsSync, writeSync } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
 import path from "node:path";
+import {
+  openRotatingNativeLog,
+  validNativeLogRotation,
+} from "./native-log-rotation.ts";
 import { lineRedactor } from "./redaction.ts";
 import {
   nativeLeaseProcesses,
@@ -60,11 +64,7 @@ let logClosed = false;
 const closeLog = () => {
   if (logClosed || !output) return;
   logClosed = true;
-  try {
-    closeSync(output.fd);
-  } catch {
-    // Already closed.
-  }
+  output.close();
 };
 const notifyParent = (message) => {
   if (!process.connected || typeof process.send !== "function") return;
@@ -101,6 +101,7 @@ try {
     typeof job.name !== "string" ||
     !/^[a-z-]+$/.test(job.name) ||
     !validRestart(job.restart) ||
+    !validNativeLogRotation(job.logRotation) ||
     !job.env ||
     job.env.LINGER_NATIVE_PROCESS_LEASE !==
       process.env.LINGER_NATIVE_PROCESS_LEASE ||
@@ -108,38 +109,21 @@ try {
     ![undefined, true].includes(job.withoutAdministrators)
   )
     throw new Error("Invalid native job");
-  output = await open(
-    job.log,
-    constants.O_CREAT |
-      constants.O_APPEND |
-      constants.O_WRONLY |
-      constants.O_NOFOLLOW,
-    0o600,
-  );
-  const info = await output.stat();
-  if (!info.isFile() || !privateOwner(info))
-    throw new Error("Unsafe native log");
+  output = openRotatingNativeLog({
+    file: job.log,
+    serviceName: job.name,
+    isPrivateOwner: privateOwner,
+    ...(job.logRotation
+      ? {
+          maxBytes: job.logRotation.maxBytes,
+          maxRotations: job.logRotation.maxRotations,
+        }
+      : {}),
+  });
   const secrets = job.redactions
     .filter((value) => typeof value === "string" && value.length)
     .sort((a, b) => b.length - a.length);
-  let dropped = 0;
-  const append = (line) => {
-    try {
-      if (dropped) {
-        writeSync(
-          output.fd,
-          `[linger-supervisor] ${job.name} could not write ${dropped} log lines\n`,
-        );
-        dropped = 0;
-      }
-      writeSync(output.fd, line);
-    } catch {
-      // Keep draining the pipes and retain the process owner even when disk
-      // writes fail, and try again with the next line: a full disk frees up.
-      // Never fall back to an unredacted stream or crash here.
-      dropped++;
-    }
-  };
+  const append = (line) => output.append(line);
   const streams = [0, 1].map(() =>
     lineRedactor((line) => {
       for (const secret of secrets)
@@ -548,6 +532,6 @@ try {
   void check();
 } catch {
   notifyParent("failed");
-  if (!logClosed) await output?.close().catch(() => {});
+  closeLog();
   process.exit(1);
 }

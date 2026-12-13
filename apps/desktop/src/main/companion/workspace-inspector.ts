@@ -591,9 +591,9 @@ async function runGitDiffBounded(
     const child = spawn("git", [...HARDENED_GIT_PREFIX_ARGS, ...args], {
       cwd,
       env: hardenedGitEnv(),
+      windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     });
-
     const chunks: Buffer[] = [];
     let collected = 0;
     let capped = false;

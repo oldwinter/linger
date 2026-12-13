@@ -902,10 +902,12 @@ func TestConnectStdioTransportFallback(t *testing.T) {
 		t.Skip("shell helper script test runs on Unix")
 	}
 	dir := t.TempDir()
+	statusMarker := filepath.Join(dir, "status-probed")
 	// Fake hc binary that implements `connect` over stdin/stdout JSON-RPC 2.0.
 	fakeHC := filepath.Join(dir, "hc")
 	script := `#!/bin/sh
 if [ "$1" = "server" ] && [ "$2" = "status" ]; then
+  echo invoked > "` + statusMarker + `"
   echo '{"core":{"id":"c-win","name":"win-box"},"version":"0.1.21","pid":99,"uptime_ms":50,"holders":[],"live":1,"finished":0}'
   exit 0
 fi
@@ -934,10 +936,80 @@ echo "hc 0.1.21"
 		t.Fatalf("stdio ServerStatus=%+v err=%v", status, err)
 	}
 
+	stateRoot := filepath.Join(dir, "xdg-state")
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("HC_SOCKET", "")
+
+	// Without existing state files, ProbeStatus must return os.ErrNotExist without invoking hc.
 	inst := Installation{Executable: fakeHC, Session: "custom", Transport: TransportConnectStdio}
+	if _, err := inst.ProbeStatus(context.Background()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ProbeStatus without state err=%v, want os.ErrNotExist", err)
+	}
+	if _, err := os.Stat(statusMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ProbeStatus must not invoke hc server status when no state exists")
+	}
+
+	// Once a state file exists in the session directory, ProbeStatus invokes hc server status.
+	sessionDir := filepath.Join(stateRoot, "herdr-core", "custom")
+	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "custom.pid"), []byte("99\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	probed, err := inst.ProbeStatus(context.Background())
 	if err != nil || probed.Core.ID != "c-win" || probed.PID != 99 {
 		t.Fatalf("ProbeStatus=%+v err=%v", probed, err)
+	}
+}
+
+func TestWindowsStateGatingMatchesDesktopDetector(t *testing.T) {
+	t.Parallel()
+
+	sock := resolveStateSocketForOS("windows", map[string]string{
+		"LOCALAPPDATA": `C:\Users\alice\AppData\Local`,
+	}, "winwork")
+	wantSock := `C:\Users\alice\AppData\Local\herdr-core\winwork\winwork.sock`
+	if sock != wantSock {
+		t.Fatalf("windows state socket=%q, want %q", sock, wantSock)
+	}
+
+	// Falls back to USERPROFILE when LOCALAPPDATA is unset or unsafe (UNC path).
+	fallbackSock := resolveStateSocketForOS("windows", map[string]string{
+		"LOCALAPPDATA": `\\evil-host\share`,
+		"USERPROFILE":  `C:\Users\alice`,
+	}, "default")
+	wantFallback := `C:\Users\alice\AppData\Local\herdr-core\default\default.sock`
+	if fallbackSock != wantFallback {
+		t.Fatalf("windows fallback state socket=%q, want %q", fallbackSock, wantFallback)
+	}
+
+	// Rejects UNC HC_SOCKET overrides.
+	if got := resolveStateSocketForOS("windows", map[string]string{
+		"HC_SOCKET": `\\evil-host\share\default.sock`,
+	}, "default"); got != "" {
+		t.Fatalf("UNC HC_SOCKET must be rejected, got %q", got)
+	}
+
+	// Empty session directory returns false; any socket/pipe/pid/lock file returns true.
+	if hasExistingHerdrCoreStateWith("windows", sock, "winwork", func(string) bool { return false }) {
+		t.Fatal("empty Windows session directory must not report existing state")
+	}
+	for _, present := range []string{
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\winwork.sock`,
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\winwork.pipe`,
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\winwork.pid`,
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\server.pid`,
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\pid`,
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\winwork.lock`,
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\server.lock`,
+		`C:\Users\alice\AppData\Local\herdr-core\winwork\lock`,
+	} {
+		if !hasExistingHerdrCoreStateWith("windows", sock, "winwork", func(candidate string) bool {
+			return candidate == present
+		}) {
+			t.Fatalf("expected existing Windows state for %q", present)
+		}
 	}
 }
 

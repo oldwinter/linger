@@ -232,7 +232,7 @@ class QueueHarness {
         );
         if (!w || !w.lease) return { op: "suspend", ok: false };
         w.lease.suspend();
-        w.state = "suspended";
+        w.state = w.lease.suspended ? "suspended" : "active";
         w.resumeWaiting = false;
         await this.settleMicrotasks();
         return { op: "suspend", ok: true };
@@ -314,6 +314,15 @@ class QueueHarness {
           }
         }
         b.handle.release({ outcome: "completed" });
+        if (
+          w &&
+          w.lease &&
+          !w.releaseRequested &&
+          w.state === "active" &&
+          w.lease.suspended
+        ) {
+          w.state = "suspended";
+        }
         await this.settleMicrotasks();
         return { op: "releaseBorrow", ok: true };
       }
