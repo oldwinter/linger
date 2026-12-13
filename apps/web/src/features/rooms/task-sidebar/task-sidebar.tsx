@@ -244,14 +244,25 @@ export function TaskSidebar({
   const sidebarWidth = clampPanelSidebarWidth(preferredWidth);
   const t = useT();
   const reduceMotion = usePrefersReducedMotion();
-  const exitAnimationEndRef = useRef(onExitAnimationEnd);
-  useLayoutEffect(() => {
-    exitAnimationEndRef.current = onExitAnimationEnd;
-  }, [onExitAnimationEnd]);
   const openTabIds = tabs.map((tab) => tab.id);
   const tabsById = Object.fromEntries(tabs.map((tab) => [tab.id, tab]));
   const activeTab = activeTabId ? tabsById[activeTabId] : undefined;
   const launcherOpen = tabs.length === 0;
+  const [parkedTerminal, setParkedTerminal] = useState<PanelTab>();
+  if (activeTab?.kind === "terminals" && open && !parkedTerminal) {
+    setParkedTerminal(activeTab);
+  }
+  const renderedTabs =
+    parkedTerminal && !tabsById[parkedTerminal.id]
+      ? [...tabs, parkedTerminal]
+      : tabs;
+  // Collapse around a mounted terminal without disconnecting its live session.
+  const exitAnimationEndRef = useRef(onExitAnimationEnd);
+  useLayoutEffect(() => {
+    exitAnimationEndRef.current = parkedTerminal
+      ? undefined
+      : onExitAnimationEnd;
+  }, [onExitAnimationEnd, parkedTerminal]);
   const mountedIds = selectMountedTaskTabs({
     activeTabId,
     lastActivatedAt,
@@ -274,6 +285,7 @@ export function TaskSidebar({
 
   function closeTab(tabId: string) {
     const closing = tabsById[tabId];
+    if (closing?.kind === "terminals") setParkedTerminal(undefined);
     const sourceActivities =
       closing?.kind === "thread" && closing.anchorMessageId
         ? tabs.filter(
@@ -456,65 +468,68 @@ export function TaskSidebar({
                 onCreate(choice);
               }}
             />
-          ) : (
-            tabs.map((tab) => {
-              const tabId = tab.id;
-              const hidden = tabId !== activeTabId;
-              return (
-                <div
-                  aria-labelledby={`panel-tab-${tabId}`}
-                  className={hidden ? "hidden" : "flex h-full min-h-0 flex-col"}
-                  hidden={hidden || undefined}
-                  id={`panel-view-${tabId}`}
-                  inert={hidden || undefined}
-                  key={tabId}
-                  role="tabpanel"
-                >
-                  {mountedIdSet.has(tabId) ? (
-                    <MountedPanelTab
-                      accountId={accountId}
-                      sidebarOpen={open}
-                      activeTabId={activeTabId}
-                      activityRoomId={
-                        open &&
-                        (activeTab?.activityRunId ||
-                          activeTab?.activityRunStatusId)
-                          ? activeTab.activityRoomId
-                          : undefined
-                      }
-                      actors={actors}
-                      directPeer={directPeer}
-                      documents={documents}
-                      currentActorId={currentActorId}
-                      mentionOptions={mentionOptions}
-                      onAgentInfoActivityChange={onAgentInfoActivityChange}
-                      onAgentActivityChange={onAgentActivityChange}
-                      roomMembers={roomMembers}
-                      roomMessages={roomMessages}
-                      onOpenDocument={onOpenDocument}
-                      onOpenAgentSettings={onOpenAgentSettings}
-                      onOpenProfile={onOpenProfile}
-                      onOpenRoomSettings={onOpenRoomSettings}
-                      onOpenRoutines={() => {
-                        focusActiveTabRef.current = true;
-                        onCreate("routines");
-                      }}
-                      onRetryResolution={onRetryResolution}
-                      onSelectMessage={onSelectMessage}
-                      roomArchived={roomArchived}
-                      roomId={roomId}
-                      roomName={roomName}
-                      tab={tab}
-                      tabId={tabId}
-                      taskResolutions={taskResolutions}
-                      tasksByMessageId={tasksByMessageId}
-                      tenantId={tenantId}
-                    />
-                  ) : null}
-                </div>
-              );
-            })
-          )}
+          ) : null}
+          {renderedTabs.map((tab) => {
+            const tabId = tab.id;
+            const hidden = tabId !== activeTabId;
+            return (
+              <div
+                aria-labelledby={`panel-tab-${tabId}`}
+                className={hidden ? "hidden" : "flex h-full min-h-0 flex-col"}
+                hidden={hidden || undefined}
+                id={`panel-view-${tabId}`}
+                inert={hidden || undefined}
+                key={tabId}
+                role="tabpanel"
+              >
+                {(
+                  tab.kind === "terminals"
+                    ? parkedTerminal
+                    : mountedIdSet.has(tabId)
+                ) ? (
+                  <MountedPanelTab
+                    accountId={accountId}
+                    sidebarOpen={open || tab.kind === "terminals"}
+                    activeTabId={tab.kind === "terminals" ? tabId : activeTabId}
+                    activityRoomId={
+                      open &&
+                      (activeTab?.activityRunId ||
+                        activeTab?.activityRunStatusId)
+                        ? activeTab.activityRoomId
+                        : undefined
+                    }
+                    actors={actors}
+                    directPeer={directPeer}
+                    documents={documents}
+                    currentActorId={currentActorId}
+                    mentionOptions={mentionOptions}
+                    onAgentInfoActivityChange={onAgentInfoActivityChange}
+                    onAgentActivityChange={onAgentActivityChange}
+                    roomMembers={roomMembers}
+                    roomMessages={roomMessages}
+                    onOpenDocument={onOpenDocument}
+                    onOpenAgentSettings={onOpenAgentSettings}
+                    onOpenProfile={onOpenProfile}
+                    onOpenRoomSettings={onOpenRoomSettings}
+                    onOpenRoutines={() => {
+                      focusActiveTabRef.current = true;
+                      onCreate("routines");
+                    }}
+                    onRetryResolution={onRetryResolution}
+                    onSelectMessage={onSelectMessage}
+                    roomArchived={roomArchived}
+                    roomId={roomId}
+                    roomName={roomName}
+                    tab={tab}
+                    tabId={tabId}
+                    taskResolutions={taskResolutions}
+                    tasksByMessageId={tasksByMessageId}
+                    tenantId={tenantId}
+                  />
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       </div>
     </aside>

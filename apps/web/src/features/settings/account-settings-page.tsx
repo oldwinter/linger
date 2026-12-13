@@ -39,6 +39,8 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubAccountProfile } from "@/features/teamhub/teamhub-types";
 import { isLanguage, LANGUAGES, setLanguage } from "@/i18n/language";
+import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
+import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -82,6 +84,7 @@ const THEME_OPTIONS = [
 
 function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
   const { language, t } = useTranslation();
+  const mode = useInterfaceMode();
   const [failed, setFailed] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [navCustomizerOpen, setNavCustomizerOpen] = useState(false);
@@ -128,6 +131,26 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
             </Select>
           </div>
         </SettingRow>
+        {mode && (
+          <SettingRow
+            label={t(modeMessages.mode)}
+            description={t(modeMessages.deviceOnly)}
+          >
+            <Select
+              align="right"
+              variant="pill"
+              aria-label={t(modeMessages.mode)}
+              value={mode.simple || mode.preview ? "simple" : "expert"}
+              onValueChange={(value) => {
+                if (value === "simple" || value === "expert")
+                  mode.choose(value);
+              }}
+            >
+              <SelectItem value="simple">{t(modeMessages.simple)}</SelectItem>
+              <SelectItem value="expert">{t(modeMessages.expert)}</SelectItem>
+            </Select>
+          </SettingRow>
+        )}
         <AppearanceSettingRow />
         <SettingRow
           description={t(

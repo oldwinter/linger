@@ -242,7 +242,11 @@ function parseModelsTab(raw: string | null): ModelsPageTab | undefined {
   return undefined;
 }
 
-export function ModelsPage() {
+export function ModelsPage({
+  initialComputer,
+  initialTab,
+}: { initialComputer?: string; initialTab?: ModelsPageTab } = {}) {
+  const [inlineComputer, setInlineComputer] = useState(initialComputer);
   const t = useT();
   const { client } = useTeamHubRuntime();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
@@ -252,8 +256,8 @@ export function ModelsPage() {
   const desktop = useDesktopComputer();
   const [searchParams, setSearchParams] = useSearchParams();
   const computers = inventory.items;
-  const linkedId = searchParams.get("computer");
-  const requestedTab = parseModelsTab(searchParams.get("tab"));
+  const linkedId = inlineComputer ?? searchParams.get("computer");
+  const requestedTab = initialTab ?? parseModelsTab(searchParams.get("tab"));
   const linkedOwned = linkedId
     ? computers.find((item) => item.computer_id === linkedId)
     : undefined;
@@ -274,12 +278,13 @@ export function ModelsPage() {
     : (linkedOwned ?? savedOwned ?? desktopOwned ?? defaultComputer);
 
   useEffect(() => {
-    if (linkedOwned) {
+    if (!inlineComputer && linkedOwned) {
       writeLastModelsComputer(tenantId, linkedOwned.computer_id);
     }
-  }, [linkedOwned, tenantId]);
+  }, [inlineComputer, linkedOwned, tenantId]);
 
   function select(computerId: string) {
+    if (inlineComputer) return setInlineComputer(computerId);
     if (computers.some((item) => item.computer_id === computerId)) {
       writeLastModelsComputer(tenantId, computerId);
     }

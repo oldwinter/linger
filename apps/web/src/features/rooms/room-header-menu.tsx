@@ -4,6 +4,7 @@ import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
+import { useModeMenu } from "./interface-mode/mode-controls";
 import { RoomCopyStatus, useRoomClipboardCopy } from "./room-copy-feedback";
 import { roomListMessages } from "./room-list.messages";
 import { roomChatPath } from "./room-routes";
@@ -22,13 +23,16 @@ export function RoomHeaderMenu({
   tenantId: string;
 }) {
   const t = useT();
+  const mode = useModeMenu();
   const link = useRoomClipboardCopy(() => roomChatPath(tenantId, roomId));
   return (
     <>
       <RoomCopyStatus state={link.state} />
       <ActionMenu
         buttonClassName="flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        onOpenChange={mode.onOpenChange}
         items={[
+          ...mode.items,
           ...actions,
           {
             icon: <Icon icon={Link01Icon} size={14} />,

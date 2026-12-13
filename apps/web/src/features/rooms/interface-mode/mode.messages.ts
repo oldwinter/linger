@@ -1,0 +1,58 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const modeMessages = defineMessages("interfaceMode", {
+  welcome: "Show welcome messages",
+  mode: "Interface mode",
+  simple: "Simple mode",
+  expert: "Expert mode",
+  deviceOnly: "Applies to this account on this device.",
+  explore: "Explore the full workspace",
+  preview: "Preview Expert mode",
+  previewing: "Previewing Expert mode · Default unchanged",
+  persist: "Set as default",
+  back: "Back to Simple",
+  keep: "Stay in Simple",
+  routineBenefit: "Keep Routines and tasks beside your chat?",
+  teamBenefit: "See Agents and shared tasks side by side?",
+  terminalBenefit: "Keep terminals and devices beside your chat?",
+  recent: "Recent chats",
+  search: "Search chats and tools",
+  settings: "Settings",
+  pending: "{count} pending",
+  actions: "Action Center",
+  add: "Add a file or use a tool",
+  attach: "Attach file",
+  newGroup: "Create a group chat",
+  collaboration: "Collaboration",
+  terminals: "Terminals",
+  routines: "Routines",
+  agentTasks: "Tasks",
+  start: "What would you like to do?",
+  example: "Try organizing meeting notes",
+  exampleText:
+    "Turn these meeting notes into a short list of tasks with owners and deadlines. Alex will review the copy by Wednesday. Sam will send the test invitations by Friday. Flag anything unclear.",
+  schedule: "Set as a Routine",
+  routineName: "Summarize meeting tasks",
+  instruction:
+    "Summarize meeting notes posted in this chat over the past week. List tasks, owners and deadlines. Only use messages from this chat. Reply here. If there are no notes, say so.",
+  scope:
+    "Review the instructions below. The suggested scope is meeting notes in this chat from the past week. Results go to {room}. This does not change Agent permissions.",
+  manage: "Manage",
+  summary: "{when} · {name}",
+  paused: "Paused · {summary}",
+  setup: "Set up a local model",
+  connect: "Connect an existing model",
+  noModel:
+    "Choose a model on {computer} to get started. Your draft stays here.",
+  size: "{model} · Download {download} · Allow at least {download} on disk and {memory} in memory.",
+  unknownSize:
+    "Download size and disk requirements are unknown. Check the model library before downloading.",
+  device: "Target · {computer}",
+  unknownDevice: "Target device unknown",
+  local: "Inference on the target computer",
+  unknown: "Inference location unknown",
+  network:
+    "Tools can access the network independently of the model. Check network activity for observed transfers.",
+  context: "Context nearly full. Earlier messages may be summarized.",
+  networkPending: "Network access requested in another chat",
+});

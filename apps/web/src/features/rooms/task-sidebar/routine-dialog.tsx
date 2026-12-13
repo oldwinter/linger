@@ -8,6 +8,7 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { type TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubActorRef,
+  TeamHubRoutine,
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -26,6 +27,8 @@ import {
   type RoutineDraft,
   weekdayName,
 } from "./routine-cadence";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { modeMessages } from "../interface-mode/mode.messages";
 import { RoutineTimeField } from "./routine-time-field";
 import { routinesMessages as m } from "./routines.messages";
 
@@ -99,6 +102,7 @@ export function deleteRoomRoutine(
 
 export function RoutineDialog({
   agentScoped = false,
+  meetingRoom,
   client,
   mentionActorId,
   mentionOptions,
@@ -107,20 +111,34 @@ export function RoutineDialog({
   roomId,
   routine,
 }: {
+  meetingRoom?: string;
   agentScoped?: boolean;
   client: TeamHubClient;
   /** The Agent a new Routine wakes; an existing one keeps its own. */
   mentionActorId?: string;
   mentionOptions: TeamHubActorRef[];
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (saved?: TeamHubRoutine) => Promise<void>;
   roomId: string;
   routine?: TeamHubScheduledRoutine;
 }) {
   const t = useT();
-  const [initial] = useState<RoutineDraft>(() => initialDraft(routine));
+  const completed = useInterfaceMode()?.completed;
+  const [initial] = useState<RoutineDraft>(() =>
+    meetingRoom && !routine
+      ? {
+          ...emptyRoutineDraft(),
+          instruction: t(modeMessages.instruction),
+          kind: "weekly",
+          weekdays: ["friday"],
+          time: "17:00",
+        }
+      : initialDraft(routine),
+  );
   const [draft, setDraft] = useState<RoutineDraft>(() => initial);
-  const [name, setName] = useState(routine?.name ?? "");
+  const [name, setName] = useState(
+    routine?.name ?? (meetingRoom ? t(modeMessages.routineName) : ""),
+  );
   const [mention, setMention] = useState(
     routine ? (routine.mention_actor_id ?? "") : (mentionActorId ?? ""),
   );
@@ -158,7 +176,7 @@ export function RoutineDialog({
       if (!draft.instruction.trim())
         throw new Error(translate(m.instructionRequired));
       if (routine) {
-        await teamHubData(
+        return teamHubData(
           client.api.PATCH("/v0/routines/{routineId}", {
             params: { path: { routineId: routine.id } },
             body: {
@@ -171,9 +189,8 @@ export function RoutineDialog({
             },
           }),
         );
-        return;
       }
-      await teamHubData(
+      return teamHubData(
         client.api.POST("/v0/rooms/{roomId}/routines", {
           params: { path: { roomId } },
           body: {
@@ -185,7 +202,11 @@ export function RoutineDialog({
         }),
       );
     },
-    onSuccess: onSaved,
+    onSuccess: (saved) => {
+      if (!routine || isDirty)
+        completed?.("routines", saved.id + ":" + saved.revision);
+      return onSaved(saved);
+    },
     onError: fail(m.saveFailed),
   });
   const remove = useMutation({
@@ -193,7 +214,10 @@ export function RoutineDialog({
       if (!routine) return;
       await deleteRoomRoutine(client, routine);
     },
-    onSuccess: onSaved,
+    onSuccess: () => {
+      if (routine) completed?.("routines", "delete:" + routine.id);
+      return onSaved();
+    },
     onError: (cause) => {
       setConfirmingDelete(false);
       fail(m.deleteFailed)(cause);
@@ -208,7 +232,7 @@ export function RoutineDialog({
         }),
       );
     },
-    onSuccess: onSaved,
+    onSuccess: () => onSaved(),
     onError: fail(m.runFailed),
   });
   const busy = save.isPending || remove.isPending || runNow.isPending;
@@ -352,6 +376,11 @@ export function RoutineDialog({
         }}
       >
         <fieldset className="flex min-w-0 flex-col gap-4" disabled={busy}>
+          {meetingRoom && (
+            <p className="rounded-lg bg-muted p-3 text-xs text-muted-foreground">
+              {t(modeMessages.scope, { room: meetingRoom })}
+            </p>
+          )}
           <div>
             <span className="block text-xs font-medium text-foreground">
               {t(m.when)}

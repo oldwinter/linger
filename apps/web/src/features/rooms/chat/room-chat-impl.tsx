@@ -1,6 +1,10 @@
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
 
+import { Button } from "@/components/ui/button";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { modeMessages } from "../interface-mode/mode.messages";
+import { isProfileSetupCard } from "./use-paced-setup-messages";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
 import { WorkItemCreateDialog } from "@/features/work-items/work-item-create-dialog";
 import { messageWorkItemDraft } from "@/features/work-items/work-item-create-draft";
@@ -44,6 +48,26 @@ export function RoomChatImpl() {
   const { currentActor, interactions, onboarding, timeline } = state;
   const { registerComposerDraftInserter } = useRoomOutletContext();
   const location = useLocation();
+  const mode = useInterfaceMode();
+  const [showIntro, setShowIntro] = useState(false);
+  const initialChat = Boolean(
+    mode?.simple &&
+    !showIntro &&
+    !data.linkedMessageId &&
+    !room.archived_at &&
+    !room.channel &&
+    !room.side_chat_of_room_id &&
+    room.kind === "direct" &&
+    room.direct_peer?.kind === "agent" &&
+    !state.agentStreaming.runStatuses.length &&
+    (state.orderedMessages.length === 0 ||
+      (state.orderedMessages.some(isProfileSetupCard) &&
+        state.orderedMessages.every(
+          (message) =>
+            message.author.id === room.direct_peer?.id &&
+            (!message.card || isProfileSetupCard(message)),
+        ))),
+  );
   const focusedRouteKeyRef = useRef<string | null>(null);
   const markedRoomIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -97,7 +121,7 @@ export function RoomChatImpl() {
         canAccept={() =>
           interactions.composerRef.current?.canAcceptFiles() ?? false
         }
-        className="room-chat-column relative flex min-h-0 min-w-0 flex-1 flex-col"
+        className={`room-chat-column relative flex min-h-0 min-w-0 flex-1 flex-col ${initialChat ? "first-chat" : ""}`}
         key={`${tenantId}/${roomId}`}
         onFiles={(files) => {
           interactions.composerRef.current?.addFiles(files);
@@ -106,7 +130,13 @@ export function RoomChatImpl() {
         testId="room-chat-file-drop-target"
         title={t(composerMessages.dropFilesTitle)}
       >
-        <RoomChatTimelineSection actions={actions} data={data} state={state} />
+        <div className={initialChat ? "hidden" : "contents"}>
+          <RoomChatTimelineSection
+            actions={actions}
+            data={data}
+            state={state}
+          />
+        </div>
         {forwardMessage ? (
           <MessageForwardDialog
             client={client}
@@ -131,7 +161,22 @@ export function RoomChatImpl() {
           />
         ) : null}
         <MessageVoiceSelectionControl root={timeline.timelineElement} />
-        <RoomChatComposerSection actions={actions} data={data} state={state} />
+        <RoomChatComposerSection
+          actions={actions}
+          data={data}
+          state={state}
+          initialChat={initialChat}
+        />
+        {initialChat && state.orderedMessages.length > 0 && (
+          <Button
+            className="mx-auto mb-2"
+            tone="ghost"
+            size="compact"
+            onClick={() => setShowIntro(true)}
+          >
+            {t(modeMessages.welcome)}
+          </Button>
+        )}
         <RoomReadStateSync
           roomId={roomId}
           tenantId={tenantId}

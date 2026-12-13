@@ -48,6 +48,7 @@ const EMPTY_MESSAGE_PRESENTATIONS: Readonly<
 > = {};
 
 interface RoomTaskSidebarImplProps {
+  temporary?: PanelTabScope["temporary"];
   accountId: string;
   activeMessageId?: string | null;
   directPeer?: TeamHubActorRef;
@@ -72,6 +73,7 @@ interface RoomTaskSidebarImplProps {
 }
 
 export function RoomTaskSidebarImpl({
+  temporary,
   accountId,
   activeMessageId,
   directPeer,
@@ -97,8 +99,8 @@ export function RoomTaskSidebarImpl({
   const { client } = useTeamHubRuntime();
   const openMessage = useOpenRoomMessage(tenantId);
   const scope: PanelTabScope = useMemo(
-    () => ({ accountId, roomId, tenantId }),
-    [accountId, roomId, tenantId],
+    () => ({ accountId, roomId, tenantId, temporary }),
+    [accountId, roomId, tenantId, temporary],
   );
   const [tabState, setTabState] = useState<PanelTabState>(() =>
     ensureDefaultAgentInfoTab(

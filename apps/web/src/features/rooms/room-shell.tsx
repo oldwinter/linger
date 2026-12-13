@@ -60,6 +60,13 @@ import {
   OpenMobileNavigationContext,
 } from "./mobile-navigation";
 import { routeLayoutKey } from "./route-layout-key";
+import { InterfaceContext } from "./interface-mode/workspace-context";
+import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
+import {
+  PreviewBar,
+  ComposerTools,
+  Invitation,
+} from "./interface-mode/mode-controls";
 import { useActionCenterShortcut } from "./action-center-shortcut";
 import {
   OPEN_ACTION_CENTER_EVENT,
@@ -327,6 +334,7 @@ function RoomShellReady({
         {gateBlocking ? (
           <Suspense fallback={null}>
             <LocalComputerGate
+              accountId={identity.account.id}
               onBrowseReadOnly={() => setBypassAccountId(identity.account.id)}
               onSignOut={logout.mutate}
               signingOut={logout.isPending}
@@ -335,6 +343,7 @@ function RoomShellReady({
           </Suspense>
         ) : null}
         <RoomShellContent
+          key={identity.account.id}
           actionCenterOpen={actionCenterState.open}
           actionCenterTabRequest={actionCenterTabRequest}
           inert={gateBlocking}
@@ -488,7 +497,11 @@ function RoomShellContent({
     teamHubIdentityQueryOptions(client),
   );
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
-  const roomOpen = Boolean(useParams().roomId);
+  const activeRoom = useParams().roomId;
+  const roomOpen = Boolean(activeRoom);
+  const inChat = !!useMatch("/t/:tenantId/rooms/:roomId/chat");
+  const preferences = useInterfacePreferences(identity.account.id);
+  const simpleChat = preferences.simple && inChat;
   const openMobileNavigation = useCallback(
     () => setMobileNavigationOpen(true),
     [],
@@ -843,7 +856,7 @@ function RoomShellContent({
     (actor) => actor?.tenant_id === tenantId,
   )?.id;
 
-  return (
+  const shell = (
     <ActorAvatarImageProvider identity={safeIdentity} tenantId={tenantId}>
       <UnifiedSidebarToggleContext value={true}>
         <OpenMobileNavigationContext value={openMobileNavigation}>
@@ -857,6 +870,9 @@ function RoomShellContent({
             currentActorId={currentActorId}
           />
           <div
+            data-interface={
+              simpleChat ? "simple" : preferences.preview ? "preview" : "expert"
+            }
             className="app-shell relative flex h-dvh min-h-0 flex-col overflow-hidden bg-app-canvas text-app-ink"
             inert={inert}
           >
@@ -995,6 +1011,7 @@ function RoomShellContent({
                     <MeetingCarryBar key={carriedMeeting.meetingId} />
                   </Suspense>
                 ) : null}
+                <PreviewBar />
                 <TearOffHost tenantId={tenantId} rooms={rooms} />
                 <BotFmMiniBar
                   needsYouCount={needsYouCount}
@@ -1053,6 +1070,34 @@ function RoomShellContent({
         </OpenMobileNavigationContext>
       </UnifiedSidebarToggleContext>
     </ActorAvatarImageProvider>
+  );
+  return (
+    <InterfaceContext
+      value={{
+        ...preferences,
+        ComposerTools,
+        Invitation,
+        inChat,
+        direct: rooms.find((room) => room.id === activeRoom)?.kind === "direct",
+        openSearch: openGlobalSearch,
+        openActions: () =>
+          onOpenActionCenter(needsYouCount ? "needs-you" : undefined),
+        openSettings: () => void navigate(`/t/${tenantId}/settings/general`),
+        createRoom: () => setCreateRoomOpen(true),
+        busy:
+          inert ||
+          actionCenterOpen ||
+          needsYouCount > 0 ||
+          createRoomOpen ||
+          searchOpen ||
+          accountMenuOpen ||
+          rightPanelOpen,
+        rooms,
+        pending: needsYouCount,
+      }}
+    >
+      {shell}
+    </InterfaceContext>
   );
 }
 

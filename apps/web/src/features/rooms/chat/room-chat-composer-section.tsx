@@ -34,6 +34,10 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { Button } from "@/components/ui/button";
+import { BrandMark } from "@/components/ui/brand-mark";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { modeMessages as m } from "../interface-mode/mode.messages";
 import { ChannelBrandIcon } from "../channel-icon";
 import { RoomArchivedBanner } from "../room-archived-banner";
 import { useRoomOutletContext } from "../room-connectivity";
@@ -63,6 +67,12 @@ import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 
+const MeetingRoutine = lazy(async () => ({
+  default: (await import("../interface-mode/meeting-routine")).MeetingRoutine,
+}));
+const ModelSetup = lazy(async () => ({
+  default: (await import("../interface-mode/model-setup")).ModelSetup,
+}));
 const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
 }));
@@ -133,6 +143,7 @@ export function shouldWarnNoAgentMentionInThread(input: {
 }
 
 interface RoomChatComposerSectionProps {
+  initialChat?: boolean;
   actions: RoomChatTimelineActions;
   data: RoomChatData;
   state: RoomChatConversationState;
@@ -140,11 +151,14 @@ interface RoomChatComposerSectionProps {
 
 /** The Room's main composer, or the rejoin banner once the user has left. */
 export function RoomChatComposerSection({
+  initialChat,
   actions,
   data,
   state,
 }: RoomChatComposerSectionProps) {
   const t = useT();
+  const mode = useInterfaceMode();
+  const completed = mode?.completed;
   const { openBtwCabin, reportMainRunSteerable } = useRoomOutletContext();
   const {
     client,
@@ -527,7 +541,16 @@ export function RoomChatComposerSection({
       const snapshotOverview = airlockOverviewRef.current;
       const snapshotChannel = privacyChannelRef.current;
       const originalBody = composition.body;
-      const upstreamCommitted = composition.onCommitted;
+      const originalCommit = composition.onCommitted;
+      const agents = new Set<string>();
+      for (const mention of composition.mentions) {
+        if (mention.kind === "agent") agents.add(mention.id);
+      }
+      const collaborative = agents.size > 1;
+      const upstreamCommitted = (id: string) => {
+        originalCommit?.(id);
+        if (collaborative) completed?.("collaboration", "message:" + id);
+      };
       if (
         snapshotOverview &&
         snapshotOverview.policy?.mode !== "off" &&
@@ -552,9 +575,13 @@ export function RoomChatComposerSection({
           },
         });
       }
-      return sendMessage(composition);
+      return sendMessage(
+        collaborative
+          ? { ...composition, onCommitted: upstreamCommitted }
+          : composition,
+      );
     },
-    [roomId, sendMessage],
+    [roomId, sendMessage, completed],
   );
 
   const handleSend = useCallback(
@@ -695,6 +722,25 @@ export function RoomChatComposerSection({
     room.side_chat_of_room_id && room.direct_peer_active !== false,
   );
 
+  const target = directAgentPeer
+    ? agentComputerByActorId.get(directAgentPeer.id)?.computer
+    : undefined;
+  const issue = directPeerState.runtimeIssue;
+  const computerName =
+    target?.displayName ??
+    issue?.display_name ??
+    localComputers.data?.items.find(
+      (computer) =>
+        computer.computer_id ===
+        directAgentRegistration?.runtime.placement?.computer_id,
+    )?.display_name;
+  const needsModel =
+    issue &&
+    (issue.status === "authentication_required" ||
+      issue.status === "not_installed");
+  const hasSent =
+    mode?.simple &&
+    orderedMessages.some((message) => message.author.id === currentActorId);
   if (room.participation === "left") return null;
   if (room.channel) {
     return (
@@ -810,6 +856,55 @@ export function RoomChatComposerSection({
           tenantId={tenantId}
         />
       ) : null}
+      {mode?.simple && (
+        <>
+          <mode.Invitation
+            busy={
+              agentWorking ||
+              Boolean(
+                liveDraftBody ||
+                pendingHighRiskSend ||
+                airlockOverview?.pending_decisions.length ||
+                delivery.outboxError ||
+                backgroundTasks.length ||
+                dockVisible,
+              )
+            }
+          />
+          {initialChat && (
+            <div className="mb-6 flex flex-col items-center gap-4">
+              <BrandMark decorative className="size-11 rounded-xl shadow-sm" />
+              <h2 className="text-center text-2xl font-medium tracking-tight">
+                {t(m.start)}
+              </h2>
+            </div>
+          )}
+          {issue &&
+            needsModel &&
+            directAgentRegistration?.created_by?.id === currentActorId && (
+              <Suspense fallback={null}>
+                <ModelSetup
+                  computerId={issue.computer_id}
+                  computer={issue.display_name}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            )}
+        </>
+      )}
+      {directAgentPeer && hasSent && (
+        <div hidden={agentWorking}>
+          <Suspense fallback={null}>
+            <MeetingRoutine
+              accountId={draftScope.accountId}
+              roomId={roomId}
+              tenantId={tenantId}
+              roomName={directPeerName || room.name}
+              agent={directAgentPeer}
+            />
+          </Suspense>
+        </div>
+      )}
       <MessageComposer
         admittableAgentIds={admittableAgentIds}
         agentPeek={agentPeek}
@@ -818,7 +913,7 @@ export function RoomChatComposerSection({
         attachmentDraftKey={`${draftScope.accountId}:${tenantId}:${roomId}`}
         attachmentEnabled
         // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
-        autoFocus={focusComposerOnEntry}
+        autoFocus={focusComposerOnEntry || Boolean(initialChat)}
         directAgent={directAgentPeer}
         documentOptions={boundDocumentOptions}
         documentOptionsReady={roomDocuments.isSuccess}
@@ -868,7 +963,7 @@ export function RoomChatComposerSection({
             </Suspense>
           ) : undefined
         }
-        commandHints
+        commandHints={!mode?.simple}
         slashCommands={slashCommands}
         slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
         toolbarAddon={
@@ -966,6 +1061,43 @@ export function RoomChatComposerSection({
         selectedContextMessages={interactions.selectedContextMessages}
         skillOptions={combinedSkillOptions}
       />
+      {mode?.simple && (
+        <>
+          <div
+            className="mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-center text-xs text-app-muted"
+            title={t(m.network)}
+          >
+            <span>
+              {computerName
+                ? t(m.device, { computer: computerName })
+                : t(m.unknownDevice)}
+            </span>
+            <span>
+              {t(privacyChannel.kind === "local" ? m.local : m.unknown)}
+            </span>
+          </div>
+          {directAgentPeer &&
+            !hasSent &&
+            !liveDraftBody &&
+            !agentWorking &&
+            !needsModel && (
+              <div className="mt-3 text-center">
+                <Button
+                  tone="ghost"
+                  size="compact"
+                  onClick={() => {
+                    interactions.composerRef.current?.replaceBody(
+                      t(m.exampleText),
+                    );
+                    interactions.composerRef.current?.focus();
+                  }}
+                >
+                  {t(m.example)}
+                </Button>
+              </div>
+            )}
+        </>
+      )}
       {juryDialogState.open ? (
         <Suspense fallback={null}>
           <JuryComposerDialog

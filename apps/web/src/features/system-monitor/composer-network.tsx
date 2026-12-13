@@ -14,6 +14,7 @@ import {
   type Selection,
 } from "./network-activity";
 import { Approval, label, Transfer } from "./network-activity-shared";
+import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { networkMessages as m } from "./network-activity.messages";
 
 export default function ComposerNetwork({
@@ -37,6 +38,9 @@ export default function ComposerNetwork({
   );
   const outside = totals(current.filter(offDevice));
   const pending = data?.server?.pending.find((e) => !e.room || e.room === room);
+  const otherPending = data?.server?.pending.find(
+    (e) => e.room && e.room !== room,
+  );
   const path =
     "/t/" + encodeURIComponent(tenantId) + "/settings/system?tab=network";
   const first = current.find(offDevice);
@@ -55,10 +59,21 @@ export default function ComposerNetwork({
           : t(m.partial);
   return (
     <div className="relative flex min-w-0 items-center">
+      {otherPending && (
+        <Link
+          data-approval-pending=""
+          className="text-xs text-app-warning"
+          to={path}
+        >
+          {t(modeMessages.networkPending)}
+        </Link>
+      )}
       <button
+        data-approval-pending={pending ? "" : undefined}
         type="button"
         ref={toggle}
         aria-label={t(m.open)}
+        aria-describedby={id + "-status"}
         aria-expanded={open}
         aria-controls={id}
         popoverTarget={id}
@@ -66,7 +81,9 @@ export default function ComposerNetwork({
         className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-lg px-1 text-xs text-muted-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
       >
         <Icon icon={Activity01Icon} size={15} />
-        <span className="hidden max-w-28 truncate md:block">{status}</span>
+        <span id={id + "-status"} className="hidden max-w-28 truncate md:block">
+          {status}
+        </span>
       </button>
       <div
         id={id}
@@ -104,6 +121,7 @@ export default function ComposerNetwork({
             )}
           </span>
         </div>
+        <p className="text-muted-foreground">{t(modeMessages.network)}</p>
         {pending && <Approval activity={activity} request={pending} />}
         {activity.control.isError && <p role="alert">{t(m.failedAction)}</p>}
         <Link
