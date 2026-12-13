@@ -193,7 +193,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
 
     expect(
       await screen.findByRole("link", { name: "Back to Wiki" }),
-    ).toHaveAttribute("href", `/t/${TENANT_ID}/wiki`);
+    ).toHaveAttribute("href", `/t/${TENANT_ID}/library/wiki`);
   });
 
   it("requires inline two-step confirmation before switching to redact=false without window.confirm", async () => {

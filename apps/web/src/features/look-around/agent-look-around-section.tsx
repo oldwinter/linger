@@ -354,8 +354,21 @@ export function AgentLookAroundSection({
       ),
     onSuccess: async (receipt) => {
       queryClient.setQueryData(configKey, receipt.config);
-      setActionError(null);
-      setNotice(t(m.runDispatched));
+      const status = receipt.status ?? receipt.config?.last_status;
+      if (status === "failed" || status === "auto_disabled") {
+        setNotice(null);
+        const detail = receipt.config?.last_error?.trim();
+        setActionError(detail || t(m.runFailed));
+      } else if (status === "skipped_unchanged") {
+        setActionError(null);
+        setNotice(t(m.statusSkippedUnchanged));
+      } else if (status === "skipped_asleep") {
+        setActionError(null);
+        setNotice(t(m.statusSkippedAsleep));
+      } else {
+        setActionError(null);
+        setNotice(t(m.runDispatched));
+      }
       await invalidateAll();
     },
     onError: (err) => {
@@ -789,6 +802,14 @@ export function AgentLookAroundSection({
                     </span>
                   ) : null}
                 </div>
+                {config.last_status === "failed" && config.last_error ? (
+                  <p
+                    className="w-full text-xs text-app-danger [overflow-wrap:anywhere]"
+                    role="alert"
+                  >
+                    {config.last_error}
+                  </p>
+                ) : null}
               </div>
             </SettingsRow>
           </SettingsGroup>

@@ -630,8 +630,8 @@ func TestLocalAiControllerConcurrentAccessDeepCopyAndBoundedDecisionsLog(t *test
 	}()
 	go func() {
 		defer wg.Done()
-		for i := range maxLocalAiDecisionsLog + 200 {
-			id := fmt.Sprintf("dec-%d", i)
+		for i := range 200 {
+			id := fmt.Sprintf("conc-dec-%d", i)
 			ctrl.mu.Lock()
 			ctrl.pending[id] = LocalAiPendingDecision{
 				DecisionID:   id,
@@ -646,13 +646,33 @@ func TestLocalAiControllerConcurrentAccessDeepCopyAndBoundedDecisionsLog(t *test
 				"decision_id": id,
 				"choice":      "pseudonymize_and_send",
 			}))
-			if err != nil {
+			if err != nil && !strings.Contains(err.Error(), "unknown or already resolved decision_id") {
 				t.Errorf("submit_decision(%s): %v", id, err)
 				return
 			}
 		}
 	}()
 	wg.Wait()
+
+	for i := range maxLocalAiDecisionsLog + 200 {
+		id := fmt.Sprintf("dec-%d", i)
+		ctrl.mu.Lock()
+		ctrl.pending[id] = LocalAiPendingDecision{
+			DecisionID:   id,
+			SessionID:    "s1",
+			Reason:       "blocked_category:PRIVATE_KEY",
+			EntityCounts: map[string]int{"PRIVATE_KEY": 1},
+			Choices:      []string{"pseudonymize_and_send", "fallback_local", "abort"},
+		}
+		ctrl.pendingOrder = append(ctrl.pendingOrder, id)
+		ctrl.mu.Unlock()
+		if _, err := ctrl.Execute("submit_decision", mustJSON(map[string]any{
+			"decision_id": id,
+			"choice":      "pseudonymize_and_send",
+		})); err != nil {
+			t.Fatalf("submit_decision(%s): %v", id, err)
+		}
+	}
 
 	ctrl.mu.RLock()
 	logLen := len(ctrl.decisionsLog)

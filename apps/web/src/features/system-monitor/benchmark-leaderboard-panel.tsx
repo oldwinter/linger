@@ -270,7 +270,7 @@ export function BenchmarkLeaderboardPanel({
       case "speed":
         return `${formatRate(score, language)} ${t(m.tokPerSec)}`;
       case "efficiency":
-        return `${score.toFixed(2)} tok/s/W`;
+        return Number.isFinite(score) ? `${score.toFixed(2)} tok/s/W` : "—";
       case "endurance":
       case "agent":
         return formatPercent(score, language);
@@ -817,14 +817,19 @@ export function BenchmarkLeaderboardPanel({
                     </td>
                     <td className="py-2">
                       <div className="flex flex-wrap gap-1">
-                        {entry.submission.badges.slice(0, 2).map((badge) => (
-                          <span
-                            className="town-badge town-badge-neutral"
-                            key={badge}
-                          >
-                            {badgeLabel(badge)}
-                          </span>
-                        ))}
+                        {(Array.isArray(entry.submission.badges)
+                          ? entry.submission.badges
+                          : []
+                        )
+                          .slice(0, 2)
+                          .map((badge) => (
+                            <span
+                              className="town-badge town-badge-neutral"
+                              key={badge}
+                            >
+                              {badgeLabel(badge)}
+                            </span>
+                          ))}
                       </div>
                     </td>
                   </tr>

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { parseLocalPlacement } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import {
+  RUNNER_GATEWAY_PROTOCOL_VERSION,
+  parseAgentToDaemonEnvelope,
+} from "@linger/wire-contracts/runner-gateway/validator";
 
 describe("Local placement admission", () => {
   const placement = {
@@ -36,4 +40,30 @@ describe("Local placement admission", () => {
       runtimeType,
     });
   });
+});
+
+describe("Local AI control wire contract", () => {
+  it.each(["local_media_status", "local_media_models", "local_media_manage"])(
+    "accepts %s in CapabilityLocalAiControl envelope",
+    (action) => {
+      const parsed = parseAgentToDaemonEnvelope({
+        type: "execute",
+        kind: "local_ai_control",
+        protocol_version: RUNNER_GATEWAY_PROTOCOL_VERSION,
+        command_id: "cmd-media-1",
+        runner_id: "computer-1",
+        tenant_id: "tenant-1",
+        owner_actor_id: "actor-1",
+        connection_epoch: 1,
+        expires_at: "2026-12-13T12:00:00.000Z",
+        action,
+      });
+      expect(parsed.type).toBe("execute");
+      if (parsed.type === "execute" && parsed.kind === "local_ai_control") {
+        expect(parsed.action).toBe(action);
+      } else {
+        throw new Error(`unexpected envelope: ${JSON.stringify(parsed)}`);
+      }
+    },
+  );
 });

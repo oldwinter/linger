@@ -148,9 +148,29 @@ export function useSetReferenceModelMutation(
   return useMutation({
     mutationFn: (modelId: string) => client.setReferenceModel(modelId),
     onSuccess(updatedSavings) {
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
-        current ? { ...current, savings: updatedSavings } : current,
-      );
+      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) => {
+        if (!current) return current;
+        const incomingEmpty =
+          updatedSavings.total_local_calls === 0 &&
+          updatedSavings.total_cloud_calls === 0 &&
+          updatedSavings.total_saved_tokens === 0 &&
+          updatedSavings.month_saved_usd === 0;
+        const existingHasData =
+          current.savings.total_local_calls > 0 ||
+          current.savings.total_cloud_calls > 0 ||
+          current.savings.total_saved_tokens > 0 ||
+          current.savings.month_saved_usd > 0;
+        if (incomingEmpty && existingHasData) {
+          return {
+            ...current,
+            savings: {
+              ...current.savings,
+              referenceModelId: updatedSavings.referenceModelId,
+            },
+          };
+        }
+        return { ...current, savings: updatedSavings };
+      });
       void queryClient.invalidateQueries({ queryKey: key });
     },
   });

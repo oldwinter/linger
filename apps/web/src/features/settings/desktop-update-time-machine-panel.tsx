@@ -648,6 +648,16 @@ export function DesktopUpdateTimeMachinePanel({
                 {t(m.rollbackConfirmCheckbox, { version: targetVersion })}
               </span>
             </label>
+
+            {feedback?.tone === "danger" ? (
+              <p
+                className="text-xs text-(--app-status-danger-text)"
+                data-testid="desktop-updates-rollback-dialog-error"
+                role="alert"
+              >
+                {feedback.text}
+              </p>
+            ) : null}
           </div>
         </ModalDialog>
       ) : null}

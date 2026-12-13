@@ -430,6 +430,10 @@ func (s *LocalMediaService) SetArbiterEventSink(fn func(multimodal.ArbiterEvent)
 
 // StatusPayloadContext returns the live local multimodal status payload using ctx.
 func (s *LocalMediaService) StatusPayloadContext(ctx context.Context) map[string]any {
+	return s.statusPayloadWithManagerStatus(ctx, nil)
+}
+
+func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, precomputed *multimodal.ManagerStatus) map[string]any {
 	if s == nil {
 		return map[string]any{
 			"available":            false,
@@ -467,7 +471,14 @@ func (s *LocalMediaService) StatusPayloadContext(ctx context.Context) map[string
 		},
 		"video_models": wv.Presets,
 	}
-	if s.manager != nil {
+	if precomputed != nil {
+		mgrStatus := *precomputed
+		s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running)
+		payload["management_available"] = true
+		payload["platform_supported"] = mgrStatus.Platform.Supported
+		payload["managed_engines"] = mgrStatus.Engines
+		payload["managed_models"] = mgrStatus.Models
+	} else if s.manager != nil {
 		if mgrStatus, err := s.manager.Status(ctx); err == nil {
 			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running)
 			payload["management_available"] = true
@@ -549,12 +560,13 @@ func (s *LocalMediaService) Manage(ctx context.Context, rawPayload json.RawMessa
 			}, nil
 		}
 	}
-	if _, err := s.manager.Act(ctx, norm); err != nil {
+	mgrStatus, err := s.manager.Act(ctx, norm)
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
 		"accepted": true,
-		"status":   s.StatusPayloadContext(ctx),
+		"status":   s.statusPayloadWithManagerStatus(ctx, &mgrStatus),
 	}, nil
 }
 

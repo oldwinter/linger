@@ -16,8 +16,8 @@ import { jumpMessages as m } from "./jump.messages";
 const WIKI_COLLECTION_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   projects: ["projects", "\u9879\u76ee"],
   topics: ["topics", "\u4e3b\u9898"],
-  people: ["people", "\u4eba\u7269", "\u8054\u7cfb\u4eba"],
-  companies: ["companies", "\u516c\u53f8", "\u7ec4\u7ec7"],
+  contacts: ["contacts", "people", "\u4eba\u7269", "\u8054\u7cfb\u4eba"],
+  clients: ["clients", "companies", "\u516c\u53f8", "\u7ec4\u7ec7"],
 };
 
 export interface JumpPlace {

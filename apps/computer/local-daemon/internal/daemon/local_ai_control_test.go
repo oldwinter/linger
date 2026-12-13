@@ -1937,3 +1937,48 @@ func TestComputeMeshRefreshMigratesToHealthyRemotePeer(t *testing.T) {
 		t.Fatalf("expected migrate_to_peer -> peer-studio, got %+v", secondAction)
 	}
 }
+
+func TestLocalAiControllerPurgeVaultClearsNonWaitingPendingDecisions(t *testing.T) {
+	t.Parallel()
+
+	ctrl := NewLocalAiController("comp-purge-pending")
+	ctrl.mu.Lock()
+	ctrl.pending["dec-s1-stale"] = LocalAiPendingDecision{
+		DecisionID:   "dec-s1-stale",
+		SessionID:    "sess-1",
+		Reason:       "blocked_category:PRIVATE_KEY",
+		EntityCounts: map[string]int{"PRIVATE_KEY": 1},
+		Choices:      []string{"pseudonymize_and_send", "abort"},
+	}
+	ctrl.pending["dec-s2-stale"] = LocalAiPendingDecision{
+		DecisionID:   "dec-s2-stale",
+		SessionID:    "sess-2",
+		Reason:       "blocked_category:API_KEY",
+		EntityCounts: map[string]int{"API_KEY": 1},
+		Choices:      []string{"pseudonymize_and_send", "abort"},
+	}
+	ctrl.pendingOrder = []string{"dec-s1-stale", "dec-s2-stale"}
+	ctrl.mu.Unlock()
+
+	if _, err := ctrl.Execute("purge_vault", mustJSON(map[string]any{"session_id": "sess-1"})); err != nil {
+		t.Fatalf("purge sess-1: %v", err)
+	}
+	ctrl.mu.RLock()
+	_, hasS1 := ctrl.pending["dec-s1-stale"]
+	_, hasS2 := ctrl.pending["dec-s2-stale"]
+	ctrl.mu.RUnlock()
+	if hasS1 || !hasS2 {
+		t.Fatalf("single-session purge should remove only sess-1 pending decision: hasS1=%v hasS2=%v", hasS1, hasS2)
+	}
+
+	if _, err := ctrl.Execute("purge_vault", mustJSON(map[string]any{"session_id": "all"})); err != nil {
+		t.Fatalf("purge all: %v", err)
+	}
+	ctrl.mu.RLock()
+	remaining := len(ctrl.pending)
+	orderLen := len(ctrl.pendingOrder)
+	ctrl.mu.RUnlock()
+	if remaining != 0 || orderLen != 0 {
+		t.Fatalf("purge all should clear all non-waiting pending decisions: remaining=%d orderLen=%d", remaining, orderLen)
+	}
+}

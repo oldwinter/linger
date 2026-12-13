@@ -68,14 +68,30 @@ export function BackgroundSavingsSection({
       ),
     onSuccess: (updatedSavings) => {
       const key = privacyRouterOverviewQueryKey(tenantId, activeComputerId);
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
-        current
-          ? {
-              ...current,
-              savings: updatedSavings as unknown as SavingsCockpitSnapshot,
-            }
-          : current,
-      );
+      const nextSavings = updatedSavings as unknown as SavingsCockpitSnapshot;
+      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) => {
+        if (!current) return current;
+        const incomingEmpty =
+          nextSavings.total_local_calls === 0 &&
+          nextSavings.total_cloud_calls === 0 &&
+          nextSavings.total_saved_tokens === 0 &&
+          nextSavings.month_saved_usd === 0;
+        const existingHasData =
+          current.savings.total_local_calls > 0 ||
+          current.savings.total_cloud_calls > 0 ||
+          current.savings.total_saved_tokens > 0 ||
+          current.savings.month_saved_usd > 0;
+        if (incomingEmpty && existingHasData) {
+          return {
+            ...current,
+            savings: {
+              ...current.savings,
+              referenceModelId: nextSavings.referenceModelId,
+            },
+          };
+        }
+        return { ...current, savings: nextSavings };
+      });
       void queryClient.invalidateQueries({ queryKey: key });
     },
   });

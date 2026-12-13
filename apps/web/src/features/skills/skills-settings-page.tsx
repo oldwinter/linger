@@ -803,6 +803,7 @@ export function SkillsSettingsPage() {
 
                   <section className="border-t border-border/70 pt-4">
                     <SkillContentViewer
+                      key={activeSkill.skillId}
                       editableAgentId={editableAgentForActiveSkill}
                       manifestVersion={activeVersion.manifestVersion}
                       onPublished={(binding) => {

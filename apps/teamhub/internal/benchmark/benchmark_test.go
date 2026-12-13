@@ -294,3 +294,16 @@ func TestHandlerRejectsLocalHostnameAndHandlesConcurrentTraffic(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestParseOptionalFloatPtrRejectsNaNAndInf(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf", "infinity"} {
+		if val, ok := parseOptionalFloatPtr(raw); ok || val != nil {
+			t.Fatalf("parseOptionalFloatPtr(%q) = (%v, %v), want (nil, false)", raw, val, ok)
+		}
+	}
+	val, ok := parseOptionalFloatPtr("12.5")
+	if !ok || val == nil || *val != 12.5 {
+		t.Fatalf("parseOptionalFloatPtr(12.5) = (%v, %v), want (12.5, true)", val, ok)
+	}
+}

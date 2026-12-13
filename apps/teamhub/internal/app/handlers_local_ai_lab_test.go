@@ -23,6 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -1879,5 +1880,116 @@ func TestVoiceCompanionMeetingCoachResetRouteAuthAndProxy(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"windowChunkCount":0`) {
 		t.Fatalf("unexpected reset response body: %s", rec.Body.String())
+	}
+}
+
+func TestLocalSkillScanModelSerializesEmptySlicesAsJSONArrays(t *testing.T) {
+	nativeSrc := "~/.claude/skills/clean"
+	nativeEnabled := true
+	model := localSkillScanModel(roomagent.LocalSkillScan{
+		ScanID:      "scan-1",
+		ComputerID:  "comp-1",
+		RuntimeType: "claude",
+		ExpiresAt:   time.Now().UTC(),
+		Items: []roomagent.LocalSkillCandidate{
+			{
+				NativeSource:  &nativeSrc,
+				NativeEnabled: &nativeEnabled,
+				CandidateRef:  "cand-1",
+				Name:          "clean",
+				Description:   "Clean skill",
+				PackageSHA256: "abc",
+				FileCount:     1,
+				SizeBytes:     64,
+				Importability: "ready",
+			},
+		},
+	})
+	raw, err := json.Marshal(model)
+	if err != nil {
+		t.Fatalf("marshal localSkillScanModel: %v", err)
+	}
+	body := string(raw)
+	if !strings.Contains(body, `"risk_flags":[]`) {
+		t.Fatalf("expected risk_flags as empty JSON array, got %s", body)
+	}
+	if !strings.Contains(body, `"normalizations":[]`) {
+		t.Fatalf("expected normalizations as empty JSON array, got %s", body)
+	}
+}
+
+func TestSetSavingsReferenceModelRejectsUpstreamBadRequestWithoutPersisting(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/hybrid-router/savings/reference-model" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"unknown model"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_1": {
+			ComputerID: "comp_1",
+			Status:     "online",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	prParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_1"}}
+	c, rec := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/savings/reference-model", map[string]any{
+		"model_id": "invalid-model-xyz",
+	}, prParams)
+	application.setSavingsReferenceModel(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for upstream invalid reference model, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	cfg, err := application.localAiLabService().GetPrivacyRouterConfig(context.Background(), "tenant_space", "comp_1")
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if cfg.ReferenceModelID == "invalid-model-xyz" {
+		t.Fatalf("invalid reference model must not be persisted in DB")
+	}
+}
+
+func TestApplyPrivacyPolicyUpdateSyncsClassifierEngineWithLocalClassifierEnabled(t *testing.T) {
+	application := newLocalAiLabTestApp("", "")
+	computer := agentruntimestate.LocalComputer{
+		ComputerID: "comp_sync",
+		Status:     "offline",
+		Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+	}
+
+	saved, err := application.applyPrivacyPolicyUpdate(context.Background(), computer, localailab.PrivacyPolicyState{
+		Mode:                   "standard",
+		BlockCategories:        []string{"PRIVATE_KEY"},
+		MaxHighRiskBeforeBlock: 1,
+		LocalClassifierEnabled: true,
+		ClassifierEngine:       "hot_llm",
+	})
+	if err != nil {
+		t.Fatalf("enable local classifier: %v", err)
+	}
+	if !saved.LocalClassifierEnabled || saved.ClassifierEngine != "hot_llm" {
+		t.Fatalf("expected local_classifier_enabled=true & classifier_engine=hot_llm, got %+v", saved)
+	}
+
+	// Simulate downgrade replay leaving ClassifierEngine empty while LocalClassifierEnabled=false.
+	saved2, err := application.applyPrivacyPolicyUpdate(context.Background(), computer, localailab.PrivacyPolicyState{
+		Mode:                   "standard",
+		BlockCategories:        []string{"PRIVATE_KEY"},
+		MaxHighRiskBeforeBlock: 1,
+		LocalClassifierEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("disable local classifier: %v", err)
+	}
+	if saved2.LocalClassifierEnabled || saved2.ClassifierEngine != "l1_only" {
+		t.Fatalf("expected local_classifier_enabled=false & classifier_engine=l1_only, got %+v", saved2)
 	}
 }

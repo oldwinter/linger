@@ -63,7 +63,7 @@ function routeForEvidence(
     case "pocket_note":
       return `/t/${t}/library/day`;
     case "wiki":
-      return `/t/${t}/wiki`;
+      return `/t/${t}/library/wiki`;
     case "undercurrent":
       return `/t/${t}/library/life-alchemy`;
     default:
@@ -685,9 +685,12 @@ export function IdeasPage() {
                         <span className="font-mono text-[11px] text-muted-foreground">
                           {serial}
                         </span>
-                        <span className="text-[11px] tabular-nums text-muted-foreground">
-                          {t(m.confidenceFit, { score: idea.confidence })}
-                        </span>
+                        {typeof idea.confidence === "number" &&
+                        Number.isFinite(idea.confidence) ? (
+                          <span className="text-[11px] tabular-nums text-muted-foreground">
+                            {t(m.confidenceFit, { score: idea.confidence })}
+                          </span>
+                        ) : null}
                       </div>
 
                       <div className="flex items-center gap-1">

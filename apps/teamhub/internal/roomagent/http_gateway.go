@@ -307,12 +307,16 @@ func (g *HTTPGateway) ScanLocalSkills(ctx context.Context, command LocalSkillSca
 		if item.ManifestExcerpt != nil {
 			manifestExcerpt = *item.ManifestExcerpt
 		}
+		normalizations := make([]string, len(item.Normalizations))
+		copy(normalizations, item.Normalizations)
+		riskFlags := make([]string, len(item.RiskFlags))
+		copy(riskFlags, item.RiskFlags)
 		items = append(items, LocalSkillCandidate{
 			NativeSource: item.NativeSource, NativeEnabled: item.NativeEnabled,
 			CandidateRef: item.CandidateRef, Name: item.Name, Description: item.Description,
 			PackageSHA256: item.PackageSha256, FileCount: item.FileCount, SizeBytes: item.SizeBytes,
-			Normalizations: append([]string(nil), item.Normalizations...),
-			RiskFlags:      append([]string(nil), item.RiskFlags...),
+			Normalizations: normalizations,
+			RiskFlags:      riskFlags,
 			Importability:  string(item.Importability), ErrorCode: errorCode,
 			ErrorDetail: errorDetail, ManifestExcerpt: manifestExcerpt,
 		})

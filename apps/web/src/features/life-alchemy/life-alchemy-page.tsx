@@ -182,7 +182,7 @@ export function LifeAlchemyPage() {
 
   async function handleSaveTicketAnnotation(input: {
     ticketId: string;
-    flippedNote: string;
+    flippedNote?: string;
     stampKind: LifeTicketStampKind;
   }) {
     setSavingTicketId(input.ticketId);
@@ -243,7 +243,7 @@ export function LifeAlchemyPage() {
   const encodedTenantId = encodeURIComponent(tenantId);
   const backTo = isLibraryRoute
     ? `/t/${encodedTenantId}/library`
-    : `/t/${encodedTenantId}/wiki`;
+    : `/t/${encodedTenantId}/library/wiki`;
   const backLabel = isLibraryRoute
     ? t(libraryMessages.backToLibrary)
     : t(m.backToWiki);

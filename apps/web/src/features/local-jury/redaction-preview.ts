@@ -436,8 +436,15 @@ function isBlockedCategory(
   category: EntityCategory,
   mode: PrivacyPolicyMode,
   explicitBlocked?: readonly EntityCategory[],
+  forceScan = false,
 ): boolean {
-  if (mode === "off" || mode === "permissive") return false;
+  if (mode === "off" || mode === "permissive") {
+    if (!forceScan) return false;
+    if (explicitBlocked && explicitBlocked.includes(category)) {
+      return true;
+    }
+    return DEFAULT_STANDARD_BLOCK.has(category);
+  }
   if (explicitBlocked && explicitBlocked.includes(category)) {
     return true;
   }
@@ -687,6 +694,7 @@ export function previewAirlockRedaction(
       span.category,
       policyMode,
       blockCategories,
+      forceScan,
     );
     if (blocked) blockedCount += 1;
     segments.push({

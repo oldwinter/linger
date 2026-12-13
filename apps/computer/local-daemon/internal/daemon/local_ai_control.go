@@ -1684,12 +1684,19 @@ func (c *LocalAiController) purgeVault(sessionID string) map[string]any {
 	if trimmed == "" || trimmed == "all" {
 		c.vault.PurgeAll()
 		c.overrides = nil
-		for id, ch := range c.pendingWaiters {
-			delete(c.pendingWaiters, id)
+		for id := range c.pending {
+			if ch, ok := c.pendingWaiters[id]; ok {
+				delete(c.pendingWaiters, id)
+				close(ch)
+			}
 			delete(c.pending, id)
 			c.removePendingOrderLocked(id)
+		}
+		for id, ch := range c.pendingWaiters {
+			delete(c.pendingWaiters, id)
 			close(ch)
 		}
+		c.pendingOrder = nil
 		c.sessionID = generateOpaqueAirlockSessionID()
 		c.audit.SessionID = c.sessionID
 	} else {
@@ -1700,10 +1707,10 @@ func (c *LocalAiController) purgeVault(sessionID string) map[string]any {
 			}
 			if ch, ok := c.pendingWaiters[id]; ok {
 				delete(c.pendingWaiters, id)
-				delete(c.pending, id)
-				c.removePendingOrderLocked(id)
 				close(ch)
 			}
+			delete(c.pending, id)
+			c.removePendingOrderLocked(id)
 		}
 		if len(c.overrides) > 0 {
 			kept := c.overrides[:0]

@@ -172,6 +172,16 @@ func (a *App) setAgentPrivacySavingsReferenceModel(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Privacy router config is unavailable")
 		return
 	}
+	if _, liveErr := a.fetchNodeServicesJSON(
+		c.Request.Context(),
+		http.MethodPut,
+		"/internal/v1/hybrid-router/savings/reference-model",
+		map[string]any{"model_id": modelID},
+		localAiControlTimeout,
+	); isNodeServicesBadRequest(liveErr) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Unsupported reference model_id")
+		return
+	}
 	cfg.ReferenceModelID = modelID
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
@@ -182,13 +192,6 @@ func (a *App) setAgentPrivacySavingsReferenceModel(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Could not save reference model")
 		return
 	}
-	_, _ = a.fetchNodeServicesJSON(
-		c.Request.Context(),
-		http.MethodPut,
-		"/internal/v1/hybrid-router/savings/reference-model",
-		map[string]any{"model_id": saved.ReferenceModelID},
-		localAiControlTimeout,
-	)
 	resp := a.loadAgentPrivacySavings(c.Request.Context(), auth, computer.ComputerID, saved.ReferenceModelID)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, resp)
@@ -244,6 +247,11 @@ func (a *App) setAgentPrivacyPolicy(c *gin.Context) {
 	}
 	if req.LocalClassifierEnabled != nil {
 		next.LocalClassifierEnabled = *req.LocalClassifierEnabled
+		if *req.LocalClassifierEnabled {
+			next.ClassifierEngine = "hot_llm"
+		} else {
+			next.ClassifierEngine = "l1_only"
+		}
 	}
 
 	// Validate proposed policy against localailab rules before either applying or opening a card.
@@ -611,6 +619,13 @@ func (a *App) applyPrivacyPolicyUpdate(ctx context.Context, computer agentruntim
 	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(ctx, computer.Owner.TenantID, computer.ComputerID)
 	if err != nil {
 		return localailab.PrivacyPolicyState{}, err
+	}
+	if strings.TrimSpace(next.ClassifierEngine) == "" {
+		if next.LocalClassifierEnabled {
+			next.ClassifierEngine = "hot_llm"
+		} else {
+			next.ClassifierEngine = "l1_only"
+		}
 	}
 	cfg.Policy = next
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(ctx, cfg)
