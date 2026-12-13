@@ -118,10 +118,10 @@ export function displayAgentOpeningGreeting(
     !directPeerId ||
     !opening ||
     next?.room_id !== message.room_id ||
-    next.author.id !== directPeerId ||
+    next.author?.id !== directPeerId ||
     opening.requester?.id !== directPeerId ||
-    message.author.id !== directPeerId ||
-    message.author.kind !== "agent" ||
+    message.author?.id !== directPeerId ||
+    message.author?.kind !== "agent" ||
     message.message_kind !== "conversation" ||
     message.card ||
     message.card_title ||
@@ -129,7 +129,8 @@ export function displayAgentOpeningGreeting(
     message.context_messages?.length ||
     message.reply_to_message_id ||
     segments.length !== 1 ||
-    segment?.type !== "text"
+    segment?.type !== "text" ||
+    typeof segment.content !== "string"
   ) {
     return;
   }
@@ -160,10 +161,11 @@ export function displayRoomLatestMessage(
 ): string {
   const latest = room.latest_message;
   if (!latest) return "";
-  const raw = latest.raw_message;
+  const raw = typeof latest.raw_message === "string" ? latest.raw_message : "";
   if (
+    !raw ||
     room.kind !== "direct" ||
-    latest.author.kind !== "agent" ||
+    latest.author?.kind !== "agent" ||
     (room.direct_peer &&
       (room.direct_peer.kind !== "agent" ||
         latest.author.id !== room.direct_peer.id))

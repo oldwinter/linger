@@ -50,6 +50,12 @@ describe("markdownPlainText", () => {
       "const a = **b**;",
     );
   });
+  it("returns empty string for null or undefined inputs (#999)", () => {
+    expect(markdownPlainText(null)).toBe("");
+    expect(markdownPlainText(undefined)).toBe("");
+    expect(stripMarkdownForTts(null)).toBe("");
+    expect(stripMarkdownForTts(undefined)).toBe("");
+  });
 });
 
 describe("stripMarkdownForTts", () => {

@@ -184,4 +184,51 @@ describe("catch-up walk", () => {
       filterCatchUpEntries(entries, "direct").map((item) => item.frozen.id),
     ).toEqual(["room-approval"]);
   });
+
+  it("tolerates Go JSON null raw_message, author, and display_name fields (#999)", () => {
+    const nullRawMessageRoom = room("room-null-raw", 2, 0, {
+      latest_message: {
+        author: null as unknown as NonNullable<
+          TeamHubRoomListItem["latest_message"]
+        >["author"],
+        created_at: "2026-07-24T10:00:00Z",
+        id: "msg-null-raw",
+        raw_message: null as unknown as string,
+        room_seq: 4,
+      },
+      name: null as unknown as string,
+    });
+    const nullPeerNameRoom = room("room-null-peer", 1, 0, {
+      direct_peer: {
+        display_name: null as unknown as string,
+        id: "actor-peer",
+        kind: "agent",
+        tenant_id: "tenant-northstar",
+      },
+      kind: "direct",
+      name: "Fallback Room Name",
+    });
+
+    const walk = beginCatchUp([
+      null as unknown as TeamHubRoomListItem,
+      nullRawMessageRoom,
+      nullPeerNameRoom,
+    ]);
+    expect(walk.rooms).toEqual([
+      {
+        id: "room-null-raw",
+        name: "room-null-raw",
+        preview: "",
+        unreadMentions: 0,
+        unreadMessages: 2,
+      },
+      {
+        id: "room-null-peer",
+        name: "Fallback Room Name",
+        preview: "",
+        unreadMentions: 0,
+        unreadMessages: 1,
+      },
+    ]);
+  });
 });

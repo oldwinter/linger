@@ -110,6 +110,56 @@ export function IndexDeckStack({
   );
 }
 
+const MAX_ORBITAL_DOTS = 24;
+
+export function buildPlottedOrbitalCandidates(
+  candidates: readonly TeamHubRoomListItem[],
+  activeRoomId: string | undefined,
+): {
+  activePlottedIndex: number;
+  activeRoom: TeamHubRoomListItem | undefined;
+  plotted: TeamHubRoomListItem[];
+} {
+  const activeCandidateIndex = activeRoomId
+    ? candidates.findIndex((room) => room.id === activeRoomId)
+    : -1;
+  const activeRoom =
+    activeCandidateIndex >= 0 ? candidates[activeCandidateIndex] : undefined;
+
+  if (candidates.length <= MAX_ORBITAL_DOTS) {
+    return {
+      activePlottedIndex: activeCandidateIndex >= 0 ? activeCandidateIndex : 0,
+      activeRoom,
+      plotted: [...candidates],
+    };
+  }
+
+  const plotted: TeamHubRoomListItem[] = [];
+  for (let slot = 0; slot < MAX_ORBITAL_DOTS; slot += 1) {
+    const idx = Math.floor((slot * candidates.length) / MAX_ORBITAL_DOTS);
+    plotted.push(candidates[idx]!);
+  }
+
+  let activePlottedIndex = 0;
+  if (activeRoom) {
+    const existingSlot = plotted.findIndex((room) => room.id === activeRoom.id);
+    if (existingSlot >= 0) {
+      activePlottedIndex = existingSlot;
+    } else {
+      const proportionalSlot = Math.min(
+        MAX_ORBITAL_DOTS - 1,
+        Math.floor(
+          (activeCandidateIndex / candidates.length) * MAX_ORBITAL_DOTS,
+        ),
+      );
+      plotted[proportionalSlot] = activeRoom;
+      activePlottedIndex = proportionalSlot;
+    }
+  }
+
+  return { activePlottedIndex, activeRoom, plotted };
+}
+
 /**
  * Compact astronomical hairline compass dial for the Orbital Dial style.
  * Carefully height-capped so it never crowds the Room snapshot card or Quick
@@ -117,6 +167,7 @@ export function IndexDeckStack({
  */
 export function OrbitalSurpriseDial({
   activeRoomId,
+  activeRoomTitle,
   candidates,
   phase,
   reducedMotion,
@@ -124,6 +175,7 @@ export function OrbitalSurpriseDial({
   spinCycle,
 }: {
   activeRoomId?: string;
+  activeRoomTitle?: string;
   candidates: readonly TeamHubRoomListItem[];
   phase: "idle" | "spinning" | "landed";
   reducedMotion: boolean;
@@ -131,17 +183,20 @@ export function OrbitalSurpriseDial({
   spinCycle: number;
 }) {
   const t = useT();
-  const plotted = candidates.slice(0, 24);
+  const { activePlottedIndex, activeRoom, plotted } =
+    buildPlottedOrbitalCandidates(candidates, activeRoomId);
   const count = Math.max(plotted.length, 1);
-  const activeIdx = Math.max(
-    0,
-    plotted.findIndex((room) => room.id === activeRoomId),
-  );
-  const targetAngle = (activeIdx / count) * 360 - 90;
+  const targetAngle = (activePlottedIndex / count) * 360 - 90;
   const displayAngle =
     phase === "spinning"
       ? targetAngle + (spinCycle + 1) * 360 + 180
       : targetAngle + spinCycle * 360;
+  const resolvedActiveTitle =
+    (typeof activeRoomTitle === "string" && activeRoomTitle.trim()) ||
+    (typeof activeRoom?.direct_peer?.display_name === "string" &&
+      activeRoom.direct_peer.display_name.trim()) ||
+    (typeof activeRoom?.name === "string" && activeRoom.name.trim()) ||
+    t(dm.orbitalReady);
 
   return (
     <div
@@ -211,6 +266,8 @@ export function OrbitalSurpriseDial({
                 )}
                 cx={x}
                 cy={y}
+                data-orbital-room-id={room.id}
+                data-orbital-selected={isSelected ? "true" : undefined}
                 key={room.id}
                 opacity={isSelected || isBusy || hasUnread ? 1 : 0.4}
                 r={isSelected ? 4 : isBusy || hasUnread ? 2.5 : 1.75}
@@ -219,7 +276,15 @@ export function OrbitalSurpriseDial({
           })}
           <motionElem.g
             animate={{ rotate: displayAngle }}
+            data-orbital-target-angle={String(targetAngle)}
+            data-testid="orbital-dial-pointer"
             initial={false}
+            style={{
+              originX: "0px",
+              originY: "0px",
+              transformBox: "view-box",
+              transformOrigin: "0px 0px",
+            }}
             transition={
               reducedMotion
                 ? INSTANT_TRANSITION
@@ -253,12 +318,11 @@ export function OrbitalSurpriseDial({
         <p className="font-mono text-2xs tracking-wide text-app-subtle tabular-nums">
           {t(dm.orbitalCandidateCount, { count: candidates.length })}
         </p>
-        <p className="truncate text-base font-semibold tracking-tight text-foreground">
-          {phase === "idle"
-            ? t(dm.orbitalReady)
-            : (plotted[activeIdx]?.direct_peer?.display_name ??
-              plotted[activeIdx]?.name ??
-              t(dm.orbitalReady))}
+        <p
+          className="truncate text-base font-semibold tracking-tight text-foreground"
+          data-testid="orbital-dial-title"
+        >
+          {phase === "idle" ? t(dm.orbitalReady) : resolvedActiveTitle}
         </p>
         <div className="flex items-center gap-3 text-xs text-muted-foreground">
           <span className="inline-flex items-center gap-1.5">

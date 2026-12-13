@@ -68,6 +68,7 @@ import type { RoomDeckContextData } from "./room-deck/room-deck-reasons";
 import {
   CARD_STACK_SPRING,
   INSTANT_TRANSITION,
+  isInteractiveControlElement,
   prefersReducedMotion,
   shouldIgnoreDeckShortcut,
   SPLIT_FLAP_TRANSITION,
@@ -165,7 +166,7 @@ export function CatchUpPage() {
     retry: false,
   });
   const activity = useRoomActivity(tenantId, canQuery);
-  const accountId = identity.data?.account.id;
+  const accountId = identity.data?.account?.id;
   const { preferences, updatePreferences } = useRoomDeckPreferences(accountId);
 
   const markReadMutation = useRoomMarkRead(tenantId);
@@ -182,9 +183,11 @@ export function CatchUpPage() {
   const [stats, setStats] = useState({ cleared: 0, opened: 0, snoozed: 0 });
   const [kept, setKept] = useState<"kept" | "already" | "failed" | undefined>();
   const [confirmMarkAllOpen, setConfirmMarkAllOpen] = useState(false);
+  const [markAllError, setMarkAllError] = useState<string>();
   const [revealKey, setRevealKey] = useState(0);
   const started = useRef(false);
   const prevFinishedRef = useRef(false);
+  const markReadInFlightRef = useRef(false);
 
   const handleForcedMute = useCallback(
     () => updatePreferences({ soundEnabled: false }),
@@ -219,7 +222,10 @@ export function CatchUpPage() {
   }, [accountId, rooms.data, tenantId]);
 
   const allRooms = useMemo(
-    () => (Array.isArray(rooms.data?.items) ? rooms.data.items : []),
+    () =>
+      (Array.isArray(rooms.data?.items) ? rooms.data.items : []).filter(
+        (item): item is TeamHubRoomListItem => Boolean(item?.id),
+      ),
     [rooms.data?.items],
   );
   const liveRoomsById = useMemo(
@@ -393,11 +399,20 @@ export function CatchUpPage() {
     : undefined;
 
   const handleMarkReadAndNext = useCallback(() => {
-    if (!current || !currentLiveRoom || markReadCursor === undefined) return;
+    if (
+      !current ||
+      !currentLiveRoom ||
+      markReadCursor === undefined ||
+      markReadMutation.isPending ||
+      markReadInFlightRef.current
+    ) {
+      return;
+    }
     const targetId = current.id;
     const targetName = current.name;
     const previousIndex = activeIndex;
 
+    markReadInFlightRef.current = true;
     setExitDirection("mark-read");
     setClearedIds((prev) => new Set([...prev, targetId]));
     setStats((currentStats) => ({
@@ -426,6 +441,9 @@ export function CatchUpPage() {
             message: t(dm.markReadFailed, { title: targetName }),
             tone: "danger",
           });
+        },
+        onSettled: () => {
+          markReadInFlightRef.current = false;
         },
         onSuccess: () => {
           showToast({
@@ -473,7 +491,7 @@ export function CatchUpPage() {
   );
 
   const handleTogglePin = useCallback(() => {
-    if (!current || !currentLiveRoom) return;
+    if (!current || !currentLiveRoom || pinMutation.isPending) return;
     const nextPinned = !currentLiveRoom.pinned_at;
     pinMutation.mutate(
       { pinned: nextPinned, roomId: current.id },
@@ -500,6 +518,7 @@ export function CatchUpPage() {
     setUndoStack([]);
     setStats({ cleared: 0, opened: 0, snoozed: 0 });
     setPeekOpen(false);
+    setMarkAllError(undefined);
     replaceWalk(beginCatchUp(rooms.data.items));
   }, [replaceWalk, rooms.data]);
 
@@ -520,29 +539,77 @@ export function CatchUpPage() {
       setConfirmMarkAllOpen(false);
       return;
     }
-    const count = unreadLiveRooms.length;
-    await markAllRead.markAll(unreadLiveRooms);
+    setMarkAllError(undefined);
+    let result: Awaited<ReturnType<typeof markAllRead.markAll>>;
+    try {
+      result = await markAllRead.markAll(unreadLiveRooms);
+    } catch {
+      const errorMessage = t(dm.markAllReadFailed, {
+        count: unreadLiveRooms.length,
+      });
+      setConfirmMarkAllOpen(false);
+      setMarkAllError(errorMessage);
+      showToast({ message: errorMessage, tone: "danger" });
+      return;
+    }
     setConfirmMarkAllOpen(false);
-    setClearedIds(
-      (prev) => new Set([...prev, ...unreadLiveRooms.map((r) => r.id)]),
-    );
-    setStats((currentStats) => ({
-      ...currentStats,
-      cleared: currentStats.cleared + count,
-    }));
+    if (!result) return;
+
+    if (result.acknowledgedRoomIds.length > 0) {
+      setClearedIds(
+        (prev) => new Set([...prev, ...result.acknowledgedRoomIds]),
+      );
+      setStats((currentStats) => ({
+        ...currentStats,
+        cleared: currentStats.cleared + result.read,
+      }));
+    }
+
+    if (result.failed > 0) {
+      const errorMessage =
+        result.read > 0
+          ? t(dm.markAllReadPartial, {
+              failed: result.failed,
+              read: result.read,
+            })
+          : t(dm.markAllReadFailed, { count: result.failed });
+      setMarkAllError(errorMessage);
+      showToast({
+        message: errorMessage,
+        tone: "danger",
+      });
+      if (result.acknowledgedRoomIds.length > 0) {
+        const nextCleared = new Set([
+          ...clearedIds,
+          ...result.acknowledgedRoomIds,
+        ]);
+        const firstRemainingIdx = orderedEntries.findIndex(
+          (entry) => !entry.cleared && !nextCleared.has(entry.frozen.id),
+        );
+        if (firstRemainingIdx >= 0 && firstRemainingIdx !== activeIndex) {
+          setActiveIndex(firstRemainingIdx);
+        }
+      }
+      return;
+    }
+
+    setMarkAllError(undefined);
     if (walk) {
       replaceWalk({ ...walk, index: walk.rooms.length });
     }
     setFilteredIndex(orderedEntries.length);
     sound.playInboxZero();
     showToast({
-      message: t(dm.markAllReadDone, { count }),
+      message: t(dm.markAllReadDone, { count: result.read }),
       tone: "success",
     });
   }, [
+    activeIndex,
+    clearedIds,
     markAllRead,
-    orderedEntries.length,
+    orderedEntries,
     replaceWalk,
+    setActiveIndex,
     sound,
     t,
     unreadLiveRooms,
@@ -557,10 +624,11 @@ export function CatchUpPage() {
   // Global keyboard workflow for triage (E, Enter/O, ArrowRight/J, ArrowLeft/K, P, F, Z, M, Esc)
   const shortcutRef = useRef({
     activeChatHref,
-    canMarkRead: markReadCursor !== undefined,
+    canMarkRead: markReadCursor !== undefined && !markReadMutation.isPending,
     canPrev: activeIndex > 0,
     canUndo: undoStack.length > 0,
     chatsPath,
+    closePeek: () => setPeekOpen(false),
     handleMarkReadAndNext,
     handleNext,
     handlePrevious,
@@ -572,6 +640,7 @@ export function CatchUpPage() {
         ...currentStats,
         opened: currentStats.opened + 1,
       })),
+    peekOpen,
     togglePeek: () => setPeekOpen((open) => !open),
     toggleSound: () =>
       updatePreferences((curr) => ({
@@ -582,10 +651,11 @@ export function CatchUpPage() {
   useEffect(() => {
     shortcutRef.current = {
       activeChatHref,
-      canMarkRead: markReadCursor !== undefined,
+      canMarkRead: markReadCursor !== undefined && !markReadMutation.isPending,
       canPrev: activeIndex > 0,
       canUndo: undoStack.length > 0,
       chatsPath,
+      closePeek: () => setPeekOpen(false),
       handleMarkReadAndNext,
       handleNext,
       handlePrevious,
@@ -597,6 +667,7 @@ export function CatchUpPage() {
           ...currentStats,
           opened: currentStats.opened + 1,
         })),
+      peekOpen,
       togglePeek: () => setPeekOpen((open) => !open),
       toggleSound: () =>
         updatePreferences((curr) => ({
@@ -614,6 +685,10 @@ export function CatchUpPage() {
 
       if (event.key === "Escape") {
         event.preventDefault();
+        if (handlers.peekOpen) {
+          handlers.closePeek();
+          return;
+        }
         void navigate(handlers.chatsPath);
         return;
       }
@@ -629,9 +704,11 @@ export function CatchUpPage() {
       }
       if (!handlers.hasCurrent) return;
 
-      if (lower === "e" && handlers.canMarkRead) {
-        event.preventDefault();
-        handlers.handleMarkReadAndNext();
+      if (lower === "e") {
+        if (handlers.canMarkRead && !markReadInFlightRef.current) {
+          event.preventDefault();
+          handlers.handleMarkReadAndNext();
+        }
         return;
       }
       if (event.key === "ArrowRight" || lower === "j") {
@@ -655,11 +732,10 @@ export function CatchUpPage() {
         return;
       }
       if ((event.key === "Enter" || lower === "o") && handlers.activeChatHref) {
-        const activeTag = (document.activeElement as HTMLElement | null)
-          ?.tagName;
         if (
           event.key === "Enter" &&
-          (activeTag === "BUTTON" || activeTag === "A")
+          (isInteractiveControlElement(document.activeElement) ||
+            isInteractiveControlElement(event.target))
         ) {
           return;
         }
@@ -789,7 +865,7 @@ export function CatchUpPage() {
                       <button
                         aria-checked={checked}
                         className={cn(
-                          "h-7 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          "min-h-10 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 sm:min-h-0",
                           checked
                             ? "bg-card text-foreground shadow-sm"
                             : "text-muted-foreground hover:text-foreground",
@@ -823,6 +899,13 @@ export function CatchUpPage() {
               ) : null}
             </div>
           </div>
+
+          {markAllError ? (
+            <RoomDeckErrorBanner
+              message={markAllError}
+              onRetry={() => void handleConfirmMarkAllRead()}
+            />
+          ) : null}
 
           {orderedEntries.length === 0 ? (
             <RoomDeckEmptyCard>
@@ -911,7 +994,7 @@ export function CatchUpPage() {
                     <RoomSpotlightCard
                       actions={
                         <>
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                             {activeIndex > 0 ? (
                               <Button
                                 onClick={handlePrevious}
@@ -1173,10 +1256,12 @@ export function CatchUpPage() {
               <ul className="divide-y divide-border rounded-xl border border-border bg-muted px-3.5 py-1 text-sm text-app-ink">
                 {walk.rooms.map((room) => (
                   <li
-                    className="flex items-center justify-between gap-2 py-2"
+                    className="flex min-w-0 items-center justify-between gap-2 py-2"
                     key={room.id}
                   >
-                    <span className="truncate font-medium">{room.name}</span>
+                    <span className="min-w-0 truncate font-medium">
+                      {room.name}
+                    </span>
                     {clearedIds.has(room.id) ? (
                       <span className="shrink-0 text-xs text-app-success">
                         {t(dm.badgeCleared)}

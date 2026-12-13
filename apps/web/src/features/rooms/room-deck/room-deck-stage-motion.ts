@@ -41,6 +41,52 @@ export function prefersReducedMotion(): boolean {
   );
 }
 
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "checkbox",
+  "combobox",
+  "link",
+  "listbox",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "option",
+  "radio",
+  "slider",
+  "spinbutton",
+  "switch",
+  "tab",
+]);
+
+const INTERACTIVE_ANCESTOR_SELECTOR =
+  'button, a[href], input, select, textarea, summary, [role="button"], [role="checkbox"], [role="combobox"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="radio"], [role="slider"], [role="switch"], [role="tab"]';
+
+/**
+ * Returns true when an element (such as `document.activeElement` or
+ * `event.target`) belongs to an interactive control whose native activation
+ * keys (`Space` / `Enter`) must not be hijacked by global Room Deck shortcuts.
+ */
+export function isInteractiveControlElement(
+  element: EventTarget | Element | null | undefined,
+): boolean {
+  if (!element || !(element instanceof HTMLElement)) return false;
+  const tag = element.tagName;
+  if (
+    tag === "BUTTON" ||
+    tag === "A" ||
+    tag === "INPUT" ||
+    tag === "SELECT" ||
+    tag === "TEXTAREA" ||
+    tag === "SUMMARY"
+  ) {
+    return true;
+  }
+  const role = element.getAttribute("role");
+  if (role && INTERACTIVE_ROLES.has(role)) return true;
+  if (element.isContentEditable) return true;
+  return element.closest(INTERACTIVE_ANCESTOR_SELECTOR) !== null;
+}
+
 /**
  * Guards global page-level shortcuts so typing in inputs, interacting with
  * open modal dialogs, using modifier combos, or composing IME text is never hijacked.

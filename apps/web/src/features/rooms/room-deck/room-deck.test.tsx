@@ -1,3 +1,7 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { domAnimation, LazyMotion } from "motion/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -5,15 +9,21 @@ import {
   resetBotFmForTest,
   setBotFmAudioEngineLoaderForTest,
 } from "@/features/bot-fm/store";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { roomMessagesQueryKey } from "../room-queries";
+import { RoomDeckToolbar } from "./room-deck-chrome";
 import {
   clearRoomDeckPreferences,
   DEFAULT_ROOM_DECK_PREFERENCES,
   hasRoomDeckPreferences,
   readRoomDeckPreferences,
+  useRoomDeckPreferences,
   writeRoomDeckPreferences,
 } from "./room-deck-preferences";
 import {
@@ -26,6 +36,12 @@ import {
   type RoomDeckContextData,
 } from "./room-deck-reasons";
 import { createRoomDeckSoundController } from "./room-deck-sound";
+import {
+  buildPlottedOrbitalCandidates,
+  OrbitalSurpriseDial,
+} from "./room-deck-visuals";
+import { RoomQuickPeek } from "./room-quick-peek";
+import { RoomSpotlightCard } from "./room-spotlight-card";
 
 function makeRoom(
   overrides: Partial<TeamHubRoomListItem> = {},
@@ -117,6 +133,61 @@ describe("room-deck preferences", () => {
 
     clearRoomDeckPreferences();
     expect(hasRoomDeckPreferences()).toBe(false);
+  });
+
+  it("preserves prior in-memory updates when localStorage throws QuotaExceededError (#1000)", () => {
+    defineGlobalProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        clear: () => undefined,
+        getItem: () => null,
+        key: () => null,
+        length: 0,
+        removeItem: () => undefined,
+        setItem: () => {
+          throw new DOMException("Quota exceeded", "QuotaExceededError");
+        },
+      } satisfies Storage,
+    });
+
+    function PreferencesHarness() {
+      const { preferences, updatePreferences } =
+        useRoomDeckPreferences("account-quota");
+      return (
+        <div>
+          <span data-testid="pref-style">{preferences.style}</span>
+          <span data-testid="pref-sound">
+            {String(preferences.soundEnabled)}
+          </span>
+          <button
+            onClick={() => updatePreferences({ style: "orbital-dial" })}
+            type="button"
+          >
+            Set orbital
+          </button>
+          <button
+            onClick={() =>
+              updatePreferences((current) => ({
+                ...current,
+                soundEnabled: !current.soundEnabled,
+              }))
+            }
+            type="button"
+          >
+            Toggle sound
+          </button>
+        </div>
+      );
+    }
+
+    render(<PreferencesHarness />);
+    fireEvent.click(screen.getByRole("button", { name: "Set orbital" }));
+    expect(screen.getByTestId("pref-style")).toHaveTextContent("orbital-dial");
+
+    // Second update must NOT roll back style to index-deck when localStorage writes fail.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle sound" }));
+    expect(screen.getByTestId("pref-style")).toHaveTextContent("orbital-dial");
+    expect(screen.getByTestId("pref-sound")).toHaveTextContent("true");
   });
 });
 
@@ -251,5 +322,236 @@ describe("room-deck sound controller", () => {
 
     controller.dispose();
     expect(closeCtx).toHaveBeenCalledOnce();
+  });
+});
+
+describe("OrbitalSurpriseDial, RoomSpotlightCard, RoomQuickPeek & chrome (#999, #1000)", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
+  it("rotates pointer on view-box origin (0px 0px) and displays the exact selected Room & angle when >24 rooms exist (#1000)", () => {
+    const candidates = Array.from({ length: 39 }, (_, index) =>
+      makeRoom({
+        id: `room-${index + 1}`,
+        name:
+          index === 0
+            ? "WeChat Ops"
+            : `Scale Room #${String(index + 1).padStart(3, "0")}`,
+      }),
+    );
+
+    const planned = buildPlottedOrbitalCandidates(candidates, "room-30");
+    expect(planned.plotted).toHaveLength(24);
+    expect(planned.activeRoom?.id).toBe("room-30");
+    expect(planned.plotted[planned.activePlottedIndex]?.id).toBe("room-30");
+    expect(planned.activePlottedIndex).toBeGreaterThan(0);
+
+    render(
+      <LazyMotion features={domAnimation}>
+        <OrbitalSurpriseDial
+          activeRoomId="room-30"
+          candidates={candidates}
+          phase="landed"
+          reducedMotion
+          runningRoomIds={new Set()}
+          spinCycle={1}
+        />
+      </LazyMotion>,
+    );
+
+    expect(screen.getByTestId("orbital-dial-title")).toHaveTextContent(
+      "Scale Room #030",
+    );
+    expect(screen.getByTestId("orbital-dial-title")).not.toHaveTextContent(
+      "WeChat Ops",
+    );
+
+    const selectedDot = document.querySelector(
+      '[data-orbital-room-id="room-30"][data-orbital-selected="true"]',
+    );
+    expect(selectedDot).not.toBeNull();
+
+    const pointer = screen.getByTestId("orbital-dial-pointer");
+    expect(pointer.style.transformBox).toBe("view-box");
+    expect(pointer.style.transformOrigin).toMatch(/^0px 0px/);
+    expect(Number(pointer.getAttribute("data-orbital-target-angle"))).toBe(
+      (planned.activePlottedIndex / 24) * 360 - 90,
+    );
+  });
+
+  it("handles null latest_message.author / raw_message and avoids mislabeling unknown channels as iMessage (#999, #1000)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const unknownChannelRoom = makeRoom({
+      channel:
+        "feishu_unknown_v99" as unknown as TeamHubRoomListItem["channel"],
+      id: "room-feishu",
+      latest_message: {
+        author: null as unknown as NonNullable<
+          TeamHubRoomListItem["latest_message"]
+        >["author"],
+        created_at: null as unknown as string,
+        id: "msg-null-author",
+        raw_message: "Message with null author",
+        room_seq: 12,
+      },
+      member_preview: [
+        {
+          display_name: null as unknown as string,
+          id: "actor-null-member",
+          kind: "human",
+          tenant_id: "tenant-northstar",
+        },
+      ],
+      name: "Feishu Bridge",
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LazyMotion features={domAnimation}>
+            <RoomSpotlightCard
+              context={emptyContext()}
+              reducedMotion
+              room={unknownChannelRoom}
+              style="index-deck"
+              tenantId="tenant-northstar"
+            />
+          </LazyMotion>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText("External Channel")).toBeVisible();
+    expect(screen.queryByText("iMessage")).toBeNull();
+    expect(screen.getByText("Unknown member")).toBeVisible();
+    expect(screen.getByText("Message with null author")).toBeVisible();
+
+    await setLanguage("zh-CN");
+    rerender(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LazyMotion features={domAnimation}>
+            <RoomSpotlightCard
+              context={emptyContext()}
+              reducedMotion
+              room={unknownChannelRoom}
+              style="index-deck"
+              tenantId="tenant-northstar"
+            />
+          </LazyMotion>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText(zhCN.roomDeck.kindChannelExternal)).toBeVisible();
+    expect(screen.queryByText("iMessage")).toBeNull();
+  });
+
+  it("renders RoomQuickPeek safely when messages have null author.display_name or null author and null raw_message (#999)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+      items: [
+        {
+          author: {
+            display_name: null,
+            id: "actor-nameless",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+          created_at: "2026-12-13T10:00:00Z",
+          id: "msg-peek-null-name",
+          message_kind: "conversation",
+          raw_message: null,
+          room_id: "room-alpha",
+          room_seq: 1,
+          tenant_id: "tenant-northstar",
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LazyMotion features={domAnimation}>
+            <RoomQuickPeek
+              open
+              reducedMotion
+              roomId="room-alpha"
+              simpleMode
+              tenantId="tenant-northstar"
+            />
+          </LazyMotion>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Unknown member")).toBeVisible();
+    expect(screen.getByText("—")).toBeVisible();
+
+    // Also verify cached page with literal author: null does not crash.
+    act(() => {
+      queryClient.setQueryData(
+        roomMessagesQueryKey("tenant-northstar", "room-alpha"),
+        {
+          pageParams: [undefined],
+          pages: [
+            {
+              items: [
+                {
+                  author: null,
+                  created_at: null,
+                  id: "msg-peek-null-author",
+                  message_kind: "conversation",
+                  raw_message: "Body survives null author",
+                  room_id: "room-alpha",
+                  room_seq: 2,
+                  tenant_id: "tenant-northstar",
+                },
+              ],
+              page: { has_more: false },
+            },
+          ],
+        },
+      );
+    });
+    expect(await screen.findByText("Body survives null author")).toBeVisible();
+  });
+
+  it("provides >=40px mobile touch targets on RoomDeckToolbar controls (#1000)", () => {
+    render(
+      <MemoryRouter>
+        <RoomDeckToolbar
+          active="surprise"
+          onChangeStyle={vi.fn()}
+          onToggleSound={vi.fn()}
+          soundEnabled={false}
+          style="index-deck"
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    for (const link of screen.getAllByRole("link")) {
+      expect(link.className).toContain("min-h-10");
+    }
+    for (const radio of screen.getAllByRole("radio")) {
+      expect(radio.className).toContain("min-h-10");
+    }
+    const soundToggle = screen.getByTestId("room-deck-sound-toggle");
+    expect(soundToggle.className).toContain("min-h-10");
+    expect(soundToggle.className).toContain("min-w-10");
   });
 });

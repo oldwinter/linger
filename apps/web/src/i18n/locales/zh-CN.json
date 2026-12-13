@@ -10566,6 +10566,9 @@
     "flapAwakeTag": "名册",
     "flapModeTag": "模式",
     "flapQueueTag": "队列",
+    "flapRoomCount": {
+      "other": "{count} 间 Room"
+    },
     "greetingAfternoon": "午后换个频道，挑一间 Room 随便走走。",
     "greetingEvening": "傍晚漫游，看看你的 Room 里都有什么新动静。",
     "greetingLateNight": "夜深人静，回访一间安静的 Room 或找在线 Agent 聊聊。",
@@ -10583,6 +10586,7 @@
       "other": "稍后提醒 {count} 个"
     },
     "inboxZeroSubtitle": "所有未读对话都已轻装上阵，安心专注或随便逛逛吧。",
+    "kindChannelExternal": "外部频道",
     "kindChannelIMessage": "iMessage",
     "kindChannelWeChat": "微信",
     "kindDirect": "Agent 私聊",
@@ -10597,6 +10601,10 @@
     "markAllReadDone": {
       "other": "已将 {count} 个 Room 标为已读"
     },
+    "markAllReadFailed": {
+      "other": "未能将 {count} 个 Room 标为已读，请重试。"
+    },
+    "markAllReadPartial": "已将 {read} 个 Room 标为已读，{failed} 个失败。失败的 Room 仍保留在待阅队列中。",
     "markReadAndNext": "标已读并下一个",
     "markReadFailed": "未能将 {title} 标为已读。",
     "markReadSuccess": "已将 {title} 标为已读",

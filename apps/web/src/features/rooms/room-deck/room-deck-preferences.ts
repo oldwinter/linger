@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ACCOUNT_PREFERENCE_KEY_PREFIXES,
@@ -27,6 +27,7 @@ export const DEFAULT_ROOM_DECK_PREFERENCES: RoomDeckPreferences = {
 const PREFS_PREFIX = ACCOUNT_PREFERENCE_KEY_PREFIXES.roomDeckPreferences;
 const PREFS_CHANGED = "room-deck-preferences-changed";
 const ANONYMOUS_SCOPE = "default";
+const memoryFallback = new Map<string, RoomDeckPreferences>();
 
 const VALID_STYLES = new Set<RoomDeckStyle>([
   "index-deck",
@@ -45,8 +46,11 @@ function storageKey(accountId: string | undefined): string {
 export function readRoomDeckPreferences(
   accountId: string | undefined,
 ): RoomDeckPreferences {
+  const key = storageKey(accountId);
+  const cached = memoryFallback.get(key);
+  if (cached) return cached;
   try {
-    const raw = window.localStorage.getItem(storageKey(accountId));
+    const raw = window.localStorage.getItem(key);
     if (!raw) return DEFAULT_ROOM_DECK_PREFERENCES;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -79,19 +83,24 @@ export function writeRoomDeckPreferences(
   accountId: string | undefined,
   next: RoomDeckPreferences,
 ): void {
+  const key = storageKey(accountId);
   try {
-    window.localStorage.setItem(storageKey(accountId), JSON.stringify(next));
+    window.localStorage.setItem(key, JSON.stringify(next));
+    memoryFallback.delete(key);
   } catch {
-    return;
+    memoryFallback.set(key, next);
   }
   notifyPreferenceChange(PREFS_CHANGED);
 }
 
 export function hasRoomDeckPreferences(): boolean {
-  return storedPreferenceKeys([PREFS_PREFIX]).length > 0;
+  return (
+    memoryFallback.size > 0 || storedPreferenceKeys([PREFS_PREFIX]).length > 0
+  );
 }
 
 export function clearRoomDeckPreferences(): void {
+  memoryFallback.clear();
   removePreferenceKeys([PREFS_PREFIX]);
   notifyPreferenceChange(PREFS_CHANGED);
 }
@@ -100,9 +109,14 @@ export function useRoomDeckPreferences(accountId: string | undefined) {
   const [preferences, setPreferences] = useState<RoomDeckPreferences>(() =>
     readRoomDeckPreferences(accountId),
   );
+  const preferencesRef = useRef(preferences);
 
   useEffect(() => {
-    const sync = () => setPreferences(readRoomDeckPreferences(accountId));
+    const sync = () => {
+      const next = readRoomDeckPreferences(accountId);
+      preferencesRef.current = next;
+      setPreferences(next);
+    };
     sync();
     return subscribePreferenceChange(PREFS_CHANGED, sync);
   }, [accountId]);
@@ -113,9 +127,10 @@ export function useRoomDeckPreferences(accountId: string | undefined) {
         | Partial<RoomDeckPreferences>
         | ((current: RoomDeckPreferences) => RoomDeckPreferences),
     ) => {
-      const current = readRoomDeckPreferences(accountId);
+      const current = preferencesRef.current;
       const next =
         typeof patch === "function" ? patch(current) : { ...current, ...patch };
+      preferencesRef.current = next;
       writeRoomDeckPreferences(accountId, next);
       setPreferences(next);
     },

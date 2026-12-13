@@ -33,6 +33,7 @@ export const roomDeckMessages = defineMessages("roomDeck", {
   kindDirectHuman: "Direct Chat",
   kindChannelWeChat: "WeChat",
   kindChannelIMessage: "iMessage",
+  kindChannelExternal: "External Channel",
   badgePinned: "Pinned",
   badgeWaitingApproval: "Waiting for approval",
   badgeWorking: "Working",
@@ -135,6 +136,10 @@ export const roomDeckMessages = defineMessages("roomDeck", {
   flapModeTag: "MODE",
   flapQueueTag: "QUEUE",
   flapAwakeTag: "ROSTER",
+  flapRoomCount: {
+    one: "{count} Room",
+    other: "{count} Rooms",
+  },
 
   // Catch up controls & Inbox Zero
   sortPriority: "Priority",
@@ -174,6 +179,12 @@ export const roomDeckMessages = defineMessages("roomDeck", {
     one: "Marked {count} Room as read",
     other: "Marked {count} Rooms as read",
   },
+  markAllReadFailed: {
+    one: "Could not mark {count} Room as read. Try again.",
+    other: "Could not mark {count} Rooms as read. Try again.",
+  },
+  markAllReadPartial:
+    "{read} marked read, {failed} failed. Failed Rooms stay in your queue.",
   queueRemaining: {
     one: "{count} left",
     other: "{count} left",

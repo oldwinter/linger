@@ -20,7 +20,8 @@ interface ExtractPlainTextOptions {
  * Previews sit on the initial bundle, which cannot afford a Markdown parser,
  * so this is a line-based approximation rather than a CommonMark renderer.
  */
-export function markdownPlainText(markdown: string): string {
+export function markdownPlainText(markdown: string | null | undefined): string {
+  if (typeof markdown !== "string" || markdown.length === 0) return "";
   return extractPlainText(markdown, {
     keepCodeFences: true,
     tableSeparator: " · ",
@@ -35,7 +36,10 @@ export function markdownPlainText(markdown: string): string {
  * chrome, and long bare URLs so Agent replies read cleanly via TTS without
  * mangling `snake_case` identifiers.
  */
-export function stripMarkdownForTts(markdown: string): string {
+export function stripMarkdownForTts(
+  markdown: string | null | undefined,
+): string {
+  if (typeof markdown !== "string" || markdown.length === 0) return "";
   return extractPlainText(markdown, {
     keepCodeFences: false,
     preprocess: stripHtmlComments,
@@ -71,9 +75,10 @@ function collapseBareUrl(raw: string): string {
 }
 
 function extractPlainText(
-  markdown: string,
+  markdown: string | null | undefined,
   options: ExtractPlainTextOptions,
 ): string[] {
+  if (typeof markdown !== "string" || markdown.length === 0) return [];
   const cleaned = (
     options.preprocess ? options.preprocess(markdown) : markdown
   ).replace(citationMarker, "");

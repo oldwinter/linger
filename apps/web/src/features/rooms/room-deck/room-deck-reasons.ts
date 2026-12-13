@@ -59,8 +59,9 @@ export function timeOfDayGreeting(
 }
 
 export function deterministicSwatchForSeed(seed: string): string {
+  const safeSeed = typeof seed === "string" ? seed : "";
   let hash = 0;
-  for (const ch of seed) {
+  for (const ch of safeSeed) {
     hash = (hash * 31 + (ch.codePointAt(0) ?? 0)) >>> 0;
   }
   return TOWN_NATURE_SWATCHES[hash % TOWN_NATURE_SWATCHES.length]!;
@@ -71,7 +72,7 @@ export function roomNatureTint(
   room: Pick<TeamHubRoomListItem, "id" | "direct_peer">,
   agent?: TeamHubTenantAgent,
 ): string {
-  if (agent?.avatar_key) {
+  if (agent?.avatar_key && agent.actor?.id) {
     return agentAvatarAppearance(agent.avatar_key, agent.actor.id).color;
   }
   return deterministicSwatchForSeed(room.direct_peer?.id ?? room.id);
@@ -80,6 +81,7 @@ export function roomNatureTint(
 export function roomLastActivityMs(room: TeamHubRoomListItem): number {
   const raw =
     room.latest_message?.created_at ?? room.updated_at ?? room.created_at;
+  if (typeof raw !== "string" || raw.length === 0) return 0;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : 0;
 }
@@ -219,10 +221,10 @@ export function resolveSurpriseReason(
 }
 
 export function cleanRoomMessagePreview(
-  raw: string | undefined,
+  raw: string | null | undefined,
   maxChars = 300,
 ): string {
-  if (!raw) return "";
+  if (typeof raw !== "string" || raw.length === 0) return "";
   const cleaned = markdownPlainText(raw).replace(/\s+/gu, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
   const sliced = cleaned.slice(0, maxChars);
