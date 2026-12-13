@@ -38,7 +38,7 @@ describe("once Routine cadence", () => {
   it("asks for a time before saving", () => {
     expect(() =>
       cadenceFromDraft({ ...emptyRoutineDraft(), kind: "once", runAt: "" }),
-    ).toThrow("Choose when the Routine runs.");
+    ).toThrow("Choose when the Automation runs.");
   });
 });
 
@@ -64,7 +64,7 @@ describe("minute-interval Routine cadence", () => {
       enabled: true,
     } as Parameters<typeof draftFromRoutine>[0];
     expect(() => draftFromRoutine(routine)).toThrow(
-      "Minute-interval routines can only be edited by an Agent.",
+      "Minute-interval automations can only be edited by an Agent.",
     );
   });
 });
