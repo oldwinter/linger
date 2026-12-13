@@ -75,7 +75,8 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+	targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId)
+	if crossAgent {
 		result, err := a.reminders.UpsertWatchPRForTargetAgent(
 			c.Request.Context(),
 			authority,
@@ -148,7 +149,8 @@ func (a *App) stopAgentWatchPrRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+	targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId)
+	if crossAgent {
 		stopped, err := a.reminders.StopWatchPRForTargetAgent(
 			c.Request.Context(),
 			authority,
