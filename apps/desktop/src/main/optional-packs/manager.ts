@@ -4,7 +4,10 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { renameRetrying } from "@linger/local-installation/fs-retry";
+import {
+  removeRetrying,
+  renameRetrying,
+} from "@linger/local-installation/fs-retry";
 import type { Region } from "@linger/service-kit";
 
 import type {
@@ -50,6 +53,7 @@ import {
 } from "./verifier.js";
 
 const INSTALLED_MARKER_FILE = ".installed-pack.json";
+const MANIFEST_RETRY_COOLDOWN_MS = 30_000;
 
 interface InstalledPackMarker {
   readonly id: OptionalPackId;
@@ -104,8 +108,11 @@ export interface OptionalPackManagerOptions {
   readonly retryDelayMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   readonly loadManifest?: () => Promise<VerifiedComponentsManifest | null>;
-  readonly feedBase?: string;
-  readonly allowLoopback?: boolean;
+  readonly feedBase?: string | (() => string);
+  readonly mirrorUrl?: string | (() => string | undefined);
+  readonly allowLoopback?: boolean | (() => boolean);
+  readonly rename?: (from: string, to: string) => Promise<void>;
+  readonly remove?: (target: string) => Promise<void>;
   readonly onPackInstalled?: (
     packId: OptionalPackId,
     installDir: string,
@@ -135,8 +142,11 @@ export class OptionalPackManager {
   readonly #maxAttemptsPerUrl?: number;
   readonly #retryDelayMs?: number;
   readonly #loadManifest?: () => Promise<VerifiedComponentsManifest | null>;
-  readonly #feedBase?: string;
-  readonly #allowLoopback: boolean;
+  readonly #feedBase?: string | (() => string);
+  readonly #mirrorUrl?: string | (() => string | undefined);
+  readonly #allowLoopback: boolean | (() => boolean);
+  readonly #rename?: (from: string, to: string) => Promise<void>;
+  readonly #remove?: (target: string) => Promise<void>;
   readonly #onPackInstalled?: (
     packId: OptionalPackId,
     installDir: string,
@@ -144,6 +154,8 @@ export class OptionalPackManager {
   readonly #onStatusChange?: (status: OptionalPackStatus) => void;
 
   #catalog = new Map<OptionalPackId, ResolvedOptionalPackArtifact>();
+  #manifestLoadInflight: Promise<void> | undefined;
+  #lastManifestFailureAt = 0;
   readonly #statuses = new Map<OptionalPackId, OptionalPackStatus>();
   readonly #activeControllers = new Map<OptionalPackId, AbortController>();
   readonly #inflight = new Map<OptionalPackId, Promise<OptionalPackStatus>>();
@@ -178,7 +190,10 @@ export class OptionalPackManager {
     this.#retryDelayMs = options.retryDelayMs;
     this.#loadManifest = options.loadManifest;
     this.#feedBase = options.feedBase;
+    this.#mirrorUrl = options.mirrorUrl;
     this.#allowLoopback = options.allowLoopback ?? false;
+    this.#rename = options.rename;
+    this.#remove = options.remove;
     this.#onPackInstalled = options.onPackInstalled;
     this.#onStatusChange = options.onStatusChange;
   }
@@ -195,17 +210,65 @@ export class OptionalPackManager {
     return this.#packsRoot;
   }
 
+  invalidateManifest(): void {
+    this.#catalog.clear();
+    this.#lastManifestFailureAt = 0;
+    this.#manifestLoadInflight = undefined;
+  }
+
   setVerifiedManifest(manifest: VerifiedComponentsManifest): void {
+    const feedBase =
+      typeof this.#feedBase === "function" ? this.#feedBase() : this.#feedBase;
+    const mirrorUrl =
+      typeof this.#mirrorUrl === "function"
+        ? this.#mirrorUrl()
+        : this.#mirrorUrl;
+    const allowLoopback =
+      typeof this.#allowLoopback === "function"
+        ? this.#allowLoopback()
+        : this.#allowLoopback;
     this.#catalog = resolveOptionalPacksFromManifest(manifest, this.#target, {
-      feedBase: this.#feedBase,
-      allowLoopback: this.#allowLoopback,
+      feedBase,
+      mirrorUrl,
+      allowLoopback,
     });
   }
 
-  async #ensureCatalogLoaded(): Promise<void> {
+  async #ensureCatalogLoaded(options?: {
+    readonly force?: boolean;
+    readonly swallowErrors?: boolean;
+  }): Promise<void> {
     if (this.#catalog.size > 0 || !this.#loadManifest) return;
-    const manifest = await this.#loadManifest();
-    if (manifest) this.setVerifiedManifest(manifest);
+    if (
+      !options?.force &&
+      this.#lastManifestFailureAt > 0 &&
+      Date.now() - this.#lastManifestFailureAt < MANIFEST_RETRY_COOLDOWN_MS
+    ) {
+      return;
+    }
+    if (!this.#manifestLoadInflight) {
+      const loader = this.#loadManifest;
+      this.#manifestLoadInflight = (async () => {
+        const manifest = await loader();
+        if (manifest) {
+          this.setVerifiedManifest(manifest);
+        }
+        this.#lastManifestFailureAt = 0;
+      })()
+        .catch((error: unknown) => {
+          this.#lastManifestFailureAt = Date.now();
+          throw error;
+        })
+        .finally(() => {
+          this.#manifestLoadInflight = undefined;
+        });
+    }
+    try {
+      await this.#manifestLoadInflight;
+    } catch (error) {
+      if (options?.swallowErrors) return;
+      throw error;
+    }
   }
 
   packInstallDir(packId: OptionalPackId): string {
@@ -243,7 +306,9 @@ export class OptionalPackManager {
   }
 
   async getStatus(packId: OptionalPackId): Promise<OptionalPackStatus> {
-    await this.#ensureCatalogLoaded();
+    if (this.#profile !== "offline-full") {
+      await this.#ensureCatalogLoaded({ swallowErrors: true });
+    }
     const def = OPTIONAL_PACK_DEFINITIONS[packId];
     const supported = isPackSupportedOnTarget(packId, this.#target);
     const requiresCodesign =
@@ -352,7 +417,7 @@ export class OptionalPackManager {
     packId: OptionalPackId,
   ): Promise<OptionalPackDownloadPlan | null> {
     if (!isPackSupportedOnTarget(packId, this.#target)) return null;
-    await this.#ensureCatalogLoaded();
+    await this.#ensureCatalogLoaded({ force: true });
     const artifact = this.#catalog.get(packId);
     if (!artifact) return null;
     return buildDownloadPlan(artifact, { region: this.#region() });
@@ -531,7 +596,9 @@ export class OptionalPackManager {
         options.onProgress,
       );
 
-      await extractPackArchive(downloaded.filePath, plan.format, stagingDir);
+      await extractPackArchive(downloaded.filePath, plan.format, stagingDir, {
+        signal: controller.signal,
+      });
 
       let codesignVerified: boolean | undefined;
       if (plan.requiresCodesignVerification) {
@@ -575,12 +642,41 @@ export class OptionalPackManager {
       );
 
       const finalDir = this.packInstallDir(packId);
+      const backupDir = path.join(
+        this.#packsRoot,
+        `${packId}.old-${randomUUID()}`,
+      );
       await mkdir(this.#packsRoot, { recursive: true, mode: 0o700 });
-      await rm(finalDir, { recursive: true, force: true });
-      await renameRetrying(stagingDir, finalDir, {
-        platform: this.#platform,
-        signal: controller.signal,
-      });
+      let movedExisting = false;
+      if (existsSync(finalDir)) {
+        await renameRetrying(finalDir, backupDir, {
+          platform: this.#platform,
+          signal: controller.signal,
+          ...(this.#rename ? { rename: this.#rename } : {}),
+        });
+        movedExisting = true;
+      }
+      try {
+        await renameRetrying(stagingDir, finalDir, {
+          platform: this.#platform,
+          signal: controller.signal,
+          ...(this.#rename ? { rename: this.#rename } : {}),
+        });
+      } catch (swapError) {
+        if (movedExisting) {
+          await renameRetrying(backupDir, finalDir, {
+            platform: this.#platform,
+            ...(this.#rename ? { rename: this.#rename } : {}),
+          }).catch(() => undefined);
+        }
+        throw swapError;
+      }
+      if (movedExisting) {
+        const cleanupOld = this.#remove
+          ? this.#remove(backupDir)
+          : removeRetrying(backupDir);
+        void cleanupOld.catch(() => undefined);
+      }
       await rm(archiveFile, { force: true }).catch(() => undefined);
 
       const durationMs = Math.max(0, Date.now() - startedAt);
@@ -629,9 +725,7 @@ export class OptionalPackManager {
         options.onProgress,
       );
     } catch (error) {
-      await rm(stagingDir, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
+      await removeRetrying(stagingDir).catch(() => undefined);
       await rm(archiveFile, { force: true }).catch(() => undefined);
       const isCancelled =
         controller.signal.aborted ||

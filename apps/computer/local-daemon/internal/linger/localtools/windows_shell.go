@@ -2,6 +2,7 @@ package localtools
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -278,11 +279,105 @@ func ResolveWindowsPowerShell(bundledPath string, env map[string]string) (string
 	return probe.PowerShellPath, probe.PowerShellSource
 }
 
-// OptionalPacksDirectory returns the optional capability packs directory when
-// configured via LINGER_OPTIONAL_PACKS_DIR or present under `<root>/extensions`.
+func isExistingDirectory(candidate string) bool {
+	if strings.TrimSpace(candidate) == "" {
+		return false
+	}
+	info, err := os.Stat(candidate)
+	return err == nil && info.IsDir()
+}
+
+func appendUniqueExistingDir(dirs []string, candidate string) []string {
+	cleaned := strings.TrimSpace(candidate)
+	if cleaned == "" {
+		return dirs
+	}
+	cleaned = filepath.Clean(cleaned)
+	if !isExistingDirectory(cleaned) {
+		return dirs
+	}
+	for _, existing := range dirs {
+		if existing == cleaned {
+			return dirs
+		}
+	}
+	return append(dirs, cleaned)
+}
+
+// OptionalPacksDirectory returns the highest-priority existing optional
+// capability packs directory:
+//  1. LINGER_OPTIONAL_PACKS_DIR
+//  2. <root>/extensions
+//  3. <filepath.Dir(root)>/extensions (matches Windows/Linux <installDir>/extensions)
+//  4. <filepath.Dir(filepath.Dir(root))>/extensions (matches macOS .app/extensions)
+//  5. LINGER_INSTALL_EXTENSIONS_DIR (passed by Desktop when daemon runs staged outside installDir)
+//  6. <LINGER_HOME>/optional-packs
+//  7. ~/.lingerx/optional-packs
+//
+// Returns "" when none of the candidate directories exist on disk.
 func OptionalPacksDirectory(root string) string {
-	if override := strings.TrimSpace(os.Getenv("LINGER_OPTIONAL_PACKS_DIR")); override != "" {
-		return override
+	if override := strings.TrimSpace(os.Getenv("LINGER_OPTIONAL_PACKS_DIR")); override != "" && isExistingDirectory(override) {
+		return filepath.Clean(override)
+	}
+	if trimmedRoot := strings.TrimSpace(root); trimmedRoot != "" {
+		cleanRoot := filepath.Clean(trimmedRoot)
+		if candidate := filepath.Join(cleanRoot, "extensions"); isExistingDirectory(candidate) {
+			return candidate
+		}
+		if parent := filepath.Dir(cleanRoot); parent != cleanRoot {
+			if candidate := filepath.Join(parent, "extensions"); isExistingDirectory(candidate) {
+				return candidate
+			}
+			if grandParent := filepath.Dir(parent); grandParent != parent {
+				if candidate := filepath.Join(grandParent, "extensions"); isExistingDirectory(candidate) {
+					return candidate
+				}
+			}
+		}
+	}
+	if installExt := strings.TrimSpace(os.Getenv("LINGER_INSTALL_EXTENSIONS_DIR")); installExt != "" && isExistingDirectory(installExt) {
+		return filepath.Clean(installExt)
+	}
+	if lingerHome := strings.TrimSpace(os.Getenv("LINGER_HOME")); lingerHome != "" {
+		if candidate := filepath.Join(filepath.Clean(lingerHome), "optional-packs"); isExistingDirectory(candidate) {
+			return candidate
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		if candidate := filepath.Join(home, ".lingerx", "optional-packs"); isExistingDirectory(candidate) {
+			return candidate
+		}
 	}
 	return ""
+}
+
+// optionalPackDirectories returns all existing optional-pack roots across the
+// same priority order as OptionalPacksDirectory so overlays split between
+// in-app installs (~/.lingerx/optional-packs) and Web Installer extensions
+// (<installDir>/extensions) are all discovered.
+func optionalPackDirectories(roots ...string) []string {
+	var dirs []string
+	dirs = appendUniqueExistingDir(dirs, os.Getenv("LINGER_OPTIONAL_PACKS_DIR"))
+	for _, root := range roots {
+		trimmedRoot := strings.TrimSpace(root)
+		if trimmedRoot == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(trimmedRoot)
+		dirs = appendUniqueExistingDir(dirs, filepath.Join(cleanRoot, "extensions"))
+		if parent := filepath.Dir(cleanRoot); parent != cleanRoot {
+			dirs = appendUniqueExistingDir(dirs, filepath.Join(parent, "extensions"))
+			if grandParent := filepath.Dir(parent); grandParent != parent {
+				dirs = appendUniqueExistingDir(dirs, filepath.Join(grandParent, "extensions"))
+			}
+		}
+	}
+	dirs = appendUniqueExistingDir(dirs, os.Getenv("LINGER_INSTALL_EXTENSIONS_DIR"))
+	if lingerHome := strings.TrimSpace(os.Getenv("LINGER_HOME")); lingerHome != "" {
+		dirs = appendUniqueExistingDir(dirs, filepath.Join(filepath.Clean(lingerHome), "optional-packs"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		dirs = appendUniqueExistingDir(dirs, filepath.Join(home, ".lingerx", "optional-packs"))
+	}
+	return dirs
 }

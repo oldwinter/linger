@@ -199,11 +199,18 @@ func Installed(executable string) (*Installation, error) {
 	if manifest.Playwright != "" {
 		installed.PlaywrightEntry = filepath.Join(tools, filepath.FromSlash(manifest.Playwright))
 	}
-	packsDir := OptionalPacksDirectory(root)
-	if packsDir != "" && installed.PlaywrightEntry == "" {
-		packPlaywright := filepath.Join(packsDir, "computer-use", "node_modules", "@playwright", "mcp", "cli.js")
-		if isRegularFile(packPlaywright) {
-			installed.PlaywrightEntry = packPlaywright
+	packRoots := []string{root}
+	if toolsRoot := filepath.Dir(filepath.Dir(tools)); toolsRoot != root {
+		packRoots = append(packRoots, toolsRoot)
+	}
+	packDirs := optionalPackDirectories(packRoots...)
+	if installed.PlaywrightEntry == "" {
+		for _, packsDir := range packDirs {
+			packPlaywright := filepath.Join(packsDir, "computer-use", "node_modules", "@playwright", "mcp", "cli.js")
+			if isRegularFile(packPlaywright) {
+				installed.PlaywrightEntry = packPlaywright
+				break
+			}
 		}
 	}
 	if strings.HasSuffix(strings.ToLower(executable), ".exe") {
@@ -230,10 +237,13 @@ func Installed(executable string) (*Installation, error) {
 				break
 			}
 		}
-		if installed.PowerShellPath == "" && packsDir != "" {
-			packPwsh := filepath.Join(packsDir, WindowsShellOptionalPackID, "pwsh", "pwsh.exe")
-			if isRegularFile(packPwsh) {
-				installed.PowerShellPath = packPwsh
+		if installed.PowerShellPath == "" {
+			for _, packsDir := range packDirs {
+				packPwsh := filepath.Join(packsDir, WindowsShellOptionalPackID, "pwsh", "pwsh.exe")
+				if isRegularFile(packPwsh) {
+					installed.PowerShellPath = packPwsh
+					break
+				}
 			}
 		}
 		for _, gitBash := range gitBashCandidates {
@@ -242,10 +252,13 @@ func Installed(executable string) (*Installation, error) {
 				break
 			}
 		}
-		if installed.GitBashPath == "" && packsDir != "" {
-			packGitBash := filepath.Join(packsDir, WindowsShellOptionalPackID, "git-bash", "bin", "bash.exe")
-			if isRegularFile(packGitBash) {
-				installed.GitBashPath = packGitBash
+		if installed.GitBashPath == "" {
+			for _, packsDir := range packDirs {
+				packGitBash := filepath.Join(packsDir, WindowsShellOptionalPackID, "git-bash", "bin", "bash.exe")
+				if isRegularFile(packGitBash) {
+					installed.GitBashPath = packGitBash
+					break
+				}
 			}
 		}
 	}
@@ -255,10 +268,13 @@ func Installed(executable string) (*Installation, error) {
 			return nil, errors.New("signed Cua application is missing")
 		}
 		installed.CuaPath = filepath.Join(tools, manifest.Cua)
-	} else if packsDir != "" {
-		packCua := filepath.Join(packsDir, "computer-use", filepath.FromSlash(cuaEntry(executable)))
-		if isRegularFile(packCua) {
-			installed.CuaPath = packCua
+	} else {
+		for _, packsDir := range packDirs {
+			packCua := filepath.Join(packsDir, "computer-use", filepath.FromSlash(cuaEntry(executable)))
+			if isRegularFile(packCua) {
+				installed.CuaPath = packCua
+				break
+			}
 		}
 	}
 	return installed, nil

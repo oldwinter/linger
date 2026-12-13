@@ -326,6 +326,8 @@ export interface StagedRuntimeEnvRefs {
   computerToolsDir: string;
   toolsNodePath?: string;
   windowsRuntimeDir?: string;
+  optionalPacksDir?: string;
+  bundledExtensionsDir?: string;
 }
 
 export function buildStagedRuntimeEnv(
@@ -340,6 +342,12 @@ export function buildStagedRuntimeEnv(
   }
   if (refs.windowsRuntimeDir && existsSync(refs.windowsRuntimeDir)) {
     env.LINGER_WINDOWS_RUNTIME_DIR = refs.windowsRuntimeDir;
+  }
+  if (refs.optionalPacksDir) {
+    env.LINGER_OPTIONAL_PACKS_DIR = refs.optionalPacksDir;
+  }
+  if (refs.bundledExtensionsDir && existsSync(refs.bundledExtensionsDir)) {
+    env.LINGER_INSTALL_EXTENSIONS_DIR = refs.bundledExtensionsDir;
   }
   return env;
 }
@@ -535,6 +543,8 @@ export function reloadDaemonBinaryForRelease(options: {
   readonly isPackaged: boolean;
   readonly resourcesPath: string;
   readonly execPath: string;
+  readonly optionalPacksDir?: string;
+  readonly bundledExtensionsDir?: string;
   readonly isValidSemver: (value: string) => boolean;
 }): void {
   const isShell = options.release.modules.backend.source === "shell";
@@ -565,6 +575,12 @@ export function reloadDaemonBinaryForRelease(options: {
     ...(options.stagedRuntime.windowsRuntimeDir
       ? { windowsRuntimeDir: options.stagedRuntime.windowsRuntimeDir }
       : {}),
+    ...(options.optionalPacksDir
+      ? { optionalPacksDir: options.optionalPacksDir }
+      : {}),
+    ...(options.bundledExtensionsDir
+      ? { bundledExtensionsDir: options.bundledExtensionsDir }
+      : {}),
     storeHome: options.storeHome,
     userData: options.userData,
     appVersion: options.release.appVersion,
@@ -585,6 +601,8 @@ export function reloadDaemonBinaryWithRuntime(options: {
   readonly toolsDir?: string;
   readonly stagedNodePath?: string;
   readonly windowsRuntimeDir?: string;
+  readonly optionalPacksDir?: string;
+  readonly bundledExtensionsDir?: string;
   readonly storeHome: string;
   readonly userData: string;
   readonly appVersion: string;
@@ -639,6 +657,13 @@ export function reloadDaemonBinaryWithRuntime(options: {
       ...(existsSync(toolsDir) ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir } : {}),
       ...(windowsRuntimeDir && existsSync(windowsRuntimeDir)
         ? { LINGER_WINDOWS_RUNTIME_DIR: windowsRuntimeDir }
+        : {}),
+      ...(options.optionalPacksDir
+        ? { LINGER_OPTIONAL_PACKS_DIR: options.optionalPacksDir }
+        : {}),
+      ...(options.bundledExtensionsDir &&
+      existsSync(options.bundledExtensionsDir)
+        ? { LINGER_INSTALL_EXTENSIONS_DIR: options.bundledExtensionsDir }
         : {}),
     },
     whenIdle: false,

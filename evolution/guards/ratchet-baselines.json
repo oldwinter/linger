@@ -58,9 +58,5 @@
     ]
   },
   "slim_optional_packs": ["computer-use", "voice", "windows-shell"],
-  "slim_pack_wiring_legacy_gaps": [
-    "daemon.optional_packs_dir_unwired",
-    "desktop.bundled_pack_detection_missing:voice",
-    "desktop.optional_packs_manifest_loader_missing"
-  ]
+  "slim_pack_wiring_legacy_gaps": []
 }

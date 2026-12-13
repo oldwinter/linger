@@ -84,9 +84,16 @@ function candidateOptionalVoicePackDirs(
     if (!dirs.includes(resolved)) dirs.push(resolved);
   };
   const explicitPacksDir = env.LINGER_OPTIONAL_PACKS_DIR?.trim();
+  const installExtensionsDir = env.LINGER_INSTALL_EXTENSIONS_DIR?.trim();
   if (explicitPacksDir) {
     pushUnique(path.join(explicitPacksDir, "voice"));
+    if (installExtensionsDir) {
+      pushUnique(path.join(installExtensionsDir, "voice"));
+    }
     return dirs;
+  }
+  if (installExtensionsDir) {
+    pushUnique(path.join(installExtensionsDir, "voice"));
   }
   const lingerHome = env.LINGER_HOME?.trim();
   if (lingerHome) {

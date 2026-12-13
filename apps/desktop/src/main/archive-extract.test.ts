@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -203,6 +204,74 @@ describe("archive-extract", () => {
         tarBin: "tar",
       }),
     ).rejects.toThrow("escapes staging directory");
+  });
+
+  it("blocks crafted .tar.zst hardlink-to-symlink and APFS case-variant symlink chain escapes before extraction (#1094)", async () => {
+    if (process.platform === "win32") return;
+    const makeUstarHeader = (
+      name: string,
+      typeFlag: string,
+      size: number,
+      linkName = "",
+    ): Buffer => {
+      const header = Buffer.alloc(512, 0);
+      Buffer.from(name, "utf8").copy(header, 0);
+      header.write("0000755\0", 100, "ascii");
+      header.write("0000000\0", 108, "ascii");
+      header.write("0000000\0", 116, "ascii");
+      header.write(`${size.toString(8).padStart(11, "0")}\0`, 124, "ascii");
+      header.write("00000000000\0", 136, "ascii");
+      header.fill(0x20, 148, 156);
+      header.write(typeFlag, 156, 1, "ascii");
+      if (linkName) Buffer.from(linkName, "utf8").copy(header, 157);
+      header.write("ustar\0", 257, "ascii");
+      header.write("00", 263, "ascii");
+      let sum = 0;
+      for (let i = 0; i < 512; i += 1) sum += header[i] ?? 0;
+      header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+      return header;
+    };
+
+    const root = tempDirectory();
+    const outer = path.join(root, "outer");
+    const staging = path.join(outer, "staging");
+    await mkdir(staging, { recursive: true });
+
+    // 1. Hardlink-to-symlink escape: sub/a/up -> ../.., escape_alias link to sub/a/up
+    const hardlinkTar = Buffer.concat([
+      makeUstarHeader("sub/", "5", 0),
+      makeUstarHeader("sub/a/", "5", 0),
+      makeUstarHeader("sub/a/up", "2", 0, "../.."),
+      makeUstarHeader("escape_alias", "1", 0, "sub/a/up"),
+      Buffer.alloc(1024, 0),
+    ]);
+    const hardlinkZst = path.join(root, "hardlink-escape.app.tar.zst");
+    await writeFile(hardlinkZst, zstdCompressSync(hardlinkTar));
+    await expect(
+      extractMacUpdateArchive(hardlinkZst, staging, {
+        validateListing: validateTarListing,
+        tarBin: "tar",
+      }),
+    ).rejects.toThrow(/hardlink cannot target a symlink/i);
+    expect(existsSync(path.join(staging, "escape_alias"))).toBe(false);
+
+    // 2. APFS case-insensitive symlink chain escape: dir1/dir2/up -> ../.., hop -> DIR1/dir2/up/..
+    const apfsTar = Buffer.concat([
+      makeUstarHeader("dir1/", "5", 0),
+      makeUstarHeader("dir1/dir2/", "5", 0),
+      makeUstarHeader("dir1/dir2/up", "2", 0, "../.."),
+      makeUstarHeader("hop", "2", 0, "DIR1/dir2/up/.."),
+      Buffer.alloc(1024, 0),
+    ]);
+    const apfsZst = path.join(root, "apfs-case-escape.app.tar.zst");
+    await writeFile(apfsZst, zstdCompressSync(apfsTar));
+    await expect(
+      extractMacUpdateArchive(apfsZst, staging, {
+        validateListing: validateTarListing,
+        tarBin: "tar",
+      }),
+    ).rejects.toThrow(/escapes staging directory/i);
+    expect(existsSync(path.join(staging, "hop"))).toBe(false);
   });
 
   it("detects flattened native postgres directories and falls back to legacy archives", async () => {

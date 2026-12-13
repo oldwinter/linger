@@ -3,29 +3,33 @@
 package installer
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 const (
-	winUninstallSubkey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\LingerX`
-	hkeyCurrentUser    = uintptr(0x80000001)
-	keyWrite           = uintptr(0x20006)
-	regSZ              = uintptr(1)
-	regDWORD           = uintptr(4)
+	hkeyCurrentUser = uintptr(0x80000001)
+	keyWrite        = uintptr(0x20006)
+	regSZ           = uintptr(1)
+	regDWORD        = uintptr(4)
 )
 
 var (
-	advapi32         = syscall.NewLazyDLL("advapi32.dll")
-	procRegCreateKey = advapi32.NewProc("RegCreateKeyExW")
-	procRegSetValue  = advapi32.NewProc("RegSetValueExW")
-	procRegDeleteKey = advapi32.NewProc("RegDeleteKeyW")
-	procRegCloseKey  = advapi32.NewProc("RegCloseKey")
+	advapi32           = syscall.NewLazyDLL("advapi32.dll")
+	procRegCreateKey   = advapi32.NewProc("RegCreateKeyExW")
+	procRegOpenKeyEx   = advapi32.NewProc("RegOpenKeyExW")
+	procRegSetValue    = advapi32.NewProc("RegSetValueExW")
+	procRegDeleteKey   = advapi32.NewProc("RegDeleteKeyW")
+	procRegDeleteTree  = advapi32.NewProc("RegDeleteTreeW")
+	procRegDeleteValue = advapi32.NewProc("RegDeleteValueW")
+	procRegCloseKey    = advapi32.NewProc("RegCloseKey")
 )
 
 // DefaultInstallDir returns %LOCALAPPDATA%\Programs\LingerX (per-user, no UAC).
@@ -40,20 +44,35 @@ func DefaultInstallDir() string {
 	return filepath.Join(home, "AppData", "Local", "Programs", "LingerX")
 }
 
-// ApplyPlatformIntegration registers per-user HKCU Uninstall metadata and
-// creates a Start Menu shortcut without requiring administrator privileges.
+// ApplyPlatformIntegration registers per-user HKCU Uninstall metadata, URL
+// protocol handlers (`lingerx://` / `linger://`), CLI wrappers (`bin\linger.cmd`
+// and `bin\lingerx.cmd`), and a Start Menu shortcut without administrator rights.
 func ApplyPlatformIntegration(installDir, version string) ([]string, error) {
 	var notes []string
 	exePath := filepath.Join(installDir, "LingerX.exe")
 	uninstallHelper := filepath.Join(installDir, "uninstall-lingerx.cmd")
-	if err := writeWindowsUninstallScript(uninstallHelper, installDir); err == nil {
+	if err := writeWindowsUninstallScript(uninstallHelper); err != nil {
+		notes = append(notes, "Per-user uninstaller script skipped: "+err.Error())
+	} else {
 		notes = append(notes, fmt.Sprintf("Wrote per-user uninstaller script %s", uninstallHelper))
+	}
+
+	if wrappers, err := writeWindowsCLIWrappers(installDir); err != nil {
+		notes = append(notes, "CLI wrappers skipped: "+err.Error())
+	} else if len(wrappers) > 0 {
+		notes = append(notes, fmt.Sprintf("Installed CLI wrappers (%s)", strings.Join(wrappers, ", ")))
 	}
 
 	if err := registerHKCUUninstall(installDir, exePath, uninstallHelper, version); err != nil {
 		notes = append(notes, "HKCU uninstall registration skipped: "+err.Error())
 	} else {
 		notes = append(notes, `Registered per-user Uninstall entry under HKCU\`+winUninstallSubkey)
+	}
+
+	if err := registerHKCUURLProtocols(exePath); err != nil {
+		notes = append(notes, "HKCU URL protocol registration skipped: "+err.Error())
+	} else {
+		notes = append(notes, `Registered lingerx:// and linger:// URL protocol handlers under HKCU\`+winProtocolClassRoot)
 	}
 
 	if shortcutPath, err := createWindowsStartMenuShortcut(exePath, installDir); err != nil {
@@ -64,19 +83,14 @@ func ApplyPlatformIntegration(installDir, version string) ([]string, error) {
 	return notes, nil
 }
 
-func writeWindowsUninstallScript(scriptPath, installDir string) error {
-	content := "@echo off\r\n" +
-		"setlocal\r\n" +
-		`reg delete "HKCU\` + winUninstallSubkey + `" /f >nul 2>&1` + "\r\n" +
-		`del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\LingerX.lnk" >nul 2>&1` + "\r\n" +
-		`start "" /b cmd /c "timeout /t 1 /nobreak >nul & rmdir /s /q "` + installDir + `""` + "\r\n"
-	return os.WriteFile(scriptPath, []byte(content), 0o600)
+func writeWindowsUninstallScript(scriptPath string) error {
+	return os.WriteFile(scriptPath, []byte(buildWindowsUninstallScript()), 0o600)
 }
 
-func registerHKCUUninstall(installDir, exePath, uninstallCmd, version string) error {
-	subkeyPtr, err := syscall.UTF16PtrFromString(winUninstallSubkey)
+func regCreateKey(subkey string) (uintptr, error) {
+	subkeyPtr, err := syscall.UTF16PtrFromString(subkey)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var handle uintptr
 	var disposition uint32
@@ -92,7 +106,15 @@ func registerHKCUUninstall(installDir, exePath, uninstallCmd, version string) er
 		uintptr(unsafe.Pointer(&disposition)),
 	)
 	if r1 != 0 {
-		return fmt.Errorf("RegCreateKeyExW failed (%d): %v", r1, callErr)
+		return 0, fmt.Errorf("RegCreateKeyExW(%s) failed (%d): %v", subkey, r1, callErr)
+	}
+	return handle, nil
+}
+
+func registerHKCUUninstall(installDir, exePath, uninstallCmd, version string) error {
+	handle, err := regCreateKey(winUninstallSubkey)
+	if err != nil {
+		return err
 	}
 	defer func() { _, _, _ = procRegCloseKey.Call(handle) }()
 
@@ -113,6 +135,79 @@ func registerHKCUUninstall(installDir, exePath, uninstallCmd, version string) er
 		return err
 	}
 	return regSetDWORD(handle, "NoRepair", 1)
+}
+
+func registerHKCUURLProtocols(exePath string) error {
+	for _, spec := range windowsURLProtocolSpecs(exePath) {
+		rootHandle, err := regCreateKey(spec.ClassSubkey)
+		if err != nil {
+			return err
+		}
+		setErr := regSetSZ(rootHandle, "", spec.Description)
+		if setErr == nil {
+			setErr = regSetSZ(rootHandle, "URL Protocol", "")
+		}
+		_, _, _ = procRegCloseKey.Call(rootHandle)
+		if setErr != nil {
+			return setErr
+		}
+
+		iconHandle, err := regCreateKey(spec.DefaultIconSubkey)
+		if err != nil {
+			return err
+		}
+		setErr = regSetSZ(iconHandle, "", spec.DefaultIconValue)
+		_, _, _ = procRegCloseKey.Call(iconHandle)
+		if setErr != nil {
+			return setErr
+		}
+
+		cmdHandle, err := regCreateKey(spec.CommandSubkey)
+		if err != nil {
+			return err
+		}
+		setErr = regSetSZ(cmdHandle, "", spec.CommandValue)
+		_, _, _ = procRegCloseKey.Call(cmdHandle)
+		if setErr != nil {
+			return setErr
+		}
+	}
+	return nil
+}
+
+func regDeleteTree(subkey string) {
+	subkeyPtr, err := syscall.UTF16PtrFromString(subkey)
+	if err != nil {
+		return
+	}
+	if procRegDeleteTree.Find() == nil {
+		if r1, _, _ := procRegDeleteTree.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(subkeyPtr))); r1 == 0 {
+			return
+		}
+	}
+	_, _, _ = procRegDeleteKey.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(subkeyPtr)))
+}
+
+func regDeleteValue(subkey, valueName string) {
+	subkeyPtr, err := syscall.UTF16PtrFromString(subkey)
+	if err != nil {
+		return
+	}
+	var handle uintptr
+	r1, _, _ := procRegOpenKeyEx.Call(
+		hkeyCurrentUser,
+		uintptr(unsafe.Pointer(subkeyPtr)),
+		0,
+		keyWrite,
+		uintptr(unsafe.Pointer(&handle)),
+	)
+	if r1 != 0 {
+		return
+	}
+	defer func() { _, _, _ = procRegCloseKey.Call(handle) }()
+	if valPtr, err := syscall.UTF16PtrFromString(valueName); err == nil {
+		_, _, _ = procRegDeleteValue.Call(handle, uintptr(unsafe.Pointer(valPtr)))
+	}
 }
 
 func regSetSZ(handle uintptr, name, value string) error {
@@ -168,18 +263,45 @@ func createWindowsStartMenuShortcut(exePath, installDir string) (string, error) 
 		return "", err
 	}
 	lnkPath := filepath.Join(programsDir, "LingerX.lnk")
-	psScript := `$w = New-Object -ComObject WScript.Shell; ` +
-		`$s = $w.CreateShortcut($args[0]); ` +
-		`$s.TargetPath = $args[1]; ` +
-		`$s.WorkingDirectory = $args[2]; ` +
-		`$s.IconLocation = $args[1]; ` +
-		`$s.Save()`
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript, lnkPath, exePath, installDir)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	args, extraEnv := windowsStartMenuShortcutSpec(lnkPath, exePath, installDir)
+	cmd := exec.Command("powershell.exe", args...)
+	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: winCreateNoWindow,
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("create shortcut: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return lnkPath, nil
+}
+
+func stopWindowsLingerProcesses(installDir string) {
+	exePath := filepath.Join(installDir, "LingerX.exe")
+	if _, err := os.Stat(exePath); err != nil {
+		return
+	}
+	quitCtx, quitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	quitCmd := exec.CommandContext(quitCtx, exePath, "--quit", "--keep-services")
+	quitCmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: winCreateNoWindow,
+	}
+	_ = quitCmd.Run()
+	quitCancel()
+
+	installerScript := filepath.Join(installDir, "resources", "app", "dist", "installer", "installer.js")
+	if _, err := os.Stat(installerScript); err == nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		stopCmd := exec.CommandContext(stopCtx, exePath, installerScript, "--instance", "desktop", "--stop")
+		stopCmd.Env = append(os.Environ(), "ELECTRON_RUN_AS_NODE=1")
+		stopCmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: winCreateNoWindow,
+		}
+		_ = stopCmd.Run()
+		stopCancel()
+	}
 }
 
 // LaunchInstalled starts LingerX.exe without spawning a visible console window.
@@ -191,24 +313,41 @@ func LaunchInstalled(installDir string) error {
 	return cmd.Start()
 }
 
-// Uninstall removes the per-user installation, Start Menu shortcut, and HKCU Uninstall key.
+// Uninstall gracefully stops running LingerX processes/services, removes the
+// Start Menu shortcut, cleans HKCU Uninstall / URL protocol / Run entries, and
+// removes the per-user installation directory with lock retries.
 func Uninstall(installDir string) ([]string, error) {
 	if strings.TrimSpace(installDir) == "" {
 		installDir = DefaultInstallDir()
 	}
 	var notes []string
+	stopWindowsLingerProcesses(installDir)
+	notes = append(notes, "Requested graceful shutdown of running LingerX processes and local services")
+
 	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
 		lnk := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "LingerX.lnk")
 		if err := os.Remove(lnk); err == nil {
 			notes = append(notes, "Removed Start Menu shortcut "+lnk)
 		}
 	}
-	if subkeyPtr, err := syscall.UTF16PtrFromString(winUninstallSubkey); err == nil {
-		_, _, _ = procRegDeleteKey.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(subkeyPtr)))
-		notes = append(notes, `Removed HKCU\`+winUninstallSubkey)
+	regDeleteTree(winUninstallSubkey)
+	notes = append(notes, `Removed HKCU\`+winUninstallSubkey)
+	for _, spec := range windowsURLProtocolSpecs("") {
+		regDeleteTree(spec.ClassSubkey)
 	}
-	if err := os.RemoveAll(installDir); err != nil {
-		return notes, fmt.Errorf("remove %s: %w", installDir, err)
+	notes = append(notes, `Removed lingerx:// and linger:// URL protocol handlers`)
+	regDeleteValue(winRunSubkey, winAppID)
+
+	var removeErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		removeErr = os.RemoveAll(installDir)
+		if removeErr == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if removeErr != nil {
+		return notes, fmt.Errorf("remove %s: %w", installDir, removeErr)
 	}
 	notes = append(notes, fmt.Sprintf("Removed %s (user data preserved)", installDir))
 	return notes, nil

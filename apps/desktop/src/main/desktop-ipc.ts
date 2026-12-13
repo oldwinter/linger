@@ -1056,6 +1056,7 @@ export class DesktopIpcModule implements Module {
       } else {
         void bundleUpdater?.check();
       }
+      this.#optionalPacks?.invalidateManifest();
       return versionInfo();
     });
     handle(IPC.updateSetPreferences, async (patch) => {
@@ -1090,6 +1091,9 @@ export class DesktopIpcModule implements Module {
         resetPending: sourceChanged,
       });
       bundleUpdater?.onPreferencesChanged?.({ recheck: sourceChanged });
+      if (sourceChanged) {
+        this.#optionalPacks?.invalidateManifest();
+      }
       return aboutInfo();
     });
     handle(IPC.updateReloadPage, () => {
