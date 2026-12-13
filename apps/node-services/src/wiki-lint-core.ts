@@ -110,14 +110,14 @@ interface FrontmatterSplit {
   readonly body: string;
 }
 
-interface WikiLintPageStateEntry {
+export interface WikiLintPageStateEntry {
   readonly sha256: string;
   readonly lintedAt: string;
   readonly warningCount: number;
   readonly checkedBy: string;
 }
 
-interface WikiLintStateFile {
+export interface WikiLintStateFile {
   readonly schemaVersion: 1;
   readonly updatedAt: string;
   readonly pages: Record<string, WikiLintPageStateEntry>;
@@ -148,6 +148,8 @@ export interface WikiDirectoryLintOptions {
   readonly maxPagesPerRun?: number;
   readonly now?: () => Date;
   readonly signal?: AbortSignal;
+  /** Optional map from local mirror paths (under knowledge/) to canonical TeamHub page keys. */
+  readonly canonicalKeyByRelativePath?: ReadonlyMap<string, string>;
 }
 
 export interface WikiLintRunResult {
@@ -168,6 +170,7 @@ export interface NightlyWikiLintTaskInput {
   readonly owner?: ModelOwner;
   readonly modelCall?: ModelCall;
   readonly localOnly?: boolean;
+  readonly awaitRefresh?: boolean;
 }
 
 const WIKI_LINT_INSTRUCTIONS = [
@@ -197,16 +200,32 @@ export function sanitizeSingleLineYamlText(
   return Array.from(cleaned).slice(0, maxLength).join("").trim();
 }
 
+function resolveCanonicalWikiKey(
+  base: string,
+  canonicalKeyMap?: ReadonlyMap<string, string>,
+): string {
+  if (!canonicalKeyMap || canonicalKeyMap.size === 0) return base;
+  const normalized = base.normalize("NFC");
+  return (
+    canonicalKeyMap.get(normalized) ??
+    canonicalKeyMap.get(normalized.toLowerCase()) ??
+    base
+  );
+}
+
 /** Validates and normalizes a Wiki lint source reference against URI/traversal injection. */
 export function sanitizeWikiLintSourceRef(
   value: unknown,
+  options?: { readonly canonicalKeyMap?: ReadonlyMap<string, string> },
 ): { readonly sourceRef: string; readonly sourceLine?: number } | null {
   if (typeof value !== "string") return null;
   // eslint-disable-next-line no-control-regex -- intentionally rejecting control characters
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value)) return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MAX_SOURCE_REF_CHARS) return null;
-  if (/[\s<>"'`\\?%]/u.test(trimmed)) return null;
+  // Reject non-ASCII whitespace (tabs/newlines/NBSP/etc.) and injection punctuation;
+  // single internal ASCII spaces inside Markdown path segments are validated below.
+  if (/(?:[^\S ]|[<>"'`\\?%])/u.test(trimmed)) return null;
 
   const samePageLineMatch = /^#L(\d+)(?:-(\d+))?$/u.exec(trimmed);
   if (samePageLineMatch) {
@@ -232,7 +251,7 @@ export function sanitizeWikiLintSourceRef(
 
   const lineMatch = /^(.*?)(?:(?::|#)L(\d+)(?:-(\d+))?)?$/u.exec(trimmed);
   if (!lineMatch) return null;
-  const base = lineMatch[1] ?? "";
+  const base = (lineMatch[1] ?? "").normalize("NFC");
   const rawStart = lineMatch[2];
   const rawEnd = lineMatch[3];
   if (!base) return null;
@@ -256,7 +275,7 @@ export function sanitizeWikiLintSourceRef(
     }
   }
 
-  if (base.includes(":")) return null;
+  if (base.includes(":") || base.includes("#")) return null;
   if (FORBIDDEN_URI_SCHEMES.has(base.toLowerCase())) return null;
 
   if (/^R\d+$/u.test(base)) {
@@ -275,7 +294,6 @@ export function sanitizeWikiLintSourceRef(
   ) {
     return null;
   }
-  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(base)) return null;
   const segments = base.split("/");
   if (
     segments.some(
@@ -283,18 +301,27 @@ export function sanitizeWikiLintSourceRef(
         segment.length === 0 ||
         segment === "." ||
         segment === ".." ||
-        segment.includes(".."),
+        segment.includes("..") ||
+        segment.startsWith(" ") ||
+        segment.endsWith(" ") ||
+        segment.startsWith(".") ||
+        segment.endsWith(".") ||
+        segment.includes("  ") ||
+        !/^[\p{L}\p{N}_][\p{L}\p{N}._ -]*$/u.test(segment),
     )
   ) {
     return null;
   }
-  // Require a Markdown extension or nested Wiki path so bare scheme names cannot pass.
-  if (!base.toLowerCase().endsWith(".md") && segments.length < 2) {
+  const isMarkdown = base.toLowerCase().endsWith(".md");
+  // Require a Markdown extension whenever spaces are present or for single-segment paths
+  // so bare scheme names or freeform phrases cannot pass.
+  if (!isMarkdown && (segments.length < 2 || base.includes(" "))) {
     return null;
   }
 
+  const canonicalBase = resolveCanonicalWikiKey(base, options?.canonicalKeyMap);
   return {
-    sourceRef: `${base}${lineSuffix}`,
+    sourceRef: `${canonicalBase}${lineSuffix}`,
     ...(sourceLine !== undefined ? { sourceLine } : {}),
   };
 }
@@ -320,7 +347,10 @@ export function formatWikiLintCheckedBy(
 /** Validates, sanitizes, severity-sorts, and hard-caps lint warnings to `<= 2`. */
 export function normalizeWikiLintWarnings(
   rawWarnings: unknown,
-  options: { readonly checkedBy?: string } = {},
+  options: {
+    readonly checkedBy?: string;
+    readonly canonicalKeyMap?: ReadonlyMap<string, string>;
+  } = {},
 ): WikiLintWarning[] {
   if (!Array.isArray(rawWarnings)) return [];
   const normalized: WikiLintWarning[] = [];
@@ -348,6 +378,9 @@ export function normalizeWikiLintWarnings(
 
     const parsedRef = sanitizeWikiLintSourceRef(
       rawItem.source_ref ?? rawItem.sourceRef,
+      options.canonicalKeyMap
+        ? { canonicalKeyMap: options.canonicalKeyMap }
+        : undefined,
     );
     if (!parsedRef) continue;
 
@@ -727,6 +760,11 @@ export function extractCompilerModelPreference(
   if (!split) return { localOnly };
   try {
     const fields = parseFrontmatterMapping(split.rawFrontmatter);
+    const explicitFamily =
+      isRecord(fields.generated) &&
+      typeof fields.generated.model_family === "string"
+        ? fields.generated.model_family.trim().toLowerCase()
+        : undefined;
     const candidates: unknown[] = [
       fields.compiler_model,
       fields.model,
@@ -755,7 +793,8 @@ export function extractCompilerModelPreference(
         runtimeType = lower;
       }
     }
-    const modelFamily = inferModelFamily(runtimeType, modelId);
+    const modelFamily =
+      explicitFamily || inferModelFamily(runtimeType, modelId);
     return {
       ...(runtimeType ? { runtimeType } : {}),
       ...(modelId ? { modelId } : {}),
@@ -849,7 +888,17 @@ async function listLintCandidatePages(
   return results.sort((left, right) => left.localeCompare(right, "en"));
 }
 
-async function readLintState(
+/** Reports whether a canonical Wiki page key is a lintable knowledge page. */
+export function isLintCandidateWikiPageKey(pageKey: string): boolean {
+  const normalized = pageKey.trim().replace(/^\/+/u, "");
+  if (!normalized.endsWith(".md")) return false;
+  if (normalized.startsWith("sessions/")) return false;
+  const base = path.posix.basename(normalized);
+  return !SKIPPED_BASENAMES.has(base);
+}
+
+/** Reads the incremental Wiki lint SHA-256 cache file. */
+export async function readWikiLintState(
   stateFilePath: string,
   onLog?: WikiLintLogger,
 ): Promise<WikiLintStateFile> {
@@ -988,7 +1037,8 @@ async function writeFileAtomically(
   }
 }
 
-async function writeStateFileAtomically(
+/** Persists the incremental Wiki lint SHA-256 cache file atomically. */
+export async function writeWikiLintState(
   filePath: string,
   state: WikiLintStateFile,
 ): Promise<void> {
@@ -996,8 +1046,76 @@ async function writeStateFileAtomically(
   await writeFileAtomically(filePath, `${JSON.stringify(state, null, 2)}\n`);
 }
 
+export interface WikiLintPageRunnerOptions {
+  readonly owner?: ModelOwner;
+  readonly placement?: ModelPlacement;
+  readonly anotherMe?: AnotherMeActor;
+  readonly modelCall?: ModelCall;
+  readonly runModelChain?: WikiLintChainRunner;
+  readonly localOnly?: boolean;
+  readonly signal?: AbortSignal;
+  readonly canonicalKeyMap?: ReadonlyMap<string, string>;
+}
+
+/** Audits one Wiki Markdown page under its canonical page key and returns updated Markdown. */
+export async function lintWikiMarkdownPage(
+  options: WikiLintPageRunnerOptions,
+  canonicalPageKey: string,
+  originalMarkdown: string,
+): Promise<{
+  readonly bodyHash: string;
+  readonly checkedBy: string;
+  readonly warnings: readonly WikiLintWarning[];
+  readonly updatedMarkdown: string;
+  readonly changed: boolean;
+}> {
+  const localOnly = options.localOnly ?? true;
+  const bodyHash = computeWikiLintBodyHash(originalMarkdown);
+  const preference = extractCompilerModelPreference(
+    originalMarkdown,
+    localOnly,
+  );
+  const response = await invokeLintModel(
+    options,
+    canonicalPageKey,
+    bodyHash,
+    originalMarkdown,
+    preference,
+  );
+  const checkedBy = formatWikiLintCheckedBy(
+    response.model,
+    response.heterogeneous,
+  );
+  const warnings = normalizeWikiLintWarnings(response.output.warnings, {
+    checkedBy,
+    ...(options.canonicalKeyMap
+      ? { canonicalKeyMap: options.canonicalKeyMap }
+      : {}),
+  });
+  const updatedMarkdown = applyWikiLintWarningsToMarkdown(
+    originalMarkdown,
+    warnings,
+    { checkedBy },
+  );
+  return {
+    bodyHash,
+    checkedBy,
+    warnings,
+    updatedMarkdown,
+    changed: updatedMarkdown !== originalMarkdown,
+  };
+}
+
 async function invokeLintModel(
-  options: WikiDirectoryLintOptions,
+  options: Pick<
+    WikiDirectoryLintOptions,
+    | "owner"
+    | "placement"
+    | "anotherMe"
+    | "modelCall"
+    | "runModelChain"
+    | "signal"
+  >,
   relativePath: string,
   bodyHash: string,
   markdown: string,
@@ -1085,12 +1203,14 @@ export async function runWikiDirectoryLint(
 
   const canonicalWikiRoot = await fs.realpath(options.wikiRoot);
 
-  const previousState = await readLintState(
+  const previousState = await readWikiLintState(
     options.stateFilePath,
     options.onLog,
   );
+  const canonicalFor = (relativePath: string) =>
+    resolveCanonicalWikiKey(relativePath, options.canonicalKeyByRelativePath);
   const nextPages: Record<string, WikiLintPageStateEntry> = {};
-  const existingSet = new Set(candidatePaths);
+  const existingSet = new Set(candidatePaths.map(canonicalFor));
   for (const [pageKey, entry] of Object.entries(previousState.pages)) {
     if (existingSet.has(pageKey)) {
       nextPages[pageKey] = entry;
@@ -1109,6 +1229,7 @@ export async function runWikiDirectoryLint(
   for (const relativePath of candidatePaths) {
     if (lintedPages >= maxPages) break;
     scannedPages += 1;
+    const pageKey = canonicalFor(relativePath);
     const absolutePath = path.join(options.wikiRoot, relativePath);
     const initialPathCheck = await verifyTargetPathWithinRoot(
       canonicalWikiRoot,
@@ -1116,7 +1237,7 @@ export async function runWikiDirectoryLint(
     );
     if (!initialPathCheck.ok) {
       options.onLog?.("wiki_lint_page_write_skipped", {
-        page: relativePath,
+        page: pageKey,
         reason: initialPathCheck.reason,
       });
       continue;
@@ -1126,35 +1247,25 @@ export async function runWikiDirectoryLint(
     const originalMarkdown = originalBytes.toString("utf8");
     const bodyHash = computeWikiLintBodyHash(originalMarkdown);
 
-    if (previousState.pages[relativePath]?.sha256 === bodyHash) {
+    const priorEntry =
+      previousState.pages[pageKey] ?? previousState.pages[relativePath];
+    if (priorEntry?.sha256 === bodyHash) {
+      nextPages[pageKey] = priorEntry;
       skippedUnchangedPages += 1;
       continue;
     }
 
-    const preference = extractCompilerModelPreference(
-      originalMarkdown,
-      localOnly,
-    );
-
     try {
-      const response = await invokeLintModel(
-        options,
-        relativePath,
-        bodyHash,
+      const linted = await lintWikiMarkdownPage(
+        {
+          ...options,
+          localOnly,
+          ...(options.canonicalKeyByRelativePath
+            ? { canonicalKeyMap: options.canonicalKeyByRelativePath }
+            : {}),
+        },
+        pageKey,
         originalMarkdown,
-        preference,
-      );
-      const checkedBy = formatWikiLintCheckedBy(
-        response.model,
-        response.heterogeneous,
-      );
-      const warnings = normalizeWikiLintWarnings(response.output.warnings, {
-        checkedBy,
-      });
-      const updatedMarkdown = applyWikiLintWarningsToMarkdown(
-        originalMarkdown,
-        warnings,
-        { checkedBy },
       );
       const preWriteCheck = await verifyTargetFileBeforeWrite(
         canonicalWikiRoot,
@@ -1163,22 +1274,22 @@ export async function runWikiDirectoryLint(
       );
       if (!preWriteCheck.ok) {
         options.onLog?.("wiki_lint_page_write_skipped", {
-          page: relativePath,
+          page: pageKey,
           reason: preWriteCheck.reason,
         });
         continue;
       }
-      if (updatedMarkdown !== originalMarkdown) {
-        await writeFileAtomically(absolutePath, updatedMarkdown);
+      if (linted.changed) {
+        await writeFileAtomically(absolutePath, linted.updatedMarkdown);
         updatedPages += 1;
       }
-      warningsWritten += warnings.length;
+      warningsWritten += linted.warnings.length;
       lintedPages += 1;
-      nextPages[relativePath] = {
-        sha256: bodyHash,
+      nextPages[pageKey] = {
+        sha256: linted.bodyHash,
         lintedAt: now().toISOString(),
-        warningCount: warnings.length,
-        checkedBy,
+        warningCount: linted.warnings.length,
+        checkedBy: linted.checkedBy,
       };
     } catch (error) {
       if (
@@ -1195,7 +1306,7 @@ export async function runWikiDirectoryLint(
       options.onLog?.(
         "wiki_lint_page_failed",
         {
-          page: relativePath,
+          page: pageKey,
           error: error instanceof Error ? error.message : String(error),
         },
         "ERROR",
@@ -1203,7 +1314,7 @@ export async function runWikiDirectoryLint(
     }
   }
 
-  await writeStateFileAtomically(options.stateFilePath, {
+  await writeWikiLintState(options.stateFilePath, {
     schemaVersion: 1,
     updatedAt: now().toISOString(),
     pages: nextPages,

@@ -17,6 +17,10 @@ import {
   type WikiLintWarning,
 } from "../../src/llm-wiki/wiki-lint.js";
 import {
+  renderWikiPage,
+  validateWikiPageTemplate,
+} from "../../src/llm-wiki/wiki-page-template.js";
+import {
   inspectWikiCandidate,
   normalizeRegisteredNodeMetadata,
 } from "../../src/llm-wiki/wiki-candidate-validation.js";
@@ -122,8 +126,36 @@ describe("sanitizeWikiLintSourceRef", () => {
     ["#L18-27", { sourceRef: "#L18-27", sourceLine: 18 }],
     ["#L5", { sourceRef: "#L5", sourceLine: 5 }],
     ["topics/local-ai", { sourceRef: "topics/local-ai" }],
+    [
+      "people/Alice Smith.md:L5",
+      { sourceRef: "people/Alice Smith.md:L5", sourceLine: 5 },
+    ],
+    [
+      "projects/\u9879\u76ee\u89c4\u5212.md:L12-18",
+      {
+        sourceRef: "projects/\u9879\u76ee\u89c4\u5212.md:L12-18",
+        sourceLine: 12,
+      },
+    ],
   ] as const)("accepts safe Wiki reference %s", (input, expected) => {
     expect(sanitizeWikiLintSourceRef(input)).toEqual(expected);
+  });
+
+  it("canonicalizes local mirror paths to TeamHub Wiki page keys when canonicalKeyMap is supplied", () => {
+    const canonicalKeyMap = new Map<string, string>([
+      ["people/Alice Smith.md", "contacts/alice-smith.md"],
+      ["projects/\u9879\u76ee\u89c4\u5212.md", "projects/roadmap.md"],
+    ]);
+    expect(
+      sanitizeWikiLintSourceRef("people/Alice Smith.md:L14", {
+        canonicalKeyMap,
+      }),
+    ).toEqual({ sourceRef: "contacts/alice-smith.md:L14", sourceLine: 14 });
+    expect(
+      sanitizeWikiLintSourceRef("projects/\u9879\u76ee\u89c4\u5212.md:L3-8", {
+        canonicalKeyMap,
+      }),
+    ).toEqual({ sourceRef: "projects/roadmap.md:L3-8", sourceLine: 3 });
   });
 
   it.each([
@@ -1161,5 +1193,60 @@ describe("wiki-candidate-validation lint_warnings guards", () => {
     const parsed = parseOkfFrontmatter(normalized);
     expect(parsed.fields?.publish).toBe(false);
     expect((parsed.fields?.lint_warnings as unknown[]).length).toBe(2);
+  });
+
+  it("records compiler model metadata in renderWikiPage and validates lint_warnings in validateWikiPageTemplate", () => {
+    const refs = new Map([["raw:S1", "teamhub://documents/doc_1/versions/v1"]]);
+    const rendered = renderWikiPage(
+      "topics/architecture.md",
+      {
+        title: "Architecture",
+        description: "Core architecture notes",
+        fields: {
+          topic_name: "Architecture",
+          aliases: [],
+        },
+        relations: {},
+        source_refs: ["raw:S1"],
+        sections: {
+          Overview: {
+            text: "Uses PostgreSQL. [[source:raw:S1]]",
+            reason: "first write",
+          },
+          "Current Understanding": {
+            text: "Keep one database. [[source:raw:S1]]",
+            reason: "first write",
+          },
+          Related: [{ text: "PostgreSQL [[source:raw:S1]]" }],
+        },
+      },
+      refs,
+      undefined,
+      new Date("2026-12-13T00:00:00.000Z"),
+      "claude-sonnet-4-6",
+    );
+
+    const preference = extractCompilerModelPreference(rendered, true);
+    expect(preference.modelId).toBe("claude-sonnet-4-6");
+    expect(preference.modelFamily).toBe("anthropic");
+
+    const withWarnings = applyWikiLintWarningsToMarkdown(
+      rendered,
+      [
+        {
+          id: "lint_arch_1",
+          claim: "Contradiction",
+          concern: "Conflicting date",
+          source_ref: "topics/architecture.md:L4",
+          source_line: 4,
+          severity: "high",
+          checked_by: "gpt-5.4 (heterogeneous)",
+        },
+      ],
+      { checkedBy: "gpt-5.4 (heterogeneous)" },
+    );
+    expect(() =>
+      validateWikiPageTemplate("topics/architecture.md", withWarnings, refs),
+    ).not.toThrow();
   });
 });

@@ -23,6 +23,7 @@ import { WikiCarriedSentence } from "@/features/wiki/wiki-carried-voice";
 import { WikiConnectionsPanel } from "@/features/wiki/wiki-connections-panel";
 import { WikiCurationPanel } from "@/features/wiki/wiki-curation-panel";
 import { WikiNamedSentence } from "@/features/wiki/wiki-named-voice";
+import { useWikiLintFixRequest } from "@/features/wiki/use-wiki-lint-fix";
 import { wikiPageKey, wikiPagePath } from "@/features/wiki/wiki-display-state";
 import type { useWikiDocumentLinks } from "@/features/wiki/wiki-document-links";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -82,6 +83,12 @@ export function UnifiedDocumentBody({
     session,
     tenantId,
   } = model;
+  const wikiPath = isWikiPage && document ? wikiPagePath(document) : undefined;
+  const onRequestLintFix = useWikiLintFixRequest({
+    client,
+    pagePath: wikiPath,
+    tenantId,
+  });
   return (
     <div
       className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto [overflow-anchor:none]"
@@ -137,7 +144,10 @@ export function UnifiedDocumentBody({
         <DocumentVersionPreview
           client={client}
           document={document}
+          documentTitle={knowledgeTitle}
           knownVersion={currentVersion}
+          onRequestLintFix={onRequestLintFix}
+          pageResource={wikiPath}
         />
       ) : session && document && actor ? (
         <UnifiedDocumentEditorLayout

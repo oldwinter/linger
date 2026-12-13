@@ -910,4 +910,47 @@ describe("extractReadOnlyKnowledgeMetadata and provenance chips", () => {
     });
     expect(meta.lintWarnings[1]?.id).toBe("lint_zero_2");
   });
+
+  it("accepts Unicode and single-space relative Markdown lint source_refs while blocking unsafe phrases", () => {
+    const markdown = [
+      "---",
+      'type: "Project"',
+      "lint_warnings:",
+      "  - id: lint_space",
+      '    claim: "Date mismatch"',
+      '    concern: "Conflicts with people note"',
+      '    source_ref: "people/Alice Smith.md:L5"',
+      "    severity: high",
+      '    checked_by: "qwen3-14b (heterogeneous)"',
+      "  - id: lint_cjk",
+      '    claim: "Scope mismatch"',
+      '    concern: "Conflicts with roadmap"',
+      '    source_ref: "projects/\u9879\u76ee\u89c4\u5212.md:L12-18"',
+      "    severity: medium",
+      '    checked_by: "qwen3-14b (heterogeneous)"',
+      "  - id: lint_freeform",
+      '    claim: "Ignored"',
+      '    concern: "Non-markdown phrase with space must fail closed"',
+      '    source_ref: "not a markdown path"',
+      "    severity: high",
+      '    checked_by: "qwen3-14b (heterogeneous)"',
+      "---",
+      "",
+      "# Project",
+    ].join("\n");
+
+    const meta = extractReadOnlyKnowledgeMetadata(markdown);
+    expect(meta.lintWarnings).toHaveLength(2);
+    expect(meta.lintWarnings[0]).toMatchObject({
+      id: "lint_space",
+      sourceRef: "people/Alice Smith.md:L5",
+      sourceLine: 5,
+    });
+    expect(meta.lintWarnings[1]).toMatchObject({
+      id: "lint_cjk",
+      sourceRef: "projects/\u9879\u76ee\u89c4\u5212.md:L12-18",
+      sourceLine: 12,
+      sourceEndLine: 18,
+    });
+  });
 });

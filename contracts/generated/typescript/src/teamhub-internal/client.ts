@@ -184,6 +184,30 @@ export function postTeamHubMemoryWikiRefresh(options: {
   });
 }
 
+export function postTeamHubPersonalWikiLintWarnings(options: {
+  actorId: string;
+  baseUrl: string;
+  body: components["schemas"]["PersonalWikiLintWarningsWritebackRequest"];
+  fetch?: TeamHubAgentCallbackFetch;
+  serviceToken: string;
+  signal?: AbortSignal;
+}): Promise<Response> {
+  const url = createTeamHubUrl(options.baseUrl);
+  url.pathname =
+    `${url.pathname.replace(/\/+$/, "")}/v0/personal-wikis/${segment(options.actorId)}` +
+    "/lint-warnings";
+  return (options.fetch ?? globalThis.fetch)(url, {
+    body: JSON.stringify(options.body),
+    headers: {
+      authorization: `Bearer ${options.serviceToken}`,
+      "content-type": "application/json",
+    },
+    method: "POST",
+    redirect: "error",
+    signal: options.signal,
+  });
+}
+
 export function createTeamHubTrackingItemClient(options: {
   baseUrl: string;
   serviceToken: string;

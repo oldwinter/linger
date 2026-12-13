@@ -8,6 +8,7 @@ import {
 } from "@linger/knowledge-format/sections";
 
 import { isWikiCitationHref } from "@/features/wiki/wiki-citation-links";
+import { isSafeRelativeWikiPath } from "./wiki-provenance-path";
 
 export type ReadOnlyMarkdownPresentation = "default" | "knowledge";
 
@@ -112,7 +113,7 @@ function normalizeSafeProvenanceHref(reference: unknown): {
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(reference)) return null;
   const trimmed = reference.trim();
   if (!trimmed || trimmed.length > MAX_PROVENANCE_REF_CHARS) return null;
-  if (/[\s<>"'`\\]/u.test(trimmed)) return null;
+  if (/(?:[^\S ]|[<>"'`\\])/u.test(trimmed)) return null;
 
   if (isWikiCitationHref(trimmed)) {
     return { href: trimmed };
@@ -170,33 +171,8 @@ function normalizeSafeProvenanceHref(reference: unknown): {
     }
   }
 
-  if (base.includes(":") || base.includes("#")) return null;
   if (FORBIDDEN_PROVENANCE_SCHEMES.has(base.toLowerCase())) return null;
-  if (
-    base.startsWith("/") ||
-    base.startsWith(".") ||
-    base.startsWith("~") ||
-    base.endsWith("/") ||
-    base.endsWith(".")
-  ) {
-    return null;
-  }
-  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(base)) return null;
-  const segments = base.split("/");
-  if (
-    segments.some(
-      (segment) =>
-        segment.length === 0 ||
-        segment === "." ||
-        segment === ".." ||
-        segment.includes(".."),
-    )
-  ) {
-    return null;
-  }
-  if (!base.toLowerCase().endsWith(".md") && segments.length < 2) {
-    return null;
-  }
+  if (!isSafeRelativeWikiPath(base)) return null;
 
   return {
     href: `${base}${hashSuffix}`,
@@ -215,7 +191,7 @@ function normalizeSafeLintSourceRef(reference: unknown): {
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(reference)) return null;
   const trimmed = reference.trim();
   if (!trimmed || trimmed.length > MAX_PROVENANCE_REF_CHARS) return null;
-  if (/[\s<>"'`\\?%]/u.test(trimmed)) return null;
+  if (/(?:[^\S ]|[<>"'`\\?%])/u.test(trimmed)) return null;
 
   const citationRefMatch = /^(R\d+)(?:(?::|#)L(\d+)(?:-(\d+))?)?$/u.exec(
     trimmed,

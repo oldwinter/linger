@@ -233,3 +233,108 @@ export async function publishMemoryWiki(
     }
   });
 }
+
+export interface WikiMirrorPathMaps {
+  /** Maps canonical TeamHub page key (for example `contacts/alice.md`) to path under agent memory root (`knowledge/people/Alice.md`). */
+  readonly localByCanonicalKey: ReadonlyMap<string, string>;
+  /** Maps local mirror path (both `knowledge/people/Alice.md` and `people/Alice.md`, exact + lowercase) back to canonical TeamHub page key. */
+  readonly canonicalKeyByMirrorPath: ReadonlyMap<string, string>;
+}
+
+/** Reads `memory-state/wiki-file-paths.json` to map readable local mirror filenames to canonical TeamHub Wiki page keys. */
+export async function readWikiFilePathsMap(
+  dataRoot: string,
+  agent: string,
+): Promise<WikiMirrorPathMaps> {
+  const mapPath = path.join(
+    agentWorkspaceRoot(dataRoot, agent),
+    "memory-state",
+    "wiki-file-paths.json",
+  );
+  const localByCanonicalKey = new Map<string, string>();
+  const canonicalKeyByMirrorPath = new Map<string, string>();
+  let raw: string;
+  try {
+    raw = await fs.readFile(mapPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { localByCanonicalKey, canonicalKeyByMirrorPath };
+    }
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { localByCanonicalKey, canonicalKeyByMirrorPath };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { localByCanonicalKey, canonicalKeyByMirrorPath };
+  }
+  for (const [pageKey, localRel] of Object.entries(parsed)) {
+    if (typeof localRel !== "string") continue;
+    const normalizedLocal = localRel.normalize("NFC");
+    localByCanonicalKey.set(pageKey, normalizedLocal);
+    canonicalKeyByMirrorPath.set(normalizedLocal, pageKey);
+    canonicalKeyByMirrorPath.set(normalizedLocal.toLowerCase(), pageKey);
+    if (normalizedLocal.startsWith("knowledge/")) {
+      const underKnowledge = normalizedLocal.slice("knowledge/".length);
+      canonicalKeyByMirrorPath.set(underKnowledge, pageKey);
+      canonicalKeyByMirrorPath.set(underKnowledge.toLowerCase(), pageKey);
+    }
+  }
+  return { localByCanonicalKey, canonicalKeyByMirrorPath };
+}
+
+/**
+ * Updates existing local mirror files in-place after lint_warnings have been
+ * persisted to TeamHub, keeping local disk consistent before the next index sync.
+ */
+export async function syncLintedPagesToLocalMirror(
+  dataRoot: string,
+  agent: string,
+  lintedByPageKey: ReadonlyMap<
+    string,
+    (existingLocalMarkdown: string) => string
+  >,
+): Promise<number> {
+  if (lintedByPageKey.size === 0) return 0;
+  const { localByCanonicalKey } = await readWikiFilePathsMap(dataRoot, agent);
+  if (localByCanonicalKey.size === 0) return 0;
+  const root = agentMemoryRoot(dataRoot, agent);
+  const state = path.join(agentWorkspaceRoot(dataRoot, agent), "memory-state");
+  let synced = 0;
+  await withDirectoryLock(state, async () => {
+    let changed = false;
+    try {
+      for (const [pageKey, transform] of lintedByPageKey) {
+        const localRel = localByCanonicalKey.get(pageKey);
+        if (!localRel) continue;
+        const target = path.join(root, localRel);
+        const current = await fs
+          .readFile(target, "utf8")
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return undefined;
+          });
+        if (current === undefined) continue;
+        const next = transform(current);
+        if (next === current) continue;
+        const tmp = path.join(state, randomUUID());
+        try {
+          assertDirectoryLock();
+          await fs.writeFile(tmp, next, { flag: "wx", mode: 0o600 });
+          assertDirectoryLock();
+          await fs.rename(tmp, target);
+          synced += 1;
+          changed = true;
+        } finally {
+          await fs.rm(tmp, { force: true });
+        }
+      }
+    } finally {
+      if (changed) await markMemoryChanged(dataRoot, agent);
+    }
+  });
+  return synced;
+}

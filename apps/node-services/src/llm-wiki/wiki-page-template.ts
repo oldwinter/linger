@@ -22,6 +22,10 @@ import {
 } from "./personal-wiki-node-types.js";
 import { isRecord } from "@linger/service-kit";
 import { isRawSourceUrl, rawSourceReference } from "./personal-wiki-policy.js";
+import {
+  allowedWikiFrontmatterFields,
+  buildWikiGeneratedMetadata,
+} from "./wiki-page-generated.js";
 import { truncateUtf16WithEllipsis } from "../text-truncate.js";
 
 /**
@@ -775,6 +779,7 @@ export function renderWikiPage(
   references: ReadonlyMap<string, string>,
   previous?: string,
   now = new Date(),
+  compilerModel?: string,
 ): string {
   const definition = definitionFor(path);
   validate(payload, definition, references);
@@ -858,7 +863,7 @@ export function renderWikiPage(
             ),
           }
         : {}),
-      generated: { by: "linger-llm-wiki/1", at: now.toISOString() },
+      generated: buildWikiGeneratedMetadata(now, compilerModel),
     },
     null,
     2,
@@ -887,17 +892,7 @@ export function validateWikiPageTemplate(
     throw structureError(
       "Wiki page schema: type does not match its registered directory",
     );
-  const allowedFrontmatterFields = new Set([
-    "type",
-    "title",
-    "description",
-    "status",
-    ...definition.fields,
-    "relations",
-    ...(definition.kind === "entity" ? ["items"] : []),
-    "graph", // Historical author metadata only; never used for native graph identity/topology.
-    "generated",
-  ]);
+  const allowedFrontmatterFields = allowedWikiFrontmatterFields(definition);
   const unexpectedFields = Object.keys(fields).filter(
     (field) => !allowedFrontmatterFields.has(field),
   );
@@ -1267,7 +1262,7 @@ export function finalizeEntityChangeLog(
         if (reason) details.push(reason.slice(prefix.length));
       }
     }
-    const ignored = new Set(["generated", "items", "sources"]);
+    const ignored = new Set(["generated", "items", "sources", "lint_warnings"]);
     const metadata = [
       ...new Set([...Object.keys(baseFields), ...Object.keys(fields)]),
     ].filter(
@@ -1461,7 +1456,8 @@ export function wikiPageForModel(
   if (!prior) return content;
   const definition = definitionFor(path);
   const fields = { ...parseOkfFrontmatter(content).fields };
-  for (const key of ["sources", "items", "generated"]) delete fields[key];
+  for (const key of ["sources", "items", "generated", "lint_warnings"])
+    delete fields[key];
   const sections = Object.entries(prior.sections).flatMap(([heading, body]) => {
     const rule =
       definition.kind === "entity"

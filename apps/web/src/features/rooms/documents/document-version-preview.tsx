@@ -11,12 +11,16 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { documentFileName } from "@/features/library/document-display-name";
+import { wikiPagePath } from "@/features/wiki/wiki-display-state";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubDocument,
   TeamHubDocumentVersion,
 } from "@/features/teamhub/teamhub-types";
-import { ArtifactContentRendererLoader } from "@/features/rooms/files/artifact-content-renderer-loader";
+import {
+  ArtifactContentRendererLoader,
+  type ArtifactContentRendererLoaderProps,
+} from "@/features/rooms/files/artifact-content-renderer-loader";
 import {
   type ArtifactRendererDecision,
   resolveArtifactPreviewMediaType,
@@ -53,11 +57,17 @@ interface LoadedDocumentPreview {
 export function DocumentVersionPreview({
   client,
   document,
+  documentTitle,
   knownVersion,
+  onRequestLintFix,
+  pageResource,
 }: {
   client: TeamHubClient;
   document: TeamHubDocument;
+  documentTitle?: string;
   knownVersion?: TeamHubDocumentVersion;
+  onRequestLintFix?: ArtifactContentRendererLoaderProps["onRequestLintFix"];
+  pageResource?: string;
 }) {
   const t = useT();
   const [attempt, setAttempt] = useState(0);
@@ -248,6 +258,7 @@ export function DocumentVersionPreview({
       >
         <ArtifactContentRendererLoader
           blob={preview.blob}
+          documentTitle={documentTitle}
           filename={previewFilename}
           kind={preview.decision.kind}
           mediaType={resolveArtifactPreviewMediaType(
@@ -256,6 +267,11 @@ export function DocumentVersionPreview({
           )}
           objectUrl={preview.objectUrl}
           onError={setError}
+          onRequestLintFix={onRequestLintFix}
+          pageResource={
+            pageResource ??
+            (isKnowledgeDocument(document) ? wikiPagePath(document) : undefined)
+          }
           previewUrl={preview.previewUrl}
           presentation={isKnowledgeDocument(document) ? "knowledge" : "default"}
           sourceSizeBytes={preview.sourceSizeBytes ?? preview.blob?.size}
