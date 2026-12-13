@@ -5,6 +5,7 @@ set -euo pipefail
 # deliverables and prints a precise byte/MB comparison table against v0.5.0.
 
 dir=""
+prefix="LingerX-Installer"
 max_bytes=10000000
 json_out=""
 
@@ -12,6 +13,10 @@ while (($# > 0)); do
   case "$1" in
     --dir)
       dir="$2"
+      shift 2
+      ;;
+    --prefix)
+      prefix="$2"
       shift 2
       ;;
     --max-bytes)
@@ -23,7 +28,7 @@ while (($# > 0)); do
       shift 2
       ;;
     *)
-      echo "Usage: $0 --dir <dist-dir> [--max-bytes <bytes>] [--json-out <file>]" >&2
+      echo "Usage: $0 --dir <dist-dir> [--prefix <name-prefix>] [--max-bytes <bytes>] [--json-out <file>]" >&2
       exit 2
       ;;
   esac
@@ -35,9 +40,9 @@ if [[ -z "$dir" || ! -d "$dir" ]]; then
 fi
 
 for req in \
-  LingerX-Installer-darwin-arm64 \
-  LingerX-Installer-linux-x64 \
-  LingerX-Installer-windows-x64.exe; do
+  "${prefix}-darwin-arm64" \
+  "${prefix}-linux-x64" \
+  "${prefix}-windows-x64.exe"; do
   if [[ ! -f "$dir/$req" ]]; then
     echo "size-gate: missing built artifact: $req" >&2
     exit 1
@@ -56,10 +61,10 @@ printf '\n'
 
 # Format: filename|platform_label|v0.5.0_baseline_mb
 entries=(
-  "LingerX-Installer-macos-arm64.dmg|darwin/arm64 (.dmg ULMO)|360.1"
-  "LingerX-Installer-darwin-arm64|darwin/arm64 (raw binary)|360.1"
-  "LingerX-Installer-linux-x64|linux/amd64 (binary)|323.7"
-  "LingerX-Installer-windows-x64.exe|windows/amd64 (.exe)|640.6"
+  "${prefix}-macos-arm64.dmg|darwin/arm64 (.dmg ULMO)|360.1"
+  "${prefix}-darwin-arm64|darwin/arm64 (raw binary)|360.1"
+  "${prefix}-linux-x64|linux/amd64 (binary)|323.7"
+  "${prefix}-windows-x64.exe|windows/amd64 (.exe)|640.6"
 )
 
 failed=0

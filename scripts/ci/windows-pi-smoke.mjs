@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import {
   isDirectRun,
@@ -126,6 +126,83 @@ export async function probeBundledGitBash(
   }
 }
 
+const HOST_GIT_BASH_CANDIDATES = [
+  "C:\\Program Files\\Git\\bin\\bash.exe",
+  "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+];
+
+async function pathExists(filePath) {
+  return access(filePath).then(
+    () => true,
+    () => false,
+  );
+}
+
+export async function readPackagedProfile(resourcesDir) {
+  const distPath = join(
+    resourcesDir,
+    "app",
+    "dist",
+    "installer",
+    "distribution.json",
+  );
+  try {
+    const parsed = JSON.parse(await readFile(distPath, "utf8"));
+    return parsed?.packageProfile === "slim" ? "slim" : "offline-full";
+  } catch (error) {
+    if (error?.code === "ENOENT") return "offline-full";
+    throw error;
+  }
+}
+
+export async function resolveWindowsSmokeShells(
+  resourcesDir,
+  { hostGitBashCandidates = HOST_GIT_BASH_CANDIDATES } = {},
+) {
+  const profile = await readPackagedProfile(resourcesDir);
+  const bundledPwsh = join(resourcesDir, "runtime", "pwsh", "pwsh.exe");
+  const bundledGitBash = join(
+    resourcesDir,
+    "runtime",
+    "git-bash",
+    "bin",
+    "bash.exe",
+  );
+  if (profile === "slim") {
+    if (await pathExists(bundledPwsh)) {
+      throw new Error(
+        `Slim Windows package must not bundle PowerShell at ${bundledPwsh}`,
+      );
+    }
+    if (await pathExists(bundledGitBash)) {
+      throw new Error(
+        `Slim Windows package must not bundle Git Bash at ${bundledGitBash}`,
+      );
+    }
+    let hostGitBash;
+    for (const candidate of hostGitBashCandidates) {
+      if (await pathExists(candidate)) {
+        hostGitBash = candidate;
+        break;
+      }
+    }
+    return {
+      profile,
+      bundledPwsh: undefined,
+      bundledGitBash: undefined,
+      gitBashExecutable: hostGitBash,
+    };
+  }
+  await access(bundledPwsh);
+  await access(bundledGitBash);
+  return {
+    profile,
+    bundledPwsh,
+    bundledGitBash,
+    gitBashExecutable: bundledGitBash,
+  };
+}
+
 async function main() {
   const home = process.env.LINGER_HOME;
   if (
@@ -139,14 +216,6 @@ async function main() {
     );
   const resources = join(dirname(process.execPath), "resources");
   const node = join(resources, "runtime", "bin", "node.exe");
-  const bundledPwsh = join(resources, "runtime", "pwsh", "pwsh.exe");
-  const bundledGitBash = join(
-    resources,
-    "runtime",
-    "git-bash",
-    "bin",
-    "bash.exe",
-  );
   const installer = join(resources, "app", "dist", "installer", "installer.js");
   const bundledPi = join(resources, "cli", "computer-tools", "bin", "pi.exe");
   const extension = join(
@@ -157,37 +226,47 @@ async function main() {
     "pi-mcp.mjs",
   );
   await access(node);
-  await access(bundledPwsh);
-  await access(bundledGitBash);
   await access(installer);
   await access(bundledPi);
   await access(extension);
-  const pwshStart = performance.now();
-  await probeBundledPowerShell(bundledPwsh, { nodeExecutable: node });
-  console.log(
-    JSON.stringify({
-      phase: "bundled_pwsh",
-      version: "7.6.10",
-      result: "passed",
-      elapsed_ms: Math.round(performance.now() - pwshStart),
-    }),
-  );
-  const gitBashStart = performance.now();
-  await probeBundledGitBash(bundledGitBash);
-  console.log(
-    JSON.stringify({
-      phase: "bundled_git_bash",
-      result: "passed",
-      elapsed_ms: Math.round(performance.now() - gitBashStart),
-    }),
-  );
+  const shells = await resolveWindowsSmokeShells(resources);
+  if (shells.profile === "slim") {
+    console.log(
+      JSON.stringify({
+        phase: "bundled_windows_shell_omitted",
+        profile: shells.profile,
+        host_git_bash: Boolean(shells.gitBashExecutable),
+        result: "passed",
+      }),
+    );
+  } else {
+    const pwshStart = performance.now();
+    await probeBundledPowerShell(shells.bundledPwsh, { nodeExecutable: node });
+    console.log(
+      JSON.stringify({
+        phase: "bundled_pwsh",
+        version: "7.6.10",
+        result: "passed",
+        elapsed_ms: Math.round(performance.now() - pwshStart),
+      }),
+    );
+    const gitBashStart = performance.now();
+    await probeBundledGitBash(shells.bundledGitBash);
+    console.log(
+      JSON.stringify({
+        phase: "bundled_git_bash",
+        result: "passed",
+        elapsed_ms: Math.round(performance.now() - gitBashStart),
+      }),
+    );
+  }
   await runPackagedInstallerPiSmoke({
     nodeExecutable: node,
     installerEntry: installer,
     home,
     bundledPi,
     extension,
-    gitBashExecutable: bundledGitBash,
+    gitBashExecutable: shells.gitBashExecutable,
     platform: "win32",
   });
 }

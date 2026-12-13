@@ -13,6 +13,7 @@ repo_root="$(cd -- "$app_dir/../.." && pwd)"
 version="${WEB_INSTALLER_VERSION:-0.1.0}"
 out_dir="${WEB_INSTALLER_OUT:-$app_dir/dist}"
 max_bytes="${WEB_INSTALLER_MAX_BYTES:-10000000}"
+versioned_names=false
 
 while (($# > 0)); do
   case "$1" in
@@ -28,12 +29,21 @@ while (($# > 0)); do
       max_bytes="$2"
       shift 2
       ;;
+    --versioned-names)
+      versioned_names=true
+      shift
+      ;;
     *)
-      echo "Usage: $0 [--version <ver>] [--out <dir>] [--max-bytes <bytes>]" >&2
+      echo "Usage: $0 [--version <ver>] [--out <dir>] [--max-bytes <bytes>] [--versioned-names]" >&2
       exit 2
       ;;
   esac
 done
+
+prefix="LingerX-Installer"
+if [[ "$versioned_names" == true ]]; then
+  prefix="LingerX-Installer-${version}"
+fi
 
 # Pin to go.mod's toolchain when host Go differs and caller did not override.
 if [[ -z "${GOTOOLCHAIN:-}" || "${GOTOOLCHAIN:-}" == "auto" ]]; then
@@ -45,10 +55,10 @@ fi
 
 mkdir -p "$out_dir"
 rm -rf "$out_dir/LingerX Installer.app" "$out_dir/macos-dmg-stage" \
-  "$out_dir/LingerX-Installer-darwin-arm64" \
-  "$out_dir/LingerX-Installer-macos-arm64.dmg" \
-  "$out_dir/LingerX-Installer-windows-x64.exe" \
-  "$out_dir/LingerX-Installer-linux-x64" \
+  "$out_dir/${prefix}-darwin-arm64" \
+  "$out_dir/${prefix}-macos-arm64.dmg" \
+  "$out_dir/${prefix}-windows-x64.exe" \
+  "$out_dir/${prefix}-linux-x64" \
   "$out_dir/SHA256SUMS.txt" \
   "$out_dir/build-sizes.json"
 
@@ -60,23 +70,23 @@ echo "web-installer: building v${version} with $(go version)"
   cd "$app_dir"
   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
     go build -trimpath -ldflags="$ldflags" \
-    -o "$out_dir/LingerX-Installer-darwin-arm64" ./cmd/lingerx-installer
+    -o "$out_dir/${prefix}-darwin-arm64" ./cmd/lingerx-installer
 
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="$ldflags" \
-    -o "$out_dir/LingerX-Installer-linux-x64" ./cmd/lingerx-installer
+    -o "$out_dir/${prefix}-linux-x64" ./cmd/lingerx-installer
 
   CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
     go build -trimpath -ldflags="$ldflags" \
-    -o "$out_dir/LingerX-Installer-windows-x64.exe" ./cmd/lingerx-installer
+    -o "$out_dir/${prefix}-windows-x64.exe" ./cmd/lingerx-installer
 )
 
-chmod 0755 "$out_dir/LingerX-Installer-darwin-arm64" "$out_dir/LingerX-Installer-linux-x64"
+chmod 0755 "$out_dir/${prefix}-darwin-arm64" "$out_dir/${prefix}-linux-x64"
 
 # Assemble lightweight macOS .app bundle for the bootstrapper.
 app_bundle="$out_dir/LingerX Installer.app"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
-cp "$out_dir/LingerX-Installer-darwin-arm64" "$app_bundle/Contents/MacOS/LingerX-Installer"
+cp "$out_dir/${prefix}-darwin-arm64" "$app_bundle/Contents/MacOS/LingerX-Installer"
 chmod 0755 "$app_bundle/Contents/MacOS/LingerX-Installer"
 
 icon_src="$repo_root/apps/desktop/resources/linger.icns"
@@ -134,7 +144,7 @@ if command -v hdiutil >/dev/null 2>&1; then
     -srcfolder "$dmg_stage" \
     -ov \
     -format ULMO \
-    "$out_dir/LingerX-Installer-macos-arm64.dmg" >/dev/null
+    "$out_dir/${prefix}-macos-arm64.dmg" >/dev/null
   rm -rf "$dmg_stage"
 fi
 
@@ -151,14 +161,14 @@ sha256_of() {
   cd "$out_dir"
   : >SHA256SUMS.txt
   for file in \
-    LingerX-Installer-macos-arm64.dmg \
-    LingerX-Installer-darwin-arm64 \
-    LingerX-Installer-windows-x64.exe \
-    LingerX-Installer-linux-x64; do
+    "${prefix}-macos-arm64.dmg" \
+    "${prefix}-darwin-arm64" \
+    "${prefix}-windows-x64.exe" \
+    "${prefix}-linux-x64"; do
     if [[ -f "$file" ]]; then
       printf '%s  %s\n' "$(sha256_of "$file")" "$file" >>SHA256SUMS.txt
     fi
   done
 )
 
-bash "$script_dir/size-gate.sh" --dir "$out_dir" --max-bytes "$max_bytes" --json-out "$out_dir/build-sizes.json"
+bash "$script_dir/size-gate.sh" --dir "$out_dir" --prefix "$prefix" --max-bytes "$max_bytes" --json-out "$out_dir/build-sizes.json"

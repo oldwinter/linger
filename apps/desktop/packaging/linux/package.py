@@ -80,8 +80,18 @@ def stage_app(version, electron_version, root, cache):
             os.remove(os.path.join(locales, name))
 
     app_dir = os.path.join(resources, "app")
-    shutil.copytree(os.path.join(DESKTOP, "dist"), os.path.join(app_dir, "dist"),
-                    ignore=shutil.ignore_patterns("*.map", "computer", "computer-tools"), symlinks=True)
+    shutil.copytree(
+        os.path.join(DESKTOP, "dist"),
+        os.path.join(app_dir, "dist"),
+        ignore=shutil.ignore_patterns(
+            "*.map",
+            "computer",
+            "computer-tools",
+            "optional-packs",
+            "optional-packs-staging",
+        ),
+        symlinks=True,
+    )
     flatten_staged_native(os.path.join(app_dir, "dist", "installer"), TARGET)
     with open(os.path.join(app_dir, "package.json"), "w") as out:
         json.dump({"name": "lingerx-desktop", "productName": "LingerX", "version": version,
@@ -124,6 +134,9 @@ def main():
     parser.add_argument("--cache", default=os.path.expanduser("~/.cache/linger-desktop"))
     parser.add_argument("--archive-format", choices=["both", "zst", "gz"], default="both",
                         help="output archive format (default: both .tar.zst and legacy .tar.gz)")
+    parser.add_argument("--profile", choices=["slim", "offline-full"],
+                        default=(os.environ.get("LINGER_PACKAGE_PROFILE", "").strip() or "offline-full"),
+                        help="Wave 2B package profile (slim or offline-full)")
     args = parser.parse_args()
     with open(os.path.join(DESKTOP, "package.json")) as source:
         package = json.load(source)

@@ -4,8 +4,16 @@ export function stageDesktopComputerTools(
   options?: {
     dist?: string;
     host?: string;
-    stage?: (bundle: string, target: string) => Promise<string[]>;
+    stage?: (
+      bundle: string,
+      target: string,
+      options?: {
+        profile?: "slim" | "offline-full";
+        computerUseOutput?: string;
+      },
+    ) => Promise<string[]>;
     validate?: (bundle: string, target: string) => Promise<string[]>;
     nodeReleases?: Readonly<Record<string, unknown>>;
+    profile?: "slim" | "offline-full";
   },
 ): Promise<void>;
