@@ -29,7 +29,8 @@ export type StagedRuntimeKind =
   | "daemon"
   | "computer-tools"
   | "teamhub-cli"
-  | "node";
+  | "node"
+  | "win-runtime";
 
 export interface StagedBinaryResult {
   readonly path: string;
@@ -51,6 +52,7 @@ export interface StagedShellRuntime {
   readonly computerTools?: StagedDirectoryResult;
   readonly teamhubCli?: StagedDirectoryResult;
   readonly node?: StagedBinaryResult;
+  readonly windowsRuntime?: StagedDirectoryResult;
 }
 
 interface VerifiedRuntimeMarker {
@@ -115,7 +117,8 @@ async function readVerifiedMarker(
       (raw.kind !== "daemon" &&
         raw.kind !== "computer-tools" &&
         raw.kind !== "teamhub-cli" &&
-        raw.kind !== "node") ||
+        raw.kind !== "node" &&
+        raw.kind !== "win-runtime") ||
       typeof raw.sha256 !== "string" ||
       !/^[0-9a-f]{64}$/.test(raw.sha256)
     ) {
@@ -696,6 +699,8 @@ export async function stageComputerToolsDirectory(options: {
   }
 }
 
+const HASH_CONCURRENCY = 8;
+
 async function hashDirectoryContents(
   rootDir: string,
   signal?: AbortSignal,
@@ -715,15 +720,162 @@ async function hashDirectoryContents(
     }
   };
   await walk(rootDir);
+  const digests = new Array<string>(files.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < files.length) {
+      const idx = cursor++;
+      digests[idx] = await sha256File(files[idx]!, signal);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(HASH_CONCURRENCY, files.length) }, worker),
+  );
   const hash = createHash("sha256");
-  for (const file of files) {
-    const rel = path.relative(rootDir, file).split(path.sep).join("/");
+  for (let i = 0; i < files.length; i++) {
+    const rel = path.relative(rootDir, files[i]!).split(path.sep).join("/");
     hash.update(rel);
     hash.update("\0");
-    hash.update(await sha256File(file, signal));
+    hash.update(digests[i]!);
     hash.update("\n");
   }
   return hash.digest("hex");
+}
+
+interface WindowsRuntimeSubdirSpec {
+  readonly name: "pwsh" | "git-bash";
+  readonly entryRel: readonly string[];
+}
+
+const WINDOWS_RUNTIME_SUBDIRS: readonly WindowsRuntimeSubdirSpec[] = [
+  { name: "pwsh", entryRel: ["pwsh", "pwsh.exe"] },
+  { name: "git-bash", entryRel: ["git-bash", "bin", "bash.exe"] },
+];
+
+export function hasBundledWindowsRuntimeTools(
+  resourcesRuntimeDir: string,
+): boolean {
+  return WINDOWS_RUNTIME_SUBDIRS.some((spec) =>
+    existsSync(path.join(resourcesRuntimeDir, ...spec.entryRel)),
+  );
+}
+
+async function hashWindowsRuntimeSelection(
+  rootDir: string,
+  specs: readonly WindowsRuntimeSubdirSpec[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const hash = createHash("sha256");
+  for (const spec of specs) {
+    const subdir = path.join(rootDir, spec.name);
+    const entryFile = path.join(rootDir, ...spec.entryRel);
+    const entryInfo = await stat(entryFile).catch(() => undefined);
+    if (!entryInfo?.isFile()) {
+      throw new Error(`Windows runtime entry missing: ${spec.name}`);
+    }
+    hash.update(spec.name);
+    hash.update("\0");
+    hash.update(await hashDirectoryContents(subdir, signal));
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Stages Windows portable shell runtimes (`resources/runtime/pwsh` and
+ * `resources/runtime/git-bash`) into `<home>/store/runtime/win-runtime/<sha16>/`
+ * so detached Windows daemons and active agent harnesses hold zero file locks
+ * inside `<installDir>` during Shell updates.
+ */
+export async function stageWindowsRuntimeTools(options: {
+  readonly home: string;
+  readonly resourcesRuntimeDir: string;
+  readonly platform?: NodeJS.Platform;
+  readonly signal?: AbortSignal;
+}): Promise<StagedDirectoryResult | undefined> {
+  const platform = options.platform ?? process.platform;
+  const signal = options.signal;
+  signal?.throwIfAborted();
+
+  const present: WindowsRuntimeSubdirSpec[] = [];
+  for (const spec of WINDOWS_RUNTIME_SUBDIRS) {
+    const entryPath = path.join(options.resourcesRuntimeDir, ...spec.entryRel);
+    const entryStat = await stat(entryPath).catch(() => undefined);
+    if (entryStat?.isFile()) {
+      present.push(spec);
+    }
+  }
+  if (present.length === 0) return undefined;
+
+  const sha256 = await hashWindowsRuntimeSelection(
+    options.resourcesRuntimeDir,
+    present,
+    signal,
+  );
+  const hashDir = sha256.slice(0, STAGED_HASH_PREFIX_LEN);
+  const finalDir = path.join(
+    kindStoreDir(options.home, "win-runtime"),
+    hashDir,
+  );
+
+  const marker = await readVerifiedMarker(finalDir);
+  if (marker?.kind === "win-runtime" && marker.sha256 === sha256) {
+    const entriesOk = await Promise.all(
+      present.map(async (spec) => {
+        const info = await stat(path.join(finalDir, ...spec.entryRel)).catch(
+          () => undefined,
+        );
+        return info?.isFile() === true;
+      }),
+    );
+    if (entriesOk.every(Boolean)) {
+      return { dir: finalDir, sha256, reused: true };
+    }
+  }
+
+  await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
+  const stagingDir = `${finalDir}.staging-${process.pid}-${randomUUID().slice(0, 8)}`;
+  await removeRetrying(stagingDir);
+  try {
+    await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+    for (const spec of present) {
+      await cloneDirectory(
+        path.join(options.resourcesRuntimeDir, spec.name),
+        path.join(stagingDir, spec.name),
+        platform,
+        signal,
+      );
+    }
+    const copiedSha = await hashWindowsRuntimeSelection(
+      stagingDir,
+      present,
+      signal,
+    );
+    if (copiedSha !== sha256) {
+      throw new Error("Staged Windows runtime tools checksum mismatch");
+    }
+    if (existsSync(finalDir)) {
+      const existingSha = await hashWindowsRuntimeSelection(
+        finalDir,
+        present,
+        signal,
+      ).catch(() => undefined);
+      if (existingSha !== sha256) {
+        await removeRetrying(finalDir);
+      }
+    }
+    await publishStagedDirectory(stagingDir, finalDir, platform, signal);
+    await writeJsonAtomic(markerPathFor(finalDir), {
+      schema: 1,
+      kind: "win-runtime",
+      sha256,
+      verifiedAt: new Date().toISOString(),
+    } satisfies VerifiedRuntimeMarker);
+    return { dir: finalDir, sha256, reused: false };
+  } catch (error) {
+    await removeRetrying(stagingDir).catch(() => undefined);
+    throw error;
+  }
 }
 
 /**
@@ -803,58 +955,67 @@ export async function stageShellRuntimeAssets(options: {
   readonly computerToolsDir?: string;
   readonly teamhubCliDir?: string;
   readonly bundledNodePath?: string;
+  readonly windowsRuntimeDir?: string;
   readonly platform?: NodeJS.Platform;
   readonly signal?: AbortSignal;
 }): Promise<StagedShellRuntime> {
   const platform = options.platform ?? process.platform;
   const signal = options.signal;
-  const [daemon, computerTools, teamhubCli, node] = await Promise.all([
-    stageDaemonBinary({
-      home: options.home,
-      sourcePath: options.daemonPath,
-      platform,
-      signal,
-    }),
-    options.computerToolsDir
-      ? stageComputerToolsDirectory({
-          home: options.home,
-          sourceDir: options.computerToolsDir,
-          platform,
-          signal,
-        })
-      : Promise.resolve(undefined),
-    options.teamhubCliDir
-      ? stageTeamhubCliDirectory({
-          home: options.home,
-          sourceDir: options.teamhubCliDir,
-          platform,
-          signal,
-        })
-      : Promise.resolve(undefined),
-    options.bundledNodePath
-      ? stageBundledNodeBinary({
-          home: options.home,
-          sourcePath: options.bundledNodePath,
-          platform,
-          signal,
-        })
-      : Promise.resolve(undefined),
-  ]);
+  const [daemon, computerTools, teamhubCli, node, windowsRuntime] =
+    await Promise.all([
+      stageDaemonBinary({
+        home: options.home,
+        sourcePath: options.daemonPath,
+        platform,
+        signal,
+      }),
+      options.computerToolsDir
+        ? stageComputerToolsDirectory({
+            home: options.home,
+            sourceDir: options.computerToolsDir,
+            platform,
+            signal,
+          })
+        : Promise.resolve(undefined),
+      options.teamhubCliDir
+        ? stageTeamhubCliDirectory({
+            home: options.home,
+            sourceDir: options.teamhubCliDir,
+            platform,
+            signal,
+          })
+        : Promise.resolve(undefined),
+      options.bundledNodePath
+        ? stageBundledNodeBinary({
+            home: options.home,
+            sourcePath: options.bundledNodePath,
+            platform,
+            signal,
+          })
+        : Promise.resolve(undefined),
+      options.windowsRuntimeDir
+        ? stageWindowsRuntimeTools({
+            home: options.home,
+            resourcesRuntimeDir: options.windowsRuntimeDir,
+            platform,
+            signal,
+          })
+        : Promise.resolve(undefined),
+    ]);
   return {
     stagedRoot: runtimeStoreRoot(options.home),
     daemon,
     ...(computerTools ? { computerTools } : {}),
     ...(teamhubCli ? { teamhubCli } : {}),
     ...(node ? { node } : {}),
+    ...(windowsRuntime ? { windowsRuntime } : {}),
   };
 }
 
 /**
  * Resolves the bundled runtime asset locations inside an unpacked update bundle
- * (`.app` on macOS, unpacked directory on Linux) and pre-stages them into
- * `<home>/store/runtime/` before the shell restarts. Skips Windows in Phase 1A
- * (where hot survival is fail-closed and portable tools stay in-place until
- * Phase 1B).
+ * (`.app` on macOS, unpacked directory on Linux/Windows) and pre-stages them into
+ * `<home>/store/runtime/` before the shell restarts.
  */
 export async function prestageRuntimeFromUpdateBundle(options: {
   readonly home: string;
@@ -863,26 +1024,46 @@ export async function prestageRuntimeFromUpdateBundle(options: {
   readonly signal?: AbortSignal;
 }): Promise<StagedShellRuntime | undefined> {
   const platform = options.platform ?? process.platform;
-  if (platform === "win32") return undefined;
   const resourcesDir =
     platform === "darwin"
       ? path.join(options.stagedBundle, "Contents", "Resources")
       : path.join(options.stagedBundle, "resources");
-  const daemonPath = path.join(
-    resourcesDir,
-    "computer",
-    "linger-computer-daemon",
-  );
+  const daemonName =
+    platform === "win32"
+      ? "linger-computer-daemon.exe"
+      : "linger-computer-daemon";
+  const nodeName = platform === "win32" ? "node.exe" : "node";
+  const daemonPath = path.join(resourcesDir, "computer", daemonName);
   if (!existsSync(daemonPath)) return undefined;
   const computerToolsDir = path.join(resourcesDir, "cli", "computer-tools");
   const teamhubCliDir = path.join(resourcesDir, "app", "dist", "teamhub-cli");
-  const bundledNodePath = path.join(resourcesDir, "runtime", "bin", "node");
+  const primaryBundledNode = path.join(
+    resourcesDir,
+    "runtime",
+    "bin",
+    nodeName,
+  );
+  const altWinBundledNode =
+    platform === "win32"
+      ? path.join(resourcesDir, "runtime", nodeName)
+      : undefined;
+  const bundledNodePath = existsSync(primaryBundledNode)
+    ? primaryBundledNode
+    : altWinBundledNode && existsSync(altWinBundledNode)
+      ? altWinBundledNode
+      : undefined;
+  const runtimeDir = path.join(resourcesDir, "runtime");
+  const windowsRuntimeDir =
+    platform === "win32" && hasBundledWindowsRuntimeTools(runtimeDir)
+      ? runtimeDir
+      : undefined;
   return stageShellRuntimeAssets({
     home: options.home,
     daemonPath,
     ...(existsSync(computerToolsDir) ? { computerToolsDir } : {}),
     ...(existsSync(teamhubCliDir) ? { teamhubCliDir } : {}),
-    ...(existsSync(bundledNodePath) ? { bundledNodePath } : {}),
+    ...(bundledNodePath ? { bundledNodePath } : {}),
+    ...(windowsRuntimeDir ? { windowsRuntimeDir } : {}),
     platform,
     signal: options.signal,
   });
@@ -989,6 +1170,7 @@ export async function pruneStagedRuntimes(
     "computer-tools",
     "teamhub-cli",
     "node",
+    "win-runtime",
   ];
   for (const kind of kinds) {
     const root = kindStoreDir(home, kind);

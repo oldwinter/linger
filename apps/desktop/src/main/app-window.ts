@@ -104,9 +104,10 @@ export class AppLifecycle {
     return this.#detachDaemonOnRestart;
   }
 
-  requestUpdateQuit(): void {
+  requestUpdateQuit(options?: { readonly detachDaemon?: boolean }): void {
     this.#updating = true;
     this.#relaunch = false;
+    this.#detachDaemonOnRestart = options?.detachDaemon ?? true;
     if (this.#phase !== "quitting") this.#quit();
   }
 

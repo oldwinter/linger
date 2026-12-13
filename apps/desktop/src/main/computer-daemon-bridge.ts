@@ -42,6 +42,8 @@ export interface AttachDesktopSocketOptions {
   readonly features?: readonly string[];
   readonly expectedUid?: number;
   readonly stopGraceMs?: number;
+  readonly tokenPath?: string;
+  readonly platform?: NodeJS.Platform;
 }
 export type AttachDesktopSocket = (
   socketPath: string,
@@ -56,6 +58,10 @@ export const MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION = 0;
 
 export const DESKTOP_BRIDGE_SOCKET_NAME = "desktop-bridge.sock";
 export const DESKTOP_BRIDGE_TOKEN_NAME = "desktop-bridge.token";
+export const DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX =
+  "\\\\.\\pipe\\linger-desktop-bridge-";
+const DESKTOP_BRIDGE_WINDOWS_PIPE_DIGEST_LEN = 32;
+const WINDOWS_NAMED_PIPE_PATTERN = /^\\\\\.\\pipe\\[^\\/\0\r\n]+$/i;
 const DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES = 100;
 const DESKTOP_BRIDGE_FALLBACK_DIR_PREFIX = "lx-db-";
 const DESKTOP_BRIDGE_HOME_DIR_PREFIX = ".lx-db-";
@@ -76,7 +82,25 @@ export interface DesktopBridgeSocketPathOptions {
   readonly tmpDir?: string;
 }
 
-export function desktopBridgeTokenPath(socketPath: string): string {
+function isWindowsDriveOrUncPath(value: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(value) || value.startsWith("\\\\");
+}
+
+export function isWindowsNamedPipePath(socketPath: string): boolean {
+  return WINDOWS_NAMED_PIPE_PATTERN.test(socketPath);
+}
+
+export function desktopBridgeTokenPath(
+  socketPath: string,
+  stateDirectory?: string,
+): string {
+  if (isWindowsNamedPipePath(socketPath)) {
+    const trimmedState = stateDirectory?.trim();
+    if (!trimmedState) return "";
+    return isWindowsDriveOrUncPath(trimmedState) && process.platform !== "win32"
+      ? path.win32.join(trimmedState, DESKTOP_BRIDGE_TOKEN_NAME)
+      : path.join(path.resolve(trimmedState), DESKTOP_BRIDGE_TOKEN_NAME);
+  }
   return path.join(
     path.dirname(path.resolve(socketPath)),
     DESKTOP_BRIDGE_TOKEN_NAME,
@@ -148,20 +172,37 @@ function isReusablePrivateSubdir(dir: string, expectedUid: number): boolean {
   return (info.mode & 0o077) === 0;
 }
 
-// Computes the private Unix domain socket path for Desktop <-> Daemon control.
-// Mirrors Go's desktopBridgeSocketPath() priority chain and digest format:
-// 1. <stateDir>/desktop-bridge.sock when within the 100-byte sun_path budget
-// 2. $XDG_RUNTIME_DIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
-// 3. $TMPDIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
-// 4. $HOME/.lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, non-group/world-writable)
-// 5. Last-resort sticky/private tmpDir/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock
-//    when the subdirectory either does not exist or is an owned 0700 non-symlink directory.
+// Computes the private control bridge address for Desktop <-> Daemon control:
+// - Windows: Owner-ACL Named Pipe `\\.\pipe\linger-desktop-bridge-<sha256[:32]>`
+// - macOS/Linux: Unix domain socket mirroring Go's desktopBridgeSocketPath()
+//   priority chain and digest format:
+//   1. <stateDir>/desktop-bridge.sock when within the 100-byte sun_path budget
+//   2. $XDG_RUNTIME_DIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
+//   3. $TMPDIR/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, 0700)
+//   4. $HOME/.lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock (owned, non-group/world-writable)
+//   5. Last-resort sticky/private tmpDir/lx-db-<uid>-<sha256[:16]>/desktop-bridge.sock
+//      when the subdirectory either does not exist or is an owned 0700 non-symlink directory.
 export function desktopBridgeSocketPath(
   stateDirectory: string,
   options?: DesktopBridgeSocketPathOptions,
 ): string | undefined {
   const platform = options?.platform ?? process.platform;
-  if (platform === "win32") return undefined;
+  if (platform === "win32") {
+    const trimmed = stateDirectory.trim();
+    if (!trimmed || hasControlChars(trimmed)) return undefined;
+    const absolute =
+      process.platform === "win32"
+        ? path.resolve(trimmed)
+        : isWindowsDriveOrUncPath(trimmed)
+          ? path.win32.normalize(trimmed)
+          : path.resolve(trimmed);
+    const normalized = absolute.replace(/\\/g, "/").toLowerCase();
+    const digest = createHash("sha256")
+      .update(normalized)
+      .digest("hex")
+      .slice(0, DESKTOP_BRIDGE_WINDOWS_PIPE_DIGEST_LEN);
+    return `${DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX}${digest}`;
+  }
   const absolute = path.resolve(stateDirectory);
   const colocated = path.join(absolute, DESKTOP_BRIDGE_SOCKET_NAME);
   if (Buffer.byteLength(colocated) <= DESKTOP_BRIDGE_MAX_SOCKET_PATH_BYTES) {
@@ -342,6 +383,12 @@ export function validatePrivateSocketPath(
   if (!socketPath || hasControlChars(socketPath)) {
     return { ok: false, reason: "invalid socket path" };
   }
+  if (isWindowsNamedPipePath(socketPath)) {
+    // Windows Named Pipes live in the kernel pipe namespace rather than the
+    // filesystem; never call lstatSync/unlinkSync/chmod on them. Access control
+    // is enforced by the kernel Owner-only DACL plus the 256-bit auth token.
+    return { ok: true, parentDir: "" };
+  }
   const resolvedSocket = path.resolve(socketPath);
   const parentDir = path.dirname(resolvedSocket);
   let parentInfo: Stats;
@@ -406,6 +453,7 @@ export function validatePrivateSocketPath(
 export function readDesktopBridgeToken(
   tokenPath: string,
   expectedUid = defaultEffectiveUid(),
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   if (!tokenPath || hasControlChars(tokenPath)) return undefined;
   const resolvedToken = path.resolve(tokenPath);
@@ -415,10 +463,16 @@ export function readDesktopBridgeToken(
     if (
       parentInfo.isSymbolicLink() ||
       !parentInfo.isDirectory() ||
-      parentInfo.uid !== expectedUid ||
-      (parentInfo.mode & 0o077) !== 0
+      (platform !== "win32" &&
+        (parentInfo.uid !== expectedUid || (parentInfo.mode & 0o077) !== 0))
     ) {
       return undefined;
+    }
+    if (platform === "win32") {
+      const tokenInfo = lstatSync(resolvedToken);
+      if (tokenInfo.isSymbolicLink() || !tokenInfo.isFile()) {
+        return undefined;
+      }
     }
   } catch {
     return undefined;
@@ -435,8 +489,8 @@ export function readDesktopBridgeToken(
     if (
       !info.isFile() ||
       info.nlink !== 1 ||
-      info.uid !== expectedUid ||
-      (info.mode & 0o077) !== 0 ||
+      (platform !== "win32" &&
+        (info.uid !== expectedUid || (info.mode & 0o077) !== 0)) ||
       info.size <= 0 ||
       info.size > 4096
     ) {
@@ -458,11 +512,18 @@ export function readDesktopBridgeToken(
 export async function waitForSocketRemoval(
   socketPath: string,
   timeoutMs: number,
+  tokenPath?: string,
 ): Promise<void> {
+  const probePath = isWindowsNamedPipePath(socketPath)
+    ? tokenPath && !isWindowsNamedPipePath(tokenPath)
+      ? tokenPath
+      : undefined
+    : socketPath;
+  if (!probePath) return;
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (Date.now() < deadline) {
     try {
-      lstatSync(socketPath);
+      lstatSync(probePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       return;
@@ -478,6 +539,7 @@ export function removeStaleSocketQuietly(
   socketPath: string,
   expectedUid = defaultEffectiveUid(),
 ): void {
+  if (isWindowsNamedPipePath(socketPath)) return;
   if (!validatePrivateSocketPath(socketPath, expectedUid).ok) return;
   try {
     unlinkSync(socketPath);
@@ -529,12 +591,15 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
   socketPath,
   options,
 ) => {
+  const platform = options?.platform ?? process.platform;
   const expectedUid = options?.expectedUid ?? defaultEffectiveUid();
-  if (!validatePrivateSocketPath(socketPath, expectedUid).ok) return undefined;
-  const authToken = readDesktopBridgeToken(
-    desktopBridgeTokenPath(socketPath),
-    expectedUid,
-  );
+  const isNamedPipe = isWindowsNamedPipePath(socketPath);
+  if (!isNamedPipe && !validatePrivateSocketPath(socketPath, expectedUid).ok) {
+    return undefined;
+  }
+  const tokenPath = options?.tokenPath ?? desktopBridgeTokenPath(socketPath);
+  if (!tokenPath) return undefined;
+  const authToken = readDesktopBridgeToken(tokenPath, expectedUid, platform);
   if (!authToken) return undefined;
 
   const timeoutMs = options?.connectTimeoutMs ?? ATTACH_CONNECT_TIMEOUT_MS;
@@ -554,7 +619,7 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
     const onConnect = (): void => finish(conn);
     const onError = (error: NodeJS.ErrnoException): void => {
       conn.destroy();
-      if (error.code === "ECONNREFUSED") {
+      if (!isNamedPipe && error.code === "ECONNREFUSED") {
         removeStaleSocketQuietly(socketPath, expectedUid);
       }
       finish(undefined);
@@ -597,8 +662,8 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
     rl.close();
     if (detached) return;
     if (stopping) {
-      void waitForSocketRemoval(socketPath, stopGraceMs).finally(() =>
-        notifyExit(0),
+      void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).finally(
+        () => notifyExit(0),
       );
       return;
     }
@@ -645,8 +710,8 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
         socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
       }
       if (socket.destroyed) {
-        void waitForSocketRemoval(socketPath, stopGraceMs).finally(() =>
-          notifyExit(0),
+        void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).finally(
+          () => notifyExit(0),
         );
       }
     },

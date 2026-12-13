@@ -682,4 +682,36 @@ describe("resolveColdStartDaemonLaunch", () => {
       toolsNodePath: desktopNode,
     });
   });
+
+  it("skips .staging- temp directories when scanning store/runtime/node (Round-2 Polish #2)", async () => {
+    const root = await makeTempDir("linger-skip-staging-node-");
+    const home = path.join(root, "home");
+    const stagingNode = path.join(
+      home,
+      "store",
+      "runtime",
+      "node",
+      "0000000000000000.staging-999-abcd1234",
+      "node",
+    );
+    const publishedNode = path.join(
+      home,
+      "store",
+      "runtime",
+      "node",
+      "abcdef0123456789",
+      "node",
+    );
+    await mkdir(path.dirname(stagingNode), { recursive: true });
+    await mkdir(path.dirname(publishedNode), { recursive: true });
+    await writeFile(stagingNode, "partial", "utf8");
+    await writeFile(publishedNode, "ready", "utf8");
+
+    const resolved = resolveToolsNodePath({
+      home,
+      platform: "darwin",
+      env: {},
+    });
+    expect(resolved).toBe(publishedNode);
+  });
 });

@@ -4,37 +4,150 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"strings"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/Microsoft/go-winio"
 )
 
-var errDesktopBridgeUnsupported = errors.New("desktop control socket is unsupported on this platform")
+const (
+	desktopBridgePipePrefix     = `\\.\pipe\`
+	desktopBridgePipeNamePrefix = `\\.\pipe\linger-desktop-bridge-`
+	desktopBridgePipeDigestLen  = 32
+)
 
 func desktopBridgeSupported() bool {
-	return false
+	return true
 }
 
-type desktopBridge struct{}
-
-func newDesktopBridge(desktopBridgeOptions) *desktopBridge {
-	return &desktopBridge{}
+func isWindowsNamedPipePath(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) <= len(desktopBridgePipePrefix) {
+		return false
+	}
+	if !strings.EqualFold(trimmed[:len(desktopBridgePipePrefix)], desktopBridgePipePrefix) {
+		return false
+	}
+	name := trimmed[len(desktopBridgePipePrefix):]
+	if name == "" || strings.ContainsAny(name, `\/`+"\x00\r\n") {
+		return false
+	}
+	return true
 }
 
-func (*desktopBridge) SetComputerUseHandlers(func(string, int), func()) {}
-
-func (*desktopBridge) SetUpdateDrainHandlers(func(string), func(), func(string)) {}
-
-func (*desktopBridge) SetUpdateDrainSnapshotHandler(func(string) (bool, int, int)) {}
-
-func (*desktopBridge) Start(context.Context, desktopStatusSource, func(reason string)) error {
-	return errDesktopBridgeUnsupported
+// desktopBridgeSocketPath returns the deterministic Owner-ACL Windows Named Pipe
+// path for a daemon state directory, matching Desktop's desktopBridgeSocketPath()
+// byte-for-byte.
+func desktopBridgeSocketPath(stateDirectory string) (string, error) {
+	absolute, err := filepath.Abs(stateDirectory)
+	if err != nil {
+		return "", err
+	}
+	normalized := strings.ToLower(filepath.ToSlash(absolute))
+	sum := sha256.Sum256([]byte(normalized))
+	return desktopBridgePipeNamePrefix + hex.EncodeToString(sum[:])[:desktopBridgePipeDigestLen], nil
 }
 
-func (*desktopBridge) Close() error {
+func desktopBridgeDefaultTokenPath(_ string, stateDir string) string {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Join(trimmed, desktopBridgeTokenName)
+}
+
+func normalizeDesktopBridgeSocketArg(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || isWindowsNamedPipePath(trimmed) {
+		return trimmed
+	}
+	if absSocket, err := filepath.Abs(trimmed); err == nil {
+		return absSocket
+	}
+	return trimmed
+}
+
+func verifyDesktopPeer(_ net.Conn) error {
+	// Windows Named Pipe DACL (windowsBridgePipeSDDL) enforces same-user access
+	// at kernel open time, and the NDJSON hello handshake validates the 256-bit
+	// auth token stored in the Owner-ACL token file.
 	return nil
 }
 
-func (*desktopBridge) LingerPermissions(context.Context, string, string) ([]localtools.LingerPermission, error) {
-	return nil, localtools.ErrLingerBridgeUnavailable
+func isDesktopBridgeClosedErr(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, winio.ErrFileClosed) ||
+		errors.Is(err, winio.ErrPipeListenerClosed)
+}
+
+func probeWindowsDesktopBridgePipe(ctx context.Context, pipePath string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, desktopBridgeProbeTimeout)
+	defer cancel()
+	probe, err := winio.DialPipeContext(probeCtx, pipePath)
+	if err != nil {
+		return false
+	}
+	_ = probe.Close()
+	return true
+}
+
+func bindDesktopBridge(
+	ctx context.Context,
+	rawPipe, rawToken, authToken string,
+) (desktopBridgeTransport, error) {
+	pipePath := strings.TrimSpace(rawPipe)
+	if !isWindowsNamedPipePath(pipePath) {
+		return desktopBridgeTransport{}, errors.New("desktop bridge socket on Windows must be a local named pipe path")
+	}
+	tokenPath := strings.TrimSpace(rawToken)
+	if tokenPath == "" {
+		return desktopBridgeTransport{}, errors.New("desktop bridge token path is required on Windows")
+	}
+	var err error
+	tokenPath, err = filepath.Abs(tokenPath)
+	if err != nil {
+		return desktopBridgeTransport{}, err
+	}
+	if err := ensureWindowsBridgeTokenDir(filepath.Dir(tokenPath)); err != nil {
+		return desktopBridgeTransport{}, err
+	}
+	if probeWindowsDesktopBridgePipe(ctx, pipePath) {
+		return desktopBridgeTransport{}, errDesktopBridgeInUse
+	}
+	descriptor, err := windowsBridgePipeSDDL()
+	if err != nil {
+		return desktopBridgeTransport{}, fmt.Errorf("desktop bridge pipe security descriptor: %w", err)
+	}
+	listener, err := winio.ListenPipe(pipePath, &winio.PipeConfig{
+		SecurityDescriptor: descriptor,
+		InputBufferSize:    65536,
+		OutputBufferSize:   65536,
+	})
+	if err != nil {
+		if probeWindowsDesktopBridgePipe(ctx, pipePath) {
+			return desktopBridgeTransport{}, errDesktopBridgeInUse
+		}
+		return desktopBridgeTransport{}, err
+	}
+	if err := writeWindowsBridgeToken(tokenPath, authToken); err != nil {
+		_ = listener.Close()
+		return desktopBridgeTransport{}, fmt.Errorf("write windows desktop bridge auth token: %w", err)
+	}
+	return desktopBridgeTransport{
+		listener:   listener,
+		socketPath: pipePath,
+		tokenPath:  tokenPath,
+	}, nil
+}
+
+func cleanupDesktopBridgeTransport(_ string, tokenPath string) error {
+	if tokenPath == "" {
+		return nil
+	}
+	return removeWindowsBridgeToken(tokenPath)
 }

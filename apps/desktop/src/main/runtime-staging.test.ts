@@ -25,6 +25,7 @@ import {
   stageDaemonBinary,
   stageShellRuntimeAssets,
   stageTeamhubCliDirectory,
+  stageWindowsRuntimeTools,
 } from "./runtime-staging.js";
 import {
   resolveIsolatedCliNodePath,
@@ -343,60 +344,268 @@ describe("runtime-staging", () => {
     expect(existsSync(third.windowSharePath!)).toBe(true);
   });
 
-  it("stages bundled node outside the app bundle on POSIX and skips runtime staging on win32 (P0-1 / P1-6)", async () => {
-    const root = await makeTempDir("linger-stage-node-win32-");
+  it("stages full Windows runtime assets (daemon.exe, computer-tools, teamhub-cli, node.exe, pwsh, git-bash) outside installDir (Phase 1B)", async () => {
+    const root = await makeTempDir("linger-stage-win32-full-");
     const home = path.join(root, "home");
-    const resources = path.join(root, "LingerX.app", "Contents", "Resources");
-    const nodeSrc = path.join(resources, "runtime", "bin", "node");
+    const installDir = path.join(root, "LingerX");
+    const resources = path.join(installDir, "resources");
+    const nodeSrc = path.join(resources, "runtime", "bin", "node.exe");
     const daemonSrc = path.join(
       resources,
       "computer",
-      "linger-computer-daemon",
+      "linger-computer-daemon.exe",
     );
     const toolsSrc = createFakeComputerTools(path.join(resources, "cli"), "v1");
     const cliSrc = path.join(resources, "app", "dist", "teamhub-cli");
-    mkdirSync(path.dirname(nodeSrc), { recursive: true });
-    mkdirSync(path.dirname(daemonSrc), { recursive: true });
+    const pwshExe = path.join(resources, "runtime", "pwsh", "pwsh.exe");
+    const gitBashExe = path.join(
+      resources,
+      "runtime",
+      "git-bash",
+      "bin",
+      "bash.exe",
+    );
+    for (const file of [nodeSrc, daemonSrc, pwshExe, gitBashExe]) {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `MZ-${path.basename(file)}`, "utf8");
+    }
     mkdirSync(cliSrc, { recursive: true });
-    writeFileSync(nodeSrc, "#!/bin/sh\necho node\n", "utf8");
-    writeFileSync(daemonSrc, "#!/bin/sh\necho daemon\n", "utf8");
-    writeFileSync(path.join(cliSrc, "teamhub"), "#!/bin/sh\n", "utf8");
+    writeFileSync(path.join(cliSrc, "teamhub.exe"), "MZ-teamhub", "utf8");
 
+    // Direct Windows node.exe staging outside installDir.
     const stagedNode = await stageBundledNodeBinary({
       home,
       sourcePath: nodeSrc,
-      platform: "darwin",
+      platform: "win32",
     });
     expect(stagedNode).toBeDefined();
     expect(existsSync(stagedNode!.path)).toBe(true);
-    expect(isPathInsideRoots(stagedNode!.path, [resources])).toBe(false);
+    expect(isPathInsideRoots(stagedNode!.path, [installDir], "win32")).toBe(
+      false,
+    );
 
-    // Windows skips pre-staging and shell runtime staging in Phase 1A so
-    // Windows pwsh.exe / git-bash path resolution remains intact.
+    // Direct Windows portable tools staging + reuse + prune lease protection.
+    const winTools1 = await stageWindowsRuntimeTools({
+      home,
+      resourcesRuntimeDir: path.join(resources, "runtime"),
+      platform: "win32",
+    });
+    expect(winTools1).toBeDefined();
+    expect(winTools1!.reused).toBe(false);
+    expect(existsSync(path.join(winTools1!.dir, "pwsh", "pwsh.exe"))).toBe(
+      true,
+    );
     expect(
-      await prestageRuntimeFromUpdateBundle({
-        home,
-        stagedBundle: path.join(root, "LingerX.app"),
-        platform: "win32",
-      }),
-    ).toBeUndefined();
+      existsSync(path.join(winTools1!.dir, "git-bash", "bin", "bash.exe")),
+    ).toBe(true);
+    expect(existsSync(`${winTools1!.dir}.verified.json`)).toBe(true);
+    expect(isPathInsideRoots(winTools1!.dir, [installDir], "win32")).toBe(
+      false,
+    );
 
+    const winTools2 = await stageWindowsRuntimeTools({
+      home,
+      resourcesRuntimeDir: path.join(resources, "runtime"),
+      platform: "win32",
+    });
+    expect(winTools2!.reused).toBe(true);
+    expect(winTools2!.dir).toBe(winTools1!.dir);
+
+    // Pre-staging from an unpacked Windows update bundle stages every asset.
+    const prestaged = await prestageRuntimeFromUpdateBundle({
+      home,
+      stagedBundle: installDir,
+      platform: "win32",
+    });
+    expect(prestaged).toBeDefined();
+    expect(prestaged!.daemon.path).toMatch(/linger-computer-daemon\.exe$/);
+    expect(prestaged!.node?.path).toMatch(/node\.exe$/);
+    expect(prestaged!.computerTools?.dir).toBeTruthy();
+    expect(prestaged!.teamhubCli?.dir).toBeTruthy();
+    expect(prestaged!.windowsRuntime?.dir).toBe(winTools1!.dir);
+
+    // prepareStagedShellRuntime stages all Windows assets outside installDir.
     const winPrepared = await prepareStagedShellRuntime({
       isPackaged: true,
       platform: "win32",
       activeLocalHome: home,
-      execPath: "C:\\Program Files\\LingerX\\LingerX.exe",
+      execPath: path.join(installDir, "LingerX.exe"),
       resourcesPath: resources,
       shellDaemonPath: daemonSrc,
       rawComputerToolsDir: toolsSrc,
       rawTeamhubCliDir: cliSrc,
-      updateInstall: undefined,
+      updateInstall: { kind: "windows-setup", installDir },
       log: { info: () => {}, warn: () => {}, error: () => {} },
     });
-    expect(winPrepared.daemonPath).toBe(daemonSrc);
-    expect(winPrepared.computerToolsDir).toBe(toolsSrc);
-    expect(winPrepared.teamhubCliDir).toBe(cliSrc);
-    expect(winPrepared.stagedNodePath).toBeUndefined();
+    expect(
+      isPathInsideRoots(
+        winPrepared.daemonPath,
+        winPrepared.installBundleRoots,
+        "win32",
+      ),
+    ).toBe(false);
+    expect(
+      isPathInsideRoots(
+        winPrepared.computerToolsDir,
+        winPrepared.installBundleRoots,
+        "win32",
+      ),
+    ).toBe(false);
+    expect(
+      isPathInsideRoots(
+        winPrepared.teamhubCliDir,
+        winPrepared.installBundleRoots,
+        "win32",
+      ),
+    ).toBe(false);
+    expect(winPrepared.stagedNodePath).toBeDefined();
+    expect(
+      isPathInsideRoots(
+        winPrepared.stagedNodePath!,
+        winPrepared.installBundleRoots,
+        "win32",
+      ),
+    ).toBe(false);
+    expect(winPrepared.windowsRuntimeDir).toBe(winTools1!.dir);
+    expect(winPrepared.hasBundledWindowsRuntime).toBe(true);
+
+    // pruneStagedRuntimes protects leased win-runtime dir and removes unreferenced old copy.
+    const staleWinRuntime = path.join(
+      home,
+      "store",
+      "runtime",
+      "win-runtime",
+      "0000000000000000",
+    );
+    mkdirSync(staleWinRuntime, { recursive: true });
+    writeFileSync(`${staleWinRuntime}.verified.json`, "{}", "utf8");
+    const oldTime = new Date(Date.now() - 48 * 60 * 60_000);
+    utimesSync(staleWinRuntime, oldTime, oldTime);
+    const pruned = await pruneStagedRuntimes(home, {
+      keepPaths: [winTools1!.dir],
+      platform: "win32",
+    });
+    expect(pruned.removed).toContain("win-runtime/0000000000000000");
+    expect(existsSync(winTools1!.dir)).toBe(true);
+    expect(existsSync(staleWinRuntime)).toBe(false);
+  });
+
+  it("enforces fail-closed Windows survival gate across daemon, tools, CLI, Node, and pwsh/git-bash paths (Phase 1B)", async () => {
+    const root = await makeTempDir("linger-win-survival-gate-");
+    const installDir = path.join(root, "LingerX");
+    const safeRoot = path.join(root, "home", "store", "runtime");
+    const safeTools = path.join(safeRoot, "computer-tools", "abc");
+    const safeCli = path.join(safeRoot, "teamhub-cli", "abc");
+    const safeWinRuntime = path.join(safeRoot, "win-runtime", "abc");
+    const inInstallWinRuntime = path.join(installDir, "resources", "runtime");
+    for (const d of [safeTools, safeCli, safeWinRuntime, inInstallWinRuntime]) {
+      mkdirSync(d, { recursive: true });
+    }
+
+    const makeWinDaemon = (overrides: {
+      protocol?: number;
+      detachable?: boolean;
+      executablePath?: string;
+      computerToolsDir?: string;
+      teamhubCliDirectory?: string;
+      cliNodePath?: string;
+      toolsNodePath?: string;
+      windowsRuntimeDir?: string;
+      omitToolsNodePath?: boolean;
+      omitWindowsRuntimeDir?: boolean;
+    }) =>
+      ({
+        canDetachForUpdate: () => overrides.detachable ?? true,
+        observedBridgeProtocolVersion: () => overrides.protocol ?? 1,
+        attachedAppVersion: () => "0.17.0",
+        activeRuntimePaths: () => ({
+          executablePath:
+            overrides.executablePath ??
+            path.join(safeRoot, "daemon", "abc", "linger-computer-daemon.exe"),
+          computerToolsDir: overrides.computerToolsDir ?? safeTools,
+          teamhubCliDirectory: overrides.teamhubCliDirectory ?? safeCli,
+          cliNodePath:
+            overrides.cliNodePath ??
+            path.join(safeRoot, "node", "abc", "node.exe"),
+          ...(overrides.omitToolsNodePath
+            ? {}
+            : {
+                toolsNodePath:
+                  overrides.toolsNodePath ??
+                  path.join(safeRoot, "node", "abc", "node.exe"),
+              }),
+          ...(overrides.omitWindowsRuntimeDir
+            ? {}
+            : {
+                windowsRuntimeDir:
+                  overrides.windowsRuntimeDir ?? safeWinRuntime,
+              }),
+        }),
+      }) as unknown as ComputerDaemonModule;
+
+    const assessWin = (
+      daemon: ComputerDaemonModule,
+      effectiveWindowsRuntimeDir = safeWinRuntime,
+    ) =>
+      createCanSurviveShellRestart({
+        platform: "win32",
+        shellVersion: "0.17.0",
+        installBundleRoots: [installDir],
+        effectiveComputerToolsDir: safeTools,
+        effectiveTeamhubCliDir: safeCli,
+        effectiveWindowsRuntimeDir,
+        hasBundledWindowsRuntime: true,
+        getDaemon: () => daemon,
+        getBundleStore: () => undefined,
+      })({
+        targetVersion: "0.17.1",
+        minCompatibleBridgeProtocol: 1,
+      });
+
+    // All Windows paths staged outside installDir + protocol 1 -> eligible!
+    expect(await assessWin(makeWinDaemon({}))).toEqual({ eligible: true });
+
+    // Missing LINGER_WINDOWS_RUNTIME_DIR (e.g. first hop from pre-Phase-1B daemon) -> fail closed!
+    expect(
+      await assessWin(makeWinDaemon({ omitWindowsRuntimeDir: true })),
+    ).toEqual({ eligible: false, reason: "unsafe_runtime_path" });
+
+    // Unstaged pwsh/git-bash inside installDir -> fail closed!
+    expect(
+      await assessWin(
+        makeWinDaemon({ windowsRuntimeDir: inInstallWinRuntime }),
+        inInstallWinRuntime,
+      ),
+    ).toEqual({ eligible: false, reason: "unsafe_runtime_path" });
+
+    // Missing toolsNodePath on Windows -> fail closed!
+    expect(await assessWin(makeWinDaemon({ omitToolsNodePath: true }))).toEqual(
+      { eligible: false, reason: "unsafe_runtime_path" },
+    );
+
+    // Daemon exe still inside installDir -> fail closed!
+    expect(
+      await assessWin(
+        makeWinDaemon({
+          executablePath: path.join(
+            installDir,
+            "resources",
+            "computer",
+            "linger-computer-daemon.exe",
+          ),
+        }),
+      ),
+    ).toEqual({ eligible: false, reason: "unsafe_runtime_path" });
+
+    // Unobserved protocol or non-detachable -> fail closed!
+    expect(await assessWin(makeWinDaemon({ protocol: 0 }))).toEqual({
+      eligible: false,
+      reason: "incompatible_protocol",
+    });
+    expect(await assessWin(makeWinDaemon({ detachable: false }))).toEqual({
+      eligible: false,
+      reason: "daemon_not_detachable",
+    });
   });
 
   it("fails closed in createCanSurviveShellRestart when CLI/Node paths sit inside install roots or protocol is unobserved/0 (P1-6)", async () => {

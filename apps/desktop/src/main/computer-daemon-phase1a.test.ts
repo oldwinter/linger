@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +9,13 @@ import { describe, expect, it, vi } from "vitest";
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
+  DESKTOP_BRIDGE_TOKEN_NAME,
+  DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX,
+  desktopBridgeSocketPath,
+  desktopBridgeTokenPath,
+  isWindowsNamedPipePath,
+  spawnDaemon,
+  validatePrivateSocketPath,
   type DaemonChild,
   type SpawnDaemonLaunchOptions,
 } from "./computer-daemon.js";
@@ -397,7 +406,18 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
         // must not overwrite status-driven running/modelInvokes counters.
         expect(daemon.running()).toBe(0);
         expect(daemon.modelInvokes()).toBe(0);
+
+        // Round-2 Polish #3: #terminate() via stop() synchronously resolves any
+        // pending enterUpdateDrainConfirmed() without waiting for the 1.5s timeout.
+        const pendingAck = daemon.enterUpdateDrainConfirmed(
+          "update_install",
+          1_500,
+        );
+        const stopStarted = Date.now();
         await daemon.stop("quit");
+        const unconfirmed = await pendingAck;
+        expect(Date.now() - stopStarted).toBeLessThan(400);
+        expect(unconfirmed.confirmed).toBe(false);
       }
 
       // Case 7 (P2-1): Slow expectedBinarySha256 hash does NOT delay waitForInitialAttach().
@@ -449,6 +469,95 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
         );
         expect(daemon.pendingBinaryRotation()).toBe(true);
         await daemon.stop("quit");
+      }
+
+      // Case 8 (Phase 1B): Windows Named Pipe symmetry, token path resolution,
+      // zero-fs pipe validation, and detached spawnDaemon options.
+      {
+        const winState = "C:\\Users\\Alice\\AppData\\Roaming\\Linger\\state";
+        const winPipe = desktopBridgeSocketPath(winState, {
+          platform: "win32",
+        });
+        const wantDigest = createHash("sha256")
+          .update("c:/users/alice/appdata/roaming/linger/state")
+          .digest("hex")
+          .slice(0, 32);
+        expect(winPipe).toBe(
+          `${DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX}${wantDigest}`,
+        );
+        expect(isWindowsNamedPipePath(winPipe!)).toBe(true);
+        expect(isWindowsNamedPipePath("/tmp/linger/desktop-bridge.sock")).toBe(
+          false,
+        );
+        expect(desktopBridgeTokenPath(winPipe!, winState)).toBe(
+          path.win32.join(winState, DESKTOP_BRIDGE_TOKEN_NAME),
+        );
+        expect(validatePrivateSocketPath(winPipe!)).toEqual({
+          ok: true,
+          parentDir: "",
+        });
+
+        const winStateDir = path.join(directory, "win-spawn", "state");
+        const pipePath = desktopBridgeSocketPath(winStateDir, {
+          platform: "win32",
+        });
+        expect(desktopBridgeTokenPath(pipePath!, winStateDir)).toBe(
+          path.join(path.resolve(winStateDir), DESKTOP_BRIDGE_TOKEN_NAME),
+        );
+        let captured:
+          | {
+              command: string;
+              args: readonly string[];
+              options: Record<string, unknown>;
+            }
+          | undefined;
+        const winChild = spawnDaemon(
+          "C:\\Users\\me\\.linger\\store\\runtime\\daemon\\abc\\linger-computer-daemon.exe",
+          path.join(directory, "win-spawn.log"),
+          {
+            platform: "win32",
+            connectTimeoutMs: 50,
+            spawnProcess: ((
+              command: string,
+              args: readonly string[],
+              options: Record<string, unknown>,
+            ) => {
+              captured = { command, args, options };
+              return Object.assign(new EventEmitter(), {
+                pid: 4242,
+                exitCode: null,
+                signalCode: null,
+                kill: () => true,
+                unref: () => {},
+              });
+            }) as never,
+          },
+        )(
+          path.join(directory, "win-spawn", "config.json"),
+          { TEST_ENV: "1" },
+          {
+            desktopSocket: pipePath!,
+            desktopTokenPath: path.join(winStateDir, DESKTOP_BRIDGE_TOKEN_NAME),
+          },
+        );
+        expect(captured).toEqual({
+          command:
+            "C:\\Users\\me\\.linger\\store\\runtime\\daemon\\abc\\linger-computer-daemon.exe",
+          args: [
+            "--config",
+            path.join(directory, "win-spawn", "config.json"),
+            "--desktop-socket",
+            pipePath!,
+          ],
+          options: {
+            cwd: path.join(directory, "win-spawn"),
+            env: { TEST_ENV: "1" },
+            stdio: "ignore",
+            detached: true,
+            windowsHide: true,
+          },
+        });
+        await winChild.detach?.();
       }
     } finally {
       rmSync(directory, { recursive: true, force: true });

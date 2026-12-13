@@ -379,4 +379,106 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
     expect(order).toEqual(["seed"]);
     await harness.coordinator.stop();
   });
+
+  it("completes forceSwitchNow() when clicked during an in-flight non-force drain_ack RTT (Round-2 Polish #4)", async () => {
+    const order: string[] = [];
+    let resolveDrainAck!: (ack: {
+      confirmed: boolean;
+      draining: boolean;
+      activeOperations: number;
+      activeModelInvokes: number;
+    }) => void;
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 10,
+      drainSettleMs: 5,
+      onDrainConfirmed: () =>
+        new Promise((resolve) => {
+          resolveDrainAck = resolve;
+        }),
+      onBackend: async () => {
+        order.push("backend");
+      },
+      onSeed: async () => {
+        order.push("seed");
+      },
+    });
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+    harness.coordinator.registerPending({
+      component: "seed",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+
+    await vi.waitFor(() => expect(resolveDrainAck).toBeDefined());
+    // User clicks "Interrupt & Switch Now" while drain_ack is still in flight.
+    harness.setWork(1, 0);
+    const forcePromise = harness.coordinator.forceSwitchNow();
+    // In-flight drain_ack resolves reporting busy work.
+    resolveDrainAck({
+      confirmed: true,
+      draining: true,
+      activeOperations: 1,
+      activeModelInvokes: 0,
+    });
+
+    expect(await forcePromise).toBe(true);
+    expect(harness.interrupted).toEqual(["update_install"]);
+    expect(order).toEqual(["backend", "seed"]);
+    expect(harness.coordinator.state().phase).toBe("idle");
+    await harness.coordinator.stop();
+  });
+
+  it("aborts cutover and releases drain fence if cancelDrain() fires during an in-flight drain_ack RTT (Round-2 Polish #4)", async () => {
+    const order: string[] = [];
+    let resolveDrainAck!: (ack: {
+      confirmed: boolean;
+      draining: boolean;
+      activeOperations: number;
+      activeModelInvokes: number;
+    }) => void;
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 60_000,
+      drainSettleMs: 5,
+      onDrainConfirmed: () =>
+        new Promise((resolve) => {
+          resolveDrainAck = resolve;
+        }),
+      onBackend: async () => {
+        order.push("backend");
+      },
+    });
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+    harness.coordinator.requestDrainAndSwitch();
+    await vi.waitFor(() => expect(resolveDrainAck).toBeDefined());
+
+    // User cancels manual drain while drain_ack is still in flight.
+    harness.coordinator.cancelDrain();
+    resolveDrainAck({
+      confirmed: true,
+      draining: true,
+      activeOperations: 0,
+      activeModelInvokes: 0,
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(order).toEqual([]);
+    expect(harness.coordinator.state().phase).toBe("pending");
+    expect(harness.coordinator.state().mode).toBe("natural_idle");
+    expect(harness.drainEvents.at(-1)).toBe("exit");
+    await harness.coordinator.stop();
+  });
 });

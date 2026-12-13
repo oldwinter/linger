@@ -230,9 +230,13 @@ export interface UpdaterOptions {
   readonly restart: (options?: {
     readonly cleanRestart?: boolean;
   }) => Promise<void>;
-  // Stops modules and quits without relaunching: the setup program, already
-  // running, replaces the files and starts the new version.
-  readonly quit: () => Promise<void>;
+  // Stops modules and quits without relaunching: the setup program or Windows
+  // archive apply helper replaces the files and starts the new version.
+  // `cleanRestart: true` tells QuitGuard to terminate the daemon instead of
+  // detaching it (used for breaking updates, forced installs, or fail-closed paths).
+  readonly quit: (options?: {
+    readonly cleanRestart?: boolean;
+  }) => Promise<void>;
   // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
   // Now") install so active runs do not block applying a staged update.
   readonly stopTasksBeforeUpdate?: () => Promise<StopTasksBeforeUpdateResult | void>;
@@ -2520,24 +2524,32 @@ export class UpdaterModule implements Module {
       if (this.#stopped) return;
     }
     try {
+      let cleanRestart = false;
+      if (!surviveActiveWork) {
+        if (force || this.#staged?.requiresCleanRestart) {
+          cleanRestart = true;
+        } else if (this.#options.canSurviveShellRestart) {
+          const assessment = await this.#assessShellRestartSurvival(version);
+          if (!assessment.eligible) cleanRestart = true;
+        }
+      }
       if (this.#staged?.mode === "windows-archive") {
         await this.#runWindowsArchiveApply();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
-        await this.#options.quit();
+        if (cleanRestart) {
+          await this.#options.quit({ cleanRestart: true });
+        } else {
+          await this.#options.quit();
+        }
       } else if (this.#options.install?.kind === "windows-setup") {
         await this.#runSetup();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
-        await this.#options.quit();
-      } else {
-        let cleanRestart = false;
-        if (!surviveActiveWork) {
-          if (force || this.#staged?.requiresCleanRestart) {
-            cleanRestart = true;
-          } else if (this.#options.canSurviveShellRestart) {
-            const assessment = await this.#assessShellRestartSurvival(version);
-            if (!assessment.eligible) cleanRestart = true;
-          }
+        if (cleanRestart) {
+          await this.#options.quit({ cleanRestart: true });
+        } else {
+          await this.#options.quit();
         }
+      } else {
         await this.#swap();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
         if (cleanRestart) {

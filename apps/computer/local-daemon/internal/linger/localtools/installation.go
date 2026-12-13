@@ -72,6 +72,16 @@ func resolveNodeRuntime(root, executable string) string {
 	return node
 }
 
+func resolveWindowsRuntimeDir() string {
+	if raw, ok := os.LookupEnv("LINGER_WINDOWS_RUNTIME_DIR"); ok {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" && filepath.IsAbs(trimmed) {
+			return filepath.Clean(trimmed)
+		}
+	}
+	return ""
+}
+
 // Installed resolves only sibling release assets and verifies their frozen
 // manifest. An unbundled development daemon has no implicit PATH fallback.
 func Installed(executable string) (*Installation, error) {
@@ -172,15 +182,23 @@ func Installed(executable string) (*Installation, error) {
 		if toolsRoot := filepath.Dir(filepath.Dir(tools)); toolsRoot != root {
 			roots = append(roots, toolsRoot)
 		}
+		var pwshCandidates []string
+		var gitBashCandidates []string
+		if winRuntimeDir := resolveWindowsRuntimeDir(); winRuntimeDir != "" {
+			pwshCandidates = append(pwshCandidates, filepath.Join(winRuntimeDir, "pwsh", "pwsh.exe"))
+			gitBashCandidates = append(gitBashCandidates, filepath.Join(winRuntimeDir, "git-bash", "bin", "bash.exe"))
+		}
 		for _, candidateRoot := range roots {
-			pwsh := filepath.Join(candidateRoot, "runtime", "pwsh", "pwsh.exe")
+			pwshCandidates = append(pwshCandidates, filepath.Join(candidateRoot, "runtime", "pwsh", "pwsh.exe"))
+			gitBashCandidates = append(gitBashCandidates, filepath.Join(candidateRoot, "runtime", "git-bash", "bin", "bash.exe"))
+		}
+		for _, pwsh := range pwshCandidates {
 			if info, e := os.Stat(pwsh); e == nil && info.Mode().IsRegular() {
 				installed.PowerShellPath = pwsh
 				break
 			}
 		}
-		for _, candidateRoot := range roots {
-			gitBash := filepath.Join(candidateRoot, "runtime", "git-bash", "bin", "bash.exe")
+		for _, gitBash := range gitBashCandidates {
 			if info, e := os.Stat(gitBash); e == nil && info.Mode().IsRegular() {
 				installed.GitBashPath = gitBash
 				break
