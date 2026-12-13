@@ -1,6 +1,7 @@
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 
 import type { StatusTone } from "./status.js";
+import { sanitizeFrameIndex } from "./tray-sanitize.js";
 
 // Draws the tray icon for a status from the Linger logo at 16 and 32 px,
 // so there are no binary assets per state. macOS gets a monochrome template
@@ -46,6 +47,7 @@ const LINGER_PURPLE_TOP: Rgb = [165, 122, 242]; // #A57AF2
 const LINGER_PURPLE_BOTTOM: Rgb = [122, 69, 208]; // #7A45D0
 const LINGER_SHADOW_RIM: Rgb = [25, 10, 50];
 const NEEDS_YOU_DOT: Rgb = [245, 158, 11]; // #F59E0B
+const BUSY_DOT_RADII = [1.9, 2.3, 2.7] as const;
 const DOT: Record<StatusTone, Rgb> = {
   online: [47, 158, 68],
   busy: [238, 110, 40],
@@ -169,7 +171,7 @@ export const renderTrayIcon = (spec: TrayIconSpec): Buffer => {
   const dotRadius = spec.computerUseActive
     ? 2.6
     : tone === "busy"
-      ? [1.9, 2.3, 2.7][(spec.frame ?? 0) % 3]!
+      ? BUSY_DOT_RADII[sanitizeFrameIndex(spec.frame, BUSY_DOT_RADII.length)]!
       : 2.6;
   const dotColor = spec.computerUseActive
     ? LINGER_PURPLE_LIGHT

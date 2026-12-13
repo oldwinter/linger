@@ -16,6 +16,11 @@ import {
 } from "./pocket-handoff.js";
 import type { StatusSummary } from "./status.js";
 import { trayMessages as m } from "./tray.messages.js";
+import {
+  sanitizeFiniteTimestamp,
+  sanitizeNonNegativeInt,
+  sanitizeNonNegativeNumber,
+} from "./tray-sanitize.js";
 import type { AnnouncedUpdate, UpdateState } from "./updater.js";
 
 export const ACTION_CENTER_NAVIGATE_PATH = "/__action-center";
@@ -214,13 +219,16 @@ export function resolveTrayCounts(
   if (!isOnline) {
     return { needsYouCount: 0, runningCount: 0 };
   }
-  const localRunning = Math.max(0, Math.floor(status.running));
+  const localRunning = sanitizeNonNegativeInt(status.running);
   if (!activity) {
     return { needsYouCount: 0, runningCount: localRunning };
   }
   return {
-    needsYouCount: Math.max(0, Math.floor(activity.needsYouCount)),
-    runningCount: Math.max(Math.floor(activity.runningCount), localRunning),
+    needsYouCount: sanitizeNonNegativeInt(activity.needsYouCount),
+    runningCount: Math.max(
+      sanitizeNonNegativeInt(activity.runningCount),
+      localRunning,
+    ),
   };
 }
 
@@ -282,7 +290,7 @@ export function trayToolTip(
     }
   }
   const base = t(m.tooltip, { status: input.status.label });
-  const pending = Math.max(0, Math.floor(input.unreadCount ?? 0));
+  const pending = sanitizeNonNegativeInt(input.unreadCount);
   return pending > 0
     ? `${base} · ${t(m.unreadMentions, { count: pending })}`
     : base;
@@ -323,9 +331,9 @@ function formatElapsed(
   now: number,
   t: Translate,
 ): string | undefined {
-  if (!startedAt) return undefined;
+  if (!startedAt || !Number.isFinite(now)) return undefined;
   const parsed = Date.parse(startedAt);
-  if (Number.isNaN(parsed)) return undefined;
+  if (!Number.isFinite(parsed)) return undefined;
   const diffSec = Math.max(0, Math.floor((now - parsed) / 1_000));
   if (diffSec < 60) return t(m.elapsedSeconds, { count: Math.max(1, diffSec) });
   const diffMin = Math.floor(diffSec / 60);
@@ -497,22 +505,24 @@ function privacyNetworkItem(
   t: Translate,
 ): TrayMenuItem {
   const privacy = state.activity?.networkPrivacy;
-  if (privacy?.available && privacy.pendingApprovals > 0) {
+  const pendingApprovals = sanitizeNonNegativeInt(privacy?.pendingApprovals);
+  const offDeviceBytes = sanitizeNonNegativeNumber(privacy?.offDeviceBytes);
+  if (privacy?.available && pendingApprovals > 0) {
     return {
       kind: "action",
       action: "open-network-activity",
       icon: "privacy-alert",
       label: isMac
         ? t(m.privacyNetwork)
-        : t(m.privacyNetworkPending, { count: privacy.pendingApprovals }),
+        : t(m.privacyNetworkPending, { count: pendingApprovals }),
       sublabel: t(m.privacyNetworkSublabelPending, {
-        count: privacy.pendingApprovals,
+        count: pendingApprovals,
       }),
       ...(isMac
         ? {
             badge: {
               type: "alerts" as const,
-              count: privacy.pendingApprovals,
+              count: pendingApprovals,
             },
           }
         : {}),
@@ -527,7 +537,7 @@ function privacyNetworkItem(
       sublabel: t(m.privacyNetworkSublabelLocal),
     };
   }
-  if (privacy?.available && privacy.offDeviceBytes > 0) {
+  if (privacy?.available && offDeviceBytes > 0) {
     return {
       kind: "action",
       action: "open-network-activity",
@@ -555,8 +565,11 @@ function localModelCheckupItem(
     ? { computerId: checkup.computerId }
     : {};
 
+  const regressedCount = sanitizeNonNegativeInt(checkup.regressedCount);
+  const actionableCount = sanitizeNonNegativeInt(checkup.actionableCount);
+
   if (checkup.severity === "regressed") {
-    const alertCount = Math.max(1, checkup.regressedCount);
+    const alertCount = Math.max(1, regressedCount);
     return {
       kind: "action",
       action: "open-local-model-checkup",
@@ -571,7 +584,7 @@ function localModelCheckupItem(
   }
 
   if (checkup.severity === "critical") {
-    const alertCount = Math.max(1, checkup.actionableCount);
+    const alertCount = Math.max(1, actionableCount);
     return {
       kind: "action",
       action: "open-local-model-checkup",
@@ -585,16 +598,16 @@ function localModelCheckupItem(
     };
   }
 
-  if (checkup.severity === "advisory" && checkup.actionableCount > 0) {
+  if (checkup.severity === "advisory" && actionableCount > 0) {
     return {
       kind: "action",
       action: "open-local-model-checkup",
       icon: "local-model-checkup",
       label: isMac
         ? t(m.localModelCheckup)
-        : t(m.localModelCheckupAdvisory, { count: checkup.actionableCount }),
+        : t(m.localModelCheckupAdvisory, { count: actionableCount }),
       sublabel: t(m.localModelCheckupSublabelAdvisory, {
-        count: checkup.actionableCount,
+        count: actionableCount,
       }),
       ...computerField,
     };
@@ -709,7 +722,7 @@ function worldRadioSubmenu(
 
 function airgapModeItem(state: TrayMenuState, t: Translate): TrayMenuItem {
   const enabled = Boolean(state.airgapEnabled);
-  const blocked = Math.max(0, Math.floor(state.airgapBlockedCount ?? 0));
+  const blocked = sanitizeNonNegativeInt(state.airgapBlockedCount);
   return {
     kind: "action",
     action: "toggle-airgap",
@@ -734,7 +747,7 @@ function devicesAndToolsSubmenu(
   disabled: ReadonlySet<CoreModuleId>,
   t: Translate,
 ): TrayMenuItem {
-  const pinnedCount = Math.max(0, Math.floor(state.pinnedCardCount ?? 0));
+  const pinnedCount = sanitizeNonNegativeInt(state.pinnedCardCount);
   const radioSubmenu = worldRadioSubmenu(state, t);
   const items: TrayMenuItem[] = [
     {
@@ -845,7 +858,7 @@ export const trayMenu = (
   t: Translate,
 ): TrayMenuItem[] => {
   const isMac = (state.platform ?? process.platform) === "darwin";
-  const now = state.now ?? Date.now();
+  const now = sanitizeFiniteTimestamp(state.now);
   const disabledModules = new Set<CoreModuleId>(
     state.disabledCoreModules ?? [],
   );
@@ -1163,7 +1176,9 @@ function deferredUpgradeItems(
 ): TrayMenuItem[] {
   if (!deferred || deferred.phase === "idle") return [];
   const version = deferred.targetVersion ?? "";
-  const activeCount = deferred.activeOperations + deferred.activeModelInvokes;
+  const activeCount =
+    sanitizeNonNegativeInt(deferred.activeOperations) +
+    sanitizeNonNegativeInt(deferred.activeModelInvokes);
   if (deferred.phase === "switching") {
     return [
       {

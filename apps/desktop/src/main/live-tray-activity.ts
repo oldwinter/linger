@@ -7,6 +7,12 @@ import type {
   HudNeedsYouItem,
 } from "../shared/hud-island.js";
 import type { HerdrCoreActivityTerminal } from "./herdr-core/types.js";
+import {
+  addNonNegativeBytes,
+  sanitizeFiniteTimestamp,
+  sanitizeNonNegativeInt,
+  sanitizeNonNegativeNumber,
+} from "./tray-sanitize.js";
 
 type Schemas = components["schemas"];
 type NeedsYouInboxTrackingItem = Schemas["NeedsYouInboxTrackingItem"];
@@ -496,17 +502,21 @@ export function summarizeNetworkPrivacy(
     }
   }
 
-  const cutoff = nowMs - NETWORK_ACTIVITY_WINDOW_MS;
+  const safeNowMs = sanitizeFiniteTimestamp(nowMs);
+  const cutoff = safeNowMs - NETWORK_ACTIVITY_WINDOW_MS;
   let offDeviceBytes = 0;
   for (const event of allEvents) {
-    if (typeof event.at === "number" && event.at < cutoff) continue;
-    const sent =
-      typeof event.sent === "number" && event.sent > 0 ? event.sent : 0;
-    const received =
-      typeof event.received === "number" && event.received > 0
-        ? event.received
-        : 0;
-    offDeviceBytes += sent + received;
+    if (
+      typeof event.at !== "number" ||
+      !Number.isFinite(event.at) ||
+      event.at < cutoff
+    ) {
+      continue;
+    }
+    offDeviceBytes = addNonNegativeBytes(
+      addNonNegativeBytes(offDeviceBytes, event.sent),
+      event.received,
+    );
   }
 
   return {
@@ -647,6 +657,7 @@ export function summarizeLocalModelCheckup(
     return undefined;
   }
 
+  const safeNowMs = sanitizeFiniteTimestamp(nowMs);
   const computers = Array.isArray(body.computers) ? body.computers : [];
   const eligibleComputers = computers.filter((item) => {
     if (!item || typeof item !== "object") return false;
@@ -654,10 +665,14 @@ export function summarizeLocalModelCheckup(
     if (item.status === "hidden_cloud_only") return false;
     if (item.status === "regressed" || item.rollback_recommended) return true;
     if (item.status === "critical") return true;
-    if (item.status === "advisory" && item.actionable_finding_count > 0) {
+    if (
+      item.status === "advisory" &&
+      sanitizeNonNegativeInt(item.actionable_finding_count) > 0
+    ) {
       return !(
         typeof item.snoozed_until_ms === "number" &&
-        item.snoozed_until_ms > nowMs
+        Number.isFinite(item.snoozed_until_ms) &&
+        item.snoozed_until_ms > safeNowMs
       );
     }
     return false;
@@ -681,24 +696,26 @@ export function summarizeLocalModelCheckup(
           : 1;
     const diff = rank(b) - rank(a);
     if (diff !== 0) return diff;
-    return b.actionable_finding_count - a.actionable_finding_count;
+    return (
+      sanitizeNonNegativeInt(b.actionable_finding_count) -
+      sanitizeNonNegativeInt(a.actionable_finding_count)
+    );
   });
   const topComputerId = prioritized[0]?.computer_id;
 
+  const bodyActionable = sanitizeNonNegativeInt(body.actionable_count);
   const actionableCount =
-    typeof body.actionable_count === "number" &&
-    Number.isFinite(body.actionable_count) &&
-    body.actionable_count > 0
-      ? Math.floor(body.actionable_count)
+    bodyActionable > 0
+      ? bodyActionable
       : eligibleComputers.reduce(
-          (sum, item) => sum + Math.max(0, item.actionable_finding_count),
+          (sum, item) =>
+            sum + sanitizeNonNegativeInt(item.actionable_finding_count),
           0,
         );
+  const bodyRegressed = sanitizeNonNegativeInt(body.regressed_count);
   const regressedCount =
-    typeof body.regressed_count === "number" &&
-    Number.isFinite(body.regressed_count) &&
-    body.regressed_count > 0
-      ? Math.floor(body.regressed_count)
+    bodyRegressed > 0
+      ? bodyRegressed
       : eligibleComputers.filter(
           (item) => item.status === "regressed" || item.rollback_recommended,
         ).length;
@@ -764,8 +781,8 @@ export function buildLiveTrayActivity(params: {
   );
   const blockedTerminalsCount = Math.max(
     blockedTerminals.length,
-    params.inboxBlockedTerminalsCount,
-    params.herdrBlockedCount,
+    sanitizeNonNegativeInt(params.inboxBlockedTerminalsCount),
+    sanitizeNonNegativeInt(params.herdrBlockedCount),
   );
   const needsYouCount =
     params.needsYouItems.length +
@@ -778,8 +795,10 @@ export function buildLiveTrayActivity(params: {
   );
   const teamhubRunning = params.runningTasks.length + uncoveredRoomIds.length;
   const runningCount =
-    Math.max(teamhubRunning, params.localDaemonRunning) +
-    params.herdrWorkingCount;
+    Math.max(
+      teamhubRunning,
+      sanitizeNonNegativeInt(params.localDaemonRunning),
+    ) + sanitizeNonNegativeInt(params.herdrWorkingCount);
 
   const needsYouPreview: LiveNeedsYouPreviewItem[] = [];
   for (const decision of params.needsYouItems) {
@@ -854,16 +873,33 @@ export function buildLiveTrayActivity(params: {
     });
   }
 
+  const pendingApprovals = sanitizeNonNegativeInt(
+    params.networkPrivacy.pendingApprovals,
+  );
+  const offDeviceBytes = sanitizeNonNegativeNumber(
+    params.networkPrivacy.offDeviceBytes,
+  );
+  const networkPrivacy: LiveNetworkPrivacySummary = {
+    available: Boolean(params.networkPrivacy.available),
+    localOnly:
+      Boolean(params.networkPrivacy.available) &&
+      pendingApprovals === 0 &&
+      offDeviceBytes === 0 &&
+      Boolean(params.networkPrivacy.localOnly),
+    pendingApprovals,
+    offDeviceBytes,
+  };
+
   return {
     needsYouCount,
     runningCount,
-    waitingWorkItemsCount: params.waitingWorkItemsCount,
+    waitingWorkItemsCount: sanitizeNonNegativeInt(params.waitingWorkItemsCount),
     needsYouItems: needsYouPreview,
     runningItems: runningPreview,
     terminals: params.mergedTerminals,
     herdrAvailable: params.herdrAvailable || params.mergedTerminals.length > 0,
     ...(params.anotherMeName ? { anotherMeName: params.anotherMeName } : {}),
-    networkPrivacy: params.networkPrivacy,
+    networkPrivacy,
     ...(params.localModelCheckup
       ? { localModelCheckup: params.localModelCheckup }
       : {}),
