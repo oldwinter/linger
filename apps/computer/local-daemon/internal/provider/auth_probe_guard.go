@@ -19,7 +19,7 @@ import (
 const (
 	// maxConsecutiveAuthProbeTimeouts caps repeated timeout failures per
 	// runtime within a single monitor session until the environment, executable,
-	// or an explicit refresh resets backoff.
+	// credentials, or an explicit refresh resets backoff.
 	maxConsecutiveAuthProbeTimeouts = 8
 	// maxAuthProbeBackoff bounds exponential probe backoff delay.
 	maxAuthProbeBackoff = 2 * time.Hour
@@ -27,6 +27,9 @@ const (
 	// transient failure threshold and immediate retry before backing off
 	// sustained non-timeout probe errors.
 	authProbeErrorBackoffThreshold = 5
+	// authProbeStabilityTicks scales the post-recovery stability window from
+	// RefreshInterval when ReadyRefreshInterval is unset (e.g. 20 * 15s = 5m).
+	authProbeStabilityTicks = 20
 )
 
 var defaultAuthProbeFlight = newAuthProbeSingleFlight()
@@ -185,11 +188,52 @@ type authProbeBackoffEntry struct {
 	consecutiveTimeouts int
 	consecutiveErrors   int
 	nextAllowedAt       time.Time
+	lastDelay           time.Duration
+	degraded            bool
 	exhausted           bool
+	// recoveredAt records when the runtime first returned to ready after a
+	// failure. Until the stability window elapses without another failure,
+	// prior failure counts are retained so flapping near the timeout boundary
+	// escalates backoff instead of oscillating forever at attempt=1.
+	recoveredAt time.Time
 }
 
-// runtimeProbeBackoff tracks per-runtime exponential backoff and session
-// failure caps inside MonitorRuntimeDiagnostics.
+func (e *authProbeBackoffEntry) effectiveStabilityWindow(base time.Duration) time.Duration {
+	window := base
+	if doubled := e.lastDelay * 2; doubled > window {
+		window = doubled
+	}
+	if window > maxAuthProbeBackoff {
+		return maxAuthProbeBackoff
+	}
+	return window
+}
+
+func (e *authProbeBackoffEntry) stabilityElapsed(now time.Time, baseWindow time.Duration) bool {
+	if e.degraded || e.recoveredAt.IsZero() {
+		return false
+	}
+	return !now.Before(e.recoveredAt.Add(e.effectiveStabilityWindow(baseWindow)))
+}
+
+func authProbeStabilityWindow(refreshInterval, readyRefreshInterval time.Duration) time.Duration {
+	window := refreshInterval * authProbeStabilityTicks
+	if window <= 0 {
+		window = 5 * time.Minute
+	}
+	if readyRefreshInterval > 0 {
+		if doubled := readyRefreshInterval * 2; doubled > window {
+			window = doubled
+		}
+	}
+	if window > maxAuthProbeBackoff {
+		return maxAuthProbeBackoff
+	}
+	return window
+}
+
+// runtimeProbeBackoff tracks per-runtime exponential backoff, post-recovery
+// stability windows, and session failure caps inside MonitorRuntimeDiagnostics.
 type runtimeProbeBackoff struct {
 	entries map[string]*authProbeBackoffEntry
 }
@@ -198,6 +242,14 @@ func newRuntimeProbeBackoff() *runtimeProbeBackoff {
 	return &runtimeProbeBackoff{
 		entries: make(map[string]*authProbeBackoffEntry),
 	}
+}
+
+func (b *runtimeProbeBackoff) isDegraded(runtimeType string) bool {
+	if b == nil {
+		return false
+	}
+	entry := b.entries[runtimeType]
+	return entry != nil && entry.degraded
 }
 
 func (b *runtimeProbeBackoff) shouldSkip(runtimeType string, now time.Time) bool {
@@ -211,18 +263,18 @@ func (b *runtimeProbeBackoff) shouldSkip(runtimeType string, now time.Time) bool
 	return entry.exhausted || (!entry.nextAllowedAt.IsZero() && now.Before(entry.nextAllowedAt))
 }
 
-func (b *runtimeProbeBackoff) nextAttempt(runtimeType string) int {
+func (b *runtimeProbeBackoff) nextAttempt(runtimeType string, now time.Time, stabilityWindow time.Duration) int {
 	if b == nil {
 		return 1
 	}
 	entry := b.entries[runtimeType]
-	if entry == nil {
+	if entry == nil || entry.stabilityElapsed(now, stabilityWindow) {
 		return 1
 	}
 	return max(entry.consecutiveTimeouts, entry.consecutiveErrors) + 1
 }
 
-func (b *runtimeProbeBackoff) recordSuccess(runtimeType string) (wasDegraded bool) {
+func (b *runtimeProbeBackoff) recordSuccess(runtimeType string, now time.Time, stabilityWindow time.Duration) (wasDegraded bool) {
 	if b == nil {
 		return false
 	}
@@ -230,9 +282,21 @@ func (b *runtimeProbeBackoff) recordSuccess(runtimeType string) (wasDegraded boo
 	if entry == nil {
 		return false
 	}
-	wasDegraded = entry.consecutiveTimeouts > 0 || entry.consecutiveErrors > 0 || entry.exhausted
-	delete(b.entries, runtimeType)
-	return wasDegraded
+	if entry.degraded {
+		entry.degraded = false
+		entry.exhausted = false
+		entry.recoveredAt = now
+		if entry.lastDelay > 0 {
+			entry.nextAllowedAt = now.Add(entry.lastDelay)
+		} else {
+			entry.nextAllowedAt = time.Time{}
+		}
+		return true
+	}
+	if entry.stabilityElapsed(now, stabilityWindow) {
+		delete(b.entries, runtimeType)
+	}
+	return false
 }
 
 func (b *runtimeProbeBackoff) recordAuthRequired(runtimeType string) {
@@ -242,18 +306,26 @@ func (b *runtimeProbeBackoff) recordAuthRequired(runtimeType string) {
 	delete(b.entries, runtimeType)
 }
 
-func (b *runtimeProbeBackoff) recordFailure(runtimeType string, timedOut bool, now time.Time, refreshInterval time.Duration) (attempt int, delay time.Duration, exhausted bool) {
+func (b *runtimeProbeBackoff) recordFailure(runtimeType string, timedOut bool, startedAt, finishedAt time.Time, refreshInterval, stabilityWindow time.Duration) (attempt int, delay time.Duration, exhausted bool) {
 	if b == nil {
 		return 1, 0, false
 	}
+	if finishedAt.Before(startedAt) {
+		finishedAt = startedAt
+	}
 	entry := b.entries[runtimeType]
+	if entry != nil && entry.stabilityElapsed(startedAt, stabilityWindow) {
+		delete(b.entries, runtimeType)
+		entry = nil
+	}
 	if entry == nil {
 		entry = &authProbeBackoffEntry{}
 		b.entries[runtimeType] = entry
 	}
+	entry.degraded = true
+	entry.recoveredAt = time.Time{}
 	if timedOut {
 		entry.consecutiveTimeouts++
-		entry.consecutiveErrors = 0
 		attempt = entry.consecutiveTimeouts
 		if attempt >= maxConsecutiveAuthProbeTimeouts {
 			entry.exhausted = true
@@ -261,12 +333,12 @@ func (b *runtimeProbeBackoff) recordFailure(runtimeType string, timedOut bool, n
 			return attempt, 0, true
 		}
 		delay = exponentialAuthProbeBackoff(refreshInterval, attempt-1, maxAuthProbeBackoff)
-		entry.nextAllowedAt = now.Add(delay)
+		entry.lastDelay = delay
+		entry.nextAllowedAt = finishedAt.Add(delay)
 		entry.exhausted = false
 		return attempt, delay, false
 	}
 	entry.consecutiveErrors++
-	entry.consecutiveTimeouts = 0
 	entry.exhausted = false
 	attempt = entry.consecutiveErrors
 	if attempt < authProbeErrorBackoffThreshold {
@@ -274,7 +346,8 @@ func (b *runtimeProbeBackoff) recordFailure(runtimeType string, timedOut bool, n
 		return attempt, 0, false
 	}
 	delay = exponentialAuthProbeBackoff(refreshInterval, attempt-authProbeErrorBackoffThreshold, maxAuthProbeBackoff)
-	entry.nextAllowedAt = now.Add(delay)
+	entry.lastDelay = delay
+	entry.nextAllowedAt = finishedAt.Add(delay)
 	return attempt, delay, false
 }
 

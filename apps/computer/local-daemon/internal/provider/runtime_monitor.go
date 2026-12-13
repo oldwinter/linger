@@ -2,13 +2,18 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
@@ -23,9 +28,18 @@ type RuntimeMonitorOptions struct {
 	ResolveDiscovery      func() DiscoveryOptions
 	RefreshInterval       time.Duration
 	FullRefreshEveryTicks int
-	OnChanged             func(DiscoveryResult) error
-	OnError               func(error)
-	Discover              func(context.Context, DiscoveryOptions) (DiscoveryResult, error)
+	// ReadyRefreshInterval sets the minimum interval between routine periodic
+	// re-probes (both auth-only and scheduled full discovery ticks) for a
+	// Runtime that is already ready, not degraded by recent probe failures, and
+	// unchanged in its executable, environment, terminal PATH, and watched
+	// credential/config files. When positive, healthy ready Runtimes are skipped
+	// until ReadyRefreshInterval elapses and due healthy Runtimes are staggered
+	// to at most one per tick to avoid parallel cold-start contention. Zero
+	// disables ready-state throttling.
+	ReadyRefreshInterval time.Duration
+	OnChanged            func(DiscoveryResult) error
+	OnError              func(error)
+	Discover             func(context.Context, DiscoveryOptions) (DiscoveryResult, error)
 	// TerminalEnvironment caches the login-shell PATH across full discovery
 	// ticks when Discover is nil. When nil, the monitor creates its own cache.
 	TerminalEnvironment *TerminalEnvironmentCache
@@ -44,6 +58,10 @@ type RuntimeMonitorOptions struct {
 	// example after a local model load changed Pi's model list. The request
 	// waits while FullRefreshAllowed is false.
 	Refresh <-chan struct{}
+	// RefreshRuntime asks for an immediate targeted re-probe of the named
+	// Runtime type (for example after a live operation fails with
+	// authentication_required), bypassing ready-state throttling and backoff.
+	RefreshRuntime <-chan string
 	// InitialPublished is what the caller already published for Initial,
 	// such as the hello's diagnostics; nil publishes Shape(Initial).
 	InitialPublished *DiscoveryResult
@@ -113,27 +131,56 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		return antigravityCredFn(discovery.Environment), true
 	}
 	prevAntigravityCred, hasPrevAntigravityCred := observeAntigravityCred(current.Diagnostics, activeDiscovery)
+	prevCredFingerprints := observeRuntimeCredentials(current.Diagnostics, activeDiscovery)
 	transientFailures := make(map[string]int)
+	stabilityWindow := authProbeStabilityWindow(options.RefreshInterval, options.ReadyRefreshInterval)
+	fullRefreshPeriod := time.Duration(options.FullRefreshEveryTicks) * options.RefreshInterval
 	backoff := newRuntimeProbeBackoff()
-	seedBackoffNow := time.Now()
+	startNow := time.Now()
+	lastReadyVerifiedAt := make(map[string]time.Time)
+	var (
+		prevResolvedPath    string
+		hasPrevResolvedPath bool
+	)
 	for _, diagnostic := range current.Diagnostics {
+		if !hasPrevResolvedPath && diagnostic.ExecutionPath != "" {
+			prevResolvedPath = diagnostic.ExecutionPath
+			hasPrevResolvedPath = true
+		}
+		if diagnostic.Status == "ready" && !diagnostic.authProbeDegraded {
+			verifiedAt := startNow
+			if !diagnostic.CheckedAt.IsZero() && !diagnostic.CheckedAt.After(startNow) {
+				verifiedAt = diagnostic.CheckedAt
+			}
+			lastReadyVerifiedAt[diagnostic.Type] = verifiedAt
+		}
 		if diagnostic.Status == "error" && diagnostic.authProbeTimedOut {
-			backoff.recordFailure(diagnostic.Type, true, seedBackoffNow, options.RefreshInterval)
+			backoff.recordFailure(diagnostic.Type, true, startNow, startNow, options.RefreshInterval, stabilityWindow)
 		}
 	}
 	termCache := options.TerminalEnvironment
 	if termCache == nil && options.Discover == nil {
 		termCache = NewTerminalEnvironmentCache()
 	}
-	discover := func(ctx context.Context, discoverOptions DiscoveryOptions, forceTerminalCapture bool) (DiscoveryResult, error) {
+	discoverWithResolvedEnv := func(ctx context.Context, discoverOptions DiscoveryOptions, resolvedEnv map[string]string, forceTerminalCapture bool) (DiscoveryResult, error) {
 		if options.Discover != nil {
 			return options.Discover(ctx, discoverOptions)
 		}
 		resolved := discoverOptions
-		resolved.Environment = termCache.Resolve(ctx, discoverOptions.Environment, forceTerminalCapture)
+		if resolvedEnv != nil {
+			resolved.Environment = resolvedEnv
+		} else {
+			resolved.Environment = termCache.Resolve(ctx, discoverOptions.Environment, forceTerminalCapture)
+		}
+		prevResolvedPath = resolved.Environment["PATH"]
+		hasPrevResolvedPath = true
 		return discoverResolved(ctx, resolved), nil
 	}
+	discover := func(ctx context.Context, discoverOptions DiscoveryOptions, forceTerminalCapture bool) (DiscoveryResult, error) {
+		return discoverWithResolvedEnv(ctx, discoverOptions, nil, forceTerminalCapture)
+	}
 	requested := false
+	requestedRuntimes := make(map[string]bool)
 	if len(options.BackfillRuntimes) > 0 {
 		if err := ctx.Err(); err != nil {
 			return context.Cause(ctx)
@@ -141,6 +188,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		if options.RefreshAllowed == nil || options.RefreshAllowed() {
 			targeted := activeDiscovery
 			targeted.Runtimes = slices.Clone(options.BackfillRuntimes)
+			probeStarted := time.Now()
 			found, err := discover(ctx, targeted, false)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -153,8 +201,10 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					return err
 				}
 			} else {
-				updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, time.Now(), options.RefreshInterval)
+				now := time.Now()
+				updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, probeStarted, now, options.RefreshInterval, stabilityWindow)
 				merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
+				recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, merged.Diagnostics, options.BackfillRuntimes, transientFailures, now)
 				shaped := shape(merged)
 				if err := options.OnChanged(shaped); err != nil {
 					if options.OnError != nil {
@@ -166,6 +216,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				} else {
 					current, published = merged, shaped
 					prevAntigravityCred, hasPrevAntigravityCred = observeAntigravityCred(current.Diagnostics, activeDiscovery)
+					prevCredFingerprints = observeRuntimeCredentials(current.Diagnostics, activeDiscovery)
 				}
 			}
 		} else {
@@ -175,13 +226,19 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	ticker := time.NewTicker(options.RefreshInterval)
 	defer ticker.Stop()
 	for tick := 0; ; {
+		isTick := false
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-ticker.C:
 			tick++
+			isTick = true
 		case <-options.Refresh:
 			requested = true
+		case kind := <-options.RefreshRuntime:
+			if kind != "" {
+				requestedRuntimes[kind] = true
+			}
 		}
 		if options.RefreshAllowed != nil && !options.RefreshAllowed() {
 			continue
@@ -197,6 +254,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		if antigravityCredChanged {
 			prevAntigravityCred = nextAntigravityCred
 			backoff.reset("antigravity")
+			delete(lastReadyVerifiedAt, "antigravity")
 			requested = true
 			if options.OnCredentialsChanged != nil {
 				options.OnCredentialsChanged("antigravity")
@@ -204,26 +262,72 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		} else if !hasPrevAntigravityCred && hasNextAntigravityCred {
 			prevAntigravityCred, hasPrevAntigravityCred = nextAntigravityCred, true
 		}
+		nextCredFingerprints := observeRuntimeCredentials(current.Diagnostics, activeDiscovery)
+		for kind, nextFP := range nextCredFingerprints {
+			if prevFP, existed := prevCredFingerprints[kind]; existed && nextFP != prevFP {
+				requestedRuntimes[kind] = true
+			}
+		}
+		prevCredFingerprints = nextCredFingerprints
+		for kind := range requestedRuntimes {
+			if len(activeDiscovery.Runtimes) > 0 && !slices.Contains(activeDiscovery.Runtimes, kind) {
+				delete(requestedRuntimes, kind)
+				continue
+			}
+			backoff.reset(kind)
+			delete(lastReadyVerifiedAt, kind)
+		}
 		executablesChanged := runtimeExecutablesChanged(current.Diagnostics)
+		scheduledFull := isTick && tick%options.FullRefreshEveryTicks == 0
+		fullAllowed := options.FullRefreshAllowed == nil || options.FullRefreshAllowed()
+		var resolvedEnv map[string]string
+		terminalPathChanged := false
+		if scheduledFull && fullAllowed && !requested && !envChanged && !executablesChanged && !antigravityCredChanged &&
+			options.Discover == nil && termCache != nil {
+			resolvedEnv = termCache.Resolve(ctx, activeDiscovery.Environment, false)
+			if hasPrevResolvedPath && resolvedEnv["PATH"] != prevResolvedPath {
+				terminalPathChanged = true
+			}
+			prevResolvedPath = resolvedEnv["PATH"]
+			hasPrevResolvedPath = true
+		}
 		var next DiscoveryResult
 		var err error
-		forceFull := requested || envChanged || executablesChanged || antigravityCredChanged
-		if (forceFull || tick%options.FullRefreshEveryTicks == 0) &&
-			(options.FullRefreshAllowed == nil || options.FullRefreshAllowed()) {
+		var probedTypes []string
+		var rawObserved []RuntimeDiagnostic
+		forceFull := requested || envChanged || executablesChanged || antigravityCredChanged || terminalPathChanged
+		if (forceFull || scheduledFull) && fullAllowed {
 			if forceFull {
 				backoff.resetAll()
-				next, err = discover(ctx, activeDiscovery, executablesChanged)
+				clear(lastReadyVerifiedAt)
+				probeStarted := time.Now()
+				next, err = discoverWithResolvedEnv(ctx, activeDiscovery, resolvedEnv, executablesChanged)
 				if err == nil {
-					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, time.Now(), options.RefreshInterval)
+					clear(requestedRuntimes)
+					now := time.Now()
+					rawObserved = next.Diagnostics
+					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, probeStarted, now, options.RefreshInterval, stabilityWindow)
 				}
 			} else {
 				now := time.Now()
-				dueRuntimes, anySkipped := filterDueDiscoveryRuntimes(activeDiscovery, current.Diagnostics, backoff, now)
+				dueRuntimes, anySkipped := filterDueDiscoveryRuntimes(
+					activeDiscovery,
+					current.Diagnostics,
+					backoff,
+					transientFailures,
+					lastReadyVerifiedAt,
+					requestedRuntimes,
+					options.ReadyRefreshInterval,
+					now,
+				)
 				switch {
 				case !anySkipped:
-					next, err = discover(ctx, activeDiscovery, false)
+					next, err = discoverWithResolvedEnv(ctx, activeDiscovery, resolvedEnv, false)
 					if err == nil {
-						updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, time.Now(), options.RefreshInterval)
+						clear(requestedRuntimes)
+						doneNow := time.Now()
+						rawObserved = next.Diagnostics
+						updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
 					}
 				case len(dueRuntimes) == 0:
 					next = current
@@ -231,9 +335,15 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					targeted := activeDiscovery
 					targeted.Runtimes = dueRuntimes
 					var found DiscoveryResult
-					found, err = discover(ctx, targeted, false)
+					found, err = discoverWithResolvedEnv(ctx, targeted, resolvedEnv, false)
 					if err == nil {
-						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, dueRuntimes, envChanged, time.Now(), options.RefreshInterval)
+						for _, kind := range dueRuntimes {
+							delete(requestedRuntimes, kind)
+						}
+						doneNow := time.Now()
+						probedTypes = dueRuntimes
+						rawObserved = found.Diagnostics
+						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, dueRuntimes, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
 						next = MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 					}
 				}
@@ -246,33 +356,96 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				prevBundled = maps.Clone(activeDiscovery.BundledPaths)
 				prevPinned = maps.Clone(activeDiscovery.PinnedVersions)
 				next = retainReadyRuntimesDuringTransientFailures(current, published, next, transientFailures, envChanged)
+				if len(rawObserved) > 0 {
+					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, rawObserved, next.Diagnostics, probedTypes, transientFailures, time.Now())
+					refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, probedTypes)
+				}
 			}
 		} else {
-			var probedTypes []string
-			next, probedTypes, err = refreshRuntimeAuthenticationWithBackoff(ctx, current, activeDiscovery, tick%options.FullRefreshEveryTicks == 0, backoff, time.Now())
+			baseResult := current
+			var urgentFullTypes []string
+			if len(requestedRuntimes) > 0 && fullAllowed {
+				urgentFullTypes = sortedRequestedRuntimes(requestedRuntimes)
+				targeted := activeDiscovery
+				targeted.Runtimes = urgentFullTypes
+				urgentStarted := time.Now()
+				var found DiscoveryResult
+				found, err = discover(ctx, targeted, false)
+				if err == nil {
+					for _, kind := range urgentFullTypes {
+						delete(requestedRuntimes, kind)
+					}
+					doneNow := time.Now()
+					updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, urgentFullTypes, envChanged, urgentStarted, doneNow, options.RefreshInterval, stabilityWindow)
+					merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
+					baseResult = retainReadyRuntimesDuringTransientFailures(current, published, merged, transientFailures, envChanged)
+					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes, transientFailures, doneNow)
+					refreshObservedCredentialsFor(prevCredFingerprints, baseResult.Diagnostics, activeDiscovery, urgentFullTypes)
+				}
+			}
 			if err == nil {
-				if len(probedTypes) > 0 {
-					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, probedTypes, envChanged, time.Now(), options.RefreshInterval)
+				if !isTick && !requested && len(requestedRuntimes) == 0 {
+					next = baseResult
+				} else {
+					allowRoutineReadyRefresh := (isTick || requested) && (options.ReadyRefreshInterval <= 0 || !fullAllowed || options.ReadyRefreshInterval < fullRefreshPeriod)
+					onlyUrgent := !isTick && !requested
+					authStarted := time.Now()
+					var authProbed []string
+					next, authProbed, err = refreshRuntimeAuthenticationScheduled(
+						ctx,
+						baseResult,
+						activeDiscovery,
+						scheduledFull,
+						backoff,
+						transientFailures,
+						lastReadyVerifiedAt,
+						requestedRuntimes,
+						urgentFullTypes,
+						options.ReadyRefreshInterval,
+						allowRoutineReadyRefresh,
+						onlyUrgent,
+						stabilityWindow,
+						authStarted,
+					)
+					if err == nil {
+						for _, kind := range authProbed {
+							delete(requestedRuntimes, kind)
+						}
+						rawAuthObserved := next.Diagnostics
+						doneNow := time.Now()
+						if len(authProbed) > 0 {
+							updateBackoffForDiagnostics(backoff, baseResult, published, rawAuthObserved, authProbed, envChanged, authStarted, doneNow, options.RefreshInterval, stabilityWindow)
+						}
+						if options.RuntimeBusy != nil && options.RuntimeBusy() {
+							next = retainReadyRuntimesDuringInconclusiveProbes(baseResult, published, next)
+						}
+						next = retainReadyRuntimesDuringTransientFailures(baseResult, published, next, transientFailures, envChanged)
+						if len(authProbed) > 0 {
+							recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, rawAuthObserved, next.Diagnostics, authProbed, transientFailures, doneNow)
+							refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, authProbed)
+						}
+					}
 				}
-				if options.RuntimeBusy != nil && options.RuntimeBusy() {
-					next = retainReadyRuntimesDuringInconclusiveProbes(current, published, next)
-				}
-				next = retainReadyRuntimesDuringTransientFailures(current, published, next, transientFailures, envChanged)
 			}
 			// No Operation runs on a Runtime that is not installed or too old,
 			// so its rediscovery waits neither for the full cadence nor for
 			// active Operations to finish.
-			if err == nil {
+			if err == nil && isTick {
 				if changed := changedInstallations(ctx, next.Diagnostics, activeDiscovery, termCache); len(changed) > 0 {
 					for _, kind := range changed {
 						backoff.reset(kind)
+						delete(lastReadyVerifiedAt, kind)
 					}
 					targeted := activeDiscovery
 					targeted.Runtimes = changed
+					installStarted := time.Now()
 					var found DiscoveryResult
 					if found, err = discover(ctx, targeted, false); err == nil {
-						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, changed, envChanged, time.Now(), options.RefreshInterval)
+						doneNow := time.Now()
+						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, changed, envChanged, installStarted, doneNow, options.RefreshInterval, stabilityWindow)
 						next = withRuntimeDiagnostics(next, found.Diagnostics, changed)
+						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, changed, transientFailures, doneNow)
+						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, changed)
 					}
 				}
 			}
@@ -419,7 +592,263 @@ func findRuntimeDiagnostic(diagnostics []RuntimeDiagnostic, runtimeType string) 
 	return nil
 }
 
-func filterDueDiscoveryRuntimes(options DiscoveryOptions, current []RuntimeDiagnostic, backoff *runtimeProbeBackoff, now time.Time) (due []string, anySkipped bool) {
+func isHealthyReadyRuntime(
+	diag *RuntimeDiagnostic,
+	transientFailures map[string]int,
+	backoff *runtimeProbeBackoff,
+) bool {
+	if diag == nil || diag.Status != "ready" || diag.authProbeDegraded {
+		return false
+	}
+	if transientFailures[diag.Type] > 0 {
+		return false
+	}
+	if backoff.isDegraded(diag.Type) {
+		return false
+	}
+	return true
+}
+
+func recordVerifiedReadyDiagnostics(
+	lastReadyVerifiedAt map[string]time.Time,
+	observed []RuntimeDiagnostic,
+	retained []RuntimeDiagnostic,
+	onlyTypes []string,
+	transientFailures map[string]int,
+	now time.Time,
+) {
+	if lastReadyVerifiedAt == nil {
+		return
+	}
+	for _, diagnostic := range observed {
+		if len(onlyTypes) > 0 && !slices.Contains(onlyTypes, diagnostic.Type) {
+			continue
+		}
+		if diagnostic.Status != "ready" {
+			// Retain the previous ready timestamp across transient failures
+			// only while the retained diagnostic stays ready; clear it once
+			// the runtime transitions out of ready.
+			if after := findRuntimeDiagnostic(retained, diagnostic.Type); after == nil || after.Status != "ready" {
+				delete(lastReadyVerifiedAt, diagnostic.Type)
+			}
+			continue
+		}
+		if transientFailures[diagnostic.Type] > 0 {
+			continue
+		}
+		if after := findRuntimeDiagnostic(retained, diagnostic.Type); after != nil && after.authProbeDegraded {
+			continue
+		}
+		lastReadyVerifiedAt[diagnostic.Type] = now
+	}
+}
+
+func sortedRequestedRuntimes(requested map[string]bool) []string {
+	types := make([]string, 0, len(requested))
+	for _, definition := range runtimeDefinitions {
+		if requested[definition.Type] {
+			types = append(types, definition.Type)
+		}
+	}
+	for kind := range requested {
+		if !slices.Contains(types, kind) {
+			types = append(types, kind)
+		}
+	}
+	return types
+}
+
+func observeRuntimeCredentials(diagnostics []RuntimeDiagnostic, discovery DiscoveryOptions) map[string]string {
+	fingerprints := make(map[string]string, len(diagnostics))
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type == "antigravity" || diagnostic.Status == "not_installed" {
+			continue
+		}
+		if fp := runtimeCredentialFingerprint(diagnostic.Type, discovery.Environment); fp != "" {
+			fingerprints[diagnostic.Type] = fp
+		}
+	}
+	return fingerprints
+}
+
+func refreshObservedCredentialsFor(
+	fingerprints map[string]string,
+	diagnostics []RuntimeDiagnostic,
+	discovery DiscoveryOptions,
+	onlyTypes []string,
+) {
+	if fingerprints == nil {
+		return
+	}
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Type == "antigravity" {
+			continue
+		}
+		if len(onlyTypes) > 0 && !slices.Contains(onlyTypes, diagnostic.Type) {
+			continue
+		}
+		if diagnostic.Status == "not_installed" {
+			delete(fingerprints, diagnostic.Type)
+			continue
+		}
+		if fp := runtimeCredentialFingerprint(diagnostic.Type, discovery.Environment); fp != "" {
+			fingerprints[diagnostic.Type] = fp
+		} else {
+			delete(fingerprints, diagnostic.Type)
+		}
+	}
+}
+
+// runtimeCredentialFingerprint hashes stat-only metadata (existence, mode,
+// size, mtime, symlink target) for the watched auth and config files of
+// runtimeType without reading secret contents or spawning subprocesses.
+func runtimeCredentialFingerprint(runtimeType string, environment map[string]string) string {
+	paths := runtimeCredentialWatchPaths(runtimeType, environment)
+	if len(paths) == 0 {
+		return ""
+	}
+	sum := sha256.New()
+	for _, path := range paths {
+		entry := inspectWatchedPath(filepath.Clean(path))
+		_, _ = fmt.Fprintf(
+			sum,
+			"%s\x00%t\x00%d\x00%d\x00%d\x00%t\x00%s\x00%t\x00%d\x00%d\x00%d\n",
+			entry.path,
+			entry.exists,
+			entry.mode,
+			entry.size,
+			entry.modTime,
+			entry.isSymlink,
+			entry.linkTarget,
+			entry.targetOK,
+			entry.targetMode,
+			entry.targetSize,
+			entry.targetMod,
+		)
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+func runtimeCredentialWatchPaths(runtimeType string, environment map[string]string) []string {
+	home := localworkspace.EnvLookup(environment, "HOME")
+	if home == "" {
+		home = localworkspace.EnvLookup(environment, "USERPROFILE")
+	}
+	switch runtimeType {
+	case "codex":
+		dir := localworkspace.EnvLookup(environment, "CODEX_HOME")
+		if dir == "" && home != "" {
+			dir = filepath.Join(home, ".codex")
+		}
+		if dir == "" {
+			return nil
+		}
+		return []string{
+			filepath.Join(dir, "auth.json"),
+			filepath.Join(dir, "config.toml"),
+		}
+	case "claude":
+		dir := localworkspace.EnvLookup(environment, "CLAUDE_CONFIG_DIR")
+		if dir == "" && home != "" {
+			dir = filepath.Join(home, ".claude")
+		}
+		if dir == "" {
+			return nil
+		}
+		return []string{
+			filepath.Join(dir, ".credentials.json"),
+			filepath.Join(dir, "settings.json"),
+		}
+	case "pi":
+		dir := localworkspace.EnvLookup(environment, "PI_CODING_AGENT_DIR")
+		if dir == "" && home != "" {
+			dir = filepath.Join(home, ".pi", "agent")
+		}
+		if dir == "" {
+			return nil
+		}
+		return []string{
+			filepath.Join(dir, "auth.json"),
+			filepath.Join(dir, "models.json"),
+			filepath.Join(dir, "settings.json"),
+		}
+	case "gemini":
+		var dir string
+		if explicit := localworkspace.EnvLookup(environment, "GEMINI_CLI_HOME"); explicit != "" {
+			dir = filepath.Join(explicit, ".gemini")
+		} else if home != "" {
+			dir = filepath.Join(home, ".gemini")
+		}
+		if dir == "" {
+			return nil
+		}
+		return []string{
+			filepath.Join(dir, "oauth_creds.json"),
+			filepath.Join(dir, "google_accounts.json"),
+			filepath.Join(dir, "settings.json"),
+		}
+	case "cursor":
+		dir := localworkspace.EnvLookup(environment, "CURSOR_CONFIG_DIR")
+		if dir == "" && home != "" {
+			dir = filepath.Join(home, ".cursor")
+		}
+		if dir == "" {
+			return nil
+		}
+		return []string{
+			filepath.Join(dir, "auth.json"),
+		}
+	case "opencode":
+		var paths []string
+		dataDir := localworkspace.EnvLookup(environment, "XDG_DATA_HOME")
+		if dataDir != "" {
+			dataDir = filepath.Join(dataDir, "opencode")
+		} else if home != "" {
+			dataDir = filepath.Join(home, ".local", "share", "opencode")
+		}
+		if dataDir != "" {
+			paths = append(paths, filepath.Join(dataDir, "auth.json"))
+		}
+		configDir := localworkspace.EnvLookup(environment, "XDG_CONFIG_HOME")
+		if configDir != "" {
+			configDir = filepath.Join(configDir, "opencode")
+		} else if home != "" {
+			configDir = filepath.Join(home, ".config", "opencode")
+		}
+		if configDir != "" {
+			paths = append(paths, filepath.Join(configDir, "opencode.json"))
+		}
+		if explicitConfig := strings.TrimSpace(localworkspace.EnvLookup(environment, "OPENCODE_CONFIG")); explicitConfig != "" && filepath.IsAbs(explicitConfig) {
+			paths = append(paths, explicitConfig)
+		}
+		return paths
+	case "hermes":
+		dir := localworkspace.EnvLookup(environment, "HERMES_HOME")
+		if dir == "" && home != "" {
+			dir = filepath.Join(home, ".hermes")
+		}
+		if dir == "" {
+			return nil
+		}
+		return []string{
+			filepath.Join(dir, "auth.json"),
+			filepath.Join(dir, "config.yaml"),
+		}
+	default:
+		return nil
+	}
+}
+
+func filterDueDiscoveryRuntimes(
+	options DiscoveryOptions,
+	current []RuntimeDiagnostic,
+	backoff *runtimeProbeBackoff,
+	transientFailures map[string]int,
+	lastReadyVerifiedAt map[string]time.Time,
+	urgent map[string]bool,
+	readyRefreshInterval time.Duration,
+	now time.Time,
+) (due []string, anySkipped bool) {
 	candidates := options.Runtimes
 	if len(candidates) == 0 {
 		candidates = AllRuntimeTypes()
@@ -430,12 +859,39 @@ func filterDueDiscoveryRuntimes(options DiscoveryOptions, current []RuntimeDiagn
 		}
 	}
 	due = make([]string, 0, len(candidates))
+	var (
+		selectedHealthyKind string
+		selectedHealthyAt   time.Time
+		hasSelectedHealthy  bool
+		dueHealthyCount     int
+	)
 	for _, kind := range candidates {
-		if backoff.shouldSkip(kind, now) {
+		if !urgent[kind] && backoff.shouldSkip(kind, now) {
 			anySkipped = true
 			continue
 		}
+		diag := findRuntimeDiagnostic(current, kind)
+		if readyRefreshInterval > 0 && !urgent[kind] && isHealthyReadyRuntime(diag, transientFailures, backoff) {
+			verifiedAt, hasVerified := lastReadyVerifiedAt[kind]
+			if hasVerified && now.Sub(verifiedAt) < readyRefreshInterval {
+				anySkipped = true
+				continue
+			}
+			dueHealthyCount++
+			if !hasSelectedHealthy || verifiedAt.Before(selectedHealthyAt) {
+				selectedHealthyKind = kind
+				selectedHealthyAt = verifiedAt
+				hasSelectedHealthy = true
+			}
+			continue
+		}
 		due = append(due, kind)
+	}
+	if hasSelectedHealthy {
+		due = append(due, selectedHealthyKind)
+		if dueHealthyCount > 1 {
+			anySkipped = true
+		}
 	}
 	return due, anySkipped
 }
@@ -446,8 +902,8 @@ func updateBackoffForDiagnostics(
 	observed []RuntimeDiagnostic,
 	onlyTypes []string,
 	envChanged bool,
-	now time.Time,
-	refreshInterval time.Duration,
+	startedAt, finishedAt time.Time,
+	refreshInterval, stabilityWindow time.Duration,
 ) {
 	if backoff == nil {
 		return
@@ -458,7 +914,7 @@ func updateBackoffForDiagnostics(
 		}
 		switch {
 		case diagnostic.Status == "ready":
-			if backoff.recordSuccess(diagnostic.Type) {
+			if backoff.recordSuccess(diagnostic.Type, finishedAt, stabilityWindow) {
 				slog.Info("runner.runtime_auth.probe_recovered", "runtime_type", diagnostic.Type)
 			}
 		case diagnostic.Status == "authentication_required":
@@ -472,7 +928,7 @@ func updateBackoffForDiagnostics(
 				diagnostic.authProbeTimedOut {
 				retainedReady = true
 			}
-			attempt, delay, exhausted := backoff.recordFailure(diagnostic.Type, diagnostic.authProbeTimedOut, now, refreshInterval)
+			attempt, delay, exhausted := backoff.recordFailure(diagnostic.Type, diagnostic.authProbeTimedOut, startedAt, finishedAt, refreshInterval, stabilityWindow)
 			switch {
 			case exhausted:
 				slog.Warn("runner.runtime_auth.probe_backoff_exhausted",
@@ -503,28 +959,75 @@ func RefreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, 
 }
 
 func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, options DiscoveryOptions, retryFailed bool) (DiscoveryResult, error) {
-	result, _, err := refreshRuntimeAuthenticationWithBackoff(ctx, current, options, retryFailed, nil, time.Now())
+	result, _, err := refreshRuntimeAuthenticationScheduled(ctx, current, options, retryFailed, nil, nil, nil, nil, nil, 0, true, false, 0, time.Now())
 	return result, err
 }
 
 // A full discovery cannot run during an active operation. Retry only previously
 // verified executables whose authentication probe failed, at the slower full
 // discovery cadence, so a transient error can recover without restarting.
-func refreshRuntimeAuthenticationWithBackoff(
+func refreshRuntimeAuthenticationScheduled(
 	ctx context.Context,
 	current DiscoveryResult,
 	options DiscoveryOptions,
 	retryFailed bool,
 	backoff *runtimeProbeBackoff,
+	transientFailures map[string]int,
+	lastReadyVerifiedAt map[string]time.Time,
+	urgent map[string]bool,
+	skipTypes []string,
+	readyRefreshInterval time.Duration,
+	allowRoutineReadyRefresh bool,
+	onlyUrgent bool,
+	stabilityWindow time.Duration,
 	now time.Time,
 ) (DiscoveryResult, []string, error) {
 	diagnostics := append([]RuntimeDiagnostic(nil), current.Diagnostics...)
+	var (
+		selectedHealthyIdx = -1
+		selectedHealthyAt  time.Time
+	)
+	if !onlyUrgent && readyRefreshInterval > 0 && allowRoutineReadyRefresh {
+		for index := range diagnostics {
+			diagnostic := diagnostics[index]
+			if slices.Contains(skipTypes, diagnostic.Type) || urgent[diagnostic.Type] {
+				continue
+			}
+			if runtimeExecutableChanged(diagnostic) || diagnostic.ExecutablePath == "" {
+				continue
+			}
+			policy := runtimeDetectionPolicies[diagnostic.Type]
+			if !policy.authenticationRefresh || policy.authenticationProbe == nil {
+				continue
+			}
+			if backoff.shouldSkip(diagnostic.Type, now) {
+				continue
+			}
+			if !isHealthyReadyRuntime(&diagnostic, transientFailures, backoff) {
+				continue
+			}
+			verifiedAt, hasVerified := lastReadyVerifiedAt[diagnostic.Type]
+			if hasVerified && now.Sub(verifiedAt) < readyRefreshInterval {
+				continue
+			}
+			if selectedHealthyIdx < 0 || verifiedAt.Before(selectedHealthyAt) {
+				selectedHealthyIdx = index
+				selectedHealthyAt = verifiedAt
+			}
+		}
+	}
 	var probedTypes []string
 	for index := range diagnostics {
 		if err := ctx.Err(); err != nil {
 			return DiscoveryResult{}, nil, context.Cause(ctx)
 		}
 		diagnostic := diagnostics[index]
+		if slices.Contains(skipTypes, diagnostic.Type) {
+			continue
+		}
+		if onlyUrgent && !urgent[diagnostic.Type] {
+			continue
+		}
 		if runtimeExecutableChanged(diagnostic) {
 			// Active operations keep their process. Only full discovery can
 			// validate a replacement executable, never an auth-only probe.
@@ -541,8 +1044,13 @@ func refreshRuntimeAuthenticationWithBackoff(
 		if !policy.authenticationRefresh || policy.authenticationProbe == nil {
 			continue
 		}
-		if backoff.shouldSkip(diagnostic.Type, now) {
+		if !urgent[diagnostic.Type] && backoff.shouldSkip(diagnostic.Type, now) {
 			continue
+		}
+		if readyRefreshInterval > 0 && !urgent[diagnostic.Type] && isHealthyReadyRuntime(&diagnostic, transientFailures, backoff) {
+			if !allowRoutineReadyRefresh || index != selectedHealthyIdx {
+				continue
+			}
 		}
 		environment := maps.Clone(options.Environment)
 		if diagnostic.ExecutionPath != "" {
@@ -551,7 +1059,7 @@ func refreshRuntimeAuthenticationWithBackoff(
 			}
 			environment["PATH"] = diagnostic.ExecutionPath
 		}
-		attempt := backoff.nextAttempt(diagnostic.Type)
+		attempt := backoff.nextAttempt(diagnostic.Type, now, stabilityWindow)
 		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt)
 		probedTypes = append(probedTypes, diagnostic.Type)
 		diagnostic.Status = outcome.Status
@@ -755,8 +1263,17 @@ func withRuntimeDiagnostics(result DiscoveryResult, found []RuntimeDiagnostic, t
 }
 
 func runtimeExecutableChanged(diagnostic RuntimeDiagnostic) bool {
-	return diagnostic.EntryPath != "" && diagnostic.ExecutablePath != "" &&
-		ValidateRuntimeExecutable(diagnostic.EntryPath, diagnostic.ExecutablePath) != nil
+	if diagnostic.EntryPath != "" && diagnostic.ExecutablePath != "" &&
+		ValidateRuntimeExecutable(diagnostic.EntryPath, diagnostic.ExecutablePath) != nil {
+		return true
+	}
+	if diagnostic.ExecutablePath != "" && diagnostic.executable != nil {
+		info, err := os.Stat(diagnostic.ExecutablePath)
+		if err != nil || fileInfoChanged(info, diagnostic.executable) {
+			return true
+		}
+	}
+	return false
 }
 
 func runtimeExecutablesChanged(diagnostics []RuntimeDiagnostic) bool {

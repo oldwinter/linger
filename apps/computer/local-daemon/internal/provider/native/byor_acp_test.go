@@ -394,6 +394,16 @@ func TestBYORACPHelperProcess(t *testing.T) {
 		}
 		switch req.Method {
 		case "initialize":
+			if mode == "bad_protocol_version" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"protocolVersion": 99,
+					},
+				})
+				continue
+			}
 			_ = encoder.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -417,6 +427,17 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				"error":   map[string]any{"code": -32000, "message": "auth failed"},
 			})
 		case "session/new":
+			if mode == "internal_error" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32603, "message": "Internal error"},
+				})
+				continue
+			}
+			if mode == "stream_closed" {
+				os.Exit(0)
+			}
 			if !authenticated {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",
@@ -1233,6 +1254,99 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 		}
 		if got := LookupBYORContextWindow("hermes", "hermes-default"); got != 0 {
 			t.Fatalf("expected zero context window for silent BYOR runtime, got %d", got)
+		}
+	})
+}
+
+func TestBYORACPErrorAttributionAndPublicMessage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		kind      string
+		expectArg string
+		wantLabel string
+	}{
+		{kind: "cursor", expectArg: "acp", wantLabel: "Cursor CLI"},
+		{kind: "hermes", expectArg: "acp", wantLabel: "Hermes"},
+		{kind: "opencode", expectArg: "acp", wantLabel: "OpenCode"},
+		{kind: "gemini", expectArg: "--acp", wantLabel: "Gemini CLI"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			// 1. JSON-RPC -32603 error attributes the actual BYOR runtime, never Antigravity.
+			_, err := ProbeBYORACP(ctx, tc.kind, byorHelperInvocation(t, map[string]string{
+				"BYOR_ACP_MODE":       "internal_error",
+				"BYOR_ACP_EXPECT_ARG": tc.expectArg,
+			}))
+			if err == nil {
+				t.Fatal("expected JSON-RPC error, got nil")
+			}
+			wantRPC := tc.wantLabel + " ACP error -32603: Internal error"
+			if err.Error() != wantRPC {
+				t.Fatalf("RPC error = %q, want %q", err.Error(), wantRPC)
+			}
+			if strings.Contains(err.Error(), "Antigravity") {
+				t.Fatalf("BYOR RPC error leaked Antigravity label: %q", err.Error())
+			}
+			if got := acpPublicErrorMessage("fallback", err); got != "fallback" {
+				t.Fatalf("acpPublicErrorMessage(internal_error) = %q, want fallback", got)
+			}
+
+			// 2. Closed stream error attributes the actual BYOR runtime while still
+			// matching errors.Is(err, errACPClosed).
+			_, closeErr := ProbeBYORACP(ctx, tc.kind, byorHelperInvocation(t, map[string]string{
+				"BYOR_ACP_MODE":       "stream_closed",
+				"BYOR_ACP_EXPECT_ARG": tc.expectArg,
+			}))
+			if closeErr == nil {
+				t.Fatal("expected stream closed error, got nil")
+			}
+			wantClosed := tc.wantLabel + " ACP stream closed"
+			if closeErr.Error() != wantClosed {
+				t.Fatalf("closed error = %q, want %q", closeErr.Error(), wantClosed)
+			}
+			if !errors.Is(closeErr, errACPClosed) {
+				t.Fatalf("errors.Is(%q, errACPClosed) = false, want true", closeErr)
+			}
+			if strings.Contains(closeErr.Error(), "Antigravity") {
+				t.Fatalf("BYOR closed error leaked Antigravity label: %q", closeErr.Error())
+			}
+
+			// 3. Unsupported ACP protocol version attributes the actual BYOR runtime.
+			_, protoErr := ProbeBYORACP(ctx, tc.kind, byorHelperInvocation(t, map[string]string{
+				"BYOR_ACP_MODE":       "bad_protocol_version",
+				"BYOR_ACP_EXPECT_ARG": tc.expectArg,
+			}))
+			if protoErr == nil {
+				t.Fatal("expected protocol version error, got nil")
+			}
+			wantProto := tc.wantLabel + " ACP protocol version is unsupported"
+			if protoErr.Error() != wantProto {
+				t.Fatalf("protocol error = %q, want %q", protoErr.Error(), wantProto)
+			}
+			if strings.Contains(protoErr.Error(), "Antigravity") {
+				t.Fatalf("BYOR protocol error leaked Antigravity label: %q", protoErr.Error())
+			}
+		})
+	}
+
+	// Verify Antigravity default label and acpPublicErrorMessage stay backward compatible.
+	t.Run("antigravity_and_public_error_sanitization", func(t *testing.T) {
+		agyErr := &acpError{Code: -32603, Message: "Internal error"}
+		if got := agyErr.Error(); got != "Antigravity ACP error -32603: Internal error" {
+			t.Fatalf("default acpError.Error() = %q", got)
+		}
+		if got := acpPublicErrorMessage("fallback", &acpError{Code: -32603, Message: "permission denied"}); got != "Antigravity could not access its local runtime files" {
+			t.Fatalf("antigravity permission public message = %q", got)
+		}
+		if got := acpPublicErrorMessage("fallback", &acpError{Code: -32603, Message: "permission denied", label: "Cursor CLI"}); got != "Cursor CLI could not access its local runtime files" {
+			t.Fatalf("cursor permission public message = %q", got)
+		}
+		if got := acpPublicErrorMessage("fallback", &acpError{Code: acpInvalidParams, Message: "Unknown model ID: x", label: "Cursor CLI"}); strings.Contains(got, "Antigravity") || strings.Contains(got, "-32602") || !strings.Contains(got, "Cursor CLI") {
+			t.Fatalf("cursor invalid model public message = %q", got)
+		}
+		if got := acpPublicErrorMessage("fallback", &acpError{Code: acpInvalidParams, Message: "Unknown model ID: x"}); !strings.Contains(got, "Antigravity") || strings.Contains(got, "-32602") {
+			t.Fatalf("antigravity invalid model public message = %q", got)
 		}
 	})
 }
