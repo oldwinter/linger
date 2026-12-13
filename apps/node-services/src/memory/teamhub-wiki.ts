@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import {
   getTeamHubPersonalWikiDocumentRevision,
   getTeamHubPersonalWikiDocumentVersion,
+  postTeamHubPersonalWikiLintWarnings,
   type TeamHubAgentCallbackFetch,
 } from "@linger/wire-contracts/teamhub-internal/client";
+import type { components as InternalApiComponents } from "@linger/wire-contracts/teamhub-internal/types";
 
 import { memoryTeamHubToken } from "./teamhub-content.js";
 import { teamHubFetch } from "./teamhub-transport.js";
@@ -51,6 +53,75 @@ export function teamHubWikiAccess(
   const token = memoryTeamHubToken(environment);
   if (!token) throw new Error("LINGER_SECRET_SEED is required");
   return { baseUrl: teamHubBaseUrl(environment), token };
+}
+
+export function tryTeamHubWikiAccess(
+  environment: NodeJS.ProcessEnv = process.env,
+): TeamHubWikiAccess | undefined {
+  const token = memoryTeamHubToken(environment);
+  if (!token) return undefined;
+  return { baseUrl: teamHubBaseUrl(environment), token };
+}
+
+export type WikiLintWritebackRequest =
+  InternalApiComponents["schemas"]["PersonalWikiLintWarningsWritebackRequest"];
+export type WikiLintWritebackResponse =
+  InternalApiComponents["schemas"]["PersonalWikiLintWarningsWritebackResponse"];
+
+export class TeamHubWikiWriteError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "TeamHubWikiWriteError";
+  }
+}
+
+/** Persists lint_warnings-only Markdown updates back to TeamHub published Wiki pages. */
+export async function applyPublishedWikiLintWarnings(
+  access: TeamHubWikiAccess,
+  actorId: string,
+  body: WikiLintWritebackRequest,
+  signal?: AbortSignal,
+): Promise<WikiLintWritebackResponse> {
+  const response = await postTeamHubPersonalWikiLintWarnings({
+    actorId,
+    baseUrl: access.baseUrl,
+    body,
+    fetch: teamHubFetch(access.fetch),
+    serviceToken: access.token,
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(120_000)])
+      : AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new TeamHubWikiWriteError(
+      `TeamHub Wiki lint writeback failed with HTTP ${response.status}`,
+      response.status,
+      [408, 409, 429, 500, 502, 503, 504].includes(response.status),
+    );
+  }
+  const parsed: unknown = await response.json();
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.wiki_revision_id !== "string" ||
+    !Array.isArray(parsed.updated_pages) ||
+    !Array.isArray(parsed.skipped_pages)
+  ) {
+    throw new Error("TeamHub returned an invalid Wiki lint writeback response");
+  }
+  return {
+    wiki_revision_id: parsed.wiki_revision_id,
+    updated_pages: parsed.updated_pages.filter(
+      (item): item is string => typeof item === "string",
+    ),
+    skipped_pages: parsed.skipped_pages.filter(
+      (item): item is string => typeof item === "string",
+    ),
+  };
 }
 
 interface WikiReadCache {

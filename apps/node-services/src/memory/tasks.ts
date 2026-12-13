@@ -10,6 +10,7 @@ import { runDailyCli } from "./daily-cli.js";
 import { runMemoryModelChain } from "./llm.js";
 import { agentMemoryRoot } from "./paths.js";
 import { localDate } from "./date.js";
+import { readWikiFilePathsMap } from "./published-memory-files.js";
 import {
   describeSubjectFailure,
   recordSubjectFailure,
@@ -23,6 +24,12 @@ import {
   filesystemMemoryTaskState,
   type MemoryTaskState,
 } from "./task-state.js";
+import {
+  tryTeamHubWikiAccess,
+  type PublishedWiki,
+  type TeamHubWikiAccess,
+} from "./teamhub-wiki.js";
+import { runTeamHubPublishedWikiLint } from "./wiki-lint-writeback.js";
 import { runWikiSyncCli, type WikiSyncResult } from "./wiki-sync-cli.js";
 
 export interface MemoryTaskSteps {
@@ -143,7 +150,7 @@ export async function runMemoryTask(
         // awaited: the Daily reads the raw conversations, not the Wiki.
         const closesDay =
           runtime.nightly || (runtime.rebuild && input.date < localDate());
-        await runWikiSyncStep(steps, runtime, [
+        const syncResults = await runWikiSyncStep(steps, runtime, [
           "--date",
           input.date,
           ...rootArgs,
@@ -155,10 +162,16 @@ export async function runMemoryTask(
               : ["--index-only"]),
         ]);
         if (runtime.nightly) {
+          const hasPendingRefresh = syncResults.some(
+            (item) =>
+              item.refresh_status === "accepted" ||
+              item.refresh_status === "in_progress",
+          );
           await runNightlyWikiLintStep(steps, runtime, {
             memoryRoot,
             date: input.date,
             memorySubjectKey: input.memorySubjectKey,
+            ...(hasPendingRefresh ? { awaitRefresh: true } : {}),
           });
         }
         // A Session that arrives for a closed date brings that date's Daily
@@ -217,7 +230,7 @@ async function runWikiSyncStep(
   steps: MemoryTaskSteps,
   runtime: MemoryTaskRuntime,
   args: string[],
-): Promise<void> {
+): Promise<WikiSyncResult[]> {
   const results: WikiSyncResult[] =
     steps !== taskSteps
       ? await steps.wikiSync(args)
@@ -232,17 +245,24 @@ async function runWikiSyncStep(
       status: result.refresh_status,
     });
   }
+  return results;
 }
 
 /**
- * Nightly scheduler entry point for one Another Me subject. Resolves the
- * subject's published knowledge pages and runs incremental local-only
- * heterogeneous Wiki lint without ever failing the parent Wiki refresh.
+ * Nightly scheduler entry point for one Another Me subject. When TeamHub Wiki
+ * access is configured, waits for refresh publication to settle, lints canonical
+ * published TeamHub Wiki pages, and writes `lint_warnings` back to TeamHub;
+ * otherwise falls back to canonical-key-mapped local directory linting.
  */
 export async function runNightlyWikiLintForSubject(
   input: NightlyWikiLintTaskInput,
   dependencies?: {
     readonly loadSubjects?: typeof loadAnotherMeSubjects;
+    readonly wikiAccess?: TeamHubWikiAccess | null;
+    readonly waitForIdle?: (
+      access: TeamHubWikiAccess,
+      actorId: string,
+    ) => Promise<PublishedWiki | undefined>;
   },
 ): Promise<WikiLintRunResult> {
   const wikiRoot = path.join(
@@ -298,6 +318,37 @@ export async function runNightlyWikiLintForSubject(
     };
   }
 
+  const access =
+    dependencies && "wikiAccess" in dependencies
+      ? (dependencies.wikiAccess ?? undefined)
+      : tryTeamHubWikiAccess();
+
+  if (access) {
+    return runTeamHubPublishedWikiLint({
+      memoryRoot: input.memoryRoot,
+      memorySubjectKey: input.memorySubjectKey,
+      stateFilePath,
+      access,
+      owner,
+      ...(input.modelCall
+        ? { modelCall: input.modelCall }
+        : { runModelChain: runMemoryModelChain }),
+      onLog: writeMemoryLog,
+      localOnly: input.localOnly ?? true,
+      ...(dependencies?.waitForIdle
+        ? { waitForIdle: dependencies.waitForIdle }
+        : {}),
+    });
+  }
+
+  const mirrorMaps = await readWikiFilePathsMap(
+    input.memoryRoot,
+    input.memorySubjectKey,
+  ).catch(() => ({
+    localByCanonicalKey: new Map<string, string>(),
+    canonicalKeyByMirrorPath: new Map<string, string>(),
+  }));
+
   return runWikiDirectoryLint({
     wikiRoot,
     stateFilePath,
@@ -307,6 +358,9 @@ export async function runNightlyWikiLintForSubject(
       : { runModelChain: runMemoryModelChain }),
     onLog: writeMemoryLog,
     localOnly: input.localOnly ?? true,
+    ...(mirrorMaps.canonicalKeyByMirrorPath.size > 0
+      ? { canonicalKeyByRelativePath: mirrorMaps.canonicalKeyByMirrorPath }
+      : {}),
   });
 }
 

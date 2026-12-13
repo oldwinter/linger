@@ -68,6 +68,11 @@ export interface AgentObservation {
   readonly content: string;
 }
 
+/** Model execution metadata accompanying a proposal in an Agent step. */
+export interface AgentProposalMeta {
+  readonly model?: string;
+}
+
 /** Runs the task's tools and checks its proposals. */
 export interface AgentEnvironment {
   runTool(
@@ -80,6 +85,7 @@ export interface AgentEnvironment {
     object: string,
     target: string,
     payload: Readonly<Record<string, unknown>>,
+    meta?: AgentProposalMeta,
   ): Promise<AgentObservation>;
   /** What the task still owes; a finish waits while it says anything. */
   unfinished?(): string | undefined;
@@ -402,7 +408,7 @@ export async function runAgentTask(request: {
   for (let index = 0; index < task.maxSteps; index += 1) {
     signal.throwIfAborted();
     if (request.budget?.spent) break;
-    const output = await callStep(
+    const stepResult = await callStep(
       request,
       session,
       instructions,
@@ -413,7 +419,8 @@ export async function runAgentTask(request: {
       if (error instanceof ModelBudgetSpentError) return undefined;
       throw error;
     });
-    if (output === undefined) break;
+    if (stepResult === undefined) break;
+    const { output, model: stepModel } = stepResult;
     const actions = parseActions(output, task);
     const calls: string[] = [];
     const results: AgentObservation[] = [];
@@ -451,7 +458,12 @@ export async function runAgentTask(request: {
       if (action.kind !== "propose") continue;
       signal.throwIfAborted();
       const result = await environment
-        .propose(action.object, action.target, action.payload)
+        .propose(
+          action.object,
+          action.target,
+          action.payload,
+          stepModel ? { model: stepModel } : undefined,
+        )
         .catch((error: unknown): AgentObservation => {
           if (signal.aborted) throw signal.reason;
           return {
@@ -527,8 +539,8 @@ async function callStep(
   schema: Record<string, unknown>,
   steps: readonly AgentStepRecord[],
   index: number,
-): Promise<Record<string, unknown>> {
-  const { output } = await request.model.call({
+): Promise<{ output: Record<string, unknown>; model: string }> {
+  const { output, model } = await request.model.call({
     step: `${request.step}/${index + 1}`,
     effort: request.task.effort,
     instructions,
@@ -549,7 +561,7 @@ async function callStep(
     // One turn per session: the reply cap applies and nothing accumulates.
     sessionKey: `${session}/${index + 1}`,
   });
-  return output;
+  return { output, model };
 }
 
 /** Share of a step's token budget past which older steps are shortened. */

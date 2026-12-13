@@ -1328,6 +1328,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/personal-wikis/{actorId}/lint-warnings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        actorId: components["parameters"]["ActorId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Persist lint_warnings frontmatter updates back to published Personal Wiki page documents.
+     * @description Applies lint_warnings-only Markdown updates against the Human's current published Personal Wiki revision using optimistic concurrency checks on wiki_revision_id and each page's current version and SHA-256. Refuses any mutation to the Markdown body or non-lint_warnings frontmatter keys.
+     */
+    post: operations["applyPersonalWikiLintWarnings"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/personal-wikis/{actorId}/document-revisions/{wikiRevisionId}/documents/{documentId}/versions/{documentVersionId}/content": {
     parameters: {
       query?: never;
@@ -4883,6 +4905,21 @@ export interface components {
         | "no_sources";
       wiki_id: components["schemas"]["Id"];
     };
+    PersonalWikiLintPageUpdate: {
+      page_key: string;
+      expected_document_version_id: components["schemas"]["Id"];
+      expected_sha256: string;
+      markdown: string;
+    };
+    PersonalWikiLintWarningsWritebackRequest: {
+      wiki_revision_id: components["schemas"]["Id"];
+      updates: components["schemas"]["PersonalWikiLintPageUpdate"][];
+    };
+    PersonalWikiLintWarningsWritebackResponse: {
+      wiki_revision_id: components["schemas"]["Id"];
+      updated_pages: string[];
+      skipped_pages: string[];
+    };
     /** @description One Room-bound meta execution Context of an Agent. */
     MetaMcpContextReference: {
       /**
@@ -7518,6 +7555,36 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["MemoryWikiRefreshResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  applyPersonalWikiLintWarnings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        actorId: components["parameters"]["ActorId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalWikiLintWarningsWritebackRequest"];
+      };
+    };
+    responses: {
+      /** @description Lint warnings writeback completed for matching current page versions. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiLintWarningsWritebackResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

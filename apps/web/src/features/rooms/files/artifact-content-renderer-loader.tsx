@@ -1,6 +1,7 @@
 import { Spinner } from "@/components/ui/spinner";
 import { lazy, Suspense, useEffect } from "react";
 
+import type { ReadOnlyBlockNoteDocumentProps } from "@/components/read-only-blocknote-document";
 import { ReadOnlyBlockNoteDocumentLoader } from "@/components/read-only-blocknote-document-loader";
 import type { ReadOnlyMarkdownPresentation } from "@/components/read-only-markdown-presentation";
 import { translate } from "@/i18n/language";
@@ -21,15 +22,18 @@ const ArtifactContentRenderer = lazy(async () => {
   return { default: module.ArtifactContentRenderer };
 });
 
-type ArtifactContentRendererLoaderProps = Omit<
+export type ArtifactContentRendererLoaderProps = Omit<
   ArtifactContentRendererProps,
   "kind"
 > & {
   blob?: Blob;
+  documentTitle?: string;
   readingPosition?: ArtifactReadingPosition;
   kind: Exclude<ArtifactRendererKind, "download">;
   mediaType?: string;
   onError?: (message: string) => void;
+  onRequestLintFix?: ReadOnlyBlockNoteDocumentProps["onRequestLintFix"];
+  pageResource?: string;
   presentation?: ReadOnlyMarkdownPresentation;
   sourceSizeBytes?: number;
 };
@@ -44,7 +48,10 @@ export function ArtifactContentRendererLoader({
       <ReadOnlyBlockNoteDocumentLoader
         ariaLabel={t(m.readOnlyMarkdown)}
         assetBaseUrl={props.previewUrl}
+        documentTitle={props.documentTitle}
         markdown={props.textContent ?? ""}
+        onRequestLintFix={props.onRequestLintFix}
+        pageResource={props.pageResource}
         presentation={props.presentation}
       />
     );

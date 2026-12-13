@@ -163,6 +163,56 @@ func (a *App) requestMemoryWikiRefresh(c *gin.Context) {
 	c.JSON(status, response)
 }
 
+func (a *App) applyPersonalWikiLintWarnings(c *gin.Context) {
+	actorID := c.Param("actorId")
+	var request teamhubinternal.PersonalWikiLintWarningsWritebackRequest
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20), &request, "request body must contain one JSON object"); err != nil ||
+		request.WikiRevisionId == "" || len(request.Updates) == 0 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Personal Wiki lint writeback request is invalid")
+		return
+	}
+	updates := make([]document.WikiLintPageUpdate, 0, len(request.Updates))
+	for _, item := range request.Updates {
+		updates = append(updates, document.WikiLintPageUpdate{
+			PageKey:                   item.PageKey,
+			ExpectedDocumentVersionID: item.ExpectedDocumentVersionId,
+			ExpectedSHA256:            item.ExpectedSha256,
+			Markdown:                  []byte(item.Markdown),
+		})
+	}
+	result, err := a.documents.ApplyPersonalWikiLintWarnings(c.Request.Context(), actorID, document.ApplyWikiLintWarningsInput{
+		WikiRevisionID: request.WikiRevisionId,
+		Updates:        updates,
+	})
+	if a.writeWikiLintWritebackError(c, "apply Personal Wiki lint warnings", err) {
+		return
+	}
+	c.JSON(http.StatusOK, teamhubinternal.PersonalWikiLintWarningsWritebackResponse{
+		WikiRevisionId: result.WikiRevisionID,
+		UpdatedPages:   result.UpdatedPages,
+		SkippedPages:   result.SkippedPages,
+	})
+}
+
+func (a *App) writeWikiLintWritebackError(c *gin.Context, action string, err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, document.ErrInvalidInput):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Personal Wiki lint writeback request is invalid")
+	case errors.Is(err, document.ErrNotFound), errors.Is(err, document.ErrRevisionUnavailable):
+		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Personal Wiki was not found")
+	case errors.Is(err, document.ErrVersionConflict), errors.Is(err, document.ErrIdempotencyConflict):
+		a.writeError(c, http.StatusConflict, "CONFLICT", "Personal Wiki revision changed while applying lint warnings")
+	case errors.Is(err, document.ErrObjectStoreUnavailable), errors.Is(err, document.ErrRuntimeUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Personal Wiki storage is unavailable")
+	default:
+		a.internalError(c, action, err)
+	}
+	return true
+}
+
 func (a *App) writeMemoryWikiRefreshError(c *gin.Context, action string, err error) bool {
 	if err == nil {
 		return false

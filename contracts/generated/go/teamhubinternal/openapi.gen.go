@@ -6540,6 +6540,32 @@ type PersonalWikiDocumentRevision struct {
 // PersonalWikiDocumentRevisionWikiState The Wiki's refresh state, the same projection as the Personal Wiki state; failed publication must not be reported as completed.
 type PersonalWikiDocumentRevisionWikiState string
 
+// PersonalWikiLintPageUpdate defines model for PersonalWikiLintPageUpdate.
+type PersonalWikiLintPageUpdate struct {
+	// ExpectedDocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ExpectedDocumentVersionId Id     `json:"expected_document_version_id"`
+	ExpectedSha256            string `json:"expected_sha256"`
+	Markdown                  string `json:"markdown"`
+	PageKey                   string `json:"page_key"`
+}
+
+// PersonalWikiLintWarningsWritebackRequest defines model for PersonalWikiLintWarningsWritebackRequest.
+type PersonalWikiLintWarningsWritebackRequest struct {
+	Updates []PersonalWikiLintPageUpdate `json:"updates"`
+
+	// WikiRevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WikiRevisionId Id `json:"wiki_revision_id"`
+}
+
+// PersonalWikiLintWarningsWritebackResponse defines model for PersonalWikiLintWarningsWritebackResponse.
+type PersonalWikiLintWarningsWritebackResponse struct {
+	SkippedPages []string `json:"skipped_pages"`
+	UpdatedPages []string `json:"updated_pages"`
+
+	// WikiRevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WikiRevisionId Id `json:"wiki_revision_id"`
+}
+
 // ProactiveCrewCheckResponse defines model for ProactiveCrewCheckResponse.
 type ProactiveCrewCheckResponse struct {
 	Action     ProactiveCrewCheckResponseAction `json:"action"`
@@ -8108,6 +8134,9 @@ type UpdateAgentWorkItemCommentJSONRequestBody = WorkItemCommentUpdateRequest
 
 // TransitionAgentWorkItemJSONRequestBody defines body for TransitionAgentWorkItem for application/json ContentType.
 type TransitionAgentWorkItemJSONRequestBody = WorkItemTransitionRequest
+
+// ApplyPersonalWikiLintWarningsJSONRequestBody defines body for ApplyPersonalWikiLintWarnings for application/json ContentType.
+type ApplyPersonalWikiLintWarningsJSONRequestBody = PersonalWikiLintWarningsWritebackRequest
 
 // RequestMemoryWikiRefreshJSONRequestBody defines body for RequestMemoryWikiRefresh for application/json ContentType.
 type RequestMemoryWikiRefreshJSONRequestBody = MemoryWikiRefreshRequest

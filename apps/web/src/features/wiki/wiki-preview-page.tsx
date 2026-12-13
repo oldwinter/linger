@@ -9,9 +9,11 @@ import {
   useWorkspaceTree,
 } from "@/features/library/workspace-tree";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { useWikiDocuments } from "./knowledge-sidebar-trees";
+import { useWikiLintFixRequest } from "./use-wiki-lint-fix";
 import { WikiConnectionsPanel } from "./wiki-connections-panel";
 import { wikiPageKey, wikiPagePath } from "./wiki-display-state";
 import { resolveWikiPageReference } from "./wiki-document-links";
@@ -30,6 +32,7 @@ import "./wiki-working-card.css";
  */
 export function WikiPreviewPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const { client } = useTeamHubRuntime();
   const workspaceTree = useWorkspaceTree();
   const [searchParams] = useSearchParams();
   const wikiHomePath = `/t/${encodeURIComponent(tenantId)}/library/wiki`;
@@ -46,6 +49,11 @@ export function WikiPreviewPage() {
     () => previewPages.find((item) => item.key === key),
     [key, previewPages],
   );
+  const onRequestLintFix = useWikiLintFixRequest({
+    client,
+    pagePath: page?.path ?? path,
+    tenantId,
+  });
   // The preview already names the page, so recording the open needs no request.
   useRecordRecentWikiPage(
     page
@@ -180,6 +188,7 @@ export function WikiPreviewPage() {
                 ariaLabel={page.name}
                 documentTitle={page.name}
                 markdown={page.markdown}
+                onRequestLintFix={onRequestLintFix}
                 pageResource={path}
                 presentation="knowledge"
                 resolveLink={resolveLink}

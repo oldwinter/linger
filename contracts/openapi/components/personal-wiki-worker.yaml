@@ -106,3 +106,59 @@ components:
           enum: [accepted, already_latest, in_progress, no_sources]
         wiki_id:
           $ref: "./common.yaml#/components/schemas/Id"
+    PersonalWikiLintPageUpdate:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - expected_document_version_id
+        - expected_sha256
+        - markdown
+      properties:
+        page_key:
+          type: string
+          minLength: 3
+          maxLength: 512
+          pattern: "^[a-z0-9][a-z0-9._/-]*\\.md$"
+        expected_document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        expected_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        markdown:
+          type: string
+          minLength: 1
+          maxLength: 16777216
+    PersonalWikiLintWarningsWritebackRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - wiki_revision_id
+        - updates
+      properties:
+        wiki_revision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        updates:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/PersonalWikiLintPageUpdate"
+    PersonalWikiLintWarningsWritebackResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wiki_revision_id
+        - updated_pages
+        - skipped_pages
+      properties:
+        wiki_revision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        updated_pages:
+          type: array
+          items:
+            type: string
+        skipped_pages:
+          type: array
+          items:
+            type: string

@@ -368,4 +368,47 @@ it("passes pageResource to preview documents and preserves #L line hashes on cro
       name: /Jump to source.*projects\/alpha\.md:L3/u,
     }),
   ).toBeVisible();
+
+  // Clicking Request fix dispatches a durable TeamHub Wiki correction annotation + targeted refresh.
+  const createdCorrections: unknown[] = [];
+  const requestedRefreshes: unknown[] = [];
+  runtime.server.on(
+    "POST",
+    "/v0/tenants/{tenantId}/personal-wiki/annotations",
+    ({ body }) => {
+      createdCorrections.push(body);
+      return {
+        created_at: "2026-12-13T00:00:00Z",
+        created_by_actor_id: "actor-human",
+        id: "ann_preview_1",
+        owner_actor_id: "actor-human",
+        tenant_id: "tenant-northstar",
+        updated_at: "2026-12-13T00:00:00Z",
+        ...(body as Record<string, unknown>),
+      };
+    },
+  );
+  runtime.server.on(
+    "POST",
+    "/v0/tenants/{tenantId}/personal-wiki/refresh",
+    ({ body }) => {
+      requestedRefreshes.push(body);
+      return { refresh_status: "accepted", wiki_id: "wiki-tenant-northstar" };
+    },
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Request fix" }));
+  await waitFor(() => {
+    expect(createdCorrections).toHaveLength(1);
+  });
+  expect(createdCorrections[0]).toMatchObject({
+    kind: "correction",
+    page_key: "projects/alpha",
+    target_section: "projects/alpha.md:L3",
+  });
+  await waitFor(() => {
+    expect(requestedRefreshes).toHaveLength(1);
+  });
+  expect(requestedRefreshes[0]).toEqual({ page_keys: ["projects/alpha.md"] });
+  expect(await screen.findByText("Fix requested")).toBeVisible();
 }, 20_000);

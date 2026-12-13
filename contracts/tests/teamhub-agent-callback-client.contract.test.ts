@@ -6,6 +6,7 @@ import {
   getTeamHubPersonalWikiDocumentRevision,
   getTeamHubPersonalWikiDocumentVersion,
   postTeamHubMemoryWikiRefresh,
+  postTeamHubPersonalWikiLintWarnings,
 } from "../generated/typescript/src/teamhub-internal/client.js";
 
 describe("generated TeamHub personal Wiki projection client", () => {
@@ -44,12 +45,28 @@ describe("generated TeamHub personal Wiki projection client", () => {
         tenant_id: "tenant_1",
       },
     });
+    await postTeamHubPersonalWikiLintWarnings({
+      ...common,
+      actorId: "actor/one",
+      body: {
+        wiki_revision_id: "rev_1",
+        updates: [
+          {
+            page_key: "projects/alpha.md",
+            expected_document_version_id: "ver_1",
+            expected_sha256: "a".repeat(64),
+            markdown: "---\ntitle: Alpha\n---\n\nBody\n",
+          },
+        ],
+      },
+    });
 
     expect(requests.map(({ url }) => url)).toEqual([
       "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/document-revision",
       "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/document-revisions/revision%20two/documents/document%2Fthree/versions/version%20four/content",
       "https://teamhub.example/base/v0/memory/fetch_session/tenants/tenant%2Fone/document-versions/version%2Ffour",
       "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/memory-refresh",
+      "https://teamhub.example/base/v0/personal-wikis/actor%2Fone/lint-warnings",
     ]);
     expect(
       requests.map((request) => request.headers.get("authorization")),
@@ -58,10 +75,22 @@ describe("generated TeamHub personal Wiki projection client", () => {
       "Bearer memory-token",
       "Bearer memory-token",
       "Bearer memory-token",
+      "Bearer memory-token",
     ]);
     await expect(requests[3]?.json()).resolves.toEqual({
       date: "2026-09-01",
       tenant_id: "tenant_1",
+    });
+    await expect(requests[4]?.json()).resolves.toEqual({
+      wiki_revision_id: "rev_1",
+      updates: [
+        {
+          page_key: "projects/alpha.md",
+          expected_document_version_id: "ver_1",
+          expected_sha256: "a".repeat(64),
+          markdown: "---\ntitle: Alpha\n---\n\nBody\n",
+        },
+      ],
     });
   });
 });

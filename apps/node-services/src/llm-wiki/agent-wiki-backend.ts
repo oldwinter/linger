@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 
 import { degradeInvalidMermaidFences } from "openwiki/dist/mermaid/validate.js";
 import { parse as parseYaml } from "yaml";
@@ -84,6 +84,10 @@ import {
   renderEntityRegistry,
   type WikiEntityEntry,
 } from "./wiki-entity-registry.js";
+import {
+  agentWikiGenerationKey,
+  formatMissingPinnedFactsError,
+} from "./wiki-page-generated.js";
 import {
   renderWikiPage,
   strictWikiPageSchema,
@@ -264,7 +268,7 @@ export interface AgentWikiBackendOptions {
 
 export class AgentWikiBackend implements LlmWikiBackend {
   readonly id = "agent";
-  readonly generationKey = agentWikiGenerationKey();
+  readonly generationKey = agentWikiGenerationKey(promptsRoot);
   readonly #modelCall: () => ModelCall | undefined;
 
   constructor(options: AgentWikiBackendOptions) {
@@ -1056,7 +1060,7 @@ ${renderExcerpts(
         }
         return { ok: false, content: `Unknown tool ${name}` };
       },
-      propose: async (object, proposed, payload) => {
+      propose: async (object, proposed, payload, meta) => {
         const target = proposed.trim().replace(/^\.?\/+/u, "");
         const page = byPath.get(target);
         if (!page)
@@ -1074,6 +1078,7 @@ ${renderExcerpts(
           page.definition,
           payload,
           this.#previous(page.path),
+          meta?.model,
         );
         if (result.ok) done.add(page.path);
         return result;
@@ -1093,6 +1098,7 @@ ${renderExcerpts(
     definition: PersonalWikiNodeType,
     payload: Readonly<Record<string, unknown>>,
     previous: string | undefined,
+    compilerModel?: string,
   ): Promise<AgentObservation> {
     try {
       const markdown = renderWikiPage(
@@ -1100,6 +1106,8 @@ ${renderExcerpts(
         wikiPageFromStrictPayload(definition, payload),
         this.references,
         previous,
+        undefined,
+        compilerModel,
       );
       const file = join(this.directory, path);
       await mkdir(dirname(file), { recursive: true });
@@ -1109,18 +1117,11 @@ ${renderExcerpts(
       );
       if (pinnedFacts?.length) {
         const missing = findMissingPinnedFacts(content, pinnedFacts);
-        if (missing.length) {
+        if (missing.length)
           return {
             ok: false,
-            content: `Human pinned facts must be preserved verbatim on ${path}: ${missing
-              .map((fact) =>
-                fact.targetSection
-                  ? `[${fact.targetSection}] "${fact.content}"`
-                  : `"${fact.content}"`,
-              )
-              .join("; ")}`,
+            content: formatMissingPinnedFactsError(path, missing),
           };
-        }
       }
       await writeFile(file, content);
       if (this.request.onPreviewPage) {
@@ -1835,11 +1836,17 @@ ${renderExcerpts(
         if (name === "add_todo") return this.#addTodo(args, refs, bucket);
         return { ok: false, content: `Unknown tool ${name}` };
       },
-      propose: async (_object, proposed, payload) => {
+      propose: async (_object, proposed, payload, meta) => {
         const target = proposed.trim().replace(/^\.?\/+/u, "");
         if (target !== task.path)
           return { ok: false, content: `This task writes only ${task.path}` };
-        return this.#stagePage(task.path, task.definition, payload, previous);
+        return this.#stagePage(
+          task.path,
+          task.definition,
+          payload,
+          previous,
+          meta?.model,
+        );
       },
     };
   }
@@ -2456,24 +2463,4 @@ function readPrompt(filename: string): string {
   )
     .replaceAll("\r\n", "\n")
     .trim();
-}
-
-/** A batch checkpoint resumes only under the prompts that wrote it. */
-function agentWikiGenerationKey(): string {
-  const hash = createHash("sha256").update("agent-wiki/1");
-  for (const folder of ["llm-wiki", "memory-agent"]) {
-    const prompts = join(promptsRoot, folder);
-    for (const file of readdirSync(prompts, {
-      recursive: true,
-      withFileTypes: true,
-    })
-      .filter((entry) => entry.isFile())
-      .map((entry) => join(entry.parentPath, entry.name))
-      .sort()) {
-      hash
-        .update(`\0${folder}/${relative(prompts, file)}\0`)
-        .update(readFileSync(file));
-    }
-  }
-  return hash.digest("hex");
 }

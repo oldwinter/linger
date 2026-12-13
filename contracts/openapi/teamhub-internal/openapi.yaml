@@ -859,6 +859,41 @@ paths:
           $ref: ../components/common.yaml#/components/responses/NotFound
         "409":
           $ref: ../components/common.yaml#/components/responses/Conflict
+  /v0/personal-wikis/{actorId}/lint-warnings:
+    parameters:
+      - $ref: "#/components/parameters/ActorId"
+    post:
+      tags:
+        - Personal Knowledge Projection
+      operationId: applyPersonalWikiLintWarnings
+      summary: Persist lint_warnings frontmatter updates back to published Personal Wiki page documents.
+      description: >-
+        Applies lint_warnings-only Markdown updates against the Human's current published Personal Wiki
+        revision using optimistic concurrency checks on wiki_revision_id and each page's current version
+        and SHA-256. Refuses any mutation to the Markdown body or non-lint_warnings frontmatter keys.
+      security:
+        - memoryServiceBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/personal-wiki-worker.yaml#/components/schemas/PersonalWikiLintWarningsWritebackRequest
+      responses:
+        "200":
+          description: Lint warnings writeback completed for matching current page versions.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/personal-wiki-worker.yaml#/components/schemas/PersonalWikiLintWarningsWritebackResponse
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "409":
+          $ref: ../components/common.yaml#/components/responses/Conflict
   /v0/personal-wikis/{actorId}/document-revisions/{wikiRevisionId}/documents/{documentId}/versions/{documentVersionId}/content:
     parameters:
       - $ref: "#/components/parameters/ActorId"
