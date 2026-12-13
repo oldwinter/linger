@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -536,10 +537,18 @@ func validateReadOnlyGitInWorkspace(args []string, workspace string) (bool, stri
 	}
 }
 
+// CheckBannedReadOnlyGitFlag returns a non-empty denial reason if arg matches
+// a file-reading, config-injecting, or otherwise unsafe git flag in read-only
+// contexts (including unambiguous git parse-options prefix abbreviations).
+func CheckBannedReadOnlyGitFlag(arg string) string {
+	return checkBannedGitArg(arg)
+}
+
 func checkBannedGitArg(arg string) string {
 	bannedPrefixes := []string{
 		"--config",
 		"--config-env",
+		"--contents",
 		"--exec-path",
 		"--exec",
 		"--git-dir",
@@ -553,16 +562,46 @@ func checkBannedGitArg(arg string) string {
 		"--output",
 		"--orderfile",
 		"--exclude-from",
+		"--exclude-per-directory",
+		"--ignore-revs-file",
+		"--mailmap",
+		"--pathspec-from-file",
+		"--file",
+		"--no-index",
 	}
 	for _, prefix := range bannedPrefixes {
 		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
 			return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
 		}
 	}
+	// Git parse-options accepts unambiguous long-option prefix abbreviations
+	// (for example --con=<path> for git blame --contents=<path>).
+	flagName, _, _ := strings.Cut(arg, "=")
+	if strings.HasPrefix(flagName, "--") {
+		abbreviatedBanned := []struct {
+			full   string
+			minLen int
+		}{
+			{"--contents", len("--con")},
+			{"--ignore-revs-file", len("--ignore-revs")},
+			{"--pathspec-from-file", len("--pathspec-from")},
+			{"--exclude-from", len("--exclude-fr")},
+			{"--exclude-per-directory", len("--exclude-per")},
+			{"--orderfile", len("--orderf")},
+		}
+		for _, banned := range abbreviatedBanned {
+			if len(flagName) >= banned.minLen && strings.HasPrefix(banned.full, flagName) {
+				return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
+			}
+		}
+	}
 	if arg == "-c" || (strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--") && len(arg) > 2 && arg != "-color") {
 		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
 	}
 	if arg == "-o" || arg == "-O" || ((strings.HasPrefix(arg, "-o") || strings.HasPrefix(arg, "-O")) && !strings.HasPrefix(arg, "--")) {
+		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
+	}
+	if arg == "-X" || (strings.HasPrefix(arg, "-X") && !strings.HasPrefix(arg, "--")) {
 		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
 	}
 	return ""
@@ -808,13 +847,11 @@ func checkGHRepoHost(repo string) string {
 }
 
 func validateReadOnlyGHAPI(args []string) (bool, string) {
-	endpoint := ""
+	endpoints := make([]string, 0, 1)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			if i+1 < len(args) && endpoint == "" {
-				endpoint = args[i+1]
-			}
+			endpoints = append(endpoints, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(arg, "-") {
@@ -824,32 +861,79 @@ func validateReadOnlyGHAPI(args []string) (bool, string) {
 			}
 			continue
 		}
-		if endpoint == "" {
-			endpoint = arg
-		}
+		endpoints = append(endpoints, arg)
 	}
-	if endpoint == "" {
+	if len(endpoints) == 0 {
 		return false, "gh api requires a read-only endpoint"
 	}
-	trimmed := strings.TrimLeft(strings.ToLower(strings.TrimSpace(endpoint)), "/")
-	if trimmed == "graphql" || strings.HasPrefix(trimmed, "graphql/") || strings.HasPrefix(trimmed, "graphql?") {
-		return false, "gh api graphql is forbidden in read_only_sweep mode"
+	if len(endpoints) > 1 {
+		return false, "gh api accepts only a single read-only endpoint in read_only_sweep mode"
 	}
-	if strings.Contains(endpoint, "://") || strings.HasPrefix(endpoint, "//") {
-		parsed, err := url.Parse(endpoint)
-		if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+	return validateReadOnlyGHAPIEndpoint(endpoints[0])
+}
+
+func validateReadOnlyGHAPIEndpoint(endpoint string) (bool, string) {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
+		return false, "gh api requires a read-only endpoint"
+	}
+	if strings.ContainsRune(trimmed, '\\') {
+		return false, fmt.Sprintf("gh api endpoint %q contains forbidden backslash", endpoint)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Opaque != "" {
+		return false, fmt.Sprintf("gh api endpoint %q is invalid", endpoint)
+	}
+	isURL := strings.Contains(trimmed, "://") || strings.HasPrefix(trimmed, "//") || parsed.Scheme != "" || parsed.Host != ""
+	if isURL {
+		if !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil {
 			return false, fmt.Sprintf("gh api URL %q must use https without embedded credentials", endpoint)
 		}
-		host := strings.ToLower(parsed.Hostname())
+		host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 		if host != "api.github.com" && host != "github.com" {
 			return false, fmt.Sprintf("gh api non-github.com host %q is forbidden in read_only_sweep mode", host)
 		}
-		pathLower := strings.TrimLeft(strings.ToLower(parsed.Path), "/")
-		if pathLower == "graphql" || strings.HasPrefix(pathLower, "graphql/") {
+	}
+
+	candidates := []string{parsed.Path}
+	if parsed.RawPath != "" && parsed.RawPath != parsed.Path {
+		candidates = append(candidates, parsed.RawPath)
+	}
+	if unescaped, uErr := url.PathUnescape(parsed.Path); uErr == nil && unescaped != parsed.Path {
+		candidates = append(candidates, unescaped)
+	}
+	for _, rawPath := range candidates {
+		if hasDotDotPathSegment(rawPath) {
+			return false, fmt.Sprintf("gh api path traversal %q is forbidden in read_only_sweep mode", endpoint)
+		}
+		cleaned := strings.TrimLeft(strings.ToLower(path.Clean("/"+rawPath)), "/")
+		if cleaned == "" {
+			return false, "gh api requires a read-only endpoint"
+		}
+		if isForbiddenGHGraphQLPath(cleaned) {
 			return false, "gh api graphql is forbidden in read_only_sweep mode"
 		}
 	}
 	return true, ""
+}
+
+func hasDotDotPathSegment(rawPath string) bool {
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == ".." {
+			return true
+		}
+		if unescaped, err := url.PathUnescape(seg); err == nil && unescaped == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isForbiddenGHGraphQLPath(cleaned string) bool {
+	return cleaned == "graphql" ||
+		strings.HasPrefix(cleaned, "graphql/") ||
+		cleaned == "api/graphql" ||
+		strings.HasPrefix(cleaned, "api/graphql/")
 }
 
 var readOnlySweepTeamHubPaths = [][]string{
