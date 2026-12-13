@@ -11,9 +11,12 @@ import (
 // command, or a PowerShell single-quoted here-string (@'...'@) piped into a
 // single bare teamhub command. POSIX Shell never parses PowerShell
 // here-strings because bash treats @'...'@ as an ordinary single-quoted word
-// that breaks out on the first apostrophe. The returned name is the confirmed
-// TeamHub command for ShellRunAlone.
-func ShellPowerShell(command string, commands []TeamHubCommand) (ShellDecision, string) {
+// that breaks out on the first apostrophe. Any local output path written via
+// -o/--output (or default cwd download for docs image/file get) is validated
+// against cwd and workspace with the same workspace jail and protected-path
+// rules as POSIX Shell. The returned name is the confirmed TeamHub command for
+// ShellRunAlone.
+func ShellPowerShell(command, cwd, workspace string, commands []TeamHubCommand) (ShellDecision, string) {
 	i := skipPowerShellWhitespace(command, 0)
 	if i >= len(command) {
 		return ShellReview, ""
@@ -31,6 +34,10 @@ func ShellPowerShell(command string, commands []TeamHubCommand) (ShellDecision, 
 	}
 	allowed := teamhubCommand(words, commands)
 	if allowed == nil {
+		return ShellReview, ""
+	}
+	paths := shellPaths{workspace: workspace, places: []string{cwd}, powershell: true}
+	if _, _, okPaths := paths.teamhubStepPaths(shellStep{words: words}, allowed); !okPaths {
 		return ShellReview, ""
 	}
 	rest := command[after:]

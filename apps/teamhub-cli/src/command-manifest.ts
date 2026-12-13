@@ -100,7 +100,13 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
 
 /**
  * Flags whose presence forces an otherwise `"allow"` command back to `"judge"`
- * because they attach local command execution (for example `--precheck`).
+ * at the manifest / runtime-prefix-rule layer:
+ * - `--precheck`: attaches local command execution on automation/routine
+ *   create/update.
+ * - `-o` / `--output`: writes fetched or exported content to a caller-chosen
+ *   local path, so hosts must never emit unconditional runtime prefix allow
+ *   rules and must route every invocation through the Daemon Reviewer's
+ *   workspace & protected-path checks.
  */
 export const explicitCommandJudgeFlags: Readonly<
   Record<string, readonly string[]>
@@ -109,6 +115,18 @@ export const explicitCommandJudgeFlags: Readonly<
   "automation update": ["--precheck"],
   "routine create": ["--precheck"],
   "routine update": ["--precheck"],
+  "docs get": ["-o", "--output"],
+  "docs image get": ["-o", "--output"],
+  "docs file get": ["-o", "--output"],
+  "gmail download": ["--output"],
+  "outlook download": ["--output"],
+  "feishu-mail download": ["--output"],
+  "figma export": ["--output"],
+  "gdrive download": ["--output"],
+  "slack download": ["--output"],
+  "web open": ["--output"],
+  "agent package export": ["-o", "--output"],
+  "wiki export-garden": ["-o", "--output"],
 };
 
 export function resolveCommandApproval(

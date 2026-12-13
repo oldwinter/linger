@@ -209,7 +209,11 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 		}
 		request.Evidence = withDelegations(request.Evidence, delegations, herdrUnread, hcUnread)
 	case "PowerShell":
-		switch decision, confirm := ShellPowerShell(request.Action.Command, r.TeamHubCommands); decision {
+		cwd := r.Environment.Workspace
+		if request.Action.Runtime == "codex" {
+			cwd = ""
+		}
+		switch decision, confirm := ShellPowerShell(request.Action.Command, cwd, r.Environment.Workspace, r.TeamHubCommands); decision {
 		case ShellAllow:
 			return Verdict{Decision: Allow}
 		case ShellRunAlone:

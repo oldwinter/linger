@@ -249,6 +249,14 @@ func teamhubArgsHaveJudgedFlag(args, judgeFlags []string) bool {
 	for _, arg := range args {
 		lower := strings.ToLower(arg)
 		for _, flag := range judgeFlags {
+			if isTeamHubOutputPathFlag(flag) {
+				// Output path flags (-o/--output) exclude the command from
+				// runtime prefix allow rules (Claude/Codex) and are validated
+				// per target path by shellPaths.teamhubStepPaths so ordinary
+				// in-workspace writes stay allowed while protected or external
+				// targets escalate to ShellReview.
+				continue
+			}
 			if lower == flag || strings.HasPrefix(lower, flag+"=") {
 				return true
 			}
@@ -471,15 +479,29 @@ func skipHeredoc(command string, i int, mark heredocMark) (int, bool) {
 // are the directories the command may be in at a step: a cd that fails
 // leaves the earlier one, so a path must stay inside from each.
 type shellPaths struct {
-	workspace string
-	places    []string
+	workspace  string
+	places     []string
+	powershell bool
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':'
+}
+
+func isWindowsDriveAbsPath(p string) bool {
+	return len(p) >= 3 && hasWindowsDrivePrefix(p) && (p[2] == '\\' || p[2] == '/')
+}
+
+func hasWindowsDevicePrefix(p string) bool {
+	return strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) ||
+		strings.HasPrefix(p, `//?/`) || strings.HasPrefix(p, `//./`)
 }
 
 // normalizeMSYSDrivePath converts a Git Bash / MSYS drive path such as
 // "/c/Users/alice/work" into "C:\Users\alice\work" when workspace is a
 // Windows drive path, leaving POSIX paths and non-drive paths untouched.
 func normalizeMSYSDrivePath(path, workspace string) string {
-	if len(workspace) < 3 || workspace[1] != ':' || (workspace[2] != '\\' && workspace[2] != '/') {
+	if !isWindowsDriveAbsPath(workspace) {
 		return path
 	}
 	if len(path) < 3 || path[0] != '/' || path[2] != '/' {
@@ -492,14 +514,45 @@ func normalizeMSYSDrivePath(path, workspace string) string {
 	return strings.ToUpper(string(drive)) + ":" + strings.ReplaceAll(path[2:], "/", `\`)
 }
 
-func (p *shellPaths) resolveWorkspaceRelative(raw string, checkProtected bool) (string, bool) {
-	if raw == "" || slices.Contains(strings.Split(filepath.ToSlash(raw), "/"), "..") {
+func (p *shellPaths) normalizeTargetPath(raw string) (string, bool) {
+	if raw == "" || strings.ContainsRune(raw, '\x00') || hasWindowsDevicePrefix(raw) {
+		return "", false
+	}
+	if slices.Contains(strings.Split(strings.ReplaceAll(raw, `\`, "/"), "/"), "..") {
 		return "", false
 	}
 	raw = normalizeMSYSDrivePath(raw, p.workspace)
+	if hasWindowsDrivePrefix(raw) {
+		// Reject drive-relative paths like "C:foo" on every OS, and reject
+		// Windows drive paths like "C:\foo" when evaluating against a POSIX
+		// host where filepath.IsAbs does not treat them as absolute.
+		if !isWindowsDriveAbsPath(raw) || !filepath.IsAbs(raw) {
+			return "", false
+		}
+	}
+	if p.powershell || runtime.GOOS == "windows" || isWindowsDriveAbsPath(p.workspace) {
+		rest := raw
+		if isWindowsDriveAbsPath(raw) {
+			rest = raw[2:]
+		}
+		if strings.ContainsRune(rest, ':') {
+			return "", false
+		}
+	}
 	// A leading slash or backslash is rooted in POSIX/Git Bash shells and
-	// drive-relative on Windows, never a path relative to the workspace.
+	// drive-relative or UNC on Windows, never a path relative to the workspace.
 	if (strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`)) && !filepath.IsAbs(raw) {
+		return "", false
+	}
+	if p.powershell && runtime.GOOS != "windows" {
+		raw = strings.ReplaceAll(raw, `\`, "/")
+	}
+	return raw, true
+}
+
+func (p *shellPaths) resolveWorkspaceRelative(raw string, checkProtected bool) (string, bool) {
+	normalized, ok := p.normalizeTargetPath(raw)
+	if !ok {
 		return "", false
 	}
 	if p.workspace == "" || !filepath.IsAbs(p.workspace) {
@@ -511,7 +564,7 @@ func (p *shellPaths) resolveWorkspaceRelative(raw string, checkProtected bool) (
 	}
 	primary := ""
 	for _, place := range p.places {
-		rel, ok := resolveSinglePlace(p.workspace, root, place, raw, checkProtected)
+		rel, ok := resolveSinglePlace(p.workspace, root, place, normalized, checkProtected)
 		if !ok {
 			return "", false
 		}
@@ -521,11 +574,11 @@ func (p *shellPaths) resolveWorkspaceRelative(raw string, checkProtected bool) (
 }
 
 func (p *shellPaths) resolveCurrentWorkspaceRelative(raw string) (string, bool) {
-	if len(p.places) == 0 || raw == "" || slices.Contains(strings.Split(filepath.ToSlash(raw), "/"), "..") {
+	if len(p.places) == 0 {
 		return "", false
 	}
-	raw = normalizeMSYSDrivePath(raw, p.workspace)
-	if (strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`)) && !filepath.IsAbs(raw) {
+	normalized, ok := p.normalizeTargetPath(raw)
+	if !ok {
 		return "", false
 	}
 	if p.workspace == "" || !filepath.IsAbs(p.workspace) {
@@ -535,7 +588,7 @@ func (p *shellPaths) resolveCurrentWorkspaceRelative(raw string) (string, bool) 
 	if err != nil {
 		return "", false
 	}
-	return resolveSinglePlace(p.workspace, root, p.places[len(p.places)-1], raw, true)
+	return resolveSinglePlace(p.workspace, root, p.places[len(p.places)-1], normalized, true)
 }
 
 func resolveSinglePlace(workspace, resolvedRoot, place, raw string, checkProtected bool) (string, bool) {
@@ -614,9 +667,13 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 	}
 	args := step.words[1+len(allowed.Path):]
 	afterDoubleDash := false
+	sawOutputFlag := false
 	isPositionalInputCmd := slices.Equal(allowed.Path, []string{"docs", "image", "put"}) ||
 		slices.Equal(allowed.Path, []string{"docs", "file", "put"}) ||
 		slices.Equal(allowed.Path, []string{"gdrive", "upload"})
+	writesDefaultCwdAsset := slices.Equal(allowed.Path, []string{"docs", "image", "get"}) ||
+		slices.Equal(allowed.Path, []string{"docs", "file", "get"})
+	allowPosixDevNull := !p.powershell && runtime.GOOS != "windows" && !isWindowsDriveAbsPath(p.workspace)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterDoubleDash && arg == "--" {
@@ -625,8 +682,10 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
 			flag, eqVal, hasEq := strings.Cut(arg, "=")
+			lowerFlag := strings.ToLower(flag)
 			switch {
-			case flag == "-o" || flag == "--output" || flag == "--output-file" || strings.HasSuffix(flag, "-output"):
+			case isTeamHubOutputPathFlag(lowerFlag):
+				sawOutputFlag = true
 				val := eqVal
 				if !hasEq {
 					if i+1 >= len(args) {
@@ -635,14 +694,14 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 					i++
 					val = args[i]
 				}
-				if val != "/dev/null" {
+				if !(allowPosixDevNull && val == "/dev/null") {
 					rel, valid := p.writableInside(val)
 					if !valid {
 						return nil, nil, false
 					}
 					outputs = append(outputs, rel)
 				}
-			case flag == "-f" || flag == "--file" || flag == "--attach" || strings.HasSuffix(flag, "-file"):
+			case lowerFlag == "-f" || lowerFlag == "--file" || lowerFlag == "--attach" || strings.HasSuffix(lowerFlag, "-file"):
 				val := eqVal
 				if !hasEq && i+1 < len(args) {
 					i++
@@ -660,6 +719,14 @@ func (p *shellPaths) teamhubStepPaths(step shellStep, allowed *TeamHubCommand) (
 			if rel, valid := p.resolveCurrentWorkspaceRelative(arg); valid {
 				inputs = append(inputs, rel)
 			}
+		}
+	}
+	if writesDefaultCwdAsset && !sawOutputFlag {
+		// docs image get and docs file get save the Asset into cwd even when
+		// -o/--output is omitted, so cwd must be a known, non-protected
+		// workspace directory.
+		if _, valid := p.writableInside("teamhub-asset-output"); !valid {
+			return nil, nil, false
 		}
 	}
 	return inputs, outputs, true

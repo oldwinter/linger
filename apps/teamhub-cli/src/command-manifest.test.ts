@@ -314,4 +314,111 @@ describe("command manifest", () => {
       }
     }
   });
+
+  it("guards every allow/confirm command with -o/--output in judge_flags while keeping read-only calls allow", () => {
+    const expectedOutputCommands: Readonly<Record<string, readonly string[]>> =
+      {
+        "docs get": ["-o", "--output"],
+        "docs image get": ["-o", "--output"],
+        "docs file get": ["-o", "--output"],
+        "gmail download": ["--output"],
+        "outlook download": ["--output"],
+        "feishu-mail download": ["--output"],
+        "figma export": ["--output"],
+        "gdrive download": ["--output"],
+        "slack download": ["--output"],
+        "web open": ["--output"],
+        "agent package export": ["-o", "--output"],
+        "wiki export-garden": ["-o", "--output"],
+      };
+
+    // Exhaustive invariant: every non-judge command whose CLI options accept an
+    // output path flag MUST declare those flags in judge_flags so runtime prefix
+    // allowlists (Claude/Codex) never bypass Daemon Reviewer path checks.
+    const discoveredOutputCommands: string[] = [];
+    for (const def of commandDefinitions) {
+      const key = def.command.join(" ");
+      const entry = find(...def.command);
+      expect(entry, `missing manifest entry for ${key}`).toBeDefined();
+      if (entry!.approval === "judge") {
+        continue;
+      }
+      const outputOptionFlags = Object.keys(def.options).filter((flag) => {
+        const lower = flag.toLowerCase();
+        return (
+          lower === "-o" ||
+          lower === "--output" ||
+          lower === "--output-file" ||
+          lower.endsWith("-output")
+        );
+      });
+      if (outputOptionFlags.length === 0) {
+        continue;
+      }
+      discoveredOutputCommands.push(key);
+      const judgeFlags = entry!.judge_flags ?? [];
+      for (const flag of outputOptionFlags) {
+        expect(
+          judgeFlags,
+          `allow/confirm command "${key}" supports ${flag} and must include it in judge_flags`,
+        ).toContain(flag.toLowerCase());
+      }
+    }
+
+    expect(discoveredOutputCommands.sort()).toEqual(
+      Object.keys(expectedOutputCommands).sort(),
+    );
+
+    // Every declared flag in explicitCommandJudgeFlags must match a real flag
+    // on that command's definition.
+    for (const [key, flags] of Object.entries(explicitCommandJudgeFlags)) {
+      const def = commandDefinitions.find(
+        (item) => item.command.join(" ") === key,
+      )!;
+      expect(def, `missing command definition for ${key}`).toBeDefined();
+      for (const flag of flags) {
+        expect(
+          Object.hasOwn(def.options, flag),
+          `explicitCommandJudgeFlags["${key}"] references unknown option ${flag}`,
+        ).toBe(true);
+      }
+    }
+
+    for (const [key, expectedFlags] of Object.entries(expectedOutputCommands)) {
+      const parts = key.split(" ");
+      const entry = find(...parts);
+      expect(entry?.approval, key).toBe("allow");
+      expect(entry?.judge_flags, key).toEqual(expectedFlags);
+
+      const def = commandDefinitions.find(
+        (item) => item.command.join(" ") === key,
+      )!;
+      // Read-only calls without -o/--output stay "allow".
+      expect(resolveCommandApprovalForArgs(def, ["doc_1", "--json"])).toBe(
+        "allow",
+      );
+
+      // Every supported output flag form must escalate to "judge".
+      const adversarialArgLists: (readonly string[])[] = [
+        ["doc_1", "--output", ".git/hooks/pre-commit"],
+        ["doc_1", "--output=/tmp/outside_r22a_target"],
+        ["doc_1", "--OUTPUT=.env"],
+        ["--output", "../escape.txt", "doc_1"],
+      ];
+      if (expectedFlags.includes("-o")) {
+        adversarialArgLists.push(
+          ["doc_1", "-o", ".git/hooks/pre-commit"],
+          ["doc_1", "-o=.env"],
+          ["doc_1", "-O=/tmp/outside_r22a_target"],
+          ["-o", "agent/package.json", "doc_1"],
+        );
+      }
+      for (const args of adversarialArgLists) {
+        expect(
+          resolveCommandApprovalForArgs(def, args),
+          `expected ${key} ${args.join(" ")} to force judge`,
+        ).toBe("judge");
+      }
+    }
+  });
 });
