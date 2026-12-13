@@ -509,9 +509,12 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 		return i.Target.Kind != "document"
 	}
 	switch action {
-	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "update_agent_avatar", "export_agent_package", "import_agent_package":
+	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "update_agent_avatar", "export_agent_package":
 		// Any meta Context; an alter_ego cannot manage Agents.
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
+	case "import_agent_package":
+		// Only AnotherMe in a meta Context may import Agent packages or workspace bundles.
+		return i.AgentType == "anotherme" && i.ParticipantTaskID == "" && i.Target.Kind != "document"
 	case "wiki_sync_export", "wiki_sync_pull", "wiki_garden_export":
 		// Bulk Wiki Vault sync and Knowledge Garden export require a Meta Context with a bound Human owner.
 		return i.ParticipantTaskID == "" && i.UserArtifactOwnerActorID != "" && i.Target.Kind != "document"

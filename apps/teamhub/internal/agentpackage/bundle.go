@@ -3,6 +3,7 @@ package agentpackage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"time"
@@ -193,27 +194,32 @@ func BuildBundleArchive(source BundleExportSource) (ExportResult, error) {
 		files = redactedFiles
 		redactions = items
 		if len(redactions) > 0 {
-			bundleManifest.Redactions = redactions
-			updatedManifest, mErr := marshalPrettyJSON(bundleManifest)
+			var redactedBundleManifest BundleManifest
+			if err := json.Unmarshal(files[BundleManifestFilename], &redactedBundleManifest); err != nil {
+				return ExportResult{}, fmt.Errorf("re-parse redacted %s: %w", BundleManifestFilename, err)
+			}
+			redactedBundleManifest.Redactions = redactions
+			updatedManifest, mErr := marshalPrettyJSON(redactedBundleManifest)
 			if mErr != nil {
 				return ExportResult{}, mErr
 			}
+			bundleManifest = redactedBundleManifest
 			files[BundleManifestFilename] = updatedManifest
 		}
 	}
 
-	findings := filterFindingsForExport(ScanFiles(files), encrypted)
-	if len(findings) > 0 {
+	bundleFindings := scanFilesForExport(files, encrypted, source.RedactSecrets)
+	if len(bundleFindings) > 0 {
 		return ExportResult{
 			Blocked:        true,
 			Encrypted:      encrypted,
-			Findings:       findings,
+			Findings:       bundleFindings,
 			Redactions:     redactions,
 			Archive:        nil,
 			Filename:       "",
 			SHA256:         "",
 			BundleManifest: &bundleManifest,
-			Stripped:       stripped,
+			Stripped:       bundleManifest.Stripped,
 		}, nil
 	}
 
@@ -237,6 +243,6 @@ func BuildBundleArchive(source BundleExportSource) (ExportResult, error) {
 		Filename:       bundleFilename(encrypted),
 		SHA256:         hex.EncodeToString(digest[:]),
 		BundleManifest: &bundleManifest,
-		Stripped:       stripped,
+		Stripped:       bundleManifest.Stripped,
 	}, nil
 }

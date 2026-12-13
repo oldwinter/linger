@@ -1,7 +1,14 @@
 package agentpackage
 
 import (
+	"bytes"
+	"compress/zlib"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"strings"
 	"testing"
 )
@@ -490,4 +497,248 @@ func TestScanContentWave15BHardeningEvasions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScannerWave55CPEMPDFPassphraseAndJSONRedaction(t *testing.T) {
+	t.Parallel()
+
+	t.Run("full RSA PKCS8 PEM block including short tail line is redacted without leakage", func(t *testing.T) {
+		t.Parallel()
+		privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("rsa.GenerateKey: %v", err)
+		}
+		pkcs8Bytes, err := x509.MarshalPKCS8PrivateKey(privKey)
+		if err != nil {
+			t.Fatalf("x509.MarshalPKCS8PrivateKey: %v", err)
+		}
+		pemText := string(pem.EncodeToMemory(&pem.Block{
+			Type:  "PRIVATE KEY",
+			Bytes: pkcs8Bytes,
+		}))
+		pemLines := strings.Split(strings.TrimSpace(pemText), "\n")
+		if len(pemLines) < 10 {
+			t.Fatalf("unexpectedly short RSA PEM: %d lines", len(pemLines))
+		}
+		bodyLines := pemLines[1 : len(pemLines)-1]
+		if len(bodyLines[len(bodyLines)-1]) >= 32 {
+			t.Fatalf("expected short tail line (<32 chars) in 2048-bit PKCS8 PEM, got len=%d", len(bodyLines[len(bodyLines)-1]))
+		}
+
+		// Plaintext SOUL.md redaction.
+		soul := "# Ops Bot\n\n" + pemText + "\nKeep builds green.\n"
+		redactedFiles, items := RedactFiles(map[string][]byte{SoulFilename: []byte(soul)})
+		if len(items) == 0 {
+			t.Fatal("expected pem_private_key redaction item")
+		}
+		redactedSoul := string(redactedFiles[SoulFilename])
+		if !strings.Contains(redactedSoul, "[REDACTED:pem_private_key]") || !strings.Contains(redactedSoul, "Keep builds green.") {
+			t.Fatalf("unexpected redacted SOUL.md: %q", redactedSoul)
+		}
+		for i, bodyLine := range bodyLines {
+			if strings.Contains(redactedSoul, bodyLine) {
+				t.Fatalf("RSA PKCS8 PEM body line %d/%d leaked after redaction: %q", i+1, len(bodyLines), bodyLine)
+			}
+		}
+		if remaining := ScanFiles(redactedFiles); len(remaining) != 0 {
+			t.Fatalf("expected 0 findings after PEM redaction, got %+v", remaining)
+		}
+
+		// Embedded inside JSON string value.
+		jsonRaw, err := json.Marshal(map[string]string{
+			"summary": "key:\n" + pemText + "\nsafe note",
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		redactedJSONFiles, jsonItems := RedactFiles(map[string][]byte{MemoryStateFilename: jsonRaw})
+		if len(jsonItems) == 0 {
+			t.Fatal("expected JSON PEM redaction item")
+		}
+		var parsed map[string]string
+		if err := json.Unmarshal(redactedJSONFiles[MemoryStateFilename], &parsed); err != nil {
+			t.Fatalf("redacted JSON with PEM is invalid JSON: %v\nraw=%s", err, string(redactedJSONFiles[MemoryStateFilename]))
+		}
+		for i, bodyLine := range bodyLines {
+			if strings.Contains(parsed["summary"], bodyLine) {
+				t.Fatalf("JSON PEM body line %d/%d leaked: %q", i+1, len(bodyLines), bodyLine)
+			}
+		}
+		if remaining := ScanFiles(redactedJSONFiles); len(remaining) != 0 {
+			t.Fatalf("expected 0 findings on redacted JSON PEM, got %+v", remaining)
+		}
+	})
+
+	t.Run("PDF skill assets with plaintext, mixed binary, or FlateDecode secrets are detected", func(t *testing.T) {
+		t.Parallel()
+		openAIKey := "sk" + "-proj-" + strings.Repeat("Ab3d9Z", 5)
+
+		var flateBuf bytes.Buffer
+		zw := zlib.NewWriter(&flateBuf)
+		_, _ = zw.Write([]byte("BT /F1 12 Tf (API Key: " + openAIKey + ") Tj ET"))
+		_ = zw.Close()
+
+		cases := []struct {
+			name string
+			data []byte
+		}{
+			{
+				name: "plaintext secret in PDF body",
+				data: []byte("%PDF-1.4\n1 0 obj\n(Secret: " + openAIKey + ")\nendobj\ntrailer<<>>\n%%EOF\n"),
+			},
+			{
+				name: "mixed binary bytes and printable secret in PDF",
+				data: append(append([]byte("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n\x00\x01\xff\xfe"), []byte("token="+openAIKey)...), []byte("\x00\x02\n%%EOF\n")...),
+			},
+			{
+				name: "FlateDecode compressed stream secret in PDF",
+				data: append(append([]byte("%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n"), flateBuf.Bytes()...), []byte("\nendstream\nendobj\n%%EOF\n")...),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if shouldSkipBinaryScan("skills/demo/docs/spec.pdf", tc.data) {
+					t.Fatal("shouldSkipBinaryScan must not skip .pdf files")
+				}
+				findings := ScanFiles(map[string][]byte{
+					"skills/demo/docs/spec.pdf": tc.data,
+				})
+				if len(findings) == 0 {
+					t.Fatalf("expected secret finding for %s, got none", tc.name)
+				}
+				for _, f := range findings {
+					if strings.Contains(f.MaskedLocation, openAIKey) || strings.Contains(f.RedactedSnippet, openAIKey) {
+						t.Fatalf("PDF finding leaked raw secret: %+v", f)
+					}
+				}
+			})
+		}
+
+		if findings := ScanFiles(map[string][]byte{"skills/demo/docs/clean.pdf": minimalValidPDF}); len(findings) != 0 {
+			t.Fatalf("clean minimalValidPDF triggered false positives: %+v", findings)
+		}
+	})
+
+	t.Run("multi-word passphrases and mnemonics are detected and redacted without breaking prose exemptions", func(t *testing.T) {
+		t.Parallel()
+		passphrase := "correct horse battery staple"
+		mnemonic := "abandon ability able about above absent absorb abstract absurd abuse access accident"
+
+		secretCases := []struct {
+			name    string
+			file    string
+			content string
+			secret  string
+		}{
+			{
+				name:    "explicit PASSWORD double-quoted multi-word passphrase",
+				file:    SoulFilename,
+				content: `PASSWORD="` + passphrase + `"`,
+				secret:  passphrase,
+			},
+			{
+				name:    "explicit DB_PASSWORD single-quoted multi-word passphrase",
+				file:    SoulFilename,
+				content: `DB_PASSWORD='` + passphrase + `'`,
+				secret:  passphrase,
+			},
+			{
+				name:    "unquoted PASSWORD multi-word passphrase",
+				file:    SoulFilename,
+				content: `PASSWORD=` + passphrase,
+				secret:  passphrase,
+			},
+			{
+				name:    "PASSPHRASE env assignment",
+				file:    MemoryFilename,
+				content: `BACKUP_PASSPHRASE="` + passphrase + `"`,
+				secret:  passphrase,
+			},
+			{
+				name:    "SEED_PHRASE 12-word mnemonic",
+				file:    MemoryFilename,
+				content: `SEED_PHRASE="` + mnemonic + `"`,
+				secret:  mnemonic,
+			},
+			{
+				name:    "MNEMONIC unquoted 12-word mnemonic",
+				file:    MemoryFilename,
+				content: `MNEMONIC=` + mnemonic,
+				secret:  mnemonic,
+			},
+			{
+				name:    "YAML/note Seed phrase colon multi-word mnemonic",
+				file:    MemoryFilename,
+				content: `Seed phrase: ` + mnemonic,
+				secret:  mnemonic,
+			},
+			{
+				name:    "YAML password colon multi-word passphrase",
+				file:    SoulFilename,
+				content: `password: "` + passphrase + `"`,
+				secret:  passphrase,
+			},
+			{
+				name:    "JSON password multi-word passphrase",
+				file:    "skills/demo/config.json",
+				content: `{"password":"` + passphrase + `"}`,
+				secret:  passphrase,
+			},
+		}
+
+		for _, tc := range secretCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				findings := ScanContent(tc.file, tc.content)
+				if len(findings) == 0 {
+					t.Fatalf("expected finding for %s, got 0", tc.name)
+				}
+				redactedFiles, items := RedactFiles(map[string][]byte{tc.file: []byte(tc.content)})
+				if len(items) == 0 {
+					t.Fatalf("expected redaction for %s", tc.name)
+				}
+				redacted := string(redactedFiles[tc.file])
+				if strings.Contains(redacted, tc.secret) {
+					t.Fatalf("secret survived redaction in %s: %q", tc.name, redacted)
+				}
+				if strings.HasSuffix(tc.file, ".json") {
+					var obj map[string]any
+					if err := json.Unmarshal(redactedFiles[tc.file], &obj); err != nil {
+						t.Fatalf("redacted JSON invalid for %s: %v (%s)", tc.name, err, redacted)
+					}
+				}
+				if remaining := ScanFiles(redactedFiles); len(remaining) != 0 {
+					t.Fatalf("remaining findings after redacting %s: %+v", tc.name, remaining)
+				}
+			})
+		}
+	})
+
+	t.Run("JSON inline escapes redact cleanly into valid JSON with zero remaining findings", func(t *testing.T) {
+		t.Parallel()
+		querySecret := "real_secret_token_987654321"
+		credPass := "s3cr3tP4ssword99"
+		openAIKey := "sk" + "-proj-" + strings.Repeat("Ab3d9Z", 5)
+
+		payload := `{"summary":"Use https:\/\/admin:` + credPass + `@mcp.example.com\/sse and https://api.example.com?org=acme\u0026api_key=` + querySecret + ` and sk\u002dproj\u002d` + strings.Repeat("Ab3d9Z", 5) + `","sessions":{"s1":"keep safe"}}`
+		redactedFiles, items := RedactFiles(map[string][]byte{MemoryStateFilename: []byte(payload)})
+		if len(items) == 0 {
+			t.Fatal("expected JSON redactions")
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(redactedFiles[MemoryStateFilename], &parsed); err != nil {
+			t.Fatalf("redacted JSON is invalid: %v\nraw=%s", err, string(redactedFiles[MemoryStateFilename]))
+		}
+		rawOut := string(redactedFiles[MemoryStateFilename])
+		for _, leaked := range []string{querySecret, credPass, openAIKey, strings.Repeat("Ab3d9Z", 5)} {
+			if strings.Contains(rawOut, leaked) {
+				t.Fatalf("secret fragment %q leaked in redacted JSON: %s", leaked, rawOut)
+			}
+		}
+		if remaining := ScanFiles(redactedFiles); len(remaining) != 0 {
+			t.Fatalf("expected 0 remaining findings after JSON redaction, got %+v", remaining)
+		}
+	})
 }

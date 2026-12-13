@@ -24,7 +24,7 @@ var secretRules = []secretRule{
 	{
 		name:     "pem_private_key",
 		severity: "critical",
-		pattern:  regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|PuTTY-User-Key-File-[23]:`),
+		pattern:  regexp.MustCompile(`(?i)-----(?:BEGIN|END) [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|PuTTY-User-Key-File-[23]:`),
 	},
 	{
 		name:     "url_credentials",
@@ -139,9 +139,29 @@ var secretRules = []secretRule{
 	{
 		name:     "env_secret_assignment",
 		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)(?:^|[\s,{(\[;\x60|])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|api[_-]?token|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?(?:token|secret)|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s"'\x60,;)}\]]{8,}))`),
+		pattern:  regexp.MustCompile(`(?i)(?:^|[\s,{(\[;\x60|])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|api[_-]?token|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?(?:token|secret)|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|passphrase|mnemonic|(?:seed|recovery|secret)[_\s-]?phrase|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s"'\x60,;)}\]]{8,}))`),
 	},
 }
+
+var (
+	unquotedPassphraseLinePattern = regexp.MustCompile(`(?i)^\s*(?:[-*]\s+)?(?:export\s+)?(?:(?:master|backup|wallet|vault|db|database|ssh|gpg|pgp|root|admin|login|account|encryption)\s+)?([A-Z0-9_-]*?(?:password|passwd|pgpassword|passphrase|mnemonic|(?:seed|recovery|secret)[_\s-]?phrase))\s*([:=])\s*([^\s"'\x60][^#\r\n]*\s+[^\s"'\x60][^#\r\n]*)$`)
+
+	benignProseInstructionHints = []string{
+		"keychain", "secret manager", "secrets manager", "1password", "bitwarden", "hashicorp",
+		"read from", "load from", "fetch from", "pull from", "get from", "obtain from", "set from",
+		"stored in", "configured in", "managed by", "provided by", "supplied by", "injected ",
+		"never commit", "do not commit", "don't commit", "never share", "do not share", "don't share", "share in chat",
+		"ask the ", "ask user", "prompt user", "at runtime", "before running", "during setup",
+		"environment variable", "env var", "see docs", "refer to", "contact admin", "rotate every",
+	}
+
+	passphraseOrMnemonicKeySubstrings = []string{
+		"password", "passwd", "pgpassword", "passphrase", "mnemonic",
+		"seed_phrase", "seed-phrase", "seed phrase",
+		"recovery_phrase", "recovery-phrase", "recovery phrase",
+		"secret_phrase", "secret-phrase", "secret phrase",
+	}
+)
 
 var (
 	urlExtractorPattern    = regexp.MustCompile(`(?i)(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|sftp)://[^\s"'` + "`" + `<>)\]]+`)
@@ -285,7 +305,8 @@ var (
 	}
 
 	secretKeySubstrings = []string{
-		"secret", "token", "password", "passwd", "api_key", "apikey",
+		"secret", "token", "password", "passwd", "passphrase", "mnemonic",
+		"seed_phrase", "recovery_phrase", "api_key", "apikey",
 		"auth", "private_key", "access_key", "signing_key", "encryption_key",
 		"master_key", "credential", "bearer", "cookie",
 	}
@@ -313,10 +334,15 @@ func ScanFiles(files map[string][]byte) []SecretFinding {
 
 	findings := make([]SecretFinding, 0)
 	for _, file := range paths {
-		if shouldSkipBinaryScan(file, files[file]) {
+		raw := files[file]
+		if isPDFBinaryAsset(file, raw) {
+			findings = append(findings, scanPDFContent(file, raw)...)
 			continue
 		}
-		findings = append(findings, ScanContent(file, string(files[file]))...)
+		if shouldSkipBinaryScan(file, raw) {
+			continue
+		}
+		findings = append(findings, ScanContent(file, string(raw))...)
 	}
 	return findings
 }
@@ -335,7 +361,7 @@ func RedactFiles(files map[string][]byte) (map[string][]byte, []RedactionItem) {
 	redactions := make([]RedactionItem, 0)
 	for _, file := range paths {
 		raw := files[file]
-		if shouldSkipBinaryScan(file, raw) {
+		if shouldSkipBinaryScan(file, raw) || isPDFBinaryAsset(file, raw) {
 			out[file] = append([]byte(nil), raw...)
 			continue
 		}
@@ -372,22 +398,50 @@ func ScanContent(file, content string) []SecretFinding {
 		})
 	}
 
+	pemBlocks := findPEMPrivateKeyBlocks(lines)
+	pemInteriorLines := make(map[int]bool)
+	scanLines := slices.Clone(lines)
+	for _, blk := range pemBlocks {
+		prefix := strings.TrimSpace(scanLines[blk.startLine][:min(blk.startCol, len(scanLines[blk.startLine]))])
+		snippet := "[REDACTED]"
+		if prefix != "" {
+			snippet = prefix + " [REDACTED]"
+		}
+		record(blk.startLine+1, blk.startCol+1, "pem_private_key", "critical", blk.length, snippet)
+		if blk.startLine == blk.endLine {
+			scanLines[blk.startLine] = scanLines[blk.startLine][:blk.startCol] + "[REDACTED:pem_private_key]" + scanLines[blk.startLine][blk.endCol:]
+		} else {
+			scanLines[blk.startLine] = scanLines[blk.startLine][:blk.startCol] + "[REDACTED:pem_private_key]"
+			for ln := blk.startLine + 1; ln < blk.endLine; ln++ {
+				pemInteriorLines[ln] = true
+				scanLines[ln] = ""
+			}
+			scanLines[blk.endLine] = scanLines[blk.endLine][min(blk.endCol, len(scanLines[blk.endLine])):]
+			if strings.TrimSpace(scanLines[blk.endLine]) == "" {
+				pemInteriorLines[blk.endLine] = true
+			}
+		}
+	}
+
 	inFence := false
 	fenceChar := byte(0)
 	fenceLen := 0
-	for idx, lineText := range lines {
+	for idx, lineText := range scanLines {
 		lineNo := idx + 1
-		if m := markdownFencePattern.FindStringSubmatch(lineText); len(m) == 2 {
+		if m := markdownFencePattern.FindStringSubmatch(lines[idx]); len(m) == 2 {
 			marker := m[1]
 			if !inFence {
 				inFence = true
 				fenceChar = marker[0]
 				fenceLen = len(marker)
-			} else if closesFence(lineText, marker, fenceChar, fenceLen, len(m[0])) {
+			} else if closesFence(lines[idx], marker, fenceChar, fenceLen, len(m[0])) {
 				inFence = false
 				fenceChar = 0
 				fenceLen = 0
 			}
+		}
+		if pemInteriorLines[idx] {
+			continue
 		}
 		matches := scanLineMatches(lineText, true, true, inFence)
 		for i, m := range matches {
@@ -398,7 +452,7 @@ func ScanContent(file, content string) []SecretFinding {
 
 	// Join consecutive wrapped Base64 lines so line-wrapped encoded secrets
 	// (e.g., 76-column Base64 blocks) cannot evade single-line Base64 detection.
-	for _, block := range findMultilineBase64SecretBlocks(lines) {
+	for _, block := range findMultilineBase64SecretBlocks(scanLines) {
 		record(block.startLine, 1, "encoded_secret", "critical", block.length, "[REDACTED]")
 	}
 
@@ -482,7 +536,8 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 				if inCodeFence && isFencedCodePlaceholder(val) {
 					continue
 				}
-				if isNaturalLanguageProse(val) {
+				key, op := extractAssignmentKeyAndOp(lineText[loc[0]:valStart])
+				if !(op == '=' && isPassphraseOrMnemonicKey(key)) && isNaturalLanguageProse(val) {
 					continue
 				}
 				matches = append(matches, lineSecretMatch{
@@ -495,6 +550,31 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 					matchLen:    loc[1] - loc[0],
 				})
 				lineHasRuleMatch = true
+			}
+			if !lineHasRuleMatch {
+				if m := unquotedPassphraseLinePattern.FindStringSubmatchIndex(lineText); m != nil {
+					key := strings.ToLower(strings.TrimSpace(lineText[m[2]:m[3]]))
+					op := lineText[m[4]]
+					rawVal := lineText[m[6]:m[7]]
+					val := strings.TrimSpace(rawVal)
+					if len(val) >= 8 && !isBenignPlaceholder(val) && !(inCodeFence && isFencedCodePlaceholder(val)) {
+						if op == '=' && isPassphraseOrMnemonicKey(key) || !isNaturalLanguageProse(val) {
+							leadSpaces := len(rawVal) - len(strings.TrimLeft(rawVal, " \t"))
+							valStart := m[6] + leadSpaces
+							valEnd := valStart + len(val)
+							matches = append(matches, lineSecretMatch{
+								start:       m[0],
+								end:         valEnd,
+								redactStart: valStart,
+								redactEnd:   valEnd,
+								rule:        rule.name,
+								severity:    rule.severity,
+								matchLen:    valEnd - m[0],
+							})
+							lineHasRuleMatch = true
+						}
+					}
+				}
 			}
 			continue
 		}
@@ -533,6 +613,10 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 			if rule.name == "url_credentials" {
 				// Redact only the userinfo credentials between "://" and "@".
 				if sep := strings.Index(matched, "://"); sep >= 0 {
+					userinfo := matched[sep+3 : len(matched)-1]
+					if isRedactedMarker(userinfo) {
+						continue
+					}
 					rStart = loc[0] + sep + 3
 					rEnd = loc[1] - 1 // keep '@'
 				}
@@ -561,22 +645,29 @@ func scanLineMatches(lineText string, allowEncoded, allowHighEntropy, inCodeFenc
 		if parsed.User != nil {
 			if _, hasPass := parsed.User.Password(); hasPass {
 				rStart, rEnd := loc[0], urlEnd
+				skipRedacted := false
 				if sep := strings.Index(rawURL, "://"); sep >= 0 {
 					if at := strings.Index(rawURL[sep+3:], "@"); at >= 0 {
+						userinfo := rawURL[sep+3 : sep+3+at]
+						if isRedactedMarker(userinfo) {
+							skipRedacted = true
+						}
 						rStart = loc[0] + sep + 3
 						rEnd = rStart + at
 					}
 				}
-				matches = append(matches, lineSecretMatch{
-					start:       loc[0],
-					end:         urlEnd,
-					redactStart: rStart,
-					redactEnd:   rEnd,
-					rule:        "url_credentials",
-					severity:    "critical",
-					matchLen:    loc[1] - loc[0],
-				})
-				lineHasRuleMatch = true
+				if !skipRedacted {
+					matches = append(matches, lineSecretMatch{
+						start:       loc[0],
+						end:         urlEnd,
+						redactStart: rStart,
+						redactEnd:   rEnd,
+						rule:        "url_credentials",
+						severity:    "critical",
+						matchLen:    loc[1] - loc[0],
+					})
+					lineHasRuleMatch = true
+				}
 			}
 		}
 		for key, vals := range parsed.Query() {
@@ -731,8 +822,17 @@ func matchesConcreteSecret(text string) bool {
 		for _, rule := range secretRules {
 			if rule.name == "env_secret_assignment" {
 				for _, match := range rule.pattern.FindAllStringSubmatchIndex(line, -1) {
-					val := extractSubmatch(line, match, 1, 2, 3)
-					if !isBenignPlaceholder(val) && !isNaturalLanguageProse(val) {
+					val, valStart, _ := extractSubmatchWithSpan(line, match, 1, 2, 3)
+					key, op := extractAssignmentKeyAndOp(line[match[0]:valStart])
+					if !isBenignPlaceholder(val) && ((op == '=' && isPassphraseOrMnemonicKey(key)) || !isNaturalLanguageProse(val)) {
+						return true
+					}
+				}
+				if m := unquotedPassphraseLinePattern.FindStringSubmatchIndex(line); m != nil {
+					key := strings.ToLower(strings.TrimSpace(line[m[2]:m[3]]))
+					op := line[m[4]]
+					val := strings.TrimSpace(line[m[6]:m[7]])
+					if len(val) >= 8 && !isBenignPlaceholder(val) && ((op == '=' && isPassphraseOrMnemonicKey(key)) || !isNaturalLanguageProse(val)) {
 						return true
 					}
 				}
@@ -740,6 +840,11 @@ func matchesConcreteSecret(text string) bool {
 			}
 			for _, match := range rule.pattern.FindAllStringIndex(line, -1) {
 				matched := line[match[0]:match[1]]
+				if rule.name == "url_credentials" {
+					if sep := strings.Index(matched, "://"); sep >= 0 && isRedactedMarker(matched[sep+3:len(matched)-1]) {
+						continue
+					}
+				}
 				if rule.name == "bearer_token" || rule.name == "basic_auth_header" {
 					parts := strings.Fields(matched)
 					if len(parts) >= 2 && isBenignPlaceholder(parts[1]) {
@@ -760,7 +865,15 @@ func matchesConcreteSecret(text string) bool {
 			}
 			if parsed.User != nil {
 				if _, hasPass := parsed.User.Password(); hasPass {
-					return true
+					skipRedacted := false
+					if sep := strings.Index(rawURL, "://"); sep >= 0 {
+						if at := strings.Index(rawURL[sep+3:], "@"); at >= 0 && isRedactedMarker(rawURL[sep+3:sep+3+at]) {
+							skipRedacted = true
+						}
+					}
+					if !skipRedacted {
+						return true
+					}
 				}
 			}
 			for key, vals := range parsed.Query() {
@@ -896,7 +1009,7 @@ func collectDecodedJSONScanLines(value any) []string {
 				if strVal, ok := child.(string); ok {
 					out = append(out, strings.Split(strings.ReplaceAll(strVal, "\r\n", "\n"), "\n")...)
 					if !strings.ContainsAny(strVal, "\r\n") && strings.TrimSpace(k) != "" {
-						out = append(out, k+"="+strVal)
+						out = append(out, k+": "+strconv.Quote(strVal))
 					}
 					continue
 				}
@@ -912,11 +1025,6 @@ func collectDecodedJSONScanLines(value any) []string {
 	}
 	walk(value)
 	return out
-}
-
-func extractSubmatch(s string, loc []int, groups ...int) string {
-	val, _, _ := extractSubmatchWithSpan(s, loc, groups...)
-	return val
 }
 
 func extractSubmatchWithSpan(s string, loc []int, groups ...int) (string, int, int) {
@@ -1027,12 +1135,59 @@ func isVendorBenignPlaceholder(ruleName, matched string, inCodeFence bool) bool 
 	return false
 }
 
+func isRedactedMarker(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	return strings.HasPrefix(trimmed, "[REDACTED:") && strings.HasSuffix(trimmed, "]")
+}
+
+func extractAssignmentKeyAndOp(prefix string) (string, byte) {
+	trimmed := strings.TrimRight(prefix, " \t\"'`")
+	if trimmed == "" {
+		return "", 0
+	}
+	op := trimmed[len(trimmed)-1]
+	if op != '=' && op != ':' {
+		return "", 0
+	}
+	keyPart := strings.TrimRight(trimmed[:len(trimmed)-1], " \t\"'`")
+	keyPart = strings.TrimLeft(keyPart, " \t,{([;`|\"'")
+	return strings.ToLower(strings.TrimSpace(keyPart)), op
+}
+
+func isPassphraseOrMnemonicKey(lowerKey string) bool {
+	if lowerKey == "" {
+		return false
+	}
+	for _, sub := range passphraseOrMnemonicKeySubstrings {
+		if strings.Contains(lowerKey, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBenignProseInstructionHint(val string) bool {
+	lower := strings.ToLower(val)
+	for _, hint := range benignProseInstructionHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
 func isNaturalLanguageProse(val string) bool {
 	if !strings.ContainsAny(val, " \t") {
 		return false
 	}
 	fields := strings.Fields(val)
 	if len(fields) < 2 {
+		return false
+	}
+	// Only treat multi-word text as benign documentation prose when it clearly
+	// expresses secret-handling guidance rather than a diceware passphrase or
+	// seed/mnemonic phrase.
+	if !hasBenignProseInstructionHint(val) {
 		return false
 	}
 	// If any token inside the sentence is a concrete vendor secret or opaque
@@ -1050,6 +1205,11 @@ func isNaturalLanguageProse(val string) bool {
 		}
 		for _, loc := range rule.pattern.FindAllStringIndex(val, -1) {
 			matched := val[loc[0]:loc[1]]
+			if rule.name == "url_credentials" {
+				if sep := strings.Index(matched, "://"); sep >= 0 && isRedactedMarker(matched[sep+3:len(matched)-1]) {
+					continue
+				}
+			}
 			if rule.name == "bearer_token" || rule.name == "basic_auth_header" {
 				parts := strings.Fields(matched)
 				if len(parts) >= 2 && isBenignPlaceholder(parts[1]) {
@@ -1272,11 +1432,4 @@ func shannonEntropy(s string) float64 {
 		entropy -= p * math.Log2(p)
 	}
 	return entropy
-}
-
-func shouldSkipBinaryScan(filePath string, content []byte) bool {
-	if isAllowedBinaryAssetPath(filePath) && isValidAllowedBinaryContent(filePath, content) {
-		return true
-	}
-	return false
 }

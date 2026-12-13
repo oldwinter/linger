@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 var (
@@ -58,16 +59,21 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 		files = redactedFiles
 		redactions = items
 		if len(redactions) > 0 {
-			manifest.Redactions = redactions
-			manifestBytes, mErr := marshalPrettyJSON(manifest)
+			var redactedManifest Manifest
+			if err := json.Unmarshal(files[ManifestFilename], &redactedManifest); err != nil {
+				return ExportResult{}, fmt.Errorf("re-parse redacted %s: %w", ManifestFilename, err)
+			}
+			redactedManifest.Redactions = redactions
+			manifestBytes, mErr := marshalPrettyJSON(redactedManifest)
 			if mErr != nil {
 				return ExportResult{}, mErr
 			}
+			manifest = redactedManifest
 			files[ManifestFilename] = manifestBytes
 		}
 	}
 
-	findings := filterFindingsForExport(ScanFiles(files), encrypted)
+	findings := scanFilesForExport(files, encrypted, source.RedactSecrets)
 	if len(findings) > 0 {
 		return ExportResult{
 			Blocked:    true,
@@ -78,7 +84,7 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 			Filename:   "",
 			SHA256:     "",
 			Manifest:   manifest,
-			Stripped:   built.stripped,
+			Stripped:   manifest.Stripped,
 		}, nil
 	}
 
@@ -104,8 +110,14 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 		Filename:   filename,
 		SHA256:     hex.EncodeToString(digest[:]),
 		Manifest:   manifest,
-		Stripped:   built.stripped,
+		Stripped:   manifest.Stripped,
 	}, nil
+}
+
+// scanFilesForExport scans packaged files for residual secrets, enforcing full
+// zero-secret blocking whenever plaintext export or explicit auto-redaction is active.
+func scanFilesForExport(files map[string][]byte, encrypted, redactSecrets bool) []SecretFinding {
+	return filterFindingsForExport(ScanFiles(files), encrypted && !redactSecrets)
 }
 
 // filterFindingsForExport enforces strict zero-secret blocking on plaintext
@@ -726,26 +738,29 @@ func sanitizeMCPServersForExport(rawServers []RawMCPServer) ([]MCPServerDescript
 }
 
 func isCloudMetadataOrUnsafeURL(raw string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.User != nil || parsed.Fragment != "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n\\") {
 		return true
 	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if host == "" {
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Fragment != "" {
 		return true
 	}
-	if host == "metadata.google.internal" || host == "metadata" || host == "instance-data" {
+	rawHost := parsed.Hostname()
+	if rawHost == "" || strings.Contains(parsed.Host, "%") || strings.Contains(rawHost, "%") {
 		return true
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap()
-		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
-			return true
-		}
-		// AWS IPv6 IMDS fd00:ec2::254
-		if strings.EqualFold(addr.String(), "fd00:ec2::254") {
-			return true
-		}
+	if err := netaddr.ValidateHostSyntax(rawHost); err != nil {
+		return true
+	}
+	host := netaddr.NormalizeHost(rawHost)
+	if host == "" ||
+		host == "metadata" ||
+		host == "instance-data" ||
+		strings.HasSuffix(host, ".metadata.google.internal") ||
+		strings.HasSuffix(host, ".metadata.goog") ||
+		strings.HasSuffix(host, ".instance-data.ec2.internal") {
+		return true
 	}
 	return false
 }

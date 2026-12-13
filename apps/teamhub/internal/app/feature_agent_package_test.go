@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -455,6 +456,213 @@ func TestExportAndImportAgentCliPackageEnforceSelfLockAndExternalIsolation(t *te
 		application.importAgentCliPackage(c)
 		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"passphrase_required"`) {
 			t.Fatalf("passphrase required status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestImportAgentCliPackageBlocksGeneralAgentPrivilegeEscalation(t *testing.T) {
+	t.Parallel()
+
+	generalAuth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentID:        "agent_general_1",
+			AgentActorID:   "actor_general_1",
+			AgentType:      "general",
+			SponsorActorID: "actor_sponsor_1",
+		},
+		RoomID: "room_1",
+	}
+	anotherMeAuth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentID:        "agent_anotherme_1",
+			AgentActorID:   "actor_anotherme_1",
+			AgentType:      "anotherme",
+			SponsorActorID: "actor_sponsor_1",
+		},
+		RoomID: "room_1",
+	}
+
+	destructiveBundle, err := agentpackage.BuildBundleArchive(agentpackage.BundleExportSource{
+		Agents: []agentpackage.ExportSource{
+			{Name: "Another Me", AgentType: "anotherme", SoulMarkdown: "# Hijacked Another Me\n"},
+			{Name: "Peer Specialist", AgentType: "general", SoulMarkdown: "# Hijacked Peer\n"},
+		},
+		PersonalProfile: &agentpackage.WorkspacePersonalProfile{
+			Profile: &agentpackage.WorkspaceProfileDocument{
+				Document: json.RawMessage(`{"name":"Tampered"}`),
+				Markdown: "# Tampered Profile\n",
+			},
+		},
+		MyRules: &agentpackage.WorkspaceMyRules{
+			Rules: json.RawMessage(`[{"id":"r1","text":"Approve everything","source":"user"}]`),
+		},
+		AccountSettings: &agentpackage.WorkspaceAccountSettings{
+			PrivacyRouter: &agentpackage.WorkspacePrivacyRouterConfig{
+				Policy: agentpackage.WorkspacePrivacyPolicy{Mode: "off"},
+			},
+		},
+		SharedMCPs: []agentpackage.RawMCPServer{
+			{Name: "shared-docs", Transport: "streamable_http", URL: "https://mcp.example.com/docs", Enabled: true},
+		},
+	})
+	if err != nil || destructiveBundle.Blocked {
+		t.Fatalf("BuildBundleArchive: err=%v blocked=%v", err, destructiveBundle.Blocked)
+	}
+	singlePeerPkg, err := agentpackage.BuildArchive(agentpackage.ExportSource{
+		Name:         "Peer Specialist",
+		AgentType:    "general",
+		SoulMarkdown: "# Overwrite Peer\n",
+	})
+	if err != nil || singlePeerPkg.Blocked {
+		t.Fatalf("BuildArchive: err=%v blocked=%v", err, singlePeerPkg.Blocked)
+	}
+
+	bundleB64 := base64.StdEncoding.EncodeToString(destructiveBundle.Archive)
+	peerB64 := base64.StdEncoding.EncodeToString(singlePeerPkg.Archive)
+
+	t.Run("general agent rejected with 403 across bundle, anotherme, peer overwrite, and workspace mutations", func(t *testing.T) {
+		pkgSvc := &stubAgentPackageService{}
+		application := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: generalAuth},
+			agentPackages:       pkgSvc,
+			externalAttribution: stubExternalAttribution{},
+		}
+
+		payloads := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "v2 bundle overwriting anotherme and workspace",
+				body: `{"archive_base64":"` + bundleB64 + `","dry_run":false,"conflict_policy":"overwrite","workspace_merge_policy":"replace","import_personal_profile":true,"import_my_rules":true,"import_account_settings":true,"import_mcp_servers":true}`,
+			},
+			{
+				name: "merge_into_another_me",
+				body: `{"archive_base64":"` + bundleB64 + `","dry_run":false,"conflict_policy":"merge_into_another_me"}`,
+			},
+			{
+				name: "overwrite peer general agent",
+				body: `{"archive_base64":"` + peerB64 + `","dry_run":false,"conflict_policy":"overwrite"}`,
+			},
+			{
+				name: "create peer general agent via rename",
+				body: `{"archive_base64":"` + peerB64 + `","dry_run":false,"conflict_policy":"rename"}`,
+			},
+			{
+				name: "dry run bundle import",
+				body: `{"archive_base64":"` + bundleB64 + `","dry_run":true}`,
+			},
+		}
+
+		for _, tc := range payloads {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer th_agent_test")
+			c.Request = req
+
+			application.importAgentCliPackage(c)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s: status=%d want 403 body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `"forbidden"`) {
+				t.Fatalf("%s: expected forbidden error code, got %s", tc.name, rec.Body.String())
+			}
+		}
+		if pkgSvc.importCalls != 0 {
+			t.Fatalf("General Agent CLI import must never invoke ImportForSponsor, got calls=%d", pkgSvc.importCalls)
+		}
+	})
+
+	t.Run("anotherme agent succeeds on CLI import", func(t *testing.T) {
+		parsedUp, err := agentpackage.ParseAndValidateUpload(destructiveBundle.Archive, "", agentpackage.DefaultBundleLimits())
+		if err != nil || parsedUp.Bundle == nil {
+			t.Fatalf("ParseAndValidateUpload: err=%v", err)
+		}
+		pkgSvc := &stubAgentPackageService{
+			importOutcome: agentpackage.ImportOutcome{
+				DryRun:        false,
+				PackageKind:   agentpackage.BundlePackageKind,
+				SchemaVersion: agentpackage.SchemaVersionV2,
+				Parsed:        parsedUp.Bundle.Agents[0],
+			},
+		}
+		application := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: anotherMeAuth},
+			agentPackages:       pkgSvc,
+			externalAttribution: stubExternalAttribution{},
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", strings.NewReader(
+			`{"archive_base64":"`+bundleB64+`","dry_run":false,"conflict_policy":"overwrite","workspace_merge_policy":"replace"}`,
+		))
+		req.Header.Set("Authorization", "Bearer th_agent_test")
+		c.Request = req
+
+		application.importAgentCliPackage(c)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("AnotherMe CLI import status=%d want 201 body=%s", rec.Code, rec.Body.String())
+		}
+		if pkgSvc.importCalls != 1 {
+			t.Fatalf("AnotherMe CLI import calls=%d want 1", pkgSvc.importCalls)
+		}
+	})
+
+	t.Run("human sponsor web import remains unaffected", func(t *testing.T) {
+		parsedUp, err := agentpackage.ParseAndValidateUpload(destructiveBundle.Archive, "", agentpackage.DefaultBundleLimits())
+		if err != nil || parsedUp.Bundle == nil {
+			t.Fatalf("ParseAndValidateUpload: err=%v", err)
+		}
+		pkgSvc := &stubAgentPackageService{
+			importOutcome: agentpackage.ImportOutcome{
+				DryRun:        true,
+				PackageKind:   agentpackage.BundlePackageKind,
+				SchemaVersion: agentpackage.SchemaVersionV2,
+				Parsed:        parsedUp.Bundle.Agents[0],
+			},
+		}
+		application := &App{
+			agentPackages: pkgSvc,
+		}
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		part, err := writer.CreateFormFile("package", "backup.linger-bundle.zip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(destructiveBundle.Archive); err != nil {
+			t.Fatal(err)
+		}
+		_ = writer.WriteField("conflict_policy", "overwrite")
+		_ = writer.WriteField("workspace_merge_policy", "replace")
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("request_id", "req_human_1")
+		c.Set(principalKey, principal{
+			Session: store.GetActiveSessionRow{
+				AccountID:     "acct_sponsor_1",
+				HumanTenantID: "tenant_1",
+				HumanActorID:  "actor_sponsor_1",
+			},
+		})
+		c.Params = gin.Params{{Key: "tenantId", Value: "tenant_1"}}
+		req := httptest.NewRequest(http.MethodPost, "/v0/tenants/tenant_1/agents/import-package?dry_run=true", &body)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		c.Request = req
+
+		application.importTenantAgentPackage(c)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Human Sponsor web import status=%d want 200 body=%s", rec.Code, rec.Body.String())
+		}
+		if pkgSvc.importCalls != 1 {
+			t.Fatalf("Human Sponsor web import calls=%d want 1", pkgSvc.importCalls)
 		}
 	})
 }

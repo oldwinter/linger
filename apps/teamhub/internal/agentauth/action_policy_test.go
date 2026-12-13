@@ -690,3 +690,61 @@ func TestWatchPRGeneralAgentUnblockedWithStrictIsolationBoundaries(t *testing.T)
 		t.Fatalf("check_webhook (tainted): err=%v, want ErrExternalNonOwnerForbidden", err)
 	}
 }
+
+func TestImportAgentPackageRequiresAnotherMeAuthority(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	policy, ok := LookupActionPolicy("import_agent_package")
+	if !ok {
+		t.Fatal("missing import_agent_package in actionPolicyTable")
+	}
+	if policy.GeneralAgentAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.ReadOnlySweepAllowed || !policy.Stage1SensitiveWrite {
+		t.Fatalf("unexpected import_agent_package policy: %+v", policy)
+	}
+
+	anotherMeMeta := Authorization{
+		Principal:  &agentcredential.Principal{AgentType: "anotherme", SponsorActorID: "actor_owner"},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	generalMeta := Authorization{
+		Principal:  &agentcredential.Principal{AgentType: "general", SponsorActorID: "actor_owner"},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	anotherMeTask := anotherMeMeta
+	anotherMeTask.ParticipantTaskID = "task_1"
+	anotherMeTask.Target = Target{Kind: "task", ID: "task_1"}
+
+	anotherMeSweep := anotherMeMeta
+	anotherMeSweep.PolicyMode = agentcredential.PolicyModeReadOnlySweep
+
+	anotherMeExternal := anotherMeMeta
+	anotherMeExternal.ExternalAttribution = ExternalAttribution{ExternalNonOwner: true, AskerDisplayName: "External"}
+
+	if err := enforceActionPolicy(ctx, anotherMeMeta, "import_agent_package", policy); err != nil {
+		t.Fatalf("AnotherMe meta should be allowed import_agent_package, got %v", err)
+	}
+	if !businessCapability(anotherMeMeta, "import_agent_package") {
+		t.Fatal("AnotherMe meta should satisfy businessCapability(import_agent_package)")
+	}
+
+	if err := enforceActionPolicy(ctx, generalMeta, "import_agent_package", policy); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("General Agent err=%v, want ErrForbidden", err)
+	}
+	if businessCapability(generalMeta, "import_agent_package") {
+		t.Fatal("General Agent must not satisfy businessCapability(import_agent_package)")
+	}
+	if err := enforceActionPolicy(ctx, anotherMeTask, "import_agent_package", policy); !errors.Is(err, ErrTaskContextForbidden) {
+		t.Fatalf("Task context err=%v, want ErrTaskContextForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, anotherMeSweep, "import_agent_package", policy); !errors.Is(err, ErrReadOnlySweepForbidden) {
+		t.Fatalf("Read-only sweep err=%v, want ErrReadOnlySweepForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, anotherMeExternal, "import_agent_package", policy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("External non-Owner err=%v, want ErrExternalNonOwnerForbidden", err)
+	}
+}

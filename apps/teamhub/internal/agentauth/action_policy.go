@@ -350,7 +350,7 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Tier:                    ActionTierLegacy,
 		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
+		GeneralAgentAllowed:     false,
 		Stage1SensitiveWrite:    true,
 	},
 

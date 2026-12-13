@@ -566,6 +566,10 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	if a.rejectExternalNonOwnerAgentContext(c, auth, importAgentPackageAction) {
 		return
 	}
+	if auth.Principal == nil || auth.AgentType != "anotherme" {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Agent CLI package import requires Another Me authority")
+		return
+	}
 	var req api.AgentPackageCliImportRequest
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxAgentCLIImportBytes)
 	if err := decodeStrictJSON(body, &req, "request body must contain one JSON object"); err != nil {
