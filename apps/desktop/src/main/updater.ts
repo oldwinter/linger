@@ -239,6 +239,13 @@ export interface UpdaterOptions {
   readonly quit: (options?: {
     readonly cleanRestart?: boolean;
   }) => Promise<void>;
+  // Optional pre-launch hook invoked before spawning a Windows setup/apply
+  // helper so lifecycle locks `detachDaemon` before a racing `--quit --keep-services`
+  // arrives, and resets it if helper launch fails.
+  readonly prepareQuit?: (options: {
+    readonly cleanRestart?: boolean;
+    readonly reset?: boolean;
+  }) => void;
   // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
   // Now") install so active runs do not block applying a staged update.
   readonly stopTasksBeforeUpdate?: () => Promise<StopTasksBeforeUpdateResult | void>;
@@ -2521,6 +2528,7 @@ export class UpdaterModule implements Module {
         }
       }
       if (this.#staged?.mode === "windows-archive") {
+        this.#options.prepareQuit?.(cleanRestart ? { cleanRestart: true } : {});
         await this.#runWindowsArchiveApply();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
         if (cleanRestart) {
@@ -2529,6 +2537,7 @@ export class UpdaterModule implements Module {
           await this.#options.quit();
         }
       } else if (this.#options.install?.kind === "windows-setup") {
+        this.#options.prepareQuit?.(cleanRestart ? { cleanRestart: true } : {});
         await this.#runSetup();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
         if (cleanRestart) {
@@ -2546,6 +2555,7 @@ export class UpdaterModule implements Module {
         }
       }
     } catch (error) {
+      this.#options.prepareQuit?.({ reset: true });
       this.#releaseDrainFence();
       this.#fail("update.install_failed", error);
     }

@@ -82,8 +82,35 @@ export interface DesktopBridgeSocketPathOptions {
   readonly tmpDir?: string;
 }
 
+export function stripWinExtendedPathPrefix(value: string): string {
+  if (value.startsWith("\\\\?\\UNC\\") || value.startsWith("\\\\?\\unc\\")) {
+    return `\\\\${value.slice(8)}`;
+  }
+  if (value.startsWith("\\\\?\\")) {
+    return value.slice(4);
+  }
+  return value;
+}
+
 function isWindowsDriveOrUncPath(value: string): boolean {
-  return /^[a-zA-Z]:[\\/]/.test(value) || value.startsWith("\\\\");
+  const cleaned = stripWinExtendedPathPrefix(value);
+  return /^[a-zA-Z]:[\\/]/.test(cleaned) || cleaned.startsWith("\\\\");
+}
+
+function stripNonRootTrailingSlashes(normalizedPosixPath: string): string {
+  let out = normalizedPosixPath;
+  while (out.length > 1 && out.endsWith("/") && !/^[a-zA-Z]:\/$/.test(out)) {
+    out = out.slice(0, -1);
+  }
+  return out;
+}
+
+function nativeRealpathSync(target: string): string {
+  const realpathFn =
+    process.platform === "win32" && typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+  return stripWinExtendedPathPrefix(realpathFn(target));
 }
 
 export function isWindowsNamedPipePath(socketPath: string): boolean {
@@ -190,13 +217,16 @@ export function desktopBridgeSocketPath(
   if (platform === "win32") {
     const trimmed = stateDirectory.trim();
     if (!trimmed || hasControlChars(trimmed)) return undefined;
+    const cleaned = stripWinExtendedPathPrefix(trimmed);
     const absolute =
       process.platform === "win32"
-        ? path.resolve(trimmed)
-        : isWindowsDriveOrUncPath(trimmed)
-          ? path.win32.normalize(trimmed)
-          : path.resolve(trimmed);
-    const normalized = absolute.replace(/\\/g, "/").toLowerCase();
+        ? path.resolve(cleaned)
+        : isWindowsDriveOrUncPath(cleaned)
+          ? path.win32.resolve(cleaned)
+          : path.resolve(cleaned);
+    const normalized = stripNonRootTrailingSlashes(
+      absolute.replace(/\\/g, "/").toLowerCase(),
+    );
     const digest = createHash("sha256")
       .update(normalized)
       .digest("hex")
@@ -328,12 +358,68 @@ export function parseStatusFrame(line: string): ParsedDaemonStatus | undefined {
 }
 
 export function canonicalPath(filePath: string): string {
-  const resolved = path.resolve(filePath);
+  const cleaned = stripWinExtendedPathPrefix(filePath);
+  const resolved =
+    process.platform !== "win32" && isWindowsDriveOrUncPath(cleaned)
+      ? path.win32.resolve(cleaned)
+      : path.resolve(cleaned);
   try {
-    return realpathSync(resolved);
+    return nativeRealpathSync(resolved);
   } catch {
     return resolved;
   }
+}
+
+/**
+ * Normalizes a filesystem path for cross-process comparisons (such as
+ * `isPathInsideRoots`, GC lease matching, and attached-binary identity checks).
+ *
+ * On Windows, uses `realpathSync.native` (`GetFinalPathNameByHandleW`) to expand
+ * 8.3 short paths (`RUNNER~1`, `JOHNDO~1`, `PROGRA~1`) and junctions, strips
+ * extended-length `\\?\` prefixes, unifies path separators to `/`, strips
+ * non-root trailing slashes, and folds case so TS comparisons match Go's
+ * `filepath.EvalSymlinks()`.
+ */
+export function canonicalPathForComparison(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const cleaned = stripWinExtendedPathPrefix(filePath);
+  const isWinPath =
+    platform === "win32" &&
+    (process.platform === "win32" || isWindowsDriveOrUncPath(cleaned));
+  const pathOps = isWinPath ? path.win32 : path;
+  const abs = pathOps.resolve(cleaned);
+  let resolved = abs;
+  if (process.platform === "win32" || !isWindowsDriveOrUncPath(cleaned)) {
+    try {
+      resolved = nativeRealpathSync(abs);
+    } catch {
+      // Walk up to the deepest existing ancestor so macOS `/tmp -> /private/tmp`
+      // symlinks and Windows 8.3 short-path parent directories still resolve
+      // even if the leaf does not exist yet or was moved during a swap.
+      const suffix: string[] = [];
+      let cursor = abs;
+      while (true) {
+        const parent = pathOps.dirname(cursor);
+        if (parent === cursor) break;
+        suffix.unshift(pathOps.basename(cursor));
+        cursor = parent;
+        try {
+          resolved = pathOps.join(nativeRealpathSync(cursor), ...suffix);
+          break;
+        } catch {
+          // Keep walking up.
+        }
+      }
+    }
+  }
+  if (platform === "win32") {
+    return stripNonRootTrailingSlashes(
+      stripWinExtendedPathPrefix(resolved).replace(/\\/g, "/").toLowerCase(),
+    );
+  }
+  return platform === "darwin" ? resolved.toLowerCase() : resolved;
 }
 
 export async function computeFileSha256(
@@ -350,6 +436,7 @@ export async function computeFileSha256(
 
 export function isSafeExecutablePath(
   filePath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
 ): filePath is string {
   if (typeof filePath !== "string") return false;
   if (
@@ -359,8 +446,13 @@ export function isSafeExecutablePath(
   ) {
     return false;
   }
-  if (!path.isAbsolute(filePath)) return false;
-  return !filePath.split(/[\\/]/).includes("..");
+  const cleaned = stripWinExtendedPathPrefix(filePath);
+  const isAbs =
+    platform === "win32"
+      ? isWindowsDriveOrUncPath(cleaned) || path.isAbsolute(cleaned)
+      : path.isAbsolute(cleaned);
+  if (!isAbs) return false;
+  return !cleaned.split(/[\\/]/).includes("..");
 }
 
 export function isSafeKillableChildPid(pid: number | undefined): pid is number {

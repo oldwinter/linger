@@ -31,6 +31,7 @@ import {
   STOP_GRACE_MS,
   attachDesktopBridgeSocket,
   canonicalPath,
+  canonicalPathForComparison,
   computeFileSha256,
   defaultEffectiveUid,
   desktopBridgeSocketPath,
@@ -62,6 +63,7 @@ export {
   SPAWN_SOCKET_CONNECT_TIMEOUT_MS,
   STOP_GRACE_MS,
   attachDesktopBridgeSocket,
+  canonicalPathForComparison,
   desktopBridgeSocketPath,
   desktopBridgeTokenPath,
   isWindowsNamedPipePath,
@@ -1253,12 +1255,13 @@ export class ComputerDaemonModule implements Module {
       }
     }
     if (this.#expectedDaemonExecutable) {
-      if (!isSafeExecutablePath(status.executable_path)) {
+      const platform = this.#platform();
+      if (!isSafeExecutablePath(status.executable_path, platform)) {
         return true;
       }
       if (
-        canonicalPath(status.executable_path) !==
-        canonicalPath(this.#expectedDaemonExecutable)
+        canonicalPathForComparison(status.executable_path, platform) !==
+        canonicalPathForComparison(this.#expectedDaemonExecutable, platform)
       ) {
         return true;
       }
@@ -2013,6 +2016,10 @@ function readDetachedLogReason(
 ): string | undefined {
   let fd: number | undefined;
   try {
+    if (fsConstants.O_NOFOLLOW === undefined) {
+      const preInfo = lstatSync(logFile);
+      if (preInfo.isSymbolicLink() || !preInfo.isFile()) return undefined;
+    }
     const flags =
       fsConstants.O_RDONLY |
       (fsConstants.O_NOFOLLOW ?? 0) |
@@ -2070,61 +2077,52 @@ function spawnDetachedSocketDaemon(
   const tokenPath =
     desktopTokenPath ?? desktopBridgeTokenPath(desktopSocket, stateDir);
 
+  mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+  rotateDetachedLogIfNeeded(
+    logFile,
+    logOptions?.maxFileBytes,
+    logOptions?.maxRotations,
+  );
+  if (fsConstants.O_NOFOLLOW === undefined) {
+    try {
+      if (lstatSync(logFile).isSymbolicLink()) {
+        throw new Error(`Refusing symlinked detached daemon log: ${logFile}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    }
+  }
+  const openFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_APPEND |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const logFd = openSync(logFile, openFlags, 0o600);
   let logOffset = 0;
-  let hasDetachedLog = false;
+  try {
+    logOffset = fstatSync(logFd).size;
+  } catch {
+    logOffset = 0;
+  }
   let child: ReturnType<typeof spawn>;
-  if (platform === "win32") {
-    // On Windows, detach cleanly with stdio: "ignore" and windowsHide: true so
-    // the daemon holds no inherited console/pipe/log handle tied to Electron
-    // and survives Shell replacement while its own Job Objects still reap
-    // harness children on normal quit.
+  try {
     child = spawnProcess(
       executable,
       ["--config", configFile, "--desktop-socket", desktopSocket],
       {
         cwd: path.dirname(configFile),
         env,
-        stdio: "ignore",
+        // Regular file descriptors for stdout/stderr (pointing to
+        // `<userData>/logs/computer-daemon.log`, outside `<installDir>` and
+        // with no pipes to Electron) so detaching on update survives cleanly
+        // across Unix and Windows while preserving daemon diagnostics.
+        stdio: ["ignore", logFd, logFd],
         detached: true,
         windowsHide: true,
       },
     );
-  } else {
-    mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
-    rotateDetachedLogIfNeeded(
-      logFile,
-      logOptions?.maxFileBytes,
-      logOptions?.maxRotations,
-    );
-    const openFlags =
-      fsConstants.O_WRONLY |
-      fsConstants.O_CREAT |
-      fsConstants.O_APPEND |
-      (fsConstants.O_NOFOLLOW ?? 0);
-    const logFd = openSync(logFile, openFlags, 0o600);
-    hasDetachedLog = true;
-    try {
-      logOffset = fstatSync(logFd).size;
-    } catch {
-      logOffset = 0;
-    }
-    try {
-      child = spawnProcess(
-        executable,
-        ["--config", configFile, "--desktop-socket", desktopSocket],
-        {
-          cwd: path.dirname(configFile),
-          env,
-          // Regular file descriptors for stdout/stderr (no pipes to Electron) so
-          // detaching on update never triggers SIGPIPE in the Go daemon.
-          stdio: ["ignore", logFd, logFd],
-          detached: true,
-          windowsHide: true,
-        },
-      );
-    } finally {
-      closeSync(logFd);
-    }
+  } finally {
+    closeSync(logFd);
   }
 
   const lines: ((line: string) => void)[] = [];
@@ -2162,9 +2160,7 @@ function spawnDetachedSocketDaemon(
     rl = undefined;
     if (socket && !socket.destroyed) socket.destroy();
     socket = undefined;
-    const effectiveReason =
-      reason ??
-      (hasDetachedLog ? readDetachedLogReason(logFile, logOffset) : undefined);
+    const effectiveReason = reason ?? readDetachedLogReason(logFile, logOffset);
     exited = { code, ...(effectiveReason ? { reason: effectiveReason } : {}) };
     for (const listener of exits.splice(0))
       listener(exited.code, exited.reason);

@@ -73,7 +73,7 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
   #debounceTimer: NodeJS.Timeout | undefined;
   #switchPromise: Promise<boolean> | undefined;
   #switchForced = false;
-  #pendingForceSwitch = false;
+  #pendingForceWaiters = 0;
   #drainGeneration = 0;
   #drainFenceArmed = false;
   readonly #pending = new Set<DeferredUpgradeComponent>();
@@ -249,10 +249,19 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
     }
     if (this.#switchPromise) {
       if (this.#switchForced) return this.#switchPromise;
-      this.#pendingForceSwitch = true;
-      const inFlightOk = await this.#switchPromise;
-      if (inFlightOk || this.#stopped || this.#pending.size === 0) {
-        return inFlightOk;
+      this.#pendingForceWaiters += 1;
+      let inFlightOk: boolean;
+      try {
+        inFlightOk = await this.#switchPromise;
+      } finally {
+        this.#pendingForceWaiters -= 1;
+      }
+      if (inFlightOk) return true;
+      if (this.#stopped || this.#pending.size === 0) {
+        if (this.#pendingForceWaiters === 0 && this.#mode !== "draining") {
+          this.#releaseDrainFence();
+        }
+        return false;
       }
       return this.#runSwitch({ force: true });
     }
@@ -424,7 +433,6 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
   #runSwitch(options: { readonly force: boolean }): Promise<boolean> {
     if (this.#switchPromise) return this.#switchPromise;
     this.#switchForced = options.force;
-    if (options.force) this.#pendingForceSwitch = false;
     const run = this.#executeSwitch(options).finally(() => {
       if (this.#switchPromise === run) {
         this.#switchPromise = undefined;
@@ -462,12 +470,14 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
         modeAtStart === "draining" &&
         (this.#mode !== "draining" || this.#drainGeneration !== drainGenAtStart)
       ) {
-        this.#releaseDrainFence();
+        if (this.#mode !== "draining") {
+          this.#releaseDrainFence();
+        }
         this.#evaluateSchedule();
         this.#emitChanged();
         return false;
       }
-      if (this.#pendingForceSwitch) {
+      if (this.#pendingForceWaiters > 0) {
         // Yield immediately to the waiting `forceSwitchNow()` call; keep the
         // drain fence armed so no additional tasks sneak in before forced cutover.
         return false;

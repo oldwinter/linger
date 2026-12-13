@@ -432,41 +432,73 @@ func writeWinStagedComputerToolsFixture(t *testing.T, toolsDir, piLauncherBin st
 	}
 }
 
+func copyWinFile(t *testing.T, src, dst string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read %s: %v", src, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(dst), err)
+	}
+	if err := os.WriteFile(dst, data, 0o700); err != nil {
+		t.Fatalf("write %s: %v", dst, err)
+	}
+}
+
+func copyWinTree(t *testing.T, srcDir, dstDir string) {
+	t.Helper()
+	err := filepath.WalkDir(srcDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o700)
+	})
+	if err != nil {
+		t.Fatalf("copyWinTree(%s -> %s): %v", srcDir, dstDir, err)
+	}
+}
+
 func TestWindowsStagedDaemonZeroInstallDirLockAndJobObjectCleanup(t *testing.T) {
 	home := t.TempDir()
-	daemonExe := filepath.Join(home, "store", "runtime", "daemon", "0123456789abcdef", "linger-computer-daemon.exe")
-	piBuildExe := filepath.Join(t.TempDir(), "linger-pi-launcher.exe")
-	toolsDir := filepath.Join(home, "store", "runtime", "computer-tools", "fedcba9876543210")
-	winRuntimeDir := filepath.Join(home, "store", "runtime", "win-runtime", "1122334455667788")
-	isolatedNode := filepath.Join(home, "desktop", "node", "v22.22.2", "node.exe")
-
-	buildWinGoBinary(t, ".", daemonExe)
-	buildWinGoBinary(t, "../linger-pi-launcher", piBuildExe)
-	buildWinStubNodeExe(t, isolatedNode)
-	writeWinStagedComputerToolsFixture(t, toolsDir, piBuildExe)
-
-	// Stage Windows portable pwsh & git-bash outside fakeInstallDir.
-	stagedPwsh := filepath.Join(winRuntimeDir, "pwsh", "pwsh.exe")
-	stagedGitBash := filepath.Join(winRuntimeDir, "git-bash", "bin", "bash.exe")
-	for _, p := range []string{stagedPwsh, stagedGitBash} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", p, err)
-		}
-		if err := os.WriteFile(p, []byte("MZ"), 0o700); err != nil {
-			t.Fatalf("write %s: %v", p, err)
-		}
-	}
-
-	// Also create a realistic fakeInstallDir mirroring %LOCALAPPDATA%\Programs\Linger
-	// to prove with the real Windows kernel that os.Rename(fakeInstallDir, fakeOldDir)
-	// succeeds with ZERO file-handle locks while staged daemon.exe is live.
+	// Populate a realistic fakeInstallDir mirroring %LOCALAPPDATA%\Programs\Linger
+	// with the ACTUAL un-staged source binaries and runtimes, then materialize
+	// them into <home>/store/runtime/... before launch. This proves with the real
+	// Windows kernel that os.Rename(fakeInstallDir, fakeOldDir) succeeds with ZERO
+	// file-handle locks while staged daemon.exe and a live harness process run.
 	installRoot := t.TempDir()
 	fakeInstallDir := filepath.Join(installRoot, "LingerX")
 	fakeOldDir := filepath.Join(installRoot, ".LingerX-old-test")
+	srcDaemonExe := filepath.Join(fakeInstallDir, "resources", "computer", "linger-computer-daemon.exe")
+	srcToolsDir := filepath.Join(fakeInstallDir, "resources", "cli", "computer-tools")
+	srcNodeExe := filepath.Join(fakeInstallDir, "resources", "runtime", "bin", "node.exe")
+	srcPwshDir := filepath.Join(fakeInstallDir, "resources", "runtime", "pwsh")
+	srcGitBashDir := filepath.Join(fakeInstallDir, "resources", "runtime", "git-bash")
+	piBuildExe := filepath.Join(t.TempDir(), "linger-pi-launcher.exe")
+
+	if err := os.MkdirAll(fakeInstallDir, 0o700); err != nil {
+		t.Fatalf("mkdir fakeInstallDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeInstallDir, "LingerX.exe"), []byte("MZ-lingerx-shell"), 0o700); err != nil {
+		t.Fatalf("write fake LingerX.exe: %v", err)
+	}
+	buildWinGoBinary(t, ".", srcDaemonExe)
+	buildWinGoBinary(t, "../linger-pi-launcher", piBuildExe)
+	buildWinStubNodeExe(t, srcNodeExe)
+	writeWinStagedComputerToolsFixture(t, srcToolsDir, piBuildExe)
 	for _, rel := range []string{
-		"LingerX.exe",
-		"resources/computer/linger-computer-daemon.exe",
-		"resources/cli/computer-tools/cua/cua-driver.exe",
 		"resources/runtime/pwsh/pwsh.exe",
 		"resources/runtime/git-bash/bin/bash.exe",
 	} {
@@ -474,10 +506,22 @@ func TestWindowsStagedDaemonZeroInstallDirLockAndJobObjectCleanup(t *testing.T) 
 		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", full, err)
 		}
-		if err := os.WriteFile(full, []byte("installed-app-file"), 0o700); err != nil {
+		if err := os.WriteFile(full, []byte("MZ-"+filepath.Base(full)), 0o700); err != nil {
 			t.Fatalf("write %s: %v", full, err)
 		}
 	}
+
+	// Stage copies from fakeInstallDir into <home>/store/runtime/... (and desktop/node).
+	daemonExe := filepath.Join(home, "store", "runtime", "daemon", "0123456789abcdef", "linger-computer-daemon.exe")
+	toolsDir := filepath.Join(home, "store", "runtime", "computer-tools", "fedcba9876543210")
+	winRuntimeDir := filepath.Join(home, "store", "runtime", "win-runtime", "1122334455667788")
+	isolatedNode := filepath.Join(home, "desktop", "node", "v22.22.2", "node.exe")
+
+	copyWinFile(t, srcDaemonExe, daemonExe)
+	copyWinFile(t, srcNodeExe, isolatedNode)
+	copyWinTree(t, srcToolsDir, toolsDir)
+	copyWinTree(t, srcPwshDir, filepath.Join(winRuntimeDir, "pwsh"))
+	copyWinTree(t, srcGitBashDir, filepath.Join(winRuntimeDir, "git-bash"))
 
 	// Verify staged bin/pi.exe executes cleanly with isolated node.exe (both env and fallback).
 	stagedPi := filepath.Join(toolsDir, "bin", "pi.exe")
@@ -688,13 +732,74 @@ func TestWindowsStagedDaemonZeroInstallDirLockAndJobObjectCleanup(t *testing.T) 
 	client1.sendJSON(t, map[string]any{"type": "detach"})
 	_ = client1.conn.Close()
 
-	// Real Windows kernel lock-free swap proof: while staged daemon.exe is alive,
-	// renaming fakeInstallDir -> fakeOldDir must succeed with err == nil.
-	if err := os.Rename(fakeInstallDir, fakeOldDir); err != nil {
-		t.Fatalf("Windows kernel locked installDir while staged daemon.exe was detached: %v", err)
+	// Start a concurrent staged pi.exe --sleep harness process alongside the
+	// detached daemon.exe so BOTH staged binaries are actively running while we
+	// swap the original fakeInstallDir out from underneath.
+	livePi := exec.Command(stagedPi, "--sleep")
+	livePi.Dir = configDir
+	livePi.Env = append(os.Environ(),
+		"LINGER_HOME="+home,
+		"LINGER_TOOLS_NODE_PATH="+isolatedNode,
+		"LINGER_WINDOWS_RUNTIME_DIR="+winRuntimeDir,
+	)
+	livePiOut, err := livePi.StdoutPipe()
+	if err != nil {
+		t.Fatalf("livePi.StdoutPipe: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(fakeOldDir, "LingerX.exe")); err != nil {
-		t.Fatalf("expected renamed fakeOldDir/LingerX.exe: %v", err)
+	if err := livePi.Start(); err != nil {
+		t.Fatalf("start concurrent staged pi.exe --sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		if livePi.Process != nil {
+			_ = livePi.Process.Kill()
+			_ = livePi.Wait()
+		}
+	})
+	liveChildPIDCh := make(chan int, 1)
+	go func() {
+		sc := bufio.NewScanner(livePiOut)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if strings.HasPrefix(line, "CHILD_PID=") {
+				if pid, convErr := strconv.Atoi(strings.TrimPrefix(line, "CHILD_PID=")); convErr == nil {
+					liveChildPIDCh <- pid
+					return
+				}
+			}
+		}
+	}()
+	var liveChildPID int
+	select {
+	case liveChildPID = <-liveChildPIDCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for concurrent staged pi.exe child node.exe PID")
+	}
+	liveChildHandle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(liveChildPID))
+	if err != nil {
+		t.Fatalf("OpenProcess(liveChildPID=%d): %v", liveChildPID, err)
+	}
+	defer func() { _ = windows.CloseHandle(liveChildHandle) }()
+
+	// Real Windows kernel lock-free swap proof: while BOTH staged daemon.exe and
+	// the live staged pi.exe (+ child node.exe) are running, renaming the original
+	// source fakeInstallDir -> fakeOldDir must succeed with err == nil.
+	if err := os.Rename(fakeInstallDir, fakeOldDir); err != nil {
+		t.Fatalf("Windows kernel locked fakeInstallDir while staged daemon.exe + pi.exe were running: %v", err)
+	}
+	for _, rel := range []string{
+		"LingerX.exe",
+		"resources/computer/linger-computer-daemon.exe",
+		"resources/cli/computer-tools/bin/pi.exe",
+		"resources/runtime/bin/node.exe",
+		"resources/runtime/pwsh/pwsh.exe",
+		"resources/runtime/git-bash/bin/bash.exe",
+	} {
+		if _, err := os.Stat(filepath.Join(fakeOldDir, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("expected renamed fakeOldDir/%s: %v", rel, err)
+		}
+	}
+	if event, waitErr := windows.WaitForSingleObject(liveChildHandle, 0); waitErr != nil || event != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatalf("live staged pi.exe child node.exe exited during installDir swap: event=%d err=%v", event, waitErr)
 	}
 
 	// Client #2 (new Shell) re-attaches to the SAME Named Pipe and sees the SAME daemon PID!
@@ -702,6 +807,15 @@ func TestWindowsStagedDaemonZeroInstallDirLockAndJobObjectCleanup(t *testing.T) 
 	st2 := client2.nextStatus(t, 4*time.Second)
 	if st2.PID != st1.PID {
 		t.Fatalf("re-attached daemon PID changed: got %d, want %d", st2.PID, st1.PID)
+	}
+
+	// Cleanly stop the concurrent staged pi.exe harness and confirm its child is reaped.
+	if err := livePi.Process.Kill(); err != nil {
+		t.Fatalf("kill livePi: %v", err)
+	}
+	_ = livePi.Wait()
+	if event, waitErr := windows.WaitForSingleObject(liveChildHandle, 5000); waitErr != nil || event != windows.WAIT_OBJECT_0 {
+		t.Fatalf("livePi child node.exe (pid=%d) survived kill: event=%d err=%v", liveChildPID, event, waitErr)
 	}
 
 	// Shutdown over bridge cleanly stops daemon.exe and removes tokenPath.

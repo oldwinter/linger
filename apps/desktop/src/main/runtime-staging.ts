@@ -4,7 +4,6 @@ import {
   constants as fsConstants,
   createReadStream,
   existsSync,
-  realpathSync,
 } from "node:fs";
 import {
   chmod,
@@ -24,6 +23,8 @@ import {
   renameRetrying,
 } from "@linger/local-installation/fs-retry";
 import { writeJsonAtomic } from "@linger/local-installation/release-descriptor";
+
+import { canonicalPathForComparison } from "./computer-daemon-bridge.js";
 
 export type StagedRuntimeKind =
   | "daemon"
@@ -67,6 +68,8 @@ interface VerifiedRuntimeMarker {
 }
 
 const VERIFIED_MARKER_SUFFIX = ".verified.json";
+const WINDOWS_RUNTIME_SOURCE_INDEX_NAME = ".source-index.json";
+const MAX_WINDOWS_RUNTIME_SOURCE_INDEX_ENTRIES = 16;
 const MAX_MARKER_BYTES = 64 * 1024;
 const MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
 const DEFAULT_PRUNE_MIN_AGE_MS = 24 * 60 * 60_000;
@@ -249,6 +252,34 @@ async function publishStagedDirectory(
   }
 }
 
+/**
+ * Publishes `stagingDir` to `finalDir`, or adopts an already-valid `finalDir`
+ * without calling `renameRetrying` (which on Windows blocks for up to 30s
+ * retrying EPERM when renaming over an existing non-empty directory).
+ */
+async function publishOrAdoptExistingDir(options: {
+  readonly stagingDir: string;
+  readonly finalDir: string;
+  readonly platform: NodeJS.Platform;
+  readonly signal?: AbortSignal;
+  readonly isExistingValid: () => Promise<boolean>;
+}): Promise<boolean> {
+  if (existsSync(options.finalDir)) {
+    if (await options.isExistingValid()) {
+      await removeRetrying(options.stagingDir).catch(() => undefined);
+      return true;
+    }
+    await removeRetrying(options.finalDir);
+  }
+  await publishStagedDirectory(
+    options.stagingDir,
+    options.finalDir,
+    options.platform,
+    options.signal,
+  );
+  return false;
+}
+
 interface WindowShareSource {
   readonly name: string;
   readonly sourcePath: string;
@@ -373,6 +404,55 @@ export async function stageDaemonBinary(options: {
     }
   }
 
+  const isExistingDaemonValid = async (): Promise<boolean> => {
+    const existingSha = await sha256File(finalPath, signal).catch(
+      () => undefined,
+    );
+    if (existingSha !== binarySha256) return false;
+    if (!windowShare) return true;
+    const existingWsPath = path.join(finalDir, windowShare.name);
+    const existingWsSha = windowShare.isDirectory
+      ? await hashDirectoryContents(existingWsPath, signal).catch(
+          () => undefined,
+        )
+      : await sha256File(existingWsPath, signal).catch(() => undefined);
+    return existingWsSha === windowShare.sha256;
+  };
+
+  const writeDaemonMarker = () =>
+    writeJsonAtomic(markerPathFor(finalDir), {
+      schema: 1,
+      kind: "daemon",
+      sha256: combinedSha,
+      entry: binaryName,
+      sizeBytes: srcStat.size,
+      ...(windowShare
+        ? {
+            windowShareEntry: windowShare.name,
+            windowShareSha256: windowShare.sha256,
+          }
+        : {}),
+      verifiedAt: new Date().toISOString(),
+    } satisfies VerifiedRuntimeMarker);
+
+  if (existsSync(finalDir) && (await isExistingDaemonValid())) {
+    await unquarantineIfNeeded(finalDir, platform, signal, [
+      finalPath,
+      options.sourcePath,
+      ...(windowShare ? [windowShare.sourcePath] : []),
+    ]);
+    await writeDaemonMarker();
+    return {
+      path: finalPath,
+      dir: finalDir,
+      sha256: combinedSha,
+      reused: true,
+      ...(windowShare
+        ? { windowSharePath: path.join(finalDir, windowShare.name) }
+        : {}),
+    };
+  }
+
   await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
   const stagingDir = `${finalDir}.staging-${process.pid}-${randomUUID().slice(0, 8)}`;
   await removeRetrying(stagingDir);
@@ -421,43 +501,28 @@ export async function stageDaemonBinary(options: {
       options.sourcePath,
       ...(windowShare ? [windowShare.sourcePath] : []),
     ]);
-    if (existsSync(finalDir)) {
-      const existingSha = await sha256File(finalPath, signal).catch(
-        () => undefined,
-      );
-      const existingWsOk =
-        !finalWindowShareExec || existsSync(finalWindowShareExec);
-      if (existingSha !== binarySha256 || !existingWsOk) {
-        await removeRetrying(finalDir);
+    const adopted = await publishOrAdoptExistingDir({
+      stagingDir,
+      finalDir,
+      platform,
+      signal,
+      isExistingValid: isExistingDaemonValid,
+    });
+    if (!adopted) {
+      const verifiedFinalSha = await sha256File(finalPath, signal);
+      if (verifiedFinalSha !== binarySha256) {
+        throw new Error("Published daemon binary checksum mismatch");
+      }
+      if (finalWindowShareExec && !existsSync(finalWindowShareExec)) {
+        throw new Error("Published LingerWindowShare helper missing");
       }
     }
-    await publishStagedDirectory(stagingDir, finalDir, platform, signal);
-    const verifiedFinalSha = await sha256File(finalPath, signal);
-    if (verifiedFinalSha !== binarySha256) {
-      throw new Error("Published daemon binary checksum mismatch");
-    }
-    if (finalWindowShareExec && !existsSync(finalWindowShareExec)) {
-      throw new Error("Published LingerWindowShare helper missing");
-    }
-    await writeJsonAtomic(markerPathFor(finalDir), {
-      schema: 1,
-      kind: "daemon",
-      sha256: combinedSha,
-      entry: binaryName,
-      sizeBytes: srcStat.size,
-      ...(windowShare
-        ? {
-            windowShareEntry: windowShare.name,
-            windowShareSha256: windowShare.sha256,
-          }
-        : {}),
-      verifiedAt: new Date().toISOString(),
-    } satisfies VerifiedRuntimeMarker);
+    await writeDaemonMarker();
     return {
       path: finalPath,
       dir: finalDir,
       sha256: combinedSha,
-      reused: false,
+      reused: adopted,
       ...(windowShare
         ? { windowSharePath: path.join(finalDir, windowShare.name) }
         : {}),
@@ -504,6 +569,27 @@ export async function stageBundledNodeBinary(options: {
     }
   }
 
+  const isExistingNodeValid = async (): Promise<boolean> =>
+    (await sha256File(finalPath, signal).catch(() => undefined)) === sha256;
+  const writeNodeMarker = () =>
+    writeJsonAtomic(markerPathFor(finalDir), {
+      schema: 1,
+      kind: "node",
+      sha256,
+      entry: binaryName,
+      sizeBytes: srcStat.size,
+      verifiedAt: new Date().toISOString(),
+    } satisfies VerifiedRuntimeMarker);
+
+  if (existsSync(finalDir) && (await isExistingNodeValid())) {
+    await unquarantineIfNeeded(finalDir, platform, signal, [
+      finalPath,
+      options.sourcePath,
+    ]);
+    await writeNodeMarker();
+    return { path: finalPath, dir: finalDir, sha256, reused: true };
+  }
+
   await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
   const stagingDir = `${finalDir}.staging-${process.pid}-${randomUUID().slice(0, 8)}`;
   await removeRetrying(stagingDir);
@@ -522,28 +608,21 @@ export async function stageBundledNodeBinary(options: {
       stagedBin,
       options.sourcePath,
     ]);
-    if (existsSync(finalDir)) {
-      const existingSha = await sha256File(finalPath, signal).catch(
-        () => undefined,
-      );
-      if (existingSha !== sha256) {
-        await removeRetrying(finalDir);
+    const adopted = await publishOrAdoptExistingDir({
+      stagingDir,
+      finalDir,
+      platform,
+      signal,
+      isExistingValid: isExistingNodeValid,
+    });
+    if (!adopted) {
+      const verifiedFinalSha = await sha256File(finalPath, signal);
+      if (verifiedFinalSha !== sha256) {
+        throw new Error("Published Node binary checksum mismatch");
       }
     }
-    await publishStagedDirectory(stagingDir, finalDir, platform, signal);
-    const verifiedFinalSha = await sha256File(finalPath, signal);
-    if (verifiedFinalSha !== sha256) {
-      throw new Error("Published Node binary checksum mismatch");
-    }
-    await writeJsonAtomic(markerPathFor(finalDir), {
-      schema: 1,
-      kind: "node",
-      sha256,
-      entry: binaryName,
-      sizeBytes: srcStat.size,
-      verifiedAt: new Date().toISOString(),
-    } satisfies VerifiedRuntimeMarker);
-    return { path: finalPath, dir: finalDir, sha256, reused: false };
+    await writeNodeMarker();
+    return { path: finalPath, dir: finalDir, sha256, reused: adopted };
   } catch (error) {
     await removeRetrying(stagingDir).catch(() => undefined);
     throw error;
@@ -658,6 +737,25 @@ export async function stageComputerToolsDirectory(options: {
     }
   }
 
+  const isExistingToolsValid = () =>
+    verifyComputerToolsManifestDir(finalDir, sha256, signal);
+  const writeToolsMarker = () =>
+    writeJsonAtomic(markerPathFor(finalDir), {
+      schema: 1,
+      kind: "computer-tools",
+      sha256,
+      verifiedAt: new Date().toISOString(),
+    } satisfies VerifiedRuntimeMarker);
+
+  if (existsSync(finalDir) && (await isExistingToolsValid())) {
+    await unquarantineIfNeeded(finalDir, platform, signal, [
+      path.join(finalDir, "manifest.json"),
+      options.sourceDir,
+    ]);
+    await writeToolsMarker();
+    return { dir: finalDir, sha256, reused: true };
+  }
+
   await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
   const stagingDir = `${finalDir}.staging-${process.pid}-${randomUUID().slice(0, 8)}`;
   await removeRetrying(stagingDir);
@@ -675,24 +773,15 @@ export async function stageComputerToolsDirectory(options: {
       path.join(stagingDir, "manifest.json"),
       options.sourceDir,
     ]);
-    if (existsSync(finalDir)) {
-      const existingValid = await verifyComputerToolsManifestDir(
-        finalDir,
-        sha256,
-        signal,
-      );
-      if (!existingValid) {
-        await removeRetrying(finalDir);
-      }
-    }
-    await publishStagedDirectory(stagingDir, finalDir, platform, signal);
-    await writeJsonAtomic(markerPathFor(finalDir), {
-      schema: 1,
-      kind: "computer-tools",
-      sha256,
-      verifiedAt: new Date().toISOString(),
-    } satisfies VerifiedRuntimeMarker);
-    return { dir: finalDir, sha256, reused: false };
+    const adopted = await publishOrAdoptExistingDir({
+      stagingDir,
+      finalDir,
+      platform,
+      signal,
+      isExistingValid: isExistingToolsValid,
+    });
+    await writeToolsMarker();
+    return { dir: finalDir, sha256, reused: adopted };
   } catch (error) {
     await removeRetrying(stagingDir).catch(() => undefined);
     throw error;
@@ -781,6 +870,160 @@ async function hashWindowsRuntimeSelection(
   return hash.digest("hex");
 }
 
+interface WindowsRuntimeSourceIndexEntry {
+  readonly metaFingerprint: string;
+  readonly sha256: string;
+  readonly subdirs: readonly string[];
+  readonly updatedAt: string;
+}
+
+interface WindowsRuntimeSourceIndex {
+  readonly schema: 1;
+  readonly entries: Record<string, WindowsRuntimeSourceIndexEntry>;
+}
+
+function windowsRuntimeSourceIndexPath(home: string): string {
+  return path.join(
+    kindStoreDir(home, "win-runtime"),
+    WINDOWS_RUNTIME_SOURCE_INDEX_NAME,
+  );
+}
+
+async function readWindowsRuntimeSourceIndex(
+  home: string,
+): Promise<WindowsRuntimeSourceIndex | undefined> {
+  try {
+    const file = windowsRuntimeSourceIndexPath(home);
+    const info = await lstat(file);
+    if (
+      info.isSymbolicLink() ||
+      !info.isFile() ||
+      info.size > MAX_MARKER_BYTES
+    ) {
+      return undefined;
+    }
+    const raw = JSON.parse(
+      await readFile(file, "utf8"),
+    ) as Partial<WindowsRuntimeSourceIndex>;
+    if (raw.schema !== 1 || !raw.entries || typeof raw.entries !== "object") {
+      return undefined;
+    }
+    return { schema: 1, entries: { ...raw.entries } };
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeWindowsRuntimeSourceIndex(
+  home: string,
+  sourceKey: string,
+  entry: WindowsRuntimeSourceIndexEntry,
+): Promise<void> {
+  const storeDir = kindStoreDir(home, "win-runtime");
+  await mkdir(storeDir, { recursive: true, mode: 0o700 });
+  const existing = (await readWindowsRuntimeSourceIndex(home)) ?? {
+    schema: 1 as const,
+    entries: {},
+  };
+  const nextEntries: Record<string, WindowsRuntimeSourceIndexEntry> = {
+    ...existing.entries,
+    [sourceKey]: entry,
+  };
+  const keys = Object.keys(nextEntries);
+  if (keys.length > MAX_WINDOWS_RUNTIME_SOURCE_INDEX_ENTRIES) {
+    keys.sort((a, b) =>
+      (nextEntries[b]?.updatedAt ?? "").localeCompare(
+        nextEntries[a]?.updatedAt ?? "",
+      ),
+    );
+    for (const staleKey of keys.slice(
+      MAX_WINDOWS_RUNTIME_SOURCE_INDEX_ENTRIES,
+    )) {
+      delete nextEntries[staleKey];
+    }
+  }
+  await writeJsonAtomic(windowsRuntimeSourceIndexPath(home), {
+    schema: 1,
+    entries: nextEntries,
+  } satisfies WindowsRuntimeSourceIndex).catch(() => undefined);
+}
+
+/**
+ * Computes a fast metadata + entry-binary fingerprint for Windows portable
+ * runtime trees (`pwsh` + `git-bash`, ~250MB+ across thousands of files).
+ * Avoids re-reading every file on unchanged cold starts while invalidating on
+ * any file add/delete/size/mtime/ctime change or entry executable replacement.
+ */
+async function fingerprintWindowsRuntimeMetadata(
+  rootDir: string,
+  specs: readonly WindowsRuntimeSubdirSpec[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const hash = createHash("sha256");
+  for (const spec of specs) {
+    signal?.throwIfAborted();
+    const subdir = path.join(rootDir, spec.name);
+    const entryFile = path.join(rootDir, ...spec.entryRel);
+    const entrySha = await sha256File(entryFile, signal);
+    hash.update(spec.name);
+    hash.update("\0");
+    hash.update(entrySha);
+    hash.update("\n");
+
+    const files: string[] = [];
+    const walk = async (dir: string): Promise<void> => {
+      signal?.throwIfAborted();
+      const entries = await readdir(dir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else if (entry.isFile() || entry.isSymbolicLink()) {
+          files.push(full);
+        }
+      }
+    };
+    await walk(subdir);
+    const stats = new Array<string>(files.length);
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < files.length) {
+        const idx = cursor++;
+        const info = await lstat(files[idx]!);
+        const rel = path
+          .relative(subdir, files[idx]!)
+          .split(path.sep)
+          .join("/");
+        stats[idx] =
+          `${rel}\0${info.size}\0${Math.trunc(info.mtimeMs * 1000)}\0${Math.trunc(info.ctimeMs * 1000)}\n`;
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(HASH_CONCURRENCY, files.length) }, worker),
+    );
+    for (const line of stats) {
+      hash.update(line);
+    }
+  }
+  return hash.digest("hex");
+}
+
+async function hasPresentWinRuntimeEntries(
+  dir: string,
+  present: readonly WindowsRuntimeSubdirSpec[],
+): Promise<boolean> {
+  const checks = await Promise.all(
+    present.map(async (spec) => {
+      const info = await stat(path.join(dir, ...spec.entryRel)).catch(
+        () => undefined,
+      );
+      return info?.isFile() === true;
+    }),
+  );
+  return checks.every(Boolean);
+}
+
 /**
  * Stages Windows portable shell runtimes (`resources/runtime/pwsh` and
  * `resources/runtime/git-bash`) into `<home>/store/runtime/win-runtime/<sha16>/`
@@ -807,6 +1050,41 @@ export async function stageWindowsRuntimeTools(options: {
   }
   if (present.length === 0) return undefined;
 
+  const presentNames = present.map((spec) => spec.name);
+  const sourceKey = canonicalPathForComparison(
+    options.resourcesRuntimeDir,
+    platform,
+  );
+  const metaFingerprint = await fingerprintWindowsRuntimeMetadata(
+    options.resourcesRuntimeDir,
+    present,
+    signal,
+  ).catch(() => undefined);
+  if (metaFingerprint) {
+    const index = await readWindowsRuntimeSourceIndex(options.home);
+    const cached = index?.entries[sourceKey];
+    if (
+      cached &&
+      cached.metaFingerprint === metaFingerprint &&
+      /^[0-9a-f]{64}$/.test(cached.sha256) &&
+      cached.subdirs.length === presentNames.length &&
+      cached.subdirs.every((name, idx) => name === presentNames[idx])
+    ) {
+      const cachedDir = path.join(
+        kindStoreDir(options.home, "win-runtime"),
+        cached.sha256.slice(0, STAGED_HASH_PREFIX_LEN),
+      );
+      const cachedMarker = await readVerifiedMarker(cachedDir);
+      if (
+        cachedMarker?.kind === "win-runtime" &&
+        cachedMarker.sha256 === cached.sha256 &&
+        (await hasPresentWinRuntimeEntries(cachedDir, present))
+      ) {
+        return { dir: cachedDir, sha256: cached.sha256, reused: true };
+      }
+    }
+  }
+
   const sha256 = await hashWindowsRuntimeSelection(
     options.resourcesRuntimeDir,
     present,
@@ -818,19 +1096,42 @@ export async function stageWindowsRuntimeTools(options: {
     hashDir,
   );
 
+  const recordSourceIndex = async () => {
+    if (!metaFingerprint) return;
+    await writeWindowsRuntimeSourceIndex(options.home, sourceKey, {
+      metaFingerprint,
+      sha256,
+      subdirs: presentNames,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
   const marker = await readVerifiedMarker(finalDir);
-  if (marker?.kind === "win-runtime" && marker.sha256 === sha256) {
-    const entriesOk = await Promise.all(
-      present.map(async (spec) => {
-        const info = await stat(path.join(finalDir, ...spec.entryRel)).catch(
-          () => undefined,
-        );
-        return info?.isFile() === true;
-      }),
-    );
-    if (entriesOk.every(Boolean)) {
-      return { dir: finalDir, sha256, reused: true };
-    }
+  if (
+    marker?.kind === "win-runtime" &&
+    marker.sha256 === sha256 &&
+    (await hasPresentWinRuntimeEntries(finalDir, present))
+  ) {
+    await recordSourceIndex();
+    return { dir: finalDir, sha256, reused: true };
+  }
+
+  const isExistingWinRuntimeValid = async (): Promise<boolean> =>
+    (await hashWindowsRuntimeSelection(finalDir, present, signal).catch(
+      () => undefined,
+    )) === sha256;
+  const writeWinRuntimeMarker = () =>
+    writeJsonAtomic(markerPathFor(finalDir), {
+      schema: 1,
+      kind: "win-runtime",
+      sha256,
+      verifiedAt: new Date().toISOString(),
+    } satisfies VerifiedRuntimeMarker);
+
+  if (existsSync(finalDir) && (await isExistingWinRuntimeValid())) {
+    await writeWinRuntimeMarker();
+    await recordSourceIndex();
+    return { dir: finalDir, sha256, reused: true };
   }
 
   await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
@@ -854,24 +1155,16 @@ export async function stageWindowsRuntimeTools(options: {
     if (copiedSha !== sha256) {
       throw new Error("Staged Windows runtime tools checksum mismatch");
     }
-    if (existsSync(finalDir)) {
-      const existingSha = await hashWindowsRuntimeSelection(
-        finalDir,
-        present,
-        signal,
-      ).catch(() => undefined);
-      if (existingSha !== sha256) {
-        await removeRetrying(finalDir);
-      }
-    }
-    await publishStagedDirectory(stagingDir, finalDir, platform, signal);
-    await writeJsonAtomic(markerPathFor(finalDir), {
-      schema: 1,
-      kind: "win-runtime",
-      sha256,
-      verifiedAt: new Date().toISOString(),
-    } satisfies VerifiedRuntimeMarker);
-    return { dir: finalDir, sha256, reused: false };
+    const adopted = await publishOrAdoptExistingDir({
+      stagingDir,
+      finalDir,
+      platform,
+      signal,
+      isExistingValid: isExistingWinRuntimeValid,
+    });
+    await writeWinRuntimeMarker();
+    await recordSourceIndex();
+    return { dir: finalDir, sha256, reused: adopted };
   } catch (error) {
     await removeRetrying(stagingDir).catch(() => undefined);
     throw error;
@@ -911,6 +1204,23 @@ export async function stageTeamhubCliDirectory(options: {
     }
   }
 
+  const isExistingCliValid = async (): Promise<boolean> =>
+    (await hashDirectoryContents(finalDir, signal).catch(() => undefined)) ===
+    sha256;
+  const writeCliMarker = () =>
+    writeJsonAtomic(markerPathFor(finalDir), {
+      schema: 1,
+      kind: "teamhub-cli",
+      sha256,
+      verifiedAt: new Date().toISOString(),
+    } satisfies VerifiedRuntimeMarker);
+
+  if (existsSync(finalDir) && (await isExistingCliValid())) {
+    await unquarantineIfNeeded(finalDir, platform, signal, [options.sourceDir]);
+    await writeCliMarker();
+    return { dir: finalDir, sha256, reused: true };
+  }
+
   await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
   const stagingDir = `${finalDir}.staging-${process.pid}-${randomUUID().slice(0, 8)}`;
   await removeRetrying(stagingDir);
@@ -923,22 +1233,15 @@ export async function stageTeamhubCliDirectory(options: {
     await unquarantineIfNeeded(stagingDir, platform, signal, [
       options.sourceDir,
     ]);
-    if (existsSync(finalDir)) {
-      const existingSha = await hashDirectoryContents(finalDir, signal).catch(
-        () => undefined,
-      );
-      if (existingSha !== sha256) {
-        await removeRetrying(finalDir);
-      }
-    }
-    await publishStagedDirectory(stagingDir, finalDir, platform, signal);
-    await writeJsonAtomic(markerPathFor(finalDir), {
-      schema: 1,
-      kind: "teamhub-cli",
-      sha256,
-      verifiedAt: new Date().toISOString(),
-    } satisfies VerifiedRuntimeMarker);
-    return { dir: finalDir, sha256, reused: false };
+    const adopted = await publishOrAdoptExistingDir({
+      stagingDir,
+      finalDir,
+      platform,
+      signal,
+      isExistingValid: isExistingCliValid,
+    });
+    await writeCliMarker();
+    return { dir: finalDir, sha256, reused: adopted };
   } catch (error) {
     await removeRetrying(stagingDir).catch(() => undefined);
     throw error;
@@ -1069,36 +1372,15 @@ export async function prestageRuntimeFromUpdateBundle(options: {
   });
 }
 
-function normalizeForComparison(
-  targetPath: string,
+function pathContains(
+  candidate: string,
+  root: string,
   platform: NodeJS.Platform,
-): string {
-  const abs = path.resolve(targetPath);
-  let resolved = abs;
-  try {
-    resolved = realpathSync(abs);
-  } catch {
-    // Walk up to the deepest existing ancestor so macOS `/tmp -> /private/tmp`
-    // or `/var -> /private/var` symlinks still match even if the target file
-    // does not exist yet or was removed during a swap.
-    const suffix: string[] = [];
-    let cursor = abs;
-    while (true) {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) break;
-      suffix.unshift(path.basename(cursor));
-      cursor = parent;
-      try {
-        resolved = path.join(realpathSync(cursor), ...suffix);
-        break;
-      } catch {
-        // Keep walking up.
-      }
-    }
-  }
-  return platform === "win32" || platform === "darwin"
-    ? resolved.toLowerCase()
-    : resolved;
+): boolean {
+  if (candidate === root) return true;
+  const sep = platform === "win32" ? "/" : path.sep;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate.startsWith(prefix) || candidate.startsWith(`${root}/`);
 }
 
 /**
@@ -1111,15 +1393,11 @@ export function isPathInsideRoots(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (!candidatePath.trim()) return false;
-  const candidate = normalizeForComparison(candidatePath, platform);
+  const candidate = canonicalPathForComparison(candidatePath, platform);
   for (const rawRoot of roots) {
     if (!rawRoot.trim()) continue;
-    const root = normalizeForComparison(rawRoot, platform);
-    if (
-      candidate === root ||
-      candidate.startsWith(`${root}${path.sep}`) ||
-      candidate.startsWith(`${root}/`)
-    ) {
+    const root = canonicalPathForComparison(rawRoot, platform);
+    if (pathContains(candidate, root, platform)) {
       return true;
     }
   }
@@ -1152,15 +1430,12 @@ export async function pruneStagedRuntimes(
   const minAgeMs = options.minAgeMs ?? DEFAULT_PRUNE_MIN_AGE_MS;
   const normalizedKeep = (options.keepPaths ?? [])
     .filter((entry) => entry.trim().length > 0)
-    .map((entry) => normalizeForComparison(entry, platform));
+    .map((entry) => canonicalPathForComparison(entry, platform));
 
   const isProtected = (entryDir: string): boolean => {
-    const normalizedDir = normalizeForComparison(entryDir, platform);
-    return normalizedKeep.some(
-      (kept) =>
-        kept === normalizedDir ||
-        kept.startsWith(`${normalizedDir}${path.sep}`) ||
-        kept.startsWith(`${normalizedDir}/`),
+    const normalizedDir = canonicalPathForComparison(entryDir, platform);
+    return normalizedKeep.some((kept) =>
+      pathContains(kept, normalizedDir, platform),
     );
   };
 
@@ -1177,7 +1452,12 @@ export async function pruneStagedRuntimes(
     if (!existsSync(root)) continue;
     const entries = await readdir(root).catch(() => []);
     for (const name of entries) {
-      if (name.endsWith(VERIFIED_MARKER_SUFFIX)) continue;
+      if (
+        name === WINDOWS_RUNTIME_SOURCE_INDEX_NAME ||
+        name.endsWith(VERIFIED_MARKER_SUFFIX)
+      ) {
+        continue;
+      }
       const full = path.join(root, name);
       const info = await lstat(full).catch(() => undefined);
       if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;

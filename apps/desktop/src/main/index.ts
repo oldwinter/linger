@@ -560,12 +560,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       });
       notice.show();
     },
-    restart: async (opts) => {
-      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart });
-    },
-    quit: async (opts) => {
-      lifecycle.requestUpdateQuit({ detachDaemon: !opts?.cleanRestart });
-    },
+    restart: async (opts) =>
+      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart }),
+    prepareQuit: (opts) =>
+      opts.reset
+        ? lifecycle.cancelPreparedUpdateQuit()
+        : lifecycle.prepareUpdateQuit({ detachDaemon: !opts.cleanRestart }),
+    quit: async (opts) =>
+      lifecycle.requestUpdateQuit({ detachDaemon: !opts?.cleanRestart }),
     enterUpdateDrain: (reason) => {
       daemon.enterUpdateDrain(reason);
     },

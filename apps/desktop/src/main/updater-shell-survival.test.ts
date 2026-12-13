@@ -532,5 +532,107 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
     lcClean.requestUpdateQuit({ detachDaemon: false });
     expect(lcClean.shouldDetachDaemonOnUpdate()).toBe(false);
     expect(lcClean.beginQuit()).toBe("update");
+
+    // 4) P1-1: windows-setup calls prepareQuit BEFORE spawning setup.exe so a
+    // racing setup.exe --quit --keep-services cannot bypass cleanRestart or
+    // accidentally tear down a hot-survival daemon; spawn failure resets it.
+    for (const cleanRestart of [true, false]) {
+      const lc = new AppLifecycle({ quit: vi.fn() });
+      const events: string[] = [];
+      const winFeed = makeWinFeed(
+        cleanRestart ? { requiresCleanRestart: true } : {},
+      );
+      const racingSpawn = (() => {
+        events.push(`spawn:detach=${String(lc.shouldDetachDaemonOnUpdate())}`);
+        // Simulate setup.exe immediately signaling the running instance.
+        lc.handleSecondInstance(["LingerX.exe", "--quit", "--keep-services"]);
+        events.push(
+          `after-race:detach=${String(lc.shouldDetachDaemonOnUpdate())}`,
+        );
+        const child = Object.assign(new EventTarget(), {
+          once: (event: string, fn: () => void) => {
+            if (event === "spawn") queueMicrotask(fn);
+          },
+          unref: () => {},
+        });
+        return child;
+      }) as never;
+      const { updater, host } = await setup(
+        { ...winFeed, files: {}, requested: [] },
+        {
+          platform: "win32",
+          arch: "x64",
+          install: { kind: "windows-setup" },
+          spawn: racingSpawn,
+          canSurviveShellRestart: () => ({ eligible: true }),
+          prepareQuit: (opts) => {
+            events.push(`prepareQuit:${JSON.stringify(opts ?? {})}`);
+            if (opts?.reset) lc.cancelPreparedUpdateQuit();
+            else lc.prepareUpdateQuit({ detachDaemon: !opts?.cleanRestart });
+          },
+          quit: async (opts) => {
+            events.push(`quit:${JSON.stringify(opts ?? {})}`);
+            lc.requestUpdateQuit(
+              opts?.cleanRestart ? { detachDaemon: false } : undefined,
+            );
+          },
+        },
+      );
+      try {
+        await updater.check();
+        await updater.install({ userInitiated: true });
+        expect(events[0]).toBe(
+          cleanRestart ? 'prepareQuit:{"cleanRestart":true}' : "prepareQuit:{}",
+        );
+        expect(events[1]).toBe(`spawn:detach=${String(!cleanRestart)}`);
+        expect(events[2]).toBe(`after-race:detach=${String(!cleanRestart)}`);
+        expect(lc.shouldDetachDaemonOnUpdate()).toBe(!cleanRestart);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // 5) P1-1: setup.exe spawn failure triggers prepareQuit({ reset: true }).
+    {
+      const lc = new AppLifecycle({ quit: vi.fn() });
+      const prepareCalls: Array<
+        | { readonly cleanRestart?: boolean; readonly reset?: boolean }
+        | undefined
+      > = [];
+      const winFeed = makeWinFeed({ requiresCleanRestart: true });
+      const failingSpawn = (() => {
+        const child = Object.assign(new EventTarget(), {
+          once: (event: string, fn: (err?: Error) => void) => {
+            if (event === "error")
+              queueMicrotask(() => fn(new Error("EACCES")));
+          },
+          unref: () => {},
+        });
+        return child;
+      }) as never;
+      const { updater, host } = await setup(
+        { ...winFeed, files: {}, requested: [] },
+        {
+          platform: "win32",
+          arch: "x64",
+          install: { kind: "windows-setup" },
+          spawn: failingSpawn,
+          canSurviveShellRestart: () => ({ eligible: true }),
+          prepareQuit: (opts) => {
+            prepareCalls.push(opts);
+            if (opts?.reset) lc.cancelPreparedUpdateQuit();
+            else lc.prepareUpdateQuit({ detachDaemon: !opts?.cleanRestart });
+          },
+        },
+      );
+      try {
+        await updater.check();
+        await updater.install({ userInitiated: true });
+        expect(prepareCalls).toEqual([{ cleanRestart: true }, { reset: true }]);
+        expect(lc.shouldDetachDaemonOnUpdate()).toBe(true);
+      } finally {
+        await host.stop("quit");
+      }
+    }
   });
 });

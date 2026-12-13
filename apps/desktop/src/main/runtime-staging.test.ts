@@ -2,6 +2,9 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -713,5 +716,191 @@ describe("runtime-staging", () => {
       eligible: false,
       reason: "unsafe_runtime_path",
     });
+  });
+
+  it("normalizes Windows extended prefixes, mixed separators, casing, and symlinks in isPathInsideRoots and pruneStagedRuntimes (P1-3)", async () => {
+    const winInstall =
+      "C:\\Users\\RunnerAdmin\\AppData\\Local\\Programs\\Linger";
+    expect(
+      isPathInsideRoots(
+        "\\\\?\\c:\\users\\runneradmin\\appdata\\local\\programs\\linger\\resources\\computer\\linger-computer-daemon.exe",
+        [winInstall],
+        "win32",
+      ),
+    ).toBe(true);
+    expect(
+      isPathInsideRoots(
+        "c:/USERS/RunnerAdmin/AppData/Local/Programs/Linger/LingerX.exe",
+        [`\\\\?\\${winInstall}\\`],
+        "win32",
+      ),
+    ).toBe(true);
+    expect(
+      isPathInsideRoots(
+        "\\\\?\\UNC\\fileserver\\share\\LingerX\\resources\\node.exe",
+        ["\\\\FILESERVER\\SHARE\\lingerx"],
+        "win32",
+      ),
+    ).toBe(true);
+    expect(
+      isPathInsideRoots(
+        "C:\\Users\\RunnerAdmin\\.linger\\store\\runtime\\daemon\\abc\\linger-computer-daemon.exe",
+        [winInstall],
+        "win32",
+      ),
+    ).toBe(false);
+
+    // Symlinked ancestor keepPath protects staged entry from pruneStagedRuntimes.
+    const root = await makeTempDir("linger-prune-win-norm-");
+    const home = path.join(root, "home");
+    const aliasHome = path.join(root, "home-alias");
+    symlinkSync(home, aliasHome);
+    const daemonSrc = path.join(root, "src", "linger-computer-daemon.exe");
+    mkdirSync(path.dirname(daemonSrc), { recursive: true });
+    writeFileSync(daemonSrc, "MZ-daemon", "utf8");
+    const staged = await stageDaemonBinary({
+      home,
+      sourcePath: daemonSrc,
+      platform: "win32",
+    });
+    const oldTime = new Date(Date.now() - 48 * 60 * 60_000);
+    utimesSync(staged.dir, oldTime, oldTime);
+
+    const prunedViaAlias = await pruneStagedRuntimes(home, {
+      keepPaths: [staged.path.replace(home, aliasHome)],
+      minAgeMs: 60_000,
+      platform: "win32",
+    });
+    expect(prunedViaAlias.removed).toEqual([]);
+    expect(existsSync(staged.path)).toBe(true);
+
+    // Differing case + \\?\ extended prefix keepPath also protects on win32.
+    const prunedViaUpperExtended = await pruneStagedRuntimes(home, {
+      keepPaths: [`\\\\?\\${realpathSync(staged.path).toUpperCase()}`],
+      minAgeMs: 60_000,
+      platform: "win32",
+    });
+    expect(prunedViaUpperExtended.removed).toEqual([]);
+    expect(existsSync(staged.path)).toBe(true);
+  });
+
+  it("repairs missing .verified.json in place without renameRetrying and uses fast win-runtime source index with strict invalidation (P2-2)", async () => {
+    const root = await makeTempDir("linger-p2-2-repair-index-");
+    const home = path.join(root, "home");
+    const resources = path.join(root, "LingerX", "resources");
+    const daemonSrc = path.join(
+      resources,
+      "computer",
+      "linger-computer-daemon.exe",
+    );
+    const nodeSrc = path.join(resources, "runtime", "bin", "node.exe");
+    const toolsSrc = createFakeComputerTools(path.join(resources, "cli"), "v1");
+    const cliSrc = path.join(resources, "app", "dist", "teamhub-cli");
+    const pwshExe = path.join(resources, "runtime", "pwsh", "pwsh.exe");
+    const pwshModule = path.join(
+      resources,
+      "runtime",
+      "pwsh",
+      "Modules",
+      "helper.ps1",
+    );
+    const gitBashExe = path.join(
+      resources,
+      "runtime",
+      "git-bash",
+      "bin",
+      "bash.exe",
+    );
+    for (const file of [daemonSrc, nodeSrc, pwshExe, pwshModule, gitBashExe]) {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `content-${path.basename(file)}`, "utf8");
+    }
+    mkdirSync(cliSrc, { recursive: true });
+    writeFileSync(path.join(cliSrc, "teamhub.exe"), "MZ-cli", "utf8");
+
+    const first = await stageShellRuntimeAssets({
+      home,
+      daemonPath: daemonSrc,
+      computerToolsDir: toolsSrc,
+      teamhubCliDir: cliSrc,
+      bundledNodePath: nodeSrc,
+      windowsRuntimeDir: path.join(resources, "runtime"),
+      platform: "win32",
+    });
+    expect(first.windowsRuntime?.reused).toBe(false);
+
+    const sourceIndexPath = path.join(
+      home,
+      "store",
+      "runtime",
+      "win-runtime",
+      ".source-index.json",
+    );
+    expect(existsSync(sourceIndexPath)).toBe(true);
+
+    // 1) Delete ALL .verified.json markers while leaving valid finalDirs on disk.
+    // Re-staging with platform="win32" must repair markers directly (fast, zero 30s EPERM wait).
+    for (const dir of [
+      first.daemon.dir,
+      first.node!.dir,
+      first.computerTools!.dir,
+      first.teamhubCli!.dir,
+      first.windowsRuntime!.dir,
+    ]) {
+      rmSync(`${dir}.verified.json`, { force: true });
+    }
+    const repairStarted = Date.now();
+    const repaired = await stageShellRuntimeAssets({
+      home,
+      daemonPath: daemonSrc,
+      computerToolsDir: toolsSrc,
+      teamhubCliDir: cliSrc,
+      bundledNodePath: nodeSrc,
+      windowsRuntimeDir: path.join(resources, "runtime"),
+      platform: "win32",
+    });
+    expect(Date.now() - repairStarted).toBeLessThan(5_000);
+    expect(repaired.daemon.reused).toBe(true);
+    expect(repaired.node?.reused).toBe(true);
+    expect(repaired.computerTools?.reused).toBe(true);
+    expect(repaired.teamhubCli?.reused).toBe(true);
+    expect(repaired.windowsRuntime?.reused).toBe(true);
+    for (const dir of [
+      repaired.daemon.dir,
+      repaired.node!.dir,
+      repaired.computerTools!.dir,
+      repaired.teamhubCli!.dir,
+      repaired.windowsRuntime!.dir,
+    ]) {
+      expect(existsSync(`${dir}.verified.json`)).toBe(true);
+    }
+
+    // 2) Second cold start with intact .source-index.json + marker fast-reuses without re-staging.
+    const fastReuse = await stageWindowsRuntimeTools({
+      home,
+      resourcesRuntimeDir: path.join(resources, "runtime"),
+      platform: "win32",
+    });
+    expect(fastReuse?.reused).toBe(true);
+    expect(fastReuse?.dir).toBe(first.windowsRuntime!.dir);
+
+    // 3) Modifying a nested file inside pwsh/ invalidates the fast index and stages a new hash dir!
+    writeFileSync(pwshModule, "content-helper-v2-updated-payload", "utf8");
+    const updated = await stageWindowsRuntimeTools({
+      home,
+      resourcesRuntimeDir: path.join(resources, "runtime"),
+      platform: "win32",
+    });
+    expect(updated?.reused).toBe(false);
+    expect(updated?.dir).not.toBe(first.windowsRuntime!.dir);
+    expect(updated?.sha256).not.toBe(first.windowsRuntime!.sha256);
+
+    // 4) pruneStagedRuntimes never deletes .source-index.json.
+    await pruneStagedRuntimes(home, {
+      keepPaths: [updated!.dir],
+      minAgeMs: 0,
+      platform: "win32",
+    });
+    expect(existsSync(sourceIndexPath)).toBe(true);
   });
 });

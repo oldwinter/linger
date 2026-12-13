@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -8,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { CredentialStore } from "./computer-credential.js";
 import {
+  canonicalPathForComparison,
   ComputerDaemonModule,
   DESKTOP_BRIDGE_TOKEN_NAME,
   DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX,
@@ -471,8 +478,9 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
         await daemon.stop("quit");
       }
 
-      // Case 8 (Phase 1B): Windows Named Pipe symmetry, token path resolution,
-      // zero-fs pipe validation, and detached spawnDaemon options.
+      // Case 8 (Phase 1B + P1-3 + P2-1 + P2-3): Windows Named Pipe symmetry
+      // (including trailing backslash), token path resolution, zero-fs pipe
+      // validation, detached log capture, and case/prefix-insensitive binary match.
       {
         const winState = "C:\\Users\\Alice\\AppData\\Roaming\\Linger\\state";
         const winPipe = desktopBridgeSocketPath(winState, {
@@ -485,6 +493,21 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
         expect(winPipe).toBe(
           `${DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX}${wantDigest}`,
         );
+        // P2-3: trailing backslashes match Go filepath.Abs byte-for-byte.
+        expect(
+          desktopBridgeSocketPath(`${winState}\\`, { platform: "win32" }),
+        ).toBe(winPipe);
+        expect(
+          desktopBridgeSocketPath(`${winState}\\\\`, { platform: "win32" }),
+        ).toBe(winPipe);
+        // Drive root remains valid and stable.
+        expect(desktopBridgeSocketPath("C:\\", { platform: "win32" })).toBe(
+          `${DESKTOP_BRIDGE_WINDOWS_PIPE_PREFIX}${createHash("sha256")
+            .update("c:/")
+            .digest("hex")
+            .slice(0, 32)}`,
+        );
+
         expect(isWindowsNamedPipePath(winPipe!)).toBe(true);
         expect(isWindowsNamedPipePath("/tmp/linger/desktop-bridge.sock")).toBe(
           false,
@@ -497,7 +520,23 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
           parentDir: "",
         });
 
+        // P1-3: canonicalPathForComparison normalizes \\?\ prefixes, slashes, and case on win32.
+        expect(
+          canonicalPathForComparison(
+            "\\\\?\\c:\\Users\\Alice\\.linger\\store\\runtime\\daemon\\abc\\linger-computer-daemon.exe",
+            "win32",
+          ),
+        ).toBe(
+          canonicalPathForComparison(
+            "C:/USERS/ALICE/.linger/store/runtime/daemon/abc/linger-computer-daemon.exe",
+            "win32",
+          ),
+        );
+
+        // P2-1: Windows detached spawn redirects stdout/stderr to computer-daemon.log
+        // (outside installDir) with detached:true + windowsHide:true and surfaces exit reason.
         const winStateDir = path.join(directory, "win-spawn", "state");
+        const winLogFile = path.join(directory, "win-spawn.log");
         const pipePath = desktopBridgeSocketPath(winStateDir, {
           platform: "win32",
         });
@@ -511,9 +550,16 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
               options: Record<string, unknown>;
             }
           | undefined;
+        let fakeProc!: EventEmitter & {
+          pid: number;
+          exitCode: number | null;
+          signalCode: NodeJS.Signals | null;
+          kill: () => boolean;
+          unref: () => void;
+        };
         const winChild = spawnDaemon(
           "C:\\Users\\me\\.linger\\store\\runtime\\daemon\\abc\\linger-computer-daemon.exe",
-          path.join(directory, "win-spawn.log"),
+          winLogFile,
           {
             platform: "win32",
             connectTimeoutMs: 50,
@@ -523,13 +569,14 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
               options: Record<string, unknown>,
             ) => {
               captured = { command, args, options };
-              return Object.assign(new EventEmitter(), {
+              fakeProc = Object.assign(new EventEmitter(), {
                 pid: 4242,
                 exitCode: null,
                 signalCode: null,
                 kill: () => true,
                 unref: () => {},
               });
+              return fakeProc;
             }) as never,
           },
         )(
@@ -540,7 +587,7 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
             desktopTokenPath: path.join(winStateDir, DESKTOP_BRIDGE_TOKEN_NAME),
           },
         );
-        expect(captured).toEqual({
+        expect(captured).toMatchObject({
           command:
             "C:\\Users\\me\\.linger\\store\\runtime\\daemon\\abc\\linger-computer-daemon.exe",
           args: [
@@ -552,12 +599,80 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
           options: {
             cwd: path.join(directory, "win-spawn"),
             env: { TEST_ENV: "1" },
-            stdio: "ignore",
+            stdio: ["ignore", expect.any(Number), expect.any(Number)],
             detached: true,
             windowsHide: true,
           },
         });
-        await winChild.detach?.();
+        expect(existsSync(winLogFile)).toBe(true);
+        // Simulate daemon writing a startup error to computer-daemon.log and exiting.
+        writeFileSync(
+          winLogFile,
+          "2026-12-13 fatal: bundled computer-tools missing\n",
+          "utf8",
+        );
+        const exitPromise = new Promise<{
+          code: number | null;
+          reason?: string;
+        }>((resolve) => {
+          winChild.onExit((code, reason) => resolve({ code, reason }));
+        });
+        fakeProc.exitCode = 1;
+        fakeProc.emit("exit", 1, null);
+        const exitInfo = await exitPromise;
+        expect(exitInfo.code).toBe(1);
+        expect(exitInfo.reason).toContain("bundled computer-tools missing");
+
+        // P1-3: #isAttachedBinaryOutdated on win32 ignores \\?\ prefix and case differences
+        // while still flagging genuinely outdated binaries.
+        for (const [reportedExe, expectOutdated] of [
+          [
+            "\\\\?\\c:\\USERS\\alice\\.linger\\store\\runtime\\daemon\\0123456789abcdef\\linger-computer-daemon.exe",
+            false,
+          ],
+          [
+            "C:\\Users\\Alice\\.linger\\store\\runtime\\daemon\\fedcba9876543210\\linger-computer-daemon.exe",
+            true,
+          ],
+        ] as const) {
+          const { ctx: winCtx, credentials: winCreds } = makeCtx();
+          const attachedWin = new FakeSocketChild("attached-win-case", {});
+          const winDaemon = new ComputerDaemonModule({
+            spawn: (configFile, env, launchOptions) =>
+              new FakeSocketChild(configFile, env, launchOptions),
+            credentials: winCreds,
+            directory: path.join(
+              directory,
+              `case8-win-binary-${String(expectOutdated)}`,
+            ),
+            env: { USERPROFILE: "C:\\Users\\Alice" },
+            detachedSocket: true,
+            platform: "win32",
+            expectedDaemonExecutable:
+              "C:\\Users\\Alice\\.linger\\store\\runtime\\daemon\\0123456789abcdef\\linger-computer-daemon.exe",
+            expectedAppVersion: "0.25.0",
+            deferBinaryRotationToCoordinator: true,
+            attachSocket: async () => {
+              setImmediate(() =>
+                attachedWin.status("connected", 0, 0, {
+                  pid: 8080,
+                  computer_id: "computer-1",
+                  app_version: "0.25.0",
+                  executable_path: reportedExe,
+                  bridge_protocol_version: 1,
+                }),
+              );
+              return attachedWin;
+            },
+          });
+          await winDaemon.start(winCtx);
+          await winDaemon.waitForInitialAttach(2_000);
+          await vi.waitFor(() =>
+            expect(winDaemon.initialAttachSettled()).toBe(true),
+          );
+          expect(winDaemon.pendingBinaryRotation()).toBe(expectOutdated);
+          await winDaemon.stop("quit");
+        }
       }
     } finally {
       rmSync(directory, { recursive: true, force: true });
