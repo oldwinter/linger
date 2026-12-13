@@ -67,6 +67,10 @@ import {
   sanitizeErrorForRenderer,
 } from "./desktop-ipc-sanitizers.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
+import {
+  registerOptionalPacksIpc,
+  type OptionalPackManager,
+} from "./optional-packs/index.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { applyShellTheme } from "./shell-theme.js";
@@ -542,6 +546,7 @@ export class DesktopIpcModule implements Module {
   readonly #tailscaleMesh: DesktopTailscaleMeshHost | undefined;
   readonly #pinnedCards: DesktopPinnedCardsHost | undefined;
   readonly #aboutHost: DesktopAboutHost | undefined;
+  readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -561,6 +566,7 @@ export class DesktopIpcModule implements Module {
     tailscaleMesh?: DesktopTailscaleMeshHost;
     pinnedCards?: DesktopPinnedCardsHost;
     aboutHost?: DesktopAboutHost;
+    optionalPacks?: OptionalPackManager;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -590,6 +596,7 @@ export class DesktopIpcModule implements Module {
     this.#tailscaleMesh = options.tailscaleMesh;
     this.#pinnedCards = options.pinnedCards;
     this.#aboutHost = options.aboutHost;
+    this.#optionalPacks = options.optionalPacks;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -759,6 +766,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.networkActivity, (clear) =>
       daemon.networkActivity.read(clear, owns),
     );
+    registerOptionalPacksIpc(handle, this.#optionalPacks, owns);
     handle(IPC.localAccountSignIn, async (): Promise<LocalAccountSignIn> => {
       if (!localServer) {
         return {

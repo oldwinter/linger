@@ -76,6 +76,37 @@ class LinuxPackagingTest(unittest.TestCase):
             pkg = json.load(source)
         self.assertEqual(pkg["main"], "dist/main/index.mjs")
 
+    def test_emit_archives_produces_zst_and_gz_and_checks_each(self):
+        workdir = os.path.join(self.root, "work")
+        out_dir = os.path.join(self.root, "out")
+        name = "LingerX-1.0.0-linux-x64"
+        os.makedirs(os.path.join(workdir, name, "resources"), exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(workdir, name, "lingerx"), "wb") as out:
+            out.write(b"\x7fELF")
+
+        checked = []
+
+        def fake_check(archive_path, prefix, target):
+            checked.append((os.path.basename(archive_path), prefix, target))
+
+        with mock.patch.object(self.linux.computer_tools, "check_archive", side_effect=fake_check):
+            outputs = self.linux.emit_archives(workdir, name, out_dir, archive_format="both")
+
+        self.assertEqual(
+            sorted(os.path.basename(p) for p in outputs),
+            [f"{name}.tar.gz", f"{name}.tar.zst"],
+        )
+        self.assertEqual(
+            sorted(checked),
+            [
+                (f"{name}.tar.gz", f"{name}/resources/", "linux-x64"),
+                (f"{name}.tar.zst", f"{name}/resources/", "linux-x64"),
+            ],
+        )
+        with open(os.path.join(out_dir, f"{name}.tar.zst"), "rb") as source:
+            self.assertEqual(source.read(4), b"\x28\xb5\x2f\xfd")
+
 
 if __name__ == "__main__":
     unittest.main()

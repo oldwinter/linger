@@ -19,11 +19,15 @@ var quickJSAssets = []string{
 
 type Installation struct {
 	NodePath, PlaywrightEntry, PiExtension, PiEntry, PiVersion, CuaPath string
-	// PowerShellPath holds the bundled PowerShell 7 executable on Windows when
-	// present under resources/runtime/pwsh/pwsh.exe.
+	// Profile records the build profile of the staged tools (`slim` or `offline-full`).
+	Profile string
+	// PowerShellPath holds the bundled or optional-pack PowerShell 7 executable
+	// on Windows when present under resources/runtime/pwsh/pwsh.exe or the
+	// installed `windows-shell` optional pack.
 	PowerShellPath string
-	// GitBashPath holds the bundled PortableGit bash.exe on Windows when
-	// present under resources/runtime/git-bash/bin/bash.exe.
+	// GitBashPath holds the bundled or optional-pack PortableGit bash.exe on
+	// Windows when present under resources/runtime/git-bash/bin/bash.exe or the
+	// installed `windows-shell` optional pack.
 	GitBashPath string
 }
 
@@ -104,6 +108,7 @@ func Installed(executable string) (*Installation, error) {
 	}
 	var manifest struct {
 		Version    int                                           `json:"schema_version"`
+		Profile    string                                        `json:"profile"`
 		Versions   struct{ Playwright, Pi, Cua, QuickJS string } `json:"versions"`
 		Playwright string                                        `json:"playwright_entry"`
 		Pi         string                                        `json:"pi_extension"`
@@ -114,7 +119,15 @@ func Installed(executable string) (*Installation, error) {
 			Size int64  `json:"size_bytes"`
 		} `json:"assets"`
 	}
-	if json.Unmarshal(data, &manifest) != nil || manifest.Version != 1 || manifest.Versions.Playwright != "0.0.86" || manifest.Versions.Pi != "1.5.2" || manifest.Versions.Cua != "0.35.4" || manifest.Versions.QuickJS != "3.6.2" || manifest.Playwright != "node_modules/@playwright/mcp/cli.js" || manifest.Pi != "extensions/pi-mcp.mjs" || manifest.PiEntry != piEntry(executable) || (manifest.Cua != "" && manifest.Cua != cuaEntry(executable)) {
+	if json.Unmarshal(data, &manifest) != nil || manifest.Version != 1 || manifest.Versions.Playwright != "0.0.86" || manifest.Versions.Pi != "1.5.2" || manifest.Versions.Cua != "0.35.4" || manifest.Versions.QuickJS != "3.6.2" || manifest.Pi != "extensions/pi-mcp.mjs" || manifest.PiEntry != piEntry(executable) || (manifest.Cua != "" && manifest.Cua != cuaEntry(executable)) {
+		return nil, errors.New("managed Computer tool manifest is invalid")
+	}
+	isSlim := strings.EqualFold(strings.TrimSpace(manifest.Profile), "slim")
+	if isSlim {
+		if manifest.Playwright != "" && manifest.Playwright != "node_modules/@playwright/mcp/cli.js" {
+			return nil, errors.New("managed Computer tool manifest is invalid")
+		}
+	} else if manifest.Playwright != "node_modules/@playwright/mcp/cli.js" {
 		return nil, errors.New("managed Computer tool manifest is invalid")
 	}
 	seen := map[string]bool{}
@@ -139,7 +152,12 @@ func Installed(executable string) (*Installation, error) {
 			return nil, errors.New("managed Computer tool asset size mismatch")
 		}
 	}
-	for _, entry := range append([]string{manifest.Playwright, manifest.Pi, manifest.PiEntry}, quickJSAssets...) {
+	requiredEntries := []string{manifest.Pi, manifest.PiEntry}
+	if !isSlim {
+		requiredEntries = append(requiredEntries, manifest.Playwright)
+		requiredEntries = append(requiredEntries, quickJSAssets...)
+	}
+	for _, entry := range requiredEntries {
 		if !seen[entry] {
 			return nil, errors.New("managed Computer tool entrypoint is missing")
 		}
@@ -167,12 +185,26 @@ func Installed(executable string) (*Installation, error) {
 	if info, e := os.Stat(node); e != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("managed Computer tools require the bundled Node runtime")
 	}
+	installedProfile := "offline-full"
+	if isSlim {
+		installedProfile = "slim"
+	}
 	installed := &Installation{
-		NodePath:        node,
-		PlaywrightEntry: filepath.Join(tools, filepath.FromSlash(manifest.Playwright)),
-		PiExtension:     filepath.Join(tools, filepath.FromSlash(manifest.Pi)),
-		PiEntry:         filepath.Join(tools, filepath.FromSlash(manifest.PiEntry)),
-		PiVersion:       manifest.Versions.Pi,
+		NodePath:    node,
+		PiExtension: filepath.Join(tools, filepath.FromSlash(manifest.Pi)),
+		PiEntry:     filepath.Join(tools, filepath.FromSlash(manifest.PiEntry)),
+		PiVersion:   manifest.Versions.Pi,
+		Profile:     installedProfile,
+	}
+	if manifest.Playwright != "" {
+		installed.PlaywrightEntry = filepath.Join(tools, filepath.FromSlash(manifest.Playwright))
+	}
+	packsDir := OptionalPacksDirectory(root)
+	if packsDir != "" && installed.PlaywrightEntry == "" {
+		packPlaywright := filepath.Join(packsDir, "computer-use", "node_modules", "@playwright", "mcp", "cli.js")
+		if isRegularFile(packPlaywright) {
+			installed.PlaywrightEntry = packPlaywright
+		}
 	}
 	if strings.HasSuffix(strings.ToLower(executable), ".exe") {
 		roots := []string{root}
@@ -198,10 +230,22 @@ func Installed(executable string) (*Installation, error) {
 				break
 			}
 		}
+		if installed.PowerShellPath == "" && packsDir != "" {
+			packPwsh := filepath.Join(packsDir, WindowsShellOptionalPackID, "pwsh", "pwsh.exe")
+			if isRegularFile(packPwsh) {
+				installed.PowerShellPath = packPwsh
+			}
+		}
 		for _, gitBash := range gitBashCandidates {
 			if info, e := os.Stat(gitBash); e == nil && info.Mode().IsRegular() {
 				installed.GitBashPath = gitBash
 				break
+			}
+		}
+		if installed.GitBashPath == "" && packsDir != "" {
+			packGitBash := filepath.Join(packsDir, WindowsShellOptionalPackID, "git-bash", "bin", "bash.exe")
+			if isRegularFile(packGitBash) {
+				installed.GitBashPath = packGitBash
 			}
 		}
 	}
@@ -211,6 +255,11 @@ func Installed(executable string) (*Installation, error) {
 			return nil, errors.New("signed Cua application is missing")
 		}
 		installed.CuaPath = filepath.Join(tools, manifest.Cua)
+	} else if packsDir != "" {
+		packCua := filepath.Join(packsDir, "computer-use", filepath.FromSlash(cuaEntry(executable)))
+		if isRegularFile(packCua) {
+			installed.CuaPath = packCua
+		}
 	}
 	return installed, nil
 }
@@ -260,39 +309,17 @@ func joinWindowsChildPath(base string, parts ...string) string {
 }
 
 func resolveWindowsGitBashWithStat(bundledPath string, env map[string]string, exists func(string) bool) string {
+	if isSlimProfile("", env) {
+		if sys := findSystemGitBash(env, exists); sys != "" {
+			return sys
+		}
+		if trimmed := strings.TrimSpace(bundledPath); trimmed != "" && !IsLegacyWSLBashPath(trimmed) && exists(trimmed) {
+			return trimmed
+		}
+		return ""
+	}
 	if trimmed := strings.TrimSpace(bundledPath); trimmed != "" && !IsLegacyWSLBashPath(trimmed) && exists(trimmed) {
 		return trimmed
 	}
-	for _, rootKey := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
-		root := envLookupFold(env, rootKey)
-		if root == "" {
-			continue
-		}
-		candidate := joinWindowsChildPath(root, "Git", "bin", "bash.exe")
-		if exists(candidate) {
-			return candidate
-		}
-	}
-	pathValue := envLookupFold(env, "PATH")
-	if pathValue == "" {
-		return ""
-	}
-	sep := ";"
-	if !strings.Contains(pathValue, ";") && strings.Contains(pathValue, ":") && !strings.Contains(pathValue, `\`) {
-		sep = ":"
-	}
-	for _, entry := range strings.Split(pathValue, sep) {
-		dir := strings.Trim(strings.TrimSpace(entry), `"`)
-		if dir == "" {
-			continue
-		}
-		candidate := joinWindowsChildPath(dir, "bash.exe")
-		if IsLegacyWSLBashPath(candidate) {
-			continue
-		}
-		if exists(candidate) {
-			return candidate
-		}
-	}
-	return ""
+	return findSystemGitBash(env, exists)
 }

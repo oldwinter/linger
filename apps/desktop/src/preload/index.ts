@@ -103,6 +103,14 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localAccountSyncPassword, password),
   },
   networkActivity: (clear) => ipcRenderer.invoke(IPC.networkActivity, clear),
+  optionalPacks: {
+    getSnapshot: () => ipcRenderer.invoke(IPC.optionalPacksSnapshot),
+    previewInstall: (packId) =>
+      ipcRenderer.invoke(IPC.optionalPacksPreview, packId),
+    install: (packId, confirmed) =>
+      ipcRenderer.invoke(IPC.optionalPacksInstall, { packId, confirmed }),
+    cancel: (packId) => ipcRenderer.invoke(IPC.optionalPacksCancel, packId),
+  },
   localServer: {
     owned: () => ipcRenderer.invoke(IPC.localServerOwned),
   },

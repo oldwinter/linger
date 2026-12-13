@@ -475,11 +475,11 @@ export async function startVoiceService(options: {
       if (current()) spawnWorker(port, activation);
     }, restart);
     function spawnWorker(port: number, activation: VoiceWorkerActivation) {
-      const workerEntry = fileURLToPath(
-        import.meta.resolve("@linger/voice-runtime/worker"),
-      );
       let child: ChildProcess;
       try {
+        const workerEntry = fileURLToPath(
+          import.meta.resolve("@linger/voice-runtime/worker"),
+        );
         // Keys travel only in the child's environment. Provider variables are
         // set explicitly, so a key inherited by node-services never wins.
         const localRelayEnv =

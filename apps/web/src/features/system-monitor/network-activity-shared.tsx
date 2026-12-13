@@ -10,6 +10,8 @@ const names = {
   memory: m.memory,
   probe: m.probe,
   download: m.download,
+  "web-installer": m.webInstaller,
+  pack: m.pack,
   update: m.update,
   catalog: m.catalog,
   gateway: m.gateway,

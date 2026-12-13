@@ -62,6 +62,8 @@ import dev.oldwinter.lingerx.core.SettingsScopeDto
 import dev.oldwinter.lingerx.core.SettingsUiState
 import dev.oldwinter.lingerx.core.UpdatePhase
 import dev.oldwinter.lingerx.core.UpdaterSnapshotDto
+import dev.oldwinter.lingerx.core.VoicePackPhase
+import dev.oldwinter.lingerx.core.VoicePackUiState
 import dev.oldwinter.lingerx.core.canRotateToken
 import dev.oldwinter.lingerx.core.effectivePreferredRoute
 import dev.oldwinter.lingerx.core.formatByteSize
@@ -84,6 +86,8 @@ import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
+import dev.oldwinter.lingerx.ui.components.VoicePackActions
+import dev.oldwinter.lingerx.ui.components.VoicePackSettingsSection
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -95,6 +99,8 @@ private sealed interface MoreSheet {
     data object ConfirmClearCache : MoreSheet
     data class ConfirmRevoke(val device: CompanionDeviceDto) : MoreSheet
     data object ConfirmDisconnect : MoreSheet
+    data object ConfirmDownloadVoicePack : MoreSheet
+    data object ConfirmRemoveVoicePack : MoreSheet
 }
 
 /**
@@ -128,6 +134,8 @@ fun MoreScreen(
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     selectedDetailSection: SettingsDetailSection? = null,
+    voicePackState: VoicePackUiState = VoicePackUiState(),
+    voicePackActions: VoicePackActions = VoicePackActions(),
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -716,6 +724,17 @@ fun MoreScreen(
             )
         }
 
+        // Live voice pack (on-demand LiveKit WebRTC native split)
+        SectionEyebrow(stringResource(R.string.voice_pack_section_title))
+        SettingsCard(verticalPadding = 12.dp, spacing = 8.dp) {
+            VoicePackSettingsSection(
+                state = voicePackState,
+                actions = voicePackActions,
+                onRequestDownload = { sheet = MoreSheet.ConfirmDownloadVoicePack },
+                onRequestRemove = { sheet = MoreSheet.ConfirmRemoveVoicePack },
+            )
+        }
+
         // Updates
         SectionEyebrow(stringResource(R.string.settings_section_updates))
         SettingsCard(verticalPadding = 12.dp, spacing = 8.dp) {
@@ -776,6 +795,8 @@ fun MoreScreen(
         activeHostId = host?.id,
         busy = busy,
         controller = controller,
+        voicePackState = voicePackState,
+        voicePackActions = voicePackActions,
         onDisconnect = onDisconnect,
         onChangeSheet = { sheet = it },
     )
@@ -787,6 +808,8 @@ private fun MoreSheets(
     activeHostId: String?,
     busy: SettingsBusy?,
     controller: SettingsController,
+    voicePackState: VoicePackUiState,
+    voicePackActions: VoicePackActions,
     onDisconnect: () -> Unit,
     onChangeSheet: (MoreSheet?) -> Unit,
 ) {
@@ -930,6 +953,36 @@ private fun MoreSheets(
             onConfirm = {
                 dismiss()
                 onDisconnect()
+            },
+        )
+
+        MoreSheet.ConfirmDownloadVoicePack -> TownConfirmSheet(
+            title = stringResource(R.string.voice_pack_settings_confirm_download_title),
+            body = stringResource(
+                R.string.voice_pack_settings_confirm_download_body,
+                formatByteSize(voicePackState.estimatedBytes),
+                voicePackState.sourceHost,
+            ),
+            confirmLabel = stringResource(R.string.voice_pack_action_download),
+            destructive = false,
+            loading = false,
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                voicePackActions.onDownload()
+            },
+        )
+
+        MoreSheet.ConfirmRemoveVoicePack -> TownConfirmSheet(
+            title = stringResource(R.string.voice_pack_settings_confirm_remove_title),
+            body = stringResource(R.string.voice_pack_settings_confirm_remove_body),
+            confirmLabel = stringResource(R.string.voice_pack_action_remove),
+            destructive = true,
+            loading = voicePackState.phase == VoicePackPhase.REMOVING,
+            onDismiss = dismiss,
+            onConfirm = {
+                dismiss()
+                voicePackActions.onRemove()
             },
         )
     }

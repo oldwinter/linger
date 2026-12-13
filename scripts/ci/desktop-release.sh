@@ -479,12 +479,19 @@ package_darwin() {
   (cd "$desktop" && python3 packaging/mac/package.py "${args[@]}")
   mv "$pkg/$app_name-$version-arm64.dmg" "$assets/$app_name-$version-macos-arm64.dmg"
   # The installed app replaces itself with this archive (updater.ts).
+  # Ship solid .tar.zst alongside legacy .tar.gz for v0.5.0 auto-update compatibility.
+  if [[ -f "$pkg/$app_name-$version-arm64.app.tar.zst" ]]; then
+    mv "$pkg/$app_name-$version-arm64.app.tar.zst" "$assets/$app_name-$version-macos-arm64.app.tar.zst"
+  fi
   mv "$pkg/$app_name-$version-arm64.app.tar.gz" "$assets/$app_name-$version-macos-arm64.app.tar.gz"
 }
 
 package_linux() {
   local version="$1" pkg="$2" assets="$3"
   (cd "$desktop" && python3 packaging/linux/package.py --out "$pkg")
+  if [[ -f "$pkg/$app_name-$version-linux-x64.tar.zst" ]]; then
+    mv "$pkg/$app_name-$version-linux-x64.tar.zst" "$assets/"
+  fi
   mv "$pkg/$app_name-$version-linux-x64.tar.gz" "$assets/"
 }
 
@@ -538,13 +545,13 @@ cmd_build() {
 }
 
 # The package each platform's installed app updates from, keyed like
-# packageFor and archivePackageFor in apps/desktop/src/main/update-manifest.ts.
-# win32-x64 stays pointed at setup.exe for backward compatibility with older
-# installed Windows clients; win32-x64-archive points at the portable zip when
-# present so newer Windows clients extract and pre-stage in the background.
-# Linux and the portable Windows folder only link to the release.
+# packageFor, archivePackageFor, and zstPackageFor in apps/desktop/src/main/.
+# Base keys stay pointed at legacy .tar.gz / setup.exe for v0.5.0 compatibility;
+# *-zst keys point at solid .tar.zst (-19 --long=27) archives when present so
+# Wave 2A+ clients and web installers prefer them automatically, and
+# win32-x64-archive points at the portable zip for background pre-staging.
 update_packages='darwin-arm64:macos-arm64.app.tar.gz linux-x64:linux-x64.tar.gz win32-x64:windows-x64-setup.exe'
-optional_update_packages='win32-x64-archive:windows-x64-portable.zip'
+optional_update_packages='darwin-arm64-zst:macos-arm64.app.tar.zst linux-x64-zst:linux-x64.tar.zst win32-x64-archive:windows-x64-portable.zip'
 required_installers='macos-arm64.dmg linux-x64.tar.gz windows-x64-setup.exe'
 
 # manifest.json lists every platform's package with its size and sha256, and

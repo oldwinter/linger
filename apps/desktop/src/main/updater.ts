@@ -84,16 +84,18 @@ import {
 import { DEFAULT_UPDATE_IDLE_TIMEOUT_MS, updateFetch } from "./update-fetch.js";
 import { evaluateRollbackEligibility } from "./update-guard-report.js";
 import {
+  extractMacUpdateArchive,
+  selectUpdatePackage,
+} from "./archive-extract.js";
+import {
   DEFAULT_FEED_URL,
   ManifestError,
   UPDATE_PUBLIC_KEY,
   applyUpdateMirrorUrl,
-  archivePackageFor,
   compareVersions,
   desktopFeedUrls,
   isAllowedUpdateFeedUrl,
   isValidVersion,
-  packageFor,
   packageUrl,
   releasePageUrl,
   resolveDesktopReleaseChannel,
@@ -1260,26 +1262,11 @@ export function validateTarListing(
 }
 
 // /usr/bin/tar keeps the symlinks and code signatures inside the bundle.
-const untar = async (archive: string, directory: string): Promise<void> => {
-  const resolvedArchive = path.resolve(archive);
-  const resolvedDirectory = path.resolve(directory);
-  const archiveInfo = await lstat(resolvedArchive).catch(() => undefined);
-  if (!archiveInfo || archiveInfo.isSymbolicLink() || !archiveInfo.isFile()) {
-    throw new UpdateError("Update archive is missing or not a regular file");
-  }
-  const { stdout } = await run("/usr/bin/tar", ["-tvzf", resolvedArchive], {
-    maxBuffer: 32 * 1024 * 1024,
+const untar = (archive: string, directory: string): Promise<void> =>
+  extractMacUpdateArchive(archive, directory, {
+    validateListing: validateTarListing,
+    createError: (message) => new UpdateError(message),
   });
-  validateTarListing(String(stdout ?? ""), resolvedDirectory);
-  await run("/usr/bin/tar", [
-    "--no-same-owner",
-    "--no-same-permissions",
-    "-xzf",
-    resolvedArchive,
-    "-C",
-    resolvedDirectory,
-  ]);
-};
 
 // The portable zip holds one top-level Linger folder; unpackArchive strips
 // it and falls back to the built-in extractor where tar.exe cannot read it.
@@ -2657,20 +2644,13 @@ export class UpdaterModule implements Module {
         signature.toString("utf8"),
         this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
       );
-      const pkg = packageFor(
+      const { selectedPkg, archivePkg } = selectUpdatePackage(
         manifest,
+        install.kind,
         this.#options.platform,
         this.#options.arch,
+        install.kind === "windows-setup" && Boolean(install.installDir),
       );
-      const archivePkg =
-        install.kind === "windows-setup" && install.installDir
-          ? archivePackageFor(
-              manifest,
-              this.#options.platform,
-              this.#options.arch,
-            )
-          : undefined;
-      const selectedPkg = archivePkg ?? pkg;
       if (priorStaged) {
         const stillPresent = await this.#stagedExists(priorStaged);
         if (!isCurrent() || installTookOver()) return;

@@ -322,11 +322,15 @@ export function createCanSurviveShellRestart(options: {
   };
 }
 
-export function buildStagedRuntimeEnv(refs: {
-  readonly computerToolsDir?: string;
-  readonly toolsNodePath?: string;
-  readonly windowsRuntimeDir?: string;
-}): Record<string, string> {
+export interface StagedRuntimeEnvRefs {
+  computerToolsDir: string;
+  toolsNodePath?: string;
+  windowsRuntimeDir?: string;
+}
+
+export function buildStagedRuntimeEnv(
+  refs: Readonly<Partial<StagedRuntimeEnvRefs>>,
+): Record<string, string> {
   const env: Record<string, string> = {};
   if (refs.computerToolsDir && existsSync(refs.computerToolsDir)) {
     env.LINGER_COMPUTER_TOOLS_DIR = refs.computerToolsDir;
@@ -575,9 +579,10 @@ export function reloadDaemonBinaryForRelease(options: {
 
 export function reloadDaemonBinaryWithRuntime(options: {
   readonly daemon: ComputerDaemonModule;
-  readonly daemonPath: string;
-  readonly teamhubCliDirectory: string;
-  readonly toolsDir: string;
+  readonly stagedRuntime?: StagedShellRuntimePaths;
+  readonly daemonPath?: string;
+  readonly teamhubCliDirectory?: string;
+  readonly toolsDir?: string;
   readonly stagedNodePath?: string;
   readonly windowsRuntimeDir?: string;
   readonly storeHome: string;
@@ -590,14 +595,21 @@ export function reloadDaemonBinaryWithRuntime(options: {
   readonly releaseInfraNode?: string;
   readonly isValidSemver: (value: string) => boolean;
 }): void {
+  const daemonPath = options.daemonPath ?? options.stagedRuntime?.daemonPath;
+  const teamhubCliDirectory =
+    options.teamhubCliDirectory ?? options.stagedRuntime?.teamhubCliDir;
+  const toolsDir = options.toolsDir ?? options.stagedRuntime?.computerToolsDir;
+  const stagedNodePath =
+    options.stagedNodePath ?? options.stagedRuntime?.stagedNodePath;
+  const windowsRuntimeDir =
+    options.windowsRuntimeDir ?? options.stagedRuntime?.windowsRuntimeDir;
+  if (!daemonPath || !teamhubCliDirectory || !toolsDir) return;
   const toolsNode = resolveToolsNodePath({
     home: options.storeHome,
     ...(options.releaseInfraNode
       ? { releaseInfraNode: options.releaseInfraNode }
       : {}),
-    ...(options.stagedNodePath
-      ? { stagedNodePath: options.stagedNodePath }
-      : {}),
+    ...(stagedNodePath ? { stagedNodePath } : {}),
     resourcesPath: options.isPackaged ? options.resourcesPath : undefined,
     isPackaged: options.isPackaged,
   });
@@ -606,9 +618,7 @@ export function reloadDaemonBinaryWithRuntime(options: {
     ...(options.releaseInfraNode
       ? { releaseInfraNode: options.releaseInfraNode }
       : {}),
-    ...(options.stagedNodePath
-      ? { stagedNodePath: options.stagedNodePath }
-      : {}),
+    ...(stagedNodePath ? { stagedNodePath } : {}),
     resourcesPath: options.isPackaged ? options.resourcesPath : undefined,
     isPackaged: options.isPackaged,
     fallbackExecPath: options.execPath,
@@ -616,21 +626,19 @@ export function reloadDaemonBinaryWithRuntime(options: {
   const validVersion = options.isValidSemver(options.appVersion);
   options.daemon.reloadBinary({
     spawn: spawnDaemon(
-      options.daemonPath,
+      daemonPath,
       path.join(options.userData, "logs", "computer-daemon.log"),
     ),
-    executablePath: options.daemonPath,
+    executablePath: daemonPath,
     appVersion: validVersion ? options.appVersion : options.shellVersion,
-    teamhubCliDirectory: options.teamhubCliDirectory,
+    teamhubCliDirectory,
     extraEnv: {
       ...(toolsNode ? { LINGER_TOOLS_NODE_PATH: toolsNode } : {}),
       ...(cliNode ? { LINGER_CLI_NODE_PATH: cliNode } : {}),
       ...(validVersion ? { LINGER_APP_VERSION: options.appVersion } : {}),
-      ...(existsSync(options.toolsDir)
-        ? { LINGER_COMPUTER_TOOLS_DIR: options.toolsDir }
-        : {}),
-      ...(options.windowsRuntimeDir && existsSync(options.windowsRuntimeDir)
-        ? { LINGER_WINDOWS_RUNTIME_DIR: options.windowsRuntimeDir }
+      ...(existsSync(toolsDir) ? { LINGER_COMPUTER_TOOLS_DIR: toolsDir } : {}),
+      ...(windowsRuntimeDir && existsSync(windowsRuntimeDir)
+        ? { LINGER_WINDOWS_RUNTIME_DIR: windowsRuntimeDir }
         : {}),
     },
     whenIdle: false,

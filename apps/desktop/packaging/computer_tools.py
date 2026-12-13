@@ -9,6 +9,7 @@ apps/computer/local-daemon), so every package script copies both next to
 resources/computer/ and checks the result: without them the daemon starts but
 offers no browser or computer-control tool.
 """
+import contextlib
 import json
 import os
 import shutil
@@ -16,6 +17,8 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+
+from archive import inspect_tar_zst
 
 DESKTOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGED = os.path.join(DESKTOP, "dist", "computer-tools")
@@ -75,12 +78,16 @@ def refresh_signed(resources, kept=()):
     _bundle_script("record-signed", resources, *kept)
 
 
-def _archive_members(archive):
+def _archive_members(archive, read_names=()):
     """{name: size} of the archive's files and a reader of one of them."""
-    if archive.endswith(".zip"):
+    lower = archive.lower()
+    if lower.endswith(".zip"):
         source = zipfile.ZipFile(archive)
         sizes = {info.filename: info.file_size for info in source.infolist() if not info.is_dir()}
         return source, sizes, source.read
+    if lower.endswith((".tar.zst", ".tzst")):
+        sizes, contents = inspect_tar_zst(archive, read_names=read_names)
+        return contextlib.nullcontext(), sizes, contents.__getitem__
     source = tarfile.open(archive, "r:gz")
     sizes = {info.name: info.size for info in source.getmembers() if info.isfile()}
     return source, sizes, lambda name: source.extractfile(name).read()
@@ -89,9 +96,9 @@ def _archive_members(archive):
 def verify_archive(archive, resources, target):
     """Raises Invalid unless the finished archive holds the tools at resources,
     its folder of the app's resources/ (for example Linger/resources/)."""
-    source, sizes, read = _archive_members(archive)
+    name = f"{resources}cli/computer-tools/manifest.json"
+    source, sizes, read = _archive_members(archive, read_names=(name,))
     with source:
-        name = f"{resources}cli/computer-tools/manifest.json"
         if name not in sizes:
             raise Invalid(f"{os.path.basename(archive)} has no {name}")
         manifest = json.loads(read(name))
