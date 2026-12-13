@@ -439,8 +439,8 @@ func buildAgentRoutineTriggerOptions(
 	}
 
 	watchPRDescriptions := map[string]string{
-		"ci_finished":    "CI check or workflow completed with another or unspecified conclusion (for example cancelled).",
-		"ci_passed":      "CI check or workflow passed (success, neutral, or skipped).",
+		"ci_finished":    "A single check_run completed, or a CI check or workflow finished with a non-conclusive conclusion (for example neutral, skipped, or cancelled).",
+		"ci_passed":      "A check_suite, workflow_run, or commit status completed with conclusion success.",
 		"ci_failed":      "A CI check or workflow failed on the PR head.",
 		"pr_conflicted":  "Pull request became conflicted with its base branch.",
 		"pr_merged":      "Pull request was merged (terminal).",
