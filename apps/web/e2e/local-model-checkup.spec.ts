@@ -697,8 +697,8 @@ async function installCheckupRoutes(
                   base_url: "http://127.0.0.1:11434/v1",
                   configured: true,
                   key_saved: false,
-                  model: "qwen3:14b",
-                  provider_id: "ollama",
+                  model_id: "qwen3:14b",
+                  protocol: "openai-chat",
                 }
               : {
                   configured: false,

@@ -22,8 +22,6 @@ import (
 // -> rollback (409 MANUAL_DRIFT_DETECTED -> skip_drifted_keys -> idempotent retry)
 // -> partial TeamHub failure triggering Daemon failed_compensate.
 func TestLocalHealthFullCrossLayerWireCircuit(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	var mu sync.Mutex
 	var actions []string
 	var rollbackCalls int
