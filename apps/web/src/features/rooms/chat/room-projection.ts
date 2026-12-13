@@ -35,6 +35,7 @@ import {
   tenantAgentsQueryKey,
   tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
+  tenantRoutinesQueryKey,
 } from "../room-queries";
 import { patchLoadedMessageReactions } from "./message-reactions/use-message-reaction-toggle";
 
@@ -250,9 +251,14 @@ async function projectEvent(
             : current,
       );
       if (previousRoom?.archived_at !== payload.room.archived_at) {
-        await refreshQueriesInBackground(queryClient, {
-          queryKey: roomRoutinesQueryKey(tenantId, roomId),
-        });
+        await Promise.all([
+          refreshQueriesInBackground(queryClient, {
+            queryKey: roomRoutinesQueryKey(tenantId, roomId),
+          }),
+          refreshQueriesInBackground(queryClient, {
+            queryKey: tenantRoutinesQueryKey(tenantId),
+          }),
+        ]);
       }
       return;
     }
@@ -345,10 +351,10 @@ async function projectEvent(
       ]);
       return;
     case "routine.changed":
-      await refreshActiveQuery(
-        queryClient,
-        roomRoutinesQueryKey(tenantId, roomId),
-      );
+      await Promise.all([
+        refreshActiveQuery(queryClient, roomRoutinesQueryKey(tenantId, roomId)),
+        refreshActiveQuery(queryClient, tenantRoutinesQueryKey(tenantId)),
+      ]);
       return;
     case "team_md.published":
       await refreshActiveQuery(

@@ -34,7 +34,7 @@ import { useT } from "@/i18n/use-translation";
 import { connectedAppDisplayName } from "../cards/connected-app-names";
 
 import {
-  roomRoutinesQueryKey,
+  invalidateRoutineQueries,
   roomRoutinesQueryOptions,
   tenantAgentsQueryOptions,
 } from "../room-queries";
@@ -138,9 +138,7 @@ export function RemindersPanel({
           roomId={roomId}
           onClose={() => setOpenId(null)}
           onSaved={async () => {
-            await queryClient.invalidateQueries({
-              queryKey: roomRoutinesQueryKey(tenantId, roomId),
-            });
+            await invalidateRoutineQueries(queryClient, tenantId, roomId);
             setOpenId(null);
           }}
         />
@@ -219,9 +217,7 @@ function RoutineAgenda({
     onSuccess: async (routine) => {
       completed?.("routines", routine.id + ":" + routine.revision);
       setOffer(null);
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, routine.room_id),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, routine.room_id);
     },
   });
   const [dismissedMergeKeys, setDismissedMergeKeys] = useState<string[]>([]);
@@ -276,9 +272,7 @@ function RoutineAgenda({
         "merge:" + group.keep.id + ":" + group.keep.revision,
       ),
     onSettled: async (_data, _error, group) => {
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, group.keep.room_id),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, group.keep.room_id);
     },
   });
   useEffect(() => {
@@ -1067,9 +1061,7 @@ function LaterTodayButton({
     onSuccess: async (saved) => {
       completed?.("routines", saved.id + ":" + saved.revision);
       setFailed(false);
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, routine.room_id),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, routine.room_id);
     },
     onError: () => setFailed(true),
   });
@@ -1116,9 +1108,7 @@ function RoutineDeleteButton({
       completed?.("routines", "delete:" + routine.id);
       setArmed(false);
       onDeleted();
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, routine.room_id),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, routine.room_id);
     },
     onError: (cause) => {
       setArmed(false);
@@ -1228,9 +1218,7 @@ function RoutineSwitch({
     onSuccess: async (saved) => {
       completed?.("routines", saved.id + ":" + saved.revision);
       onToggled(saved);
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, routine.room_id),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, routine.room_id);
     },
     onError: (cause) =>
       onToggleError(

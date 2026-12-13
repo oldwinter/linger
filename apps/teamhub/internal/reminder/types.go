@@ -175,6 +175,14 @@ type Page struct {
 	NextCursor string
 }
 
+// TenantListFilter constrains a Tenant-scoped Human Routine listing.
+type TenantListFilter struct {
+	RoomID  *string
+	Enabled *bool
+	Cursor  string
+	Limit   int32
+}
+
 // Result is a Routine write.
 type Result struct {
 	Value  Reminder

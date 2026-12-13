@@ -101,6 +101,7 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["DELETE", "/v0/me/phone/push-grant"],
   ["PUT", "/v0/me/phone/push-preferences"],
   ["POST", "/v0/rooms/:/presence"],
+  ["GET", "/v0/tenants/:/routines"],
   ["GET", "/v0/rooms/:/routines"],
   ["GET", "/v0/external-apps"],
   ["GET", "/v0/external-connections"],

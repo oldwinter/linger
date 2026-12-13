@@ -64,6 +64,39 @@ WHERE room_id=sqlc.arg(room_id)::text
 ORDER BY created_at DESC, id DESC
 LIMIT sqlc.arg(list_limit)::int;
 
+-- name: ListTenantRemindersForHuman :many
+-- Lists Routines across every non-deleted Room in the Tenant where the Human
+-- Account is currently participating, matching ResolveReminderHumanRoomAuthority.
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id=reminder.room_id
+ AND room.tenant_id=reminder.tenant_id
+JOIN actors caller
+  ON caller.tenant_id=room.tenant_id
+ AND caller.account_id=sqlc.arg(account_id)::text
+ AND caller.kind='human'
+JOIN room_members membership
+  ON membership.room_id=room.id
+ AND membership.actor_id=caller.id
+WHERE reminder.tenant_id=sqlc.arg(tenant_id)::text
+  AND room.deleted_at IS NULL
+  AND room_actor_participating(room.id, caller.id)
+  AND (
+    sqlc.narg(room_id)::text IS NULL
+    OR reminder.room_id=sqlc.narg(room_id)::text
+  )
+  AND (
+    sqlc.narg(enabled)::boolean IS NULL
+    OR reminder.enabled=sqlc.narg(enabled)::boolean
+  )
+  AND (
+    sqlc.narg(cursor_created_at)::timestamptz IS NULL
+    OR (reminder.created_at, reminder.id) < (sqlc.narg(cursor_created_at)::timestamptz, sqlc.narg(cursor_id)::text)
+  )
+ORDER BY reminder.created_at DESC, reminder.id DESC
+LIMIT sqlc.arg(list_limit)::int;
+
 -- name: UpdateRoomReminder :one
 UPDATE room_reminders
 SET name=sqlc.arg(name),

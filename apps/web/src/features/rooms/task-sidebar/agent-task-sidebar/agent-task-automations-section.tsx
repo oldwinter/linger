@@ -23,7 +23,7 @@ import { cn } from "@/lib/cn";
 
 import { agentMemoryQueryOptions } from "../../members/agent-memory-panel";
 import {
-  roomRoutinesQueryKey,
+  invalidateRoutineQueries,
   roomRoutinesQueryOptions,
 } from "../../room-queries";
 import {
@@ -99,9 +99,7 @@ export function AgentTaskAutomationsSection({
         }),
       ),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({
-        queryKey: roomRoutinesQueryKey(tenantId, roomId),
-      });
+      await invalidateRoutineQueries(queryClient, tenantId, roomId);
     },
   });
 
@@ -287,9 +285,7 @@ export function AgentTaskAutomationsSection({
           )}
           onClose={() => setDialogTarget(null)}
           onSaved={async () => {
-            await queryClient.invalidateQueries({
-              queryKey: roomRoutinesQueryKey(tenantId, roomId),
-            });
+            await invalidateRoutineQueries(queryClient, tenantId, roomId);
             setDialogTarget(null);
           }}
           roomId={roomId}
