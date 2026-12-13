@@ -29,7 +29,7 @@ export function SingleAgentExportDialog({
       size="md"
       title={t(m.singleExportTitle, { name: agentName })}
     >
-      <div data-testid="single-agent-export-dialog">
+      <div className="px-5 py-3" data-testid="single-agent-export-dialog">
         <AgentPackageExportView
           lockedAgentId={agentId}
           onNavigateAway={onClose}
