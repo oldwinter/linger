@@ -142,11 +142,13 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 			StartedAtUnixMs   int64  `json:"started_at_unix_ms"`
 			FirstItemAtUnixMs int64  `json:"first_item_at_unix_ms"`
 			RespondedAtUnixMs int64  `json:"responded_at_unix_ms"`
+			KVDegradedReason  string `json:"kv_degraded_reason"`
 			Usage             struct {
 				Input      int64 `json:"input"`
 				CacheRead  int64 `json:"cache_read"`
 				CacheWrite int64 `json:"cache_write"`
 				Output     int64 `json:"output"`
+				Reasoning  int64 `json:"reasoning"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(payload, &frame) != nil {
@@ -167,6 +169,7 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 			completedAt = time.UnixMilli(frame.RespondedAtUnixMs)
 		}
 		promptTokens := max(frame.Usage.Input, 0) + max(frame.Usage.CacheRead, 0) + max(frame.Usage.CacheWrite, 0)
+		outTokens := max(frame.Usage.Output, 0)
 		contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, modelID)
 		d.telemetryTracker.RecordModelResponse(
 			command.OperationID,
@@ -178,10 +181,37 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 			completedAt,
 			promptTokens,
 			max(frame.Usage.CacheRead, 0),
-			max(frame.Usage.Output, 0),
+			outTokens,
 			0,
 			contextWindow,
 		)
+		var ttftMs, decodeTokS *float64
+		if !startedAt.IsZero() && !firstAt.IsZero() && !firstAt.Before(startedAt) {
+			v := float64(firstAt.Sub(startedAt).Milliseconds())
+			ttftMs = &v
+		}
+		decodeStart := firstAt
+		if decodeStart.IsZero() {
+			decodeStart = startedAt
+		}
+		if outTokens > 0 && !decodeStart.IsZero() && !completedAt.IsZero() && completedAt.After(decodeStart) {
+			rate := float64(outTokens) / completedAt.Sub(decodeStart).Seconds()
+			decodeTokS = &rate
+		}
+		d.recordHealthResponse(daemonHealthResponseSample{
+			Timestamp:        completedAt,
+			ModelID:          modelID,
+			Engine:           d.resolveLocalPiEngine(command.RuntimeType, modelID),
+			WorkloadGroup:    healthWorkloadInteractive,
+			PromptTokens:     promptTokens,
+			CachedTokens:     max(frame.Usage.CacheRead, 0),
+			CompletionTokens: outTokens,
+			ReasoningTokens:  max(frame.Usage.Reasoning, 0),
+			DecodeTokS:       decodeTokS,
+			TTFTMs:           ttftMs,
+			QueueWaitMs:      d.consumeActiveOperationQueueWait(command.OperationID),
+			KVDegradedReason: frame.KVDegradedReason,
+		})
 	}
 }
 

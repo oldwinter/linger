@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	lhealth "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -300,12 +301,21 @@ type Daemon struct {
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool
-	welcomeSeen         bool
-	prewarmOnce         sync.Once
-	welcomedAt          time.Time
-	daemonID            string
-	activeMu            sync.Mutex
-	admissionMu         sync.Mutex
+	// modelInvokeFailureCode holds whether the current Agent Service declared
+	// serviceFeatureModelInvokeFailureCode in its welcome.
+	modelInvokeFailureCode atomic.Bool
+	// localHealthTuning holds whether the current Agent Service declared
+	// serviceFeatureLocalHealthTuning in its welcome.
+	localHealthTuning atomic.Bool
+	healthMu          sync.RWMutex
+	healthService     *lhealth.Service
+	healthCollector   *telemetry.Collector
+	welcomeSeen       bool
+	prewarmOnce       sync.Once
+	welcomedAt        time.Time
+	daemonID          string
+	activeMu          sync.Mutex
+	admissionMu       sync.Mutex
 	// localModelUnavailable holds whether the current Agent Service declared
 	// serviceFeatureLocalModelUnavailable in its welcome.
 	localModelUnavailable atomic.Bool
@@ -521,6 +531,7 @@ type activeOperation struct {
 	mcpProxies        *mcpproxy.Set
 	releaseLocalModel func()
 	terminalCommitted bool
+	queueWaitMs       *uint64
 	inputMu           sync.Mutex
 	finishing         bool
 	pendingInputs     map[string]*pendingOperationInput

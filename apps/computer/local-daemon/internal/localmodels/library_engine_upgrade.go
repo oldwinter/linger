@@ -226,6 +226,7 @@ func (l *Library) applyEngineUpgradeOverlaysLocked(snapshot *wire.LocalModelsSna
 			delete(l.pendingEngineUpgrades, id)
 		}
 	}
+	l.applyTuningOverlaysLocked(snapshot)
 }
 
 // publishEngineUpgradeSnapshot re-applies live engine upgrade overlays onto

@@ -31,6 +31,10 @@ const serviceFeatureModelInvokeOutcomes = "model_invoke_outcomes"
 // Agent Service accepts model_invoke.delta frames streamed during a call.
 const serviceFeatureModelInvokeDelta = "model_invoke_delta"
 
+// serviceFeatureModelInvokeFailureCode in runner.welcome's service_features
+// says the Agent Service accepts structured failure_code on ModelInvoked.
+const serviceFeatureModelInvokeFailureCode = "model_invoke_failure_code"
+
 // modelInvokeDeltaMaxChunkBytes bounds one streamed model_invoke.delta payload
 // below the contract's 65536-byte limit.
 const modelInvokeDeltaMaxChunkBytes = 32 << 10
@@ -65,6 +69,7 @@ type modelInvokeRequest struct {
 	ExpectedSessionInstanceID string                     `json:"expected_session_instance_id,omitempty"`
 	WakeLocalModel            *bool                      `json:"wake_local_model,omitempty"`
 	StreamDeltas              bool                       `json:"stream_deltas,omitempty"`
+	QueueWaitMs               *uint64                    `json:"queue_wait_ms,omitempty"`
 }
 
 func (r modelInvokeRequest) wakeLocalModel() bool {
@@ -86,13 +91,14 @@ func (d *Daemon) handleModelInvoke(ctx context.Context, stream transport.Stream,
 	slog.Info("runner.model.invoke", "phase", "received", "invoke_id", request.InvokeID,
 		"agent_id", command.AgentID, "runtime_type", command.RuntimeType, "model", request.Model, "mode", request.Mode)
 	d.admissionMu.Lock()
-	result := d.modelInvokeBlocked(command, request)
+	result, blockedFailureCode := d.modelInvokeBlockedWithCode(command, request)
 	var entry *modelInvoke
 	var invokeCtx context.Context
 	if result.Outcome == "" {
 		d.modelInvokeMu.Lock()
 		if d.modelInvokes[request.InvokeID] != nil {
 			result = provider.ModelInvokeResult{Outcome: provider.ModelInvokeFailed, Reason: "Model invocation is already running"}
+			blockedFailureCode = "failed"
 		} else {
 			var cancel context.CancelFunc
 			invokeCtx, cancel = context.WithCancel(ctx)
@@ -103,7 +109,10 @@ func (d *Daemon) handleModelInvoke(ctx context.Context, stream transport.Stream,
 	}
 	d.admissionMu.Unlock()
 	if entry == nil {
-		return d.sendModelInvoked(ctx, stream, command, request.InvokeID, result, time.Since(receivedAt))
+		if blockedFailureCode == "local_model_standby" {
+			d.recordHealthStandbyReject(nonEmptyString(request.Model, command.RuntimeType), d.resolveLocalPiEngine(command.RuntimeType, request.Model), healthWorkloadBackground)
+		}
+		return d.sendModelInvokedWithFailureCode(ctx, stream, command, request.InvokeID, result, blockedFailureCode, time.Since(receivedAt))
 	}
 	d.preparationWG.Add(1)
 	go func() {
@@ -116,34 +125,39 @@ func (d *Daemon) handleModelInvoke(ctx context.Context, stream transport.Stream,
 // modelInvokeBlocked returns the outcome for a call the Daemon must refuse, or
 // an empty result. The caller holds admissionMu.
 func (d *Daemon) modelInvokeBlocked(command protocol.Command, request modelInvokeRequest) provider.ModelInvokeResult {
+	res, _ := d.modelInvokeBlockedWithCode(command, request)
+	return res
+}
+
+func (d *Daemon) modelInvokeBlockedWithCode(command protocol.Command, request modelInvokeRequest) (provider.ModelInvokeResult, string) {
 	if d.draining {
-		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local Computer Daemon is draining"}
+		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local Computer Daemon is draining"}, "daemon_draining"
 	}
 	d.activeMu.Lock()
 	stopped := d.locallyStopped[command.AgentID]
 	d.activeMu.Unlock()
 	if stopped {
-		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Agent Runner is locally stopped"}
+		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Agent Runner is locally stopped"}, "agent_locally_stopped"
 	}
 	if d.runtimeCleanupUnconfirmed(command.RuntimeType) {
-		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeRuntimeUnavailable, Reason: cleanupUnconfirmedMessage}
+		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeRuntimeUnavailable, Reason: cleanupUnconfirmedMessage}, "runtime_unavailable"
 	}
 	if d.modelInvoker == nil {
-		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeRuntimeUnavailable, Reason: "Model invocation is unavailable"}
+		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeRuntimeUnavailable, Reason: "Model invocation is unavailable"}, "runtime_unavailable"
 	}
 	if request.Model == "" && d.modelInvokeUnready != nil && d.modelInvokeUnready(command.RuntimeType) {
 		if !request.wakeLocalModel() {
-			return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}
+			return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}, "local_model_standby"
 		}
 		// Pi lists the Computer's downloaded local models so a Run or model
 		// call that names one can load it, but a legacy call that names no
 		// model cannot run when none is loaded.
-		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeRuntimeUnavailable, Reason: "The Runtime has no loaded model"}
+		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeRuntimeUnavailable, Reason: "The Runtime has no loaded model"}, "runtime_unavailable"
 	}
 	if reason := invalidModelInvokeRequest(request); reason != "" {
-		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeFailed, Reason: reason}
+		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeFailed, Reason: reason}, "failed"
 	}
-	return provider.ModelInvokeResult{}
+	return provider.ModelInvokeResult{}, ""
 }
 
 // invalidModelInvokeRequest restates the schema's cross-field rules so a call
@@ -184,8 +198,14 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 		d.telemetryTracker.BeginRequest(entry.id, telemetryClientLabel(command.RuntimeType), invokeModel, invokeModel, 0)
 	}
 	var result provider.ModelInvokeResult
+	var invokeFailureCode string
 	var gatewayMs float64
 	wake := request.wakeLocalModel()
+	workloadGroup := healthWorkloadInteractive
+	if !wake {
+		workloadGroup = healthWorkloadBackground
+	}
+	localEngine := d.resolveLocalPiEngine(command.RuntimeType, request.Model)
 	if !wake {
 		// Take the use lease before checking health so an idle sweeper tick
 		// cannot start unloading the model between IsLoadedHealthy and Invoke.
@@ -193,29 +213,36 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 		if !d.isLocalModelLoadedHealthy(ctx, command.RuntimeType, request.Model) {
 			releaseLocalModel()
 			result = provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}
+			invokeFailureCode = "local_model_standby"
+			d.recordHealthStandbyReject(invokeModel, localEngine, workloadGroup)
 		} else if failureCode, err := d.ensureModelGateway(ctx, command.RuntimeType, request.Model, false); err != nil {
 			releaseLocalModel()
 			result = modelGatewayInvokeFailure(ctx, failureCode, err)
+			invokeFailureCode = modelGatewayFailureCode(ctx, failureCode)
 		} else {
 			gatewayMs = float64(max(time.Since(receivedAt).Milliseconds(), 0))
 			result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseLocalModel)
 		}
 	} else if failureCode, err := d.ensureModelGateway(ctx, command.RuntimeType, request.Model, false); err != nil {
 		result = modelGatewayInvokeFailure(ctx, failureCode, err)
+		invokeFailureCode = modelGatewayFailureCode(ctx, failureCode)
 	} else if failureCode, err := d.ensureLocalModel(ctx, command.RuntimeType, request.Model); err != nil {
 		result = localModelInvokeFailure(ctx, failureCode, err)
+		invokeFailureCode = localModelLoadFailureCode(ctx)
 	} else {
 		gatewayMs = float64(max(time.Since(receivedAt).Milliseconds(), 0))
 		releaseLocalModel := d.acquireLocalModelUse(command.RuntimeType, request.Model)
 		result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseLocalModel)
 	}
-	if d.telemetryTracker != nil {
-		if result.Usage != nil {
-			reportedModel := result.Model
-			if reportedModel == "" {
-				reportedModel = invokeModel
-			}
-			promptTokens := max(result.Usage.InputTokens, max(result.Usage.CachedInputTokens, 0)+max(result.Usage.CacheWriteInputTokens, 0))
+	completedAt := time.Now()
+	reportedModel := result.Model
+	if reportedModel == "" {
+		reportedModel = invokeModel
+	}
+	if result.Usage != nil {
+		promptTokens := max(result.Usage.InputTokens, max(result.Usage.CachedInputTokens, 0)+max(result.Usage.CacheWriteInputTokens, 0))
+		outTokens := max(result.Usage.OutputTokens, 0)
+		if d.telemetryTracker != nil {
 			contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, reportedModel)
 			d.telemetryTracker.RecordModelResponse(
 				entry.id,
@@ -224,15 +251,42 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 				reportedModel,
 				receivedAt,
 				time.Time{},
-				time.Now(),
+				completedAt,
 				promptTokens,
 				max(result.Usage.CachedInputTokens, 0),
-				max(result.Usage.OutputTokens, 0),
+				outTokens,
 				gatewayMs,
 				contextWindow,
 			)
-		} else {
-			d.telemetryTracker.FinishRequest(entry.id)
+		}
+		var decodeTokS *float64
+		decodeMs := float64(max(completedAt.Sub(receivedAt).Milliseconds(), 0)) - gatewayMs
+		if outTokens > 0 && decodeMs > 0 {
+			rate := float64(outTokens) / (decodeMs / 1000.0)
+			decodeTokS = &rate
+		}
+		d.recordHealthResponse(daemonHealthResponseSample{
+			Timestamp:        completedAt,
+			ModelID:          reportedModel,
+			Engine:           localEngine,
+			WorkloadGroup:    workloadGroup,
+			PromptTokens:     promptTokens,
+			CachedTokens:     max(result.Usage.CachedInputTokens, 0),
+			CompletionTokens: outTokens,
+			ReasoningTokens:  max(result.Usage.ReasoningTokens, 0),
+			DecodeTokS:       decodeTokS,
+			QueueWaitMs:      request.QueueWaitMs,
+		})
+	} else if d.telemetryTracker != nil {
+		d.telemetryTracker.FinishRequest(entry.id)
+	}
+	if invokeFailureCode != "local_model_standby" {
+		switch result.Outcome {
+		case provider.ModelInvokeCompleted:
+		case provider.ModelInvokeCanceled:
+			d.recordHealthTerminal(reportedModel, localEngine, workloadGroup, false, true, false)
+		default:
+			d.recordHealthTerminal(reportedModel, localEngine, workloadGroup, true, false, false)
 		}
 	}
 	entry.cancel()
@@ -241,7 +295,7 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 		delete(d.modelInvokes, entry.id)
 	}
 	d.modelInvokeMu.Unlock()
-	if err := d.sendModelInvoked(context.WithoutCancel(ctx), stream, command, entry.id, result, time.Since(receivedAt)); err != nil {
+	if err := d.sendModelInvokedWithFailureCode(context.WithoutCancel(ctx), stream, command, entry.id, result, invokeFailureCode, time.Since(receivedAt)); err != nil {
 		slog.Debug("runner.model.invoke receipt unavailable", "invoke_id", entry.id)
 	}
 }
@@ -445,6 +499,10 @@ func (d *Daemon) cancelModelInvokes(source string) {
 }
 
 func (d *Daemon) sendModelInvoked(ctx context.Context, stream transport.Stream, command protocol.Command, invokeID string, result provider.ModelInvokeResult, duration time.Duration) error {
+	return d.sendModelInvokedWithFailureCode(ctx, stream, command, invokeID, result, "", duration)
+}
+
+func (d *Daemon) sendModelInvokedWithFailureCode(ctx context.Context, stream transport.Stream, command protocol.Command, invokeID string, result provider.ModelInvokeResult, explicitFailureCode string, duration time.Duration) error {
 	outcome := result.Outcome
 	if !d.modelInvokeOutcomes.Load() {
 		switch outcome {
@@ -460,6 +518,11 @@ func (d *Daemon) sendModelInvoked(ctx context.Context, stream transport.Stream, 
 	payload := map[string]any{
 		"type": wire.TypeExecuted, "kind": wire.KindModelInvoke, "command_id": command.CommandID, "runner_id": command.RunnerID,
 		"invoke_id": invokeID, "outcome": outcome, "duration_ms": duration.Milliseconds(),
+	}
+	if d.modelInvokeFailureCode.Load() && outcome != provider.ModelInvokeCompleted {
+		if fc := resolveModelInvokeFailureCode(outcome, explicitFailureCode); fc != "" {
+			payload["failure_code"] = fc
+		}
 	}
 	// The Gateway closes the connection on a frame its schema rejects, so
 	// optional fields are sent only when they fit it.
@@ -544,4 +607,49 @@ func modelInvokedUsagePayload(usage *provider.ModelInvokeUsage, includeDetails b
 		payload["reasoning_tokens"] = usage.ReasoningTokens
 	}
 	return payload
+}
+
+func modelGatewayFailureCode(ctx context.Context, failureCode string) string {
+	if ctx.Err() != nil {
+		return "canceled"
+	}
+	switch failureCode {
+	case "authentication_required", "byok_authentication_failed":
+		return "auth_required"
+	default:
+		return "model_gateway_unavailable"
+	}
+}
+
+func localModelLoadFailureCode(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return "canceled"
+	}
+	return "local_model_load_failed"
+}
+
+func resolveModelInvokeFailureCode(outcome, explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	switch outcome {
+	case provider.ModelInvokeUnavailable:
+		return "computer_offline"
+	case provider.ModelInvokeRuntimeUnavailable, provider.ModelInvokeRuntimeIncompatible:
+		return "runtime_unavailable"
+	case provider.ModelInvokeAuthRequired:
+		return "auth_required"
+	case provider.ModelInvokeRateLimited:
+		return "rate_limited"
+	case provider.ModelInvokeContextTooLong:
+		return "context_too_long"
+	case provider.ModelInvokeUnsupported:
+		return "unsupported"
+	case provider.ModelInvokeTimedOut:
+		return "timed_out"
+	case provider.ModelInvokeCanceled:
+		return "canceled"
+	default:
+		return "failed"
+	}
 }

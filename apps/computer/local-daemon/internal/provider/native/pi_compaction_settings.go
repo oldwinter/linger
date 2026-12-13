@@ -400,7 +400,7 @@ func SyncPiCompactionModelOverrides(agentDir string, modelContextWindows map[str
 	}
 	sort.Strings(keys)
 	for _, modelID := range keys {
-		reserveTokens, keepRecentTokens := PiCompactionThresholdsForModel(modelID, updates[modelID])
+		reserveTokens, keepRecentTokens := effectivePiCompactionThresholds(modelID, updates[modelID])
 		entry, err := piEnsureNestedObject(overrides, modelID)
 		if err != nil {
 			return err
@@ -449,7 +449,7 @@ func piSettingsOverridesUpToDate(settingsPath string, updates map[string]int) bo
 		return false
 	}
 	for modelID, contextWindow := range updates {
-		reserveTokens, keepRecentTokens := PiCompactionThresholdsForModel(modelID, contextWindow)
+		reserveTokens, keepRecentTokens := effectivePiCompactionThresholds(modelID, contextWindow)
 		entry, ok := overrides[modelID].(map[string]any)
 		if !ok {
 			return false
