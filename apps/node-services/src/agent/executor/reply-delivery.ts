@@ -12,7 +12,7 @@ import type { Message } from "./types.js";
 export class ReplyDelivery {
   readonly #started = new Map<string, "message" | "message_read">();
   #awaitingHuman = false;
-  #writeAttempted = false;
+  #draftBlocked = false;
   #failedWrites = 0;
   #deliveredWrites = 0;
   #failedReads = 0;
@@ -24,7 +24,10 @@ export class ReplyDelivery {
 
   observe(event: RunEvent): void {
     if (event.type === "activity.started") {
-      if (event.kind === "message") this.#writeAttempted = true;
+      // A question-only draft cannot see a delegated Task. Let the original
+      // session handle the handoff and its callback deliver the result.
+      if (event.kind === "message" || event.kind === "delegation")
+        this.#draftBlocked = true;
       if (event.kind === "message" || event.kind === "message_read")
         this.#started.set(event.activityId, event.kind);
       return;
@@ -69,8 +72,8 @@ export class ReplyDelivery {
     );
   }
 
-  get writeAttempted(): boolean {
-    return this.#writeAttempted;
+  get draftBlocked(): boolean {
+    return this.#draftBlocked;
   }
 
   /** A Human who mentioned the Agent is waiting for its reply. */
@@ -222,7 +225,7 @@ export function stopHookInput(
     !execution.priorAttemptInterrupted &&
     active?.runId === execution.runId &&
     !active.steerOperations.size &&
-    !active.replyDelivery.writeAttempted &&
+    !active.replyDelivery.draftBlocked &&
     execution.observedMessages.length === execution.messages.length;
   return {
     runId: execution.runId,

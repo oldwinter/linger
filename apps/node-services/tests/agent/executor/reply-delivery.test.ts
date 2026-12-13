@@ -67,7 +67,7 @@ const writeEvents = (id: string, outcome?: RunActivityOutcome): RunEvent[] => [
 ];
 
 describe("ReplyDelivery", () => {
-  it("only offers a draft on an active fresh Pi chat without steers or prior writes", () => {
+  it("only offers a draft on an active fresh Pi chat without steers, writes or delegations", () => {
     const messages = [humanMention()];
     const event = {
       runtime: "pi",
@@ -116,6 +116,27 @@ describe("ReplyDelivery", () => {
       "canDraftRoomReply",
     );
     active.steerOperations.clear();
+    const delegated = new ReplyDelivery();
+    delegated.observeInputs(messages);
+    delegated.observe({
+      type: "activity.started",
+      activityId: "task-1",
+      kind: "delegation",
+      title: "bash",
+    });
+    const handingOff = { ...active, replyDelivery: delegated };
+    expect(
+      stopHookInput(event, execution, handingOff, "pi"),
+    ).not.toHaveProperty("canDraftRoomReply");
+    delegated.observe({
+      type: "activity.finished",
+      activityId: "task-1",
+      outcome: "succeeded",
+    });
+    expect(delegated.replyNotSent).toBe(true);
+    expect(
+      stopHookInput(event, execution, handingOff, "pi"),
+    ).not.toHaveProperty("canDraftRoomReply");
     for (const e of writeEvents("id", "failed"))
       active.replyDelivery.observe(e);
     expect(stopHookInput(event, execution, active, "pi")).not.toHaveProperty(
@@ -127,9 +148,9 @@ describe("ReplyDelivery", () => {
     "remembers any message attempt, including %s",
     (outcome) => {
       const delivery = new ReplyDelivery();
-      expect(delivery.writeAttempted).toBe(false);
+      expect(delivery.draftBlocked).toBe(false);
       for (const event of writeEvents("send", outcome)) delivery.observe(event);
-      expect(delivery.writeAttempted).toBe(true);
+      expect(delivery.draftBlocked).toBe(true);
     },
   );
 
