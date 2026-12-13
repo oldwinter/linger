@@ -366,32 +366,34 @@ export function RemoteConnectPage({
   }, []);
 
   const roomEventHandlerRef = useRef<(event: RelaySseEvent) => void>(() => {});
-  roomEventHandlerRef.current = (event: RelaySseEvent) => {
-    const incoming = parseSseRoomMessage(event);
-    if (!incoming) return;
-    setWorkspace((prev) => {
-      if (prev.selectedRoomId !== incoming.room_id) return prev;
-      return {
-        ...prev,
-        messages: mergeMessage(prev.messages, incoming),
-      };
-    });
-    if (incoming.card && clientRef.current && workspace.tenant) {
-      const tenantId = workspace.tenant.id;
-      void clientRef.current
-        .requestJson<NeedsYouInboxResponse>({
-          method: "GET",
-          path: `/v0/tenants/${encodeURIComponent(tenantId)}/inbox/needs-you`,
-        })
-        .then((inbox) => {
-          setWorkspace((prev) => ({
-            ...prev,
-            decisions: Array.isArray(inbox?.decisions) ? inbox.decisions : [],
-          }));
-        })
-        .catch(() => undefined);
-    }
-  };
+  useEffect(() => {
+    roomEventHandlerRef.current = (event: RelaySseEvent) => {
+      const incoming = parseSseRoomMessage(event);
+      if (!incoming) return;
+      setWorkspace((prev) => {
+        if (prev.selectedRoomId !== incoming.room_id) return prev;
+        return {
+          ...prev,
+          messages: mergeMessage(prev.messages, incoming),
+        };
+      });
+      if (incoming.card && clientRef.current && workspace.tenant) {
+        const tenantId = workspace.tenant.id;
+        void clientRef.current
+          .requestJson<NeedsYouInboxResponse>({
+            method: "GET",
+            path: `/v0/tenants/${encodeURIComponent(tenantId)}/inbox/needs-you`,
+          })
+          .then((inbox) => {
+            setWorkspace((prev) => ({
+              ...prev,
+              decisions: Array.isArray(inbox?.decisions) ? inbox.decisions : [],
+            }));
+          })
+          .catch(() => undefined);
+      }
+    };
+  }, [workspace.tenant]);
 
   useEffect(() => {
     if (
@@ -712,8 +714,9 @@ export function RemoteConnectPage({
               <span>{statusNotice}</span>
             </div>
             <button
-              aria-label={t(m.declineButton)}
+              aria-label={t(m.dismissNotice)}
               className="rounded-md p-1 opacity-75 hover:opacity-100"
+              data-voice-close=""
               onClick={() => setStatusNotice(null)}
               type="button"
             >
@@ -1125,6 +1128,7 @@ export function RemoteConnectPage({
                               {isPending ? (
                                 <div className="flex shrink-0 items-center gap-2">
                                   <Button
+                                    data-voice-risk="confirm"
                                     disabled={Boolean(submittingDecisionId)}
                                     loading={
                                       isBusy && submittingAction === "approve"
@@ -1148,6 +1152,7 @@ export function RemoteConnectPage({
                                     </span>
                                   </Button>
                                   <Button
+                                    data-voice-risk="confirm"
                                     disabled={Boolean(submittingDecisionId)}
                                     loading={
                                       isBusy && submittingAction === "deny"
@@ -1265,6 +1270,7 @@ export function RemoteConnectPage({
                                 {isCardPending ? (
                                   <div className="mt-2.5 flex items-center gap-2">
                                     <Button
+                                      data-voice-risk="confirm"
                                       disabled={Boolean(submittingDecisionId)}
                                       loading={
                                         Boolean(isCardBusy) &&
@@ -1284,6 +1290,7 @@ export function RemoteConnectPage({
                                       {t(m.approveButton)}
                                     </Button>
                                     <Button
+                                      data-voice-risk="confirm"
                                       disabled={Boolean(submittingDecisionId)}
                                       loading={
                                         Boolean(isCardBusy) &&
@@ -1329,6 +1336,7 @@ export function RemoteConnectPage({
                         value={composerText}
                       />
                       <Button
+                        data-voice-risk="never"
                         disabled={!composerText.trim() || sendingMessage}
                         loading={sendingMessage}
                         onClick={() => void handleSendMessage()}

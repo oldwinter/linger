@@ -13898,6 +13898,7 @@
     "themeLight": "切换为浅色主题",
     "themeDark": "切换为深色主题",
     "disconnectButton": "安全断开并擦除密钥",
+    "dismissNotice": "关闭提示",
     "refreshButton": "刷新",
     "disconnectedNotice": "会话已断开，内存中的临时 Noise_XK 私钥已擦除。",
     "connectCardTitle": "配对你的本地电脑",

@@ -12,6 +12,7 @@ export const remoteRelayMessages = defineMessages("remoteRelay", {
   themeLight: "Switch to light theme",
   themeDark: "Switch to dark theme",
   disconnectButton: "Disconnect & Wipe Keys",
+  dismissNotice: "Dismiss notice",
   refreshButton: "Refresh",
   disconnectedNotice:
     "Session closed and ephemeral Noise_XK private keys wiped from memory.",
