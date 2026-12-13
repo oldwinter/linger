@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -412,5 +413,356 @@ func TestLiveKitJWTAndWebhookVerification(t *testing.T) {
 	}
 	if _, err := verifyLiveKitWebhook(token, body, apiKey, apiSecret, now); !errors.Is(err, errLiveKitInvalidChecksum) {
 		t.Fatalf("webhook without sha256 claim err = %v, want errLiveKitInvalidChecksum", err)
+	}
+}
+
+func TestLiveKitTwirpClientDisablesRedirectsAndProtectsBearerJWT(t *testing.T) {
+	t.Run("DeleteRoom does not follow 302 to 200 HTML", func(t *testing.T) {
+		var redirectHits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/login" {
+				redirectHits.Add(1)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html><body>Sign in</body></html>"))
+				return
+			}
+			w.Header().Set("Location", "/login")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusFound)
+			// Even a spoofed Twirp not_found body on a 3xx redirect must not be trusted.
+			_, _ = w.Write([]byte(`{"code":"not_found","msg":"spoofed"}`))
+		}))
+		defer server.Close()
+
+		client := newLiveKitTwirpClient(server.URL, "devkey", "devsecret-livekit-test-32-bytes!!")
+		err := client.DeleteRoom(t.Context(), &liveKitDeleteRoomRequest{Room: "room-1"})
+		if err == nil {
+			t.Fatal("DeleteRoom succeeded against 302 redirect")
+		}
+		if hits := redirectHits.Load(); hits != 0 {
+			t.Fatalf("redirect target hits = %d, want 0", hits)
+		}
+		var twirpErr *liveKitTwirpError
+		if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeInternal || twirpErr.HTTPStatus != http.StatusFound {
+			t.Fatalf("DeleteRoom err = %#v, want internal HTTP 302 twirp error", err)
+		}
+		if isLiveKitNotFound(err) {
+			t.Fatalf("302 redirect was misclassified as not_found: %v", err)
+		}
+	})
+
+	t.Run("ListRooms does not follow 307 or forward admin Bearer JWT", func(t *testing.T) {
+		var (
+			redirectHits  atomic.Int32
+			forwardedAuth atomic.Value
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/leak" {
+				redirectHits.Add(1)
+				forwardedAuth.Store(r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"rooms":[]}`))
+				return
+			}
+			w.Header().Set("Location", "/leak")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}))
+		defer server.Close()
+
+		// Test both default client and a caller-supplied client without CheckRedirect.
+		callerClient := &http.Client{}
+		for _, tc := range []struct {
+			name       string
+			httpClient *http.Client
+		}{
+			{name: "default client", httpClient: nil},
+			{name: "caller client without CheckRedirect", httpClient: callerClient},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := newLiveKitTwirpClient(server.URL, "devkey", "devsecret-livekit-test-32-bytes!!")
+				if tc.httpClient != nil {
+					client.httpClient = tc.httpClient
+				}
+				_, err := client.ListRooms(t.Context(), &liveKitListRoomsRequest{Names: []string{"room-1"}})
+				if err == nil {
+					t.Fatal("ListRooms succeeded against 307 redirect")
+				}
+				var twirpErr *liveKitTwirpError
+				if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeInternal || twirpErr.HTTPStatus != http.StatusTemporaryRedirect {
+					t.Fatalf("ListRooms err = %#v, want internal HTTP 307 twirp error", err)
+				}
+				if hits := redirectHits.Load(); hits != 0 {
+					t.Fatalf("redirect target hits = %d, want 0", hits)
+				}
+				if leaked, _ := forwardedAuth.Load().(string); leaked != "" {
+					t.Fatalf("Authorization header leaked to redirect target (len=%d)", len(leaked))
+				}
+			})
+		}
+		if callerClient.CheckRedirect != nil || callerClient.Timeout != 0 {
+			t.Fatalf("caller http.Client was mutated: CheckRedirect=%v Timeout=%v", callerClient.CheckRedirect != nil, callerClient.Timeout)
+		}
+	})
+}
+
+func TestLiveKitTwirpClientEnforcesContentTypeAndResponseSizeCap(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		wantErr     bool
+	}{
+		{
+			name:        "rejects 200 text/html captive portal",
+			contentType: "text/html; charset=utf-8",
+			body:        "<html><body>Captive portal</body></html>",
+			wantErr:     true,
+		},
+		{
+			name:        "rejects 200 text/plain",
+			contentType: "text/plain",
+			body:        "ok",
+			wantErr:     true,
+		},
+		{
+			name:        "rejects 200 missing Content-Type",
+			contentType: "",
+			body:        "{}",
+			wantErr:     true,
+		},
+		{
+			name:        "rejects 200 application/json with non-JSON body on void RPC",
+			contentType: "application/json",
+			body:        "<html>not json</html>",
+			wantErr:     true,
+		},
+		{
+			name:        "rejects 200 non-empty application/protobuf",
+			contentType: "application/protobuf",
+			body:        "\x0a\x03foo",
+			wantErr:     true,
+		},
+		{
+			name:        "accepts 200 application/json with charset",
+			contentType: "application/json; charset=utf-8",
+			body:        `{}`,
+			wantErr:     false,
+		},
+		{
+			name:        "accepts 200 application/twirp+json",
+			contentType: "application/twirp+json",
+			body:        `{}`,
+			wantErr:     false,
+		},
+		{
+			name:        "accepts 200 empty application/protobuf stub",
+			contentType: "application/protobuf",
+			body:        "",
+			wantErr:     false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.contentType != "" {
+					w.Header().Set("Content-Type", tc.contentType)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := newLiveKitTwirpClient(server.URL, "k", "s")
+			err := client.DeleteRoom(t.Context(), &liveKitDeleteRoomRequest{Room: "room-1"})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("DeleteRoom succeeded for Content-Type=%q body=%q, want error", tc.contentType, tc.body)
+				}
+				var twirpErr *liveKitTwirpError
+				if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeInternal {
+					t.Fatalf("err = %#v, want internal *liveKitTwirpError", err)
+				}
+			} else if err != nil {
+				t.Fatalf("DeleteRoom failed for Content-Type=%q: %v", tc.contentType, err)
+			}
+		})
+	}
+
+	t.Run("rejects 200 text/html on ListRooms", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>proxy</html>"))
+		}))
+		defer server.Close()
+
+		client := newLiveKitTwirpClient(server.URL, "k", "s")
+		_, err := client.ListRooms(t.Context(), &liveKitListRoomsRequest{Names: []string{"room-1"}})
+		var twirpErr *liveKitTwirpError
+		if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeInternal {
+			t.Fatalf("ListRooms err = %#v, want internal *liveKitTwirpError", err)
+		}
+	})
+
+	t.Run("enforces 4 MiB response size cap", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("a", liveKitMaxResponseBytes+1)))
+		}))
+		defer server.Close()
+
+		client := newLiveKitTwirpClient(server.URL, "k", "s")
+		_, err := client.ListRooms(t.Context(), &liveKitListRoomsRequest{Names: []string{"room-1"}})
+		var twirpErr *liveKitTwirpError
+		if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeInternal || !strings.Contains(twirpErr.Msg, "size limit") {
+			t.Fatalf("oversized response err = %#v, want internal size limit error", err)
+		}
+	})
+}
+
+func TestLiveKitTwirpClientDefaultAndCustomTimeouts(t *testing.T) {
+	client := newLiveKitTwirpClient("http://127.0.0.1:7880", "k", "s")
+	if client.httpClient == nil || client.httpClient.Timeout != liveKitDefaultHTTPTimeout {
+		t.Fatalf("default httpClient.Timeout = %v, want %v", client.httpClient.Timeout, liveKitDefaultHTTPTimeout)
+	}
+	if client.httpClient.CheckRedirect == nil {
+		t.Fatal("default httpClient.CheckRedirect is nil")
+	}
+	if err := client.httpClient.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+
+	// Zero-timeout caller client receives fallback timeout without mutating caller pointer.
+	zeroCaller := &http.Client{}
+	hardenedZero := hardenLiveKitHTTPClient(zeroCaller)
+	if hardenedZero.Timeout != liveKitDefaultHTTPTimeout {
+		t.Fatalf("hardened zero-timeout client Timeout = %v, want %v", hardenedZero.Timeout, liveKitDefaultHTTPTimeout)
+	}
+	if zeroCaller.Timeout != 0 || zeroCaller.CheckRedirect != nil {
+		t.Fatalf("zeroCaller was mutated: Timeout=%v CheckRedirect=%v", zeroCaller.Timeout, zeroCaller.CheckRedirect != nil)
+	}
+
+	// Explicit caller timeout is preserved and bounds a hanging server.
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	customCaller := &http.Client{Timeout: 80 * time.Millisecond}
+	client = newLiveKitTwirpClient(server.URL, "k", "s")
+	client.httpClient = customCaller
+
+	started := time.Now()
+	err := client.DeleteRoom(context.Background(), &liveKitDeleteRoomRequest{Room: "r"})
+	if err == nil {
+		t.Fatal("DeleteRoom succeeded against hanging server")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("DeleteRoom took %v, expected ~80ms custom timeout", elapsed)
+	}
+	if customCaller.Timeout != 80*time.Millisecond || customCaller.CheckRedirect != nil {
+		t.Fatalf("customCaller was mutated: Timeout=%v CheckRedirect=%v", customCaller.Timeout, customCaller.CheckRedirect != nil)
+	}
+}
+
+func TestLiveKitTwirpDecodeGRPCStatusDetailsSupportsPaddedAndUnpaddedBase64(t *testing.T) {
+	statusProto := encodeGRPCStatusProto(5, "room gone")
+	padded := base64.StdEncoding.EncodeToString(statusProto)
+	unpadded := base64.RawStdEncoding.EncodeToString(statusProto)
+	if padded != "CAUSCXJvb20gZ29uZQ==" || unpadded != "CAUSCXJvb20gZ29uZQ" {
+		t.Fatalf("unexpected test vectors: padded=%q unpadded=%q", padded, unpadded)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		encoded  string
+		wantCode string
+		wantOK   bool
+	}{
+		{name: "padded std base64", encoded: padded, wantCode: twirpCodeNotFound, wantOK: true},
+		{name: "unpadded raw std base64", encoded: unpadded, wantCode: twirpCodeNotFound, wantOK: true},
+		{name: "unpadded with surrounding whitespace", encoded: " " + unpadded + " ", wantCode: twirpCodeNotFound, wantOK: true},
+		{name: "invalid padding", encoded: unpadded + "=", wantCode: "", wantOK: false},
+		{name: "invalid base64", encoded: "!!!not-base64!!!", wantCode: "", wantOK: false},
+		{name: "empty", encoded: "", wantCode: "", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotCode, gotOK := decodeGRPCStatusCodeFromDetails(tc.encoded)
+			if gotCode != tc.wantCode || gotOK != tc.wantOK {
+				t.Fatalf("decodeGRPCStatusCodeFromDetails(%q) = (%q, %v), want (%q, %v)", tc.encoded, gotCode, gotOK, tc.wantCode, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestLiveKitToHTTPURLCaseInsensitiveSchemes(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{in: "ws://127.0.0.1:7880", want: "http://127.0.0.1:7880"},
+		{in: "wss://livekit.example.com", want: "https://livekit.example.com"},
+		{in: "WS://127.0.0.1:62119", want: "http://127.0.0.1:62119"},
+		{in: "WSS://livekit.example.com:7880/base", want: "https://livekit.example.com:7880/base"},
+		{in: "Ws://127.0.0.1:62119/", want: "http://127.0.0.1:62119/"},
+		{in: "wSs://livekit.example.com/", want: "https://livekit.example.com/"},
+		{in: "HTTP://127.0.0.1:7880", want: "http://127.0.0.1:7880"},
+		{in: "HTTPS://livekit.example.com", want: "https://livekit.example.com"},
+		{in: "  WS://127.0.0.1:7880  ", want: "http://127.0.0.1:7880"},
+	} {
+		if got := liveKitToHTTPURL(tc.in); got != tc.want {
+			t.Errorf("liveKitToHTTPURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/twirp/livekit.RoomService/ListRooms" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"rooms":[{"sid":"RM_WS","name":"room-ws"}]}`))
+	}))
+	defer server.Close()
+
+	for _, scheme := range []string{"WS://", "Ws://", "wS://", "HTTP://", "HtTp://"} {
+		t.Run(scheme, func(t *testing.T) {
+			apiURL := strings.Replace(server.URL, "http://", scheme, 1) + "/"
+			provider, err := NewLiveKitProvider(LiveKitConfig{
+				APIURL:    apiURL,
+				PublicURL: apiURL,
+				APIKey:    "devkey",
+				APISecret: "devsecret-livekit-test-32-bytes!!",
+			}, nil)
+			if err != nil {
+				t.Fatalf("NewLiveKitProvider(%q): %v", apiURL, err)
+			}
+			if !strings.HasPrefix(provider.client.baseURL, "http://") {
+				t.Fatalf("baseURL = %q, want http:// prefix", provider.client.baseURL)
+			}
+			rooms, err := provider.client.ListRooms(t.Context(), &liveKitListRoomsRequest{Names: []string{"room-ws"}})
+			if err != nil || len(rooms.Rooms) != 1 || rooms.Rooms[0].Sid != "RM_WS" {
+				t.Fatalf("ListRooms(%q) = %+v, %v", apiURL, rooms, err)
+			}
+		})
+	}
+
+	if _, err := NewLiveKitProvider(LiveKitConfig{
+		APIURL:    "ftp://127.0.0.1:7880",
+		PublicURL: "wss://127.0.0.1:7880",
+		APIKey:    "devkey",
+		APISecret: "devsecret-livekit-test-32-bytes!!",
+	}, nil); err == nil {
+		t.Fatal("expected unsupported scheme ftp:// to be rejected by NewLiveKitProvider")
 	}
 }

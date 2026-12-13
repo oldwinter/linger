@@ -76,10 +76,17 @@ func validateLiveKitConfig(cfg *LiveKitConfig) error {
 			return fmt.Errorf("LiveKit %s is required", name)
 		}
 	}
+	cfg.APIURL = strings.TrimSpace(cfg.APIURL)
+	cfg.PublicURL = strings.TrimSpace(cfg.PublicURL)
 	for _, raw := range []string{cfg.APIURL, cfg.PublicURL} {
 		parsed, err := url.Parse(raw)
 		if err != nil || parsed.Host == "" {
 			return errors.New("LiveKit URLs must be absolute")
+		}
+		switch strings.ToLower(parsed.Scheme) {
+		case "http", "https", "ws", "wss":
+		default:
+			return errors.New("LiveKit URLs must use http, https, ws, or wss scheme")
 		}
 	}
 	if cfg.CredentialTTL <= 0 {
