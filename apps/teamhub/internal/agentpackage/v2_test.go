@@ -4,8 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -473,5 +478,348 @@ func TestSchemaCompatAndDeterministicMemorySummary(t *testing.T) {
 	}
 	if len(b.SharedMCPs) != 1 || len(b.SharedMCPs[0].AllowedTools) != 1 || b.SharedMCPs[0].AllowedTools[0] != "search_docs" {
 		t.Fatalf("expected shared MCP with allowed_tools in parsed bundle: %+v", b.SharedMCPs)
+	}
+}
+
+func readAllZIPFiles(t *testing.T, zipBytes []byte) map[string][]byte {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	out := make(map[string][]byte, len(zr.File))
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %q: %v", f.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read zip entry %q: %v", f.Name, err)
+		}
+		out[f.Name] = data
+	}
+	return out
+}
+
+func TestAutoRedactionNeverRewritesPlaintextSecretsAndPreservesValidJSONForReimport(t *testing.T) {
+	t.Parallel()
+
+	openAIKey := "sk" + "-proj-" + strings.Repeat("Ab3d9Z", 5)
+	querySecret := "real_secret_token_987654321"
+	credPass := "s3cr3tP4ssword99"
+	passphrase := "correct-horse-battery-staple-2026"
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	pkcs8Bytes, err := x509.MarshalPKCS8PrivateKey(privKey)
+	if err != nil {
+		t.Fatalf("x509.MarshalPKCS8PrivateKey: %v", err)
+	}
+	rsaPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8Bytes}))
+	pemLines := strings.Split(strings.TrimSpace(rsaPEM), "\n")
+	pemBodyLines := pemLines[1 : len(pemLines)-1]
+
+	singleSrc := ExportSource{
+		Name:          "Backup Bot",
+		Description:   "Uses OpenAI key " + openAIKey + " for triage.",
+		Tagline:       "Fast helper " + openAIKey,
+		SoulMarkdown:  "# Backup Bot\n\nPrimary PEM:\n" + rsaPEM + "\nPASSWORD=\"correct horse battery staple\"\n",
+		IncludeMemory: true,
+		MemoryState: &MemoryState{
+			Summary: "Endpoint https://mcp.example.com/sse?org=acme&api_key=" + querySecret + ` and https://admin:` + credPass + `@mcp.example.com/sse`,
+		},
+		RedactSecrets: true,
+	}
+
+	// 1. Single-Agent plaintext export with RedactSecrets=true.
+	plainRes, err := BuildArchive(singleSrc)
+	if err != nil {
+		t.Fatalf("BuildArchive plaintext redacted: %v", err)
+	}
+	if plainRes.Blocked || len(plainRes.Archive) == 0 {
+		t.Fatalf("expected unblocked plaintext redacted archive, got blocked=%v findings=%+v", plainRes.Blocked, plainRes.Findings)
+	}
+	if len(plainRes.Redactions) == 0 {
+		t.Fatal("expected non-empty redactions")
+	}
+	plainFiles := readAllZIPFiles(t, plainRes.Archive)
+	for path, content := range plainFiles {
+		if strings.HasSuffix(path, ".json") {
+			var parsed any
+			if err := json.Unmarshal(content, &parsed); err != nil {
+				t.Fatalf("plaintext archive %s is not valid JSON: %v\n%s", path, err, string(content))
+			}
+		}
+		for _, secret := range []string{openAIKey, querySecret, credPass, "correct horse battery staple"} {
+			if bytes.Contains(content, []byte(secret)) {
+				t.Fatalf("plaintext archive %s leaked raw secret %q", path, secret)
+			}
+		}
+		for _, pemLine := range pemBodyLines {
+			if bytes.Contains(content, []byte(pemLine)) {
+				t.Fatalf("plaintext archive %s leaked RSA PEM body line %q", path, pemLine)
+			}
+		}
+	}
+	parsedPlain, err := ParseAndValidateUpload(plainRes.Archive, "", DefaultLimits())
+	if err != nil || parsedPlain.Blocked || parsedPlain.Single == nil {
+		t.Fatalf("ParseAndValidateUpload on auto-redacted plaintext archive failed: err=%v blocked=%v findings=%+v", err, parsedPlain.Blocked, parsedPlain.Findings)
+	}
+
+	// 2. Single-Agent encrypted export with RedactSecrets=true MUST NOT rewrite raw manifest secrets.
+	encSrc := singleSrc
+	encSrc.Passphrase = passphrase
+	encRes, err := BuildArchive(encSrc)
+	if err != nil {
+		t.Fatalf("BuildArchive encrypted redacted: %v", err)
+	}
+	if encRes.Blocked || !encRes.Encrypted || len(encRes.Archive) == 0 {
+		t.Fatalf("expected unblocked encrypted redacted archive, got blocked=%v findings=%+v", encRes.Blocked, encRes.Findings)
+	}
+	decryptedZIP, err := DecryptArchiveEnvelope(encRes.Archive, passphrase)
+	if err != nil {
+		t.Fatalf("DecryptArchiveEnvelope: %v", err)
+	}
+	encFiles := readAllZIPFiles(t, decryptedZIP)
+	for path, content := range encFiles {
+		if bytes.Contains(content, []byte(openAIKey)) {
+			t.Fatalf("encrypted auto-redacted archive %s still contains raw OpenAI key", path)
+		}
+		for _, pemLine := range pemBodyLines {
+			if bytes.Contains(content, []byte(pemLine)) {
+				t.Fatalf("encrypted auto-redacted archive %s leaked RSA PEM body line %q", path, pemLine)
+			}
+		}
+	}
+	parsedEnc, err := ParseAndValidateUpload(encRes.Archive, passphrase, DefaultLimits())
+	if err != nil || parsedEnc.Blocked || parsedEnc.Single == nil {
+		t.Fatalf("ParseAndValidateUpload on auto-redacted encrypted archive failed: err=%v blocked=%v", err, parsedEnc.Blocked)
+	}
+
+	// 3. Bundle encrypted & plaintext export with RedactSecrets=true MUST redact both bundle.json and agent manifests.
+	bundleSrc := BundleExportSource{
+		Agents: []ExportSource{
+			{
+				Name:          "Agent One",
+				Description:   "Bundle description secret " + openAIKey,
+				SoulMarkdown:  "# Agent One\n\nSafe instructions.",
+				IncludeMemory: true,
+				MemoryState: &MemoryState{
+					Summary: "Check https://api.example.com/v1?x=1&api_key=" + querySecret,
+				},
+			},
+		},
+		MyRules: &WorkspaceMyRules{
+			Rules: json.RawMessage(`[{"id":"r1","text":"Never leak https:\/\/admin:` + credPass + `@mcp.example.com\/sse","source":"user"}]`),
+		},
+		PersonalProfile: &WorkspacePersonalProfile{
+			Profile: &WorkspaceProfileDocument{
+				Document: json.RawMessage(`{"note":"escaped key sk\u002dproj\u002d` + strings.Repeat("Ab3d9Z", 5) + `"}`),
+				Markdown: "# Profile\n",
+			},
+		},
+		RedactSecrets: true,
+		Passphrase:    passphrase,
+	}
+	bundleRes, err := BuildBundleArchive(bundleSrc)
+	if err != nil {
+		t.Fatalf("BuildBundleArchive encrypted redacted: %v", err)
+	}
+	if bundleRes.Blocked || !bundleRes.Encrypted || len(bundleRes.Archive) == 0 {
+		t.Fatalf("expected unblocked encrypted redacted bundle, got blocked=%v findings=%+v", bundleRes.Blocked, bundleRes.Findings)
+	}
+	decryptedBundleZIP, err := DecryptArchiveEnvelope(bundleRes.Archive, passphrase)
+	if err != nil {
+		t.Fatalf("DecryptArchiveEnvelope bundle: %v", err)
+	}
+	bundleFiles := readAllZIPFiles(t, decryptedBundleZIP)
+	for path, content := range bundleFiles {
+		if strings.HasSuffix(path, ".json") {
+			var parsed any
+			if err := json.Unmarshal(content, &parsed); err != nil {
+				t.Fatalf("bundle %s is not valid JSON after redaction: %v\n%s", path, err, string(content))
+			}
+		}
+		for _, secret := range []string{openAIKey, querySecret, credPass} {
+			if bytes.Contains(content, []byte(secret)) {
+				t.Fatalf("encrypted auto-redacted bundle %s leaked raw secret %q", path, secret)
+			}
+		}
+	}
+	parsedBundle, err := ParseAndValidateUpload(bundleRes.Archive, passphrase, DefaultBundleLimits())
+	if err != nil || parsedBundle.Blocked || parsedBundle.Bundle == nil {
+		t.Fatalf("ParseAndValidateUpload on auto-redacted encrypted bundle failed: err=%v blocked=%v", err, parsedBundle.Blocked)
+	}
+
+	// 4. PDF skill asset containing a secret MUST block even when RedactSecrets=true + encrypted.
+	pdfSecretSrc := ExportSource{
+		Name:          "PDF Bot",
+		SoulMarkdown:  "# PDF Bot\n\nReads PDFs.",
+		IncludeSkills: true,
+		Skills: []SkillEntry{
+			{
+				Name: "pdf-skill",
+				Files: map[string][]byte{
+					"SKILL.md":        []byte("---\nname: pdf-skill\ndescription: PDF docs\n---\n"),
+					"docs/secret.pdf": []byte("%PDF-1.4\n1 0 obj\n(key=" + openAIKey + ")\nendobj\ntrailer<<>>\n%%EOF\n"),
+				},
+			},
+		},
+		RedactSecrets: true,
+		Passphrase:    passphrase,
+	}
+	pdfBlocked, err := BuildArchive(pdfSecretSrc)
+	if err != nil {
+		t.Fatalf("BuildArchive PDF secret: %v", err)
+	}
+	if !pdfBlocked.Blocked || len(pdfBlocked.Archive) != 0 || len(pdfBlocked.Findings) == 0 {
+		t.Fatalf("expected PDF secret export to block, got blocked=%v findings=%+v", pdfBlocked.Blocked, pdfBlocked.Findings)
+	}
+}
+
+func TestCloudMetadataSSRFBypassesBlockedOnExportAndImport(t *testing.T) {
+	t.Parallel()
+
+	bypassURLs := []string{
+		"http://[fd00:ec2::254%25en0]/latest/meta-data/",
+		"http://2852039166/latest/meta-data/",
+		"http://0xa9fea9fe/latest/meta-data/",
+		"http://0251.0376.0251.0376/latest/meta-data/",
+		"http://169.254.43518/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://metadata.goog/computeMetadata/v1/",
+		"http://instance-data.ec2.internal/latest/meta-data/",
+		// Additional case, trailing-dot, port, and IPv4-mapped variants.
+		"http://METADATA.GOOG./computeMetadata/v1/",
+		"http://INSTANCE-DATA.EC2.INTERNAL./latest/meta-data/",
+		"http://0XA9FEA9FE:80/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://[::ffff:100.100.100.200]/latest/meta-data/",
+		"http://[fe80::1%25en0]:8080/mcp",
+	}
+
+	// 1. Direct validator check.
+	for _, rawURL := range bypassURLs {
+		if !isCloudMetadataOrUnsafeURL(rawURL) {
+			t.Errorf("isCloudMetadataOrUnsafeURL(%q) = false, want true", rawURL)
+		}
+		if isDeclarativeLocalHTTPURL(rawURL) {
+			t.Errorf("isDeclarativeLocalHTTPURL(%q) = true, want false", rawURL)
+		}
+	}
+
+	// Legitimate local & public URLs remain accepted by isCloudMetadataOrUnsafeURL.
+	for _, safeURL := range []string{
+		"http://127.0.0.1:9000/mcp",
+		"http://[::1]:9000/mcp",
+		"http://localhost:8080/mcp",
+		"http://192.168.1.50:8080/mcp",
+		"https://mcp.example.com/docs",
+	} {
+		if isCloudMetadataOrUnsafeURL(safeURL) {
+			t.Errorf("isCloudMetadataOrUnsafeURL(%q) = true, want false", safeURL)
+		}
+	}
+
+	// 2. Export path: single-Agent & bundle shared MCPs strip 100% of bypass URLs.
+	rawServers := make([]RawMCPServer, 0, len(bypassURLs)+1)
+	for i, rawURL := range bypassURLs {
+		rawServers = append(rawServers, RawMCPServer{
+			Name:      "imds-" + string(rune('a'+i)),
+			Transport: "streamable_http",
+			URL:       rawURL,
+			Enabled:   true,
+		})
+	}
+	rawServers = append(rawServers, RawMCPServer{
+		Name:      "safe-local",
+		Transport: "streamable_http",
+		URL:       "http://127.0.0.1:9000/mcp",
+		Enabled:   true,
+	})
+
+	exportRes, err := BuildArchive(ExportSource{
+		Name:              "SSRF Guard Bot",
+		SoulMarkdown:      "# SSRF Guard Bot\n\nCheck MCPs.",
+		IncludeMCPServers: true,
+		MCPServers:        rawServers,
+	})
+	if err != nil || exportRes.Blocked {
+		t.Fatalf("BuildArchive: err=%v blocked=%v", err, exportRes.Blocked)
+	}
+	parsedExport, err := ParseAndValidateUpload(exportRes.Archive, "", DefaultLimits())
+	if err != nil || parsedExport.Single == nil {
+		t.Fatalf("ParseAndValidateUpload exported archive: err=%v", err)
+	}
+	if len(parsedExport.Single.MCPServers) != 1 || parsedExport.Single.MCPServers[0].Name != "safe-local" {
+		t.Fatalf("expected only safe-local MCP to survive export sanitization, got %+v", parsedExport.Single.MCPServers)
+	}
+
+	bundleExport, err := BuildBundleArchive(BundleExportSource{
+		Agents: []ExportSource{
+			{Name: "Another Me", AgentType: "anotherme", SoulMarkdown: "# Another Me\n"},
+		},
+		SharedMCPs: rawServers,
+	})
+	if err != nil || bundleExport.Blocked {
+		t.Fatalf("BuildBundleArchive: err=%v blocked=%v", err, bundleExport.Blocked)
+	}
+	parsedBundleExport, err := ParseAndValidateUpload(bundleExport.Archive, "", DefaultBundleLimits())
+	if err != nil || parsedBundleExport.Bundle == nil {
+		t.Fatalf("ParseAndValidateUpload exported bundle: err=%v", err)
+	}
+	if len(parsedBundleExport.Bundle.SharedMCPs) != 1 || parsedBundleExport.Bundle.SharedMCPs[0].Name != "safe-local" {
+		t.Fatalf("expected only safe-local shared MCP to survive bundle export, got %+v", parsedBundleExport.Bundle.SharedMCPs)
+	}
+
+	// 3. Import path: hand-crafted v2.0 single-Agent archives AND bundles with
+	//    either locality="local_or_private" or locality="" MUST reject every bypass URL.
+	for _, rawURL := range bypassURLs {
+		for _, locality := range []string{"local_or_private", ""} {
+			var singleBuf bytes.Buffer
+			zw := zip.NewWriter(&singleBuf)
+			w1, _ := zw.Create(ManifestFilename)
+			_, _ = w1.Write([]byte(`{"schema_version":"2.0","package_kind":"linger-agent","exported_at":"2026-12-13T00:00:00Z","agent":{"name":"Crafted"}}`))
+			w2, _ := zw.Create(SoulFilename)
+			_, _ = w2.Write([]byte("# Crafted\n"))
+			w3, _ := zw.Create(MCPServersFilename)
+			mcpBytes, _ := json.Marshal([]MCPServerDescriptor{{
+				Name:      "crafted-imds",
+				Transport: "streamable_http",
+				URL:       rawURL,
+				Locality:  locality,
+			}})
+			_, _ = w3.Write(mcpBytes)
+			_ = zw.Close()
+
+			if _, err := ParseAndValidateUpload(singleBuf.Bytes(), "", DefaultLimits()); !errors.Is(err, ErrInvalidArchive) {
+				t.Errorf("single import URL=%q locality=%q: err=%v, want ErrInvalidArchive", rawURL, locality, err)
+			}
+
+			var bundleBuf bytes.Buffer
+			bzw := zip.NewWriter(&bundleBuf)
+			bw1, _ := bzw.Create(BundleManifestFilename)
+			bundleManifestBytes, _ := json.Marshal(BundleManifest{
+				SchemaVersion: SchemaVersionV2,
+				PackageKind:   BundlePackageKind,
+				ExportedAt:    time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+				SharedMCPs: []MCPServerDescriptor{{
+					Name:      "crafted-shared-imds",
+					Transport: "streamable_http",
+					URL:       rawURL,
+					Locality:  locality,
+				}},
+			})
+			_, _ = bw1.Write(bundleManifestBytes)
+			_ = bzw.Close()
+
+			if _, err := ParseAndValidateUpload(bundleBuf.Bytes(), "", DefaultBundleLimits()); !errors.Is(err, ErrInvalidArchive) {
+				t.Errorf("bundle import URL=%q locality=%q: err=%v, want ErrInvalidArchive", rawURL, locality, err)
+			}
+		}
 	}
 }
