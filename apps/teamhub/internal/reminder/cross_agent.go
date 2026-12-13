@@ -703,8 +703,8 @@ func (s *Service) RunNowForTargetAgent(
 		return Result{}, err
 	}
 	return s.writeForTargetAgentRoutine(ctx, auth, targetAgentActorID, "runRoutine", routineID, key, requestHash,
-		func(ctx context.Context, tx pgx.Tx, queries *store.Queries, _ Authority, current store.RoomReminder) (Result, error) {
-			return s.applyRunNowTx(ctx, tx, queries, current)
+		func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, current store.RoomReminder) (Result, error) {
+			return s.applyRunNowTx(ctx, tx, queries, authority, current)
 		},
 	)
 }

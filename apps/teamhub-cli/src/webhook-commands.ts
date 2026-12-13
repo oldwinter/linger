@@ -901,7 +901,8 @@ function redactPreviewValue(value: unknown): unknown {
     if (
       lower.includes("whsec_") ||
       lower.includes("/hooks/v1/") ||
-      lower.startsWith("bearer ")
+      lower.startsWith("bearer ") ||
+      lower.startsWith("bearer-")
     ) {
       return REDACTED_PREVIEW_VALUE;
     }
@@ -922,6 +923,17 @@ function redactPreviewValue(value: unknown): unknown {
   return value;
 }
 
+function redactSubjectKey(
+  value: unknown,
+  subjectFrom?: string,
+): string | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  if (subjectFrom && isSensitivePreviewKey(subjectFrom)) {
+    return REDACTED_PREVIEW_VALUE;
+  }
+  return String(redactPreviewValue(value));
+}
+
 function projectWebhookCheckRuleFailure(raw: unknown): Json | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const entry = raw as Json;
@@ -933,7 +945,10 @@ function projectWebhookCheckRuleFailure(raw: unknown): Json | null {
   };
 }
 
-function projectWebhookCheckItem(raw: unknown): Json | null {
+function projectWebhookCheckItem(
+  raw: unknown,
+  subjectFrom?: string,
+): Json | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const item = raw as Json;
   const rawFailures = Array.isArray(item.failed_rules) ? item.failed_rules : [];
@@ -946,6 +961,7 @@ function projectWebhookCheckItem(raw: unknown): Json | null {
     !Array.isArray(item.picked_preview)
       ? (redactPreviewValue(item.picked_preview) as Json)
       : {};
+  const redactedSubject = redactSubjectKey(item.subject_key, subjectFrom);
   const projected: Json = {
     ...(item.delivery_id !== undefined
       ? { delivery_id: item.delivery_id }
@@ -959,19 +975,17 @@ function projectWebhookCheckItem(raw: unknown): Json | null {
     matched: Boolean(item.matched),
     indeterminate: Boolean(item.indeterminate),
     failed_rules: failedRules,
-    ...(item.subject_key !== undefined
-      ? { subject_key: item.subject_key }
-      : {}),
+    ...(redactedSubject !== undefined ? { subject_key: redactedSubject } : {}),
     picked_preview: rawPreview,
     ...(item.note !== undefined ? { note: item.note } : {}),
   };
   return projected;
 }
 
-function redactWebhookCheckResult(result: Json): Json {
+function redactWebhookCheckResult(result: Json, subjectFrom?: string): Json {
   const rawItems = Array.isArray(result.items) ? result.items : [];
   const items = rawItems
-    .map(projectWebhookCheckItem)
+    .map((item) => projectWebhookCheckItem(item, subjectFrom))
     .filter((entry): entry is Json => entry !== null);
   return {
     webhook_id: result.webhook_id,
@@ -1178,12 +1192,19 @@ const webhookCheck: CommandDefinition = {
       },
     };
   },
-  execute: async (input, context) =>
-    await teamHubData(
+  execute: async (input, context) => {
+    const result = await teamHubData(
       context.client.api.POST("/api/agent/v1/webhooks/check", {
         body: input as never,
       }),
-    ),
+    );
+    const filters = input.filters as Json | undefined;
+    const subjectFrom =
+      typeof filters?.subject_from === "string"
+        ? filters.subject_from
+        : undefined;
+    return redactWebhookCheckResult(result, subjectFrom);
+  },
   project: (result) => redactWebhookCheckResult(result),
   render: (result) => {
     const items = (result.items as Json[] | undefined) ?? [];

@@ -1964,7 +1964,80 @@ components:
         wait_event_source:
           type: string
           enum: [github, linear, webhook, quota_reset]
-          description: Event source family watched by a once_wait Routine (quota_reset is system-managed and read-only on list/show; rejected on create/update).
+          description: Event source family watched by a once_wait Routine (responses may include system-managed quota_reset records; write requests use AgentRoutineScheduleInput without quota_reset).
+        wait_event_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123).
+        wait_event_kinds:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          description: Optional list of event kinds that satisfy a once_wait Routine.
+    AgentRoutineScheduleInput:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: Writable schedule specification for creating or updating an Agent Routine (excludes internal-only wait_event_source values such as quota_reset).
+      properties:
+        kind:
+          type: string
+          enum:
+            [
+              daily,
+              weekly,
+              every_n_minutes,
+              every_n_hours,
+              once,
+              cron,
+              once_wait,
+            ]
+        time:
+          type: string
+          description: Local 24-hour clock as HH:MM. Required for daily and weekly.
+          pattern: "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+        timezone:
+          type: string
+          description: IANA timezone. Required for daily and weekly.
+          minLength: 1
+          maxLength: 255
+        weekdays:
+          type: array
+          minItems: 1
+          maxItems: 7
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/AgentRoutineWeekday"
+          description: Selected local weekdays. Required for weekly. Responses use Monday through Sunday order.
+        interval_minutes:
+          type: integer
+          minimum: 10
+          maximum: 10080
+          multipleOf: 10
+          description: Repeat interval in minutes for every_n_minutes (10 to 10080, in 10-minute increments). Do not send a clock or timezone with it.
+        interval_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+          description: Repeat interval in whole hours for every_n_hours (1 to 168), accepted on input for compatibility with older clients and stored in minutes. Responses always use every_n_minutes with interval_minutes. Do not send a clock or timezone with it.
+        run_at:
+          type: string
+          format: date-time
+          description: The one moment a once Routine fires, or the deadline of a once_wait Routine (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
+        cron_expression:
+          type: string
+          minLength: 9
+          maxLength: 120
+          description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
+        wait_event_source:
+          type: string
+          enum: [github, linear, webhook]
+          description: External event source family watched by a once_wait Routine.
         wait_event_key:
           type: string
           minLength: 1
@@ -2104,7 +2177,7 @@ components:
             from the calling Agent), TeamHub provisions the Routine in that Specialist Agent's Direct
             Room with the Sponsor and wakes that Specialist Agent.
         schedule:
-          $ref: "#/components/schemas/AgentRoutineSchedule"
+          $ref: "#/components/schemas/AgentRoutineScheduleInput"
         model_override:
           type: string
           minLength: 1
@@ -2162,7 +2235,7 @@ components:
           pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$"
           description: Omit to keep the mention. self wakes the calling Agent, any other value must be an Agent actor still in this room, and null clears it.
         schedule:
-          $ref: "#/components/schemas/AgentRoutineSchedule"
+          $ref: "#/components/schemas/AgentRoutineScheduleInput"
         model_override:
           type: string
           nullable: true

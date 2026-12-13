@@ -1,11 +1,230 @@
 import { describe, expect, it } from "vitest";
-import { renderStaticPrefixBundle } from "../apps/node-services/src/agent/prompt/index.ts";
+import { renderCompactMetaInstructions } from "../apps/node-services/src/agent/prompt/compact-meta-instructions.ts";
+import {
+  renderMetaInstructions,
+  type MetaInstructionsInput,
+} from "../apps/node-services/src/agent/prompt/meta-instructions.ts";
+import { renderMinimalMetaInstructions } from "../apps/node-services/src/agent/prompt/minimal-meta-instructions.ts";
+import {
+  renderStaticPrefixBundle,
+  type ShellDialect,
+} from "../apps/node-services/src/agent/prompt/index.ts";
 import { parseDomainCommand } from "../apps/teamhub-cli/src/domain-commands.ts";
+
+const BOOLEAN_FLAGS = new Set([
+  "--help",
+  "-h",
+  "--json",
+  "--schema",
+  "--on",
+  "--off",
+  "--no-mention",
+  "--no-model",
+  "--no-precheck",
+]);
+
+const PROSE_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "as",
+  "at",
+  "by",
+  "first",
+  "for",
+  "from",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "then",
+  "to",
+  "using",
+  "via",
+  "when",
+  "which",
+  "with",
+]);
+
+interface ExtractedPromptCommands {
+  readonly commands: readonly string[];
+  readonly skippedBareDomains: readonly string[];
+  readonly skippedInventories: readonly string[];
+}
+
+function isHorizontalSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t";
+}
+
+function isCommandBoundaryChar(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "," ||
+    ch === ";" ||
+    ch === "(" ||
+    ch === ")"
+  );
+}
+
+/**
+ * Dynamically extracts every concrete `teamhub automation|routine|webhook|capabilities ...`
+ * command invocation from rendered prompt prose without adding or mutating flags.
+ * Optional bracketed groups such as `[--for 2h]` produce both the base invocation
+ * (optional omitted) and the expanded invocation (optional unwrapped).
+ */
+function extractPromptTeamHubCommands(
+  promptText: string,
+): ExtractedPromptCommands {
+  const commands: string[] = [];
+  const skippedBareDomains: string[] = [];
+  const skippedInventories: string[] = [];
+
+  const headerPattern =
+    /\bteamhub\s+(automation|routine|webhook|capabilities)\b/gu;
+
+  for (const match of promptText.matchAll(headerPattern)) {
+    const start = match.index;
+    const domain = match[1]!;
+    let pos = start + match[0].length;
+    while (isHorizontalSpace(promptText[pos])) pos += 1;
+
+    // Bare domain mention like "(teamhub automation; routine is a compatibility alias)".
+    if (
+      isCommandBoundaryChar(promptText[pos]) ||
+      (promptText[pos] === "." &&
+        (promptText[pos + 1] === undefined || /\s/u.test(promptText[pos + 1]!)))
+    ) {
+      skippedBareDomains.push(`teamhub ${domain}`);
+      continue;
+    }
+
+    const baseParts: string[] = ["teamhub", domain];
+    const optionalGroups: string[] = [];
+    let expectingFlagValue = false;
+    let subcommandRead = false;
+    let isPipeInventory = false;
+
+    while (pos < promptText.length) {
+      while (isHorizontalSpace(promptText[pos])) pos += 1;
+      const ch = promptText[pos];
+      if (isCommandBoundaryChar(ch)) break;
+
+      // Stop on sentence-ending period.
+      if (
+        ch === "." &&
+        (promptText[pos + 1] === undefined || /\s/u.test(promptText[pos + 1]!))
+      ) {
+        break;
+      }
+
+      // Optional bracketed segment like `[--for 2h]`.
+      if (ch === "[" && !expectingFlagValue) {
+        const closeIdx = promptText.indexOf("]", pos + 1);
+        if (closeIdx === -1) break;
+        const inner = promptText.slice(pos + 1, closeIdx).trim();
+        if (inner.length > 0) {
+          optionalGroups.push(inner);
+        }
+        pos = closeIdx + 1;
+        continue;
+      }
+
+      // Quoted argument token ("..." or '...').
+      if (ch === '"' || ch === "'") {
+        const closeIdx = promptText.indexOf(ch, pos + 1);
+        if (closeIdx === -1) break;
+        baseParts.push(promptText.slice(pos, closeIdx + 1));
+        pos = closeIdx + 1;
+        expectingFlagValue = false;
+        continue;
+      }
+
+      // Read one bare token until whitespace or hard boundary punctuation.
+      const tokenStart = pos;
+      while (
+        pos < promptText.length &&
+        !isHorizontalSpace(promptText[pos]) &&
+        !isCommandBoundaryChar(promptText[pos])
+      ) {
+        pos += 1;
+      }
+      let rawToken = promptText.slice(tokenStart, pos);
+      let hitTrailingStop = false;
+      while (
+        rawToken.length > 0 &&
+        (rawToken.endsWith(".") || rawToken.endsWith(":"))
+      ) {
+        rawToken = rawToken.slice(0, -1);
+        hitTrailingStop = true;
+      }
+      if (!rawToken) break;
+
+      if (!subcommandRead) {
+        if (rawToken.includes("|")) {
+          skippedInventories.push(`teamhub ${domain} ${rawToken}`);
+          isPipeInventory = true;
+          break;
+        }
+        baseParts.push(rawToken);
+        subcommandRead = true;
+        if (hitTrailingStop) break;
+        continue;
+      }
+
+      if (expectingFlagValue) {
+        baseParts.push(rawToken);
+        expectingFlagValue = false;
+        if (hitTrailingStop) break;
+        continue;
+      }
+
+      if (rawToken.startsWith("-")) {
+        baseParts.push(rawToken);
+        expectingFlagValue = !BOOLEAN_FLAGS.has(rawToken);
+        if (hitTrailingStop) break;
+        continue;
+      }
+
+      const lower = rawToken.toLowerCase();
+      if (PROSE_STOP_WORDS.has(lower)) {
+        break;
+      }
+
+      const looksLikePositional =
+        (rawToken.startsWith("<") && rawToken.endsWith(">")) ||
+        rawToken.includes("/") ||
+        rawToken.includes("#") ||
+        (baseParts[2] === "watch-pr" && rawToken === "stop");
+      if (!looksLikePositional) {
+        break;
+      }
+
+      baseParts.push(rawToken);
+      if (hitTrailingStop) break;
+    }
+
+    if (isPipeInventory || !subcommandRead) continue;
+
+    const baseCmd = baseParts.join(" ");
+    commands.push(baseCmd);
+    if (optionalGroups.length > 0) {
+      commands.push(`${baseCmd} ${optionalGroups.join(" ")}`);
+    }
+  }
+
+  return { commands, skippedBareDomains, skippedInventories };
+}
 
 /**
  * Splits a shell command line into argv tokens (supporting single and double
- * quotes) and replaces documentation placeholders like `<name>` or `owner/repo#n`
- * with realistic values without adding any missing required flags or arguments.
+ * quotes) and performs simple `<placeholder>` substitution only — never adding
+ * missing flags or required arguments.
  */
 function tokenizePromptCommand(commandLine: string): string[] {
   const tokens: string[] = [];
@@ -54,100 +273,200 @@ function tokenizePromptCommand(commandLine: string): string[] {
   return tokens.map(materialize);
 }
 
-async function assertValidTeamHubCommand(commandLine: string): Promise<void> {
+async function assertValidTeamHubCommand(
+  commandLine: string,
+  sourceLabel: string,
+): Promise<void> {
   const tokens = tokenizePromptCommand(commandLine);
-  expect(tokens[0], commandLine).toBe("teamhub");
+  expect(tokens[0], `${sourceLabel}: ${commandLine}`).toBe("teamhub");
   const parsed = await parseDomainCommand(tokens.slice(1), {
     cwd: "/work",
     localPath: (source) => source,
     readInput: async () => "{}",
   });
-  expect(parsed.descriptor.command.length, commandLine).toBeGreaterThan(0);
+  expect(
+    parsed.descriptor.command.length,
+    `${sourceLabel}: ${commandLine}`,
+  ).toBeGreaterThan(0);
 }
 
 describe("agent prompt CLI command examples", () => {
-  it("keeps automation create and capabilities search examples directly parseable by real teamhub-cli across tiers and shell dialects", async () => {
-    const posix = renderStaticPrefixBundle({
-      connectedApps: true,
-      permissionReview: true,
-      shellDialect: "posix",
-    });
-    const windows = renderStaticPrefixBundle({
-      connectedApps: true,
-      permissionReview: true,
-      shellDialect: "windows",
-    });
+  it("dynamically extracts and validates every automation/routine/webhook/capabilities command from all rendered meta prompts across tiers, roles, rooms, and POSIX/Windows dialects", async () => {
+    const dialects: readonly ShellDialect[] = [
+      "posix",
+      "windows",
+      "windows-pi",
+    ];
+    const renderers = [
+      { name: "meta-instructions", render: renderMetaInstructions },
+      {
+        name: "compact-meta-instructions",
+        render: renderCompactMetaInstructions,
+      },
+      {
+        name: "minimal-meta-instructions",
+        render: renderMinimalMetaInstructions,
+      },
+    ] as const;
 
-    // No tier may advertise internal-only quota_reset.
-    for (const bundle of [posix, windows]) {
+    const validatedByTier = new Map<string, Set<string>>();
+
+    for (const shellDialect of dialects) {
+      // 1. Validate static prefix bundle across all 3 tiers.
+      const bundle = renderStaticPrefixBundle({
+        connectedApps: true,
+        permissionReview: true,
+        shellDialect,
+      });
       for (const tier of ["full", "compact", "minimal"] as const) {
-        expect(bundle.prefixes.meta[tier], tier).not.toContain("quota_reset");
+        const prefix = bundle.prefixes.meta[tier];
+        expect(prefix, `bundle:${shellDialect}:${tier}`).not.toContain(
+          "quota_reset",
+        );
+
+        const extracted = extractPromptTeamHubCommands(prefix);
+        expect(
+          extracted.commands.length,
+          `bundle:${shellDialect}:${tier} must contain at least one extracted command`,
+        ).toBeGreaterThan(0);
+
+        // Only expected bare domain mentions or pipe inventories may be skipped.
+        for (const bare of extracted.skippedBareDomains) {
+          expect(bare, `bundle:${shellDialect}:${tier}`).toBe(
+            "teamhub automation",
+          );
+        }
+        for (const inv of extracted.skippedInventories) {
+          expect(inv, `bundle:${shellDialect}:${tier}`).toBe(
+            "teamhub webhook create|list|deliveries|check",
+          );
+        }
+
+        for (const cmd of extracted.commands) {
+          await assertValidTeamHubCommand(
+            cmd,
+            `bundle:${shellDialect}:${tier}`,
+          );
+        }
+      }
+
+      // 2. Validate full rendered prompts (static + dynamic) across every renderer,
+      // agentType, roomKind, and shellDialect combination.
+      for (const { name, render } of renderers) {
+        const seen = validatedByTier.get(name) ?? new Set<string>();
+        validatedByTier.set(name, seen);
+
+        for (const agentType of ["anotherme", "general"] as const) {
+          for (const roomKind of ["direct", "collaboration"] as const) {
+            const input: MetaInstructionsInput = {
+              agentName: agentType === "anotherme" ? "AnotherMe" : "Reviewer",
+              agentActorId: "actor_agent_1",
+              agentType,
+              representedHuman: {
+                actorId: "actor_human_1",
+                displayName: "Alex",
+              },
+              roomId: "room_1",
+              roomKind,
+              connectedApps: true,
+              connectedAppKeys: ["gmail", "github"],
+              connectableAppKeys: ["gmail", "github", "linear"],
+              shellDialect,
+            };
+            const split = render(input);
+            const fullPrompt = `${split.static}\n\n${split.dynamic}`;
+            const label = `${name}:${shellDialect}:${agentType}:${roomKind}`;
+
+            expect(fullPrompt, label).not.toContain("quota_reset");
+
+            const extracted = extractPromptTeamHubCommands(fullPrompt);
+            expect(
+              extracted.commands.length,
+              `${label} must extract real CLI examples`,
+            ).toBeGreaterThan(0);
+
+            for (const bare of extracted.skippedBareDomains) {
+              expect(bare, label).toBe("teamhub automation");
+            }
+            for (const inv of extracted.skippedInventories) {
+              expect(inv, label).toBe(
+                "teamhub webhook create|list|deliveries|check",
+              );
+            }
+
+            for (const cmd of extracted.commands) {
+              await assertValidTeamHubCommand(cmd, label);
+              seen.add(cmd);
+            }
+          }
+        }
       }
     }
 
-    // Extract the exact one-off automation create command from full meta prompt
-    // and prove it parses directly via real teamhub-cli without injecting flags.
-    const fullCreateMatch = posix.prefixes.meta.full.match(
-      /teamhub automation create --name "[^"]+" --content "[^"]+" --in \S+/u,
-    );
-    expect(fullCreateMatch).not.toBeNull();
-    await assertValidTeamHubCommand(fullCreateMatch![0]!);
+    // Confirm every renderer actually exercised the expected real examples (no silent empty match).
+    const fullCommands = [...(validatedByTier.get("meta-instructions") ?? [])];
+    expect(
+      fullCommands.some((c) => c.startsWith("teamhub automation update <id>")),
+    ).toBe(true);
+    expect(
+      fullCommands.some((c) =>
+        c.startsWith("teamhub automation create --target-agent-id <actor-id>"),
+      ),
+    ).toBe(true);
+    expect(
+      fullCommands.some((c) => c === "teamhub automation trigger-options"),
+    ).toBe(true);
+    expect(
+      fullCommands.some(
+        (c) => c === "teamhub automation watch-pr owner/repo#n --for 2h",
+      ),
+    ).toBe(true);
 
-    // Extract exact capabilities search examples from minimal prompt (POSIX & Windows)
-    // and prove both parse directly without injecting a missing query argument.
-    const posixSearchMatch = posix.prefixes.meta.minimal.match(
-      /teamhub capabilities search "[^"]+"/u,
-    );
-    expect(posixSearchMatch).not.toBeNull();
-    await assertValidTeamHubCommand(posixSearchMatch![0]!);
-
-    const winSearchMatch = windows.prefixes.meta.minimal.match(
-      /teamhub capabilities search '[^']+'/u,
-    );
-    expect(winSearchMatch).not.toBeNull();
-    await assertValidTeamHubCommand(winSearchMatch![0]!);
-
-    // Extract watch-pr and trigger-options examples directly from full and compact prompts.
-    for (const tier of ["full", "compact"] as const) {
-      const prefix = posix.prefixes.meta[tier];
-      expect(prefix).toContain("teamhub automation trigger-options");
-      await assertValidTeamHubCommand("teamhub automation trigger-options");
-
-      const watchPrMatch = prefix.match(
-        /teamhub automation watch-pr owner\/repo#n/u,
-      );
-      expect(watchPrMatch, tier).not.toBeNull();
-      await assertValidTeamHubCommand(`${watchPrMatch![0]} --for 2h`);
-    }
-
-    // Verify every advertised automation/webhook/look-around invocation parses cleanly.
-    const advertisedCommands = [
-      'teamhub automation create --name "<name>" --content "<text>" --at <RFC3339>',
-      'teamhub automation create --name "<name>" --content "<text>" --cron "<5-field>"',
-      'teamhub automation create --name "<name>" --content "<text>" --wait-source github --wait-key <key> --for 7d',
-      'teamhub automation create --name "<name>" --content "<text>" --wait-source linear --wait-key eng-123',
-      'teamhub automation create --name "<name>" --content "<text>" --wait-source webhook --wait-key hook:subj',
-      "teamhub automation watch-pr stop owner/repo#n",
-      "teamhub automation list",
-      "teamhub automation show <id>",
-      'teamhub automation update <id> --name "<name>"',
-      "teamhub webhook list",
-      "teamhub webhook deliveries <hook-id>",
-      "teamhub webhook check <hook-id>",
-      "teamhub agent look-around get",
-      "teamhub agent look-around set --interval-hours 4",
-      "teamhub agent look-around run",
+    const compactCommands = [
+      ...(validatedByTier.get("compact-meta-instructions") ?? []),
     ];
-    for (const cmd of advertisedCommands) {
-      await assertValidTeamHubCommand(cmd);
-    }
+    expect(
+      compactCommands.some((c) =>
+        c.startsWith("teamhub automation create --target-agent-id <actor-id>"),
+      ),
+    ).toBe(true);
+    expect(
+      compactCommands.some((c) => c === "teamhub automation trigger-options"),
+    ).toBe(true);
 
-    // Negative proof: incomplete commands missing required flags/positionals MUST fail real CLI parsing.
-    await expect(
-      assertValidTeamHubCommand("teamhub automation create --in 30m"),
-    ).rejects.toThrow();
-    await expect(
-      assertValidTeamHubCommand("teamhub capabilities search"),
-    ).rejects.toThrow();
+    const minimalCommands = [
+      ...(validatedByTier.get("minimal-meta-instructions") ?? []),
+    ];
+    expect(
+      minimalCommands.some(
+        (c) => c === 'teamhub capabilities search "<query>"',
+      ),
+    ).toBe(true);
+    expect(
+      minimalCommands.some(
+        (c) => c === "teamhub capabilities search '<query>'",
+      ),
+    ).toBe(true);
+    expect(
+      minimalCommands.some((c) =>
+        c.startsWith("teamhub automation create --target-agent-id "),
+      ),
+    ).toBe(true);
+
+    // Negative proofs: the exact incomplete forms previously caught in review MUST be
+    // extracted by the dynamic extractor AND rejected by real teamhub-cli parsing.
+    const brokenPromptSnippets = [
+      "(use teamhub automation update <id> to reschedule or edit).",
+      "Mobilize via teamhub automation create --target-agent-id <actor-id>, or teamhub room create.",
+      "One-off: teamhub automation create --in 30m.",
+      "Use teamhub capabilities search and teamhub --help.",
+    ];
+    for (const snippet of brokenPromptSnippets) {
+      const { commands } = extractPromptTeamHubCommands(snippet);
+      expect(commands.length, snippet).toBe(1);
+      await expect(
+        assertValidTeamHubCommand(commands[0]!, `negative:${snippet}`),
+      ).rejects.toThrow();
+    }
   });
 });

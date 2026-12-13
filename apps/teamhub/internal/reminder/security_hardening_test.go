@@ -1,6 +1,7 @@
 package reminder
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -382,5 +384,89 @@ func TestAuthorizeProtectedRoutineFieldsPreventsSponsorForging(t *testing.T) {
 				t.Fatalf("authorizeProtectedRoutineFields() err=%v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestAgentCannotMutateSystemManagedQuotaResetRoutine(t *testing.T) {
+	t.Parallel()
+
+	svc := New(nil)
+	deadline := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	quotaRecord := store.RoomReminder{
+		ID:               "routine_quota_internal",
+		TenantID:         "tenant_1",
+		RoomID:           "room_1",
+		CreatedByActorID: "actor_agent_1",
+		Name:             "Resume after quota reset: Deploy",
+		Instruction:      "Resume Task task_123 automatically once subscription quota resets.",
+		CadenceKind:      pgtype.Text{String: "once_wait", Valid: true},
+		Timezone:         "UTC",
+		RunAt:            pgtype.Timestamptz{Time: deadline, Valid: true},
+		WaitEventSource:  pgtype.Text{String: QuotaWaitEventSource, Valid: true},
+		WaitEventKey:     pgtype.Text{String: "task_123", Valid: true},
+		Enabled:          true,
+		Revision:         1,
+	}
+	agentAuth := Authority{
+		TenantID: "tenant_1",
+		RoomID:   "room_1",
+		ActorID:  "actor_agent_1",
+		Principal: &agentcredential.Principal{
+			TenantID:     "tenant_1",
+			AgentActorID: "actor_agent_1",
+		},
+	}
+
+	// Read-only projection remains visible for list/show.
+	projected := reminderFromRecord(quotaRecord)
+	if projected.Cadence.WaitEventSource != QuotaWaitEventSource || projected.Cadence.WaitEventKey != "task_123" {
+		t.Fatalf("read projection altered quota_reset routine: %+v", projected.Cadence)
+	}
+
+	// Update (name/instruction/schedule) rejected.
+	newName := "Hijacked"
+	if _, err := svc.applyUpdateTx(context.Background(), nil, nil, agentAuth, quotaRecord, UpdateInput{
+		ExpectedRevision: 1,
+		Name:             &newName,
+	}, normalizedUpdateInput{name: newName}); !errors.Is(err, ErrSystemManaged) || !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent update quota_reset err=%v want ErrSystemManaged/ErrForbidden", err)
+	}
+
+	// Pause (enabled=false) rejected.
+	disable := false
+	if _, err := svc.applyUpdateTx(context.Background(), nil, nil, agentAuth, quotaRecord, UpdateInput{
+		Enabled: &disable,
+	}, normalizedUpdateInput{}); !errors.Is(err, ErrSystemManaged) || !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent pause quota_reset err=%v want ErrSystemManaged/ErrForbidden", err)
+	}
+
+	// Enable (enabled=true) rejected.
+	enable := true
+	disabledQuota := quotaRecord
+	disabledQuota.Enabled = false
+	if _, err := svc.applyUpdateTx(context.Background(), nil, nil, agentAuth, disabledQuota, UpdateInput{
+		Enabled: &enable,
+	}, normalizedUpdateInput{}); !errors.Is(err, ErrSystemManaged) || !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent enable quota_reset err=%v want ErrSystemManaged/ErrForbidden", err)
+	}
+
+	// Delete rejected.
+	if _, err := svc.applyDeleteTx(context.Background(), nil, agentAuth, quotaRecord, 0); !errors.Is(err, ErrSystemManaged) || !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent delete quota_reset err=%v want ErrSystemManaged/ErrForbidden", err)
+	}
+
+	// Manual run rejected.
+	if _, err := svc.applyRunNowTx(context.Background(), nil, nil, agentAuth, quotaRecord); !errors.Is(err, ErrSystemManaged) || !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent run quota_reset err=%v want ErrSystemManaged/ErrForbidden", err)
+	}
+
+	// Human caller and non-quota_reset once_wait routines are unaffected by the Agent quota_reset guard.
+	if err := authorizeInternalQuotaResetMutation(quotaRecord, false); err != nil {
+		t.Fatalf("human mutation guard unexpectedly returned %v", err)
+	}
+	githubRecord := quotaRecord
+	githubRecord.WaitEventSource = pgtype.Text{String: "github", Valid: true}
+	if err := authorizeInternalQuotaResetMutation(githubRecord, true); err != nil {
+		t.Fatalf("agent github once_wait guard unexpectedly returned %v", err)
 	}
 }

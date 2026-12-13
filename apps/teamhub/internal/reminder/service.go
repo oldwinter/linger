@@ -438,6 +438,9 @@ func (s *Service) applyUpdateTx(
 	if authority.Archived {
 		return Result{}, ErrRoomArchived
 	}
+	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
+		return Result{}, err
+	}
 	if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -550,6 +553,9 @@ func (s *Service) applyDeleteTx(
 	current store.RoomReminder,
 	expectedRevision int64,
 ) (Result, error) {
+	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
+		return Result{}, err
+	}
 	if expectedRevision != 0 && current.Revision != expectedRevision {
 		return Result{}, ErrConflict
 	}
@@ -571,11 +577,14 @@ func (s *Service) RunNow(ctx context.Context, caller Caller, routineID, key stri
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
-		return s.applyRunNowTx(ctx, tx, queries, record)
+		return s.applyRunNowTx(ctx, tx, queries, authority, record)
 	})
 }
 
-func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder) (Result, error) {
+func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, record store.RoomReminder) (Result, error) {
+	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, record); err != nil {
+		return Result{}, err
+	}
 	if len(record.Trigger) > 0 {
 		return Result{}, ErrAppListener
 	}
@@ -715,6 +724,48 @@ func scheduleTx(ctx context.Context, tx pgx.Tx, routineID string, next *time.Tim
 		return nil
 	}
 	return enqueueFireTx(ctx, tx, routineID, *next)
+}
+
+func isInternalQuotaResetRoutine(current store.RoomReminder) bool {
+	return current.WaitEventSource.Valid &&
+		strings.EqualFold(strings.TrimSpace(current.WaitEventSource.String), QuotaWaitEventSource)
+}
+
+func authorizeInternalQuotaResetMutation(current store.RoomReminder, callerIsAgent bool) error {
+	if !isInternalQuotaResetRoutine(current) {
+		return nil
+	}
+	if callerIsAgent {
+		return ErrSystemManaged
+	}
+	return nil
+}
+
+// guardInternalQuotaResetMutationTx rejects Agent mutations (update, pause,
+// enable, delete, run) against system-managed quota_reset once_wait Routines
+// while keeping them readable in list/show responses.
+func guardInternalQuotaResetMutationTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+) error {
+	if !isInternalQuotaResetRoutine(current) {
+		return nil
+	}
+	callerIsAgent := authority.Principal != nil
+	if !callerIsAgent && queries != nil {
+		if caller, err := queries.GetActor(ctx, store.GetActorParams{
+			ID: authority.ActorID, TenantID: authority.TenantID,
+		}); err == nil {
+			if caller.Kind == "agent" {
+				callerIsAgent = true
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return authorizeInternalQuotaResetMutation(current, callerIsAgent)
 }
 
 func touchesProtectedRoutineFields(input UpdateInput) bool {
