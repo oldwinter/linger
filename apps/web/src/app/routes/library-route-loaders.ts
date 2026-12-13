@@ -1,5 +1,6 @@
 import type { ComponentType } from "react";
 
+import { createCoreModuleRouteComponent } from "@/features/core-modules/route";
 import { createExperimentalRouteComponent } from "@/features/labs/route";
 
 export type LibraryRouteKey =
@@ -53,13 +54,23 @@ export async function loadLibraryRoute(
     }
     case "wiki-preview":
       return {
-        Component: (await import("@/features/wiki/wiki-preview-page"))
-          .WikiPreviewPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-knowledge",
+          async () => ({
+            Component: (await import("@/features/wiki/wiki-preview-page"))
+              .WikiPreviewPage,
+          }),
+        ),
       };
     case "wiki-collection":
       return {
-        Component: (await import("@/features/wiki/wiki-collection-page"))
-          .WikiCollectionPage,
+        Component: createCoreModuleRouteComponent(
+          "personal-knowledge",
+          async () => ({
+            Component: (await import("@/features/wiki/wiki-collection-page"))
+              .WikiCollectionPage,
+          }),
+        ),
       };
     case "day":
       return {

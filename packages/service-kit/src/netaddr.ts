@@ -323,6 +323,27 @@ export function isPublicIpAddress(address: string): boolean {
   return (v6[0]! & 0xe000) === 0x2000;
 }
 
+/**
+ * Reports whether `address` is a strict loopback IP (127.0.0.0/8, ::1, or an
+ * unmapped ::ffff:127.0.0.0/104 socket peer address), excluding zoned,
+ * unspecified, link-local, metadata, and special-use addresses.
+ */
+export function isLoopbackIpAddress(address: string): boolean {
+  if (isDisallowedMetadataOrSpecialIp(address)) return false;
+  const normalized = normalizeHost(address);
+  const v4 = parseCanonicalIpv4Octets(normalized);
+  if (v4) {
+    return v4[0] === 127;
+  }
+  const v6 = parseIpv6Groups(normalized);
+  if (!v6) return false;
+  const mapped = unmapIpv4FromIpv6(v6);
+  if (mapped) {
+    return mapped[0] === 127;
+  }
+  return isIpv6Loopback(v6);
+}
+
 export function isCanonicalIpLiteral(host: string): boolean {
   const normalized = normalizeHost(host);
   if (normalized === "" || normalized.includes("%")) return false;
@@ -375,4 +396,90 @@ export function validatePublicHostSyntax(host: string): string | undefined {
     return "target is not publicly routable";
   }
   return undefined;
+}
+
+/**
+ * Enforces strict loopback-only host syntax matching Go's
+ * `secguard-go/netaddr.ValidateLoopbackHostSyntax`: only exact `"localhost"`
+ * (at most one trailing dot), canonical IPv4 `127.0.0.0/8`, or canonical IPv6
+ * `::1` (optionally bracketed) are permitted. Rejects subdomains like
+ * `api.localhost` or `127.0.0.1.evil.com`, IPv4-mapped IPv6 literals,
+ * non-canonical numeric IPs, zoned IPs, and all non-loopback hosts.
+ */
+export function validateLoopbackHostSyntax(host: string): string | undefined {
+  const trimmed = host.trim();
+  const syntaxError = validateHostSyntax(trimmed);
+  if (syntaxError !== undefined) return syntaxError;
+  let unbracketed = trimmed;
+  if (
+    unbracketed.length >= 2 &&
+    unbracketed.startsWith("[") &&
+    unbracketed.endsWith("]")
+  ) {
+    unbracketed = unbracketed.slice(1, -1);
+  }
+  if (unbracketed.endsWith("..")) {
+    return "target is not a loopback endpoint";
+  }
+  const normalized = normalizeHost(trimmed);
+  if (normalized === "localhost") {
+    if (trimmed.startsWith("[")) {
+      return "target is not a loopback endpoint";
+    }
+    return undefined;
+  }
+  if (unbracketed.endsWith(".")) {
+    return "target is not a loopback endpoint";
+  }
+  const v4 = parseCanonicalIpv4Octets(unbracketed);
+  if (v4) {
+    return v4[0] === 127 ? undefined : "target is not a loopback endpoint";
+  }
+  const v6 = parseIpv6Groups(unbracketed);
+  if (v6) {
+    if (unmapIpv4FromIpv6(v6)) {
+      return "target is not a loopback endpoint";
+    }
+    return isIpv6Loopback(v6) ? undefined : "target is not a loopback endpoint";
+  }
+  return "target is not a loopback endpoint";
+}
+
+export function isStrictLoopbackHost(host: string): boolean {
+  return validateLoopbackHostSyntax(host) === undefined;
+}
+
+/**
+ * Reports whether `rawUrl` uses http/https/ws/wss with a strictly loopback
+ * authority (`localhost`, `127.0.0.0/8`, or `[::1]`) and no non-canonical host.
+ */
+export function isStrictLoopbackUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (
+    protocol !== "http:" &&
+    protocol !== "https:" &&
+    protocol !== "ws:" &&
+    protocol !== "wss:"
+  ) {
+    return false;
+  }
+  // Also verify the raw authority hostname before WHATWG URL canonicalizes
+  // non-canonical numeric hosts (such as 0177.0.0.1, 0x7f000001, 2130706433, 127.1).
+  const authorityMatch =
+    /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]+\]|[^/?#:]+)/iu.exec(
+      trimmed,
+    );
+  const rawHost = authorityMatch?.[1];
+  if (!rawHost || !isStrictLoopbackHost(rawHost)) {
+    return false;
+  }
+  return isStrictLoopbackHost(parsed.hostname);
 }

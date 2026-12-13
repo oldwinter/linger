@@ -16,6 +16,7 @@ export const settingsMessages = defineMessages("settings", {
   skills: "Skills",
   shortcuts: "Shortcuts",
   recovery: "Local Mirror & Recovery",
+  modules: "Core Modules",
   computers: "Computers",
   channels: "Channels",
   models: "Models",

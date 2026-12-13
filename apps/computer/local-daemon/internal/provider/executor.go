@@ -463,6 +463,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return nil, err
 		}
 	}
+	if execution := airgapBlockedExecution(spec); execution != nil {
+		return execution, nil
+	}
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
 		scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint())
 		if cooling {

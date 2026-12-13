@@ -37,6 +37,8 @@ import { headlessDisplay } from "./headless.js";
 import type { HudIslandModule } from "./hud-island.js";
 import type { LanguageModule } from "./language.js";
 import { probeLinuxStatusNotifierHost } from "./linux-tray-probe.js";
+import type { AirgapController } from "./airgap-controller.js";
+import type { CoreModulesController } from "./core-modules-controller.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { PinnedCardsModule } from "./pinned-cards.js";
@@ -126,6 +128,7 @@ const SF_SYMBOL_BY_ICON: Readonly<
   "quick-dispatch": "paperplane",
   privacy: "lock.shield",
   "privacy-alert": "exclamationmark.shield",
+  airgap: "airplane",
   terminal: "terminal",
   devices: "macbook.and.iphone",
   "pinned-cards": "rectangle.on.rectangle",
@@ -263,6 +266,8 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("bundle.update_changed", onUpdateChanged),
       ctx.bus.on("deferred-upgrade.changed", () => this.#refresh()),
       ctx.bus.on("hud-island.changed", () => this.#refresh()),
+      ctx.bus.on("airgap.changed", () => this.#refresh()),
+      ctx.bus.on("core-modules.changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("pocket-handoff.updated", () => this.#refresh()),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
@@ -531,6 +536,11 @@ export class TrayModule implements Module, DesktopTrayHost {
     const shortcuts =
       this.#optional<GlobalShortcutModule>("GlobalShortcut")?.state();
     const pinnedCards = this.#optional<PinnedCardsModule>("PinnedCards");
+    const airgap = this.#optional<AirgapController>("AirgapController");
+    const coreModules = this.#optional<CoreModulesController>(
+      "CoreModulesController",
+    );
+    const airgapState = airgap?.getState();
     const config = this.#ctx!.config.get();
     const status = this.#status();
     const update = precomputedUpdate ?? this.#mergedUpdateState();
@@ -568,6 +578,9 @@ export class TrayModule implements Module, DesktopTrayHost {
           : DEFAULT_QUICK_NOTE_ACCELERATOR,
         pinnedCardCount: pinnedCards?.list?.()?.items?.length ?? 0,
         interfaceMode: this.#interfaceMode,
+        airgapEnabled: airgapState?.enabled ?? false,
+        airgapBlockedCount: airgapState?.blockedCount ?? 0,
+        disabledCoreModules: coreModules?.getDisabledIds() ?? [],
       },
       this.#t,
     );
@@ -793,6 +806,13 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "open-network-activity":
         this.#navigateMain(NETWORK_ACTIVITY_NAVIGATE_PATH);
         break;
+      case "toggle-airgap": {
+        const airgap = this.#optional<AirgapController>("AirgapController");
+        if (airgap) {
+          void airgap.setEnabled(!airgap.isEnabled(), "tray");
+        }
+        break;
+      }
       case "open-pinned-cards":
         this.#navigateMain(PINNED_CARDS_NAVIGATE_PATH);
         break;

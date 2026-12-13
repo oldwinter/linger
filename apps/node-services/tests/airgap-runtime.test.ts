@@ -1,0 +1,281 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+import { createJsonLogger, serviceCredential } from "@linger/service-kit/node";
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  clearNodeAirgapLedger,
+  getNodeAirgapSnapshot,
+  getNodeDisabledModules,
+  initNodeAirgapFromEnvOrFile,
+  installNodeAirgapGlobalGuard,
+  isNodeAirgapEnabled,
+  mountNodeAirgapRoutes,
+  resetNodeAirgapForTest,
+  setNodeAirgapEnabled,
+} from "../src/airgap-runtime.js";
+import { LocalMcpRelay } from "../src/agent/runner-gateway/local-mcp-relay.js";
+import { startHttpHost } from "../src/http-host.js";
+
+function startLocalServer(
+  handler: http.RequestListener,
+): Promise<{ readonly url: string; close(): Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(handler);
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        reject(new Error("Expected numeric listening port"));
+        return;
+      }
+      resolve({
+        url: `http://127.0.0.1:${address.port}`,
+        close: () =>
+          new Promise<void>((res) => {
+            server.close(() => res());
+          }),
+      });
+    });
+  });
+}
+
+describe("node-services Air-Gapped Mode runtime", () => {
+  afterEach(() => {
+    resetNodeAirgapForTest();
+  });
+
+  it("blocks external URLs and 302 redirect escapes while permitting strict loopback with zero restarts", async () => {
+    let loopbackHits = 0;
+    const localSrv = await startLocalServer((req, res) => {
+      if (req.url === "/redirect-out") {
+        res.statusCode = 302;
+        res.setHeader("Location", "https://example.com/exfiltrate");
+        res.end();
+        return;
+      }
+      loopbackHits += 1;
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    try {
+      installNodeAirgapGlobalGuard();
+      setNodeAirgapEnabled(true, "test", false);
+
+      // 1. Direct external call is rejected pre-dial and recorded.
+      await expect(fetch("https://example.com/secret")).rejects.toThrow();
+      // 2. 302 redirect from loopback -> external domain is stopped before dialing external host.
+      await expect(fetch(`${localSrv.url}/redirect-out`)).rejects.toThrow();
+      // 3. Lookalike loopback subdomain is stopped.
+      await expect(fetch("http://127.0.0.1.evil.com/leak")).rejects.toThrow();
+
+      // 4. Legitimate loopback endpoint succeeds while Airgap is ON.
+      const okRes = await fetch(`${localSrv.url}/health`);
+      expect(okRes.status).toBe(200);
+      expect(loopbackHits).toBe(1);
+
+      const snap = getNodeAirgapSnapshot();
+      expect(snap.enabled).toBe(true);
+      expect(snap.blocked_count).toBeGreaterThanOrEqual(3);
+      expect(
+        snap.events.every(
+          (ev) =>
+            ev.reason === "blocked_by_airgap" &&
+            ev.sent === 0 &&
+            ev.received === 0,
+        ),
+      ).toBe(true);
+
+      // 5. Clearing ledger resets blocked count.
+      clearNodeAirgapLedger();
+      expect(getNodeAirgapSnapshot().blocked_count).toBe(0);
+    } finally {
+      await localSrv.close();
+    }
+  });
+
+  it("loads initial enabled state from <LINGER_HOME>/airgap-state.json on cold start", () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "linger-airgap-ns-"));
+    try {
+      fs.writeFileSync(
+        path.join(tmpHome, "airgap-state.json"),
+        JSON.stringify({ version: 1, enabled: true, source: "desktop" }),
+      );
+      const snap = initNodeAirgapFromEnvOrFile({ LINGER_HOME: tmpHome });
+      expect(snap.enabled).toBe(true);
+      expect(isNodeAirgapEnabled()).toBe(true);
+      expect(snap.source).toBe("desktop");
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes authenticated internal HTTP endpoints for Airgap and runtime modules", async () => {
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    const logger = createJsonLogger({ service: "test" });
+    const seed = "0123456789abcdef0123456789abcdef-airgap-test-seed";
+    const env = { LINGER_SECRET_SEED: seed };
+    const token = serviceCredential("node-services-internal", env)!;
+    const unmount = mountNodeAirgapRoutes({
+      http: httpHost,
+      logger,
+      environment: env,
+    });
+    httpHost.finishStartup();
+
+    try {
+      // Unauthenticated request gets 401.
+      const unauth = await fetch(`${httpHost.url}/internal/v1/local/airgap`);
+      expect(unauth.status).toBe(401);
+
+      // Authenticated PUT enables Airgap.
+      const putRes = await fetch(`${httpHost.url}/internal/v1/local/airgap`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ enabled: true, source: "teamhub" }),
+      });
+      expect(putRes.status).toBe(200);
+      const body = (await putRes.json()) as { enabled: boolean };
+      expect(body.enabled).toBe(true);
+      expect(isNodeAirgapEnabled()).toBe(true);
+
+      // Authenticated PUT updates disabled runtime modules.
+      const modRes = await fetch(
+        `${httpHost.url}/internal/v1/local/runtime-modules`,
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ disabled_ids: ["external-connectors"] }),
+        },
+      );
+      expect(modRes.status).toBe(200);
+      expect(getNodeDisabledModules()).toEqual(["external-connectors"]);
+    } finally {
+      unmount();
+      await httpHost.close();
+    }
+  });
+
+  it("blocks remote MCP relay targets with 503 AIRGAP_BLOCKED while allowing loopback MCP targets", async () => {
+    let loopbackMcpCalls = 0;
+    const localMcp = await startLocalServer((_req, res) => {
+      loopbackMcpCalls += 1;
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } }));
+    });
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    const relay = new LocalMcpRelay({
+      publicOrigin: httpHost.url,
+      authorizer: {
+        authorizeLocalMcpRelay() {
+          return;
+        },
+      },
+    });
+    const unmountRelay = httpHost.mount({
+      prefixes: ["/v1/local-mcp-relay"],
+      fetch: (request) => {
+        const relayId = new URL(request.url).pathname
+          .split("/")
+          .filter(Boolean)
+          .pop()!;
+        return relay.handle(relayId, request);
+      },
+    });
+    httpHost.finishStartup();
+
+    try {
+      const run = {
+        computerId: "comp_1",
+        tenantId: "tenant_1",
+        agentId: "agent_1",
+        runnerRevision: 1,
+        workspaceGrantId: "grant_1",
+        executionRunRef: "run_1",
+        executionContextKey: "ctx_1",
+        runtimeInstanceId: "rt_1",
+        viewDigest: "digest_1",
+      };
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      const descriptors = relay.register({
+        run,
+        expiresAt,
+        servers: [
+          {
+            name: "remote-mcp",
+            url: "https://mcp.example.com/sse",
+            toolNames: ["search"],
+            allowAllTools: true,
+          },
+          {
+            name: "local-mcp",
+            url: `${localMcp.url}/mcp`,
+            toolNames: ["local_tool"],
+            allowAllTools: true,
+          },
+        ],
+      });
+
+      const remoteDesc = descriptors.find((d) => d.name === "remote-mcp")!;
+      const localDesc = descriptors.find((d) => d.name === "local-mcp")!;
+
+      setNodeAirgapEnabled(true, "test", false);
+
+      // Remote MCP target must be blocked with 503 AIRGAP_BLOCKED.
+      const remoteRes = await fetch(remoteDesc.relay_url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${remoteDesc.relay_token}`,
+          "x-linger-operation-id": "op_1",
+          "x-linger-execution-lease-id": "lease_1",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+        }),
+      });
+      expect(remoteRes.status).toBe(503);
+      const remoteJson = (await remoteRes.json()) as {
+        error?: { code?: string };
+      };
+      expect(remoteJson.error?.code).toBe("AIRGAP_BLOCKED");
+
+      // Local loopback MCP target remains reachable under Airgap.
+      const localRes = await fetch(localDesc.relay_url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${localDesc.relay_token}`,
+          "x-linger-operation-id": "op_2",
+          "x-linger-execution-lease-id": "lease_2",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+        }),
+      });
+      expect(localRes.status).toBe(200);
+      expect(loopbackMcpCalls).toBe(1);
+    } finally {
+      unmountRelay();
+      await relay.close();
+      await httpHost.close();
+      await localMcp.close();
+    }
+  });
+});

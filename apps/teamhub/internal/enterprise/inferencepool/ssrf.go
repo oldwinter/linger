@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // IPResolver resolves hostnames to IP addresses for IMDS SSRF validation.
@@ -244,7 +246,7 @@ func newSafeNodeHTTPClient(timeout time.Duration, resolver IPResolver, tlsCfg *t
 		dialer:   dialer,
 		resolver: resolver,
 	}
-	transport := &http.Transport{
+	transport := airgap.GuardTransportInPlace(&http.Transport{
 		Proxy:                 nil,
 		TLSClientConfig:       clonedTLS,
 		ForceAttemptHTTP2:     true,
@@ -254,7 +256,7 @@ func newSafeNodeHTTPClient(timeout time.Duration, resolver IPResolver, tlsCfg *t
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext:           nodeDial.dialPoolNode,
-	}
+	}, nil, "model", "prompt")
 
 	return &http.Client{
 		Timeout: timeout,

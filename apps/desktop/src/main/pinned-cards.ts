@@ -29,6 +29,7 @@ import { headlessDisplay } from "./headless.js";
 import type { LanguageModule } from "./language.js";
 import type { Module, ModuleContext } from "./modules.js";
 import { hasControlChars } from "./navigation.js";
+import { checkDesktopSessionUrl } from "./airgap-guard.js";
 import { pinnedCardMessages } from "./pinned-cards.messages.js";
 import { currentShellColors, onShellThemeChange } from "./shell-theme.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -393,6 +394,15 @@ export class PinnedCardWindowManager {
     });
     ses.setPermissionCheckHandler(() => false);
     ses.webRequest.onBeforeRequest((details, callback) => {
+      if (
+        !checkDesktopSessionUrl(details.url, {
+          source: "browser",
+          kind: "pinned_card",
+        })
+      ) {
+        callback({ cancel: true });
+        return;
+      }
       callback({ cancel: !isAllowedPinnedCardRequestUrl(details.url) });
     });
     ses.webRequest.onHeadersReceived((details, callback) => {

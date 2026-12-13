@@ -11,6 +11,7 @@ import path from "node:path";
 import { z } from "zod";
 
 import { LANGUAGES } from "../i18n/language.js";
+import { CORE_MODULE_IDS } from "../shared/airgap-core-modules.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 import {
@@ -282,6 +283,23 @@ const desktopConfig = z.object({
     })
     .optional()
     .catch(undefined),
+  // Pure Local Air-Gapped Mode state mirrored alongside <LINGER_HOME>/airgap-state.json.
+  airgap: z
+    .object({
+      enabled: z.boolean().default(false),
+      updatedAt: z.string().optional(),
+      source: z.string().optional(),
+    })
+    .default({ enabled: false })
+    .catch({ enabled: false }),
+  // Disabled built-in Core Modules (all enabled by default; disabling never deletes data).
+  coreModules: z
+    .object({
+      disabledIds: z.array(z.enum(CORE_MODULE_IDS)).default([]),
+      updatedAt: z.string().optional(),
+    })
+    .default({ disabledIds: [] })
+    .catch({ disabledIds: [] }),
   window: z
     .object({
       x: z.number().int(),

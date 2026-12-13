@@ -48,6 +48,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
   #ctx: ModuleContext | undefined;
   #bridge: HerdrCoreLocalBridge | undefined;
   #worktreeService: HerdrCoreWorktreeService | undefined;
+  #moduleSuspended = false;
 
   constructor(options: HerdrCoreBridgeModuleOptions = {}) {
     this.#options = options;
@@ -55,6 +56,9 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#moduleSuspended = Boolean(
+      ctx.config.get().coreModules?.disabledIds?.includes("terminal-workspace"),
+    );
     const worktreeService = new HerdrCoreWorktreeService({
       stateDir: this.#options.stateDir,
       openPath: this.#options.openPath,
@@ -74,15 +78,45 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       },
     });
     this.#worktreeService = worktreeService;
-    const bridge = new HerdrCoreLocalBridge({
-      port: this.#options.port,
-      detectorDeps: this.#options.detectorDeps,
-      worktreeService,
-      getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
-      log: ctx.log,
-    });
-    await bridge.start();
-    this.#bridge = bridge;
+    if (!this.#moduleSuspended) {
+      const bridge = new HerdrCoreLocalBridge({
+        port: this.#options.port,
+        detectorDeps: this.#options.detectorDeps,
+        worktreeService,
+        getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
+        log: ctx.log,
+      });
+      await bridge.start();
+      this.#bridge = bridge;
+    }
+  }
+
+  async setModuleSuspended(suspended: boolean): Promise<void> {
+    if (this.#moduleSuspended === suspended) return;
+    this.#moduleSuspended = suspended;
+    if (suspended) {
+      const bridge = this.#bridge;
+      this.#bridge = undefined;
+      if (bridge) {
+        await bridge.stop();
+      }
+      return;
+    }
+    if (!this.#bridge && this.#ctx && this.#worktreeService) {
+      const bridge = new HerdrCoreLocalBridge({
+        port: this.#options.port,
+        detectorDeps: this.#options.detectorDeps,
+        worktreeService: this.#worktreeService,
+        getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
+        log: this.#ctx.log,
+      });
+      await bridge.start();
+      this.#bridge = bridge;
+    }
+  }
+
+  isRunning(): boolean {
+    return this.#bridge !== undefined;
   }
 
   async stop(): Promise<void> {

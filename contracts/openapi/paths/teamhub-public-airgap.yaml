@@ -1,0 +1,78 @@
+airgap:
+  get:
+    tags: [System]
+    operationId: getLocalAirgapStatus
+    summary: Read local Air-Gapped Mode state, blocked count, and honest enforcement boundary from a loopback-only TeamHub.
+    responses:
+      "200":
+        description: Current local Air-Gapped Mode state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/airgap.yaml#/components/schemas/AirgapStatus"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+  put:
+    tags: [System]
+    operationId: setLocalAirgapStatus
+    summary: Atomically enable or disable local Air-Gapped Mode without restarting services.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/airgap.yaml#/components/schemas/AirgapToggleRequest"
+    responses:
+      "200":
+        description: Updated local Air-Gapped Mode state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/airgap.yaml#/components/schemas/AirgapStatus"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+runtimeModules:
+  get:
+    tags: [System]
+    operationId: getLocalRuntimeModules
+    summary: Read which Core Modules have paused local TeamHub background execution.
+    responses:
+      "200":
+        description: Current local runtime module pause state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/airgap.yaml#/components/schemas/LocalRuntimeModulesState"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+  put:
+    tags: [System]
+    operationId: setLocalRuntimeModules
+    summary: Update which Core Modules pause local TeamHub background scheduling without deleting user data.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/airgap.yaml#/components/schemas/LocalRuntimeModulesUpdateRequest"
+    responses:
+      "200":
+        description: Updated local runtime module pause state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/airgap.yaml#/components/schemas/LocalRuntimeModulesState"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"

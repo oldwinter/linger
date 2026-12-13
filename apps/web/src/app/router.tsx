@@ -1073,6 +1073,7 @@ function createSettingsRoute(): RouteObject {
       { loader: openGeneral, path: "ambient-recall" },
       // Legacy settings URL redirects to the top-level Briefing workspace.
       { loader: openBriefing, path: "voice-companion" },
+      { lazy: lazySettingsRoute("modules"), path: "modules" },
       { lazy: lazySettingsRoute("labs"), path: "labs" },
       { lazy: lazySettingsRoute("about"), path: "about" },
       { loader: openGeneral, path: "account" },

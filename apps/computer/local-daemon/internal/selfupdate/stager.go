@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -98,7 +100,8 @@ func (s ScriptStager) client() *http.Client {
 	if s.HTTPClient != nil {
 		return s.HTTPClient
 	}
-	return &http.Client{Transport: &http.Transport{Proxy: nil}}
+	tr := airgap.GuardTransportInPlace(&http.Transport{Proxy: nil}, &networkactivity.Device, "updater", "app_update")
+	return &http.Client{Transport: tr}
 }
 
 // Prepare downloads and verifies the app archive, then lets the installer

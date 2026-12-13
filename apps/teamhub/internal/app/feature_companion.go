@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -38,14 +39,16 @@ func (a *App) registerCompanion(cfg config.Config, deps Deps) error {
 	adapters = append(adapters, companionclient.NewWikiSyncAdapter(appCompanionWikiBridge{app: a}))
 
 	a.companion = companionclient.NewService(repo, box, companionclient.Options{
-		DefaultEndpoint:       cfg.Companion.Endpoint,
-		EnvAirGapped:          cfg.Companion.AirGapped,
-		EnvEntitlementPubKey:  cfg.Companion.EntitlementPublicKey,
-		DefaultDeviceName:     computerName(),
-		ActivityLedger:        &a.activity.ledger,
-		ExternalAirGapChecker: deps.CompanionAirGapChecker,
-		Logger:                a.logger,
-		Adapters:              adapters,
+		DefaultEndpoint:      cfg.Companion.Endpoint,
+		EnvAirGapped:         cfg.Companion.AirGapped,
+		EnvEntitlementPubKey: cfg.Companion.EntitlementPublicKey,
+		DefaultDeviceName:    computerName(),
+		ActivityLedger:       &a.activity.ledger,
+		ExternalAirGapChecker: func(ctx context.Context, tenantID, userID string) bool {
+			return airgap.Enabled() || (deps.CompanionAirGapChecker != nil && deps.CompanionAirGapChecker(ctx, tenantID, userID))
+		},
+		Logger:   a.logger,
+		Adapters: adapters,
 	})
 	return nil
 }
@@ -70,6 +73,9 @@ func companionSecretBox(cfg config.Config) (*secretbox.Box, error) {
 }
 
 func (a *App) isCompanionAirGapped(ctx context.Context) bool {
+	if airgap.Enabled() {
+		return true
+	}
 	if a.companion != nil {
 		return a.companion.IsAirGapped(ctx, "", "")
 	}

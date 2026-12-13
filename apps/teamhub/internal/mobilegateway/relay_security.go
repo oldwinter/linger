@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // relayChallengeSigLabel domain-separates the Relay's static Ed25519 challenge
@@ -107,7 +108,7 @@ func verifyRelaySPKIPins(parsedPins [][]byte) func(tls.ConnectionState) error {
 	}
 }
 
-func relayDialerForLink(publicOnly bool, spkiPins []string, endpoint string) (*websocket.Dialer, error) {
+func relayDialerForLink(publicOnly bool, spkiPins []string, endpoint string, ledger *networkactivity.Ledger) (*websocket.Dialer, error) {
 	parsedPins, err := parseRelaySPKIPins(spkiPins)
 	if err != nil {
 		return nil, err
@@ -115,7 +116,7 @@ func relayDialerForLink(publicOnly bool, spkiPins []string, endpoint string) (*w
 	if len(parsedPins) > 0 && !strings.HasPrefix(strings.ToLower(endpoint), "wss://") {
 		return nil, fmt.Errorf("%w: %q", ErrRelayPlaintextPinned, endpoint)
 	}
-	dialer := relayDialer(publicOnly)
+	dialer := relayDialer(publicOnly, ledger)
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 	}

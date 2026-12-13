@@ -159,6 +159,7 @@ import {
   NODE_RUNTIME_VERSION,
   nodeRuntimeDownloadUrls,
 } from "../../../../scripts/local-computer-node-distributions.mjs";
+import { applyAirgapChildEnv } from "./airgap-guard.js";
 import type { DesktopConfig } from "./config.js";
 import type { Logger } from "./log.js";
 import {
@@ -2447,7 +2448,7 @@ export class LocalServerModule implements Module {
     if (!env.LINGER_APP_VERSION && appVersion)
       env.LINGER_APP_VERSION = appVersion;
     Object.assign(env, this.#options.stagedRuntimeEnv?.());
-    return env;
+    return applyAirgapChildEnv(env);
   }
 
   async #inspectEnv(): Promise<NodeJS.ProcessEnv> {

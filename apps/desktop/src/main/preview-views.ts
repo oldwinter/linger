@@ -15,6 +15,7 @@ import {
   type PreviewViewState,
 } from "../shared/api.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
+import { checkDesktopSessionUrl } from "./airgap-guard.js";
 
 // Previews keep their sign-ins across restarts, apart from the app's own
 // session with the Linger server.
@@ -137,6 +138,18 @@ function ensurePreviewSession(): Session {
   target.setDevicePermissionHandler?.(() => false);
   target.setUSBProtectedClassesHandler?.(() => []);
   target.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
+  target.webRequest?.onBeforeRequest?.((details, callback) => {
+    if (
+      !checkDesktopSessionUrl(details.url, {
+        source: "browser",
+        kind: "preview",
+      })
+    ) {
+      callback({ cancel: true });
+      return;
+    }
+    callback({});
+  });
   previewSession = target;
   return target;
 }
@@ -167,7 +180,12 @@ function isAllowedPreviewSubframeUrl(value: unknown): boolean {
 /** A page, view or popup may load only http and https and cannot block unload. */
 function keepToWeb(contents: WebContents): () => void {
   const allowWeb = (event: { preventDefault(): void }, url: string) => {
-    if (!previewUrl(url)) event.preventDefault();
+    if (
+      !previewUrl(url) ||
+      !checkDesktopSessionUrl(url, { source: "browser", kind: "preview" })
+    ) {
+      event.preventDefault();
+    }
   };
   const onWillNavigate = (
     event: Electron.Event & { url?: string },

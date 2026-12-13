@@ -17,6 +17,16 @@
       "linger-production": "./dist/agent-defaults.js",
       "default": "./src/agent-defaults.ts"
     },
+    "./airgap": {
+      "types": "./src/airgap.ts",
+      "linger-production": "./dist/airgap.js",
+      "default": "./src/airgap.ts"
+    },
+    "./airgap-state": {
+      "types": "./src/node/airgap-state.ts",
+      "linger-production": "./dist/node/airgap-state.js",
+      "default": "./src/node/airgap-state.ts"
+    },
     "./byok-endpoint": {
       "types": "./src/byok-endpoint.ts",
       "linger-production": "./dist/byok-endpoint.js",

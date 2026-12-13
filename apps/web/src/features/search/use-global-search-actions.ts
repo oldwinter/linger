@@ -115,6 +115,11 @@ export function useOpenResult({
         window.dispatchEvent(new CustomEvent("linger:toggle-sidebar"));
         return;
       }
+      if (result.command.action === "toggle-airgap") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:toggle-airgap"));
+        return;
+      }
       if (result.command.path) {
         onClose();
         void navigate(result.command.path);

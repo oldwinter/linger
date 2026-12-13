@@ -205,7 +205,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	environment := computerconfig.ProcessEnvironment()
+	environment := initDaemonAirgap(computerconfig.ProcessEnvironment())
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -1103,16 +1103,11 @@ func run(args []string) (resultErr error) {
 			defer unregisterNativeHost()
 		}
 	}
-	wireDesktopBridgeHandlers(
-		desktopBridgeServer,
-		desktop,
-		localDaemon,
-		func(reason string) (bool, int, int) {
-			snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
-			return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
-		},
-		controller.InterruptForUpdate,
-	)
+	wireDesktopBridgeHandlers(desktopBridgeServer, desktop, localDaemon, func(reason string) (bool, int, int) {
+		snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
+		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
+	}, controller.InterruptForUpdate)
+	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
 	if desktopBridgeServer != nil {
 		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
 			return err

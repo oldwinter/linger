@@ -8,6 +8,8 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { useAirgap } from "@/features/airgap/airgap-context";
+import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
@@ -120,6 +122,8 @@ export function useSearchGroups({
 }) {
   const t = useT();
   const labs = useExperimentalFeaturesControl();
+  const coreModules = useCoreModules();
+  const airgap = useAirgap();
   const backendQuery =
     debouncedQuery.length >= MIN_BACKEND_QUERY_LENGTH ? debouncedQuery : "";
   const roomScoped = roomId !== undefined;
@@ -315,6 +319,7 @@ export function useSearchGroups({
       .filter(
         (place) =>
           labs.isJumpPlaceVisible(place.id) &&
+          coreModules.isJumpPlaceVisible(place.id) &&
           matches([place.title, place.detail, ...(place.keywords ?? [])]),
       )
       .map((place, index) => ({
@@ -327,9 +332,14 @@ export function useSearchGroups({
         },
       }));
     const commandOffset = placeEntries.length;
-    const commandEntries = buildSearchCommands(tenantId, t)
-      .filter((command) =>
-        matches([command.title, command.detail, ...(command.keywords ?? [])]),
+    const commandEntries = buildSearchCommands(tenantId, t, {
+      airgapAvailable: airgap.available,
+      airgapEnabled: airgap.enabled,
+    })
+      .filter(
+        (command) =>
+          coreModules.isSearchCommandVisible(command.id) &&
+          matches([command.title, command.detail, ...(command.keywords ?? [])]),
       )
       .map((command, index) => ({
         index: commandOffset + index,
@@ -361,7 +371,10 @@ export function useSearchGroups({
     return GROUP_ORDER.map((groupTab) => byTab[groupTab]);
   }, [
     agentItems,
+    airgap.available,
+    airgap.enabled,
     cachedMeetings,
+    coreModules,
     debouncedQuery,
     documentSearch.data,
     labs,
@@ -420,6 +433,7 @@ export function useResultSections({
   tenantId: string;
 }) {
   const t = useT();
+  const coreModules = useCoreModules();
   const showingStart = debouncedQuery === "" && tab === "all";
   const sections = useMemo<ResultSection[]>(() => {
     if (showingStart) {
@@ -461,32 +475,42 @@ export function useResultSections({
           tenantId,
           t,
         );
-        startSections.push({
-          items: navigation.map(
-            (command): SearchResult => ({
-              command,
-              id: `start-nav:${command.id}`,
-              kind: "command",
-              startView: true,
-            }),
-          ),
-          key: "quick-navigation",
-          label: t(m.quickNavigation),
-          layout: "chips",
-        });
-        startSections.push({
-          items: actions.map(
-            (command): SearchResult => ({
-              command,
-              id: `start-action:${command.id}`,
-              kind: "command",
-              startView: true,
-            }),
-          ),
-          key: "quick-actions",
-          label: t(m.quickActions),
-          layout: "rows",
-        });
+        const visibleNavigation = navigation.filter((command) =>
+          coreModules.isSearchCommandVisible(command.id),
+        );
+        const visibleActions = actions.filter((command) =>
+          coreModules.isSearchCommandVisible(command.id),
+        );
+        if (visibleNavigation.length > 0) {
+          startSections.push({
+            items: visibleNavigation.map(
+              (command): SearchResult => ({
+                command,
+                id: `start-nav:${command.id}`,
+                kind: "command",
+                startView: true,
+              }),
+            ),
+            key: "quick-navigation",
+            label: t(m.quickNavigation),
+            layout: "chips",
+          });
+        }
+        if (visibleActions.length > 0) {
+          startSections.push({
+            items: visibleActions.map(
+              (command): SearchResult => ({
+                command,
+                id: `start-action:${command.id}`,
+                kind: "command",
+                startView: true,
+              }),
+            ),
+            key: "quick-actions",
+            label: t(m.quickActions),
+            layout: "rows",
+          });
+        }
       }
       return startSections;
     }
@@ -501,6 +525,7 @@ export function useResultSections({
       label: scopeText(SCOPES[section.key as GroupTab].label, t),
     }));
   }, [
+    coreModules,
     docsLoading,
     groups,
     kind,
