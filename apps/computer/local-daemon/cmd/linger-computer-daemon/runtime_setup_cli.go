@@ -248,6 +248,10 @@ func makeRuntimeSetupDiscoveryResolver(parsed runtimeSetupCLIArgs, environment m
 		if parsed.harnessRoot != "" {
 			managedPaths = localmodels.ResolveHarnessPaths(parsed.harnessRoot, bundledPiVersion)
 		}
+		toolsNodePath := ""
+		if parsed.runtimeKind == "pi" {
+			toolsNodePath = resolveProbeToolsNodePath()
+		}
 		opts, err := computerconfig.RuntimeDiscoveryOptions(computerconfig.RuntimeDiscoveryRequest{
 			ConfiguredPaths:      configuredPaths,
 			ManagedPaths:         managedPaths,
@@ -256,6 +260,7 @@ func makeRuntimeSetupDiscoveryResolver(parsed runtimeSetupCLIArgs, environment m
 			Runtimes:             []string{parsed.runtimeKind},
 			SkipModelCatalog:     true,
 			RequireAbsolutePaths: true,
+			ToolsNodePath:        toolsNodePath,
 		})
 		if err != nil {
 			return provider.DiscoveryOptions{

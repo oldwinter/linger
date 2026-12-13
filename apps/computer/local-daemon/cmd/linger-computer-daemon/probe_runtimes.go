@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,24 +24,36 @@ import (
 const runtimeProbeSchema = "linger.daemon.runtime-probe/v1"
 
 var resolveProbeBundled = defaultProbeBundled
+var resolveProbeToolsNodePath = defaultProbeToolsNodePath
 
-func defaultProbeBundled() (map[string]string, string) {
+func defaultProbeInstallation() *localtools.Installation {
 	executable, err := os.Executable()
 	if err != nil {
-		return nil, ""
+		return nil
 	}
 	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
 		executable = resolved
 	}
 	installation, err := localtools.Installed(executable)
 	if err != nil {
+		return nil
+	}
+	return installation
+}
+
+func defaultProbeBundled() (map[string]string, string) {
+	installation := defaultProbeInstallation()
+	if installation == nil {
 		return nil, ""
 	}
-	piVersion := ""
-	if installation != nil {
-		piVersion = installation.PiVersion
+	return bundledRuntimePaths(installation), installation.PiVersion
+}
+
+func defaultProbeToolsNodePath() string {
+	if installation := defaultProbeInstallation(); installation != nil {
+		return installation.NodePath
 	}
-	return bundledRuntimePaths(installation), piVersion
+	return ""
 }
 
 type runtimeProbeReport struct {
@@ -128,6 +141,11 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 		managedPaths = localmodels.ResolveHarnessPaths(trimmedHarness, bundledPiVersion)
 	}
 
+	toolsNodePath := ""
+	if slices.Contains(selected, "pi") {
+		toolsNodePath = resolveProbeToolsNodePath()
+	}
+
 	options, err := computerconfig.RuntimeDiscoveryOptions(computerconfig.RuntimeDiscoveryRequest{
 		ConfiguredPaths: map[string]string{
 			"codex":       codexPath,
@@ -146,6 +164,7 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 		SkipModelCatalog:     true,
 		Timeout:              time.Duration(timeoutMs) * time.Millisecond,
 		RequireAbsolutePaths: true,
+		ToolsNodePath:        toolsNodePath,
 	})
 	if err != nil {
 		return fmt.Errorf("probe-runtimes: %w", err)

@@ -404,3 +404,99 @@ done
 		t.Fatalf("strictly newer harness pi 1.7.0 should beat bundled 1.5.2, got %+v", got)
 	}
 }
+
+func TestRunProbeRuntimesInjectsTrustedToolsNodePathForPiOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script fixture")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "home")
+	bundledDir := filepath.Join(root, "bundled-bin")
+	for _, dir := range []string{home, bundledDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trustedNode := filepath.Join(root, "infra", "node", "bin", "node")
+	bundledPi := filepath.Join(bundledDir, "pi")
+	piScript := `#!/bin/sh
+if [ "${LINGER_TOOLS_NODE_PATH:-}" != "` + trustedNode + `" ]; then
+  echo "missing trusted LINGER_TOOLS_NODE_PATH" >&2
+  exit 127
+fi
+if [ "$1" = "--version" ]; then echo '1.5.2'; exit 0; fi
+if [ "$1" = "auth" ]; then echo '{"status":"not_ready"}'; exit 1; fi
+while IFS= read -r line; do
+  case "$line" in
+    *linger-probe*) echo '{"type":"response","id":"linger-probe","command":"get_state","success":true,"data":{"isStreaming":false}}' ;;
+    *linger-state*) echo '{"type":"response","id":"linger-state","command":"get_state","success":true,"data":{"model":null,"thinkingLevel":"off"}}' ;;
+    *linger-models*) echo '{"type":"response","id":"linger-models","command":"get_available_models","success":true,"data":{"models":[]}}' ;;
+  esac
+done
+`
+	if err := os.WriteFile(bundledPi, []byte(piScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prevBundled := resolveProbeBundled
+	prevToolsNode := resolveProbeToolsNodePath
+	t.Cleanup(func() {
+		resolveProbeBundled = prevBundled
+		resolveProbeToolsNodePath = prevToolsNode
+	})
+	resolveProbeBundled = func() (map[string]string, string) {
+		return map[string]string{"pi": bundledPi}, "1.5.2"
+	}
+	resolveProbeToolsNodePath = func() string {
+		return trustedNode
+	}
+
+	var out bytes.Buffer
+	env := map[string]string{
+		"HOME":                   home,
+		"PATH":                   "/usr/bin:/bin",
+		"LINGER_TOOLS_NODE_PATH": filepath.Join(root, "untrusted", "node"),
+	}
+	if err := runProbeRuntimes(t.Context(), []string{"--json", "--include-bundled", "--runtime", "pi"}, env, &out); err != nil {
+		t.Fatalf("runProbeRuntimes failed: %v", err)
+	}
+	var report runtimeProbeReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode report: %v (raw=%q)", err, out.String())
+	}
+	if len(report.Runtimes) != 1 || !report.Runtimes[0].Installed || report.Runtimes[0].Version != "1.5.2" {
+		t.Fatalf("unexpected pi probe entry: %+v", report.Runtimes)
+	}
+
+	// Probing a non-Pi runtime must not inject LINGER_TOOLS_NODE_PATH.
+	codexExe := filepath.Join(bundledDir, "codex")
+	codexScript := `#!/bin/sh
+if [ -n "${LINGER_TOOLS_NODE_PATH:-}" ]; then
+  echo "leaked LINGER_TOOLS_NODE_PATH" >&2
+  exit 9
+fi
+if [ "$1" = "--version" ]; then echo 'codex-cli 0.171.0'; exit 0; fi
+read initialize
+echo '{"id":1,"result":{"userAgent":"fake-codex"}}'
+if read initialized && read account; then
+  echo '{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}'
+fi
+`
+	if err := os.WriteFile(codexExe, []byte(codexScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var codexOut bytes.Buffer
+	if err := runProbeRuntimes(t.Context(), []string{"--json", "--runtime", "codex", "--codex-path", codexExe}, env, &codexOut); err != nil {
+		t.Fatalf("codex runProbeRuntimes failed: %v", err)
+	}
+	var codexReport runtimeProbeReport
+	if err := json.Unmarshal(codexOut.Bytes(), &codexReport); err != nil {
+		t.Fatalf("decode codex report: %v (raw=%q)", err, codexOut.String())
+	}
+	if len(codexReport.Runtimes) != 1 || !codexReport.Runtimes[0].Installed || codexReport.Runtimes[0].Status != "authentication_required" || codexReport.Runtimes[0].Version != "codex-cli 0.171.0" {
+		t.Fatalf("unexpected codex probe entry: %+v", codexReport.Runtimes)
+	}
+}
