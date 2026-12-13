@@ -180,7 +180,7 @@ export function EnterpriseSettingsPage() {
       data-enterprise-console-page="true"
       data-enterprise-role={status.caller_role ?? ""}
     >
-      <header className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-4">
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-2xl text-foreground">{t(m.pageTitle)}</h1>

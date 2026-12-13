@@ -21,6 +21,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { validateRe2RegexRule } from "./enterprise-audit-utils";
 import { enterpriseMessages as m } from "./enterprise.messages";
+import { EnterpriseCompactItemRow } from "./enterprise-ui-primitives";
 import {
   enterpriseSecurityPolicyQueryOptions,
   parseEnterpriseCustomRules,
@@ -787,10 +788,7 @@ export function EnterprisePolicyTab({
               ) : (
                 <div className="flex flex-col gap-1.5">
                   {draft.privacyOrgRegexRules.map((rule) => (
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-card px-3 py-2 text-xs"
-                      key={rule.id}
-                    >
+                    <EnterpriseCompactItemRow key={rule.id}>
                       <div className="min-w-0 flex-1">
                         <span className="font-medium text-foreground">
                           {rule.name || rule.id}
@@ -823,7 +821,7 @@ export function EnterprisePolicyTab({
                           </button>
                         ) : null}
                       </div>
-                    </div>
+                    </EnterpriseCompactItemRow>
                   ))}
                 </div>
               )}

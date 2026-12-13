@@ -28,6 +28,11 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { enterpriseMessages as m } from "./enterprise.messages";
 import {
+  EnterpriseCompactItemRow,
+  EnterpriseEmptyStateNote,
+  EnterpriseSecretCode,
+} from "./enterprise-ui-primitives";
+import {
   enterpriseInferenceNodesQueryOptions,
   enterpriseInferenceQuotasQueryOptions,
   enterpriseInferenceTokensQueryOptions,
@@ -349,9 +354,9 @@ export function EnterpriseInferenceTab({
             {nodesQuery.isLoading ? (
               <Skeleton className="h-20 w-full rounded-lg" />
             ) : nodes.length === 0 ? (
-              <p className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+              <EnterpriseEmptyStateNote>
                 {t(m.inferenceNodesEmpty)}
-              </p>
+              </EnterpriseEmptyStateNote>
             ) : (
               nodes.map((node) => (
                 <div
@@ -491,15 +496,12 @@ export function EnterpriseInferenceTab({
             {quotasQuery.isLoading ? (
               <Skeleton className="h-14 w-full rounded-lg" />
             ) : quotas.length === 0 ? (
-              <p className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+              <EnterpriseEmptyStateNote>
                 {t(m.inferenceQuotasEmpty)}
-              </p>
+              </EnterpriseEmptyStateNote>
             ) : (
               quotas.map((quota) => (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-card px-3 py-2 text-xs"
-                  key={quota.id}
-                >
+                <EnterpriseCompactItemRow key={quota.id}>
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusPill tone="info">
                       {t(quotaScopeMessage(quota.scope_type))}
@@ -538,7 +540,7 @@ export function EnterpriseInferenceTab({
                       {t(m.inferenceQuotaDeleteAction)}
                     </Button>
                   ) : null}
-                </div>
+                </EnterpriseCompactItemRow>
               ))
             )}
           </div>
@@ -557,9 +559,7 @@ export function EnterpriseInferenceTab({
             {t(m.inferenceTokenSecretHint)}
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded-lg bg-muted px-3 py-2 font-mono text-xs text-foreground select-all">
-              {issuedRawToken}
-            </code>
+            <EnterpriseSecretCode>{issuedRawToken}</EnterpriseSecretCode>
             <Button
               onClick={() => {
                 void writeClipboardText(issuedRawToken).then(() =>
@@ -623,15 +623,14 @@ export function EnterpriseInferenceTab({
             {tokensQuery.isLoading ? (
               <Skeleton className="h-16 w-full rounded-lg" />
             ) : tokens.length === 0 ? (
-              <p className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+              <EnterpriseEmptyStateNote>
                 {t(m.inferenceTokensEmpty)}
-              </p>
+              </EnterpriseEmptyStateNote>
             ) : (
               tokens.map((tok) => {
                 const isRevoked = Boolean(tok.revoked_at);
                 return (
-                  <div
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-card px-3 py-2 text-xs"
+                  <EnterpriseCompactItemRow
                     data-enterprise-inference-token={tok.token_prefix}
                     key={tok.id}
                   >
@@ -662,7 +661,7 @@ export function EnterpriseInferenceTab({
                         {t(m.inferenceRevokeTokenAction)}
                       </Button>
                     ) : null}
-                  </div>
+                  </EnterpriseCompactItemRow>
                 );
               })
             )}

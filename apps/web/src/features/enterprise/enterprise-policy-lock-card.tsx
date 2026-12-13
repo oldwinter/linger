@@ -122,7 +122,7 @@ export function EnterprisePolicyLockCard({
           data-enterprise-locked-glossary="true"
         >
           <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
-            <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+            <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
               <Icon icon={LockIcon} size={12} />
               <span>{t(m.privacyLockOrgGlossaryLabel)}</span>
             </span>

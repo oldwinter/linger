@@ -29,6 +29,10 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { enterpriseMessages as m } from "./enterprise.messages";
 import {
+  EnterpriseEmptyStateNote,
+  EnterpriseSecretCode,
+} from "./enterprise-ui-primitives";
+import {
   enterpriseInvitationsQueryOptions,
   enterpriseMembersQueryOptions,
   enterpriseSSOProvidersQueryOptions,
@@ -596,9 +600,9 @@ export function EnterpriseIdentityTab({
             {providersQuery.isLoading ? (
               <Skeleton className="h-16 w-full rounded-lg" />
             ) : providers.length === 0 ? (
-              <p className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+              <EnterpriseEmptyStateNote>
                 {t(m.ssoEmpty)}
-              </p>
+              </EnterpriseEmptyStateNote>
             ) : (
               <div className="flex flex-col gap-2">
                 {providers.map((provider) => {
@@ -794,9 +798,9 @@ export function EnterpriseIdentityTab({
             {membersQuery.isLoading ? (
               <Skeleton className="h-24 w-full rounded-lg" />
             ) : members.length === 0 ? (
-              <p className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+              <EnterpriseEmptyStateNote>
                 {t(m.membersEmpty)}
-              </p>
+              </EnterpriseEmptyStateNote>
             ) : (
               <div className="divide-y divide-border rounded-xl border border-border/80 bg-card">
                 {members.map((member) => (
@@ -908,9 +912,7 @@ export function EnterpriseIdentityTab({
             {t(m.inviteTokenBannerHint)}
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded-lg bg-muted px-3 py-2 font-mono text-xs text-foreground select-all">
-              {issuedInviteToken}
-            </code>
+            <EnterpriseSecretCode>{issuedInviteToken}</EnterpriseSecretCode>
             <Button
               onClick={handleCopyInviteToken}
               size="compact"
@@ -929,9 +931,9 @@ export function EnterpriseIdentityTab({
             {invitationsQuery.isLoading ? (
               <Skeleton className="h-14 w-full rounded-lg" />
             ) : invitations.length === 0 ? (
-              <p className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+              <EnterpriseEmptyStateNote>
                 {t(m.invitationsEmpty)}
-              </p>
+              </EnterpriseEmptyStateNote>
             ) : (
               invitations.map((inv) => (
                 <div

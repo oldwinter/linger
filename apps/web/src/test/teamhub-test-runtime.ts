@@ -674,25 +674,6 @@ function notFound(code: string) {
 
 function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
   installLocalAiTestSeedRoutes(server);
-  server
-    .on("GET", "/v0/enterprise/sso/providers", () => ({
-      enterprise_mode: false,
-      providers: [],
-    }))
-    .on("GET", "/v0/tenants/{tenantId}/enterprise/status", () =>
-      teamHubErrorResponse(
-        404,
-        "ENTERPRISE_MODE_DISABLED",
-        "enterprise mode is not enabled on this deployment",
-      ),
-    )
-    .on("GET", "/v0/tenants/{tenantId}/enterprise/security-policy", () =>
-      teamHubErrorResponse(
-        404,
-        "ENTERPRISE_MODE_DISABLED",
-        "enterprise mode is not enabled on this deployment",
-      ),
-    );
   const findRoom = (roomId: string) =>
     seed.rooms.find((room) => room.id === roomId);
   const currentActor = () => seed.identity.actors[0]!;
