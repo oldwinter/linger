@@ -209,7 +209,8 @@ vi.mock("../../shell/point-chat-card.html", () => ({
 }));
 
 const { PointChatController } = await import("./controller.js");
-const { AppIconCache } = await import("./screen-crop.js");
+const { AppIconCache, captureScreenRegion, computeThumbnailCropRect } =
+  await import("./screen-crop.js");
 
 const log: Logger = { info: () => {}, warn: () => {}, error: () => {} };
 
@@ -375,6 +376,7 @@ function createHarness(
     getFileIcon: async () => makeFakeImage(),
   });
 
+  const windowAt = vi.fn(async () => null);
   const controller = new PointChatController({
     overlayPreload: "/fake/overlay.cjs",
     cardPreload: "/fake/card.cjs",
@@ -391,7 +393,7 @@ function createHarness(
       hitTest,
       adjustScope,
       inspect,
-      windowAt: vi.fn(async () => null),
+      windowAt,
       dispose: vi.fn(),
     },
     screenCropDeps: {
@@ -459,6 +461,7 @@ function createHarness(
     hitTest,
     adjustScope,
     inspect,
+    windowAt,
     getSources,
     promptPerm,
     openSettingsPerm,
@@ -995,5 +998,245 @@ describe("Point & Chat Wave 5 adversarial security, concurrency, and UX regressi
 
     await h.host.stop("quit");
     expect(mockState.screenEmitter.listenerCount("display-removed")).toBe(0);
+  });
+
+  it("#1129: blocks region capture screenshots and cloud uploads for 1Password, Keychain Access, and Private Browsing windows", async () => {
+    const h = createHarness();
+    h.windowAt.mockResolvedValueOnce({
+      found: true,
+      mode: "window",
+      bounds: { x: 100, y: 100, width: 500, height: 400 },
+      appName: "1Password",
+      bundleId: "com.1password.1password",
+      appPath: "/Applications/1Password.app",
+      windowTitle: "Personal Vault",
+      label: "1Password",
+      isSecure: true,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    } as never);
+
+    await h.host.start();
+    await h.controller.startSession();
+    const overlay1 = mockState.createdWindows[0]!;
+    const overlayEv = {
+      sender: overlay1.webContents,
+      senderFrame: overlay1.webContents.mainFrame,
+    };
+
+    const commitRes = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.overlayCommitRegion,
+    )!(overlayEv, { bounds: { x: 120, y: 140, width: 320, height: 180 } });
+    expect(commitRes).toEqual({ ok: true });
+
+    const cardState = h.controller.getCardState();
+    expect(cardState.capture?.mode).toBe("region");
+    expect(cardState.capture?.isSecure).toBe(true);
+    expect(cardState.capture?.screenshotDataUrl).toBeUndefined();
+    expect(cardState.capture?.screenshotUnavailableReason).toBe("secure_field");
+    expect(h.getSources).not.toHaveBeenCalled();
+
+    // Toggling includeScreenshot on demand must remain blocked for secure region captures.
+    const cardWin = mockState.createdWindows[2]!;
+    const cardEv = {
+      sender: cardWin.webContents,
+      senderFrame: cardWin.webContents.mainFrame,
+    };
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardToggleOption)!(cardEv, {
+      includeScreenshot: true,
+    });
+    expect(h.getSources).not.toHaveBeenCalled();
+    expect(
+      h.controller.getCardState().capture?.screenshotDataUrl,
+    ).toBeUndefined();
+
+    // Submitting must not upload any screenshot attachment or claim screenshotAttached.
+    const submitRes = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardSubmit,
+    )!(cardEv, { prompt: "What is this?" });
+    expect(submitRes).toEqual({ ok: true });
+    expect(h.startSideChatTurn).toHaveBeenCalledTimes(1);
+    const submitCall = h.startSideChatTurn.mock.calls[0]![0] as unknown as {
+      attachment?: unknown;
+      envelope: { isSecure?: boolean; screenshotAttached?: boolean };
+    };
+    expect(submitCall.attachment).toBeUndefined();
+    expect(submitCall.envelope.isSecure).toBe(true);
+    expect(submitCall.envelope.screenshotAttached).toBeUndefined();
+
+    // Even if native bridge returns isSecure: false, bundleId/appName/private title still blocks fail-closed.
+    h.controller.cancelSession();
+    h.windowAt.mockResolvedValueOnce({
+      found: true,
+      mode: "window",
+      bounds: { x: 100, y: 100, width: 500, height: 400 },
+      appName: "Google Chrome",
+      bundleId: "com.google.Chrome",
+      windowTitle: "Bank Login - Google Chrome (Incognito)",
+      label: "Google Chrome",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    } as never);
+    await h.controller.startSession();
+    const overlayNext = mockState.createdWindows[3]!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      {
+        sender: overlayNext.webContents,
+        senderFrame: overlayNext.webContents.mainFrame,
+      },
+      { bounds: { x: 120, y: 140, width: 320, height: 180 } },
+    );
+    expect(h.controller.getCardState().capture?.isSecure).toBe(true);
+    expect(
+      h.controller.getCardState().capture?.screenshotUnavailableReason,
+    ).toBe("secure_field");
+    expect(h.getSources).not.toHaveBeenCalled();
+
+    await h.host.stop("quit");
+  });
+
+  it("#1131: serializes concurrent cardSubmit IPC calls and prevents stale failures from rolling back a succeeded session", async () => {
+    const h = createHarness();
+    const gate1 = deferred<{
+      ok: boolean;
+      sideChatId?: string;
+      parentRoomId?: string;
+      resolvedActorId?: string;
+      messageId?: string;
+      error?: string;
+    }>();
+    const gate2 = deferred<{
+      ok: boolean;
+      sideChatId?: string;
+      parentRoomId?: string;
+      resolvedActorId?: string;
+      messageId?: string;
+      error?: string;
+    }>();
+    h.startSideChatTurn
+      .mockImplementationOnce(() => gate1.promise as never)
+      .mockImplementationOnce(() => gate2.promise as never);
+
+    await h.host.start();
+    await h.controller.startSession();
+    const overlay1 = mockState.createdWindows[0]!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      {
+        sender: overlay1.webContents,
+        senderFrame: overlay1.webContents.mainFrame,
+      },
+      {
+        token: "tok_1",
+        x: 320,
+        y: 220,
+        bounds: { x: 300, y: 200, width: 240, height: 60 },
+        mode: "element",
+      },
+    );
+    const cardWin = mockState.createdWindows[2]!;
+    const cardEv = {
+      sender: cardWin.webContents,
+      senderFrame: cardWin.webContents.mainFrame,
+    };
+
+    // Two overlapping cardSubmit calls must NOT create two Side Chats or duplicate optimistic bubbles.
+    const submit1 = mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(
+      cardEv,
+      { prompt: "First submit" },
+    );
+    const submit2 = mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(
+      cardEv,
+      { prompt: "Duplicate concurrent submit" },
+    );
+    expect(await submit2).toMatchObject({ ok: false });
+    expect(h.startSideChatTurn).toHaveBeenCalledTimes(1);
+    expect(h.controller.getCardState().messages).toHaveLength(1);
+
+    // Now simulate an agent switch / repoint invalidating submit1, followed by a new submit2 that succeeds
+    // BEFORE stale submit1 resolves with failure: stale rollback must NOT wipe the succeeded session.
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardRepoint)!(cardEv);
+    const repointOverlay = mockState.createdWindows[3]!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      {
+        sender: repointOverlay.webContents,
+        senderFrame: repointOverlay.webContents.mainFrame,
+      },
+      {
+        token: "tok_1",
+        x: 320,
+        y: 220,
+        bounds: { x: 300, y: 200, width: 240, height: 60 },
+        mode: "element",
+      },
+    );
+    const submitAfterRepoint = mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardSubmit,
+    )!(cardEv, { prompt: "Fresh submit" });
+    gate2.resolve({
+      ok: true,
+      sideChatId: "sc_2",
+      parentRoomId: "room_1",
+      resolvedActorId: "actor_cloud",
+      messageId: "msg_2",
+    });
+    expect(await submitAfterRepoint).toEqual({ ok: true });
+
+    // Stale submit1 fails after sc_2 succeeded.
+    gate1.resolve({ ok: false, error: "Temporary timeout" });
+    expect(await submit1).toMatchObject({ ok: false });
+
+    const finalState = h.controller.getCardState();
+    expect(finalState.stage).toBe("chat");
+    expect(finalState.sideChatId).toBe("sc_2");
+    expect(finalState.messages.length).toBeGreaterThanOrEqual(1);
+
+    await h.host.stop("quit");
+  });
+
+  it("#1131: rejects NaN and Infinity bounds in computeThumbnailCropRect and captureScreenRegion before calling crop()", async () => {
+    const cropSpy = vi.fn(() => makeFakeImage());
+    const getSourcesSpy = vi.fn(async () => [
+      {
+        id: "screen:1",
+        display_id: "1",
+        thumbnail: { ...makeFakeImage(), crop: cropSpy },
+      },
+    ]);
+    const display = {
+      id: 1,
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+      scaleFactor: 2,
+    };
+
+    const invalidRegions = [
+      { x: Number.NaN, y: 10, width: Number.NaN, height: 100 },
+      { x: 10, y: Number.NaN, width: 100, height: 100 },
+      { x: Number.POSITIVE_INFINITY, y: 0, width: 100, height: 100 },
+      { x: 0, y: 0, width: 100, height: Number.POSITIVE_INFINITY },
+      { x: 0, y: 0, width: -10, height: 100 },
+      { x: 0, y: 0, width: 100, height: 0 },
+    ];
+
+    for (const regionDip of invalidRegions) {
+      expect(
+        computeThumbnailCropRect({
+          regionDip,
+          displayBounds: display.bounds,
+          thumbSize: { width: 2880, height: 1800 },
+        }),
+      ).toBeNull();
+
+      const res = await captureScreenRegion(regionDip, {
+        getDisplayMatching: () => display,
+        getPrimaryDisplay: () => display,
+        getAllDisplays: () => [display],
+        getSources: getSourcesSpy,
+      });
+      expect(res).toBeNull();
+    }
+
+    expect(getSourcesSpy).not.toHaveBeenCalled();
+    expect(cropSpy).not.toHaveBeenCalled();
   });
 });
