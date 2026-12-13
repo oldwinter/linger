@@ -160,15 +160,15 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 	if kind == "" {
 		kind = "unknown"
 	}
-	targetHost := target(host)
+	cleanedHost := target(targetHost)
 	if source == SourceWorldRadio {
-		targetHost = sanitizeWorldRadioHost(host)
+		cleanedHost = sanitizeWorldRadioHost(targetHost)
 	}
 	l.record(Event{
 		ID:       newEventID(),
 		Source:   source,
 		Kind:     kind,
-		Target:   targetHost,
+		Target:   cleanedHost,
 		Boundary: "blocked",
 		State:    "blocked",
 		Reason:   reason,
