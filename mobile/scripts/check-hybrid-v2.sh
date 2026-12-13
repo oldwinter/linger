@@ -11,7 +11,8 @@ set -euo pipefail
 # Optional standalone modes:
 #   --all-go                 Run the full module race suite in place of the core subset
 #   --verify-elf <path.so>   Verify ELF64 PT_LOAD p_align >= 16384 (16 KB Android page alignment)
-#   --verify-apk <path.apk>  Verify uncompressed liblingercore*.so + 16 KB ELF alignment inside APK
+#   --verify-apk <path.apk> [abi] [--require-uncompressed]
+#                            Verify native libs, compression mode, and 16 KB ELF alignment inside APK
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -99,6 +100,10 @@ for dep in needed:
 basename = path.rsplit("/", 1)[-1]
 if basename == "liblingercore.so" and soname != "liblingercore.so":
     sys.exit(f"ERROR: {path} must have DT_SONAME liblingercore.so (got {soname!r})")
+if basename == "liblingercore.so" and any("sqlite" in dep.lower() for dep in needed):
+    sys.exit(
+        f"ERROR: {path} must statically embed SQLite rather than linking private Android {needed!r}"
+    )
 print(f"OK: {path} ({pt_load_count} PT_LOAD segments, min p_align={min_align} bytes, soname={soname}, needed={needed})")
 PY
 }
@@ -106,38 +111,54 @@ PY
 verify_apk_native_libs() {
   local apk_path="$1"
   local abi="${2:-arm64-v8a}"
+  local require_uncompressed="${3:-false}"
   local tmp_dir
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir}"' RETURN
 
-  python3 - "$apk_path" "$abi" "$tmp_dir" <<'PY'
+  python3 - "$apk_path" "$abi" "$tmp_dir" "$require_uncompressed" <<'PY'
 import os, sys, zipfile
 
-apk_path, abi, tmp_dir = sys.argv[1:4]
+apk_path, abi, tmp_dir, req_uncomp_raw = sys.argv[1:5]
+require_uncompressed = req_uncomp_raw == "true"
+prefix = f"lib/{abi}/"
 required = [
-    f"lib/{abi}/liblingercore.so",
-    f"lib/{abi}/liblingercore_jni.so",
+    f"{prefix}liblingercore.so",
+    f"{prefix}liblingercore_jni.so",
 ]
 with zipfile.ZipFile(apk_path, "r") as zf:
     names = set(zf.namelist())
     for entry in required:
         if entry not in names:
             sys.exit(f"ERROR: Missing required native library in APK: {entry}")
+
+    so_entries = sorted(n for n in names if n.startswith(prefix) and n.endswith(".so"))
+    for entry in so_entries:
         info = zf.getinfo(entry)
-        if info.compress_type != zipfile.ZIP_STORED:
-            sys.exit(
-                f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) for 16 KB Android page alignment, got compress_type={info.compress_type}"
-            )
         if info.file_size == 0:
             sys.exit(f"ERROR: {entry} is empty")
+        if require_uncompressed:
+            if info.compress_type != zipfile.ZIP_STORED:
+                sys.exit(
+                    f"ERROR: {entry} must be stored uncompressed (ZIP_STORED) when --require-uncompressed is set, got compress_type={info.compress_type}"
+                )
+        elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            sys.exit(
+                f"ERROR: {entry} has unsupported ZIP compression type {info.compress_type}"
+            )
         dst = os.path.join(tmp_dir, os.path.basename(entry))
         with zf.open(info, "r") as src, open(dst, "wb") as out:
             out.write(src.read())
-        print(f"OK: APK contains uncompressed {entry} ({info.file_size} bytes)")
+        mode = "uncompressed" if info.compress_type == zipfile.ZIP_STORED else "compressed"
+        print(
+            f"OK: APK contains {mode} {entry} ({info.compress_size} / {info.file_size} bytes)"
+        )
 PY
 
-  verify_elf_16k "${tmp_dir}/liblingercore.so"
-  verify_elf_16k "${tmp_dir}/liblingercore_jni.so"
+  local so_file
+  for so_file in "${tmp_dir}"/*.so; do
+    verify_elf_16k "${so_file}"
+  done
 }
 
 if [[ "${1:-}" == "--verify-elf" ]]; then
@@ -150,17 +171,28 @@ if [[ "${1:-}" == "--verify-elf" ]]; then
 fi
 
 if [[ "${1:-}" == "--verify-apk" ]]; then
-  if [[ $# -lt 2 || $# -gt 3 ]]; then
-    echo "Usage: $0 --verify-apk <path.apk> [abi]" >&2
+  if [[ $# -lt 2 || $# -gt 4 ]]; then
+    echo "Usage: $0 --verify-apk <path.apk> [abi] [--require-uncompressed]" >&2
     exit 2
   fi
-  verify_apk_native_libs "$2" "${3:-arm64-v8a}"
+  apk_arg="$2"
+  abi_arg="arm64-v8a"
+  req_uncomp="false"
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --require-uncompressed) req_uncomp="true" ;;
+      *) abi_arg="$1" ;;
+    esac
+    shift
+  done
+  verify_apk_native_libs "${apk_arg}" "${abi_arg}" "${req_uncomp}"
   exit 0
 fi
 
 echo "==> [1/5] Checking mobile Go core dependency isolation..."
 python3 - "${MOBILE_DIR}" <<'PY'
-import subprocess, sys
+import os, subprocess, sys
 
 mobile_dir = sys.argv[1]
 packages = [
@@ -172,6 +204,7 @@ packages = [
     "./internal/deeplink",
     "./internal/discovery",
     "./internal/edgemodel",
+    "./internal/helpers",
     "./internal/herdr",
     "./internal/i18n",
     "./internal/pushbridge",
@@ -208,7 +241,28 @@ for pkg in packages:
         failed = True
 if failed:
     sys.exit(1)
-print(f"OK: {len(packages)} mobile core packages have zero forbidden imports")
+
+android_env = dict(os.environ, GOOS="android", GOARCH="arm64", CGO_ENABLED="1")
+android_res = subprocess.run(
+    ["go", "list", "-tags", "sqlite_fts5", "-f", '{{join .Deps "\\n"}}', "./cmd/liblingercore"],
+    cwd=mobile_dir,
+    env=android_env,
+    capture_output=True,
+    text=True,
+)
+if android_res.returncode != 0:
+    sys.exit(f"ERROR: Android go list failed for ./cmd/liblingercore:\n{android_res.stderr}")
+android_deps = android_res.stdout.splitlines()
+if "github.com/mattn/go-sqlite3" not in android_deps:
+    sys.exit("ERROR: Android ./cmd/liblingercore must use CGo github.com/mattn/go-sqlite3 under -tags sqlite_fts5")
+modernc_leaks = [d for d in android_deps if d.startswith("modernc.org/")]
+if modernc_leaks:
+    sys.exit(f"ERROR: Android ./cmd/liblingercore leaks modernc.org deps: {modernc_leaks[:8]}")
+android_forbidden = [d for d in android_deps if any(f in d for f in forbidden)]
+if android_forbidden:
+    sys.exit(f"ERROR: Android ./cmd/liblingercore leaks forbidden deps: {android_forbidden[:8]}")
+
+print(f"OK: {len(packages)} mobile core packages have zero forbidden imports (Android CGo SQLite3 verified)")
 PY
 
 echo "==> [2/5] Running mobile core Go vet & race tests..."
@@ -224,6 +278,7 @@ echo "==> [2/5] Running mobile core Go vet & race tests..."
       ./internal/cache/... \
       ./internal/deeplink/... \
       ./internal/discovery/... \
+      ./internal/helpers/... \
       ./internal/herdr/... \
       ./internal/pushbridge/... \
       ./internal/qrscan/... \
@@ -233,6 +288,7 @@ echo "==> [2/5] Running mobile core Go vet & race tests..."
       ./internal/state/... \
       ./corebridge/...
   fi
+  go test -race -count=1 -tags sqlite_fts5 ./internal/cache/...
 )
 
 echo "==> [3/5] Smoke-building host C ABI shared library (./cmd/liblingercore)..."
@@ -244,7 +300,7 @@ case "$(uname -s)" in
 esac
 (
   cd "${MOBILE_DIR}"
-  CGO_ENABLED=1 go build -buildmode=c-shared -o "${SMOKE_LIB}" ./cmd/liblingercore
+  CGO_ENABLED=1 go build -buildmode=c-shared -tags sqlite_fts5 -o "${SMOKE_LIB}" ./cmd/liblingercore
 )
 if [[ ! -s "${SMOKE_LIB}" || ! -s "${SMOKE_DIR}/liblingercore.h" ]]; then
   echo "ERROR: Missing C ABI smoke build output or generated header" >&2

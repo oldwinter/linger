@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
@@ -390,6 +391,7 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
       );
     }
 
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
     render(
       <QueryClientProvider client={createQueryClient()}>
         <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-1/chat"]}>
@@ -607,6 +609,7 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
       ),
     );
 
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
     const qc = createQueryClient();
     const { rerender } = render(
       <QueryClientProvider client={qc}>
@@ -759,6 +762,7 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
       expect(suspend).toHaveBeenCalledTimes(1);
 
       // Switching tenants or unmounting BotFmMiniBar stops active audio and clears session state.
+      setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
       const qc = createQueryClient();
       const { rerender, unmount } = render(
         <QueryClientProvider client={qc}>

@@ -1091,8 +1091,19 @@ describe("Desktop startup layer decoupling & mid-boot lifecycle", () => {
     // Clicking tray menu actions ("Open LingerX", "Set Up", "Mobile Companion")
     // while SetupWindow is not started never throws.
     const menuItems = mocks.getLastMenuTemplate();
+    interface MenuEntry {
+      readonly label?: string;
+      readonly click?: () => void;
+      readonly submenu?: readonly MenuEntry[];
+    }
+    const flattenMenu = (entries: readonly MenuEntry[]): MenuEntry[] =>
+      entries.flatMap((entry) => [
+        entry,
+        ...(Array.isArray(entry.submenu) ? flattenMenu(entry.submenu) : []),
+      ]);
+    const allItems = flattenMenu(menuItems as readonly MenuEntry[]);
     const clickBySubstring = (needle: string): void => {
-      const item = menuItems.find(
+      const item = allItems.find(
         (entry) =>
           typeof entry.click === "function" && entry.label?.includes(needle),
       );

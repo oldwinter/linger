@@ -12,6 +12,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/helpers"
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/updater"
@@ -250,13 +251,38 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 		AttachmentUploadIDs: uploadIDs,
 	}
 
-	client := s.Client()
-	if client == nil {
-		s.mu.RLock()
-		cs := s.cacheStore
-		s.mu.RUnlock()
+	s.mu.RLock()
+	client := s.client
+	online := s.online
+	cs := s.cacheStore
+	tenantID := s.tenantID
+	helperID := s.findHelperIDForRoomLocked(roomID)
+	archived := s.isRoomOrHelperArchivedLocked(roomID, helperID)
+	s.mu.RUnlock()
+
+	if archived {
+		s.SetTransientError(helpers.ErrHelperArchived.Error())
+		return api.Message{}, helpers.ErrHelperArchived
+	}
+
+	if client == nil || !online {
 		if cs != nil {
-			_ = cs.EnqueueOutbox(ctx, ikey, "message.create", roomID, req)
+			pl := messageOutboxPayload{
+				CreateMessageRequest: req,
+				TenantID:             tenantID,
+				HelperID:             helperID,
+			}
+			if err := cs.EnqueueOutbox(ctx, ikey, "message.create", roomID, pl); err != nil {
+				return api.Message{}, err
+			}
+			s.ClearDraftIfSeq(roomID, expectedDraftSeq)
+			if st, sErr := cs.Stats(ctx); sErr == nil {
+				s.mu.Lock()
+				if s.cacheStore == cs {
+					s.cacheStats = st
+				}
+				s.mu.Unlock()
+			}
 			s.SetStatusMessage(i18n.T("state.toast.offline_queued_outbox"))
 			return api.Message{}, nil
 		}
@@ -265,6 +291,9 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 
 	msg, err := client.CreateMessage(ctx, roomID, req, ikey)
 	if err != nil {
+		if isArchived, reason := helpers.ClassifyArchivedRejection(err, false); isArchived {
+			s.QuarantineArchivedOutboxDraft(ctx, tenantID, helperID, roomID, ikey, text, reason)
+		}
 		s.SetTransientError(api.PresentError(err))
 		return api.Message{}, err
 	}
@@ -276,7 +305,7 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 		s.roomDraftSeq[roomID]++
 	}
 	s.transientError = ""
-	cs := s.cacheStore
+	cs = s.cacheStore
 	s.mu.Unlock()
 
 	if cs != nil {
@@ -287,35 +316,58 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 }
 
 // DrainMessageOutbox replays any queued offline "message.create" entries from
-// the per-host SQLite outbox without touching other outbox kinds (such as pocket_note.put).
+// the per-host SQLite outbox without touching other outbox kinds or other
+// tenants. Messages whose target room or helper was archived remotely are
+// quarantined as recovered drafts and permanently removed from the outbox so
+// they never replay on reconnect or after a later restore.
 func (s *AppStore) DrainMessageOutbox(ctx context.Context) (int, error) {
 	s.messageDrainMu.Lock()
 	defer s.messageDrainMu.Unlock()
 
-	client := s.Client()
-	cs := s.Cache()
-	if client == nil || cs == nil {
+	session := s.OutboxSession()
+	if session.Client == nil || session.Cache == nil || !session.Online {
 		return 0, nil
 	}
-	sent, err := cs.DrainOutboxByKind(ctx, "message.create", func(dCtx context.Context, item cache.OutboxItem) error {
-		var req api.CreateMessageRequest
-		if uErr := json.Unmarshal([]byte(item.PayloadJSON), &req); uErr != nil {
+	matchTenant := func(item cache.OutboxItem) bool {
+		var pl messageOutboxPayload
+		if json.Unmarshal([]byte(item.PayloadJSON), &pl) != nil {
+			// Let sendFn reject corrupt JSON permanently.
+			return true
+		}
+		if pl.TenantID != "" && session.TenantID != "" && pl.TenantID != session.TenantID {
+			return false
+		}
+		return true
+	}
+	sent, err := session.Cache.DrainOutboxFiltered(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
+		var pl messageOutboxPayload
+		if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
 			return cache.PermanentOutboxError(uErr)
 		}
-		msg, sendErr := client.CreateMessage(dCtx, item.TargetID, req, item.IdempotencyKey)
+		if s.isRoomOrHelperArchived(item.TargetID, pl.HelperID) {
+			s.QuarantineArchivedOutboxDraft(dCtx, session.TenantID, pl.HelperID, item.TargetID, item.IdempotencyKey, pl.RawMessage, "helper_archived")
+			return cache.PermanentOutboxError(helpers.ErrHelperArchived)
+		}
+		msg, sendErr := session.Client.CreateMessage(dCtx, item.TargetID, pl.CreateMessageRequest, item.IdempotencyKey)
 		if sendErr != nil {
+			if isArchived, reason := helpers.ClassifyArchivedRejection(sendErr, false); isArchived {
+				s.QuarantineArchivedOutboxDraft(dCtx, session.TenantID, pl.HelperID, item.TargetID, item.IdempotencyKey, pl.RawMessage, reason)
+				return cache.PermanentOutboxError(sendErr)
+			}
 			return classifyOutboxSendError(sendErr)
 		}
 		s.mu.Lock()
 		s.upsertRoomMessageLocked(item.TargetID, msg)
 		s.mu.Unlock()
-		_ = cs.UpsertMessages(dCtx, []api.Message{msg})
+		_ = session.Cache.UpsertMessages(dCtx, []api.Message{msg})
 		return nil
 	})
 	if sent > 0 || err != nil {
-		if st, sErr := cs.Stats(ctx); sErr == nil {
+		if st, sErr := session.Cache.Stats(ctx); sErr == nil {
 			s.mu.Lock()
-			s.cacheStats = st
+			if s.cacheStore == session.Cache {
+				s.cacheStats = st
+			}
 			s.mu.Unlock()
 		}
 		s.notify()
@@ -402,7 +454,13 @@ func (s *AppStore) SetRoomArchive(ctx context.Context, roomID string, archived b
 		}
 	}
 	s.transientError = ""
+	freshHelpers := s.rebuildHelpersFromStateLocked()
+	cs := s.cacheStore
+	tid := s.tenantID
 	s.mu.Unlock()
+	if cs != nil && tid != "" {
+		_ = cs.ReplaceHelpers(ctx, tid, freshHelpers)
+	}
 	s.notify()
 	return updated, nil
 }
@@ -595,7 +653,13 @@ func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, re
 		s.needsYouCounts.Snoozed = len(s.snoozedDecisions) + len(s.snoozedWorkItems) + len(s.snoozedTerminals)
 	}
 	s.transientError = ""
+	freshHelpers := s.rebuildHelpersFromStateLocked()
+	cs := s.cacheStore
+	tid := s.tenantID
 	s.mu.Unlock()
+	if cs != nil && tid != "" {
+		_ = cs.ReplaceHelpers(ctx, tid, freshHelpers)
+	}
 	s.notify()
 	return updated, nil
 }

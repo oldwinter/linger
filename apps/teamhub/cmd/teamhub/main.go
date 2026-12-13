@@ -1,16 +1,27 @@
+// Command teamhub serves TeamHub and also acts as a multicall entrypoint for
+// database migrations ("migrate") and operator account commands ("account"),
+// dispatched either by subcommand or argv[0] basename.
 package main
 
 import (
 	"context"
 	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"strings"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/account"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 )
 
 func main() {
+	if handled, exitCode := runMulticall(context.Background(), os.Args, os.Stdin, os.Stdout, os.Stderr, slog.Default()); handled {
+		os.Exit(exitCode)
+	}
 	// TEAMHUB_COMPOSIO_BASE_URL points connected apps at a self-hosted
 	// Composio-compatible origin; the flag overrides the environment when it
 	// is set explicitly, and empty is the Composio API. The Connected Apps
@@ -53,6 +64,57 @@ func main() {
 		}
 		return application, nil
 	}))
+}
+
+// resolveMulticall inspects argv[0] (supporting symlink or hardlink invocation
+// under Windows and POSIX names) and argv[1] to decide whether this invocation
+// should run an embedded operator command instead of starting the HTTP server.
+func resolveMulticall(args []string) (command string, subArgs []string) {
+	if len(args) == 0 {
+		return "", nil
+	}
+	switch multicallBaseName(args[0]) {
+	case "migrate", "teamhub-migrate":
+		return "migrate", args[1:]
+	case "account", "teamhub-account":
+		return "account", args[1:]
+	}
+	if len(args) > 1 {
+		switch args[1] {
+		case "migrate", "account":
+			return args[1], args[2:]
+		}
+	}
+	return "", nil
+}
+
+func multicallBaseName(argv0 string) string {
+	idx := strings.LastIndexAny(argv0, `/\`)
+	base := argv0
+	if idx >= 0 {
+		base = argv0[idx+1:]
+	}
+	base = strings.ToLower(base)
+	return strings.TrimSuffix(base, ".exe")
+}
+
+func runMulticall(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, logger *slog.Logger) (bool, int) {
+	command, subArgs := resolveMulticall(args)
+	switch command {
+	case "migrate":
+		if err := migrations.RunCLI(ctx, logger); err != nil {
+			return true, 1
+		}
+		return true, 0
+	case "account":
+		if err := account.RunCLI(ctx, subArgs, stdin, stdout); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return true, 1
+		}
+		return true, 0
+	default:
+		return false, 0
+	}
 }
 
 // appDeps constructs runtime-wired application dependencies from cfg. Routine

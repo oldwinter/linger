@@ -1,0 +1,654 @@
+#!/usr/bin/env node
+// Pure Node.js anti-regression ratchet guards for LingerX.
+// Enforces monotonic ceilings and zero-debt security invariants that run
+// automatically in Evolution Ratchet CI without external dependencies.
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../..",
+);
+const DEFAULT_BASELINE_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "ratchet-baselines.json",
+);
+
+const SENSITIVE_FIELD_RE =
+  /\b(Secret|IngestPath|AccessToken|RefreshToken|PrivateKey|ApiKey|Password)\s*:\s*([^,\n}]+)/;
+const SAFE_REDACTED_VALUE_RE =
+  /^(?:""|``|[A-Za-z0-9_.]*(?:UIOnlyHint|Redacted|Masked)[A-Za-z0-9_]*)$/;
+const AGENT_HELPER_FN_RE =
+  /^(?:agent[A-Z]|.*AgentWebhook|.*AgentSecret|.*AgentToken)/;
+
+/**
+ * Strips Go line and block comments while preserving string literals and
+ * newline positions so reported line numbers stay exact.
+ */
+export function stripGoCommentsPreserveLines(source) {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : "";
+
+    // Raw string literal
+    if (ch === "`") {
+      out += ch;
+      i += 1;
+      while (i < n) {
+        out += source[i];
+        if (source[i] === "`") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Double-quoted string or rune literal
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < n) {
+        const cur = source[i];
+        out += cur;
+        if (cur === "\\" && i + 1 < n) {
+          i += 1;
+          out += source[i];
+          i += 1;
+          continue;
+        }
+        i += 1;
+        if (cur === quote) break;
+      }
+      continue;
+    }
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && source[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (i < n) {
+        if (source[i] === "*" && i + 1 < n && source[i + 1] === "/") {
+          out += "  ";
+          i += 2;
+          break;
+        }
+        out += source[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function walkGoFiles(absDir, repoRoot, out = []) {
+  if (!fs.existsSync(absDir)) return out;
+  const entries = fs.readdirSync(absDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const absPath = path.join(absDir, entry.name);
+    if (entry.isDirectory()) {
+      walkGoFiles(absPath, repoRoot, out);
+    } else if (entry.name.endsWith(".go") && !entry.name.endsWith("_test.go")) {
+      const relPath = path
+        .relative(repoRoot, absPath)
+        .split(path.sep)
+        .join("/");
+      out.push({ absPath, relPath });
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts a top-level Go function body (brace-balanced) from comment-stripped
+ * source, returning null if the function is not found.
+ */
+export function extractGoFunctionBody(strippedSource, fnName) {
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const sigRe = new RegExp(
+    `^func\\s+(?:\\([^)]*\\)\\s*)?${escaped}\\s*\\(`,
+    "m",
+  );
+  const match = sigRe.exec(strippedSource);
+  if (!match) return null;
+
+  let braceStart = -1;
+  let parenDepth = 0;
+  for (let i = match.index; i < strippedSource.length; i += 1) {
+    const ch = strippedSource[i];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    else if (ch === "{" && parenDepth === 0) {
+      braceStart = i;
+      break;
+    }
+  }
+  if (braceStart === -1) return null;
+
+  let depth = 0;
+  let inQuote = null;
+  for (let i = braceStart; i < strippedSource.length; i += 1) {
+    const ch = strippedSource[i];
+    if (inQuote) {
+      if (inQuote === "`") {
+        if (ch === "`") inQuote = null;
+      } else if (ch === "\\") {
+        i += 1;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return strippedSource.slice(braceStart, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+export function loadRatchetBaseline(baselinePath = DEFAULT_BASELINE_PATH) {
+  return JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+}
+
+/**
+ * Guard 1 (#922 class): Monotonic ceiling on subprocess spawn calls inside
+ * resident local-daemon polling packages (exec.Command* and runCommandBounded).
+ */
+export function checkDaemonPollingSpawns(
+  repoRoot = DEFAULT_REPO_ROOT,
+  baseline = loadRatchetBaseline(),
+) {
+  const violations = [];
+  const ratchetDownCandidates = [];
+  const dirs = baseline.daemon_polling_directories ?? [];
+  const limits = baseline.daemon_polling_spawns ?? {};
+  const measured = {};
+
+  for (const relDir of dirs) {
+    const absDir = path.join(repoRoot, relDir);
+    const files = walkGoFiles(absDir, repoRoot).sort((a, b) =>
+      a.relPath.localeCompare(b.relPath),
+    );
+    for (const file of files) {
+      const stripped = stripGoCommentsPreserveLines(
+        fs.readFileSync(file.absPath, "utf8"),
+      );
+      let execCommand = 0;
+      let runCommandBounded = 0;
+      for (const line of stripped.split("\n")) {
+        const trimmed = line.trim();
+        if (/\bexec\.Command(?:Context)?\s*\(/.test(trimmed)) {
+          execCommand += 1;
+        }
+        if (
+          /\brunCommandBounded\s*\(/.test(trimmed) &&
+          !/^func\s+runCommandBounded\b/.test(trimmed)
+        ) {
+          runCommandBounded += 1;
+        }
+      }
+      if (execCommand > 0 || runCommandBounded > 0) {
+        measured[file.relPath] = { execCommand, runCommandBounded };
+      }
+      const allowed = limits[file.relPath] ?? {
+        execCommand: 0,
+        runCommandBounded: 0,
+      };
+      if (execCommand > allowed.execCommand) {
+        violations.push(
+          `[daemon-polling-spawns] ${file.relPath}: exec.Command* count ${execCommand} exceeds ratchet ceiling ${allowed.execCommand}. Use native syscalls or review idle fork budget (#922).`,
+        );
+      }
+      if (runCommandBounded > allowed.runCommandBounded) {
+        violations.push(
+          `[daemon-polling-spawns] ${file.relPath}: runCommandBounded() count ${runCommandBounded} exceeds ratchet ceiling ${allowed.runCommandBounded}. Replace per-sample subprocess probes with native syscalls (#922).`,
+        );
+      }
+    }
+  }
+
+  for (const [relPath, cap] of Object.entries(limits)) {
+    const cur = measured[relPath] ?? { execCommand: 0, runCommandBounded: 0 };
+    if (
+      cur.execCommand < cap.execCommand ||
+      cur.runCommandBounded < cap.runCommandBounded
+    ) {
+      ratchetDownCandidates.push({
+        guard: "daemon-polling-spawns",
+        file: relPath,
+        baseline: cap,
+        actual: cur,
+      });
+    }
+  }
+
+  return {
+    id: "daemon-polling-spawns",
+    ok: violations.length === 0,
+    measured,
+    violations,
+    ratchetDownCandidates,
+  };
+}
+
+/**
+ * Guard 2 (#782 class): Monotonic ceiling on bare "/bin/ps" invocations in
+ * local-daemon so macOS Seatbelt sandboxes never regress to EPERM crashes.
+ */
+export function checkDaemonBinPsSites(
+  repoRoot = DEFAULT_REPO_ROOT,
+  baseline = loadRatchetBaseline(),
+) {
+  const violations = [];
+  const ratchetDownCandidates = [];
+  const limits = baseline.daemon_bin_ps_sites ?? {};
+  const measured = {};
+
+  const internalDir = path.join(
+    repoRoot,
+    "apps/computer/local-daemon/internal",
+  );
+  const files = walkGoFiles(internalDir, repoRoot).sort((a, b) =>
+    a.relPath.localeCompare(b.relPath),
+  );
+
+  for (const file of files) {
+    const stripped = stripGoCommentsPreserveLines(
+      fs.readFileSync(file.absPath, "utf8"),
+    );
+    let count = 0;
+    for (const line of stripped.split("\n")) {
+      if (/["`]\/bin\/ps["`]/.test(line)) {
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      measured[file.relPath] = count;
+    }
+    const allowed = limits[file.relPath] ?? 0;
+    if (count > allowed) {
+      violations.push(
+        `[daemon-bin-ps] ${file.relPath}: "/bin/ps" count ${count} exceeds ratchet ceiling ${allowed}. Use unix.SysctlKinfoProc on Darwin to avoid setuid sandbox EPERM (#782).`,
+      );
+    }
+  }
+
+  for (const [relPath, cap] of Object.entries(limits)) {
+    const cur = measured[relPath] ?? 0;
+    if (cur < cap) {
+      ratchetDownCandidates.push({
+        guard: "daemon-bin-ps",
+        file: relPath,
+        baseline: cap,
+        actual: cur,
+      });
+    }
+  }
+
+  return {
+    id: "daemon-bin-ps",
+    ok: violations.length === 0,
+    measured,
+    violations,
+    ratchetDownCandidates,
+  };
+}
+
+/**
+ * Guard 3 (#951 class): Caps frozenSpawnAllowlist entries in spawn_layout_test.go
+ * so raw exec.Command sites cannot silently bypass process.Prepare / HideWindow.
+ */
+export function checkDaemonSpawnAllowlistCeiling(
+  repoRoot = DEFAULT_REPO_ROOT,
+  baseline = loadRatchetBaseline(),
+) {
+  const violations = [];
+  const ratchetDownCandidates = [];
+  const relPath =
+    "apps/computer/local-daemon/internal/process/spawn_layout_test.go";
+  const absPath = path.join(repoRoot, relPath);
+  const cap = baseline.daemon_spawn_allowlist_max_entries;
+
+  if (!fs.existsSync(absPath)) {
+    violations.push(
+      `[daemon-spawn-allowlist] Missing required guard file: ${relPath}`,
+    );
+    return {
+      id: "daemon-spawn-allowlist",
+      ok: false,
+      measured: null,
+      violations,
+      ratchetDownCandidates,
+    };
+  }
+
+  const stripped = stripGoCommentsPreserveLines(
+    fs.readFileSync(absPath, "utf8"),
+  );
+  const blockMatch = stripped.match(
+    /var\s+frozenSpawnAllowlist\s*=\s*map\[string\]spawnAllowEntry\s*\{([\s\S]*?)\n\}/,
+  );
+  if (!blockMatch) {
+    violations.push(
+      `[daemon-spawn-allowlist] Could not locate frozenSpawnAllowlist map in ${relPath}`,
+    );
+    return {
+      id: "daemon-spawn-allowlist",
+      ok: false,
+      measured: null,
+      violations,
+      ratchetDownCandidates,
+    };
+  }
+
+  const entries = [...blockMatch[1].matchAll(/"([^"]+#[^"]+)"\s*:\s*\{/g)].map(
+    (m) => m[1],
+  );
+
+  if (entries.length > cap) {
+    violations.push(
+      `[daemon-spawn-allowlist] ${relPath} frozenSpawnAllowlist has ${entries.length} entries, exceeding ratchet ceiling ${cap}. Route new subprocesses through internal/process helpers (HideWindow / Job Object) instead of growing the allowlist (#951).`,
+    );
+  } else if (entries.length < cap) {
+    ratchetDownCandidates.push({
+      guard: "daemon-spawn-allowlist",
+      file: relPath,
+      baseline: cap,
+      actual: entries.length,
+    });
+  }
+
+  return {
+    id: "daemon-spawn-allowlist",
+    ok: violations.length === 0,
+    measured: entries.length,
+    violations,
+    ratchetDownCandidates,
+  };
+}
+
+/**
+ * Guard 4 (#931 class, zero-debt): Ensures TeamHub Agent API handlers and
+ * Agent response builders never assign plaintext secrets or raw ingest paths.
+ */
+export function checkAgentApiSecretIsolation(repoRoot = DEFAULT_REPO_ROOT) {
+  const violations = [];
+  const routesPath = path.join(
+    repoRoot,
+    "apps/teamhub/internal/app/routes_agent_api.go",
+  );
+  const appDir = path.join(repoRoot, "apps/teamhub/internal/app");
+
+  if (!fs.existsSync(routesPath)) {
+    violations.push(
+      "[agent-api-secret-isolation] Missing apps/teamhub/internal/app/routes_agent_api.go",
+    );
+    return {
+      id: "agent-api-secret-isolation",
+      ok: false,
+      measured: { handlersScanned: 0, safeRedactedFields: 0 },
+      violations,
+      ratchetDownCandidates: [],
+    };
+  }
+
+  const routesStripped = stripGoCommentsPreserveLines(
+    fs.readFileSync(routesPath, "utf8"),
+  );
+  const handlerNames = new Set(
+    [...routesStripped.matchAll(/\ba\.([A-Za-z0-9_]+)\s*\)/g)].map((m) => m[1]),
+  );
+
+  let safeRedactedFields = 0;
+  const goFiles = fs
+    .readdirSync(appDir)
+    .filter((f) => f.endsWith(".go") && !f.endsWith("_test.go"))
+    .sort();
+
+  for (const fileName of goFiles) {
+    const absPath = path.join(appDir, fileName);
+    const stripped = stripGoCommentsPreserveLines(
+      fs.readFileSync(absPath, "utf8"),
+    );
+    const lines = stripped.split("\n");
+    let currentFn = null;
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const fnMatch = lines[i].match(
+        /^func\s+(?:\([^)]*\)\s*)?([A-Za-z0-9_]+)\s*\(/,
+      );
+      if (fnMatch) {
+        currentFn = fnMatch[1];
+      }
+      if (
+        !currentFn ||
+        (!handlerNames.has(currentFn) && !AGENT_HELPER_FN_RE.test(currentFn))
+      ) {
+        continue;
+      }
+
+      const fieldMatch = lines[i].match(SENSITIVE_FIELD_RE);
+      if (!fieldMatch) continue;
+      const fieldName = fieldMatch[1];
+      const rhs = fieldMatch[2].trim();
+
+      if (SAFE_REDACTED_VALUE_RE.test(rhs)) {
+        safeRedactedFields += 1;
+      } else {
+        violations.push(
+          `[agent-api-secret-isolation] apps/teamhub/internal/app/${fileName}:${i + 1} (${currentFn}) assigns non-redacted ${fieldName}: ${rhs}. Enforce secret isolation on the server Agent API boundary, not only in CLI (#931).`,
+        );
+      }
+    }
+  }
+
+  return {
+    id: "agent-api-secret-isolation",
+    ok: violations.length === 0,
+    measured: {
+      handlersScanned: handlerNames.size,
+      safeRedactedFields,
+    },
+    violations,
+    ratchetDownCandidates: [],
+  };
+}
+
+/**
+ * Guard 5 (#928 class, zero-debt): Ensures Human and Agent avatar upload paths
+ * both route through full container + pixel decode normalization with zero raw
+ * WebP passthrough.
+ */
+export function checkAvatarValidationParity(repoRoot = DEFAULT_REPO_ROOT) {
+  const violations = [];
+  const avatarPath = path.join(
+    repoRoot,
+    "apps/teamhub/internal/agentregistry/agent_avatar.go",
+  );
+  const imagePath = path.join(
+    repoRoot,
+    "apps/teamhub/internal/agentregistry/agent_avatar_image.go",
+  );
+
+  for (const required of [avatarPath, imagePath]) {
+    if (!fs.existsSync(required)) {
+      violations.push(
+        `[avatar-validation-parity] Missing required file: ${path.relative(repoRoot, required)}`,
+      );
+    }
+  }
+  if (violations.length > 0) {
+    return {
+      id: "avatar-validation-parity",
+      ok: false,
+      measured: null,
+      violations,
+      ratchetDownCandidates: [],
+    };
+  }
+
+  const avatarStripped = stripGoCommentsPreserveLines(
+    fs.readFileSync(avatarPath, "utf8"),
+  );
+  const imageStripped = stripGoCommentsPreserveLines(
+    fs.readFileSync(imagePath, "utf8"),
+  );
+
+  const validFn = extractGoFunctionBody(
+    avatarStripped,
+    "ValidAgentAvatarImage",
+  );
+  if (!validFn || !/\bNormalizeUploadedAgentAvatarImage\s*\(/.test(validFn)) {
+    violations.push(
+      "[avatar-validation-parity] ValidAgentAvatarImage must delegate to NormalizeUploadedAgentAvatarImage (no regex/base64-only validation, #928).",
+    );
+  }
+
+  const updateFn = extractGoFunctionBody(
+    avatarStripped,
+    "UpdateTenantAgentAvatarTx",
+  );
+  if (!updateFn || !/\bNormalizeUploadedAgentAvatarImage\s*\(/.test(updateFn)) {
+    violations.push(
+      "[avatar-validation-parity] UpdateTenantAgentAvatarTx must sanitize Human avatar uploads via NormalizeUploadedAgentAvatarImage (#928).",
+    );
+  }
+
+  const normalizeFn = extractGoFunctionBody(
+    imageStripped,
+    "NormalizeUploadedAgentAvatarImage",
+  );
+  if (!normalizeFn) {
+    violations.push(
+      "[avatar-validation-parity] Could not locate NormalizeUploadedAgentAvatarImage in agent_avatar_image.go (#928).",
+    );
+  } else {
+    for (const requiredCall of [
+      "isSafePNGContainer",
+      "isSafeJPEGContainer",
+      "isSafeStaticWebPContainer",
+      "decodeAvatarImageConfig",
+    ]) {
+      if (!new RegExp(`\\b${requiredCall}\\s*\\(`).test(normalizeFn)) {
+        violations.push(
+          `[avatar-validation-parity] NormalizeUploadedAgentAvatarImage must invoke ${requiredCall}() (#928).`,
+        );
+      }
+    }
+    const decodeIdx = normalizeFn.indexOf("decodeAvatarImageConfig");
+    const preDecode =
+      decodeIdx >= 0 ? normalizeFn.slice(0, decodeIdx) : normalizeFn;
+    if (/\breturn\s+value\s*,/.test(preDecode)) {
+      violations.push(
+        "[avatar-validation-parity] NormalizeUploadedAgentAvatarImage must not early-return raw input value before pixel decoding (blocks WebP polyglot/EXIF/ANIM passthrough, #928).",
+      );
+    }
+  }
+
+  return {
+    id: "avatar-validation-parity",
+    ok: violations.length === 0,
+    measured: {
+      checkedFunctions: [
+        "ValidAgentAvatarImage",
+        "UpdateTenantAgentAvatarTx",
+        "NormalizeUploadedAgentAvatarImage",
+      ],
+    },
+    violations,
+    ratchetDownCandidates: [],
+  };
+}
+
+export function runAllAntiRegressionRatchets(
+  repoRoot = DEFAULT_REPO_ROOT,
+  baseline = loadRatchetBaseline(),
+) {
+  const checks = [
+    checkDaemonPollingSpawns(repoRoot, baseline),
+    checkDaemonBinPsSites(repoRoot, baseline),
+    checkDaemonSpawnAllowlistCeiling(repoRoot, baseline),
+    checkAgentApiSecretIsolation(repoRoot),
+    checkAvatarValidationParity(repoRoot),
+  ];
+  const violations = checks.flatMap((check) => check.violations);
+  const ratchetDownCandidates = checks.flatMap(
+    (check) => check.ratchetDownCandidates,
+  );
+  return {
+    ok: violations.length === 0,
+    checks,
+    violations,
+    ratchetDownCandidates,
+  };
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  const asJson = args.includes("--json");
+  const result = runAllAntiRegressionRatchets();
+
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    for (const check of result.checks) {
+      const status = check.ok ? "PASS" : "FAIL";
+      process.stdout.write(`${status} ${check.id}\n`);
+    }
+    if (result.ratchetDownCandidates.length > 0) {
+      process.stdout.write(
+        `\nRatchet-down candidates (${result.ratchetDownCandidates.length}) — consider tightening evolution/guards/ratchet-baselines.json:\n`,
+      );
+      for (const candidate of result.ratchetDownCandidates) {
+        process.stdout.write(
+          `  - [${candidate.guard}] ${candidate.file}: baseline=${JSON.stringify(candidate.baseline)} actual=${JSON.stringify(candidate.actual)}\n`,
+        );
+      }
+    }
+    if (result.violations.length > 0) {
+      process.stderr.write(
+        `\nAnti-regression ratchet violations (${result.violations.length}):\n`,
+      );
+      for (const violation of result.violations) {
+        process.stderr.write(`  - ${violation}\n`);
+      }
+    }
+  }
+  process.exitCode = result.ok ? 0 : 1;
+}
+
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  main();
+}

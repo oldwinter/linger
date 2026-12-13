@@ -51,6 +51,7 @@ export type {
 };
 
 export type DesktopThemePreference = "system" | "light" | "dark";
+export type DesktopInterfaceMode = "simple" | "expert";
 
 export interface DesktopMobileCompanionApi {
   getState(): Promise<MobileCompanionState>;
@@ -823,6 +824,12 @@ export interface LingerDesktopApi {
     get(): Promise<DesktopThemePreference>;
     set(preference: DesktopThemePreference): Promise<void>;
   };
+  // Active account interface mode ("simple" | "expert") synced with the tray
+  // while the main window is mounted; null clears the active account binding.
+  readonly interfaceMode?: {
+    report(mode: DesktopInterfaceMode | null): Promise<void>;
+    onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
+  };
   // Local LAN/Tailscale Mobile Companion pairing and device management bridge.
   readonly mobileCompanion?: DesktopMobileCompanionApi;
   // Tailscale Hub-and-Spoke multi-device mesh hosting and remote Hub joining.
@@ -1130,6 +1137,8 @@ export const IPC = {
   languageSet: "language.set",
   themeGet: "theme.get",
   themeSet: "theme.set",
+  interfaceModeReport: "interface-mode.report",
+  interfaceModeSetEvent: "interface-mode.set.event",
   mobileCompanionState: "desktop.mobile-companion.state",
   mobileCompanionStateEvent: "desktop.mobile-companion.state.event",
   mobileCompanionRun: "desktop.mobile-companion.run",

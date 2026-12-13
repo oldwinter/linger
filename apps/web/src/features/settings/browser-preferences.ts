@@ -17,6 +17,10 @@ import {
 import { clearLastRooms, hasLastRoom } from "@/features/rooms/last-room";
 import { clearRoomDrafts, hasRoomDrafts } from "@/features/rooms/room-drafts";
 import {
+  clearRoomDeckPreferences,
+  hasRoomDeckPreferences,
+} from "@/features/rooms/room-deck/room-deck-preferences";
+import {
   clearRoomMentionPreferences,
   hasRoomMentionPreferences,
 } from "@/features/rooms/room-mention-snooze";
@@ -72,6 +76,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRoomDrafts,
     label: "Composer drafts",
     module: "features/rooms/room-drafts.ts",
+  },
+  {
+    clear: clearRoomDeckPreferences,
+    hasAnything: hasRoomDeckPreferences,
+    label: "Room discovery stage style and audio",
+    module: "features/rooms/room-deck/room-deck-preferences.ts",
   },
   {
     clear: clearRoomMentionPreferences,

@@ -6,6 +6,7 @@ import {
   supportsFramelessVoiceIsland,
   type ComputerStatus,
   type DesktopDriverInstallState,
+  type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
   type DesktopQuickNoteShortcutState,
   type DesktopSettings,
@@ -195,6 +196,17 @@ const api: LingerDesktopApi = {
   theme: {
     get: () => ipcRenderer.invoke(IPC.themeGet),
     set: (preference) => ipcRenderer.invoke(IPC.themeSet, preference),
+  },
+  interfaceMode: {
+    report: (mode) => ipcRenderer.invoke(IPC.interfaceModeReport, mode),
+    onSet: (callback) => {
+      const listener = (_event: unknown, mode: DesktopInterfaceMode): void =>
+        callback(mode);
+      ipcRenderer.on(IPC.interfaceModeSetEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.interfaceModeSetEvent, listener);
+      };
+    },
   },
   mobileCompanion: {
     getState: () => ipcRenderer.invoke(IPC.mobileCompanionState),

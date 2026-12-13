@@ -17,11 +17,11 @@ InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 !define APP_ID "dev.oldwinter.lingerx.desktop"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 RequestExecutionLevel user
-; Use zlib without datablock deduplication: single-threaded LZMA spends
-; minutes re-compressing bundled archives, and datablock optimization scans
-; quadratically across the thousands of files in computer-tools.
-SetCompressor zlib
-SetDatablockOptimize off
+; Use solid LZMA compression with datablock deduplication so identical
+; binaries and DLLs are stored once and compressible payloads share one solid
+; stream (well within NSIS's 2 GiB datablock limit).
+SetCompressor /SOLID lzma
+SetDatablockOptimize on
 
 VIProductVersion "${NUMERIC_VERSION}.0"
 VIAddVersionKey "ProductName" "LingerX"
@@ -367,8 +367,8 @@ Section "LingerX"
   ; An update replaces the whole app folder.
   StrCpy $Replacing 1
   RMDir /r "$INSTDIR\resources"
-  ; Exclude pre-compressed archives from zlib compression so packaging and
-  ; install avoid wasting CPU re-compressing and re-inflating them.
+  ; Group pre-compressed archives after regular files so they do not pollute
+  ; the solid LZMA dictionary mid-stream.
   File /r /x *.tar.gz /x *.tar.zst /x *.tgz /x *.zip "${STAGE}\*"
   SetOutPath "$INSTDIR"
   SetCompress off

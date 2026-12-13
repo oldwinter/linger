@@ -346,6 +346,25 @@ export function desktopPinnedCards(): DesktopPinnedCardsApi | undefined {
     : undefined;
 }
 
+export type DesktopInterfaceMode = "simple" | "expert";
+
+export interface DesktopInterfaceModeApi {
+  report(mode: DesktopInterfaceMode | null): Promise<void>;
+  onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
+}
+
+/** Active account interface mode sync bridge when running in LingerX Desktop. */
+export function desktopInterfaceMode(): DesktopInterfaceModeApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { interfaceMode?: DesktopInterfaceModeApi } }
+  ).lingerDesktop?.interfaceMode;
+  return typeof candidate?.report === "function" &&
+    typeof candidate?.onSet === "function"
+    ? candidate
+    : undefined;
+}
+
 /** Subscribes to main-process navigation requests (e.g. macOS menu Settings…). */
 export function subscribeDesktopWindowNavigate(
   callback: (path: string) => void,

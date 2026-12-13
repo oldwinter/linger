@@ -37,6 +37,7 @@ import { useT } from "@/i18n/use-translation";
 import { Button } from "@/components/ui/button";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
 import { ChannelBrandIcon } from "../channel-icon";
 import { useRoomOutletContext } from "../room-connectivity";
@@ -428,6 +429,7 @@ export function RoomChatComposerSection({
     recentEvents: airlockOverview?.recent_events,
     roomId,
   });
+  const localJuryEnabled = useExperimentalFeature("local-jury");
   const [juryDialogState, setJuryDialogState] = useState<{
     readonly open: boolean;
     readonly seedTopic: string;
@@ -509,16 +511,20 @@ export function RoomChatComposerSection({
             },
           ]
         : []),
-      {
-        id: "jury",
-        command: t(localJuryEntryMessages.slashJuryCommand),
-        title: t(localJuryEntryMessages.slashJuryTitle),
-        description: t(localJuryEntryMessages.slashJuryDescription),
-        hint: t(localJuryEntryMessages.slashJuryHint),
-        icon: JudgeIcon,
-        keywords: ["jury", "debate", "vote", "verdict", "arena"],
-        onSelect: (remainder) => openJuryDialog(remainder),
-      },
+      ...(localJuryEnabled
+        ? [
+            {
+              id: "jury",
+              command: t(localJuryEntryMessages.slashJuryCommand),
+              title: t(localJuryEntryMessages.slashJuryTitle),
+              description: t(localJuryEntryMessages.slashJuryDescription),
+              hint: t(localJuryEntryMessages.slashJuryHint),
+              icon: JudgeIcon,
+              keywords: ["jury", "debate", "vote", "verdict", "arena"],
+              onSelect: (remainder: string) => openJuryDialog(remainder),
+            },
+          ]
+        : []),
       {
         id: "skills",
         command: t(composerMessages.slashSkillsCommand),
@@ -533,6 +539,7 @@ export function RoomChatComposerSection({
     [
       activeSteerableAgentId,
       btwShortcut,
+      localJuryEnabled,
       openBtwCabin,
       openJuryDialog,
       openManageSkills,
@@ -981,7 +988,7 @@ export function RoomChatComposerSection({
               draftBody={deferredDraftBody}
               onChannelSync={handleChannelSync}
               onDraftCheckerSync={handleDraftCheckerSync}
-              onOpenJury={openJuryDialog}
+              onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
               onOverviewSync={handleOverviewSync}
               onReplaceDraftBody={handleReplaceDraftBody}
               roomId={roomId}
@@ -1105,7 +1112,7 @@ export function RoomChatComposerSection({
             )}
         </>
       )}
-      {juryDialogState.open ? (
+      {localJuryEnabled && juryDialogState.open ? (
         <Suspense fallback={null}>
           <JuryComposerDialog
             activeLocalModelId={

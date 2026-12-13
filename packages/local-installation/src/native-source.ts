@@ -51,7 +51,10 @@ import {
 } from "./release-descriptor.js";
 import { readPrivate } from "./private-files.js";
 import { readUserEnvironment } from "./user-environment.js";
-import { checkTeamhubBinaries } from "./teamhub-binaries.js";
+import {
+  checkTeamhubBinaries,
+  resolveTeamhubSubcommand,
+} from "./teamhub-binaries.js";
 import { sourceRegion } from "@linger/service-kit";
 import { npmRegistryEnvironment } from "./npm-registry.js";
 import {
@@ -239,19 +242,8 @@ export function planBundleNativeCommand(
         },
       };
     case "migrate":
-      return {
-        command: path.join(teamhubDir, exe("migrate")),
-        args: [],
-        cwd: teamhubDir,
-        env: {},
-      };
     case "account":
-      return {
-        command: path.join(teamhubDir, exe("account")),
-        args: [],
-        cwd: teamhubDir,
-        env: {},
-      };
+      return resolveTeamhubSubcommand(teamhubDir, operation, platform);
   }
 }
 

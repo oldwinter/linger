@@ -790,7 +790,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.localAiControl != nil {
 		go func() {
 			defer close(meshDone)
-			d.localAiControl.RunComputeMeshLoop(meshCtx)
+			d.localAiControl.RunAdaptiveComputeMeshLoop(meshCtx)
 		}()
 	} else {
 		close(meshDone)

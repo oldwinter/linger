@@ -29,6 +29,7 @@ import {
 
 import { DesktopBarSlot } from "@/app/desktop-frame";
 import {
+  desktopInterfaceMode,
   isDesktopShell,
   subscribeDesktopPocketNoteUpdated,
   subscribeDesktopWindowNavigate,
@@ -42,6 +43,7 @@ import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
+import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
@@ -610,6 +612,24 @@ function RoomShellContent({
   const inChat = !!useMatch("/t/:tenantId/rooms/:roomId/chat");
   const preferences = useInterfacePreferences(identity.account.id);
   const simpleChat = preferences.simple && inChat;
+  const desktopMode = preferences.simple ? "simple" : "expert";
+  const chooseInterfaceMode = preferences.choose;
+  useEffect(() => {
+    const api = desktopInterfaceMode();
+    if (!api) return;
+    void Promise.resolve(api.report(desktopMode)).catch(() => undefined);
+  }, [desktopMode]);
+  useEffect(() => {
+    const api = desktopInterfaceMode();
+    if (!api) return;
+    const unsubscribe = api.onSet((mode) => {
+      chooseInterfaceMode(mode);
+    });
+    return () => {
+      unsubscribe();
+      void Promise.resolve(api.report(null)).catch(() => undefined);
+    };
+  }, [chooseInterfaceMode]);
   const openMobileNavigation = useCallback(
     () => setMobileNavigationOpen(true),
     [],
@@ -829,6 +849,26 @@ function RoomShellContent({
           setAccountMenuOpen(false);
           setMobileNavigationOpen(false);
           setHelperDialogMode({ mode: "create" });
+          return;
+        }
+        if (path === "/settings/network") {
+          void navigate(
+            `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`,
+          );
+          return;
+        }
+        if (path === "/library/pinned-cards") {
+          void navigate(
+            `/t/${encodeURIComponent(tenantId)}/library/pinned-cards`,
+          );
+          return;
+        }
+        if (path === "/__terminals") {
+          if (inert) return;
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setMobileNavigationOpen(false);
+          openTerminal();
           return;
         }
         const terminal = desktopTerminalTarget(path, tenantId);
@@ -1383,7 +1423,9 @@ function RoomShellContent({
         pending: needsYouCount,
       }}
     >
-      {shell}
+      <ExperimentalFeaturesProvider accountId={safeIdentity.account.id}>
+        {shell}
+      </ExperimentalFeaturesProvider>
     </InterfaceContext>
   );
 }

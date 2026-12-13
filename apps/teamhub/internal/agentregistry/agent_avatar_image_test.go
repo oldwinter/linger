@@ -3,6 +3,8 @@ package agentregistry
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -136,27 +138,121 @@ func TestNormalizeUploadedAgentAvatarImageAcceptsJPEGAndValidWebPAndRejectsUnsaf
 		t.Fatalf("expected valid JPEG normalization, err=%v", err)
 	}
 
-	// Minimal valid WebP RIFF container under limit.
-	webpBytes := []byte{'R', 'I', 'F', 'F', 8, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
-	webpURL := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(webpBytes)
-	normWebP, _, err := NormalizeUploadedAgentAvatarImage(webpURL)
-	if err != nil || normWebP != webpURL {
-		t.Fatalf("expected valid WebP passthrough, got %q err=%v", normWebP, err)
-	}
-
-	// Reject malformed / unsafe payloads.
-	badInputs := []string{
-		"data:image/svg+xml;base64,PHN2Zz4=",
-		"data:image/gif;base64,R0lGODlh",
-		"data:image/png;base64,not valid base64",
-		"data:image/png;base64,AAAA\nBBBB",
-		"data:image/webp;base64," + base64.StdEncoding.EncodeToString([]byte("NOT_WEBP_HEADER")),
-	}
-	for _, bad := range badInputs {
-		if _, _, err := NormalizeUploadedAgentAvatarImage(bad); err == nil {
-			t.Errorf("expected error for invalid payload %q", bad)
+	// Valid static WebP (opaque VP8L, transparent VP8L, lossy VP8) must decode,
+	// re-encode to safe static PNG/JPEG (never verbatim passthrough), and compute dominantHex.
+	for name, b64 := range map[string]struct {
+		raw        string
+		wantPrefix string
+	}{
+		"opaque_vp8l": {testValidOpaqueWebPBase64, "data:image/jpeg;base64,"},
+		"alpha_vp8l":  {testValidAlphaWebPBase64, "data:image/png;base64,"},
+		"opaque_vp8":  {testValidLossyWebPBase64, "data:image/jpeg;base64,"},
+	} {
+		inputURL := "data:image/webp;base64," + b64.raw
+		normWebP, domHex, err := NormalizeUploadedAgentAvatarImage(inputURL)
+		if err != nil {
+			t.Fatalf("%s: expected valid static WebP normalization, err=%v", name, err)
+		}
+		if normWebP == inputURL || !strings.HasPrefix(normWebP, b64.wantPrefix) {
+			t.Fatalf("%s: expected re-encoded %s, got prefix %q", name, b64.wantPrefix, normWebP[:min(32, len(normWebP))])
+		}
+		if len(domHex) != 6 {
+			t.Fatalf("%s: expected 6-hex dominant color, got %q", name, domHex)
+		}
+		if !ValidAgentAvatarImage(normWebP) {
+			t.Fatalf("%s: normalized WebP failed ValidAgentAvatarImage", name)
 		}
 	}
+
+	// Extended VP8X static WebP with EXIF GPS metadata must strip EXIF on re-encode
+	// and still compute dominantHex.
+	vp8lRaw, err := base64.StdEncoding.DecodeString(testValidOpaqueWebPBase64)
+	if err != nil {
+		t.Fatalf("decode vp8l fixture: %v", err)
+	}
+	vp8lChunk := vp8lRaw[12:] // VP8L header + payload + pad
+	vp8xWithEXIF := buildTestVP8XWebP(0x08, 16, 16, vp8lChunk, buildRIFFChunk("EXIF", []byte("GPS_LAT=37.7749;GPS_LON=-122.4194")))
+	normEXIF, exifDomHex, err := NormalizeUploadedAgentAvatarImage("data:image/webp;base64," + base64.StdEncoding.EncodeToString(vp8xWithEXIF))
+	if err != nil {
+		t.Fatalf("expected valid VP8X+EXIF static WebP to normalize, err=%v", err)
+	}
+	_, normEXIFBytes, ok := decodeAgentAvatarImage(normEXIF)
+	if !ok || bytes.Contains(normEXIFBytes, []byte("GPS_LAT")) || bytes.Contains(normEXIFBytes, []byte("EXIF")) {
+		t.Fatalf("expected EXIF GPS metadata stripped after re-encoding")
+	}
+	if len(exifDomHex) != 6 {
+		t.Fatalf("expected dominant color extracted from VP8X+EXIF WebP, got %q", exifDomHex)
+	}
+
+	// Reject malformed / polyglot / animated / decoding-bomb / trailing-byte payloads.
+	polyglot12 := append([]byte{'R', 'I', 'F', 'F', 4, 0, 0, 0, 'W', 'E', 'B', 'P'}, []byte("<html><script>alert('xss')</script></html>")...)
+	trailingWebP := append(append([]byte(nil), vp8lRaw...), []byte("<script>alert(1)</script>")...)
+	unknownChunkWebP := buildTestVP8XWebP(0x00, 16, 16, vp8lChunk, buildRIFFChunk("HTML", []byte("<script>alert(1)</script>")))
+	animWebP := buildTestVP8XWebP(0x02, 16, 16, buildRIFFChunk("ANIM", make([]byte, 6)), vp8lChunk)
+	bombWebP := buildTestVP8XWebP(0x00, 16384, 16384, vp8lChunk)
+	stubWebP16 := []byte{'R', 'I', 'F', 'F', 8, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+	trailingJPEG := append(append([]byte(nil), jpegBuf.Bytes()...), []byte("<script>alert(1)</script>\xff\xd9")...)
+
+	badInputs := map[string]string{
+		"svg":                "data:image/svg+xml;base64,PHN2Zz4=",
+		"gif":                "data:image/gif;base64,R0lGODlh",
+		"invalid_base64":     "data:image/png;base64,not valid base64",
+		"newline_base64":     "data:image/png;base64,AAAA\nBBBB",
+		"html_as_png":        "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("<html><script>alert('xss')</script></html>")),
+		"not_webp_header":    "data:image/webp;base64," + base64.StdEncoding.EncodeToString([]byte("NOT_WEBP_HEADER")),
+		"webp_16byte_stub":   "data:image/webp;base64," + base64.StdEncoding.EncodeToString(stubWebP16),
+		"webp_12b_polyglot":  "data:image/webp;base64," + base64.StdEncoding.EncodeToString(polyglot12),
+		"webp_trailing_html": "data:image/webp;base64," + base64.StdEncoding.EncodeToString(trailingWebP),
+		"webp_unknown_chunk": "data:image/webp;base64," + base64.StdEncoding.EncodeToString(unknownChunkWebP),
+		"webp_animated":      "data:image/webp;base64," + base64.StdEncoding.EncodeToString(animWebP),
+		"webp_vp8x_bomb":     "data:image/webp;base64," + base64.StdEncoding.EncodeToString(bombWebP),
+		"jpeg_polyglot":      "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(trailingJPEG),
+	}
+	for name, bad := range badInputs {
+		if _, _, err := NormalizeUploadedAgentAvatarImage(bad); err == nil {
+			t.Errorf("%s: expected error for invalid payload", name)
+		}
+	}
+}
+
+func buildRIFFChunk(fourCC string, payload []byte) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(fourCC)
+	var size [4]byte
+	binary.LittleEndian.PutUint32(size[:], uint32(len(payload)))
+	buf.Write(size[:])
+	buf.Write(payload)
+	if len(payload)&1 == 1 {
+		buf.WriteByte(0)
+	}
+	return buf.Bytes()
+}
+
+func buildTestVP8XWebP(flags byte, width, height uint32, chunks ...[]byte) []byte {
+	vp8xPayload := make([]byte, 10)
+	vp8xPayload[0] = flags
+	wMinus1 := width - 1
+	hMinus1 := height - 1
+	vp8xPayload[4] = byte(wMinus1)
+	vp8xPayload[5] = byte(wMinus1 >> 8)
+	vp8xPayload[6] = byte(wMinus1 >> 16)
+	vp8xPayload[7] = byte(hMinus1)
+	vp8xPayload[8] = byte(hMinus1 >> 8)
+	vp8xPayload[9] = byte(hMinus1 >> 16)
+
+	var body bytes.Buffer
+	body.WriteString("WEBP")
+	body.Write(buildRIFFChunk("VP8X", vp8xPayload))
+	for _, chunk := range chunks {
+		body.Write(chunk)
+	}
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	var riffSize [4]byte
+	binary.LittleEndian.PutUint32(riffSize[:], uint32(body.Len()))
+	out.Write(riffSize[:])
+	out.Write(body.Bytes())
+	return out.Bytes()
 }
 
 func TestComputeNextAgentAvatarMutationTransitions(t *testing.T) {
@@ -226,5 +322,26 @@ func TestComputeNextAgentAvatarMutationTransitions(t *testing.T) {
 	)
 	if err != nil || key != "figure:whale:216A7A" || !mut.clear {
 		t.Fatalf("switch to figure got key=%q mut=%+v err=%v", key, mut, err)
+	}
+
+	// 5. Reject dangling image:<HEX> key when no avatar image exists and none is uploaded.
+	danglingKey := "image:FF00AA"
+	if _, _, err := computeNextAgentAvatarMutation(
+		currentFigure,
+		api.AgentUpdateAgentAvatarRequest{AvatarKey: &danglingKey},
+		"", "", "", "", nil,
+	); !errors.Is(err, ErrAgentAvatarInvalid) {
+		t.Fatalf("expected ErrAgentAvatarInvalid for dangling image key, got %v", err)
+	}
+
+	// 6. Allow explicit image:<HEX> key when the Agent already has an uploaded image.
+	recolorKey := "image:FF00AA"
+	key, mut, err = computeNextAgentAvatarMutation(
+		currentImage,
+		api.AgentUpdateAgentAvatarRequest{AvatarKey: &recolorKey},
+		"", "", "", "", nil,
+	)
+	if err != nil || key != "image:FF00AA" || mut.clear || mut.upsert != "" {
+		t.Fatalf("explicit image key with existing image got key=%q mut=%+v err=%v", key, mut, err)
 	}
 }

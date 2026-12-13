@@ -25,17 +25,3 @@ func TestRunRejectsIncompleteCommandsBeforeConnecting(t *testing.T) {
 		})
 	}
 }
-
-func TestReadPasswordStripsOneLineEnding(t *testing.T) {
-	for input, want := range map[string]string{
-		"secret-pass\n":   "secret-pass",
-		"secret-pass\r\n": "secret-pass",
-		"secret-pass":     "secret-pass",
-		" spaced pass \n": " spaced pass ",
-	} {
-		got, err := readPassword(strings.NewReader(input))
-		if err != nil || got != want {
-			t.Fatalf("readPassword(%q) = %q, %v; want %q", input, got, err, want)
-		}
-	}
-}

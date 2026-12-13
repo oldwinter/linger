@@ -1,0 +1,33 @@
+# LingerX Anti-Regression Ratchet Guards (`evolution/guards/`)
+
+Zero-dependency Node.js static and contract ratchet guards automatically executed by `.github/workflows/evolution-ratchet.yml` on every pull request (`find evolution -type f -name '*.test.mjs'`).
+
+## Design Principle
+
+Every guard encodes a real production or chaos-testing regression class into a deterministic, low-false-positive pre-merge check without modifying protected evaluator thresholds in `evolution/policy.json`:
+
+- **Monotonic ceiling ratchets** (`actual <= baseline`): block any new regression immediately while keeping parallel remediation PRs green when they shrink legacy debt (emitting `ratchetDownCandidates` so baselines can be tightened afterward).
+- **Zero-debt security invariants** (`0` allowed violations): permanently lock hardened server-side security boundaries once fixed on `main`.
+
+## Active Guards
+
+| Guard ID                     | Incident Class  | Mode              | What It Enforces                                                                                                                                                                                                                                                    |
+| ---------------------------- | --------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `daemon-polling-spawns`      | `#922`          | Monotonic ceiling | Caps `exec.Command*` and `runCommandBounded()` call sites inside resident polling packages (`internal/telemetry`, `internal/computemesh`, `internal/daemon`, `internal/lookaroundprobe`).                                                                           |
+| `daemon-bin-ps`              | `#782`          | Monotonic ceiling | Blocks new bare `"/bin/ps"` invocations in `apps/computer/local-daemon/internal/` to prevent setuid sandbox `EPERM` crashes on macOS.                                                                                                                               |
+| `daemon-spawn-allowlist`     | `#951`          | Monotonic ceiling | Caps `frozenSpawnAllowlist` entries in `internal/process/spawn_layout_test.go` so new subprocesses use `internal/process` helpers (`HideWindow` / Job Object).                                                                                                      |
+| `agent-api-secret-isolation` | `#931` / `#971` | Zero-debt         | Scans every handler registered in `routes_agent_api.go` and Agent response builders to ensure sensitive fields (`Secret`, `IngestPath`, `AccessToken`, `RefreshToken`, `PrivateKey`, `ApiKey`, `Password`) are never returned in plaintext.                         |
+| `avatar-validation-parity`   | `#928` / `#971` | Zero-debt         | Enforces that both Human (`UpdateTenantAgentAvatarTx`) and shared (`ValidAgentAvatarImage`) avatar upload paths route through `NormalizeUploadedAgentAvatarImage` with strict PNG/JPEG/WebP container validation and full pixel decoding (no raw WebP passthrough). |
+
+## Local Execution
+
+```bash
+# Run CLI summary (exits 0 on pass, 1 on violation)
+node evolution/guards/anti-regression-ratchet.mjs
+
+# Run JSON output for automation / ratchet-down checks
+node evolution/guards/anti-regression-ratchet.mjs --json
+
+# Run full test suite (live repo checks + synthetic regression-catch fixtures)
+node --test evolution/guards/anti-regression-ratchet.test.mjs
+```

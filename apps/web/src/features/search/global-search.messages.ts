@@ -76,6 +76,8 @@ export const searchMessages = defineMessages("search", {
   actionToggleAppearanceDetail: "Switch between Dark and Light mode",
   actionJumpCatchUp: "Jump to Catch up",
   actionJumpCatchUpDetail: "Walk through unread chats & mentions",
+  actionSurpriseMe: "Surprise me",
+  actionSurpriseMeDetail: "Spin your Rooms for serendipity or a quick check-in",
   actionNewRoom: "New Room",
   actionNewRoomDetail: "Start a new conversation or group Room",
   actionNewWorkItem: "New Work Item",

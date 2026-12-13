@@ -1,12 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { closeTearOff, openTearOff } from "./tear-off";
 import { TearOffHost } from "./tear-off-host";
 
 it("loads the editor on demand, retries a failed import and keeps the source text out of cache keys", async () => {
+  setExperimentalFeatureEnabled(undefined, "tear-off-pinned-cards", true);
   const runtime = createTestTeamHubRuntime();
   const tenantId = runtime.seed.tenant.id;
   const client = new QueryClient();

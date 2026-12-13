@@ -12,6 +12,7 @@ enum class SettingsDetailSection {
     EDGE_AI,
     PRIVACY_ROUTER,
     PUSH_NOTIFICATIONS,
+    LABS,
 }
 
 // --- 1. Proactive Rules DTOs & Helpers ---

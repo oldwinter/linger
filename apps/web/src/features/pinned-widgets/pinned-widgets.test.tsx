@@ -13,6 +13,7 @@ import type {
   DesktopPinnedCardState,
   DesktopPinnedCardsApi,
 } from "@/app/desktop-shell";
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { MessageHtmlFragment } from "@/features/rooms/chat/message-html-fragment";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -204,6 +205,7 @@ describe("Pinned Live Cards (#06-A)", () => {
         return new Response(null, { status: 204 });
       });
 
+    setExperimentalFeatureEnabled(undefined, "tear-off-pinned-cards", true);
     render(
       <MemoryRouter>
         <QueryClientProvider client={createQueryClient()}>
@@ -222,7 +224,7 @@ describe("Pinned Live Cards (#06-A)", () => {
       </MemoryRouter>,
     );
 
-    const pinButton = screen.getByTestId("fragment-pin-button");
+    const pinButton = await screen.findByTestId("fragment-pin-button");
     expect(pinButton).toBeVisible();
     // Permanent lightweight button — never hidden with opacity-0.
     expect(pinButton.className).not.toContain("opacity-0");
@@ -268,6 +270,7 @@ describe("Pinned Live Cards (#06-A)", () => {
         return teamHubErrorResponse(409, "PINNED_WIDGET_LIMIT_REACHED");
       });
 
+    setExperimentalFeatureEnabled(undefined, "tear-off-pinned-cards", true);
     const oversized = `<div>${"x".repeat(MAX_PINNED_WIDGET_HTML_BYTES + 16)}</div>`;
     const { rerender } = render(
       <MemoryRouter>
@@ -287,7 +290,7 @@ describe("Pinned Live Cards (#06-A)", () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByTestId("fragment-pin-button"));
+    fireEvent.click(await screen.findByTestId("fragment-pin-button"));
     expect(await screen.findByRole("alert")).toHaveTextContent("128 KiB");
     expect(postCount).toBe(0);
 
@@ -309,7 +312,7 @@ describe("Pinned Live Cards (#06-A)", () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByTestId("fragment-pin-button"));
+    fireEvent.click(await screen.findByTestId("fragment-pin-button"));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "20 pinned live cards",
     );

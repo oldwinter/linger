@@ -8,10 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/livekit/protocol/livekit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
-	"google.golang.org/protobuf/proto"
 )
 
 var errVoiceStagingUnavailable = errors.New("voice staging unavailable")
@@ -41,9 +39,9 @@ func newUnsettledStop(t *testing.T) *unsettledStop {
 	t.Helper()
 	env, q, capture, epoch := newVoiceRecoveryLifecycle(t)
 	recorder := newVoiceRecorderRoom(t, env.pool)
-	recorder.handle = func(path string, _ []byte) proto.Message {
+	recorder.handle = func(path string, _ []byte) any {
 		if strings.HasSuffix(path, "/DeleteRoom") {
-			return &livekit.DeleteRoomResponse{}
+			return map[string]any{}
 		}
 		return nil
 	}

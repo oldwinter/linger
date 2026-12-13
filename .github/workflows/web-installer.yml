@@ -1,0 +1,85 @@
+name: Web Installer CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    paths:
+      - "apps/web-installer/**"
+      - ".github/workflows/web-installer.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/web-installer/**"
+      - ".github/workflows/web-installer.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-installer-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify-linux:
+    name: web-installer (linux + 3-platform cross-build)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: "false"
+          install: "false"
+          go: "true"
+          go-version-file: apps/web-installer/go.mod
+      - name: Run web-installer verification and size gate
+        run: bash apps/web-installer/scripts/verify.sh
+      - name: Smoke test built Linux binary
+        run: apps/web-installer/dist/LingerX-Installer-linux-x64 --version --json
+
+  verify-macos:
+    name: web-installer (macos ULMO dmg + size gate)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: "false"
+          install: "false"
+          go: "true"
+          go-version-file: apps/web-installer/go.mod
+      - name: Run macOS tests, ULMO DMG build, and size gate
+        run: |
+          set -euo pipefail
+          bash apps/web-installer/scripts/verify.sh
+          hdiutil verify apps/web-installer/dist/LingerX-Installer-macos-arm64.dmg
+
+  verify-windows:
+    name: web-installer (windows tests + exe smoke)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: "false"
+          install: "false"
+          go: "true"
+          go-version-file: apps/web-installer/go.mod
+      - name: Run Go tests on Windows and smoke test exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd apps/web-installer
+          CGO_ENABLED=0 go test -trimpath -count=1 ./...
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/LingerX-Installer-windows-x64.exe ./cmd/lingerx-installer
+          ./dist/LingerX-Installer-windows-x64.exe --version --json
+          size="$(wc -c < dist/LingerX-Installer-windows-x64.exe | tr -d ' ')"
+          echo "Windows exe size: ${size} bytes"
+          test "$size" -le 10000000

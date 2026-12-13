@@ -79,6 +79,95 @@ function resolvePackageDir(fromFile, name) {
   }
 }
 
+// Minimal 2D DOMMatrix and Path2D polyfill for pdfjs-dist@6 in Node when
+// @napi-rs/canvas is omitted. pdf.mjs evaluates `new DOMMatrix()` at module
+// load time even when callers only extract text via page.getTextContent().
+const PDFJS_DOM_POLYFILL_ID = "linger:pdfjs-dom-polyfill";
+const PDFJS_DOM_POLYFILL_SOURCE = `
+if (typeof globalThis.DOMMatrix === "undefined") {
+  class LingerDOMMatrix {
+    constructor(init) {
+      this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0;
+      this.is2D = true;
+      if (init && typeof init === "object") {
+        if (typeof init.length === "number") {
+          if (init.length === 6) {
+            [this.a, this.b, this.c, this.d, this.e, this.f] = init;
+          } else if (init.length === 16) {
+            this.a = init[0]; this.b = init[1];
+            this.c = init[4]; this.d = init[5];
+            this.e = init[12]; this.f = init[13];
+          }
+        } else if ("a" in init) {
+          this.a = init.a ?? 1; this.b = init.b ?? 0;
+          this.c = init.c ?? 0; this.d = init.d ?? 1;
+          this.e = init.e ?? 0; this.f = init.f ?? 0;
+        }
+      }
+    }
+    get m11() { return this.a; } set m11(v) { this.a = v; }
+    get m12() { return this.b; } set m12(v) { this.b = v; }
+    get m21() { return this.c; } set m21(v) { this.c = v; }
+    get m22() { return this.d; } set m22(v) { this.d = v; }
+    get m41() { return this.e; } set m41(v) { this.e = v; }
+    get m42() { return this.f; } set m42(v) { this.f = v; }
+    multiplySelf(other) {
+      const m = other instanceof LingerDOMMatrix ? other : new LingerDOMMatrix(other);
+      const { a, b, c, d, e, f } = this;
+      this.a = a * m.a + c * m.b;
+      this.b = b * m.a + d * m.b;
+      this.c = a * m.c + c * m.d;
+      this.d = b * m.c + d * m.d;
+      this.e = a * m.e + c * m.f + e;
+      this.f = b * m.e + d * m.f + f;
+      return this;
+    }
+    preMultiplySelf(other) {
+      const m = other instanceof LingerDOMMatrix ? other : new LingerDOMMatrix(other);
+      const { a, b, c, d, e, f } = this;
+      this.a = m.a * a + m.c * b;
+      this.b = m.b * a + m.d * b;
+      this.c = m.a * c + m.c * d;
+      this.d = m.b * c + m.d * d;
+      this.e = m.a * e + m.c * f + m.e;
+      this.f = m.b * e + m.d * f + m.f;
+      return this;
+    }
+    translateSelf(tx = 0, ty = 0) {
+      return this.multiplySelf({ a: 1, b: 0, c: 0, d: 1, e: tx, f: ty });
+    }
+    scaleSelf(sx = 1, sy = sx) {
+      return this.multiplySelf({ a: sx, b: 0, c: 0, d: sy, e: 0, f: 0 });
+    }
+    invertSelf() {
+      const { a, b, c, d, e, f } = this;
+      const det = a * d - b * c;
+      if (!det) {
+        this.a = this.b = this.c = this.d = this.e = this.f = Number.NaN;
+        return this;
+      }
+      this.a = d / det;
+      this.b = -b / det;
+      this.c = -c / det;
+      this.d = a / det;
+      this.e = (c * f - d * e) / det;
+      this.f = (b * e - a * f) / det;
+      return this;
+    }
+    multiply(other) { return new LingerDOMMatrix(this).multiplySelf(other); }
+    translate(tx = 0, ty = 0) { return new LingerDOMMatrix(this).translateSelf(tx, ty); }
+    scale(sx = 1, sy = sx) { return new LingerDOMMatrix(this).scaleSelf(sx, sy); }
+    inverse() { return new LingerDOMMatrix(this).invertSelf(); }
+  }
+  globalThis.DOMMatrix = LingerDOMMatrix;
+}
+if (typeof globalThis.Path2D === "undefined") {
+  globalThis.Path2D = class LingerPath2D {
+    addPath() {}
+  };
+}
+`;
+
 function createBundlePlugins(matched) {
   const jsdomPlugin = {
     name: "linger-bundle-jsdom",
@@ -178,10 +267,10 @@ function createBundlePlugins(matched) {
             throw new Error(`Expected isRequireAvailable() in ${args.path}`);
           matched.add("officeparser:module-loader");
           return {
-            contents: source.replace(
+            contents: `import "${PDFJS_DOM_POLYFILL_ID}";\n${source.replace(
               OFFICEPARSER_REQUIRE_AVAILABLE_RE,
               "function isRequireAvailable() { return false; }",
-            ),
+            )}`,
             loader: "js",
           };
         },
@@ -189,7 +278,52 @@ function createBundlePlugins(matched) {
     },
   };
 
-  return [jsdomPlugin, officeparserPlugin];
+  const pdfjsPolyfillPlugin = {
+    name: "linger-pdfjs-dom-polyfill",
+    setup(pluginBuild) {
+      pluginBuild.onResolve(
+        { filter: new RegExp(`^${PDFJS_DOM_POLYFILL_ID}$`) },
+        () => ({
+          path: PDFJS_DOM_POLYFILL_ID,
+          namespace: "linger-virtual",
+        }),
+      );
+      pluginBuild.onLoad({ filter: /.*/, namespace: "linger-virtual" }, () => ({
+        contents: PDFJS_DOM_POLYFILL_SOURCE,
+        loader: "js",
+      }));
+      // Ensure the DOMMatrix/Path2D polyfill executes before pdfjs-dist/legacy/build/pdf.mjs
+      // evaluates `const SCALE_MATRIX = new DOMMatrix()` at module load time.
+      // Static imports of external packages are hoisted by esbuild above inlined
+      // modules, so rewrite the static pdfjs-dist import to a dynamic import
+      // evaluated after the polyfill has run.
+      pluginBuild.onLoad(
+        {
+          filter:
+            /[/\\]apps[/\\]node-services[/\\]src[/\\]document-normalizer[/\\]document-pdf-extract\.ts$/,
+        },
+        async (args) => {
+          const source = await readFile(args.path, "utf8");
+          const staticImportRe =
+            /import\s*\{\s*getDocument\s*\}\s*from\s*["']pdfjs-dist\/legacy\/build\/pdf\.mjs["'];?/;
+          if (!staticImportRe.test(source))
+            throw new Error(
+              `Expected static pdfjs-dist getDocument import in ${args.path}`,
+            );
+          matched.add("pdfjs:dom-polyfill");
+          return {
+            contents: `import "${PDFJS_DOM_POLYFILL_ID}";\n${source.replace(
+              staticImportRe,
+              'const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");',
+            )}`,
+            loader: "ts",
+          };
+        },
+      );
+    },
+  };
+
+  return [jsdomPlugin, officeparserPlugin, pdfjsPolyfillPlugin];
 }
 
 function baseBuildOptions(repo, plugins, define = {}) {
@@ -222,6 +356,36 @@ async function bundle(repo, output, entry, outputFile, plugins, define = {}) {
     ...baseBuildOptions(repo, plugins, define),
     entryPoints: [path.join(repo, entry)],
     outfile: path.join(output, outputFile),
+  });
+  return result.metafile;
+}
+
+// Bundles the main Node Services entrypoint and its worker entrypoints together
+// with esbuild ESM code splitting so shared dependencies (Yjs, Hocuspocus,
+// postgres, zod, jsdom, etc.) are emitted once in dist/chunk-*.js instead of
+// duplicated across every worker bundle.
+async function bundleNodeServicesEntries(repo, output, plugins) {
+  const entryPoints = Object.fromEntries(
+    NODE_SERVICES_ENTRIES.map((entry) => [
+      entry,
+      path.join(repo, `apps/node-services/src/${entry}.ts`),
+    ]),
+  );
+  const base = baseBuildOptions(repo, plugins, {
+    LINGER_PACKAGE_ROOT: "__lingerPackageRoot",
+  });
+  const result = await build({
+    ...base,
+    banner: {
+      // Derive the node-services package root URL from the last `/dist/` segment
+      // so shared chunks in dist/ and nested workers in dist/<dir>/ resolve the
+      // same packageRoot even when an outer path contains `/dist/`.
+      js: `${base.banner.js} const __lingerPackageRoot = import.meta.url.slice(0, import.meta.url.lastIndexOf("/dist/") + 1);`,
+    },
+    entryPoints,
+    outdir: path.join(output, "dist"),
+    splitting: true,
+    chunkNames: "[name]-[hash]",
   });
   return result.metafile;
 }
@@ -282,9 +446,7 @@ export async function bundleNodeServices(repo, output, options = {}) {
       LINGER_PACKAGE_ROOT: JSON.stringify(packageRootFrom(outputFile)),
     });
   const metafiles = await Promise.all([
-    ...NODE_SERVICES_ENTRIES.map((entry) =>
-      nodeServices(`apps/node-services/src/${entry}.ts`, `dist/${entry}.js`),
-    ),
+    bundleNodeServicesEntries(repo, output, plugins),
     bundleVoiceRuntime(repo, output, plugins, voiceRuntimeDir),
     // Waits for TeamHub and restarts the service after a crash, as in
     // development (scripts/dev-supervisor.ts --compiled).
@@ -298,6 +460,7 @@ export async function bundleNodeServices(repo, output, options = {}) {
     "jsdom:xhr",
     "jsdom:css-tree",
     "officeparser:module-loader",
+    "pdfjs:dom-polyfill",
   ]) {
     if (!matched.has(required))
       throw new Error(

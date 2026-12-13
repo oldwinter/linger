@@ -27,6 +27,7 @@ import {
   Search01Icon,
   Settings01Icon,
   Shield01Icon,
+  ShuffleIcon,
   SmartPhone01Icon,
   SparklesIcon,
   Sun03Icon,
@@ -423,6 +424,7 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "daily-review") return Calendar03Icon;
   if (id === "who-is-awake") return FlashIcon;
   if (id === "catch-up") return SparklesIcon;
+  if (id === "surprise-room") return ShuffleIcon;
   if (id === "cycle-theme") return Sun03Icon;
   if (id === "new-helper") return SparklesIcon;
   if (id === "new-room") return Message01Icon;

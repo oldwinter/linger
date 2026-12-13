@@ -225,4 +225,49 @@ describe("Who is awake", () => {
       resetLanguageForTest();
     }
   });
+
+  it("filters awake agents and renders Orbital Dial and Split-Flap styles", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agent-availability",
+      () => ({
+        items: [
+          availability("actor-codex", "online", "Online"),
+          availability("actor-lev8", "offline", "Offline"),
+        ],
+        page: { has_more: false },
+      }),
+    );
+    const router = createMemoryRouter(
+      [{ element: <WhoIsAwakePage />, path: "/t/:tenantId/awake" }],
+      { initialEntries: ["/t/tenant-northstar/awake"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("1 is awake.")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /Online only/ }));
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(screen.getByText("Codex")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Orbital Dial" }));
+    expect(
+      document.querySelector('[data-deck-visual="orbital-dial"]'),
+    ).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Split-Flap" }));
+    expect(
+      document.querySelector('[data-deck-visual="split-flap"]'),
+    ).not.toBeNull();
+  });
 });

@@ -3,10 +3,15 @@ import { describe, expect, it } from "vitest";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
 import {
+  baseSurprisePool,
+  buildRiffleFrames,
   chooseSurprise,
+  filterSurpriseRoomsByMode,
+  nextSurprisePick,
   roomsToSpin,
   surpriseRoomTitle,
 } from "./surprise-room";
+import { DAY_MS } from "./room-deck/room-deck-reasons";
 
 function room(
   id: string,
@@ -66,5 +71,86 @@ describe("surprise me", () => {
     expect(
       chooseSurprise([room("only", "Only thread", "thread")], () => 0),
     ).toBeUndefined();
+  });
+
+  it("filters modes, excludes snoozed/skipped/channels, avoids back-to-back repeats, and hides target from riffle frames", () => {
+    const nowMs = Date.parse("2026-12-13T12:00:00Z");
+    const active = {
+      ...room("active", "Active"),
+      unread_message_count: 2,
+      updated_at: new Date(nowMs - 1_000).toISOString(),
+    };
+    const oldDust = {
+      ...room("old", "Old Research"),
+      latest_room_seq: 18,
+      updated_at: new Date(nowMs - 20 * DAY_MS).toISOString(),
+    };
+    const pinned = {
+      ...room("pinned", "Core Project"),
+      pinned_at: "2026-12-01T00:00:00Z",
+    };
+    const wechat = {
+      ...room("wechat", "WeChat Sync"),
+      channel: "wechat" as const,
+    };
+    const agentDm = {
+      ...room("codex", "Chat", "direct"),
+      direct_peer: {
+        display_name: "Codex",
+        id: "actor-codex",
+        kind: "agent" as const,
+        tenant_id: "tenant-northstar",
+      },
+    };
+    const all = [active, oldDust, pinned, wechat, agentDm];
+
+    const pool = baseSurprisePool(all, {
+      excludeChannels: true,
+      skippedIds: new Set(["pinned"]),
+    });
+    expect(pool.map((item) => item.id)).toEqual(["active", "codex", "old"]);
+
+    expect(
+      filterSurpriseRoomsByMode(pool, "active", { nowMs }).map((r) => r.id),
+    ).toEqual(["active"]);
+    expect(
+      filterSurpriseRoomsByMode(pool, "revisit", { nowMs }).map((r) => r.id),
+    ).toEqual(["old"]);
+    expect(
+      filterSurpriseRoomsByMode(pool, "agents", { nowMs }).map((r) => r.id),
+    ).toEqual(["codex"]);
+
+    // Exhausts round without repeating, then rolls over without immediate repeat.
+    const first = nextSurprisePick(pool, [], "all", { nowMs }, () => 0)!;
+    const second = nextSurprisePick(
+      pool,
+      first.seenIds,
+      "all",
+      { nowMs },
+      () => 0,
+    )!;
+    const third = nextSurprisePick(
+      pool,
+      second.seenIds,
+      "all",
+      { nowMs },
+      () => 0,
+    )!;
+    expect(new Set([first.room.id, second.room.id, third.room.id]).size).toBe(
+      3,
+    );
+    const rollover = nextSurprisePick(
+      pool,
+      third.seenIds,
+      "all",
+      { nowMs },
+      () => 0,
+    )!;
+    expect(rollover.room.id).not.toBe(third.room.id);
+
+    // Riffle frames must never spoil target on frame 0.
+    const frames = buildRiffleFrames(pool, first.room, 6, () => 0);
+    expect(frames).toHaveLength(6);
+    expect(frames.every((frame) => frame.id !== first.room.id)).toBe(true);
   });
 });

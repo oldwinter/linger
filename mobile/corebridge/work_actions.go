@@ -1193,7 +1193,11 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: offline}, "", nil
 	}
 	if client == nil || !snap.Online {
-		return WorkRoutineListResultDTO{Items: nonNilSlice(filterRoutinesByRoom(snap.Routines, roomFilter)), Offline: true}, "", nil
+		items := filterRoutinesByRoom(snap.Routines, roomFilter)
+		if roomFilter == "" {
+			items = filterGlobalRoutinesForActiveHelpers(snap, items)
+		}
+		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: true}, "", nil
 	}
 
 	if p.Refresh {
@@ -1202,7 +1206,7 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 		}
 		snap = r.store.Snapshot()
 	}
-	return WorkRoutineListResultDTO{Items: nonNilSlice(snap.Routines)}, "", nil
+	return WorkRoutineListResultDTO{Items: nonNilSlice(filterGlobalRoutinesForActiveHelpers(snap, snap.Routines))}, "", nil
 }
 
 func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {

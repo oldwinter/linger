@@ -27,6 +27,8 @@ sealed interface DeepLinkDestination {
     data object Pair : DeepLinkDestination
     data object Approvals : DeepLinkDestination
     data class Room(val roomId: String) : DeepLinkDestination
+    data object Helpers : DeepLinkDestination
+    data class Helper(val helperId: String) : DeepLinkDestination
 }
 
 /**
@@ -53,6 +55,11 @@ object DeepLinkRoutes {
                 ?.let { DeepLinkDestination.Room(it) }
                 ?: DeepLinkDestination.None
             "approval", "approvals" -> DeepLinkDestination.Approvals
+            "helpers" -> DeepLinkDestination.Helpers
+            "helper" -> segments.getOrNull(1)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { DeepLinkDestination.Helper(it) }
+                ?: DeepLinkDestination.None
             else -> DeepLinkDestination.None
         }
     }
@@ -311,6 +318,7 @@ data class RoomListItemDto(
     @SerialName("parent_room_id") val parentRoomId: String? = null,
     @SerialName("root_message_id") val rootMessageId: String? = null,
     @SerialName("direct_peer_active") val directPeerActive: Boolean? = null,
+    @SerialName("direct_peer_archived") val directPeerArchived: Boolean? = null,
     @SerialName("side_chat_of_room_id") val sideChatOfRoomId: String? = null,
     @SerialName("member_preview") val memberPreview: List<ActorRefDto> = emptyList(),
     @SerialName("latest_message") val latestMessage: LatestMessageSummaryDto? = null,
