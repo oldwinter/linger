@@ -37,6 +37,7 @@ import {
   validatedComputerToolAssets,
 } from "../apps/computer/scripts/bundle-computer-tools.mjs";
 import { publishWindowsInstallers } from "./publish-windows-installers.mjs";
+import { stripNodeBinary } from "./strip-node-binary.mjs";
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -501,6 +502,9 @@ export const extractNodeRuntime = async (archivePath, bundle, archiveName) => {
       throw new Error(`Node runtime archive is missing ${requiredEntry}.`);
     }
   }
+  // Strip local/debug symbols from Unix Node binaries before any outer
+  // packaging codesign runs; Windows (.zip) returns early above.
+  await stripNodeBinary(path.join(bundle, "runtime/bin/node"));
 };
 
 // apps/computer/scripts/bundle.mjs also stages Windows development bundles.
