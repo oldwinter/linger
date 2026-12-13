@@ -574,20 +574,13 @@ func run(args []string) (resultErr error) {
 		if override := os.Getenv("LINGER_COMPUTER_CUA_PATH"); override != "" {
 			cuaPath = override
 		}
-		var cuaSocket string
-		var cuaDaemonHosted bool
-		if computer.Desktop != nil {
-			cuaSocket = computer.Desktop.CuaSocket
-			cuaDaemonHosted = computer.Desktop.CuaDaemonHosted
-		}
-		cuaEmbedded := cuaSocket != "" || cuaDaemonHosted
 		uiFeatures := computer.UIFeatures
 		toolManager, err = localtools.New(localtools.Options{
 			StateDirectory: computer.StateDirectory, Environment: providerEnvironment,
 			NodePath: toolInstallation.NodePath, PlaywrightEntry: toolInstallation.PlaywrightEntry, CuaPath: cuaPath,
 			ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 			NativeHostExecutable: localtools.ResolveNativeHostExecutable(executable),
-			CuaEmbedded:          cuaEmbedded, CuaSocket: cuaSocket,
+			CuaEmbedded:          computer.Desktop.EmbeddedCua(), CuaSocket: computer.Desktop.CuaSocketPath(),
 			UIFeatures: &uiFeatures,
 		})
 		if err != nil {
@@ -635,7 +628,7 @@ func run(args []string) (resultErr error) {
 			desktop = newDesktopChannel(os.Stdout)
 			permissionOptions.Linger = desktop
 		}
-		permissionOptions.EmbeddedCua = computer.Desktop.CuaSocket != "" || computer.Desktop.CuaDaemonHosted
+		permissionOptions.EmbeddedCua = computer.Desktop.EmbeddedCua()
 	}
 	if toolManager != nil {
 		permissionOptions.Cua = toolManager

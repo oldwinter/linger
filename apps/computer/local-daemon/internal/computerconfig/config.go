@@ -70,6 +70,20 @@ type Desktop struct {
 	CuaDaemonHosted bool
 }
 
+// EmbeddedCua reports whether embedded Computer Use hosting is active, either
+// via an Electron-provided socket or directly hosted by the detached Daemon.
+func (d *Desktop) EmbeddedCua() bool {
+	return d != nil && (d.CuaSocket != "" || d.CuaDaemonHosted)
+}
+
+// CuaSocketPath returns the Desktop-owned CUA socket path, or empty when unset.
+func (d *Desktop) CuaSocketPath() string {
+	if d == nil {
+		return ""
+	}
+	return d.CuaSocket
+}
+
 // Owner is one tenant owner scope named by the Gateway credential.
 type Owner struct {
 	TenantID     string `json:"tenant_id"`

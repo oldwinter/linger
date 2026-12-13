@@ -5,11 +5,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import {
-  constants as fsConstants,
-  createReadStream,
-  type Stats,
-} from "node:fs";
+import { constants as fsConstants, createReadStream } from "node:fs";
 import {
   access,
   chmod,
@@ -20,8 +16,6 @@ import {
   mkdir,
   open,
   readdir,
-  readlink,
-  realpath,
   rename,
   rm,
   stat,
@@ -57,6 +51,18 @@ import {
   isAutoDownloadUpdatesEnabled,
   isAutoInstallUpdatesWhenIdle,
 } from "./config.js";
+import {
+  MAX_SYMLINK_HOPS,
+  SHA256_HEX_RE,
+  computeBundleTreeManifest,
+  manifestsMatch,
+  readOnlyNoFollowFlags,
+  readStagedBundleMetadata,
+  sha256RegularFileNoFollow,
+  verifyPosixOwnerAndMode,
+  writeStagedBundleMetadataAtomically,
+  type StagedBundleMetadata,
+} from "./updater-staged-bundle.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
 import type { HealthWatchdogModule } from "./health-watchdog.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
@@ -371,20 +377,10 @@ const STAGED_PREFIX = ".LingerX-update-";
 const OLD_PREFIX = ".LingerX-old-";
 const LEGACY_STAGED_PREFIX = ".Linger-update-";
 const LEGACY_OLD_PREFIX = ".Linger-old-";
-const STAGED_METADATA_FILE = ".lingerx-staged.json";
 const WINDOWS_APPLY_COMMAND = "apply-windows-update";
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const MAX_STAGED_METADATA_BYTES = 32 * 1024 * 1024;
 const MAX_INFO_PLIST_BYTES = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
-const HASH_CONCURRENCY = 8;
-const MAX_SYMLINK_HOPS = 40;
-const FORBIDDEN_MANIFEST_KEYS = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-]);
 
 class DownloadCanceledError extends Error {
   constructor() {
@@ -746,20 +742,6 @@ export type CodesignRunner = (
   args: readonly string[],
 ) => Promise<{ readonly stdout: string; readonly stderr: string }>;
 
-interface StagedBundleTreeManifest {
-  readonly algorithm: "sha256";
-  readonly treeDigest: string;
-  readonly entries: Record<string, string>;
-}
-
-interface StagedBundleMetadata {
-  readonly version: string;
-  readonly sha256: string;
-  readonly size: number;
-  readonly file: string;
-  readonly treeManifest: StagedBundleTreeManifest;
-}
-
 const WINDOWS_RM_RETRY = { maxRetries: 10, retryDelay: 200 } as const;
 const SPAWN_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 const SPAWN_MAX_ATTEMPTS = 10;
@@ -895,38 +877,6 @@ export async function inspectMacAppSigning(
   } catch {
     return { mode: "unknown", stableIdentity: false };
   }
-}
-
-function readOnlyNoFollowFlags(): number {
-  const noFollow =
-    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
-  return fsConstants.O_RDONLY | noFollow;
-}
-
-function verifyPosixOwnerAndMode(
-  info: Stats,
-  expectedUid: number | undefined,
-  forbiddenModeMask: number,
-  label: string,
-): void {
-  if (process.platform === "win32") return;
-  if (expectedUid !== undefined && info.uid !== expectedUid) {
-    throw new UpdateError(`${label} is not owned by the current user`);
-  }
-  if ((info.mode & forbiddenModeMask) !== 0) {
-    throw new UpdateError(`${label} has unsafe permissions`);
-  }
-}
-
-function computeTreeDigest(entries: Record<string, string>): string {
-  const hash = createHash("sha256");
-  for (const key of Object.keys(entries).sort()) {
-    hash.update(key);
-    hash.update("\0");
-    hash.update(entries[key]!);
-    hash.update("\n");
-  }
-  return hash.digest("hex");
 }
 
 function decodeXmlEntities(value: string): string {
@@ -1078,372 +1028,6 @@ async function verifyMacAppStructure(
   if (process.platform !== "win32" && (execInfo.mode & 0o111) === 0) {
     throw new UpdateError("Update package main executable is not executable");
   }
-}
-
-async function sha256RegularFileNoFollow(
-  filePath: string,
-  expectedUid: number | undefined,
-): Promise<{ readonly sha256: string; readonly size: number }> {
-  const handle = await open(filePath, readOnlyNoFollowFlags());
-  try {
-    const fdInfo = await handle.stat();
-    if (!fdInfo.isFile()) {
-      throw new UpdateError("Staged app bundle entry is not a regular file");
-    }
-    if (process.platform !== "win32") {
-      if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
-        throw new UpdateError(
-          "Staged app bundle contains an entry owned by another user",
-        );
-      }
-      if ((fdInfo.mode & 0o6000) !== 0) {
-        throw new UpdateError(
-          "Staged app bundle contains an entry with unsafe permissions",
-        );
-      }
-    }
-    const hash = createHash("sha256");
-    let size = 0;
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      size += bytesRead;
-      hash.update(buffer.subarray(0, bytesRead));
-    }
-    return { sha256: hash.digest("hex"), size };
-  } finally {
-    await handle.close();
-  }
-}
-
-async function verifyDanglingSymlinkTargetInside(
-  dir: string,
-  rawTarget: string,
-  realAppRoot: string,
-  isInside: (candidate: string, root: string) => boolean,
-): Promise<void> {
-  let currentReal = await realpath(dir);
-  if (!isInside(currentReal, realAppRoot)) {
-    throw new UpdateError(
-      "Staged app bundle contains a symlink escaping the app bundle",
-    );
-  }
-  const remaining = rawTarget.split("/");
-  let hops = 0;
-  while (remaining.length > 0) {
-    const segment = remaining.shift()!;
-    if (!segment || segment === ".") continue;
-    if (segment === "..") {
-      currentReal = path.dirname(currentReal);
-      if (!isInside(currentReal, realAppRoot)) {
-        throw new UpdateError(
-          "Staged app bundle contains a symlink escaping the app bundle",
-        );
-      }
-      continue;
-    }
-    const nextPath = path.join(currentReal, segment);
-    if (!isInside(nextPath, realAppRoot)) {
-      throw new UpdateError(
-        "Staged app bundle contains a symlink escaping the app bundle",
-      );
-    }
-    const nextInfo = await lstat(nextPath).catch(() => undefined);
-    if (nextInfo?.isSymbolicLink()) {
-      hops += 1;
-      if (hops > MAX_SYMLINK_HOPS) {
-        throw new UpdateError("Staged app bundle contains a symlink loop");
-      }
-      const nextTarget = await readlink(nextPath);
-      if (!nextTarget || path.isAbsolute(nextTarget)) {
-        throw new UpdateError(
-          "Staged app bundle contains a symlink escaping the app bundle",
-        );
-      }
-      remaining.unshift(...nextTarget.split("/"));
-    } else {
-      currentReal = nextPath;
-    }
-  }
-  if (!isInside(currentReal, realAppRoot)) {
-    throw new UpdateError(
-      "Staged app bundle contains a symlink escaping the app bundle",
-    );
-  }
-}
-
-async function computeBundleTreeManifest(
-  appDir: string,
-  expectedUid: number | undefined,
-): Promise<StagedBundleTreeManifest> {
-  const appRoot = path.resolve(appDir);
-  const realAppRoot = await realpath(appRoot);
-  const entries = Object.create(null) as Record<string, string>;
-  const regularFiles: {
-    readonly relPosix: string;
-    readonly fullPath: string;
-  }[] = [];
-
-  const isInside = (candidate: string, root: string): boolean =>
-    candidate === root || candidate.startsWith(`${root}${path.sep}`);
-
-  const walk = async (dir: string, relPrefix: string): Promise<void> => {
-    const names = (await readdir(dir)).sort();
-    for (const name of names) {
-      const fullPath = path.join(dir, name);
-      const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
-      const info = await lstat(fullPath);
-      if (process.platform !== "win32") {
-        if (expectedUid !== undefined && info.uid !== expectedUid) {
-          throw new UpdateError(
-            "Staged app bundle contains an entry owned by another user",
-          );
-        }
-        if (!info.isSymbolicLink() && (info.mode & 0o6000) !== 0) {
-          throw new UpdateError(
-            "Staged app bundle contains an entry with unsafe permissions",
-          );
-        }
-      }
-      if (info.isSymbolicLink()) {
-        const rawTarget = await readlink(fullPath);
-        if (!rawTarget || path.isAbsolute(rawTarget)) {
-          throw new UpdateError(
-            "Staged app bundle contains a symlink escaping the app bundle",
-          );
-        }
-        const lexicalTarget = path.resolve(dir, rawTarget);
-        if (!isInside(lexicalTarget, appRoot)) {
-          throw new UpdateError(
-            "Staged app bundle contains a symlink escaping the app bundle",
-          );
-        }
-        try {
-          const resolvedReal = await realpath(fullPath);
-          if (!isInside(resolvedReal, realAppRoot)) {
-            throw new UpdateError(
-              "Staged app bundle contains a symlink escaping the app bundle",
-            );
-          }
-        } catch (error) {
-          if (error instanceof UpdateError) throw error;
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT") {
-            throw new UpdateError(
-              "Staged app bundle contains an invalid symlink",
-            );
-          }
-          await verifyDanglingSymlinkTargetInside(
-            dir,
-            rawTarget,
-            realAppRoot,
-            isInside,
-          );
-        }
-        entries[relPosix] = `symlink:${rawTarget}`;
-      } else if (info.isDirectory()) {
-        entries[relPosix] = "dir";
-        await walk(fullPath, relPosix);
-      } else if (info.isFile()) {
-        regularFiles.push({ relPosix, fullPath });
-      } else {
-        throw new UpdateError(
-          "Staged app bundle contains an unsupported file type",
-        );
-      }
-    }
-  };
-
-  await walk(appRoot, "");
-
-  let nextIndex = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const index = nextIndex;
-      nextIndex += 1;
-      if (index >= regularFiles.length) return;
-      const item = regularFiles[index]!;
-      const hashed = await sha256RegularFileNoFollow(
-        item.fullPath,
-        expectedUid,
-      );
-      entries[item.relPosix] = `file:${hashed.size}:${hashed.sha256}`;
-    }
-  };
-  await Promise.all(
-    Array.from(
-      { length: Math.min(HASH_CONCURRENCY, Math.max(1, regularFiles.length)) },
-      () => worker(),
-    ),
-  );
-
-  const sortedEntries = Object.create(null) as Record<string, string>;
-  for (const key of Object.keys(entries).sort()) {
-    sortedEntries[key] = entries[key]!;
-  }
-  return {
-    algorithm: "sha256",
-    treeDigest: computeTreeDigest(sortedEntries),
-    entries: sortedEntries,
-  };
-}
-
-function parseTreeManifest(
-  value: unknown,
-): StagedBundleTreeManifest | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const candidate = value as {
-    readonly algorithm?: unknown;
-    readonly treeDigest?: unknown;
-    readonly entries?: unknown;
-  };
-  if (
-    candidate.algorithm !== "sha256" ||
-    typeof candidate.treeDigest !== "string" ||
-    !SHA256_HEX_RE.test(candidate.treeDigest) ||
-    !candidate.entries ||
-    typeof candidate.entries !== "object" ||
-    Array.isArray(candidate.entries)
-  ) {
-    return undefined;
-  }
-  const rawEntries = candidate.entries as Record<string, unknown>;
-  const keys = Object.keys(rawEntries);
-  if (keys.length === 0) return undefined;
-  const validated = Object.create(null) as Record<string, string>;
-  for (const key of keys.sort()) {
-    if (
-      !key ||
-      FORBIDDEN_MANIFEST_KEYS.has(key) ||
-      key.startsWith("/") ||
-      key.includes("\0") ||
-      key.split("/").includes("..")
-    ) {
-      return undefined;
-    }
-    const entryVal = rawEntries[key];
-    if (typeof entryVal !== "string") return undefined;
-    validated[key] = entryVal;
-  }
-  if (computeTreeDigest(validated) !== candidate.treeDigest) {
-    return undefined;
-  }
-  return {
-    algorithm: "sha256",
-    treeDigest: candidate.treeDigest,
-    entries: validated,
-  };
-}
-
-function manifestsMatch(
-  expected: StagedBundleTreeManifest,
-  actual: StagedBundleTreeManifest,
-): boolean {
-  if (expected.treeDigest !== actual.treeDigest) return false;
-  const expectedKeys = Object.keys(expected.entries);
-  const actualKeys = Object.keys(actual.entries);
-  if (expectedKeys.length !== actualKeys.length) return false;
-  for (const key of expectedKeys) {
-    if (
-      !Object.hasOwn(actual.entries, key) ||
-      expected.entries[key] !== actual.entries[key]
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function writeStagedBundleMetadataAtomically(
-  stagedDir: string,
-  metadata: StagedBundleMetadata,
-): Promise<void> {
-  const target = path.join(stagedDir, STAGED_METADATA_FILE);
-  const tmp = path.join(
-    stagedDir,
-    `${STAGED_METADATA_FILE}.${randomUUID()}.tmp`,
-  );
-  try {
-    await writeFile(tmp, JSON.stringify(metadata), { mode: 0o600 });
-    if (process.platform !== "win32") {
-      await chmod(tmp, 0o600);
-    }
-    await rename(tmp, target);
-  } catch (error) {
-    await rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
-  }
-}
-
-async function readStagedBundleMetadata(
-  stagedDir: string,
-  expectedUid: number | undefined,
-): Promise<StagedBundleMetadata> {
-  const file = path.join(stagedDir, STAGED_METADATA_FILE);
-  const info = await lstat(file).catch(() => undefined);
-  if (!info || info.isSymbolicLink() || !info.isFile()) {
-    throw new UpdateError("Staged update metadata is missing or invalid");
-  }
-  verifyPosixOwnerAndMode(info, expectedUid, 0o077, "Staged update metadata");
-  if (info.size <= 0 || info.size > MAX_STAGED_METADATA_BYTES) {
-    throw new UpdateError("Staged update metadata has invalid size");
-  }
-  const handle = await open(file, readOnlyNoFollowFlags());
-  let text: string;
-  try {
-    const fdInfo = await handle.stat();
-    if (
-      !fdInfo.isFile() ||
-      fdInfo.size <= 0 ||
-      fdInfo.size > MAX_STAGED_METADATA_BYTES
-    ) {
-      throw new UpdateError("Staged update metadata is invalid");
-    }
-    verifyPosixOwnerAndMode(
-      fdInfo,
-      expectedUid,
-      0o077,
-      "Staged update metadata",
-    );
-    text = await handle.readFile("utf8");
-  } finally {
-    await handle.close();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new UpdateError("Staged update metadata is not valid JSON");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new UpdateError("Staged update metadata has invalid shape");
-  }
-  const record = parsed as Partial<StagedBundleMetadata>;
-  const treeManifest = parseTreeManifest(record.treeManifest);
-  if (
-    typeof record.version !== "string" ||
-    !isValidVersion(record.version) ||
-    typeof record.sha256 !== "string" ||
-    !SHA256_HEX_RE.test(record.sha256) ||
-    typeof record.size !== "number" ||
-    !Number.isSafeInteger(record.size) ||
-    record.size <= 0 ||
-    typeof record.file !== "string" ||
-    record.file.length === 0 ||
-    !treeManifest
-  ) {
-    throw new UpdateError("Staged update metadata is incomplete or corrupt");
-  }
-  return {
-    version: record.version,
-    sha256: record.sha256,
-    size: record.size,
-    file: record.file,
-    treeManifest,
-  };
 }
 
 async function readBoundedResponseBytes(

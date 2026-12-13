@@ -168,7 +168,12 @@ import {
   sameOrigin,
 } from "./navigation.js";
 import { humanTenant, type EnrollmentModule } from "./enrollment.js";
-import { prestageRuntimeFromUpdateBundle } from "./runtime-staging.js";
+import {
+  prestageBundledToolAndRuntime,
+  resolveUpdateSourceArchive,
+  tryDeferSourceUpdateOnActiveWork,
+  type DeferredSourceUpgradeOptions,
+} from "./local-server-deferred-upgrade.js";
 import { compareVersions, isRestrictedNetworkHost } from "./update-manifest.js";
 import { systemProxy } from "./system-proxy.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -517,7 +522,7 @@ export interface LocalModelsDegradedStatus {
   readonly reasons?: readonly string[];
 }
 
-export interface LocalServerOptions {
+export interface LocalServerOptions extends DeferredSourceUpgradeOptions {
   // The default LINGER_HOME of the installer.
   // The desktop keeps its Node runtime and its record here wherever the
   // installation goes.
@@ -613,20 +618,6 @@ export interface LocalServerOptions {
   readonly loginShellEnv?: Promise<
     Readonly<Record<string, string>> | undefined
   >;
-  // Checks whether an already-attached detached Daemon currently has active
-  // background work so `#resumeInner()` defers a Shell source-update restart
-  // instead of restarting `teamhub`/`node-services` and orphan-cancelling runs.
-  readonly waitForActiveDetachedWork?: () => Promise<{
-    readonly activeWork: number;
-    readonly attachedVersion?: string;
-    readonly pendingBinaryRotation?: boolean;
-  }>;
-  // Invoked whenever `#resumeInner()` defers a Shell source upgrade because
-  // active detached tasks are running on the healthy prior local server.
-  readonly onDeferredSourceUpgrade?: (info: {
-    readonly runningVersion?: string;
-    readonly targetVersion: string;
-  }) => void;
   // How often the running server the window shows is checked, and how long
   // one that does not answer gets to come back by itself before a resume;
   // WATCH_MS and UNREACHABLE_GRACE_MS by default.
@@ -1652,57 +1643,38 @@ export class LocalServerModule implements Module {
           "dist",
           "installer",
         );
-    const prepareTool = async (): Promise<void> => {
-      const distributionFile = path.join(
-        installerDirectory,
-        "distribution.json",
-      );
-      const stagedKeys = await readDistributionArtifactKeys(distributionFile);
-      if (stagedKeys) {
-        for (const key of stagedKeys.localmodelsKeys) {
-          this.#preStagedLocalmodelsKeys.add(key);
-        }
-        for (const key of stagedKeys.nativeComponentKeys) {
-          this.#preStagedNativeComponentKeys.add(key);
-        }
-      }
-      const source = await readPublishedTool(distributionFile);
-      if (!source) return;
-      const startedAt = Date.now();
-      await ensureLocalmodelsTool(
-        record.home,
-        { signal: effectiveSignal },
-        {
-          source,
-          origin: "bundled",
-          bundledArchivePath: bundledToolArchivePath(distributionFile),
-          fetcher: followHttps(this.#options.fetch ?? fetch),
-        },
-      );
-      this.#ctx?.log.info("local_server.update_tool_prepared", {
-        sha256: source.sha256.slice(0, 12),
-        ms: Date.now() - startedAt,
-      });
-    };
-    const results = await Promise.allSettled([
-      prepareTool(),
-      this.#prepareUpdateSource(
-        record.home,
-        record.repo,
-        installerDirectory,
-        effectiveSignal,
-      ),
-      this.#prepareUpdateNode(installerDirectory, effectiveSignal),
-      prestageRuntimeFromUpdateBundle({
-        home: record.home,
-        stagedBundle,
-        platform: this.#options.platform ?? process.platform,
-        signal: effectiveSignal,
-      }),
-    ]);
-    effectiveSignal.throwIfAborted();
-    const rejected = results.find((result) => result.status === "rejected");
-    if (rejected) throw rejected.reason;
+    await prestageBundledToolAndRuntime({
+      home: record.home,
+      installerDirectory,
+      stagedBundle,
+      platform: this.#options.platform ?? process.platform,
+      signal: effectiveSignal,
+      ctx: this.#ctx,
+      preStagedLocalmodelsKeys: this.#preStagedLocalmodelsKeys,
+      preStagedNativeComponentKeys: this.#preStagedNativeComponentKeys,
+      readDistributionArtifactKeys,
+      readPublishedTool,
+      ensureTool: (home, source, distributionFile, toolSignal) =>
+        ensureLocalmodelsTool(
+          home,
+          { signal: toolSignal },
+          {
+            source,
+            origin: "bundled",
+            bundledArchivePath: bundledToolArchivePath(distributionFile),
+            fetcher: followHttps(this.#options.fetch ?? fetch),
+          },
+        ).then(() => undefined),
+      prepareTasks: [
+        this.#prepareUpdateSource(
+          record.home,
+          record.repo,
+          installerDirectory,
+          effectiveSignal,
+        ),
+        this.#prepareUpdateNode(installerDirectory, effectiveSignal),
+      ],
+    });
   }
 
   async #prepareUpdateNode(
@@ -1737,46 +1709,6 @@ export class LocalServerModule implements Module {
     }
   }
 
-  async #resolveUpdateSource(
-    installerDirectory: string,
-  ): Promise<{ archiveFile: string; sha256: string } | undefined> {
-    const entries = await readdir(path.join(installerDirectory, "source"), {
-      withFileTypes: true,
-    }).catch(() => undefined);
-    const archives = entries?.filter(
-      (entry) =>
-        entry.isFile() &&
-        !entry.name.startsWith(".") &&
-        !entry.name.endsWith(".partial") &&
-        entry.name.endsWith(".tar.gz"),
-    );
-    if (archives?.length !== 1) return undefined;
-    const target = this.#target();
-    const [teamhubManifest, runtimeManifest] = await Promise.all([
-      readTeamhubBinaries(
-        path.join(installerDirectory, "native", `teamhub-${target}`),
-      ).catch(() => undefined),
-      this.#bundledRuntime(installerDirectory),
-    ]);
-    const teamhubDigest =
-      teamhubManifest?.target === target
-        ? teamhubManifest.sourceArchiveSha256
-        : undefined;
-    const runtimeDigest =
-      runtimeManifest?.target === target &&
-      typeof runtimeManifest.sourceArchiveSha256 === "string" &&
-      /^[0-9a-f]{64}$/.test(runtimeManifest.sourceArchiveSha256)
-        ? runtimeManifest.sourceArchiveSha256
-        : undefined;
-    if (!teamhubDigest && !runtimeDigest) return undefined;
-    if (teamhubDigest && runtimeDigest && teamhubDigest !== runtimeDigest)
-      return undefined;
-    return {
-      archiveFile: archives[0]!.name,
-      sha256: (teamhubDigest ?? runtimeDigest)!,
-    };
-  }
-
   async #prepareUpdateSource(
     home: string,
     currentRepo: string,
@@ -1785,7 +1717,12 @@ export class LocalServerModule implements Module {
   ): Promise<void> {
     if (this.#options.checkout) return;
     signal.throwIfAborted();
-    const resolvedSource = await this.#resolveUpdateSource(installerDirectory);
+    const resolvedSource = await resolveUpdateSourceArchive({
+      installerDirectory,
+      target: this.#target(),
+      readTeamhubBinaries,
+      readBundledRuntime: (dir) => this.#bundledRuntime(dir),
+    });
     signal.throwIfAborted();
     if (!resolvedSource) return;
     const { archiveFile, sha256 } = resolvedSource;
@@ -6251,33 +6188,19 @@ export class LocalServerModule implements Module {
     }
   }
 
-  // Runs the installer headless against the saved instance; it starts only
-  // the services that are not running and asks for nothing. When this app
   hasDeferredSourceUpgrade(): boolean {
     return this.#deferredSourceUpgradePending;
   }
 
-  /**
-   * Executes a previously deferred Shell source/backend upgrade once active
-   * detached tasks have drained (or after explicit user force-switch).
-   */
   async applyDeferredSourceUpgrade(): Promise<void> {
     const record = await this.#readRecord();
-    if (!record) {
-      this.#deferredSourceUpgradePending = false;
-      return;
-    }
     this.#deferredSourceUpgradePending = false;
+    if (!record) return;
     await this.#resume(record, this.#abort.signal, {
       allowDeferSourceUpdate: false,
     });
   }
 
-  // Starts the services from an earlier install and points the window at them.
-  // The services can still be running, so the installer is fast; when this app
-  // brings a newer source package (it was installed over an older one), the
-  // services move to it first unless active detached tasks are running on the
-  // healthy older server, in which case the upgrade defers until idle.
   #resume(
     record: LocalRecord,
     signal: AbortSignal,
@@ -6313,57 +6236,28 @@ export class LocalServerModule implements Module {
       let repoValid: boolean | undefined;
       let keysAlreadyAdopted = false;
       if (update) {
-        // When a newer Shell launches while a detached Daemon still runs active
-        // agent tasks on the healthy prior local server, defer restarting
-        // `teamhub`/`node-services`/`web` until idle so RunnerGateway never
-        // resets its in-memory operation table and orphan-cancels live runs.
         if (
-          options?.allowDeferSourceUpdate !== false &&
-          this.#options.waitForActiveDetachedWork
+          await tryDeferSourceUpdateOnActiveWork({
+            allowDeferSourceUpdate: options?.allowDeferSourceUpdate,
+            waitForActiveDetachedWork: this.#options.waitForActiveDetachedWork,
+            onDeferredSourceUpgrade: this.#options.onDeferredSourceUpgrade,
+            origin: currentRecord.origin,
+            home: currentRecord.home,
+            recordVersion: currentRecord.version,
+            targetVersion: this.#options.version,
+            startedAt,
+            signal,
+            ctx: this.#ctx,
+            isReachable: (origin) => this.#reachable(origin),
+            onDeferredReady: async (origin, home) => {
+              this.#deferredSourceUpgradePending = true;
+              this.#ready(origin, origin, "resume_ready");
+              await this.#syncLocalGateway(home, origin, origin);
+              this.#set("ready", "LingerX is running on this computer.");
+            },
+          })
         ) {
-          const detached: {
-            readonly activeWork: number;
-            readonly attachedVersion?: string;
-            readonly pendingBinaryRotation?: boolean;
-          } = await this.#options
-            .waitForActiveDetachedWork()
-            .catch(() => ({ activeWork: 0 }));
-          signal.throwIfAborted();
-          if (
-            detached.activeWork > 0 &&
-            (await this.#reachable(currentRecord.origin))
-          ) {
-            signal.throwIfAborted();
-            this.#deferredSourceUpgradePending = true;
-            this.#ready(
-              currentRecord.origin,
-              currentRecord.origin,
-              "resume_ready",
-            );
-            await this.#syncLocalGateway(
-              currentRecord.home,
-              currentRecord.origin,
-              currentRecord.origin,
-            );
-            signal.throwIfAborted();
-            this.#set("ready", "LingerX is running on this computer.");
-            this.#ctx?.log.info("local_server.source_update_deferred", {
-              active_work: detached.activeWork,
-              from_version: currentRecord.version ?? detached.attachedVersion,
-              target_version: this.#options.version,
-              ms: Date.now() - startedAt,
-            });
-            this.#options.onDeferredSourceUpgrade?.({
-              ...(currentRecord.version || detached.attachedVersion
-                ? {
-                    runningVersion:
-                      currentRecord.version ?? detached.attachedVersion,
-                  }
-                : {}),
-              targetVersion: this.#options.version,
-            });
-            return;
-          }
+          return;
         }
         // The services restart even if they still answer. A same-version
         // bundle refresh shows Starting instead of claiming a new version.

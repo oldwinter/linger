@@ -64,10 +64,7 @@ export interface ReleaseOrchestratorHooks {
   // Maximum time an automatic waiting backend update stays busy before arming
   // the admission drain fence so continuous background tasks cannot livelock it.
   readonly drainFenceAfterMs?: number;
-  // Natural-idle mode: when true, V2 backend updates waiting for active work
-  // do NOT proactively arm the admission drain fence, allowing new Agent turns
-  // to run uninterrupted until tasks naturally reach 0 + idleDebounceMs (unless
-  // the user explicitly requests manual drain).
+  // Skip proactive drain fence in natural-idle mode until tasks finish.
   readonly naturalIdleMode?: boolean;
   // Gracefully stops active operations when the user chooses to apply a
   // waiting backend service update immediately instead of waiting for drain.
@@ -585,14 +582,11 @@ export class ReleaseOrchestratorModule implements Module {
       this.#shuttingDown ||
       !this.#ctx ||
       !this.#hooks.enterUpdateDrain ||
-      this.#drainFenceArmed
+      this.#drainFenceArmed ||
+      this.#hooks.naturalIdleMode ||
+      this.#state.kind !== "waiting" ||
+      !this.#state.diff.requiresDrain
     ) {
-      return;
-    }
-    if (this.#state.kind !== "waiting" || !this.#state.diff.requiresDrain) {
-      return;
-    }
-    if (this.#hooks.naturalIdleMode) {
       return;
     }
     const isManual = this.#waitingSource === "manual";
@@ -600,8 +594,7 @@ export class ReleaseOrchestratorModule implements Module {
       ? 0
       : Math.max(this.#drainFenceAfterMs(), this.#remainingCooldownMs());
     if (delayMs === 0) {
-      this.#armDrainFence(version, isManual ? "manual" : "wait_timeout");
-      return;
+      return this.#armDrainFence(version, isManual ? "manual" : "wait_timeout");
     }
     this.#drainFenceTimer = setTimeout(() => {
       this.#drainFenceTimer = undefined;
@@ -615,8 +608,7 @@ export class ReleaseOrchestratorModule implements Module {
         return;
       }
       if (this.#waitingSource === "auto" && this.#remainingCooldownMs() > 0) {
-        this.#scheduleDrainFence(version);
-        return;
+        return this.#scheduleDrainFence(version);
       }
       this.#armDrainFence(version, "wait_timeout");
     }, delayMs);
@@ -631,15 +623,13 @@ export class ReleaseOrchestratorModule implements Module {
   #scheduleIdleApply(version: string, delayOverrideMs?: number): void {
     this.#clearIdleDebounceTimer();
     if (this.#shuttingDown || !this.#ctx) return;
-    if (
+    const canArmDrain =
       !this.#hooks.naturalIdleMode &&
       delayOverrideMs === undefined &&
       this.#state.kind === "waiting" &&
       this.#state.diff.requiresDrain &&
-      (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0)
-    ) {
-      this.#armDrainFence(version, "idle_window");
-    }
+      (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0);
+    if (canArmDrain) this.#armDrainFence(version, "idle_window");
     const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
     this.#idleDebounceTimer = setTimeout(() => {
       this.#idleDebounceTimer = undefined;
