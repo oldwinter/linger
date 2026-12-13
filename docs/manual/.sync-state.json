@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "repo": "oldwinter/linger",
+  "base_branch": "main",
+  "last_synced_commit": "7a2e6d1f86b3c59d1241d5d8d71213e2f79242cf",
+  "last_synced_at": "2026-12-13T20:36:00+08:00",
+  "chapters": [
+    {
+      "file": "docs/manual/README.md",
+      "topics": [
+        "manual-index",
+        "quickstart-paths",
+        "quick-lookup",
+        "routes-and-settings-overview"
+      ],
+      "watch_paths": [
+        "apps/web/src/app/router.tsx",
+        "apps/web/src/features/settings/settings-page.tsx",
+        "apps/web/src/features/settings/settings.messages.ts"
+      ]
+    },
+    {
+      "file": "docs/manual/01-quickstart.md",
+      "topics": [
+        "system-requirements",
+        "web-installer",
+        "desktop-slim-and-offline-full",
+        "optional-capability-packs",
+        "android-apk-and-voice-pack",
+        "docker-compose-setup",
+        "lingerx-isolation-paths",
+        "first-run-onboarding-and-simple-first-chat"
+      ],
+      "watch_paths": [
+        "apps/web-installer/",
+        "apps/linger-installer/",
+        "apps/desktop/src/main/optional-packs/",
+        "apps/desktop/scripts/optional-packs-catalog.mjs",
+        "apps/desktop/src/main/setup-sources.ts",
+        "apps/desktop/src/shell/setup.messages.ts",
+        "apps/desktop/src/main/onboarding-lx/",
+        "apps/web/src/features/onboarding-lx/",
+        "packages/local-installation/src/",
+        "scripts/install/",
+        ".github/workflows/release.yml",
+        ".github/workflows/desktop-release.yml",
+        ".github/workflows/web-installer.yml",
+        "mobile/README.md"
+      ]
+    },
+    {
+      "file": "docs/manual/02-interface-and-modes.md",
+      "topics": [
+        "simple-and-expert-modes",
+        "primary-navigation-rail",
+        "sidebar-filters-sort-and-sections",
+        "live-center-action-center",
+        "right-panel-tabs-and-task-sidebar",
+        "search-jump-and-keyboard-shortcuts",
+        "desktop-tray-hud-island-and-quick-panel"
+      ],
+      "watch_paths": [
+        "apps/web/src/features/rooms/interface-mode/",
+        "apps/web/src/features/rooms/primary-navigation/",
+        "apps/web/src/features/rooms/sidebar-organization/",
+        "apps/web/src/features/rooms/task-sidebar/",
+        "apps/web/src/features/rooms/action-center/",
+        "apps/web/src/features/jump/",
+        "apps/web/src/features/settings/keyboard-shortcuts.ts",
+        "apps/web/src/features/settings/shortcuts-settings.messages.ts",
+        "apps/desktop/src/main/global-shortcut.ts",
+        "apps/desktop/src/main/tray.ts",
+        "apps/desktop/src/main/tray-menu.ts",
+        "apps/desktop/src/main/tray.messages.ts",
+        "apps/desktop/src/main/hud-island.ts",
+        "apps/desktop/src/shell/hud-island.messages.ts",
+        "apps/desktop/src/main/quick-note.ts",
+        "apps/desktop/src/shell/quick-note.messages.ts",
+        "apps/desktop/src/shared/api.ts"
+      ]
+    },
+    {
+      "file": "docs/manual/03-anotherme-and-assistants.md",
+      "topics": [
+        "another-me-and-side-chat",
+        "my-rules-dreaming-shadow-review-and-mandates",
+        "agent-templates-and-creation",
+        "computer-grouping-and-room-archiving",
+        "my-helpers-android-and-backend",
+        "routines-and-pr-watch",
+        "group-rooms-team-md-delegation-wiki-and-memory"
+      ],
+      "watch_paths": [
+        "apps/web/src/features/settings/my-rules.messages.ts",
+        "apps/web/src/features/rooms/agent-template-gallery.messages.ts",
+        "apps/web/src/features/rooms/create-agent.messages.ts",
+        "apps/web/src/features/rooms/agent-computer.messages.ts",
+        "apps/web/src/features/routines/",
+        "apps/web/src/features/wiki/",
+        "apps/web/src/features/memory/",
+        "apps/web/src/features/work-items/",
+        "apps/teamhub/internal/agentregistry/",
+        "mobile/android/app/src/main/res/values-zh-rCN/strings_helpers.xml"
+      ]
+    },
+    {
+      "file": "docs/manual/04-local-models-and-privacy.md",
+      "topics": [
+        "local-models-polystrata-omlx-and-mirrors",
+        "subscription-byok-and-magpie-gateway",
+        "background-system-models-and-token-saving-preset",
+        "composer-context-gauge-and-system-monitor",
+        "privacy-airlock-and-session-shield",
+        "network-activity-transparency-and-approvals",
+        "local-storage-and-privacy-boundaries"
+      ],
+      "watch_paths": [
+        "apps/web/src/features/local-models/",
+        "apps/web/src/features/settings/system-models.messages.ts",
+        "apps/web/src/features/rooms/chat/composer-context-gauge.tsx",
+        "apps/web/src/features/system-monitor/",
+        "apps/web/src/features/privacy-router/",
+        "apps/desktop/src/main/network-activity.ts",
+        "apps/desktop/src/main/diagnostics-redaction.ts",
+        "apps/computer/local-daemon/internal/localmodels/",
+        "apps/computer/local-daemon/internal/privacy/",
+        "apps/computer/local-daemon/internal/telemetry/"
+      ]
+    },
+    {
+      "file": "docs/manual/05-terminal-and-power-features.md",
+      "topics": [
+        "herdr-core-terminal-and-worktree-diff",
+        "multi-device-lan-tailscale-hub",
+        "compute-mesh-and-game-mode-auto-yield",
+        "mobile-companion-pairing-and-relay",
+        "wechat-imessage-chrome-extension-and-bean",
+        "agent-export-import-and-sandbox-trial",
+        "evolution-atlas",
+        "labs-experimental-features",
+        "enterprise-onprem-overview"
+      ],
+      "watch_paths": [
+        "apps/web/src/features/herdr-core/",
+        "apps/desktop/src/main/herdr-core/",
+        "apps/computer/local-daemon/internal/linger/herdr/",
+        "apps/computer/local-daemon/internal/computemesh/",
+        "apps/web/src/features/local-computer/",
+        "apps/desktop/src/main/companion/",
+        "apps/desktop/src/main/mobile-companion.ts",
+        "apps/desktop/src/main/imessage.ts",
+        "apps/web/src/features/settings/channels.messages.ts",
+        "apps/web/src/features/agents/package/",
+        "apps/web/src/features/evolution-atlas/",
+        "apps/web/src/features/labs/",
+        "apps/chrome-extension/",
+        "mobile/corebridge/",
+        "mobile/android/"
+      ]
+    },
+    {
+      "file": "docs/manual/06-cli-and-troubleshooting.md",
+      "topics": [
+        "linger-computer-cli",
+        "lingerx-installer-cli",
+        "install-scripts-cli",
+        "teamhub-cli",
+        "account-and-license-cli",
+        "logs-rotation-and-redacted-diagnostics",
+        "troubleshooting-and-health-checks"
+      ],
+      "watch_paths": [
+        "apps/computer/local-daemon/internal/computercli/",
+        "apps/teamhub-cli/src/",
+        "apps/teamhub/cmd/account/",
+        "apps/teamhub/cmd/license-tool/",
+        "apps/web-installer/",
+        "scripts/install/",
+        "apps/desktop/src/main/diagnostics.ts",
+        "apps/desktop/src/main/diagnostics-redaction.ts",
+        "apps/desktop/src/main/log.ts",
+        "apps/web/src/features/settings/about-settings.messages.ts"
+      ]
+    }
+  ],
+  "ignore_paths": [
+    "docs/manual/**",
+    "docs/changelog/**",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*.test.mjs",
+    "**/*.test.js",
+    "**/*_test.go",
+    "**/*_test.py",
+    "**/*Test.kt",
+    "**/__snapshots__/**",
+    "pnpm-lock.yaml",
+    "**/go.sum",
+    "scripts/ci/readiness-baseline.json",
+    "scripts/ci/readiness-duplicates.json"
+  ]
+}

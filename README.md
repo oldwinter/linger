@@ -275,7 +275,7 @@ Docker Compose 2.24.4 or later. Rerunning the installer reuses those ports.
 
 ## Learn more
 
-The full documentation lives at **[docs.heylinger.com](https://docs.heylinger.com/)**.
+The full documentation lives at **[docs.heylinger.com](https://docs.heylinger.com/)**. For the fork's end-user guide and local documentation index, see the **[LingerX User Manual (Simplified Chinese)](docs/manual/README.md)** and **[Repository Docs Index](docs/README.md)**.
 
 <table>
   <tr>
