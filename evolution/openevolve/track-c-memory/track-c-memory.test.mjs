@@ -190,7 +190,7 @@ test("Python modules compile cleanly under stdlib python3", () => {
     [
       "-B",
       "-c",
-      'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]',
+      'import ast, pathlib, sys; [ast.parse(pathlib.Path(src).read_text(encoding="utf-8"), src) for src in sys.argv[1:]]',
       EVALUATOR_PATH,
       VERIFY_PATH,
       RUN_PILOT_PATH,
