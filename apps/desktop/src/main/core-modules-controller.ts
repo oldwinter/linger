@@ -28,6 +28,10 @@ export interface CoreModulesTargets {
     setModuleSuspended(suspended: boolean): void;
     isWindowAlive?(): boolean;
   };
+  readonly pointChat?: {
+    setModuleSuspended(suspended: boolean): void;
+    isWindowAlive?(): boolean;
+  };
   readonly herdrCore?: {
     setModuleSuspended(suspended: boolean): Promise<void>;
     isRunning(): boolean;
@@ -81,6 +85,7 @@ export class CoreModulesController implements Module {
     "HudIsland",
     "GlobalShortcut",
     "QuickNote",
+    "PointChat",
     "HerdrCoreBridge",
     "MobileCompanion",
     "TailscaleMesh",
@@ -267,6 +272,7 @@ export class CoreModulesController implements Module {
       case "quick-capture":
         targets.globalShortcut?.setModuleSuspended(!enabled);
         targets.quickNote?.setModuleSuspended(!enabled);
+        targets.pointChat?.setModuleSuspended(!enabled);
         return;
       case "terminal-workspace":
         await targets.herdrCore?.setModuleSuspended(!enabled);
@@ -388,6 +394,7 @@ export class CoreModulesController implements Module {
       hudIsland: getOptional("HudIsland"),
       globalShortcut: getOptional("GlobalShortcut"),
       quickNote: getOptional("QuickNote"),
+      pointChat: getOptional("PointChat"),
       herdrCore: getOptional("HerdrCoreBridge"),
       mobileCompanion: getOptional("MobileCompanion"),
       tailscaleMesh: getOptional("TailscaleMesh"),

@@ -9838,6 +9838,61 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/rooms/{roomId}/runs/{runId}/resume": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Manually resume an interrupted Room Run without duplicating chat messages
+     * @description Creates a single recovery Local Run bound to the original inputs of an interrupted Run, resets the automatic crash-loop breaker for this manual action, and is idempotent per request_id.
+     */
+    post: operations["resumeRoomRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/tenants/{tenantId}/restart-resume-settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get per-Tenant L2 restart-resume recovery settings */
+    get: operations["getRestartResumeSettings"];
+    /** Update per-Tenant L2 restart-resume recovery settings */
+    put: operations["updateRestartResumeSettings"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/tenants/{tenantId}/restart-resume-shutdown-hint": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a structured Desktop shutdown cause hint before host teardown */
+    post: operations["reportRestartResumeShutdownHint"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -16729,6 +16784,11 @@ export interface components {
       model?: string;
       provider?: string;
     };
+    /**
+     * @description Structured origin of a recovery Local Run created after a restart, update, or disconnect interruption.
+     * @enum {string}
+     */
+    RoomRunRecoveryOrigin: "auto_restart" | "manual_resume";
     RoomRunStatus: {
       run_id: components["schemas"]["Id"];
       /** @description The Room or Thread that shows this Run's status. */
@@ -16765,6 +16825,14 @@ export interface components {
       failure?: components["schemas"]["AgentRuntimeExecutionFailure"];
       /** @description Compact token and compaction usage recorded on this Run when available. */
       usage?: components["schemas"]["RoomRunUsageSummary"];
+      /** @description Present on a Run spawned by L2 restart-resume recovery. */
+      recovery_origin?: components["schemas"]["RoomRunRecoveryOrigin"];
+      /** @description Source interrupted Run ID when this Run was spawned by L2 recovery. */
+      resumed_from_run_id?: components["schemas"]["Id"];
+      /** @description True on a failed interrupted Run when manual one-click Resume is available. */
+      resume_available?: boolean;
+      /** @description Structured suppression reason when automatic recovery did not run for this interrupted Run. */
+      recovery_suppression_reason?: string;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -23952,6 +24020,59 @@ export interface components {
     };
     EnterpriseInferenceUsageResponse: {
       records: components["schemas"]["EnterpriseInferenceUsageDailyRecord"][];
+    };
+    RoomRunResumeRequest: {
+      /** @description Idempotency key for one manual resume action. */
+      request_id: string;
+    };
+    /** @enum {string} */
+    RoomRunResumeResultStatus:
+      | "resumed"
+      | "already_resumed"
+      | "already_active"
+      | "not_resumable";
+    RoomRunResumeResult: {
+      source_run_id: components["schemas"]["Id"];
+      status: components["schemas"]["RoomRunResumeResultStatus"];
+      resumed_run_id?: components["schemas"]["Id"];
+      agent_actor_id?: components["schemas"]["Id"];
+      recovery_origin?: components["schemas"]["RoomRunRecoveryOrigin"];
+    };
+    RestartResumeSettings: {
+      enabled: boolean;
+      /** Format: int32 */
+      staleness_window_minutes: number;
+      /** Format: int32 */
+      max_auto_attempts: number;
+      /** Format: int32 */
+      max_concurrent_resumes: number;
+      resume_after_manual_quit: boolean;
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    RestartResumeSettingsUpdateRequest: {
+      enabled?: boolean;
+      /** Format: int32 */
+      staleness_window_minutes?: number;
+      /** Format: int32 */
+      max_auto_attempts?: number;
+      /** Format: int32 */
+      max_concurrent_resumes?: number;
+      resume_after_manual_quit?: boolean;
+    };
+    /** @enum {string} */
+    RestartResumeShutdownHintCause:
+      | "manual_quit"
+      | "clean_restart_update"
+      | "force_switch_update";
+    RestartResumeShutdownHintRequest: {
+      cause: components["schemas"]["RestartResumeShutdownHintCause"];
+      computer_id?: string;
+    };
+    RestartResumeShutdownHintResult: {
+      hint_id: components["schemas"]["Id"];
+      cause: components["schemas"]["RestartResumeShutdownHintCause"];
+      reported_at: components["schemas"]["Timestamp"];
+      expires_at: components["schemas"]["Timestamp"];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -41651,6 +41772,119 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  resumeRoomRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        runId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoomRunResumeRequest"];
+      };
+    };
+    responses: {
+      /** @description Result of the manual resume request. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomRunResumeResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getRestartResumeSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current restart-resume settings for the Tenant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RestartResumeSettings"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateRestartResumeSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RestartResumeSettingsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated restart-resume settings for the Tenant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RestartResumeSettings"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  reportRestartResumeShutdownHint: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RestartResumeShutdownHintRequest"];
+      };
+    };
+    responses: {
+      /** @description Recorded shutdown cause hint receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RestartResumeShutdownHintResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
   };

@@ -88,6 +88,7 @@ describe("jump places", () => {
       "Nov 12, 15:30",
       "Nov 10, 09:00",
       "Tasks",
+      "Automations",
       "Library",
       "Moments",
       "Ideas",
@@ -115,6 +116,9 @@ describe("jump places", () => {
     expect(places.some((place) => place.title === "A thread")).toBe(false);
     expect(places.find((place) => place.title === "Tasks")?.path).toBe(
       "/t/tenant%20northstar/dashboard",
+    );
+    expect(places.find((place) => place.title === "Automations")?.path).toBe(
+      "/t/tenant%20northstar/automations",
     );
     expect(places.find((place) => place.title === "Library")?.path).toBe(
       "/t/tenant%20northstar/library",
@@ -173,6 +177,14 @@ describe("jump places", () => {
     expect(
       filterJumpPlaces(places, "\u4efb\u52a1").map((place) => place.title),
     ).toEqual(["Tasks"]);
+    expect(
+      filterJumpPlaces(places, "\u81ea\u52a8\u5316").map(
+        (place) => place.title,
+      ),
+    ).toEqual(["Automations"]);
+    expect(
+      filterJumpPlaces(places, "routines").map((place) => place.title),
+    ).toEqual(["Automations"]);
     expect(
       filterJumpPlaces(places, "\u76ee\u6807").map((place) => place.title),
     ).toEqual(["Goals"]);

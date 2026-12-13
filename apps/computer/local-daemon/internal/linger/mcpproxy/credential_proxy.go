@@ -357,20 +357,12 @@ func (p *CredentialProxy) serveHTTP(writer http.ResponseWriter, request *http.Re
 		return
 	}
 
-	reqDone := make(chan struct{})
-	go func() {
-		select {
-		case <-route.ctx.Done():
-			_ = request.Body.Close()
-		case <-reqDone:
-		}
-	}()
-	defer close(reqDone)
-
-	body, err := readBody(request)
+	body, err := readBodyWithContext(route.ctx, request)
 	if err != nil {
 		if errors.Is(err, errBodyLimit) {
 			writer.WriteHeader(http.StatusRequestEntityTooLarge)
+		} else if route.ctx.Err() != nil {
+			writer.WriteHeader(http.StatusServiceUnavailable)
 		} else {
 			writer.WriteHeader(http.StatusBadGateway)
 		}

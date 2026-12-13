@@ -80,7 +80,7 @@ export const PANEL_COLLECTION_TAB_TITLES = {
   thread: "Another Me",
   roomSettings: "Room settings",
   roomInfo: "Room info",
-  routines: "Routines",
+  routines: "Automations",
   collaboration: "Collaboration",
   terminals: "Terminals",
   url: "Lovable vs Enter Pro | AI Website Builder",

@@ -86,6 +86,23 @@ export function buildCoreProductPlaces(
       title: t(m.placeDashboardTitle),
     },
     {
+      detail: t(m.placeAutomationsDetail),
+      id: "routines",
+      keywords: [
+        "automations",
+        "automation",
+        "routines",
+        "routine",
+        "schedules",
+        "cron",
+        "\u81ea\u52a8\u5316",
+        "\u5b9a\u65f6",
+        "\u5b9a\u65f6\u8ba1\u5212",
+      ],
+      path: tenantPath(tenantId, "/automations"),
+      title: t(navigationMessages.routines),
+    },
+    {
       detail: t(m.placeLibraryDetail),
       id: "library",
       keywords: [

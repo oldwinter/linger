@@ -1,0 +1,782 @@
+package restartresume
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+// Options configures L2 restart-resume timing, logging, and deterministic test hooks.
+type Options struct {
+	ParentCtx       context.Context
+	Logger          *slog.Logger
+	SettleWindow    time.Duration // 0 => DefaultSettleWindow (20s); <0 => 0
+	StaggerMin      time.Duration // 0 => DefaultStaggerFloor (3s); <0 => 0
+	StaggerMax      time.Duration // 0 => DefaultStaggerCeiling (5s); <0 => 0
+	SweepBatchLimit int32         // <=0 => DefaultSweepBatchLimit (50)
+	Now             func() time.Time
+	JitterFraction  func() float64 // returns [0, 1); nil uses math/rand/v2
+}
+
+type taskDispatchLease struct {
+	computerID   string
+	isLocalModel bool
+	dispatchedAt time.Time
+}
+
+// Service coordinates L2 Restart-Resume Recovery across Room Meta chats,
+// user-triggered Document Runs, and the shared Delegated Task gate.
+type Service struct {
+	pool            *pgxpool.Pool
+	logger          *slog.Logger
+	settleWindow    time.Duration
+	staggerMin      time.Duration
+	staggerMax      time.Duration
+	sweepBatchLimit int32
+	nowFn           func() time.Time
+	customNowFn     func() time.Time
+	jitterFn        func() float64
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu                   sync.Mutex
+	closed               bool
+	computerOnlineAt     map[string]time.Time
+	lastDispatchByComp   map[string]time.Time
+	pendingCompSweeps    map[string]struct{}
+	lastCompSweepAt      map[string]time.Time
+	pendingWorkSweep     bool
+	activeTaskDispatches []taskDispatchLease
+}
+
+// New builds an L2 Restart-Resume Recovery Service backed by pool.
+func New(pool *pgxpool.Pool, opts Options) *Service {
+	parent := opts.ParentCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	settle := opts.SettleWindow
+	switch {
+	case settle == 0:
+		settle = DefaultSettleWindow
+	case settle < 0:
+		settle = 0
+	}
+	staggerMin := opts.StaggerMin
+	switch {
+	case staggerMin == 0:
+		staggerMin = DefaultStaggerFloor
+	case staggerMin < 0:
+		staggerMin = 0
+	}
+	staggerMax := opts.StaggerMax
+	switch {
+	case staggerMax == 0:
+		staggerMax = DefaultStaggerCeiling
+	case staggerMax < 0:
+		staggerMax = 0
+	}
+	if staggerMax < staggerMin {
+		staggerMax = staggerMin
+	}
+	batchLimit := opts.SweepBatchLimit
+	if batchLimit <= 0 {
+		batchLimit = DefaultSweepBatchLimit
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	jitterFn := opts.JitterFraction
+	if jitterFn == nil {
+		jitterFn = rand.Float64
+	}
+	return &Service{
+		pool:               pool,
+		logger:             logger,
+		settleWindow:       settle,
+		staggerMin:         staggerMin,
+		staggerMax:         staggerMax,
+		sweepBatchLimit:    batchLimit,
+		nowFn:              nowFn,
+		customNowFn:        opts.Now,
+		jitterFn:           jitterFn,
+		ctx:                ctx,
+		cancel:             cancel,
+		computerOnlineAt:   make(map[string]time.Time),
+		lastDispatchByComp: make(map[string]time.Time),
+		pendingCompSweeps:  make(map[string]struct{}),
+		lastCompSweepAt:    make(map[string]time.Time),
+	}
+}
+
+// Close cancels scheduled background recovery sweeps and waits for them to exit.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.cancel()
+	s.wg.Wait()
+}
+
+// OnEpochStarted resets cached per-Computer online timestamps because StartEpoch
+// marks all Local Computers offline until they reconnect and reconcile.
+func (s *Service) OnEpochStarted() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.computerOnlineAt)
+	s.activeTaskDispatches = nil
+	s.mu.Unlock()
+}
+
+// OnComputerOffline clears cached online timestamp for computerID so a later
+// reconnect enforces a fresh settle window.
+func (s *Service) OnComputerOffline(computerID string) {
+	cid := strings.TrimSpace(computerID)
+	if s == nil || cid == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.computerOnlineAt, cid)
+	s.mu.Unlock()
+}
+
+// OnComputerOnline records when computerID first came online and triggers a
+// bounded, deduplicated background sweep after settleWindow elapses.
+func (s *Service) OnComputerOnline(tenantID, computerID string) bool {
+	cid := strings.TrimSpace(computerID)
+	if s == nil || s.pool == nil || cid == "" {
+		return false
+	}
+	now := s.nowFn()
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return false
+	}
+	if _, seen := s.computerOnlineAt[cid]; !seen {
+		s.computerOnlineAt[cid] = now
+	}
+	if _, pending := s.pendingCompSweeps[cid]; pending {
+		s.mu.Unlock()
+		return false
+	}
+	if last, ok := s.lastCompSweepAt[cid]; ok && s.settleWindow > 0 && now.Sub(last) < s.settleWindow {
+		s.mu.Unlock()
+		return false
+	}
+	s.pendingCompSweeps[cid] = struct{}{}
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	delay := s.remainingSettleDelay(cid, now)
+	go s.runDelayedComputerSweep(strings.TrimSpace(tenantID), cid, delay)
+	return true
+}
+
+// OnAgentWorkSettled notifies the scheduler that an active Run settled so
+// deferred concurrency-capped recoveries can claim the freed slot.
+func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error {
+	if s == nil || s.pool == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.pruneExpiredTaskLeasesLocked(s.nowFn())
+	if len(s.activeTaskDispatches) > 0 {
+		s.activeTaskDispatches = s.activeTaskDispatches[1:]
+	}
+	if s.closed || s.isShuttingDown() || s.pendingWorkSweep {
+		s.mu.Unlock()
+		return nil
+	}
+	s.pendingWorkSweep = true
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	delay := s.nextStaggerDelay()
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.pendingWorkSweep = false
+			s.mu.Unlock()
+			s.wg.Done()
+		}()
+		if delay > 0 && !s.sleepCtx(delay) {
+			return
+		}
+		runCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+		defer cancel()
+		if _, err := s.Sweep(runCtx); err != nil && s.ctx.Err() == nil {
+			s.logger.WarnContext(runCtx, "restart_resume.work_settled_sweep_failed",
+				"tenant_id", tenantID, "agent_actor_id", agentActorID, "error", err)
+		}
+	}()
+	return nil
+}
+
+func (s *Service) remainingSettleDelay(computerID string, now time.Time) time.Duration {
+	if s.settleWindow <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	onlineAt, ok := s.computerOnlineAt[computerID]
+	s.mu.Unlock()
+	if !ok {
+		return s.settleWindow
+	}
+	elapsed := now.Sub(onlineAt)
+	if elapsed >= s.settleWindow {
+		return 0
+	}
+	return s.settleWindow - elapsed
+}
+
+func (s *Service) runDelayedComputerSweep(tenantID, computerID string, delay time.Duration) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.pendingCompSweeps, computerID)
+		s.lastCompSweepAt[computerID] = s.nowFn()
+		s.mu.Unlock()
+		s.wg.Done()
+	}()
+	if delay > 0 && !s.sleepCtx(delay) {
+		return
+	}
+	runCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+	defer cancel()
+	stats, err := s.SweepForComputer(runCtx, computerID)
+	if err != nil && s.ctx.Err() == nil {
+		s.logger.WarnContext(runCtx, "restart_resume.computer_online_sweep_failed",
+			"tenant_id", tenantID, "computer_id", computerID, "error", err)
+		return
+	}
+	if stats.Dispatched > 0 || stats.Suppressed > 0 {
+		s.logger.InfoContext(runCtx, "restart_resume.computer_online_sweep_completed",
+			"tenant_id", tenantID, "computer_id", computerID,
+			"dispatched", stats.Dispatched, "deferred", stats.Deferred, "suppressed", stats.Suppressed)
+	}
+}
+
+func (s *Service) sleepCtx(d time.Duration) bool {
+	if d <= 0 {
+		return s.ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-s.ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// HandleInterruptedRuns is the callback wired into agentruntimestate.Service.OnRunsInterrupted.
+func (s *Service) HandleInterruptedRuns(ctx context.Context, events []agentruntimestate.InterruptedRunEvent, fromEpochStart bool) error {
+	if s == nil || s.pool == nil {
+		return nil
+	}
+	if fromEpochStart {
+		s.OnEpochStarted()
+	}
+	now := s.nowFn()
+	var errs []error
+	for _, ev := range events {
+		obs := InterruptedRunObservation{
+			RunID:                 ev.RunID,
+			ContextKey:            ev.ContextKey,
+			Terminal:              ev.Terminal,
+			PreTerminateUpdatedAt: ev.PreTerminateUpdatedAt,
+			StartedAt:             ev.StartedAt,
+			CreatedAt:             ev.CreatedAt,
+		}
+		if _, err := s.RecordInterruptedRun(ctx, obs); err != nil {
+			errs = append(errs, err)
+			s.logger.WarnContext(ctx, "restart_resume.record_interrupted_failed",
+				"run_id", ev.RunID, "context_key", ev.ContextKey, "error", err)
+		}
+	}
+	if fromEpochStart {
+		queries := store.New(s.pool)
+		dbNow, err := queries.RestartResumeDatabaseNow(ctx)
+		cutoff := now
+		if err == nil && dbNow.Valid {
+			cutoff = dbNow.Time.UTC()
+		}
+		if _, err := queries.ConsumeRestartResumeShutdownHintsBefore(ctx, pgtype.Timestamptz{Time: cutoff, Valid: true}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RecordInterruptedRun inspects one newly-failed Run, evaluates all L2 rules,
+// persists its sidecar recovery record, and invalidates Room status when a
+// manual CTA becomes available.
+func (s *Service) RecordInterruptedRun(ctx context.Context, obs InterruptedRunObservation) (RecordResult, error) {
+	if s == nil || s.pool == nil || strings.TrimSpace(obs.RunID) == "" {
+		return RecordResult{}, ErrInvalid
+	}
+	queries := store.New(s.pool)
+	snap, err := queries.GetRestartResumeRunSnapshot(ctx, obs.RunID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecordResult{}, nil
+	}
+	if err != nil {
+		return RecordResult{}, err
+	}
+	if snap.ExecContextKind == "alter_ego" {
+		return RecordResult{}, nil
+	}
+	terminal := obs.Terminal
+	if len(terminal) == 0 {
+		terminal = snap.Terminal
+	}
+	hadStarted := snap.StartedAt.Valid || (obs.StartedAt != nil && !obs.StartedAt.IsZero())
+	terminalCause, recoverable := ClassifyTerminalInterrupt(terminal, hadStarted)
+	if !recoverable {
+		return RecordResult{}, nil
+	}
+
+	now, err := s.databaseNow(ctx, queries)
+	if err != nil {
+		return RecordResult{}, err
+	}
+
+	runStart := snap.CreatedAt.Time.UTC()
+	if snap.StartedAt.Valid {
+		runStart = snap.StartedAt.Time.UTC()
+	} else if obs.StartedAt != nil && !obs.StartedAt.IsZero() {
+		runStart = obs.StartedAt.UTC()
+	}
+	shutdownHintCause := ""
+	hint, hintErr := queries.GetActiveRestartResumeShutdownHintForRun(ctx, store.GetActiveRestartResumeShutdownHintForRunParams{
+		TenantID:     snap.TenantID,
+		ComputerID:   snap.ComputerID,
+		RunStartedAt: pgtype.Timestamptz{Time: runStart, Valid: true},
+	})
+	if hintErr == nil {
+		shutdownHintCause = hint.Cause
+	} else if !errors.Is(hintErr, pgx.ErrNoRows) {
+		return RecordResult{}, hintErr
+	}
+	effectiveCause := ResolveEffectiveCause(terminalCause, shutdownHintCause)
+
+	replied, err := lookupReplyDelivered(ctx, queries, snap.ContextKey, snap.RunID)
+	if err != nil {
+		return RecordResult{}, err
+	}
+
+	settings, err := s.getSettingsWithQueries(ctx, queries, snap.TenantID)
+	if err != nil {
+		return RecordResult{}, err
+	}
+
+	var priorLink *PriorRecoveryLink
+	priorRow, priorErr := queries.GetRestartRecoveryByResumedRunID(ctx, snap.RunID)
+	if priorErr == nil {
+		priorLink = &PriorRecoveryLink{
+			RootRunID:      priorRow.RootRunID,
+			AttemptNumber:  priorRow.AttemptNumber,
+			RecoveryOrigin: priorRow.RecoveryOrigin.String,
+		}
+	} else if !errors.Is(priorErr, pgx.ErrNoRows) {
+		return RecordResult{}, priorErr
+	}
+
+	lastActivity := ComputeLastActivityAt(
+		optionalTimePtr(snap.FinishedAt),
+		optionalTimePtr(snap.LastStatusEventCreatedAt),
+		obs.PreTerminateUpdatedAt,
+		optionalTimePtr(snap.StartedAt),
+		snap.CreatedAt.Time.UTC(),
+	)
+
+	decision := EvaluateEligibility(EligibilityInput{
+		RunID:                    snap.RunID,
+		RunStatus:                snap.Status,
+		ExecContextKind:          snap.ExecContextKind,
+		ResolvedVisibilityKind:   snap.ResolvedVisibilityKind,
+		ServesChat:               snap.ServesChat,
+		InterruptedCause:         effectiveCause,
+		LastActivityAt:           lastActivity,
+		StartedAt:                optionalTimePtr(snap.StartedAt),
+		FinishedAt:               optionalTimePtr(snap.FinishedAt),
+		Now:                      now,
+		Settings:                 settings,
+		SettleWindow:             s.eligibilitySettleWindow(),
+		ContextTerminated:        snap.TerminatedAt.Valid,
+		TaskArchiveSuspended:     snap.TaskArchiveSuspended,
+		RegistrationStatus:       snap.RegistrationStatus,
+		RoomAuthorized:           snap.RoomAuthorized,
+		DocumentRunClaimable:     snap.DocumentRunClaimable,
+		HasActiveRunOnContext:    snap.HasActiveRunOnContext,
+		SupersededByNewerRun:     snap.SupersededByNewerRun,
+		HasInitialInputs:         snap.HasInitialInputs,
+		Replied:                  replied,
+		HasOpenNonNativeDecision: snap.HasOpenNonNativeDecision,
+		HasCanceledRoomMessages:  snap.HasCanceledRoomMessages,
+		PriorRecovery:            priorLink,
+	})
+
+	statusRoomID := snap.StatusRoomID
+	if !statusRoomID.Valid && snap.ExecContextKind == "meta" && snap.ExecRoomID.Valid {
+		statusRoomID = snap.ExecRoomID
+	}
+
+	saved, err := queries.UpsertRestartRecoveryRecord(ctx, store.UpsertRestartRecoveryRecordParams{
+		SourceRunID:       snap.RunID,
+		RootRunID:         decision.RootRunID,
+		ContextKey:        snap.ContextKey,
+		TenantID:          snap.TenantID,
+		StatusRoomID:      statusRoomID,
+		InterruptedCause:  effectiveCause,
+		LastActivityAt:    pgtype.Timestamptz{Time: lastActivity.UTC(), Valid: true},
+		AttemptNumber:     decision.AttemptNumber,
+		RecoveryState:     decision.State,
+		SuppressionReason: optionalText(decision.SuppressionReason),
+		NextEligibleAt:    optionalTimestamptz(decision.NextEligibleAt),
+	})
+	if err != nil {
+		return RecordResult{}, err
+	}
+
+	if statusRoomID.Valid && statusRoomID.String != "" && isManualCTASurfaceState(decision.State) {
+		_ = publishRoomRunInvalidation(ctx, queries, snap.TenantID, statusRoomID.String)
+	}
+
+	s.logger.InfoContext(ctx, "restart_resume.candidate_recorded",
+		"source_run_id", saved.SourceRunID,
+		"root_run_id", saved.RootRunID,
+		"context_key", saved.ContextKey,
+		"cause", saved.InterruptedCause,
+		"recovery_state", saved.RecoveryState,
+		"suppression_reason", saved.SuppressionReason.String,
+		"attempt_number", saved.AttemptNumber,
+	)
+
+	return RecordResult{
+		Recorded:          true,
+		SourceRunID:       saved.SourceRunID,
+		RootRunID:         saved.RootRunID,
+		RecoveryState:     saved.RecoveryState,
+		SuppressionReason: saved.SuppressionReason.String,
+		InterruptedCause:  saved.InterruptedCause,
+		AttemptNumber:     saved.AttemptNumber,
+		NextEligibleAt:    optionalTimePtr(saved.NextEligibleAt),
+	}, nil
+}
+
+// ManualResumeRun handles POST /v1/rooms/:roomId/runs/:runId/resume. It is
+// idempotent per request_id, resets the automatic crash-loop breaker for this
+// manual action, preserves external_taint & policy_mode verbatim, and creates
+// zero duplicate chat messages.
+func (s *Service) ManualResumeRun(ctx context.Context, tenantID, roomID, sourceRunID, requestID string) (ManualResumeResult, error) {
+	trimmedRun := strings.TrimSpace(sourceRunID)
+	trimmedReq := strings.TrimSpace(requestID)
+	trimmedRoom := strings.TrimSpace(roomID)
+	trimmedTenant := strings.TrimSpace(tenantID)
+	if s == nil || s.pool == nil || trimmedRun == "" || trimmedReq == "" || len(trimmedReq) > 256 || trimmedRoom == "" || trimmedTenant == "" {
+		return ManualResumeResult{}, ErrInvalid
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ManualResumeResult{}, err
+	}
+	defer tx.Rollback(ctx)
+	queries := store.New(tx)
+
+	contextKey, err := queries.GetAgentLocalRunContextKey(ctx, trimmedRun)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ManualResumeResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ManualResumeResult{}, err
+	}
+	// Lock the execution context row (FOR NO KEY UPDATE) to guarantee L1 ∩ L2 = ∅.
+	if _, err := queries.LockAgentExecutionContext(ctx, contextKey); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ManualResumeResult{}, ErrNotFound
+		}
+		return ManualResumeResult{}, err
+	}
+
+	snap, err := queries.GetRestartResumeRunSnapshot(ctx, trimmedRun)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ManualResumeResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ManualResumeResult{}, err
+	}
+	if snap.TenantID != trimmedTenant || !runBelongsToRoom(snap, trimmedRoom) {
+		return ManualResumeResult{}, ErrNotFound
+	}
+
+	existingRec, recErr := queries.GetRestartRecoveryBySourceRunID(ctx, trimmedRun)
+	if recErr != nil && !errors.Is(recErr, pgx.ErrNoRows) {
+		return ManualResumeResult{}, recErr
+	}
+	if recErr == nil && existingRec.ResumedRunID.Valid && existingRec.ResumedRunID.String != "" {
+		if existingRec.ManualRequestID.Valid && existingRec.ManualRequestID.String == trimmedReq {
+			return ManualResumeResult{
+				SourceRunID:    trimmedRun,
+				Status:         "resumed",
+				ResumedRunID:   existingRec.ResumedRunID.String,
+				AgentActorID:   snap.AgentActorID,
+				RecoveryOrigin: existingRec.RecoveryOrigin.String,
+			}, nil
+		}
+		return ManualResumeResult{
+			SourceRunID:    trimmedRun,
+			Status:         "already_resumed",
+			ResumedRunID:   existingRec.ResumedRunID.String,
+			AgentActorID:   snap.AgentActorID,
+			RecoveryOrigin: existingRec.RecoveryOrigin.String,
+		}, nil
+	}
+
+	if snap.Status == "queued" || snap.Status == "running" || snap.HasActiveRunOnContext {
+		return ManualResumeResult{
+			SourceRunID:  trimmedRun,
+			Status:       "already_active",
+			AgentActorID: snap.AgentActorID,
+		}, nil
+	}
+
+	cause, recoverable := ClassifyTerminalInterrupt(snap.Terminal, snap.StartedAt.Valid)
+	if !recoverable ||
+		snap.Status != "failed" ||
+		snap.TerminatedAt.Valid ||
+		snap.TaskArchiveSuspended ||
+		snap.RegistrationStatus != "active" ||
+		(snap.ExecContextKind == "meta" && !snap.RoomAuthorized) ||
+		(snap.ExecContextKind == "document" && !snap.DocumentRunClaimable) ||
+		!snap.HasInitialInputs ||
+		snap.HasCanceledRoomMessages {
+		return ManualResumeResult{
+			SourceRunID:  trimmedRun,
+			Status:       "not_resumable",
+			AgentActorID: snap.AgentActorID,
+		}, nil
+	}
+
+	newRunID := ids.Prefixed("local-run-")
+	if err := enqueueRecoveryRunTx(ctx, queries, snap, newRunID); err != nil {
+		return ManualResumeResult{}, err
+	}
+
+	lastActivity := ComputeLastActivityAt(
+		optionalTimePtr(snap.FinishedAt),
+		optionalTimePtr(snap.LastStatusEventCreatedAt),
+		nil,
+		optionalTimePtr(snap.StartedAt),
+		snap.CreatedAt.Time.UTC(),
+	)
+	effectiveCause := cause
+	if recErr == nil && existingRec.InterruptedCause != "" {
+		effectiveCause = existingRec.InterruptedCause
+		lastActivity = existingRec.LastActivityAt.Time.UTC()
+	}
+	statusRoomID := snap.StatusRoomID
+	if !statusRoomID.Valid && snap.ExecContextKind == "meta" && snap.ExecRoomID.Valid {
+		statusRoomID = snap.ExecRoomID
+	}
+
+	// Manual resume resets the automatic crash-loop chain (attempt_number = 0,
+	// recovery_origin = manual_resume) so the user's explicit action starts fresh.
+	if _, err := queries.UpsertRestartRecoveryRecord(ctx, store.UpsertRestartRecoveryRecordParams{
+		SourceRunID:      trimmedRun,
+		RootRunID:        trimmedRun,
+		ContextKey:       snap.ContextKey,
+		TenantID:         snap.TenantID,
+		StatusRoomID:     statusRoomID,
+		InterruptedCause: effectiveCause,
+		LastActivityAt:   pgtype.Timestamptz{Time: lastActivity.UTC(), Valid: true},
+		AttemptNumber:    0,
+		RecoveryState:    StateResumed,
+		ResumedRunID:     optionalText(newRunID),
+		RecoveryOrigin:   optionalText(OriginManualResume),
+		ManualRequestID:  optionalText(trimmedReq),
+	}); err != nil {
+		return ManualResumeResult{}, err
+	}
+
+	err = publishRecoveryRunQueuedTx(ctx, queries, snap, newRunID)
+	if err != nil {
+		return ManualResumeResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ManualResumeResult{}, err
+	}
+
+	s.logger.InfoContext(ctx, "restart_resume.manual_resumed",
+		"source_run_id", trimmedRun,
+		"resumed_run_id", newRunID,
+		"room_id", trimmedRoom,
+		"tenant_id", trimmedTenant,
+	)
+
+	return ManualResumeResult{
+		SourceRunID:    trimmedRun,
+		Status:         "resumed",
+		ResumedRunID:   newRunID,
+		AgentActorID:   snap.AgentActorID,
+		RecoveryOrigin: OriginManualResume,
+	}, nil
+}
+
+func enqueueRecoveryRunTx(ctx context.Context, queries *store.Queries, snap store.GetRestartResumeRunSnapshotRow, newRunID string) error {
+	if _, err := queries.CreateRecoveryAgentLocalRun(ctx, store.CreateRecoveryAgentLocalRunParams{
+		NewRunID:    newRunID,
+		SourceRunID: snap.RunID,
+		ContextKey:  snap.ContextKey,
+	}); err != nil {
+		return err
+	}
+	copied, err := queries.CopyRecoveryRunInitialInputs(ctx, store.CopyRecoveryRunInitialInputsParams{
+		NewRunID:    newRunID,
+		SourceRunID: snap.RunID,
+		ContextKey:  snap.ContextKey,
+	})
+	if err != nil {
+		return err
+	}
+	if copied == 0 {
+		return ErrConflict
+	}
+	if _, err := queries.BumpAgentExecutionContextStateRevision(ctx, snap.ContextKey); err != nil {
+		return err
+	}
+	return nil
+}
+
+func publishRecoveryRunQueuedTx(ctx context.Context, queries *store.Queries, snap store.GetRestartResumeRunSnapshotRow, newRunID string) error {
+	if err := agentruntimestate.ProjectQueuedRecoveryRun(ctx, queries, newRunID); err != nil {
+		return err
+	}
+	if err := queries.PublishAgentInboxWake(ctx, store.PublishAgentInboxWakeParams{
+		Kind:       "run.queued",
+		ContextKey: snap.ContextKey,
+	}); err != nil {
+		return err
+	}
+	roomID := snap.StatusRoomID.String
+	if roomID == "" && snap.ExecRoomID.Valid {
+		roomID = snap.ExecRoomID.String
+	}
+	if roomID != "" {
+		if err := publishRoomRunInvalidation(ctx, queries, snap.TenantID, roomID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func lookupReplyDelivered(ctx context.Context, queries *store.Queries, contextKey, runID string) (bool, error) {
+	params := store.GetAgentLocalRunReplyDeliveredParams{
+		ContextKey: contextKey,
+		RunID:      runID,
+	}
+	replied, err := queries.GetAgentLocalRunReplyDelivered(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return replied, err
+}
+
+func publishRoomRunInvalidation(ctx context.Context, queries *store.Queries, tenantID, roomID string) error {
+	params := store.PublishRoomRunStatusInvalidationParams{
+		TenantID: tenantID,
+		RoomID:   roomID,
+	}
+	return queries.PublishRoomRunStatusInvalidation(ctx, params)
+}
+
+func (s *Service) isShuttingDown() bool {
+	select {
+	case <-s.ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) eligibilitySettleWindow() time.Duration {
+	if s.settleWindow <= 0 {
+		return -1
+	}
+	return s.settleWindow
+}
+
+func (s *Service) databaseNow(ctx context.Context, queries *store.Queries) (time.Time, error) {
+	if s.customNowFn != nil {
+		return s.customNowFn().UTC(), nil
+	}
+	dbNow, err := queries.RestartResumeDatabaseNow(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if dbNow.Valid {
+		return dbNow.Time.UTC(), nil
+	}
+	return s.nowFn().UTC(), nil
+}
+
+func runBelongsToRoom(snap store.GetRestartResumeRunSnapshotRow, roomID string) bool {
+	if snap.StatusRoomID.Valid && snap.StatusRoomID.String == roomID {
+		return true
+	}
+	return snap.ExecContextKind == "meta" && snap.ExecRoomID.Valid && snap.ExecRoomID.String == roomID
+}
+
+func isManualCTASurfaceState(state string) bool {
+	switch state {
+	case StateStaleManualOnly, StateSuppressedManualQuit, StateSuppressedDisabled, StateCapExhausted:
+		return true
+	default:
+		return false
+	}
+}
+
+func optionalText(v string) pgtype.Text {
+	return pgtype.Text{String: v, Valid: v != ""}
+}
+
+func optionalTimePtr(ts pgtype.Timestamptz) *time.Time {
+	if !ts.Valid {
+		return nil
+	}
+	t := ts.Time.UTC()
+	return &t
+}
+
+func optionalTimestamptz(t *time.Time) pgtype.Timestamptz {
+	if t == nil || t.IsZero() {
+		return pgtype.Timestamptz{}
+	}
+	return pgtype.Timestamptz{Time: t.UTC(), Valid: true}
+}

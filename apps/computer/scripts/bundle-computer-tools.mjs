@@ -129,14 +129,14 @@ const piAllowedPaths = new Set([
   "dist/core/export-html/vendor",
 ]);
 
-const piExternalRuntimePackages = ["jiti", "@silvia-odwyer/photon-node"];
+const piCoreExternalRuntimePackages = ["jiti"];
+const piOptionalExternalRuntimePackages = ["@silvia-odwyer/photon-node"];
 
 export const COMPUTER_USE_OPTIONAL_PACKAGES = Object.freeze([
   "@playwright/mcp",
   "playwright-core",
   "@silvia-odwyer/photon-node",
   "quickjs-wasi",
-  "jiti",
 ]);
 
 export function resolveComputerToolsProfile(
@@ -157,18 +157,26 @@ export function resolveComputerToolsProfile(
 const piCoreRequiredStagedFiles = [
   "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
   "node_modules/@earendil-works/pi-coding-agent/dist/bundle/index.js",
+  "node_modules/jiti/package.json",
 ];
 
 const piRequiredStagedFiles = [
   ...piCoreRequiredStagedFiles,
-  "node_modules/jiti/package.json",
   "node_modules/@silvia-odwyer/photon-node/package.json",
 ];
 
-async function stagePiExternalPackages(destination, installed, versions) {
+async function stagePiExternalPackages(
+  destination,
+  installed,
+  versions,
+  packageNames = [
+    ...piCoreExternalRuntimePackages,
+    ...piOptionalExternalRuntimePackages,
+  ],
+) {
   const piName = "@earendil-works/pi-coding-agent";
   const source = await packageRoot(piName, computerRoot);
-  for (const depName of piExternalRuntimePackages) {
+  for (const depName of packageNames) {
     const depSource = await packageRoot(depName, source);
     const depManifest = JSON.parse(
       await readFile(path.join(depSource, "package.json"), "utf8"),
@@ -208,15 +216,17 @@ async function stagePiExternalPackages(destination, installed, versions) {
   }
 }
 
-// Pi's dist/bundle/ already embeds its JS dependencies; copy only the bundle,
-// its runtime assets, and (in offline-full mode) the two zero-dependency
-// external packages it loads dynamically (jiti and photon-node). In slim mode,
-// jiti and photon-node are packaged in the on-demand `computer-use` pack.
+// Pi's dist/bundle/ already embeds its JS dependencies, except two
+// zero-dependency packages loaded dynamically at runtime: `jiti` (required by
+// Pi to load every `--extension`, including `extensions/pi-mcp.mjs` and the
+// localmodels extension probe, so it must stay in core for both slim and
+// offline-full) and `@silvia-odwyer/photon-node` (optional image resizing,
+// packaged in the on-demand `computer-use` pack in slim mode).
 async function stagePiRuntimePackages(
   destination,
   installed,
   versions,
-  { includeExternalRuntimePackages = true } = {},
+  { includeOptionalExternalRuntimePackages = true } = {},
 ) {
   const piName = "@earendil-works/pi-coding-agent";
   const source = await packageRoot(piName, computerRoot);
@@ -250,10 +260,15 @@ async function stagePiRuntimePackages(
       path: path.relative(destination, piTarget).split(path.sep).join("/"),
     });
   }
-  if (includeExternalRuntimePackages) {
-    await stagePiExternalPackages(destination, installed, versions);
-  }
-  const requiredFiles = includeExternalRuntimePackages
+  await stagePiExternalPackages(
+    destination,
+    installed,
+    versions,
+    includeOptionalExternalRuntimePackages
+      ? [...piCoreExternalRuntimePackages, ...piOptionalExternalRuntimePackages]
+      : piCoreExternalRuntimePackages,
+  );
+  const requiredFiles = includeOptionalExternalRuntimePackages
     ? piRequiredStagedFiles
     : piCoreRequiredStagedFiles;
   for (const relative of requiredFiles) {
@@ -380,10 +395,15 @@ async function stagePackages(
   }
   if (includePi) {
     await stagePiRuntimePackages(destination, installed, versions, {
-      includeExternalRuntimePackages: includeComputerUse,
+      includeOptionalExternalRuntimePackages: includeComputerUse,
     });
   } else if (includeComputerUse) {
-    await stagePiExternalPackages(destination, installed, versions);
+    await stagePiExternalPackages(
+      destination,
+      installed,
+      versions,
+      piOptionalExternalRuntimePackages,
+    );
   }
   return versions.sort((a, b) => a.path.localeCompare(b.path));
 }
@@ -671,8 +691,8 @@ async function stageCuaCursorThemes(cuaRoot) {
 
 /**
  * Stages the standalone `computer-use` optional capability pack
- * (`CuaDriver`, `@playwright/mcp`, `playwright-core`, `photon-node`,
- * `quickjs-wasi`, and `jiti`) into `outputDir` for on-demand packaging.
+ * (`CuaDriver`, `@playwright/mcp`, `playwright-core`, `photon-node`, and
+ * `quickjs-wasi`) into `outputDir` for on-demand packaging.
  */
 export async function stageComputerUsePack(
   outputDir,
@@ -689,7 +709,6 @@ export async function stageComputerUsePack(
     includePi: false,
   });
   await assertPlaywrightPatched(outputDir, packages);
-  assertPiExtensionLoader(packages);
   const cua = includeCua ? CUA_ARCHIVES[target] : undefined;
   if (cua) {
     const cuaRoot = path.join(outputDir, "cua");
@@ -734,9 +753,9 @@ export async function stageComputerTools(
     includeComputerUse: !isSlim,
     includePi: true,
   });
+  assertPiExtensionLoader(packages);
   if (!isSlim) {
     await assertPlaywrightPatched(root, packages);
-    assertPiExtensionLoader(packages);
   }
   await mkdir(path.join(root, "extensions"), { recursive: true });
   for (const filename of piExtensionFiles) {

@@ -75,7 +75,20 @@ lingerx-installer --uninstall
   - `keygen`：生成 Ed25519 签发密钥对；
   - `issue`：签发离线 `.lingerx-license` 信封；
   - `verify`：离线校验许可证签名与有效期状态；
-  - `verify-audit`：离线校验导出的合规审计 JSON 报告 SHA-256 哈希链完整性。
+  - `verify-audit`：离线校验导出的企业审计报告（同时支持传统审计导出与企业控制台导出的 `ComplianceReport` JSON）的 SHA-256 哈希链完整性与统计摘要一致性（支持 `--expected-org` 与 `--expected-head` 校验）。
+
+### 6. 个人日常工作流CLI：linger
+
+`linger`（别名 `lingerx`，源码位于 `apps/computer/local-daemon/cmd/linger` 与 `internal/lingercli`）是面向个人终端工作流的本机快捷命令工具。在 LingerX Desktop 中前往 **Settings › Knowledge Vaults** 点击 **Install `linger` CLI to PATH** 即可一键安装（macOS / Linux 写入 `~/.local/bin/linger` 与 `lingerx`；Windows 写入 `%LOCALAPPDATA%\Programs\LingerX\bin\linger.cmd` 与 `lingerx.cmd`）。所有命令均支持 `--help` 与 `--json`，其中 `vault` 与 `airgap` 直连 Local Computer Daemon 属主私有控制套接字，**完全离线可用**：
+
+| 命令                                                         | 说明与常用参数                                                                                                                                                                                                                                            |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `linger open [agent] [--print-url] [--json]`                 | 通过 `linger://` 唤起 LingerX Desktop，或直接跳转到指定 Agent / Helper；`--print-url` 仅输出协议链接不自动打开                                                                                                                                            |
+| `linger ask <agent> "<prompt>" [options]`                    | 向指定助手的私聊房间直接提问并等待回复；支持 `--vault <id-or-name>`、`--file <relpath>`（须同时指定 `--vault` 并校验路径在已挂载 Vault 内）、`--open`（仅在桌面端安全预填不自动发送）、`--no-wait`、`--timeout <sec>`、`--json`                           |
+| `linger agents list [options]`                               | 列出工作区中的助手与 My Helpers；支持 `--purpose one_time_goal\|ongoing_help\|on_demand_qa`、`--status active\|archived\|all`、`--query <text>`、`--json`                                                                                                 |
+| `linger vault list\|status\|reindex\|search\|mount\|unmount` | 离线管理并检索本地挂载的 Obsidian Vault / Markdown 目录：`mount <path> [--name <label>] [--mode read_only\|append_inbox] [--inbox <relpath>]`、`search <query> [--vault <id-or-name>] [--tag <tag>] [--limit <n>]`、`status/reindex/unmount <id-or-name>` |
+| `linger airgap status\|on\|off [--json]`                     | 直接通过本地控制套接字查看或切换纯本地飞行模式（Air-Gapped Mode）                                                                                                                                                                                         |
+| `linger version`（或 `-v` / `--version`）                    | 查看 `linger` CLI 版本号                                                                                                                                                                                                                                  |
 
 ## 日志路径与脱敏诊断包导出
 
@@ -96,7 +109,7 @@ lingerx-installer --uninstall
 当你遇到安装失败、服务启动异常或需要提交 GitHub Issue 协助排查时，可通过 **托盘菜单 › Save Diagnostics… / Send Diagnostics…**、**Settings › About** 或引导界面中的 **Report issue** 生成诊断压缩包：
 
 - **体积上限保护**：单文件截断保留最新 **8 MB**，总包不超过 **48 MB** 且最多 **200 个文件**（本地模型运行日志最多 5 个文件、单个上限 256 KB）。
-- **硬性排除清单（绝不打包）**：自动跳过所有 `.env` / `*.env`、`*.input.json`、`*.key` / `*.pem` / `*.p12` / `*.sqlite` / `*.db` / `*.dump`、文件名含 `credential` 或 `secret` 的文件，以及 `api-key`、`byok.json`、`gateway.json`、`daemon-identity.json`、`credential.json`、`local-account.json`、`postgres-password`、`auth.json`、`cookies`、`devices.json`、`tls-key.pem`、`id_ed25519` / `id_rsa`、`.netrc` / `.npmrc` / `.git-credentials` 等凭证文件。
+- **硬性排除清单（绝不打包）**：自动跳过所有 `.env` / `*.env`、`*.input.json`、`*.key` / `*.pem` / `*.p12` / `*.sqlite` / `*.db` / `*.dump`、文件名含 `credential` 或 `secret` 的文件，以及 `api-key`、`byok.json`、`gateway.json`、`daemon-identity.json`、`credential.json`、`local-account.json`、`postgres-password`、`auth.json`、`cookies`、`devices.json`、`device-sessions.json`、`tls-key.pem`、`companion-vault.key`、`companion-entitlement.jwt`、`companion-recovery.txt`、`id_ed25519` / `id_rsa` / `id_ecdsa`、`.netrc` / `.npmrc` / `.git-credentials` 等凭证文件。
 - **文本深度脱敏**：在打包前对保留的日志与状态文本执行正则脱敏，清除 PEM 私钥块、JSON 敏感字段、Cookie / Authorization / `x-api-key` 请求头、URL 中的 userinfo 与敏感查询参数、常见云厂商与平台密钥前缀（如 `sk-`、`ghp_`、`AKIA`、`hf_`、JWT 等），并将本机家目录路径替换为 `~`。
 
 ## 常见问题排查手册
@@ -151,3 +164,10 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 - **macOS iMessage 收不到消息或提示发给自己**：请确认 Mac 的「信息」App 登录的是**专门给 Another Me 使用的独立 Apple ID**（而非你自己 iPhone 上的主 Apple ID），并已授予 LingerX **Full Disk Access** 与 **Automation（控制信息）** 权限，且发件号码已加入白名单。
 - **WeChat 提示冷却限流（Rate limited）**：微信服务端暂停会话约 1 小时后会自动恢复；若提示 `Conflict` 表示另有客户端占用了该微信会话，请停止冲突端后点击 **Reconnect**。
 - **浏览器中麦克风被拦截**：现代浏览器仅在 `localhost` 或 `HTTPS` 环境下允许麦克风权限；局域网自托管使用语音功能时，请为端口 `3000` 前置 HTTPS 反向代理。
+
+### 8. 飞行模式阻断、本地模型调优回退与 Companion 同步/远程排障
+
+- **云端模型报错“Cloud model blocked by Air-Gapped Mode”**：说明当前开启了纯本地飞行模式（0 B 出站）。可直接点击卡片上的 **Switch to Local Model** 切回本机模型；若确需联网，请通过状态栏胶囊、托盘 **Privacy & Network** 或 `linger airgap off` 关闭飞行模式（若提示 `Locked by organization`，则由企业策略 `strict_airgap` 强制锁定，成员无法自行关闭）。
+- **本地模型应用调优后回复反而变慢**：前往 **Settings › Models** 顶部体检条（或 Android **Live Ops** 体检卡），打开 **Snapshots & 48h verification** 点击 **Roll back to before** 即可一键恢复调优前参数；若其间你手工修改过部分配置，可按需选择仅回滚未改动项或强制全部还原。
+- **Companion 同步或 Public Garden 发布返回 `HTTP 422` 阻断**：本地密钥扫描器在待上传/发布页面中检测到了疑似 API Key、私钥或令牌。请根据弹窗给出的脱敏路径与行号移除敏感内容后重试；若出现 `409 COMMIT_CONFLICT` 同步冲突，请在 **Settings › Companion › Lossless sync conflicts** 中对比合并，无损副本不会丢失数据。
+- **浏览器 `/remote` 或手机中继提示 `HOST_OFFLINE` / `PAIRING_EXPIRED` / `PHONE_REMOVED`**：请确认主机桌面端在线、Air-Gapped Mode 已关闭且 **Settings › Companion** 中的 **Companion E2EE Relay** 已开启；链接过期或设备被撤销后请在桌面端重新生成配对链接或二维码。自托管 Companion 服务器的反代与 SPKI 证书锁定排查详见 [docs/companion-self-hosting.md](../companion-self-hosting.md)。

@@ -236,6 +236,18 @@ export class QuickNoteModule implements Module {
       this.#openRoomInMainWindow(parsed.data);
       this.#close();
     };
+    const startPointChat = (event: IpcMainEvent): void => {
+      if (!fromCapture(event)) return;
+      this.#close();
+      try {
+        const pointChat = this.#ctx?.get<
+          Module & { startSession?: () => Promise<unknown> }
+        >("PointChat");
+        void pointChat?.startSession?.();
+      } catch {
+        // PointChat module may be absent in isolated tests.
+      }
+    };
     const resize = (event: IpcMainEvent, height: unknown): void => {
       if (!fromCapture(event) || typeof height !== "number") return;
       if (!Number.isFinite(height)) return;
@@ -325,6 +337,7 @@ export class QuickNoteModule implements Module {
     ipcMain.on(QUICK_NOTE_IPC.setAutoClosePaused, setAutoClosePaused);
     ipcMain.on(QUICK_NOTE_IPC.askStopPolling, askStopPolling);
     ipcMain.on(QUICK_NOTE_IPC.openRoom, openRoom);
+    ipcMain.on(QUICK_NOTE_IPC.startPointChat, startPointChat);
     ipcMain.on(QUICK_NOTE_IPC.resize, resize);
 
     this.#unsubscribe.push(
@@ -347,6 +360,8 @@ export class QuickNoteModule implements Module {
       () =>
         ipcMain.removeListener(QUICK_NOTE_IPC.askStopPolling, askStopPolling),
       () => ipcMain.removeListener(QUICK_NOTE_IPC.openRoom, openRoom),
+      () =>
+        ipcMain.removeListener(QUICK_NOTE_IPC.startPointChat, startPointChat),
       () => ipcMain.removeListener(QUICK_NOTE_IPC.resize, resize),
       () => pages.protocol.unhandle("app"),
       onShellThemeChange((colors) => {

@@ -2670,6 +2670,21 @@ export interface components {
       messages: components["schemas"]["AgentLocalRunRecentMessage"][];
       next_cursor?: string;
     };
+    /** @description Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery. */
+    AgentLocalRunRecoveryContext: {
+      /** @enum {string} */
+      origin: "auto_restart" | "manual_resume";
+      /** @enum {string} */
+      interrupted_cause:
+        | "process_interrupted"
+        | "update_install"
+        | "host_restart"
+        | "manual_resume";
+      attempt_number: number;
+      max_attempts: number;
+      root_run_id: string;
+      source_run_id: string;
+    };
     ClaimedAgentLocalRun: {
       /** @description Current cancellation flag returned atomically with the Run claim. The production authority always returns this field. */
       cancellation_requested?: boolean;
@@ -2684,6 +2699,7 @@ export interface components {
       reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
       /** @description Optional per-Run model or tier override from a fired Routine, read atomically when this Local Run was claimed. Omitted when using the Agent's configured model. */
       model_override?: string;
+      recovery_context?: components["schemas"]["AgentLocalRunRecoveryContext"];
     };
     ClaimAgentLocalRunResult: {
       claimed: boolean;

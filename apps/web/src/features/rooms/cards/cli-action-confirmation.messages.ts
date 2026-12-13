@@ -155,7 +155,7 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
 
   // 13. room.archive
   roomArchiveTitle: "Archive Room",
-  roomArchiveImpact: "Pauses active Routines in this Room until restored.",
+  roomArchiveImpact: "Pauses active Automations in this Room until restored.",
   roomArchiveApprove: "Archive Room",
   roomArchiveDeny: "Keep active",
   roomArchiveApproved: "Room archived",

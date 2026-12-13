@@ -115,6 +115,7 @@ export interface LingerQuickNoteApi {
   askStopPolling?(): void;
   dispatch?(prompt: string): Promise<QuickPanelDispatchResult>;
   openRoom?(roomId: string): void;
+  startPointChat?(): void;
   resize?(height: number): void;
   onModeChanged?(callback: (mode: QuickPanelMode) => void): () => void;
   onAskSnapshot?(
@@ -139,5 +140,6 @@ export const QUICK_NOTE_IPC = {
   askSnapshot: "quick-note.ask-snapshot",
   dispatch: "quick-note.dispatch",
   openRoom: "quick-note.open-room",
+  startPointChat: "quick-note.start-point-chat",
   resize: "quick-note.resize",
 } as const;

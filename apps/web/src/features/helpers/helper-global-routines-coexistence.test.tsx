@@ -255,9 +255,12 @@ describe("My Helpers + Global Routines (#958) + Live Center (#954)", () => {
     render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
-          <MemoryRouter initialEntries={[`/t/${TENANT_ID}/routines`]}>
+          <MemoryRouter initialEntries={[`/t/${TENANT_ID}/automations`]}>
             <Routes>
-              <Route element={<RoutinesPage />} path="/t/:tenantId/routines" />
+              <Route
+                element={<RoutinesPage />}
+                path="/t/:tenantId/automations"
+              />
             </Routes>
           </MemoryRouter>
         </TeamHubRuntimeProvider>
@@ -274,7 +277,9 @@ describe("My Helpers + Global Routines (#958) + Live Center (#954)", () => {
     // 1. Archived helper (direct_peer_archived: true, archived_at undefined) is read-only.
     expect(within(archivedGroup).getByText("Archived")).toBeVisible();
     expect(
-      within(archivedGroup).queryByRole("button", { name: /New routine/i }),
+      within(archivedGroup).queryByRole("button", {
+        name: /New automation|Add automation/i,
+      }),
     ).toBeNull();
     expect(within(archivedRow).getByText("Archived · Read-only")).toBeVisible();
     const archivedSwitch = within(archivedRow).getByRole("switch");
@@ -284,10 +289,10 @@ describe("My Helpers + Global Routines (#958) + Live Center (#954)", () => {
       within(archivedRow).queryByRole("button", { name: "Run now" }),
     ).toBeNull();
     expect(
-      within(archivedRow).queryByRole("button", { name: "Edit routine" }),
+      within(archivedRow).queryByRole("button", { name: "Edit automation" }),
     ).toBeNull();
     expect(
-      within(archivedRow).queryByRole("button", { name: "Delete routine" }),
+      within(archivedRow).queryByRole("button", { name: "Delete automation" }),
     ).toBeNull();
     fireEvent.click(archivedSwitch);
     expect(patchCalls).toHaveLength(0);

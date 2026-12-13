@@ -60,7 +60,7 @@ export const coreModulesMessages = defineMessages("coreModules", {
     "Local CUA host driver allowing agents to inspect and drive desktop windows.",
   modComputerAutomationResource:
     "Stops embedded CUA driver and pauses daemon automation hooks when off.",
-  modRoutinesProactiveTitle: "Routines & Look Around",
+  modRoutinesProactiveTitle: "Automations & Look Around",
   modRoutinesProactiveDescription:
     "Scheduled automated prompts, reminders, and proactive check-ins.",
   modRoutinesProactiveResource:

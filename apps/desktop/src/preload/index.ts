@@ -29,6 +29,7 @@ import type {
   WorldRadioCommand,
   WorldRadioPowerEvent,
 } from "../shared/world-radio.js";
+import { POINT_CHAT_IPC } from "../shared/point-chat.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -515,6 +516,12 @@ const api: LingerDesktopApi = {
         ipcRenderer.off(IPC.worldRadioPowerEvent, listener);
       };
     },
+  },
+  pointChat: {
+    getSettings: () => ipcRenderer.invoke(POINT_CHAT_IPC.getSettings),
+    updateSettings: (patch) =>
+      ipcRenderer.invoke(POINT_CHAT_IPC.updateSettings, patch),
+    startSession: () => ipcRenderer.invoke(POINT_CHAT_IPC.startSession),
   },
 };
 

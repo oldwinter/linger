@@ -157,7 +157,7 @@ async function chooseWhen(
 
 async function openRoutine(name: string | RegExp) {
   fireEvent.click(await screen.findByRole("button", { name }));
-  return screen.getByRole("dialog", { name: "Edit routine" });
+  return screen.getByRole("dialog", { name: "Edit automation" });
 }
 
 describe("RemindersPanel", () => {
@@ -296,15 +296,17 @@ describe("RemindersPanel", () => {
     expect(screen.getByText(/Message only$/)).toBeVisible();
     // The long instruction stays in the dialog, and deleting happens there.
     expect(screen.queryByText("Write the daily brief")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Delete routine" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Delete automation" }),
+    ).toBeNull();
   });
   it("shows the empty state when the Room has no routines", async () => {
     renderPanel({ listRoomRoutines: list([]) });
     expect(
-      await screen.findByText("No routines in this room yet."),
+      await screen.findByText("No automations in this room yet."),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "New routine" }),
+      screen.getByRole("button", { name: "New automation" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Paused" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Done/ })).toBeNull();
@@ -383,7 +385,7 @@ describe("RemindersPanel", () => {
     expect(within(upcoming).queryByText("Inbox sweep")).toBeNull();
     const paused = screen.getByRole("region", { name: "Paused" });
     const pausedSwitch = within(paused).getByRole("switch", {
-      name: "Enable routine",
+      name: "Enable automation",
     });
     expect(pausedSwitch).not.toBeChecked();
     expect(pausedSwitch).toHaveClass("h-10", "min-w-11", "md:h-9");
@@ -643,8 +645,10 @@ describe("RemindersPanel", () => {
   it("creates a weekday routine, named after its instruction and waking the Agent", async () => {
     const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
-    fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = screen.getByRole("dialog", { name: "New routine" });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "New automation" }),
+    );
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
     fireEvent.change(within(dialog).getByLabelText("Instruction"), {
       target: { value: "Remind me to leave work.\nBring the laptop." },
     });
@@ -682,8 +686,10 @@ describe("RemindersPanel", () => {
       listRoomRoutines: list([]),
       createRoomRoutine: create,
     });
-    fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = screen.getByRole("dialog", { name: "New routine" });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "New automation" }),
+    );
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
     const instruction = within(dialog).getByLabelText("Instruction");
     fireEvent.change(instruction, {
       target: { value: "Review the launch brief tomorrow." },
@@ -733,16 +739,16 @@ describe("RemindersPanel", () => {
     );
     expect(await screen.findByText("Watching Gmail")).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Edit routine" }),
+      screen.queryByRole("button", { name: "Edit automation" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Delete routine" }),
+      screen.queryByRole("button", { name: "Delete automation" }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Watch my inbox"));
     expect(
-      screen.queryByRole("heading", { name: "Edit routine" }),
+      screen.queryByRole("heading", { name: "Edit automation" }),
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("switch", { name: "Pause routine" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Pause automation" }));
     await waitFor(() =>
       expect(updateRoutine).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -761,7 +767,7 @@ describe("RemindersPanel", () => {
       ]),
     });
     expect(
-      await screen.findByText("No routines in this room yet."),
+      await screen.findByText("No automations in this room yet."),
     ).toBeVisible();
     expect(screen.queryByText("Watching Gmail")).toBeNull();
   });
@@ -807,7 +813,7 @@ describe("RemindersPanel", () => {
       .mockReturnValueOnce({ ...createReminder(), revision: 3 });
     renderPanel({ listRoomRoutines: list([createReminder()]), updateRoutine });
     fireEvent.click(
-      await screen.findByRole("switch", { name: "Pause routine" }),
+      await screen.findByRole("switch", { name: "Pause automation" }),
     );
     const toast = await screen.findByRole("status");
     expect(toast).toHaveTextContent("Paused “Daily brief”");
@@ -821,7 +827,9 @@ describe("RemindersPanel", () => {
 
   it("opens the time menu from the field and accepts typed times", async () => {
     renderPanel({ listRoomRoutines: list([]) });
-    fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "New automation" }),
+    );
     const hour = screen.getByRole("textbox", { name: "Hour" });
     const minute = screen.getByRole("textbox", { name: "Minute" });
     fireEvent.focus(hour);
@@ -994,9 +1002,11 @@ describe("minute-interval routines", () => {
     // Clicking the minute routine row does not open an edit dialog.
     expect(screen.queryByRole("button", { name: /^Check build/ })).toBeNull();
     fireEvent.click(screen.getByText("Check build"));
-    expect(screen.queryByRole("dialog", { name: "Edit routine" })).toBeNull();
+    expect(
+      screen.queryByRole("dialog", { name: "Edit automation" }),
+    ).toBeNull();
     // Pause sends only expected_revision and enabled (never alters cadence).
-    fireEvent.click(screen.getByRole("switch", { name: "Pause routine" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Pause automation" }));
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     expect(sentBody(updateRoutine, 0)).toEqual({
       expected_revision: 3,
@@ -1004,7 +1014,7 @@ describe("minute-interval routines", () => {
     });
     // Resume sends only expected_revision and enabled.
     fireEvent.click(
-      await screen.findByRole("switch", { name: "Enable routine" }),
+      await screen.findByRole("switch", { name: "Enable automation" }),
     );
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(2));
     expect(sentBody(updateRoutine, 1)).toEqual({
@@ -1013,7 +1023,7 @@ describe("minute-interval routines", () => {
     });
     expect(await screen.findByText("Every 10 min")).toBeVisible();
     // Delete asks for confirmation from the row before deleting.
-    fireEvent.click(screen.getByRole("button", { name: "Delete routine" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete automation" }));
     expect(deleteRoutine).not.toHaveBeenCalled();
     expect(
       screen.getByText(translate(routinesMessages.deleteQuestion)),
@@ -1061,7 +1071,7 @@ describe("minute-interval routines", () => {
       deleteRoutine,
     });
     expect(await screen.findByText("Check build")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Delete routine" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete automation" }));
     fireEvent.click(
       screen.getByRole("button", {
         name: translate(routinesMessages.confirmDeleteRoutine),
@@ -1075,8 +1085,10 @@ describe("minute-interval routines", () => {
   it("keeps creating and editing hourly routines unchanged without minute options", async () => {
     const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
-    fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
-    const dialog = screen.getByRole("dialog", { name: "New routine" });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "New automation" }),
+    );
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
     fireEvent.change(within(dialog).getByLabelText("Instruction"), {
       target: { value: "Hourly status check" },
     });
@@ -1103,7 +1115,9 @@ describe("minute-interval routines", () => {
         ),
       ),
     });
-    const toggle = await screen.findByRole("switch", { name: "Pause routine" });
+    const toggle = await screen.findByRole("switch", {
+      name: "Pause automation",
+    });
     fireEvent.click(toggle);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not pause this routine.",
@@ -1187,9 +1201,9 @@ describe("minute-interval routines", () => {
       const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
       renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
       fireEvent.click(
-        await screen.findByRole("button", { name: "New routine" }),
+        await screen.findByRole("button", { name: "New automation" }),
       );
-      const dialog = screen.getByRole("dialog", { name: "New routine" });
+      const dialog = screen.getByRole("dialog", { name: "New automation" });
       fireEvent.change(within(dialog).getByLabelText("Instruction"), {
         target: { value: "Check evening deploy" },
       });
@@ -1279,7 +1293,7 @@ describe("minute-interval routines", () => {
       },
     });
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Routines could not be loaded.",
+      "Automations could not be loaded.",
     );
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Daily brief")).toBeVisible();
@@ -1394,7 +1408,7 @@ describe("minute-interval routines", () => {
 
     // Enable/disable switch remains directly accessible on the row.
     fireEvent.click(
-      within(waitingSection).getByRole("switch", { name: "Pause routine" }),
+      within(waitingSection).getByRole("switch", { name: "Pause automation" }),
     );
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledOnce());
   });

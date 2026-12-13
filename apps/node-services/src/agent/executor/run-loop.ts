@@ -66,11 +66,13 @@ import {
   shouldCheckMidTurnUsage,
 } from "./run-timeline.js";
 export { DEFAULT_MID_TURN_USAGE_THROTTLE_MS, RunTimeline };
+import type { RecentContextMessages } from "../prompt/inbox-notification.js";
 import {
-  type RecentContextMessages,
-  renderInterruptedRunReminder,
-  renderRuntimeContinuationReminder,
-} from "../prompt/inbox-notification.js";
+  buildRunReminder,
+  finishShutdownInterruptedRun,
+  logRecoverySessionReplacement,
+  type RunRecoveryContext,
+} from "../restart-resume/recovery-prompt.js";
 import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { allowsSteerDelivery, runKind } from "./run-kind.js";
 import { TeamHubRuntimeStateError } from "./teamhub-runtime-state-client.js";
@@ -237,6 +239,7 @@ interface LocalRunExecution {
   readonly profileUpdate: ProfileUpdate | undefined;
   readonly reasoningEffortOverride: string | undefined;
   readonly modelOverride: string | undefined;
+  readonly recoveryContext: RunRecoveryContext | undefined;
   readonly startedFreshSession: boolean;
   readonly priorAttemptInterrupted: boolean;
   hadPriorProgress: boolean;
@@ -1043,6 +1046,7 @@ export class RunLoop {
                 claimed.profileUpdate,
                 claimed.reasoningEffortOverride,
                 claimed.modelOverride,
+                claimed.recoveryContext,
               );
             } catch (error) {
               this.#executionFailure = { error };
@@ -1113,6 +1117,7 @@ export class RunLoop {
     profileUpdate?: ProfileUpdate,
     reasoningEffortOverride?: string,
     modelOverride?: string,
+    recoveryContext?: RunRecoveryContext,
   ): Promise<void> {
     const { controller } = intent;
     let execution: LocalRunExecution | undefined;
@@ -1172,6 +1177,7 @@ export class RunLoop {
         profileUpdate,
         reasoningEffortOverride,
         modelOverride,
+        recoveryContext,
         startedFreshSession: this.#firstSessionRun,
         priorAttemptInterrupted:
           this.#firstSessionRun &&
@@ -1338,6 +1344,13 @@ export class RunLoop {
     const sessionReplaced =
       sessionBeforeStart !== "" &&
       runtimeSessionIdentity(this.#runtimeSession) !== sessionBeforeStart;
+    logRecoverySessionReplacement(
+      this.#logger,
+      runId,
+      sessionReplaced,
+      execution.recoveryContext,
+      Boolean(execution.recentMessages?.messages.length),
+    );
     const active = await this.#activateExecution(
       execution,
       run,
@@ -1489,7 +1502,7 @@ export class RunLoop {
    * requeues the claimed Run instead of leaving it suspended.
    */
   #prepareRunInput(execution: LocalRunExecution): AgentInput {
-    const { runId, messages, provenance, resumesAttempt } = execution;
+    const { runId, messages } = execution;
     const prepareMessagesStartedAt = performance.now();
     const preparedMessages = this.#prepareMessages(messages);
     const prepareMessagesMs = Math.round(
@@ -1499,19 +1512,7 @@ export class RunLoop {
       type: "text",
       text: withProfileUpdate(
         [
-          this.#firstSessionRun
-            ? execution.continuesContext || resumesAttempt
-              ? renderRuntimeContinuationReminder(
-                  provenance.sourceInboxIds,
-                  execution.recentMessages,
-                  execution.priorAttemptInterrupted
-                    ? { priorAttemptInterrupted: true }
-                    : undefined,
-                )
-              : ""
-            : resumesAttempt
-              ? renderInterruptedRunReminder()
-              : "",
+          buildRunReminder(execution, this.#firstSessionRun, this.#runtimeType),
           execution.continuesContext === false ? this.#taskSkillReminder : "",
           formatMessagesForRuntime(preparedMessages, this.#executionContextRef),
         ]
@@ -2010,28 +2011,21 @@ export class RunLoop {
       });
       return;
     }
-    // A Run the process stops for a restart goes back to the queue; the
-    // next process resumes it in the same native session. When the
-    // requeue fails the Run stays running, and the next epoch ends it as
-    // process_interrupted.
+    // Stopped for process shutdown: report structured `process_interrupted` so
+    // TeamHub L2 guardrails decide whether to auto-resume (or StartEpoch on error).
     if (
       !providerCleanupFailed &&
       controller.signal.reason instanceof LocalRunStoppedError &&
       controller.signal.reason.resumable
     ) {
       await this.#settleRuntimeStatusEvents(execution);
-      try {
-        await this.#state.requeueLocalRun(runId);
-        this.#logger.log("info", "local_run.requeued_for_restart", {
-          runId,
-          attemptCount,
-        });
-      } catch (requeueError) {
-        this.#logger.log("warn", "local_run.restart_requeue_failed", {
-          runId,
-          error: requeueError,
-        });
-      }
+      await finishShutdownInterruptedRun({
+        state: this.#state,
+        logger: this.#logger,
+        runId,
+        attemptCount,
+        runtimeType: this.#runtimeType,
+      });
       intent.resolveFinished();
       return;
     }

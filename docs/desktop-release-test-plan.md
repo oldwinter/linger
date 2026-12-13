@@ -20,6 +20,20 @@ upstream `Linger` installs. Substitute the column matching the build under test:
 | Desktop `userData`               | `<appData>/LingerX`                     | `<appData>/Linger`                        |
 | Windows per-user install dir     | `%LOCALAPPDATA%\Programs\LingerX`       | `%LOCALAPPDATA%\Programs\Linger`          |
 
+## Release Pre-Flight Gate (Mandatory `dry_run=true`)
+
+Before merging release-pipeline changes or cutting a major/minor release tag, run the full `.github/workflows/release.yml` pipeline in `dry_run=true` mode so packaging, signing scripts, Windows smoke, Web Installer size gates, and Schema 2 manifest assembly are verified end-to-end without creating a GitHub Release, pushing a tag, or promoting any `desktop-channel-*` pointer:
+
+1. **Mandatory PR pre-flight for release-critical paths:** Any PR touching `.github/workflows/release.yml`, `apps/desktop/packaging/**`, `apps/web-installer/**`, or `scripts/ci/*smoke*` **MUST** pass a real `LingerX Release` `dry_run=true` workflow run before merge / release tagging.
+2. **Mandatory pre-flight before every minor/major `vX.Y.0` tag:** Before pushing any `vX.Y.0` tag, run one `LingerX Release` `dry_run=true` pass against `main` first to decouple packaging and installer verification from official release tagging.
+3. **Invocation:**
+
+   ```sh
+   gh workflow run release.yml -R oldwinter/linger -f dry_run=true
+   ```
+
+   Manual `workflow_dispatch` defaults to `dry_run=true` and synthesizes a non-releasing version (`0.0.0-dryrun.<shortsha>`) when `version` is omitted. Inspect the uploaded `release-dry-run-verification-*` artifact (`retention-days: 3`) and job summary to confirm all 24 deliverables, Web Installer `<= 10 MB` checks, Schema 2 `manifest.json` + `components[]` parity, and `SHA256SUMS.txt` verification passed. Tag-triggered `v*` pushes always run the real release (`dry_run=false`).
+
 ## Section 0.4: Full Cleanup
 
 Before starting a clean-machine release-candidate run (or after finishing a

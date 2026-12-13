@@ -1074,6 +1074,7 @@ export interface LingerDesktopApi {
   // LingerX onboarding-lx
   readonly onboardingLx?: DesktopOnboardingLxApi;
   readonly worldRadio?: WorldRadioDesktopApi;
+  readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {

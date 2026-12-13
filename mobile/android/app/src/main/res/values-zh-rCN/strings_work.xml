@@ -2,7 +2,7 @@
 <resources>
     <!-- Work Tab Shared -->
     <string name="work_seg_issues">事务</string>
-    <string name="work_seg_routines">例行</string>
+    <string name="work_seg_routines">自动化</string>
     <string name="work_seg_pocket">随手记</string>
     <string name="work_sync_a11y">刷新工作项</string>
     <string name="work_offline_badge">离线</string>
@@ -155,21 +155,21 @@
     <!-- Routines Segment -->
     <string name="work_routines_all_rooms">全部房间</string>
     <string name="work_routines_new_short">新建</string>
-    <string name="work_routines_create_btn">新建例行</string>
-    <string name="work_routines_edit_btn">编辑例行</string>
-    <string name="work_routines_empty_title">暂无例行任务</string>
+    <string name="work_routines_create_btn">新建自动化</string>
+    <string name="work_routines_edit_btn">编辑自动化</string>
+    <string name="work_routines_empty_title">暂无自动化</string>
     <string name="work_routines_empty_body">为房间和智能体设置定时执行的提示词。</string>
     <string name="work_routines_enabled">已启用</string>
     <string name="work_routines_paused">已暂停</string>
     <string name="work_routines_next_run">下次：%1$s</string>
     <string name="work_routines_run_now">立即运行</string>
     <string name="work_routines_running">运行中…</string>
-    <string name="work_routines_toast_saved">例行已保存</string>
-    <string name="work_routines_toast_enabled">已启用例行</string>
-    <string name="work_routines_toast_paused">已暂停例行</string>
+    <string name="work_routines_toast_saved">自动化已保存</string>
+    <string name="work_routines_toast_enabled">已启用自动化</string>
+    <string name="work_routines_toast_paused">已暂停自动化</string>
     <string name="work_routines_toast_triggered">已触发 %1$s</string>
-    <string name="work_routines_toast_deleted">例行已删除</string>
-    <string name="work_routines_run_confirm_title">立即运行例行？</string>
+    <string name="work_routines_toast_deleted">自动化已删除</string>
+    <string name="work_routines_run_confirm_title">立即运行自动化？</string>
     <string name="work_routines_run_confirm_body">将在目标房间立即触发「%1$s」。</string>
     <string name="work_routines_interval_hours_chip">%1$d 小时</string>
     <string name="work_routines_interval_minutes_chip">%1$d 分钟</string>
@@ -199,17 +199,17 @@
     <string name="work_routines_once_date_label">日期（YYYY-MM-DD）</string>
     <string name="work_routines_once_date_placeholder">2026-12-10</string>
     <string name="work_routines_timezone_label">时区</string>
-    <string name="work_routines_save_btn">保存例行</string>
+    <string name="work_routines_save_btn">保存自动化</string>
 
     <string name="work_routines_err_room">请选择目标房间。</string>
-    <string name="work_routines_err_name">请输入例行名称。</string>
-    <string name="work_routines_err_prompt">请输入例行指令内容。</string>
+    <string name="work_routines_err_name">请输入自动化名称。</string>
+    <string name="work_routines_err_prompt">请输入自动化指令内容。</string>
     <string name="work_routines_err_cron">请输入有效的 5 段 Cron 表达式。</string>
     <string name="work_routines_err_date">请输入有效的 YYYY-MM-DD 日期。</string>
 
-    <string name="work_routines_delete_title">删除例行？</string>
+    <string name="work_routines_delete_title">删除自动化？</string>
     <string name="work_routines_delete_body">确定删除 %1$s？定时调度将立即停止。</string>
-    <string name="work_routines_delete_confirm">删除例行</string>
+    <string name="work_routines_delete_confirm">删除自动化</string>
 
     <string name="work_routines_summary_app_listener">应用事件监听</string>
     <string name="work_routines_summary_custom">自定义调度</string>

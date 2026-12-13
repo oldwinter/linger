@@ -17,6 +17,7 @@ export const jumpMessages = defineMessages("jump", {
   placesLabel: "Places",
   placeDashboardTitle: "Tasks",
   placeDashboardDetail: "Tasks & work items",
+  placeAutomationsDetail: "Schedules, waits & listeners",
   placeLibraryTitle: "Library",
   placeLibraryDetail: "Files & documents",
   placeMomentsDetail: "Daily edition & personal pulse",

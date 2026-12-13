@@ -117,7 +117,9 @@ describe("Chat actions", () => {
       />
     );
     const first = mount(runtime, component("account"));
-    fireEvent.click(screen.getByRole("button", { name: "Set as a Routine" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Set as an Automation" }),
+    );
     expect(
       screen.getByText(/past week.*Results go to Project room/),
     ).toBeVisible();
@@ -140,7 +142,7 @@ describe("Chat actions", () => {
     first.unmount();
     const other = mount(runtime, component("other"));
     expect(
-      screen.getByRole("button", { name: "Set as a Routine" }),
+      screen.getByRole("button", { name: "Set as an Automation" }),
     ).toBeVisible();
     other.unmount();
     mount(runtime, component("account"));

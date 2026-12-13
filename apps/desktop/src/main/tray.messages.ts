@@ -46,6 +46,7 @@ export const trayMessages = defineMessages("tray", {
   quickAskNamed: "Quick Ask {name}",
   quickDispatchDefault: "Quick Dispatch",
   quickDispatchNamed: "Quick Dispatch to {name}",
+  pointChat: "Point & Chat",
   newNote: "New Note",
   actionCenter: "Live Center…",
   needsYouMenu: "Needs You",

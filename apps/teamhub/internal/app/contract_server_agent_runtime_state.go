@@ -348,6 +348,16 @@ func (a *App) claimAgentLocalRun(c *gin.Context) {
 			}
 			response.Run.RecentMessages = recentContract
 		}
+		if rec := result.Run.RecoveryContext; rec != nil {
+			response.Run.RecoveryContext = &teamhubinternal.AgentLocalRunRecoveryContext{
+				Origin:           teamhubinternal.AgentLocalRunRecoveryContextOrigin(rec.Origin),
+				InterruptedCause: teamhubinternal.AgentLocalRunRecoveryContextInterruptedCause(rec.InterruptedCause),
+				AttemptNumber:    rec.AttemptNumber,
+				MaxAttempts:      rec.MaxAttempts,
+				RootRunId:        rec.RootRunID,
+				SourceRunId:      rec.SourceRunID,
+			}
+		}
 	}
 	c.JSON(http.StatusOK, response)
 }

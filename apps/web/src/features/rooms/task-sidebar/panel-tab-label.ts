@@ -16,6 +16,7 @@ const collectionTitles: Partial<Record<PanelTabKind, Message>> = {
   file: m.filesTab,
   roomSettings: roomSurfaceMessages.roomSettings,
   roomInfo: m.roomInfo,
+  routines: roomSurfaceMessages.routinesAction,
   collaboration: m.collaboration,
   terminals: m.terminals,
 };

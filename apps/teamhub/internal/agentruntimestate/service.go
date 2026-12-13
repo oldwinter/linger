@@ -26,6 +26,7 @@ type Service struct {
 	onlineHooks      []LocalComputerOnlineHook
 	workSettledHooks []AgentLocalWorkSettledHook
 	reconcileHooks   []AgentWorkReconcileHook
+	interruptedHooks []RunsInterruptedHook
 }
 
 var (
@@ -53,6 +54,10 @@ type AgentLocalWorkSettledHook func(ctx context.Context, tenantID, agentActorID 
 // after an Agent Service epoch reset interrupts earlier-epoch Runs.
 type AgentWorkReconcileHook func(ctx context.Context) error
 
+// RunsInterruptedHook reacts after StartEpoch or FinishLocalRun commits one or
+// more failed Local Runs so L2 recovery can classify and schedule eligible work.
+type RunsInterruptedHook func(ctx context.Context, events []InterruptedRunEvent, fromEpochStart bool) error
+
 // OnAgentLocalWorkSettled subscribes a hook invoked when an Agent's local work
 // settles or before a queued Run is claimed while a deferred switch is pending.
 func (s *Service) OnAgentLocalWorkSettled(hook AgentLocalWorkSettledHook) {
@@ -79,6 +84,32 @@ func (s *Service) OnAgentWorkReconcile(hook AgentWorkReconcileHook) {
 	s.hooksMu.Lock()
 	s.reconcileHooks = append(s.reconcileHooks, hook)
 	s.hooksMu.Unlock()
+}
+
+// OnRunsInterrupted subscribes a hook invoked after StartEpoch or FinishLocalRun
+// commits failed Runs.
+func (s *Service) OnRunsInterrupted(hook RunsInterruptedHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	s.interruptedHooks = append(s.interruptedHooks, hook)
+	s.hooksMu.Unlock()
+}
+
+func (s *Service) notifyRunsInterrupted(ctx context.Context, events []InterruptedRunEvent, fromEpochStart bool) {
+	if s == nil || (len(events) == 0 && !fromEpochStart) {
+		return
+	}
+	s.hooksMu.RLock()
+	hooks := append([]RunsInterruptedHook(nil), s.interruptedHooks...)
+	s.hooksMu.RUnlock()
+	for _, hook := range hooks {
+		if err := hook(ctx, events, fromEpochStart); err != nil {
+			slog.WarnContext(ctx, "agent_runtime_state.runs_interrupted_hook_failed",
+				"from_epoch_start", fromEpochStart, "count", len(events), "error", err)
+		}
+	}
 }
 
 func (s *Service) hasWorkSettledHooks() bool {

@@ -661,7 +661,7 @@ describe("RoomSurface command availability", () => {
     expect(
       screen.queryByRole("menuitem", { name: "Who can manage" }),
     ).toBeNull();
-    expect(screen.queryByRole("menuitem", { name: "Routines" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Automations" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Step out" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Hand off" })).toBeVisible();
     expect(
@@ -683,15 +683,17 @@ describe("RoomSurface command availability", () => {
         name: translate(roomListMessages.moreActions, { name: "all" }),
       }),
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Routines" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Automations" }),
+    );
     const sidebar = await screen.findByRole("complementary", {
       name: "Panel sidebar",
     });
     expect(
-      await within(sidebar).findByRole("tab", { name: "Routines" }),
+      await within(sidebar).findByRole("tab", { name: "Automations" }),
     ).toBeVisible();
     expect(
-      await within(sidebar).findByText("No routines in this room yet."),
+      await within(sidebar).findByText("No automations in this room yet."),
     ).toBeVisible();
   });
 

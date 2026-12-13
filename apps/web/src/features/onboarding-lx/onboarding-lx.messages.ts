@@ -114,7 +114,7 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   milestoneFolderGrantTitle: "Mount a local folder or Obsidian vault",
   milestoneFolderGrantDesc:
     "Grant read-only access so Another Me can answer from your files.",
-  milestoneRoutineTitle: "Save a recurring task as a Routine or Helper",
+  milestoneRoutineTitle: "Save a recurring task as an Automation or Helper",
   milestoneRoutineDesc:
     "Automate weekly summaries or recurring checks from your chat.",
   milestonePhoneTitle: "Pair your phone with a single QR code",

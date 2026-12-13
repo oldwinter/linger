@@ -3,8 +3,10 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import {
   createMemoryRouter,
   matchRoutes,
+  Outlet,
   RouterContextProvider,
   RouterProvider,
+  useLocation,
   type LoaderFunction,
   type RouteObject,
 } from "react-router";
@@ -113,6 +115,9 @@ describe("Web app route contract", () => {
         "profile",
         "dashboard",
         "dashboard/:workItemId",
+        "automations",
+        "routines",
+        "routines/*",
         "briefing",
         "studio",
         "documents/:documentId",
@@ -756,6 +761,83 @@ describe("Web app route contract", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     expect(await screen.findByText("Previous view")).toBeVisible();
+  });
+
+  it("matches and redirects legacy /t/:tenantId/routines and /routines/* subpaths to /automations with a single replace preserving query and hash", async () => {
+    const routes = createAppRoutes(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      createTestTeamHubRuntime(),
+    );
+
+    expect(
+      matchRoutes(routes, "/t/demo/routines?foo=1#bar")?.at(-1)?.route.path,
+    ).toBe("routines");
+    expect(
+      matchRoutes(routes, "/t/demo/routines/?foo=1#bar")?.at(-1)?.route.path,
+    ).toBe("routines");
+    expect(
+      matchRoutes(routes, "/t/demo/routines/42?foo=1#bar")?.at(-1)?.route.path,
+    ).toBe("routines/*");
+    expect(
+      matchRoutes(routes, "/t/demo/routines/42/edit?foo=1#bar")?.at(-1)?.route
+        .path,
+    ).toBe("routines/*");
+    expect(
+      matchRoutes(routes, "/t/demo/routines-other")?.at(-1)?.route.path,
+    ).toBe("*");
+
+    const tenantRoute = routes.find((route) => route.path === "/t/:tenantId");
+    expect(tenantRoute?.children).toBeDefined();
+
+    let destinationRenders = 0;
+    function DestinationProbe() {
+      destinationRenders += 1;
+      const location = useLocation();
+      return (
+        <output data-testid="automations-destination">
+          {`${location.pathname}${location.search}${location.hash}`}
+        </output>
+      );
+    }
+
+    const realTenantChildren = (tenantRoute?.children ?? []).map((child) =>
+      child.path === "automations"
+        ? { element: <DestinationProbe />, path: "automations" }
+        : child,
+    );
+
+    for (const legacyUrl of [
+      "/t/tenant-northstar/routines?foo=1#bar",
+      "/t/tenant-northstar/routines/?foo=1#bar",
+      "/t/tenant-northstar/routines/42?foo=1#bar",
+    ]) {
+      destinationRenders = 0;
+      const router = createMemoryRouter(
+        [
+          { element: <div>Previous view</div>, path: "/previous" },
+          {
+            children: realTenantChildren,
+            element: <Outlet />,
+            path: "/t/:tenantId",
+          },
+        ],
+        {
+          initialEntries: ["/previous", legacyUrl],
+          initialIndex: 1,
+        },
+      );
+      const { unmount } = render(<RouterProvider router={router} />);
+
+      expect(
+        await screen.findByTestId("automations-destination"),
+      ).toHaveTextContent("/t/tenant-northstar/automations?foo=1#bar");
+      expect(router.state.historyAction).toBe("REPLACE");
+      expect(destinationRenders).toBe(1);
+
+      await router.navigate(-1);
+      expect(await screen.findByText("Previous view")).toBeVisible();
+      unmount();
+    }
   });
 });
 

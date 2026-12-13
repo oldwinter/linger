@@ -395,6 +395,25 @@ type AgentRegistration struct {
 	HelperRule                    string             `json:"helper_rule"`
 }
 
+type AgentRunRestartRecovery struct {
+	SourceRunID       string             `json:"source_run_id"`
+	RootRunID         string             `json:"root_run_id"`
+	ContextKey        string             `json:"context_key"`
+	TenantID          string             `json:"tenant_id"`
+	StatusRoomID      pgtype.Text        `json:"status_room_id"`
+	InterruptedCause  string             `json:"interrupted_cause"`
+	LastActivityAt    pgtype.Timestamptz `json:"last_activity_at"`
+	AttemptNumber     int32              `json:"attempt_number"`
+	RecoveryState     string             `json:"recovery_state"`
+	SuppressionReason pgtype.Text        `json:"suppression_reason"`
+	NextEligibleAt    pgtype.Timestamptz `json:"next_eligible_at"`
+	ResumedRunID      pgtype.Text        `json:"resumed_run_id"`
+	RecoveryOrigin    pgtype.Text        `json:"recovery_origin"`
+	ManualRequestID   pgtype.Text        `json:"manual_request_id"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AgentRunToken struct {
 	Jti                string             `json:"jti"`
 	TenantID           string             `json:"tenant_id"`
@@ -2524,6 +2543,26 @@ type ProactiveShadowDivergence struct {
 	ShadowAction     string             `json:"shadow_action"`
 	TakenAction      string             `json:"taken_action"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+type RestartResumeSetting struct {
+	TenantID               string             `json:"tenant_id"`
+	Enabled                bool               `json:"enabled"`
+	StalenessWindowMinutes int32              `json:"staleness_window_minutes"`
+	MaxAutoAttempts        int32              `json:"max_auto_attempts"`
+	MaxConcurrentResumes   int32              `json:"max_concurrent_resumes"`
+	ResumeAfterManualQuit  bool               `json:"resume_after_manual_quit"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type RestartResumeShutdownHint struct {
+	ID         string             `json:"id"`
+	TenantID   string             `json:"tenant_id"`
+	ComputerID string             `json:"computer_id"`
+	Cause      string             `json:"cause"`
+	ReportedAt pgtype.Timestamptz `json:"reported_at"`
+	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
+	ConsumedAt pgtype.Timestamptz `json:"consumed_at"`
 }
 
 type RiverJob struct {

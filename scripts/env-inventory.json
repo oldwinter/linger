@@ -161,7 +161,8 @@
         "WSL_DISTRO_NAME",
         "WSL_INTEROP",
         "WSLENV",
-        "XDG_RUNTIME_DIR"
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE"
       ]
     },
     "desktop": {

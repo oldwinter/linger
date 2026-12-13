@@ -9,6 +9,7 @@ import { dialogMessages } from "../main/dialogs.messages.js";
 import { hudIslandMessages } from "../shell/hud-island.messages.js";
 import { mobileCompanionMessages } from "../shell/mobile-companion.messages.js";
 import { offlineMessages } from "../shell/offline.messages.js";
+import { pointChatMessages } from "../shell/point-chat.messages.js";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
 import { setupMessages } from "../shell/setup.messages.js";
 import { titlebarMessages } from "../shell/titlebar.messages.js";
@@ -240,6 +241,8 @@ describe.each([
   ["mobile-companion.html", mobileCompanionMessages],
   ["setup.html", setupMessages],
   ["offline.html", offlineMessages],
+  ["point-chat-overlay.html", pointChatMessages],
+  ["point-chat-card.html", pointChatMessages],
   ["quick-note.html", quickNoteMessages],
   ["titlebar.html", titlebarMessages],
 ] as const)("%s", (file, messages) => {

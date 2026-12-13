@@ -798,7 +798,9 @@ describe("Wave 2B desktop optional capability packs", () => {
     const retried = await cancelManager.install("voice", { confirmed: true });
     expect(retried.state).toBe("installed");
 
-    // Verify slim computer-tools staging strips computer-use packages cleanly.
+    // Verify slim computer-tools staging strips optional computer-use packages
+    // while keeping jiti in core so bundled Pi can load its MCP and TypeScript
+    // extensions without the optional computer-use pack.
     const slimBundle = path.join(work, "slim-tools-bundle");
     const cuaOut = path.join(work, "cua-pack-out");
     const manifest = await stageComputerTools(slimBundle, {
@@ -818,6 +820,22 @@ describe("Wave 2B desktop optional capability packs", () => {
       ),
     ).toBe(false);
     expect(
+      existsSync(
+        path.join(
+          slimBundle,
+          "cli/computer-tools/node_modules/@silvia-odwyer/photon-node",
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      existsSync(
+        path.join(
+          slimBundle,
+          "cli/computer-tools/node_modules/jiti/package.json",
+        ),
+      ),
+    ).toBe(true);
+    expect(
       existsSync(path.join(cuaOut, "node_modules/@playwright/mcp/cli.js")),
     ).toBe(true);
     expect(
@@ -825,7 +843,7 @@ describe("Wave 2B desktop optional capability packs", () => {
     ).toBe(true);
     expect(
       existsSync(path.join(cuaOut, "node_modules/jiti/package.json")),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       existsSync(
         path.join(
@@ -839,5 +857,8 @@ describe("Wave 2B desktop optional capability packs", () => {
       "linux-x64",
     );
     expect(validated).toContain("cli/computer-tools/bin/pi");
+    expect(validated).toContain(
+      "cli/computer-tools/node_modules/jiti/package.json",
+    );
   });
 });

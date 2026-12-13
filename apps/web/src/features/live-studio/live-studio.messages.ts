@@ -145,11 +145,11 @@ export const liveStudioMessages = defineMessages("liveStudio", {
   // Timelapse empty state & sample preview
   timelapseEmptyTitle: "Quiet night in the studio",
   timelapseEmptyBody:
-    "No overnight Agent runs were recorded in the last window. Schedule a Routine or preview a sample layout.",
+    "No overnight Agent runs were recorded in the last window. Schedule an Automation or preview a sample layout.",
   timelapsePreviewSample: "Preview sample layout",
   timelapseExitSample: "Close sample preview",
   timelapseSampleNotice: "Sample layout preview · Not live workspace data",
-  timelapseConfigureRoutine: "Configure a Routine",
+  timelapseConfigureRoutine: "Configure an Automation",
 
   // Export controls
   exportGif: "Export 10s GIF",

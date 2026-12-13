@@ -95,8 +95,8 @@ export const roomDeckMessages = defineMessages("roomDeck", {
     other: "{count} docs",
   },
   quickPeekRoutines: {
-    one: "{count} routine",
-    other: "{count} routines",
+    one: "{count} automation",
+    other: "{count} automations",
   },
   quickPeekPins: {
     one: "{count} pin",

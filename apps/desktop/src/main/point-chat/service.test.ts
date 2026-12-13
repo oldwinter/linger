@@ -1,0 +1,795 @@
+import { describe, expect, it, vi } from "vitest";
+
+import type { PointChatEnvelopeV1 } from "../../shared/point-chat.js";
+import {
+  PointChatService,
+  deriveActivityFromPresentationEvents,
+  mapRuntimeActivityKind,
+  shouldRefreshForSseEvent,
+} from "./service.js";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function sseResponse(chunks: readonly string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+const SAMPLE_ENVELOPE: PointChatEnvelopeV1 = {
+  v: 1,
+  untrustedScreenContext: true,
+  mode: "element",
+  app: "Safari",
+  label: "Build failed",
+  text: "Exit code 2",
+};
+
+function makeAgentsFixtures() {
+  return {
+    anotherMe: {
+      agent_actor_id: "actor_am",
+      room_id: "room_am",
+    },
+    agents: {
+      items: [
+        {
+          actor: { id: "actor_am", display_name: "Another Me", kind: "agent" },
+          agent_management_id: "mgmt_am",
+          avatar_key: "figure:fox:ff8800",
+          runtime: {
+            model: "localmodels-lib-qwen-vl/qwen2.5-vl-7b",
+            placement: {
+              type: "local",
+              computer_id: "comp_1",
+              runtime_type: "pi",
+            },
+          },
+        },
+        {
+          actor: {
+            id: "actor_text",
+            display_name: "Local Text",
+            kind: "agent",
+          },
+          agent_management_id: "mgmt_text",
+          runtime: {
+            model: "localmodels-lib-qwen-text/qwen3-8b",
+            placement: {
+              type: "local",
+              computer_id: "comp_1",
+              runtime_type: "pi",
+            },
+          },
+        },
+        {
+          actor: {
+            id: "actor_cloud",
+            display_name: "Cloud Coder",
+            kind: "agent",
+          },
+          agent_management_id: "mgmt_cloud",
+          runtime: {
+            model: "claude-sonnet-4-5",
+            placement: {
+              type: "local",
+              computer_id: "comp_1",
+              runtime_type: "claude",
+            },
+          },
+        },
+      ],
+    },
+    computers: {
+      items: [
+        {
+          computer_id: "comp_1",
+          display_name: "Studio Mac",
+          status: "online",
+          runtimes: [
+            {
+              type: "claude",
+              status: "ready",
+              models: [{ id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" }],
+            },
+          ],
+        },
+      ],
+    },
+    localModels: {
+      available: true,
+      models: [
+        {
+          model: {
+            id: "qwen2.5-vl-7b",
+            name: "Qwen 2.5 VL 7B",
+            vision: true,
+          },
+          used_by: [{ agent_id: "actor_am", name: "Another Me" }],
+        },
+        {
+          model: {
+            id: "qwen3-8b",
+            name: "Qwen 3 8B",
+            vision: false,
+          },
+          used_by: [{ agent_id: "actor_text", name: "Local Text" }],
+        },
+      ],
+    },
+  };
+}
+
+describe("PointChatService", () => {
+  it("resolves agents, local model vision support, and air-gap status with caching", async () => {
+    const fixtures = makeAgentsFixtures();
+    let airgap = false;
+    let clock = 1_000;
+    const seenUrls: string[] = [];
+
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      seenUrls.push(url);
+      if (url.endsWith("/another-me")) return jsonResponse(fixtures.anotherMe);
+      if (url.endsWith("/agents")) return jsonResponse(fixtures.agents);
+      if (url.endsWith("/local-computers"))
+        return jsonResponse(fixtures.computers);
+      if (url.endsWith("/local-computers/comp_1/local-models")) {
+        return jsonResponse(fixtures.localModels);
+      }
+      return jsonResponse({}, 404);
+    }) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => "teamhub_session=secret_cookie",
+      isAirgapEnabled: () => airgap,
+      fetcher,
+      now: () => clock,
+    });
+
+    const first = await service.resolveAgents();
+    expect(first.connected).toBe(true);
+    expect(first.signedIn).toBe(true);
+    expect(first.agents.map((a) => a.actorId)).toEqual([
+      "actor_am",
+      "actor_cloud",
+      "actor_text",
+    ]);
+    expect(first.agents[0]).toMatchObject({
+      actorId: "actor_am",
+      isAnotherMe: true,
+      isLocal: true,
+      supportsVision: true,
+      blockedByAirgap: false,
+      modelLabel: "Qwen 2.5 VL 7B",
+    });
+    expect(first.agents[1]).toMatchObject({
+      actorId: "actor_cloud",
+      isLocal: false,
+      supportsVision: "unknown",
+      blockedByAirgap: false,
+      modelLabel: "Claude Sonnet 4.5",
+    });
+    expect(first.agents[2]).toMatchObject({
+      actorId: "actor_text",
+      isLocal: true,
+      supportsVision: false,
+      blockedByAirgap: false,
+      modelLabel: "Qwen 3 8B",
+    });
+
+    // Cached within TTL
+    const beforeCached = seenUrls.length;
+    await service.resolveAgents();
+    expect(seenUrls.length).toBe(beforeCached);
+
+    // Toggling Air-Gap invalidates cache key immediately
+    airgap = true;
+    const airgapped = await service.resolveAgents();
+    expect(seenUrls.length).toBeGreaterThan(beforeCached);
+    expect(
+      airgapped.agents.find((a) => a.actorId === "actor_cloud")
+        ?.blockedByAirgap,
+    ).toBe(true);
+    expect(
+      airgapped.agents.find((a) => a.actorId === "actor_am")?.blockedByAirgap,
+    ).toBe(false);
+
+    // Expiring TTL triggers refresh
+    clock += 60_000;
+    const beforeExpire = seenUrls.length;
+    await service.resolveAgents();
+    expect(seenUrls.length).toBeGreaterThan(beforeExpire);
+  });
+
+  it("creates ephemeral Side Chat without initial_prompt, uploads PNG with idempotency-key, and posts Turn 1", async () => {
+    const fixtures = makeAgentsFixtures();
+    const calls: {
+      url: string;
+      method: string;
+      headers: Headers;
+      body: unknown;
+    }[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = init?.method ?? "GET";
+        const headers = new Headers(init?.headers);
+        let parsedBody: unknown = init?.body;
+        if (typeof init?.body === "string") {
+          parsedBody = JSON.parse(init.body);
+        }
+        calls.push({ url, method, headers, body: parsedBody });
+
+        if (url.endsWith("/another-me"))
+          return jsonResponse(fixtures.anotherMe);
+        if (url.endsWith("/agents")) return jsonResponse(fixtures.agents);
+        if (url.endsWith("/local-computers"))
+          return jsonResponse(fixtures.computers);
+        if (url.endsWith("/local-models"))
+          return jsonResponse(fixtures.localModels);
+        if (url.endsWith("/direct-rooms"))
+          return jsonResponse({ id: "room_direct_cloud" });
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse(
+            { id: "sc_42", title: "Safari: Build failed" },
+            201,
+          );
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          return jsonResponse({ id: "upl_png_1" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ id: "msg_1" }, 201);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      fetcher,
+      uuid: () => "uuid-fixed-1",
+    });
+
+    const result = await service.startSideChatTurn({
+      actorId: "actor_cloud",
+      prompt: "Why did this fail?",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: {
+        bytes: new Uint8Array([137, 80, 78, 71]),
+        filename: "point-chat-capture.png",
+        mediaType: "image/png",
+      },
+      title: "Safari: Build failed",
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      sideChatId: "sc_42",
+      parentRoomId: "room_direct_cloud",
+      resolvedActorId: "actor_cloud",
+      messageId: "msg_1",
+    });
+
+    const directCall = calls.find((c) => c.url.endsWith("/direct-rooms"));
+    expect(directCall?.body).toEqual({ peer_actor_id: "actor_cloud" });
+
+    const sideChatCall = calls.find((c) => c.url.endsWith("/side-chats"));
+    expect(sideChatCall?.url).toContain(
+      "/v0/rooms/room_direct_cloud/side-chats",
+    );
+    expect(sideChatCall?.body).toEqual({
+      ephemeral: true,
+      title: "Safari: Build failed",
+    });
+    expect(
+      "target_agent_actor_id" in
+        (sideChatCall?.body as Record<string, unknown>),
+    ).toBe(false);
+    expect(
+      (sideChatCall?.body as Record<string, unknown>).initial_prompt,
+    ).toBeUndefined();
+
+    const uploadCall = calls.find((c) =>
+      c.url.endsWith("/v0/rooms/sc_42/message-attachment-uploads"),
+    );
+    expect(uploadCall?.headers.get("idempotency-key")).toBe("uuid-fixed-1");
+    expect(uploadCall?.body).toBeInstanceOf(FormData);
+    expect((uploadCall?.body as FormData).get("filename")).toBe(
+      "point-chat-capture.png",
+    );
+    expect((uploadCall?.body as FormData).get("media_type")).toBe("image/png");
+
+    const messageCall = calls.find((c) =>
+      c.url.endsWith("/v0/rooms/sc_42/messages"),
+    );
+    expect(messageCall?.headers.get("idempotency-key")).toBe("uuid-fixed-1");
+    expect(messageCall?.body).toMatchObject({
+      attachment_upload_ids: ["upl_png_1"],
+    });
+    expect(
+      (messageCall?.body as { raw_message: string }).raw_message,
+    ).toContain("<!-- lingerx:point-chat:v1 ");
+    expect(
+      (messageCall?.body as { raw_message: string }).raw_message,
+    ).toContain("Why did this fail?");
+  });
+
+  it("blocks cloud agents in Air-Gapped Mode with 0 outbound calls and allows local agents", async () => {
+    const fixtures = makeAgentsFixtures();
+    const postCalls: string[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if ((init?.method ?? "GET") !== "GET") postCalls.push(url);
+        if (url.endsWith("/another-me"))
+          return jsonResponse(fixtures.anotherMe);
+        if (url.endsWith("/agents")) return jsonResponse(fixtures.agents);
+        if (url.endsWith("/local-computers"))
+          return jsonResponse(fixtures.computers);
+        if (url.endsWith("/local-models"))
+          return jsonResponse(fixtures.localModels);
+        if (url.endsWith("/side-chats"))
+          return jsonResponse({ id: "sc_local" }, 201);
+        if (url.endsWith("/messages"))
+          return jsonResponse({ id: "msg_local" }, 201);
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => true,
+      fetcher,
+    });
+
+    const blocked = await service.startSideChatTurn({
+      actorId: "actor_cloud",
+      prompt: "Explain this",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.code).toBe("AIRGAP_CLOUD_BLOCKED");
+    expect(postCalls).toEqual([]);
+
+    // Text-only local model succeeds on loopback and skips screenshot upload
+    const localResult = await service.startSideChatTurn({
+      actorId: "actor_am",
+      prompt: "Summarize locally",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(localResult.ok).toBe(true);
+    expect(localResult.sideChatId).toBe("sc_local");
+  });
+
+  it("streams SSE updates, maps incremental runtime-presentation-events, falls back to polling, cancels, promotes, and transcribes WAV", async () => {
+    let presentationCall = 0;
+    let messagesCall = 0;
+    const seenUrls: string[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        seenUrls.push(`${init?.method ?? "GET"} ${url}`);
+
+        if (url.includes("/v0/rooms/sc_9/events?after=0&limit=1")) {
+          return jsonResponse({
+            items: [],
+            latest_room_seq: 3,
+            has_more: false,
+          });
+        }
+        if (url.includes("/v0/events?room=sc_9%3A3")) {
+          return sseResponse([
+            `event: room_event\ndata: ${JSON.stringify({ room_id: "sc_9", room_seq: 4, event_type: "agent_run.status_changed" })}\n\n`,
+          ]);
+        }
+        if (url.endsWith("/v0/rooms/sc_9/messages")) {
+          messagesCall += 1;
+          return jsonResponse({
+            items: [
+              {
+                id: "m1",
+                message_kind: "conversation",
+                author: { kind: "human", display_name: "You" },
+                raw_message:
+                  '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"Safari"} -->\n\nExplain',
+                created_at: "2026-12-14T00:00:00Z",
+              },
+              ...(messagesCall >= 2
+                ? [
+                    {
+                      id: "m2",
+                      message_kind: "conversation",
+                      author: { kind: "agent", display_name: "Another Me" },
+                      raw_message: "Here is the explanation.",
+                      created_at: "2026-12-14T00:00:02Z",
+                    },
+                  ]
+                : []),
+            ],
+          });
+        }
+        if (url.endsWith("/v0/rooms/sc_9/run-statuses")) {
+          return jsonResponse({
+            items:
+              messagesCall < 2
+                ? [
+                    {
+                      run_id: "run_1",
+                      room_id: "sc_9",
+                      replied: false,
+                      status: "active",
+                      queued: false,
+                    },
+                  ]
+                : [
+                    {
+                      run_id: "run_1",
+                      room_id: "sc_9",
+                      replied: true,
+                      status: "completed",
+                    },
+                  ],
+          });
+        }
+        if (
+          url.includes("/v0/rooms/sc_9/runs/run_1/runtime-presentation-events")
+        ) {
+          presentationCall += 1;
+          return jsonResponse({
+            published_through_ordinal: String(presentationCall * 2),
+            has_more: false,
+            items: [
+              {
+                event_ordinal: String(presentationCall * 2),
+                segment_id: "seg_1",
+                event: {
+                  type: "activity.started",
+                  activity_id: "act_1",
+                  kind: "search",
+                  title: "Searching docs",
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/v0/rooms/sc_9/runs/run_1/cancel")) {
+          return jsonResponse({}, 200);
+        }
+        if (url.endsWith("/v0/rooms/room_am/side-chats/sc_9")) {
+          return jsonResponse({ id: "sc_9" }, 200);
+        }
+        if (url.endsWith("/v1/voice-companion/audio/transcribe")) {
+          return jsonResponse({ transcript: "What does this button do?" }, 200);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      fetcher,
+      pollIntervalMs: 30,
+    });
+
+    const snapshots: unknown[] = [];
+    const abort = new AbortController();
+    const watchPromise = service.watchSideChat({
+      sideChatId: "sc_9",
+      signal: abort.signal,
+      onUpdate: (snap) => {
+        snapshots.push(snap);
+        if (snap.messages.some((m) => m.role === "agent")) {
+          abort.abort();
+        }
+      },
+    });
+    await watchPromise;
+
+    expect(snapshots.length).toBeGreaterThanOrEqual(2);
+    expect(
+      (
+        snapshots[0] as {
+          activeRun?: { activityKind: string; activityLabel: string };
+        }
+      ).activeRun,
+    ).toMatchObject({
+      activityKind: "search",
+      activityLabel: "Searching docs",
+    });
+    const last = snapshots[snapshots.length - 1] as {
+      messages: {
+        role: string;
+        body: string;
+        captureSummary?: { appName: string };
+      }[];
+      activeRun: unknown;
+    };
+    expect(last.activeRun).toBeNull();
+    expect(last.messages[0]?.body).toBe("Explain");
+    expect(last.messages[0]?.captureSummary?.appName).toBe("Safari");
+    expect(last.messages[1]?.body).toBe("Here is the explanation.");
+    expect(seenUrls.some((u) => u.includes("after=0&limit=200"))).toBe(true);
+
+    expect(await service.cancelRun("sc_9", "run_1")).toBe(true);
+    expect(
+      await service.promoteSideChat({
+        parentRoomId: "room_am",
+        sideChatId: "sc_9",
+      }),
+    ).toEqual({ ok: true });
+
+    const stt = await service.transcribeWav({
+      audioWavBase64:
+        "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=",
+      language: "en",
+    });
+    expect(stt).toEqual({ ok: true, transcript: "What does this button do?" });
+
+    // Unit-check mapping across all runtime activity kinds
+    expect(mapRuntimeActivityKind("file_change")).toBe("file_change");
+    expect(mapRuntimeActivityKind("browse")).toBe("browse");
+    expect(mapRuntimeActivityKind("delegation")).toBe("delegation");
+    expect(mapRuntimeActivityKind("image")).toBe("image");
+    expect(mapRuntimeActivityKind("command")).toBe("command");
+    expect(
+      deriveActivityFromPresentationEvents([
+        {
+          event_ordinal: "1",
+          segment_id: "s1",
+          event: {
+            type: "status.changed",
+            status: "queued",
+            stage: "loading_local_model",
+          },
+        },
+        {
+          event_ordinal: "2",
+          segment_id: "s1",
+          event: {
+            type: "activity.started",
+            activity_id: "a1",
+            kind: "read",
+            title: "Reading config.ts",
+          },
+        },
+        {
+          event_ordinal: "3",
+          segment_id: "s1",
+          event: {
+            type: "activity.updated",
+            activity_id: "a1",
+            detail: "Reading line 42",
+          },
+        },
+      ]),
+    ).toEqual({ kind: "read", label: "Reading line 42" });
+  });
+
+  it("sends request_id on cancelRun, fails closed in Air-Gap for unresolved agents, clears screenshotAttached on upload failure, matches TeamHub SSE events, ignores stale run failures, and truncates emoji titles safely", async () => {
+    const fixtures = makeAgentsFixtures();
+    let cancelBody: unknown = null;
+    let postedBody: Record<string, unknown> | null = null;
+    let postedTitle = "";
+    let airgap = true;
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/another-me"))
+          return jsonResponse(fixtures.anotherMe);
+        if (url.endsWith("/agents")) return jsonResponse(fixtures.agents);
+        if (url.endsWith("/local-computers"))
+          return jsonResponse(fixtures.computers);
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse(fixtures.localModels);
+        }
+        const bodyText = typeof init?.body === "string" ? init.body : "{}";
+        if (url.endsWith("/side-chats")) {
+          const parsed = JSON.parse(bodyText) as {
+            title?: string;
+          };
+          postedTitle = parsed.title ?? "";
+          return jsonResponse({ id: "sc_local" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          return jsonResponse({ error: "upload_failed" }, 500);
+        }
+        if (url.endsWith("/messages") && init?.method === "POST") {
+          postedBody = JSON.parse(bodyText) as Record<string, unknown>;
+          return jsonResponse({ id: "msg_local" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ items: [] });
+        }
+        if (url.endsWith("/runs/run_77/cancel")) {
+          cancelBody = JSON.parse(bodyText);
+          return jsonResponse({ run_id: "run_77", status: "canceled" }, 200);
+        }
+        if (url.endsWith("/run-statuses")) {
+          return jsonResponse({
+            items: [
+              {
+                run_id: "run_old_failed",
+                room_id: "sc_local",
+                replied: false,
+                status: "aborted",
+                created_at: "2026-12-14T00:00:01Z",
+                updated_at: "2026-12-14T00:00:02Z",
+                failure: { code: "OLD_ERR", detail: "Turn 1 failed" },
+              },
+              {
+                run_id: "run_new_ok",
+                room_id: "sc_local",
+                replied: true,
+                status: "completed",
+                created_at: "2026-12-14T00:01:01Z",
+                updated_at: "2026-12-14T00:01:05Z",
+              },
+            ],
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => airgap,
+      fetcher,
+      uuid: () => "req-cancel-1",
+    });
+
+    // P0-2: cancelRun MUST send JSON `{ request_id }`
+    expect(await service.cancelRun("sc_local", "run_77")).toBe(true);
+    expect(cancelBody).toEqual({ request_id: "req-cancel-1" });
+
+    // P0-3: Air-Gap fails CLOSED when actorId is unknown / unresolved (both Turn 1 and follow-up)
+    const blockedStart = await service.startSideChatTurn({
+      actorId: "actor_unknown_cloud",
+      prompt: "Leak this",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: {
+        bytes: new Uint8Array([1, 2, 3]),
+        filename: "cap.png",
+        mediaType: "image/png",
+      },
+    });
+    expect(blockedStart.ok).toBe(false);
+    expect(blockedStart.code).toBe("AIRGAP_CLOUD_BLOCKED");
+
+    const blockedFollowUp = await service.sendFollowUpTurn({
+      sideChatId: "sc_local",
+      actorId: "actor_unknown_cloud",
+      prompt: "Follow-up leak",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(blockedFollowUp.ok).toBe(false);
+    expect(blockedFollowUp.code).toBe("AIRGAP_CLOUD_BLOCKED");
+
+    // P2-1 + P1-5: Failed upload clears screenshotAttached even when input.envelope had true;
+    // emoji title truncates safely at 120 code points with zero lone surrogates.
+    airgap = false;
+    service.invalidateCache();
+    const emojiTitle = "\u{1F680}".repeat(130);
+    const localStart = await service.startSideChatTurn({
+      actorId: "actor_am",
+      prompt: "Check icon",
+      envelope: { ...SAMPLE_ENVELOPE, screenshotAttached: true },
+      attachment: {
+        bytes: new Uint8Array([137, 80, 78, 71]),
+        filename: "cap.png",
+        mediaType: "image/png",
+      },
+      title: emojiTitle,
+    });
+    expect(localStart.ok).toBe(true);
+    expect(Array.from(postedTitle).length).toBe(120);
+    expect(/[\uD800-\uDFFF]/u.test(postedTitle)).toBe(false);
+    const rawPosted = postedBody as { raw_message?: string } | null;
+    expect(String(rawPosted?.raw_message)).not.toContain(
+      '"screenshotAttached":true',
+    );
+
+    // P1-1: TeamHub SSE event names & resource.invalidated matching + latest-run failure isolation
+    expect(shouldRefreshForSseEvent("stream.resync", "{}", "sc_local")).toBe(
+      true,
+    );
+    expect(
+      shouldRefreshForSseEvent(
+        "room.event",
+        JSON.stringify({ room_id: "sc_local", room_seq: 5 }),
+        "sc_local",
+      ),
+    ).toBe(true);
+    expect(
+      shouldRefreshForSseEvent(
+        "room.event",
+        JSON.stringify({ room_id: "other_room", room_seq: 5 }),
+        "sc_local",
+      ),
+    ).toBe(false);
+    expect(
+      shouldRefreshForSseEvent(
+        "resource.invalidated",
+        JSON.stringify({ resource: "room_run_status", id: "sc_local" }),
+        "sc_local",
+      ),
+    ).toBe(true);
+    expect(
+      shouldRefreshForSseEvent(
+        "resource.invalidated",
+        JSON.stringify({ resource: "room_run_status", id: "other_room" }),
+        "sc_local",
+      ),
+    ).toBe(false);
+
+    const snap = await service.fetchSnapshot("sc_local", new Map(), new Map());
+    expect(snap?.activeRun).toBeNull();
+    expect(snap?.error).toBeNull();
+  });
+});

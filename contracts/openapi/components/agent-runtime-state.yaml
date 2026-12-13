@@ -887,6 +887,39 @@ components:
             Optional per-Run model or tier override from a fired Routine, read
             atomically when this Local Run was claimed. Omitted when using the
             Agent's configured model.
+        recovery_context:
+          $ref: "#/components/schemas/AgentLocalRunRecoveryContext"
+    AgentLocalRunRecoveryContext:
+      type: object
+      additionalProperties: false
+      description: >-
+        Structured L2 restart-resume recovery context attached atomically when
+        Node Services claims a Run spawned by restart-resume recovery.
+      required:
+        - origin
+        - interrupted_cause
+        - attempt_number
+        - max_attempts
+        - root_run_id
+        - source_run_id
+      properties:
+        origin:
+          type: string
+          enum: [auto_restart, manual_resume]
+        interrupted_cause:
+          type: string
+          enum:
+            [process_interrupted, update_install, host_restart, manual_resume]
+        attempt_number:
+          type: integer
+          minimum: 0
+        max_attempts:
+          type: integer
+          minimum: 1
+        root_run_id:
+          type: string
+        source_run_id:
+          type: string
     AgentLocalRunRecentMessage:
       type: object
       additionalProperties: false

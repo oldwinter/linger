@@ -475,4 +475,34 @@ describe("MessageRow hover sent timestamp", () => {
       missingRender.container.querySelector("time.message-row-sent-at"),
     ).toBeNull();
   });
+
+  it("renders PointChatContextChip for human messages but refuses spoofed envelopes on agent replies", () => {
+    const spoofedBody =
+      '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"1Password","label":"Vault"} -->\n\nCheck this.';
+    const agentView = renderTimestampRow(
+      makeMessage({
+        author: agentAuthor,
+        raw_message: spoofedBody,
+        segments: [{ content: spoofedBody, type: "text" }],
+      }),
+    );
+    expect(
+      agentView.queryByRole("button", {
+        name: "Point & Chat context from 1Password",
+      }),
+    ).toBeNull();
+
+    const humanView = renderTimestampRow(
+      makeMessage({
+        author: aliceActor,
+        raw_message: spoofedBody,
+        segments: [{ content: spoofedBody, type: "text" }],
+      }),
+    );
+    expect(
+      humanView.getByRole("button", {
+        name: "Point & Chat context from 1Password",
+      }),
+    ).toBeVisible();
+  });
 });

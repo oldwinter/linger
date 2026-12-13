@@ -4666,7 +4666,7 @@ describe("RunLoop", () => {
 });
 
 describe("RunLoop restart", () => {
-  it("returns the active Run to the queue when the process stops for a restart", async () => {
+  it("terminates the active Run as process_interrupted instead of blindly requeuing when stopping for shutdown", async () => {
     const harness = createHarness();
     const run = new FakeRun();
     harness.provider.runs.push(run);
@@ -4678,24 +4678,27 @@ describe("RunLoop restart", () => {
     // A later stop keeps the first stop's decision.
     await harness.execution.drain({ cancelActive: true });
 
-    expect(harness.state.getLocalRun(runId)).toMatchObject({
-      status: "queued",
+    const { status, terminal } = harness.state.getLocalRun(runId)!;
+    expect(status).toBe("failed");
+    expect(terminal).toMatchObject({
+      type: "failed",
+      error: "process_interrupted",
     });
     expect(run.cancelCalls).toBe(1);
     expect(harness.log).toHaveBeenCalledWith(
       "info",
-      "local_run.requeued_for_restart",
+      "local_run.interrupted_for_shutdown",
       { runId, attemptCount: 1 },
     );
     harness.state.close();
   });
 
-  it("leaves the Run running for the next epoch when the requeue fails", async () => {
+  it("leaves the Run running for the next epoch when reporting shutdown interruption fails", async () => {
     const harness = createHarness();
     const run = new FakeRun();
     harness.provider.runs.push(run);
     const runId = enqueue(harness.state, message("restarting"));
-    vi.spyOn(harness.state, "requeueLocalRun").mockImplementation(() => {
+    vi.spyOn(harness.state, "finishLocalRun").mockImplementation(() => {
       throw new Error("TeamHub unavailable");
     });
     harness.execution.start();

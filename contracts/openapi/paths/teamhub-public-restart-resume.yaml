@@ -1,0 +1,120 @@
+resumeRoomRun:
+  post:
+    operationId: resumeRoomRun
+    summary: Manually resume an interrupted Room Run without duplicating chat messages
+    description: >-
+      Creates a single recovery Local Run bound to the original inputs of an
+      interrupted Run, resets the automatic crash-loop breaker for this manual
+      action, and is idempotent per request_id.
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: runId
+        in: path
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/restart-resume.yaml#/components/schemas/RoomRunResumeRequest"
+    responses:
+      "200":
+        description: Result of the manual resume request.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/restart-resume.yaml#/components/schemas/RoomRunResumeResult"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantRestartResumeSettings:
+  get:
+    operationId: getRestartResumeSettings
+    summary: Get per-Tenant L2 restart-resume recovery settings
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "200":
+        description: Current restart-resume settings for the Tenant.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/restart-resume.yaml#/components/schemas/RestartResumeSettings"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  put:
+    operationId: updateRestartResumeSettings
+    summary: Update per-Tenant L2 restart-resume recovery settings
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/restart-resume.yaml#/components/schemas/RestartResumeSettingsUpdateRequest"
+    responses:
+      "200":
+        description: Updated restart-resume settings for the Tenant.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/restart-resume.yaml#/components/schemas/RestartResumeSettings"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantRestartResumeShutdownHint:
+  post:
+    operationId: reportRestartResumeShutdownHint
+    summary: Record a structured Desktop shutdown cause hint before host teardown
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/restart-resume.yaml#/components/schemas/RestartResumeShutdownHintRequest"
+    responses:
+      "200":
+        description: Recorded shutdown cause hint receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/restart-resume.yaml#/components/schemas/RestartResumeShutdownHintResult"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
