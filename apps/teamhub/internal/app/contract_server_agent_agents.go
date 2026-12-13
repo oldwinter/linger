@@ -233,6 +233,16 @@ func (a *App) updateAgentAvatar(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Authorize before buffering up to 7 MiB of JSON/base64 image payload so
+	// unauthenticated or forbidden callers cannot amplify memory or CPU usage.
+	if a.agentAuth == nil {
+		a.writeAgentAuthError(c, "update Agent avatar", agentauth.ErrCredentialInvalid)
+		return
+	}
+	_, err := a.agentAuth.Authorize(c.Request.Context(), token, "update_agent_avatar")
+	if a.writeAgentAuthError(c, "update Agent avatar", err) {
+		return
+	}
 	var request api.AgentUpdateAgentAvatarRequest
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, agentregistry.AgentAvatarUploadRequestMaxBytes)
 	if err := decodeStrictJSON(body, &request, "request body must contain one JSON object"); err != nil {

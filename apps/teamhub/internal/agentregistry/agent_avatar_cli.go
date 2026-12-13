@@ -2,6 +2,7 @@ package agentregistry
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -58,6 +59,29 @@ func (s *Service) ListSponsorAgentAvatars(
 	}, nil
 }
 
+type preparedAgentAvatarUpdate struct {
+	caller             agentauth.Authorization
+	targetID           string
+	isReset            bool
+	explicitFigure     string
+	figureDefaultColor string
+	explicitColor      string
+	dominantHex        string
+	normalizedImage    *string
+}
+
+type (
+	avatarTargetPrecheckFunc func(ctx context.Context, tenantID, sponsorActorID, actorID string) error
+	avatarImageNormalizeFunc func(value string) (normalized string, dominantHex string, err error)
+	avatarUpdateCommitFunc   func(
+		ctx context.Context,
+		authorizer agentauth.Authorizer,
+		token string,
+		request api.AgentUpdateAgentAvatarRequest,
+		prepared preparedAgentAvatarUpdate,
+	) (AgentChange, error)
+)
+
 // UpdateSponsorAgentAvatar replaces the avatar figure, uploaded custom image,
 // or primary brand color of the calling Agent or any active Agent owned by the
 // same Sponsor (Another Me or General). Updates apply immediately without
@@ -68,25 +92,45 @@ func (s *Service) UpdateSponsorAgentAvatar(
 	token string,
 	request api.AgentUpdateAgentAvatarRequest,
 ) (AgentChange, error) {
+	return s.updateSponsorAgentAvatar(
+		ctx,
+		authorizer,
+		token,
+		request,
+		s.precheckSponsorAvatarTarget,
+		NormalizeUploadedAgentAvatarImage,
+		s.commitSponsorAgentAvatar,
+	)
+}
+
+func (s *Service) updateSponsorAgentAvatar(
+	ctx context.Context,
+	authorizer agentauth.Authorizer,
+	token string,
+	request api.AgentUpdateAgentAvatarRequest,
+	precheckTarget avatarTargetPrecheckFunc,
+	normalizeImage avatarImageNormalizeFunc,
+	commit avatarUpdateCommitFunc,
+) (AgentChange, error) {
+	// Authorize the caller before touching untrusted image payloads so forged,
+	// expired, or forbidden credentials never trigger CPU/RAM-heavy decoding.
+	if authorizer == nil {
+		return AgentChange{}, agentauth.ErrCredentialInvalid
+	}
+	caller, err := authorizer.Authorize(ctx, token, "update_agent_avatar")
+	if err != nil {
+		return AgentChange{}, err
+	}
+	if caller.Principal == nil {
+		return AgentChange{}, agentauth.ErrCredentialInvalid
+	}
+
 	if !AgentInvocationPattern.MatchString(request.InvocationId) {
 		return AgentChange{}, ErrAgentAvatarInvalid
 	}
 	isReset := request.Reset != nil && *request.Reset
 	if !isReset && request.AvatarKey == nil && request.Figure == nil && request.Color == nil && request.AvatarImage == nil {
 		return AgentChange{}, ErrAgentAvatarInvalid
-	}
-
-	// Validate and optimize any uploaded image outside the DB transaction so
-	// CPU-bound image decoding/resizing never holds row locks.
-	var normalizedImage *string
-	var dominantHex string
-	if !isReset && request.AvatarImage != nil {
-		imgData, domHex, err := NormalizeUploadedAgentAvatarImage(*request.AvatarImage)
-		if err != nil {
-			return AgentChange{}, err
-		}
-		normalizedImage = &imgData
-		dominantHex = domHex
 	}
 
 	var explicitColor string
@@ -116,14 +160,99 @@ func (s *Service) UpdateSponsorAgentAvatar(
 		}
 	}
 
-	caller, err := authorizer.Authorize(ctx, token, "update_agent_avatar")
-	if err != nil {
-		return AgentChange{}, err
-	}
 	targetID := caller.AgentActorID
 	if request.ActorId != nil && strings.TrimSpace(*request.ActorId) != "" {
 		targetID = strings.TrimSpace(*request.ActorId)
 	}
+
+	// Verify target ownership and optimize any uploaded image outside the DB
+	// write transaction so CPU-bound image decoding/resizing never holds row
+	// locks and unauthorized targets are rejected before pixel decoding.
+	var normalizedImage *string
+	var dominantHex string
+	if !isReset && request.AvatarImage != nil {
+		if *request.AvatarImage == "" {
+			empty := ""
+			normalizedImage = &empty
+		} else {
+			if precheckTarget != nil {
+				if err := precheckTarget(ctx, caller.TenantID, caller.SponsorActorID, targetID); err != nil {
+					return AgentChange{}, err
+				}
+			}
+			imgData, domHex, err := normalizeImage(*request.AvatarImage)
+			if err != nil {
+				return AgentChange{}, err
+			}
+			normalizedImage = &imgData
+			dominantHex = domHex
+		}
+	}
+
+	return commit(ctx, authorizer, token, request, preparedAgentAvatarUpdate{
+		caller:             caller,
+		targetID:           targetID,
+		isReset:            isReset,
+		explicitFigure:     explicitFigure,
+		figureDefaultColor: figureDefaultColor,
+		explicitColor:      explicitColor,
+		dominantHex:        dominantHex,
+		normalizedImage:    normalizedImage,
+	})
+}
+
+func (s *Service) precheckSponsorAvatarTarget(
+	ctx context.Context,
+	tenantID, sponsorActorID, actorID string,
+) error {
+	if s == nil {
+		return nil
+	}
+	queries := s.queries
+	if queries == nil && s.pool != nil {
+		queries = store.New(s.pool)
+	}
+	if queries == nil {
+		return nil
+	}
+	row, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+		ActorID:  actorID,
+		TenantID: tenantID,
+	})
+	if err != nil {
+		return err
+	}
+	return validateSponsorAvatarTargetRow(row.Status, row.AgentType, row.CreatedByActorID, sponsorActorID)
+}
+
+func validateSponsorAvatarTargetRow(status, agentType, createdByActorID, sponsorActorID string) error {
+	if status == "revoked" {
+		return pgx.ErrNoRows
+	}
+	if status != "active" || (agentType != "general" && agentType != "anotherme") || createdByActorID != sponsorActorID {
+		return collaboration.ErrAgentSponsorRequired
+	}
+	return nil
+}
+
+func (s *Service) commitSponsorAgentAvatar(
+	ctx context.Context,
+	authorizer agentauth.Authorizer,
+	token string,
+	request api.AgentUpdateAgentAvatarRequest,
+	prepared preparedAgentAvatarUpdate,
+) (AgentChange, error) {
+	if s == nil || s.pool == nil {
+		return AgentChange{}, errors.New("agent registry service is not configured")
+	}
+	caller := prepared.caller
+	targetID := prepared.targetID
+	isReset := prepared.isReset
+	explicitFigure := prepared.explicitFigure
+	figureDefaultColor := prepared.figureDefaultColor
+	explicitColor := prepared.explicitColor
+	dominantHex := prepared.dominantHex
+	normalizedImage := prepared.normalizedImage
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -135,7 +264,7 @@ func (s *Service) UpdateSponsorAgentAvatar(
 		return AgentChange{}, err
 	}
 	auth, err := authorizer.AuthorizeInTx(ctx, tx, token, "update_agent_avatar")
-	if err == nil && (auth.TenantID != caller.TenantID || auth.AgentActorID != caller.AgentActorID) {
+	if err == nil && (auth.Principal == nil || auth.TenantID != caller.TenantID || auth.AgentActorID != caller.AgentActorID) {
 		err = agentauth.ErrCredentialInvalid
 	}
 	if err != nil {
@@ -396,11 +525,8 @@ func lockSponsorAnyAgent(
 	if err != nil {
 		return sponsorAgent{}, err
 	}
-	if row.Status == "revoked" {
-		return sponsorAgent{}, pgx.ErrNoRows
-	}
-	if row.Status != "active" || (row.AgentType != "general" && row.AgentType != "anotherme") || row.CreatedByActorID != sponsorActorID {
-		return sponsorAgent{}, collaboration.ErrAgentSponsorRequired
+	if err := validateSponsorAvatarTargetRow(row.Status, row.AgentType, row.CreatedByActorID, sponsorActorID); err != nil {
+		return sponsorAgent{}, err
 	}
 	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: actorID, TenantID: tenantID})
 	if err != nil {
