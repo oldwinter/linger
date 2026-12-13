@@ -409,6 +409,52 @@ export function filterAuthorizedHandoffTargets(
 }
 
 /**
+ * Formats a helper option label so helpers that share the same display name
+ * remain distinguishable by purpose, expectation/description, or short ID.
+ */
+export function formatDistinctHelperOption(
+  helper: HelperProfileSummary,
+  peers: readonly HelperProfileSummary[],
+  purposeLabel?: (purpose: HelperPurpose) => string,
+): string {
+  const normalized = helper.name.trim().toLowerCase();
+  const sameName = peers.filter(
+    (peer) => peer.name.trim().toLowerCase() === normalized,
+  );
+  if (sameName.length <= 1) return helper.name;
+
+  const purposeText =
+    helper.purpose && purposeLabel ? purposeLabel(helper.purpose) : "";
+  const sameNameAndPurpose = sameName.filter(
+    (peer) => peer.purpose === helper.purpose,
+  );
+  const rawDetail = (helper.expectation ?? helper.description).trim();
+  const detail =
+    rawDetail.length > 28 ? `${rawDetail.slice(0, 27)}…` : rawDetail;
+
+  const parts: string[] = [];
+  if (purposeText) parts.push(purposeText);
+  if (sameNameAndPurpose.length > 1) {
+    if (detail) {
+      const sameDetail = sameNameAndPurpose.filter(
+        (peer) =>
+          (peer.expectation ?? peer.description).trim().toLowerCase() ===
+          rawDetail.toLowerCase(),
+      );
+      parts.push(detail);
+      if (sameDetail.length > 1) {
+        parts.push(`#${helper.actorId.slice(-4)}`);
+      }
+    } else {
+      parts.push(`#${helper.actorId.slice(-4)}`);
+    }
+  }
+  return parts.length > 0
+    ? `${helper.name} (${parts.join(" · ")})`
+    : `${helper.name} (#${helper.actorId.slice(-4)})`;
+}
+
+/**
  * Builds a clean new-goal draft carrying ONLY explicitly confirmed experience
  * lines — never old chat history, old permissions, or old reminder schedules.
  */

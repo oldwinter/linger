@@ -1,6 +1,8 @@
 /** Canonical localStorage key prefixes for account-scoped browser preferences. */
 export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   desktopNotificationPause: "desktop-notification-pause.v1:",
+  helperCollapsedPurposes: "linger:helper-collapsed-purposes:",
+  helperSidebarGrouping: "linger:helper-sidebar-grouping:",
   lastRoom: "last-room.v1:",
   meetingPlaybackSpeed: "meeting-playback-speed.v1:",
   meetingResume: "meeting-resume.v1:",

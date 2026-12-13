@@ -16,6 +16,7 @@ import {
   extractMessageCitations,
   filterAuthorizedHandoffTargets,
   findSimilarHelpers,
+  formatDistinctHelperOption,
   groupDirectRoomsByPurpose,
   readHelperSidebarGrouping,
   recommendHelperPurpose,
@@ -25,6 +26,10 @@ import {
   writeHelperSidebarGrouping,
   type HelperProfileSummary,
 } from "./helper-model";
+import {
+  clearHelperSidebarPreferences,
+  hasHelperSidebarPreferences,
+} from "./profile";
 
 function makeHelper(
   overrides: Partial<HelperProfileSummary> = {},
@@ -372,6 +377,24 @@ describe("helper-model", () => {
             content: "checklist.md",
             filename: "checklist.md",
           },
+          {
+            type: "file",
+            document_id: "doc-img",
+            document_version_id: "ver-img",
+            content: "photo.png",
+            filename: "photo.png",
+            media_type: "image/png",
+          },
+        ],
+        attachments: [
+          {
+            id: "att-img",
+            document_id: "doc-img",
+            document_version_id: "ver-img",
+            filename: "photo.png",
+            media_type: "image/png",
+            available: true,
+          },
         ],
       } as unknown as TeamHubMessage;
 
@@ -391,11 +414,52 @@ describe("helper-model", () => {
       ]);
     });
 
+    it("distinguishes same-name helpers by purpose, context, and short id fallback", () => {
+      const a = makeHelper({
+        actorId: "actor_1001",
+        name: "Planner",
+        purpose: "goal",
+        expectation: "Q4 launch",
+      });
+      const b = makeHelper({
+        actorId: "actor_2002",
+        name: "Planner",
+        purpose: "goal",
+        expectation: "Holiday trip",
+      });
+      const c = makeHelper({
+        actorId: "actor_3003",
+        name: "Planner",
+        purpose: "reference",
+      });
+      const unique = makeHelper({ actorId: "actor_4004", name: "Unique Name" });
+      const peers = [a, b, c, unique];
+      const labelFor = (p: "goal" | "ongoing" | "reference") =>
+        p === "goal" ? "Goal" : p === "ongoing" ? "Ongoing" : "Reference";
+
+      expect(formatDistinctHelperOption(unique, peers, labelFor)).toBe(
+        "Unique Name",
+      );
+      expect(formatDistinctHelperOption(a, peers, labelFor)).toBe(
+        "Planner (Goal · Q4 launch)",
+      );
+      expect(formatDistinctHelperOption(b, peers, labelFor)).toBe(
+        "Planner (Goal · Holiday trip)",
+      );
+      expect(formatDistinctHelperOption(c, peers, labelFor)).toBe(
+        "Planner (Reference)",
+      );
+    });
+
     it("persists and clears UI-only sidebar grouping preference", () => {
+      clearHelperSidebarPreferences();
+      expect(hasHelperSidebarPreferences()).toBe(false);
       expect(readHelperSidebarGrouping("acc-1", "t-1")).toBe("default");
       writeHelperSidebarGrouping("acc-1", "t-1", "purpose");
+      expect(hasHelperSidebarPreferences()).toBe(true);
       expect(readHelperSidebarGrouping("acc-1", "t-1")).toBe("purpose");
-      writeHelperSidebarGrouping("acc-1", "t-1", "default");
+      clearHelperSidebarPreferences();
+      expect(hasHelperSidebarPreferences()).toBe(false);
       expect(readHelperSidebarGrouping("acc-1", "t-1")).toBe("default");
     });
   });

@@ -40,6 +40,7 @@ import {
 } from "./helper-contract";
 import {
   filterAuthorizedHandoffTargets,
+  formatDistinctHelperOption,
   HELPER_PURPOSES,
   recommendHelperPurpose,
   type HelperProfileSummary,
@@ -525,7 +526,11 @@ export function HelperSaveSnippetDialog({
                       />
                       <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
                         {t(m.saveSnippetSwitchToExisting, {
-                          name: helper.name,
+                          name: formatDistinctHelperOption(
+                            helper,
+                            writableHelpers,
+                            (p) => t(HELPER_PURPOSE_META[p].label),
+                          ),
                         })}
                       </span>
                       <Icon
@@ -630,7 +635,9 @@ export function HelperSaveSnippetDialog({
               >
                 {writableHelpers.map((helper) => (
                   <SelectItem key={helper.actorId} value={helper.actorId}>
-                    {helper.name}
+                    {formatDistinctHelperOption(helper, writableHelpers, (p) =>
+                      t(HELPER_PURPOSE_META[p].label),
+                    )}
                   </SelectItem>
                 ))}
               </Select>

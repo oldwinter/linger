@@ -101,6 +101,7 @@ export function RecentChats({
                   trailing: String(archivedCount),
                   onSelect: mode.openArchivedHelpers,
                   separatorBefore: true,
+                  voiceRisk: "never" as const,
                 },
               ]
             : []),

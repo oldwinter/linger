@@ -314,7 +314,20 @@ describe("helper lifecycle dialogs", () => {
     expect(checkboxes[0]).toBeChecked();
     expect(checkboxes[1]).not.toBeChecked();
 
-    fireEvent.click(screen.getByRole("button", { name: "Confirm completion" }));
+    // Checking an item without explicitly choosing a recipient keeps submit disabled.
+    const confirmButton = screen.getByRole("button", {
+      name: "Confirm completion",
+    });
+    expect(confirmButton).toBeDisabled();
+
+    // Explicitly pick the authorized target helper before submitting.
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Save selected items to" }),
+    );
+    fireEvent.click(await screen.findByRole("option", { name: "Home Notes" }));
+    expect(confirmButton).not.toBeDisabled();
+
+    fireEvent.click(confirmButton);
 
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledOnce();
@@ -329,6 +342,59 @@ describe("helper lifecycle dialogs", () => {
         title: "Box labeling rule",
       }),
     ]);
+  });
+
+  it("distinguishes same-name target helpers in the handoff recipient picker", async () => {
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HelperCompleteGoalDialog
+            candidates={[
+              {
+                id: "c-1",
+                title: "Release checklist",
+                content: "Verify tags before upload",
+              },
+            ]}
+            helpers={[
+              makeHelper({ actorId: "actor-src", name: "Source Helper" }),
+              makeHelper({
+                actorId: "actor-dup-1",
+                name: "Ops Assistant",
+                purpose: "ongoing",
+                expectation: "Weekly triage",
+              }),
+              makeHelper({
+                actorId: "actor-dup-2",
+                name: "Ops Assistant",
+                purpose: "reference",
+                expectation: "Runbook answers",
+              }),
+            ]}
+            onClose={vi.fn()}
+            roomId="room-1"
+            sourceHelperActorId="actor-src"
+            sourceHelperName="Source Helper"
+            tenantId="t-1"
+            workItem={makeWorkItem()}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Save selected items to" }),
+    );
+    expect(
+      await screen.findByRole("option", {
+        name: "Ops Assistant (Ongoing help)",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("option", { name: "Ops Assistant (Ask anytime)" }),
+    ).toBeVisible();
   });
 
   it("blocks silent archive while work is actively running", () => {

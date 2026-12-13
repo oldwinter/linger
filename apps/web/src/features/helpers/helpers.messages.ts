@@ -146,6 +146,7 @@ export const helpersMessages = defineMessages("helpers", {
   completeGoalHandoffHint:
     "Nothing is checked by default. Only items you tick are copied to the helper you choose.",
   completeGoalTargetLabel: "Save selected items to",
+  completeGoalTargetPlaceholder: "Choose a helper…",
   completeGoalNoTargets:
     "No other active helper is available to receive saved experience.",
   completeGoalStayActiveNote:

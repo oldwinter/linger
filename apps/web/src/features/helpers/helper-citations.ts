@@ -8,9 +8,18 @@ export interface ReferenceCitation {
   readonly excerpt?: string;
 }
 
+function isImageMediaType(mediaType: unknown): boolean {
+  return (
+    typeof mediaType === "string" &&
+    mediaType.trim().toLowerCase().startsWith("image/")
+  );
+}
+
 /**
  * Extracts real structured source citations from a message's document/file
  * segments and available attachments for on-demand reference answers.
+ * Excludes inline image attachments, which render directly as images rather
+ * than reference source chips.
  */
 export function extractMessageCitations(
   message: TeamHubMessage,
@@ -33,6 +42,7 @@ export function extractMessageCitations(
         title: label,
       });
     } else if (segment.type === "file") {
+      if (isImageMediaType(segment.media_type)) continue;
       const fileName = (segment.filename ?? segment.content).trim();
       const id = `file:${segment.document_id}:${segment.document_version_id}`;
       if (!fileName || seen.has(id)) continue;
@@ -49,7 +59,13 @@ export function extractMessageCitations(
     ? message.attachments
     : [];
   for (const attachment of attachments) {
-    if (!attachment?.available || !attachment.filename) continue;
+    if (
+      !attachment?.available ||
+      !attachment.filename ||
+      isImageMediaType(attachment.media_type)
+    ) {
+      continue;
+    }
     const id = `doc:${attachment.document_id}`;
     const fileKey = `file:${attachment.document_id}:${attachment.document_version_id}`;
     if (seen.has(id) || seen.has(fileKey)) continue;

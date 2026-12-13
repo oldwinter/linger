@@ -34,8 +34,10 @@ import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
 import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
-import { helperChatMsg } from "@/features/helpers/chat.messages";
-import { MessageReferenceCitationsSlot } from "@/features/helpers/helper-citations-slot";
+import {
+  MessageReferenceCitationsSlot,
+  saveToHelperMenuItem,
+} from "@/features/helpers/helper-citations-slot";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -1037,15 +1039,15 @@ function ConversationMessageRow({
                 tenantId={tenantId}
               />
             ) : null}
-            <MessageReferenceCitationsSlot
-              hasCard={Boolean(card)}
-              isAgent={isAgent}
-              message={message}
-              onOpenMessageFile={onOpenMessageFile}
-            />
           </div>
           {bubbled ? null : messageSideMeta}
         </div>
+        {isAgent && !card ? (
+          <MessageReferenceCitationsSlot
+            message={message}
+            onOpenMessageFile={onOpenMessageFile}
+          />
+        ) : null}
         {isOwn && message.author.kind === "human" ? (
           <OwnMessageReceipts
             message={message}
@@ -1285,13 +1287,8 @@ function ConversationMessageActions({
     });
   }
 
-  if (onSaveToHelper && !hasCardPayload && rawMessage.trim()) {
-    overflowItems.push({
-      icon: <Icon icon={NoteEditIcon} size={14} />,
-      label: t(helperChatMsg.saveSnippetAction),
-      onSelect: () => onSaveToHelper(message),
-    });
-  }
+  if (onSaveToHelper && !hasCardPayload && rawMessage.trim())
+    overflowItems.push(saveToHelperMenuItem(t, () => onSaveToHelper(message)));
   if (onForwardMessage) {
     overflowItems.push({
       icon: <Icon icon={SentIcon} size={14} />,

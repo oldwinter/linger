@@ -2,6 +2,13 @@ import type {
   TeamHubRoomListItem,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import {
+  ACCOUNT_PREFERENCE_KEY_PREFIXES,
+  notifyPreferenceChange,
+  removePreferenceKeys,
+  storedPreferenceKeys,
+  subscribePreferenceChange,
+} from "@/lib/local-preference-keys";
 
 export {
   extractMessageCitations,
@@ -184,8 +191,30 @@ export function groupDirectRoomsByPurpose({
   return groups.length > 0 ? groups : null;
 }
 
-const SIDEBAR_GROUPING_STORAGE_PREFIX = "linger:helper-sidebar-grouping:";
-const COLLAPSED_PURPOSE_STORAGE_PREFIX = "linger:helper-collapsed-purposes:";
+const SIDEBAR_GROUPING_STORAGE_PREFIX =
+  ACCOUNT_PREFERENCE_KEY_PREFIXES.helperSidebarGrouping;
+const COLLAPSED_PURPOSE_STORAGE_PREFIX =
+  ACCOUNT_PREFERENCE_KEY_PREFIXES.helperCollapsedPurposes;
+const HELPER_SIDEBAR_PREF_PREFIXES = [
+  SIDEBAR_GROUPING_STORAGE_PREFIX,
+  COLLAPSED_PURPOSE_STORAGE_PREFIX,
+] as const;
+const HELPER_SIDEBAR_PREF_EVENT = "linger:helper-sidebar-pref-changed";
+
+export function hasHelperSidebarPreferences(): boolean {
+  return storedPreferenceKeys(HELPER_SIDEBAR_PREF_PREFIXES).length > 0;
+}
+
+export function clearHelperSidebarPreferences(): void {
+  removePreferenceKeys(HELPER_SIDEBAR_PREF_PREFIXES);
+  notifyPreferenceChange(HELPER_SIDEBAR_PREF_EVENT);
+}
+
+export function subscribeHelperSidebarPreferences(
+  listener: () => void,
+): () => void {
+  return subscribePreferenceChange(HELPER_SIDEBAR_PREF_EVENT, listener);
+}
 
 function groupingStorageKey(accountId: string | undefined, tenantId: string) {
   return `${SIDEBAR_GROUPING_STORAGE_PREFIX}${accountId ?? "anon"}:${tenantId}`;
@@ -222,6 +251,7 @@ export function writeHelperSidebarGrouping(
     } else {
       window.localStorage.setItem(key, grouping);
     }
+    notifyPreferenceChange(HELPER_SIDEBAR_PREF_EVENT);
   } catch {
     // Grouping remains active in memory when storage is unavailable.
   }
@@ -258,6 +288,7 @@ export function writeCollapsedPurposeGroups(
     } else {
       window.localStorage.setItem(key, JSON.stringify([...collapsed]));
     }
+    notifyPreferenceChange(HELPER_SIDEBAR_PREF_EVENT);
   } catch {
     // Collapsed state remains active in memory when storage is unavailable.
   }

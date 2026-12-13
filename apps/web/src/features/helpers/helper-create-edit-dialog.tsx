@@ -48,6 +48,7 @@ import {
   buildReuseExperienceDraft,
   computePurposeChangeImpact,
   findSimilarHelpers,
+  formatDistinctHelperOption,
   HELPER_PURPOSES,
   recommendHelperPurpose,
   type HelperProfileSummary,
@@ -839,7 +840,13 @@ export function HelperCreateEditDialog({
                 <HelperPurposeIconTile purpose={helper.purpose} size="sm" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-xs font-medium text-foreground">
-                    {t(m.similarHelperHeading, { name: helper.name })}
+                    {t(m.similarHelperHeading, {
+                      name: formatDistinctHelperOption(
+                        helper,
+                        resolvedExistingHelpers,
+                        (p) => t(HELPER_PURPOSE_META[p].label),
+                      ),
+                    })}
                   </span>
                   <span className="block truncate text-2xs text-app-muted">
                     {t(m.similarHelperHint)}

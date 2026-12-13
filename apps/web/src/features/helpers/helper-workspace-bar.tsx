@@ -332,6 +332,7 @@ export function HelperWorkspaceBar({
                     onDeleteKnowledgeSource ? (
                       <Button
                         aria-label={t(commonMessages.remove)}
+                        data-voice-risk="never"
                         onClick={() =>
                           onDeleteKnowledgeSource(entry.knowledgeSourceId!)
                         }

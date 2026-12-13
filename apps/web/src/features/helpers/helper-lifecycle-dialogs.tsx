@@ -32,10 +32,12 @@ import {
   buildInitialHandoffSelection,
   computeArchiveImpact,
   filterAuthorizedHandoffTargets,
+  formatDistinctHelperOption,
   type HandoffCandidate,
   type HelperProfileSummary,
   type HelperPurpose,
 } from "./helper-model";
+import { HELPER_PURPOSE_META } from "./helper-purpose-badge";
 import { HELPER_INPUT_CLASS, HELPER_TEXTAREA_CLASS } from "./helper-ui-styles";
 import { helpersMessages as m } from "./helpers.messages";
 
@@ -192,12 +194,8 @@ export function HelperCompleteGoalDialog({
     () => filterAuthorizedHandoffTargets(helpers, sourceHelperActorId),
     [helpers, sourceHelperActorId],
   );
-  const [targetActorId, setTargetActorId] = useState(
-    () =>
-      authorizedTargets.find((item) => item.purpose === "reference")?.actorId ??
-      authorizedTargets[0]?.actorId ??
-      "",
-  );
+  // Recipient MUST be explicitly chosen once any handoff item is checked.
+  const [targetActorId, setTargetActorId] = useState("");
 
   const selectedEntries = useMemo(
     () => selection.filter((entry) => entry.selected),
@@ -349,11 +347,16 @@ export function HelperCompleteGoalDialog({
                   <Select
                     aria-label={t(m.completeGoalTargetLabel)}
                     onValueChange={setTargetActorId}
+                    placeholder={t(m.completeGoalTargetPlaceholder)}
                     value={targetActorId}
                   >
                     {authorizedTargets.map((target) => (
                       <SelectItem key={target.actorId} value={target.actorId}>
-                        {target.name}
+                        {formatDistinctHelperOption(
+                          target,
+                          authorizedTargets,
+                          (purpose) => t(HELPER_PURPOSE_META[purpose].label),
+                        )}
                       </SelectItem>
                     ))}
                   </Select>
@@ -470,6 +473,7 @@ export function HelperArchiveDialog({
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              data-voice-risk="never"
               loading={isPending}
               onClick={onConfirmArchive}
               tone="primary"

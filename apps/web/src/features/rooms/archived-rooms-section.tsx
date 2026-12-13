@@ -81,6 +81,7 @@ export function ArchivedRoomsSection({
           <button
             aria-label={t(helperUiMsg.archivedHelpersTitle)}
             className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-risk="never"
             onClick={onOpenArchivedHelpers}
             title={t(helperUiMsg.archivedHelpersTitle)}
             type="button"
