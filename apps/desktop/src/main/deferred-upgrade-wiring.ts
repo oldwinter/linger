@@ -1,5 +1,9 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import {
+  ensureStableBundledPi,
+  resolveBundledPi,
+} from "@linger/local-installation/bundled-pi";
 import type { LocalReleaseDescriptor } from "@linger/local-installation/release-descriptor";
 import type { BundleStoreModule } from "./bundle-store.js";
 import {
@@ -35,6 +39,7 @@ export interface StagedShellRuntimePaths {
   readonly daemonPath: string;
   readonly computerToolsDir: string;
   readonly teamhubCliDir: string;
+  readonly stagedNodePath?: string;
   readonly installBundleRoots: readonly string[];
 }
 
@@ -47,8 +52,10 @@ export async function prepareStagedShellRuntime(options: {
   readonly updateInstall: UpdateInstall | undefined;
   readonly resourcesPath: string;
   readonly execPath: string;
+  readonly platform?: NodeJS.Platform;
   readonly log: Logger;
 }): Promise<StagedShellRuntimePaths> {
+  const platform = options.platform ?? process.platform;
   const macAppBundle =
     options.updateInstall?.kind === "app-bundle"
       ? options.updateInstall.appBundle
@@ -67,7 +74,21 @@ export async function prepareStagedShellRuntime(options: {
   let daemonPath = options.shellDaemonPath;
   let computerToolsDir = options.rawComputerToolsDir;
   let teamhubCliDir = options.rawTeamhubCliDir;
-  if (options.isPackaged && existsSync(options.shellDaemonPath)) {
+  let stagedNodePath: string | undefined;
+  // Phase 1A keeps Windows runtime assets in-place so relative `pwsh.exe` /
+  // `git-bash` discovery stays intact until Phase 1B implements Windows pipe
+  // detach and portable tool isolation.
+  if (
+    platform !== "win32" &&
+    options.isPackaged &&
+    existsSync(options.shellDaemonPath)
+  ) {
+    const rawBundledNodePath = path.join(
+      options.resourcesPath,
+      "runtime",
+      "bin",
+      "node",
+    );
     try {
       const staged = await stageShellRuntimeAssets({
         home: options.activeLocalHome,
@@ -78,22 +99,56 @@ export async function prepareStagedShellRuntime(options: {
         ...(existsSync(options.rawTeamhubCliDir)
           ? { teamhubCliDir: options.rawTeamhubCliDir }
           : {}),
+        ...(existsSync(rawBundledNodePath)
+          ? { bundledNodePath: rawBundledNodePath }
+          : {}),
+        platform,
       });
       daemonPath = staged.daemon.path;
       if (staged.computerTools) computerToolsDir = staged.computerTools.dir;
       if (staged.teamhubCli) teamhubCliDir = staged.teamhubCli.dir;
+      if (staged.node) stagedNodePath = staged.node.path;
       options.log.info("desktop.runtime_staged", {
         daemon_reused: staged.daemon.reused,
         tools_reused: staged.computerTools?.reused,
         cli_reused: staged.teamhubCli?.reused,
+        node_reused: staged.node?.reused,
+        window_share_staged: Boolean(staged.daemon.windowSharePath),
       });
     } catch (error) {
       options.log.warn("desktop.runtime_stage_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    // Keep `<home>/runtime/bundled-pi/bin/pi` pointing at the staged
+    // `computer-tools/bin/pi` instead of inside `.app`.
+    if (existsSync(computerToolsDir)) {
+      const toolsNode = resolveToolsNodePath({
+        home: options.activeLocalHome,
+        stagedNodePath,
+        resourcesPath: options.resourcesPath,
+        isPackaged: options.isPackaged,
+        platform,
+      });
+      const resolvedPi = await resolveBundledPi({
+        computerToolsDir,
+        ...(toolsNode ? { toolsNodePath: toolsNode } : {}),
+        platform,
+      }).catch(() => undefined);
+      if (resolvedPi) {
+        await ensureStableBundledPi(options.activeLocalHome, resolvedPi, {
+          platform,
+        }).catch(() => undefined);
+      }
+    }
   }
-  return { daemonPath, computerToolsDir, teamhubCliDir, installBundleRoots };
+  return {
+    daemonPath,
+    computerToolsDir,
+    teamhubCliDir,
+    ...(stagedNodePath ? { stagedNodePath } : {}),
+    installBundleRoots,
+  };
 }
 
 export function createCanSurviveShellRestart(options: {
@@ -101,6 +156,7 @@ export function createCanSurviveShellRestart(options: {
   readonly shellVersion: string;
   readonly installBundleRoots: readonly string[];
   readonly effectiveComputerToolsDir: string;
+  readonly effectiveTeamhubCliDir?: string;
   readonly getDaemon: () => ComputerDaemonModule | undefined;
   readonly getBundleStore: () => BundleStoreModule | undefined;
 }): (
@@ -117,13 +173,12 @@ export function createCanSurviveShellRestart(options: {
     if (!liveDaemon || !liveDaemon.canDetachForUpdate()) {
       return { eligible: false, reason: "daemon_not_detachable" };
     }
-    const currentProtocol =
-      liveDaemon.attachedBridgeProtocolVersion() ??
-      DESKTOP_BRIDGE_PROTOCOL_VERSION;
-    if (
-      request.minCompatibleBridgeProtocol !== undefined &&
-      currentProtocol < request.minCompatibleBridgeProtocol
-    ) {
+    // Fail-closed: if the live Daemon has not yet reported a bridge protocol
+    // version (or is a pre-protocol-versioned binary), treat it as 0.
+    const requiredProtocol =
+      request.minCompatibleBridgeProtocol ?? DESKTOP_BRIDGE_PROTOCOL_VERSION;
+    const currentProtocol = liveDaemon.observedBridgeProtocolVersion() ?? 0;
+    if (currentProtocol < requiredProtocol) {
       return { eligible: false, reason: "incompatible_protocol" };
     }
     const runningBackendVersion =
@@ -144,18 +199,56 @@ export function createCanSurviveShellRestart(options: {
     ) {
       return { eligible: false, reason: "incompatible_backend" };
     }
-    const currentDaemonExe = liveDaemon.currentExecutablePath();
-    if (
-      options.installBundleRoots.length > 0 &&
-      (!currentDaemonExe ||
-        isPathInsideRoots(currentDaemonExe, options.installBundleRoots) ||
+    if (options.installBundleRoots.length > 0) {
+      const runtimePaths = liveDaemon.activeRuntimePaths();
+      const currentDaemonExe = runtimePaths.executablePath;
+      const unsafePath =
+        !currentDaemonExe ||
+        isPathInsideRoots(
+          currentDaemonExe,
+          options.installBundleRoots,
+          options.platform,
+        ) ||
         (existsSync(options.effectiveComputerToolsDir) &&
           isPathInsideRoots(
             options.effectiveComputerToolsDir,
             options.installBundleRoots,
-          )))
-    ) {
-      return { eligible: false, reason: "unsafe_runtime_path" };
+            options.platform,
+          )) ||
+        (options.effectiveTeamhubCliDir !== undefined &&
+          existsSync(options.effectiveTeamhubCliDir) &&
+          isPathInsideRoots(
+            options.effectiveTeamhubCliDir,
+            options.installBundleRoots,
+            options.platform,
+          )) ||
+        (runtimePaths.computerToolsDir !== undefined &&
+          isPathInsideRoots(
+            runtimePaths.computerToolsDir,
+            options.installBundleRoots,
+            options.platform,
+          )) ||
+        (runtimePaths.teamhubCliDirectory !== undefined &&
+          isPathInsideRoots(
+            runtimePaths.teamhubCliDirectory,
+            options.installBundleRoots,
+            options.platform,
+          )) ||
+        (runtimePaths.cliNodePath !== undefined &&
+          isPathInsideRoots(
+            runtimePaths.cliNodePath,
+            options.installBundleRoots,
+            options.platform,
+          )) ||
+        (runtimePaths.toolsNodePath !== undefined &&
+          isPathInsideRoots(
+            runtimePaths.toolsNodePath,
+            options.installBundleRoots,
+            options.platform,
+          ));
+      if (unsafePath) {
+        return { eligible: false, reason: "unsafe_runtime_path" };
+      }
     }
     return { eligible: true };
   };
@@ -244,12 +337,10 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
     },
     onSwitchCompleted: async ({ components }) => {
       options.updater.requestDeferredCleanup();
-      const keepPaths = [
-        options.stagedRuntime.daemonPath,
-        options.stagedRuntime.computerToolsDir,
-        options.stagedRuntime.teamhubCliDir,
-        options.daemon.currentExecutablePath(),
-      ].filter((item): item is string => Boolean(item));
+      const keepPaths = collectStagedRuntimeKeepPaths(
+        options.stagedRuntime,
+        options.daemon,
+      );
       await pruneStagedRuntimes(options.localServer.home, { keepPaths }).catch(
         () => undefined,
       );
@@ -258,6 +349,40 @@ export function createDesktopDeferredUpgradeCoordinator(options: {
       }
     },
   });
+}
+
+export function createPruneStagedRuntimesCallback(options: {
+  readonly getHome: () => string;
+  readonly stagedRuntime: StagedShellRuntimePaths;
+  readonly getDaemon: () => ComputerDaemonModule | undefined;
+}): () => Promise<void> {
+  return async () => {
+    const keepPaths = collectStagedRuntimeKeepPaths(
+      options.stagedRuntime,
+      options.getDaemon(),
+    );
+    await pruneStagedRuntimes(options.getHome(), { keepPaths }).catch(
+      () => undefined,
+    );
+  };
+}
+
+export function collectStagedRuntimeKeepPaths(
+  stagedRuntime: StagedShellRuntimePaths,
+  daemon?: ComputerDaemonModule,
+): string[] {
+  const active = daemon?.activeRuntimePaths();
+  return [
+    stagedRuntime.daemonPath,
+    stagedRuntime.computerToolsDir,
+    stagedRuntime.teamhubCliDir,
+    stagedRuntime.stagedNodePath,
+    daemon?.currentExecutablePath(),
+    active?.computerToolsDir,
+    active?.teamhubCliDirectory,
+    active?.cliNodePath,
+    active?.toolsNodePath,
+  ].filter((item): item is string => Boolean(item));
 }
 
 export async function resolveStartupDaemonContext(options: {
@@ -278,11 +403,17 @@ export async function resolveStartupDaemonContext(options: {
     shellDaemonPath: options.stagedRuntime.daemonPath,
     shellTeamhubCliDirectory: options.stagedRuntime.teamhubCliDir,
     shellVersion: options.shellVersion,
+    ...(options.stagedRuntime.stagedNodePath
+      ? { stagedNodePath: options.stagedRuntime.stagedNodePath }
+      : {}),
     resourcesPath,
     isPackaged: options.isPackaged,
   });
   const initialCliNodePath = resolveIsolatedCliNodePath({
     home: options.home,
+    ...(options.stagedRuntime.stagedNodePath
+      ? { stagedNodePath: options.stagedRuntime.stagedNodePath }
+      : {}),
     resourcesPath,
     isPackaged: options.isPackaged,
     fallbackExecPath: options.execPath,
@@ -332,6 +463,9 @@ export function reloadDaemonBinaryForRelease(options: {
       ? options.stagedRuntime.teamhubCliDir
       : path.join(daemonDir, "teamhub-cli"),
     toolsDir: options.stagedRuntime.computerToolsDir,
+    ...(options.stagedRuntime.stagedNodePath
+      ? { stagedNodePath: options.stagedRuntime.stagedNodePath }
+      : {}),
     storeHome: options.storeHome,
     userData: options.userData,
     appVersion: options.release.appVersion,
@@ -349,6 +483,7 @@ export function reloadDaemonBinaryWithRuntime(options: {
   readonly daemonPath: string;
   readonly teamhubCliDirectory: string;
   readonly toolsDir: string;
+  readonly stagedNodePath?: string;
   readonly storeHome: string;
   readonly userData: string;
   readonly appVersion: string;
@@ -364,6 +499,9 @@ export function reloadDaemonBinaryWithRuntime(options: {
     ...(options.releaseInfraNode
       ? { releaseInfraNode: options.releaseInfraNode }
       : {}),
+    ...(options.stagedNodePath
+      ? { stagedNodePath: options.stagedNodePath }
+      : {}),
     resourcesPath: options.isPackaged ? options.resourcesPath : undefined,
     isPackaged: options.isPackaged,
   });
@@ -371,6 +509,9 @@ export function reloadDaemonBinaryWithRuntime(options: {
     home: options.storeHome,
     ...(options.releaseInfraNode
       ? { releaseInfraNode: options.releaseInfraNode }
+      : {}),
+    ...(options.stagedNodePath
+      ? { stagedNodePath: options.stagedNodePath }
       : {}),
     resourcesPath: options.isPackaged ? options.resourcesPath : undefined,
     isPackaged: options.isPackaged,

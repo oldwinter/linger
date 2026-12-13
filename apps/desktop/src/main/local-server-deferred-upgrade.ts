@@ -1,7 +1,80 @@
+import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import type { ModuleContext } from "./modules.js";
 import { prestageRuntimeFromUpdateBundle } from "./runtime-staging.js";
+
+export function resolveStagedInstallerDirectory(
+  stagedBundle: string,
+  platform: NodeJS.Platform,
+): string {
+  return platform === "win32"
+    ? path.join(stagedBundle, "resources", "app", "dist", "installer")
+    : path.join(
+        stagedBundle,
+        "Contents",
+        "Resources",
+        "app",
+        "dist",
+        "installer",
+      );
+}
+
+export async function prepareUpdateSharedNode<TBundle>(options: {
+  readonly installerDirectory: string;
+  readonly isWindows: boolean;
+  readonly signal: AbortSignal;
+  readonly ctx: ModuleContext | undefined;
+  readonly readBundledRuntime: (installerDirectory: string) => Promise<TBundle>;
+  readonly resolveSharedNodeSpec: (
+    bundle: TBundle,
+    isWindows: boolean,
+  ) => { readonly version: string; readonly sha256: string } | undefined;
+  readonly resolveBundledNodePath: (
+    isWindows: boolean,
+    installerDirectory: string,
+  ) => string | undefined;
+  readonly desktopNodeDirectory: (version: string) => string;
+  readonly copySharedNode: (
+    source: string,
+    directory: string,
+    relativeBinary: string,
+    sha256: string,
+    isWindows: boolean,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+}): Promise<void> {
+  options.signal.throwIfAborted();
+  const bundle = await options.readBundledRuntime(options.installerDirectory);
+  options.signal.throwIfAborted();
+  const spec = options.resolveSharedNodeSpec(bundle, options.isWindows);
+  if (!spec) return;
+  const source = options.resolveBundledNodePath(
+    options.isWindows,
+    options.installerDirectory,
+  );
+  if (!source) return;
+  const directory = options.desktopNodeDirectory(spec.version);
+  const relativeBinary = options.isWindows
+    ? "node.exe"
+    : path.join("bin", "node");
+  if (existsSync(path.join(directory, relativeBinary))) return;
+  const startedAt = Date.now();
+  const copied = await options.copySharedNode(
+    source,
+    directory,
+    relativeBinary,
+    spec.sha256,
+    options.isWindows,
+    options.signal,
+  );
+  if (copied) {
+    options.ctx?.log.info("local_server.update_node_prepared", {
+      version: spec.version,
+      ms: Date.now() - startedAt,
+    });
+  }
+}
 
 export async function resolveUpdateSourceArchive(options: {
   readonly installerDirectory: string;
@@ -75,6 +148,43 @@ export interface DeferredSourceUpgradeOptions {
     readonly runningVersion?: string;
     readonly targetVersion: string;
   }) => void;
+}
+
+export async function executeDeferredSourceUpgrade<TRecord>(options: {
+  readonly suspendRecovery: (reason: string) => Promise<() => void>;
+  readonly readRecord: () => Promise<TRecord | undefined>;
+  readonly hasSourceUpdate: (record: TRecord) => boolean;
+  readonly getPhase: () => string;
+  readonly setPending: (pending: boolean) => void;
+  readonly runResume: (record: TRecord) => Promise<void>;
+}): Promise<void> {
+  const release = await options.suspendRecovery("deferred_source_upgrade");
+  try {
+    const record = await options.readRecord();
+    if (!record) {
+      options.setPending(false);
+      return;
+    }
+    options.setPending(false);
+    try {
+      await options.runResume(record);
+    } catch (error) {
+      options.setPending(true);
+      throw error;
+    }
+    const latest = await options.readRecord();
+    if (
+      options.getPhase() !== "ready" ||
+      (latest !== undefined && options.hasSourceUpdate(latest))
+    ) {
+      options.setPending(true);
+      throw new Error(
+        "Deferred local server upgrade did not reach ready on the new version.",
+      );
+    }
+  } finally {
+    release();
+  }
 }
 
 export async function tryDeferSourceUpdateOnActiveWork(options: {

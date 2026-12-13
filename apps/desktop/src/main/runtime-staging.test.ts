@@ -12,9 +12,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  createCanSurviveShellRestart,
+  prepareStagedShellRuntime,
+} from "./deferred-upgrade-wiring.js";
+import type { ComputerDaemonModule } from "./computer-daemon.js";
+import {
   isPathInsideRoots,
   prestageRuntimeFromUpdateBundle,
   pruneStagedRuntimes,
+  stageBundledNodeBinary,
   stageComputerToolsDirectory,
   stageDaemonBinary,
   stageShellRuntimeAssets,
@@ -269,5 +275,234 @@ describe("runtime-staging", () => {
         fallbackExecPath: "/Applications/LingerX.app/Contents/MacOS/LingerX",
       }),
     ).toBe(desktopNode);
+  });
+
+  it("stages sibling LingerWindowShare.app alongside macOS daemon and invalidates hash on change (P1-5)", async () => {
+    const root = await makeTempDir("linger-window-share-");
+    const home = path.join(root, "home");
+    const computerDir = path.join(
+      root,
+      "LingerX.app",
+      "Contents",
+      "Resources",
+      "computer",
+    );
+    const daemonSrc = path.join(computerDir, "linger-computer-daemon");
+    const helperBin = path.join(
+      computerDir,
+      "LingerWindowShare.app",
+      "Contents",
+      "MacOS",
+      "linger-window-share",
+    );
+    mkdirSync(path.dirname(helperBin), { recursive: true });
+    writeFileSync(daemonSrc, "#!/bin/sh\necho daemon\n", "utf8");
+    chmodSync(daemonSrc, 0o755);
+    writeFileSync(helperBin, "#!/bin/sh\necho share-v1\n", "utf8");
+    chmodSync(helperBin, 0o755);
+
+    const first = await stageDaemonBinary({
+      home,
+      sourcePath: daemonSrc,
+      platform: "darwin",
+    });
+    expect(first.reused).toBe(false);
+    expect(first.windowSharePath).toBe(
+      path.join(first.dir, "LingerWindowShare.app"),
+    );
+    expect(
+      existsSync(
+        path.join(
+          first.dir,
+          "LingerWindowShare.app",
+          "Contents",
+          "MacOS",
+          "linger-window-share",
+        ),
+      ),
+    ).toBe(true);
+
+    // Identical daemon + helper reuses existing staged directory.
+    const second = await stageDaemonBinary({
+      home,
+      sourcePath: daemonSrc,
+      platform: "darwin",
+    });
+    expect(second.reused).toBe(true);
+    expect(second.dir).toBe(first.dir);
+
+    // Changing only LingerWindowShare.app produces a new staged hash directory.
+    writeFileSync(helperBin, "#!/bin/sh\necho share-v2\n", "utf8");
+    const third = await stageDaemonBinary({
+      home,
+      sourcePath: daemonSrc,
+      platform: "darwin",
+    });
+    expect(third.reused).toBe(false);
+    expect(third.dir).not.toBe(first.dir);
+    expect(existsSync(third.windowSharePath!)).toBe(true);
+  });
+
+  it("stages bundled node outside the app bundle on POSIX and skips runtime staging on win32 (P0-1 / P1-6)", async () => {
+    const root = await makeTempDir("linger-stage-node-win32-");
+    const home = path.join(root, "home");
+    const resources = path.join(root, "LingerX.app", "Contents", "Resources");
+    const nodeSrc = path.join(resources, "runtime", "bin", "node");
+    const daemonSrc = path.join(
+      resources,
+      "computer",
+      "linger-computer-daemon",
+    );
+    const toolsSrc = createFakeComputerTools(path.join(resources, "cli"), "v1");
+    const cliSrc = path.join(resources, "app", "dist", "teamhub-cli");
+    mkdirSync(path.dirname(nodeSrc), { recursive: true });
+    mkdirSync(path.dirname(daemonSrc), { recursive: true });
+    mkdirSync(cliSrc, { recursive: true });
+    writeFileSync(nodeSrc, "#!/bin/sh\necho node\n", "utf8");
+    writeFileSync(daemonSrc, "#!/bin/sh\necho daemon\n", "utf8");
+    writeFileSync(path.join(cliSrc, "teamhub"), "#!/bin/sh\n", "utf8");
+
+    const stagedNode = await stageBundledNodeBinary({
+      home,
+      sourcePath: nodeSrc,
+      platform: "darwin",
+    });
+    expect(stagedNode).toBeDefined();
+    expect(existsSync(stagedNode!.path)).toBe(true);
+    expect(isPathInsideRoots(stagedNode!.path, [resources])).toBe(false);
+
+    // Windows skips pre-staging and shell runtime staging in Phase 1A so
+    // Windows pwsh.exe / git-bash path resolution remains intact.
+    expect(
+      await prestageRuntimeFromUpdateBundle({
+        home,
+        stagedBundle: path.join(root, "LingerX.app"),
+        platform: "win32",
+      }),
+    ).toBeUndefined();
+
+    const winPrepared = await prepareStagedShellRuntime({
+      isPackaged: true,
+      platform: "win32",
+      activeLocalHome: home,
+      execPath: "C:\\Program Files\\LingerX\\LingerX.exe",
+      resourcesPath: resources,
+      shellDaemonPath: daemonSrc,
+      rawComputerToolsDir: toolsSrc,
+      rawTeamhubCliDir: cliSrc,
+      updateInstall: undefined,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    expect(winPrepared.daemonPath).toBe(daemonSrc);
+    expect(winPrepared.computerToolsDir).toBe(toolsSrc);
+    expect(winPrepared.teamhubCliDir).toBe(cliSrc);
+    expect(winPrepared.stagedNodePath).toBeUndefined();
+  });
+
+  it("fails closed in createCanSurviveShellRestart when CLI/Node paths sit inside install roots or protocol is unobserved/0 (P1-6)", async () => {
+    const root = await makeTempDir("linger-survival-gate-");
+    const appRoot = path.join(root, "LingerX.app");
+    const safeRoot = path.join(root, "home", "store", "runtime");
+    const safeTools = path.join(safeRoot, "computer-tools", "abc");
+    const safeCli = path.join(safeRoot, "teamhub-cli", "abc");
+    const inAppCli = path.join(appRoot, "Contents", "Resources", "teamhub-cli");
+    mkdirSync(safeTools, { recursive: true });
+    mkdirSync(safeCli, { recursive: true });
+    mkdirSync(inAppCli, { recursive: true });
+
+    const makeDaemon = (overrides: {
+      protocol?: number;
+      executablePath?: string;
+      computerToolsDir?: string;
+      teamhubCliDirectory?: string;
+      cliNodePath?: string;
+      toolsNodePath?: string;
+    }) =>
+      ({
+        canDetachForUpdate: () => true,
+        observedBridgeProtocolVersion: () => overrides.protocol,
+        attachedAppVersion: () => "0.16.20",
+        activeRuntimePaths: () => ({
+          executablePath:
+            overrides.executablePath ??
+            path.join(safeRoot, "daemon", "abc", "linger-computer-daemon"),
+          computerToolsDir: overrides.computerToolsDir ?? safeTools,
+          teamhubCliDirectory: overrides.teamhubCliDirectory ?? safeCli,
+          cliNodePath:
+            overrides.cliNodePath ?? path.join(safeRoot, "node", "abc", "node"),
+          toolsNodePath:
+            overrides.toolsNodePath ??
+            path.join(safeRoot, "node", "abc", "node"),
+        }),
+      }) as unknown as ComputerDaemonModule;
+
+    const assess = (
+      daemon: ComputerDaemonModule,
+      effectiveTeamhubCliDir = safeCli,
+    ) =>
+      createCanSurviveShellRestart({
+        platform: "darwin",
+        shellVersion: "0.16.20",
+        installBundleRoots: [appRoot],
+        effectiveComputerToolsDir: safeTools,
+        effectiveTeamhubCliDir,
+        getDaemon: () => daemon,
+        getBundleStore: () => undefined,
+      })({
+        targetVersion: "0.16.21",
+        minCompatibleBridgeProtocol: 1,
+      });
+
+    // Baseline: all paths outside appRoot and observed protocol 1 -> eligible.
+    expect(await assess(makeDaemon({ protocol: 1 }))).toEqual({
+      eligible: true,
+    });
+
+    // Protocol unobserved (undefined) or 0 -> fail closed incompatible_protocol.
+    expect(await assess(makeDaemon({ protocol: undefined }))).toEqual({
+      eligible: false,
+      reason: "incompatible_protocol",
+    });
+    expect(await assess(makeDaemon({ protocol: 0 }))).toEqual({
+      eligible: false,
+      reason: "incompatible_protocol",
+    });
+
+    // Any runtime path inside appRoot -> fail closed unsafe_runtime_path.
+    expect(
+      await assess(
+        makeDaemon({
+          protocol: 1,
+          cliNodePath: path.join(appRoot, "Contents", "MacOS", "LingerX"),
+        }),
+      ),
+    ).toEqual({ eligible: false, reason: "unsafe_runtime_path" });
+    expect(
+      await assess(
+        makeDaemon({
+          protocol: 1,
+          toolsNodePath: path.join(
+            appRoot,
+            "Contents",
+            "Resources",
+            "runtime",
+            "bin",
+            "node",
+          ),
+        }),
+      ),
+    ).toEqual({ eligible: false, reason: "unsafe_runtime_path" });
+    expect(
+      await assess(
+        makeDaemon({
+          protocol: 1,
+          teamhubCliDirectory: inAppCli,
+        }),
+      ),
+    ).toEqual({ eligible: false, reason: "unsafe_runtime_path" });
+    expect(await assess(makeDaemon({ protocol: 1 }), inAppCli)).toEqual({
+      eligible: false,
+      reason: "unsafe_runtime_path",
+    });
   });
 });

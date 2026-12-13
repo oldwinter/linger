@@ -50,6 +50,7 @@ import {
   createDeferredSeedGuard,
   createDesktopDeferredUpgradeCoordinator,
   createDetachedWorkCallbacks,
+  createPruneStagedRuntimesCallback,
   prepareStagedShellRuntime,
   reloadDaemonBinaryForRelease,
   reloadDaemonBinaryWithRuntime,
@@ -453,8 +454,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }
       : {}),
   });
+  const effectiveComputerToolsDirRef = { current: computerToolsDirectory() };
+  const effectiveToolsNodePathRef: { current?: string } = {};
   const piPrewarmer = new BundledPiPrewarmer({
-    computerToolsDir: computerToolsDirectory(),
+    computerToolsDir: () => effectiveComputerToolsDirRef.current,
+    toolsNodePath: () => effectiveToolsNodePathRef.current,
     log,
   });
   const macPermissions =
@@ -509,6 +513,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const effectiveComputerToolsDir = stagedRuntime.computerToolsDir;
   const effectiveShellTeamhubCliDirectory = stagedRuntime.teamhubCliDir;
   effectiveShellDaemonPathRef.current = effectiveShellDaemonPath;
+  effectiveComputerToolsDirRef.current = effectiveComputerToolsDir;
 
   const updater = new UpdaterModule({
     version: VERSION,
@@ -526,6 +531,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       shellVersion,
       installBundleRoots: stagedRuntime.installBundleRoots,
       effectiveComputerToolsDir,
+      effectiveTeamhubCliDir: effectiveShellTeamhubCliDirectory,
       getDaemon: () => daemonRef.current,
       getBundleStore: () => bundleStoreRef.current,
     }),
@@ -533,6 +539,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       (daemonRef.current?.initialAttachSettled() ?? true) &&
       !(deferredUpgradeRef.current?.hasPendingUpgrade() ?? false) &&
       !(daemonRef.current?.pendingBinaryRotation() ?? false),
+    onCleanupReplacedBundlesAllowed: createPruneStagedRuntimesCallback({
+      getHome: () => localServer.home,
+      stagedRuntime,
+      getDaemon: () => daemonRef.current,
+    }),
     announce: (state) => {
       if (!Notification.isSupported()) return;
       const notice = new Notification(updateNotice(state, language.t));
@@ -545,8 +556,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       });
       notice.show();
     },
-    restart: async () => {
-      lifecycle.requestRestart();
+    restart: async (opts) => {
+      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart });
     },
     quit: async () => {
       lifecycle.requestUpdateQuit();
@@ -616,10 +627,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
             return cachedSigningInfoPromise;
           },
           openExternal: (url: string) => shell.openExternal(url),
-          // The same quit and relaunch path an installed update takes.
-          relaunch: () => {
-            lifecycle.requestRestart();
-          },
+          relaunch: () => lifecycle.requestRestart({ detachDaemon: false }),
         }
       : undefined;
   const { initialDaemon, initialCliNodePath } =
@@ -632,6 +640,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       execPath: process.execPath,
       log,
     });
+  effectiveToolsNodePathRef.current = initialDaemon.toolsNodePath;
   const daemon = new ComputerDaemonModule({
     // On macOS packaged builds, the detached Go daemon hosts the signed
     // embedded `cua-driver` process directly from staged `computer-tools`
@@ -811,12 +820,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         ? 1
         : 0),
     isVoiceIdle: () => !windows.hasVoiceWindow(),
-    enterUpdateDrain: (reason) => {
-      daemon.enterUpdateDrain(reason);
-    },
-    exitUpdateDrain: () => {
-      daemon.exitUpdateDrain();
-    },
+    enterUpdateDrain: (reason) => daemon.enterUpdateDrain(reason),
+    enterUpdateDrainConfirmed: (reason) =>
+      daemon.enterUpdateDrainConfirmed(reason),
+    exitUpdateDrain: () => daemon.exitUpdateDrain(),
     stopActiveOperations: async () => {
       // Interrupt active Daemon work with structured `update_install` while
       // keeping the Daemon process alive and fenced so delegated Tasks enter
@@ -900,6 +907,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           daemonPath: effectiveShellDaemonPath,
           teamhubCliDirectory: effectiveShellTeamhubCliDirectory,
           toolsDir: effectiveComputerToolsDir,
+          ...(stagedRuntime.stagedNodePath
+            ? { stagedNodePath: stagedRuntime.stagedNodePath }
+            : {}),
           storeHome: bundleStore.home,
           userData,
           appVersion: shellVersion,
@@ -1247,9 +1257,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           process.platform === "linux"
             ? openWithXdg(url)
             : shell.openExternal(url),
-        restartApp: async () => {
-          lifecycle.requestRestart();
-        },
+        restartApp: async () =>
+          lifecycle.requestRestart({ detachDaemon: false }),
       },
       imessage: imessage !== undefined,
     }),
@@ -1341,9 +1350,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     },
     ...(process.platform !== "win32"
       ? {
-          detachDaemonForUpdate: async () => {
-            await daemon.detachForUpdate();
-          },
+          detachDaemonForUpdate: async () =>
+            lifecycle.shouldDetachDaemonOnUpdate()
+              ? daemon.detachForUpdate()
+              : daemon.prepareHostRestartTermination(),
         }
       : {}),
     // Stop local models through the live Go Computer Daemon in parallel with

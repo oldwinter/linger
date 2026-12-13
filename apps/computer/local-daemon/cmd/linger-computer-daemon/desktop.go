@@ -73,6 +73,16 @@ type desktopStatusSource interface {
 	ActiveComputerUseApps() []localtools.ComputerUseApp
 }
 
+// desktopDrainAck acknowledges a `drain_enter` command with the atomic live
+// workload snapshot observed immediately after engaging the drain fence.
+type desktopDrainAck struct {
+	Type               string `json:"type"`
+	ID                 string `json:"id"`
+	Draining           bool   `json:"draining"`
+	ActiveOperations   int    `json:"active_operations"`
+	ActiveModelInvokes int    `json:"active_model_invokes"`
+}
+
 // desktopPermissionRequest asks the Desktop app about its own permissions.
 type desktopPermissionRequest struct {
 	Type       string `json:"type"`
@@ -115,6 +125,7 @@ type desktopChannel struct {
 	onStopComputerUseApp func(bundleID string, pid int)
 	onStopAllComputerUse func()
 	onDrainEnter         func(reason string)
+	onDrainEnterSnapshot func(reason string) (bool, int, int)
 	onDrainExit          func()
 	onInterruptForUpdate func(reason string)
 }
@@ -201,11 +212,27 @@ func (c *desktopChannel) receive(line desktopLine) {
 			go cb()
 		}
 	case "drain_enter":
+		snapCb := c.onDrainEnterSnapshot
 		cb := c.onDrainEnter
 		reason := line.Reason
+		reqID := line.ID
 		c.mu.Unlock()
-		if cb != nil {
+		var draining bool
+		var activeOps, activeModelInvokes int
+		if snapCb != nil {
+			draining, activeOps, activeModelInvokes = snapCb(reason)
+		} else if cb != nil {
 			cb(reason)
+			draining = true
+		}
+		if reqID != "" {
+			_ = c.encode(desktopDrainAck{
+				Type:               "drain_ack",
+				ID:                 reqID,
+				Draining:           draining,
+				ActiveOperations:   activeOps,
+				ActiveModelInvokes: activeModelInvokes,
+			})
 		}
 	case "drain_exit":
 		cb := c.onDrainExit
@@ -383,6 +410,51 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 		}
 	}
 	return true
+}
+
+func wireDesktopBridgeHandlers(
+	bridge *desktopBridge,
+	channel *desktopChannel,
+	d interface {
+		StopComputerUseApp(bundleID string, pid int)
+		StopAllComputerUse()
+		BeginUpdateDrain(reason string) bool
+		EndUpdateDrain() bool
+	},
+	drainSnapshot func(reason string) (bool, int, int),
+	onInterrupt func(reason string),
+) {
+	if bridge != nil {
+		bridge.SetComputerUseHandlers(d.StopComputerUseApp, d.StopAllComputerUse)
+		bridge.SetUpdateDrainHandlers(
+			func(reason string) { _ = d.BeginUpdateDrain(reason) },
+			func() { _ = d.EndUpdateDrain() },
+			onInterrupt,
+		)
+		bridge.SetUpdateDrainSnapshotHandler(drainSnapshot)
+	} else if channel != nil {
+		channel.onStopComputerUseApp = d.StopComputerUseApp
+		channel.onStopAllComputerUse = d.StopAllComputerUse
+		channel.onDrainEnter = func(reason string) { _ = d.BeginUpdateDrain(reason) }
+		channel.onDrainEnterSnapshot = drainSnapshot
+		channel.onDrainExit = func() { _ = d.EndUpdateDrain() }
+		channel.onInterruptForUpdate = onInterrupt
+	}
+}
+
+func applyToolInstallationProviderEnv(base map[string]string, installation *localtools.Installation, goos string) (map[string]string, string, string) {
+	if installation == nil {
+		return base, "", ""
+	}
+	if installation.PowerShellPath != "" {
+		base = withBundledPowerShellPath(base, installation.PowerShellPath, goos)
+	}
+	toolsNodePath := ""
+	if installation.NodePath != "" && filepath.IsAbs(installation.NodePath) {
+		toolsNodePath = installation.NodePath
+		base["LINGER_TOOLS_NODE_PATH"] = toolsNodePath
+	}
+	return base, installation.GitBashPath, toolsNodePath
 }
 
 func networkSnapshot(line desktopLine) any {

@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useInRouterContext, useLocation, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -805,119 +806,129 @@ export function DesktopUpdateRuntime() {
         </Suspense>
       ) : null}
 
-      {showDeferredStrip && deferredUpgrade ? (
-        <div
-          aria-live="polite"
-          className="linger-deferred-strip"
-          data-phase={deferredUpgrade.phase}
-          data-testid="desktop-deferred-upgrade-strip"
-          role="status"
-        >
-          <span
-            aria-hidden="true"
-            className="linger-deferred-strip-dot"
-            data-tone={
-              deferredUpgrade.phase === "failed"
-                ? "error"
-                : deferredUpgrade.phase === "switching"
-                  ? "active"
-                  : "pending"
-            }
-          />
-          <span className="linger-deferred-strip-text">
-            {confirmForceSwitch
-              ? t(m.deferredForceConfirmPrompt)
-              : deferredUpgrade.phase === "switching"
-                ? t(m.deferredSwitching, {
-                    version: deferredUpgrade.targetVersion || currentVersion,
-                  })
-                : deferredUpgrade.phase === "failed"
-                  ? t(m.deferredFailed)
-                  : deferredUpgrade.mode === "draining"
-                    ? t(m.deferredDraining, {
-                        version:
-                          deferredUpgrade.targetVersion || currentVersion,
-                      })
-                    : deferredUpgrade.activeOperations +
-                          deferredUpgrade.activeModelInvokes >
-                        0
-                      ? t(m.deferredPendingWithTasks, {
+      {showDeferredStrip && deferredUpgrade
+        ? (() => {
+            const stripNode = (
+              <div
+                aria-live="polite"
+                className="linger-deferred-strip"
+                data-phase={deferredUpgrade.phase}
+                data-testid="desktop-deferred-upgrade-strip"
+                role="status"
+              >
+                <span
+                  aria-hidden="true"
+                  className="linger-deferred-strip-dot"
+                  data-tone={
+                    deferredUpgrade.phase === "failed"
+                      ? "error"
+                      : deferredUpgrade.phase === "switching"
+                        ? "active"
+                        : "pending"
+                  }
+                />
+                <span className="linger-deferred-strip-text">
+                  {confirmForceSwitch
+                    ? t(m.deferredForceConfirmPrompt)
+                    : deferredUpgrade.phase === "switching"
+                      ? t(m.deferredSwitching, {
                           version:
                             deferredUpgrade.targetVersion || currentVersion,
-                          count:
-                            deferredUpgrade.activeOperations +
-                            deferredUpgrade.activeModelInvokes,
                         })
-                      : t(m.deferredPendingIdle, {
-                          version:
-                            deferredUpgrade.targetVersion || currentVersion,
-                        })}
-          </span>
-          {deferredUpgrade.phase !== "switching" ? (
-            <div className="linger-deferred-strip-actions">
-              {confirmForceSwitch ? (
-                <>
-                  <button
-                    className="linger-deferred-strip-btn linger-deferred-strip-btn-danger"
-                    data-testid="desktop-deferred-confirm-force"
-                    onClick={handleForceSwitchBackgroundEngine}
-                    type="button"
-                  >
-                    {t(m.deferredForceConfirmOk)}
-                  </button>
-                  <button
-                    className="linger-deferred-strip-btn"
-                    data-testid="desktop-deferred-cancel-force"
-                    onClick={() => setConfirmForceSwitch(false)}
-                    type="button"
-                  >
-                    {t(m.deferredForceConfirmCancel)}
-                  </button>
-                </>
-              ) : (
-                <>
-                  {deferredUpgrade.phase === "failed" ? (
-                    <button
-                      className="linger-deferred-strip-btn"
-                      data-testid="desktop-deferred-retry"
-                      onClick={handleDrainBackgroundEngine}
-                      type="button"
-                    >
-                      {t(m.deferredRetryAction)}
-                    </button>
-                  ) : deferredUpgrade.mode === "draining" ? (
-                    <button
-                      className="linger-deferred-strip-btn"
-                      data-testid="desktop-deferred-cancel-drain"
-                      onClick={handleCancelBackgroundEngineDrain}
-                      type="button"
-                    >
-                      {t(m.deferredCancelDrainAction)}
-                    </button>
-                  ) : (
-                    <button
-                      className="linger-deferred-strip-btn"
-                      data-testid="desktop-deferred-drain"
-                      onClick={handleDrainBackgroundEngine}
-                      type="button"
-                    >
-                      {t(m.deferredDrainAction)}
-                    </button>
-                  )}
-                  <button
-                    className="linger-deferred-strip-btn linger-deferred-strip-btn-muted"
-                    data-testid="desktop-deferred-force"
-                    onClick={() => setConfirmForceSwitch(true)}
-                    type="button"
-                  >
-                    {t(m.deferredForceAction)}
-                  </button>
-                </>
-              )}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+                      : deferredUpgrade.phase === "failed"
+                        ? t(m.deferredFailed)
+                        : deferredUpgrade.mode === "draining"
+                          ? t(m.deferredDraining, {
+                              version:
+                                deferredUpgrade.targetVersion || currentVersion,
+                            })
+                          : deferredUpgrade.activeOperations +
+                                deferredUpgrade.activeModelInvokes >
+                              0
+                            ? t(m.deferredPendingWithTasks, {
+                                version:
+                                  deferredUpgrade.targetVersion ||
+                                  currentVersion,
+                                count:
+                                  deferredUpgrade.activeOperations +
+                                  deferredUpgrade.activeModelInvokes,
+                              })
+                            : t(m.deferredPendingIdle, {
+                                version:
+                                  deferredUpgrade.targetVersion ||
+                                  currentVersion,
+                              })}
+                </span>
+                {deferredUpgrade.phase !== "switching" ? (
+                  <div className="linger-deferred-strip-actions">
+                    {confirmForceSwitch ? (
+                      <>
+                        <button
+                          className="linger-deferred-strip-btn linger-deferred-strip-btn-danger"
+                          data-testid="desktop-deferred-confirm-force"
+                          onClick={handleForceSwitchBackgroundEngine}
+                          type="button"
+                        >
+                          {t(m.deferredForceConfirmOk)}
+                        </button>
+                        <button
+                          className="linger-deferred-strip-btn"
+                          data-testid="desktop-deferred-cancel-force"
+                          onClick={() => setConfirmForceSwitch(false)}
+                          type="button"
+                        >
+                          {t(m.deferredForceConfirmCancel)}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {deferredUpgrade.phase === "failed" ? (
+                          <button
+                            className="linger-deferred-strip-btn"
+                            data-testid="desktop-deferred-retry"
+                            onClick={handleDrainBackgroundEngine}
+                            type="button"
+                          >
+                            {t(m.deferredRetryAction)}
+                          </button>
+                        ) : deferredUpgrade.mode === "draining" ? (
+                          <button
+                            className="linger-deferred-strip-btn"
+                            data-testid="desktop-deferred-cancel-drain"
+                            onClick={handleCancelBackgroundEngineDrain}
+                            type="button"
+                          >
+                            {t(m.deferredCancelDrainAction)}
+                          </button>
+                        ) : (
+                          <button
+                            className="linger-deferred-strip-btn"
+                            data-testid="desktop-deferred-drain"
+                            onClick={handleDrainBackgroundEngine}
+                            type="button"
+                          >
+                            {t(m.deferredDrainAction)}
+                          </button>
+                        )}
+                        <button
+                          className="linger-deferred-strip-btn linger-deferred-strip-btn-muted"
+                          data-testid="desktop-deferred-force"
+                          onClick={() => setConfirmForceSwitch(true)}
+                          type="button"
+                        >
+                          {t(m.deferredForceAction)}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            );
+            return typeof document !== "undefined"
+              ? createPortal(stripNode, document.body)
+              : stripNode;
+          })()
+        : null}
 
       {open ? (
         <Suspense fallback={null}>

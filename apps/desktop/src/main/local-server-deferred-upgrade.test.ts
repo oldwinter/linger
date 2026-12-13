@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { NODE_RUNTIME_VERSION } from "../../../../scripts/local-computer-node-distributions.mjs";
 import { ConfigStore } from "./config.js";
+import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import { LocalServerModule } from "./local-server.js";
 import { EventBus, ModuleHost } from "./modules.js";
 import {
@@ -144,6 +145,7 @@ describe("LocalServerModule deferred Shell source upgrade", () => {
 
     const host = new ModuleHost(
       [
+        stubModule("Config"),
         {
           ...stubModule("WindowManager"),
           setServer,
@@ -203,6 +205,155 @@ describe("LocalServerModule deferred Shell source upgrade", () => {
       expect(
         readFileSync(path.join(installerDirectory, "resume-count.txt"), "utf8"),
       ).toBe("1");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("rethrows when applyDeferredSourceUpgrade fails so coordinator enters failed and preserves pending seed & old bundles (P0-3)", async () => {
+    const root = tempDirectory();
+    const home = path.join(root, "home");
+    const installerDirectory = path.join(root, "installer");
+    mkdirSync(installerDirectory, { recursive: true });
+    const oldRepo = createValidRepo(path.join(root, "old-source"));
+    const newSha = "3".repeat(64);
+    const newRepo = path.join(home, "desktop", "source", newSha.slice(0, 16));
+    mkdirSync(path.join(newRepo, "scripts"), { recursive: true });
+    writeFileSync(
+      path.join(newRepo, "package.json"),
+      JSON.stringify({ name: "linger" }),
+    );
+    writeFileSync(
+      path.join(newRepo, "scripts", "source-native.mjs"),
+      "// stub\n",
+    );
+    // Failing installer: returns non-zero code on --resume.
+    writeFileSync(
+      path.join(installerDirectory, "installer.js"),
+      `process.stderr.write("simulated migration failure\\n"); process.exit(1);\n`,
+    );
+    writeFileSync(
+      path.join(installerDirectory, "package.json"),
+      '{"type":"commonjs"}',
+    );
+    const node = path.join(home, "desktop", "node", `v${NODE_RUNTIME_VERSION}`);
+    mkdirSync(path.join(node, "bin"), { recursive: true });
+    fixtureNode(path.join(node, "bin", "node"));
+
+    mkdirSync(path.join(home, "desktop"), { recursive: true });
+    writeFileSync(
+      path.join(home, "desktop", "local-server.json"),
+      JSON.stringify({
+        home,
+        repo: oldRepo,
+        origin: "http://localhost:3000",
+        version: "0.16.19",
+      }),
+    );
+    writeAppliedInstance(home, true);
+
+    const bus = new EventBus();
+    const config = new ConfigStore(path.join(root, "config.json"), {
+      serverUrl: "http://localhost:3000",
+      computerId: "cmp_1",
+    });
+
+    const localServer = new LocalServerModule({
+      home,
+      version: "0.16.20",
+      installerDirectory,
+      platform: "linux",
+      arch: "x64",
+      pollMs: 10,
+      sourceArchive: {
+        url: "https://example.invalid/source.tar.gz",
+        sha256: newSha,
+      },
+      signIn: async () => {},
+      fetch: async () => new Response("ok", { status: 200 }),
+      waitForActiveDetachedWork: async () => ({
+        activeWork: 1,
+        attachedVersion: "0.16.19",
+      }),
+    });
+
+    const commitSeed = vi.fn(async () => {});
+    const onSwitchCompleted = vi.fn();
+    const fakeDaemon = {
+      ...stubModule("ComputerDaemon"),
+      running: () => 0,
+      modelInvokes: () => 0,
+      pendingBinaryRotation: () => false,
+      attachedAppVersion: () => "0.16.19",
+      expectedAppVersion: () => "0.16.20",
+      enterUpdateDrain: vi.fn(),
+      enterUpdateDrainConfirmed: vi.fn(async () => ({
+        confirmed: true,
+        draining: true,
+        activeOperations: 0,
+        activeModelInvokes: 0,
+      })),
+      exitUpdateDrain: vi.fn(),
+      interruptActiveForUpdate: vi.fn(async () => {}),
+    };
+    const coordinator = new DeferredBackgroundUpgradeCoordinator({
+      idleDebounceMs: 10,
+      drainSettleMs: 5,
+      applyDeferredBackendUpgrade: () =>
+        localServer.applyDeferredSourceUpgrade(),
+      commitDeferredSeed: commitSeed,
+      onSwitchCompleted,
+    });
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("WindowManager"),
+          setServer: vi.fn(() => true),
+          hide: vi.fn(),
+          loadServer: vi.fn(),
+          showStarting: vi.fn(),
+          showUpdating: vi.fn(),
+          showStartFailed: vi.fn(),
+        } as never,
+        {
+          ...stubModule("Enrollment"),
+          unenroll: vi.fn(async () => {}),
+        } as never,
+        fakeDaemon,
+        coordinator,
+        localServer,
+      ],
+      {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      },
+    );
+
+    await host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(localServer.status().phase).toBe("ready"),
+      );
+      expect(localServer.hasDeferredSourceUpgrade()).toBe(true);
+
+      coordinator.registerPending({
+        component: "backend",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+      });
+      coordinator.registerPending({
+        component: "seed",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+      });
+
+      await vi.waitFor(() => expect(coordinator.state().phase).toBe("failed"));
+      expect(localServer.hasDeferredSourceUpgrade()).toBe(true);
+      expect(commitSeed).not.toHaveBeenCalled();
+      expect(onSwitchCompleted).not.toHaveBeenCalled();
     } finally {
       await host.stop("quit");
     }

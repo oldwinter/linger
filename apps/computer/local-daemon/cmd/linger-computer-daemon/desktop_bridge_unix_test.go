@@ -875,3 +875,100 @@ func TestDesktopBridgeProtocolVersionInStatusAndHandshakeValidation(t *testing.T
 		t.Fatalf("expected connection rejection for negative bridge_protocol_version, got %q", bad.scanner.Text())
 	}
 }
+
+func TestDesktopBridgeDrainEnterRepliesWithAtomicDrainAck(t *testing.T) {
+	dir := shortTempSocketDir(t)
+	socketPath := filepath.Join(dir, "state", "desktop-bridge.sock")
+
+	source := &fakeStatusSource{state: "connected", active: 0}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	bridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:     socketPath,
+		StatusInterval: 200 * time.Millisecond,
+		OrphanTimeout:  5 * time.Second,
+	})
+	var (
+		mu              sync.Mutex
+		enteredReasons  []string
+		nextActiveOps   = 1
+		nextModelInvoke = 2
+		exitedCount     int
+	)
+	bridge.SetUpdateDrainSnapshotHandler(func(reason string) (bool, int, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		enteredReasons = append(enteredReasons, reason)
+		return true, nextActiveOps, nextModelInvoke
+	})
+	bridge.SetUpdateDrainHandlers(
+		func(string) {},
+		func() {
+			mu.Lock()
+			exitedCount++
+			mu.Unlock()
+		},
+		func(string) {},
+	)
+
+	if err := bridge.Start(ctx, source, func(string) { cancel() }); err != nil {
+		t.Fatalf("bridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	client := dialBridgeClient(t, socketPath)
+	_ = client.nextStatus(t, 2*time.Second)
+
+	// Send drain_enter with id while a racing operation + model invokes exist.
+	client.send(t, `{"type":"drain_enter","id":"drain-1","reason":"deferred_upgrade"}`)
+	var ack map[string]any
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		msg := client.nextJSON(t, time.Until(deadline))
+		if msg["type"] == "drain_ack" {
+			ack = msg
+			break
+		}
+	}
+	if ack == nil {
+		t.Fatal("did not receive drain_ack response")
+	}
+	if ack["id"] != "drain-1" {
+		t.Fatalf("drain_ack id = %v, want drain-1", ack["id"])
+	}
+	if ack["draining"] != true {
+		t.Fatalf("drain_ack draining = %v, want true", ack["draining"])
+	}
+	if ack["active_operations"] != float64(1) || ack["active_model_invokes"] != float64(2) {
+		t.Fatalf("drain_ack counts = (%v, %v), want (1, 2)", ack["active_operations"], ack["active_model_invokes"])
+	}
+
+	// Send drain_exit and confirm handler fires, then second drain_enter reports idle (0, 0).
+	client.send(t, `{"type":"drain_exit"}`)
+	mu.Lock()
+	nextActiveOps = 0
+	nextModelInvoke = 0
+	mu.Unlock()
+	client.send(t, `{"type":"drain_enter","id":"drain-2","reason":"deferred_upgrade"}`)
+	var ack2 map[string]any
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		msg := client.nextJSON(t, time.Until(deadline))
+		if msg["type"] == "drain_ack" && msg["id"] == "drain-2" {
+			ack2 = msg
+			break
+		}
+	}
+	if ack2 == nil {
+		t.Fatal("did not receive second drain_ack response")
+	}
+	if ack2["active_operations"] != float64(0) || ack2["active_model_invokes"] != float64(0) {
+		t.Fatalf("second drain_ack counts = (%v, %v), want (0, 0)", ack2["active_operations"], ack2["active_model_invokes"])
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(enteredReasons) != 2 || exitedCount != 1 {
+		t.Fatalf("enteredReasons=%v exitedCount=%d", enteredReasons, exitedCount)
+	}
+}

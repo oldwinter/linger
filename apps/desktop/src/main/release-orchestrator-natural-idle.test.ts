@@ -140,4 +140,88 @@ describe("ReleaseOrchestratorModule naturalIdleMode", () => {
       await host.stop("quit");
     }
   });
+
+  it("aborts naturalIdleMode apply and releases drain when enterUpdateDrainConfirmed reports racing work (P1-1)", async () => {
+    const home = await makeTempDir("linger-orch-drain-ack-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      autoInstallUpdatesWhenIdle: true,
+    });
+    const bus = new EventBus();
+
+    let activeOps = 1;
+    let ackCounts = { activeOperations: 1, activeModelInvokes: 0 };
+    const exitDrain = vi.fn();
+    const enterDrainConfirmed = vi.fn(async () => ({ ...ackCounts }));
+    const restartServices = vi.fn(async () => {});
+    const committed: string[] = [];
+    bus.on("release.committed", (version) => committed.push(version));
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => activeOps,
+      naturalIdleMode: true,
+      idleDebounceMs: 20,
+      enterUpdateDrainConfirmed: enterDrainConfirmed,
+      exitUpdateDrain: exitDrain,
+      restartServices,
+      buildHealthProbes: () => [{ name: "healthz", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 100,
+      healthGateIntervalMs: 15,
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.6.0"));
+      await store.beginPending({
+        appVersion: "0.6.0",
+        releaseFile: "releases/0.6.0/release.json",
+        updatedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("0.6.1", { web: "2", backend: "2" }),
+      );
+      await orch.onBundleStaged("0.6.1");
+      expect(orch.state().kind).toBe("waiting");
+
+      // Cached count drops to 0, but drain_ack sees 1 racing operation -> must abort & release drain!
+      activeOps = 0;
+      bus.emit("runtime.activity", 0);
+      await vi.waitFor(() =>
+        expect(enterDrainConfirmed.mock.calls.length).toBeGreaterThanOrEqual(1),
+      );
+      expect(exitDrain.mock.calls.length).toBe(
+        enterDrainConfirmed.mock.calls.length,
+      );
+      expect(restartServices).not.toHaveBeenCalled();
+      expect(committed).toEqual([]);
+      expect(orch.state().kind).toBe("waiting");
+
+      // Once drain_ack clears to (0, 0), scheduled retry applies and commits cleanly
+      // even without another runtime.activity event.
+      ackCounts = { activeOperations: 0, activeModelInvokes: 0 };
+      await vi.waitFor(() => expect(committed).toEqual(["0.6.1"]));
+      expect(restartServices).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

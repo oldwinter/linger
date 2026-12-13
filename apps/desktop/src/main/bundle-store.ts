@@ -315,6 +315,15 @@ export class BundleStoreModule implements Module {
       await rm(this.upgradeWriteFencePath, { force: true });
     }
 
+    try {
+      await this.readDeferredSeed();
+    } catch (error) {
+      ctx.log.warn("bundle_store.discarded_corrupt_deferred_seed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await rm(this.#pointerPath("pending-shell-seed"), { force: true });
+    }
+
     if (!hasInterruptedPending) {
       await this.ensureSeeded();
     }

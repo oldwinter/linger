@@ -24,6 +24,7 @@ export interface LocalInstancePorts {
 export interface ResolveToolsNodePathOptions {
   readonly home: string;
   readonly releaseInfraNode?: string;
+  readonly stagedNodePath?: string;
   readonly resourcesPath?: string;
   readonly isPackaged?: boolean;
   readonly platform?: NodeJS.Platform;
@@ -85,6 +86,19 @@ export function resolveToolsNodePath(
     }
   }
 
+  // Next prefer a content-addressed staged Node binary under
+  // `<home>/store/runtime/node/<hash>/` so Thin Clients and fresh installs
+  // never hold handles inside `.app` or `<installDir>`.
+  if (options.stagedNodePath?.trim()) {
+    candidates.push(path.resolve(options.stagedNodePath.trim()));
+  }
+  const stagedNodeRoot = path.join(options.home, "store", "runtime", "node");
+  for (const entry of listDir(stagedNodeRoot)) {
+    if (entry.endsWith(".verified.json")) continue;
+    candidates.push(path.join(stagedNodeRoot, entry, nodeExe));
+    candidates.push(path.join(stagedNodeRoot, entry, "bin", nodeExe));
+  }
+
   if (options.resourcesPath) {
     candidates.push(
       path.join(options.resourcesPath, "runtime", "bin", nodeExe),
@@ -135,6 +149,7 @@ export interface ResolveColdStartDaemonLaunchOptions {
    * falls back to the newer Shell-bundled daemon.
    */
   readonly shellVersion?: string;
+  readonly stagedNodePath?: string;
   readonly resourcesPath?: string;
   readonly isPackaged?: boolean;
   readonly platform?: NodeJS.Platform;
@@ -174,18 +189,33 @@ export async function resolveColdStartDaemonLaunch(
     };
   }
 
-  const shellFallback: ColdStartDaemonLaunch = {
-    daemonPath: options.shellDaemonPath,
-    teamhubCliDirectory: options.shellTeamhubCliDirectory,
-    source: "shell",
-  };
-
   const platform = options.platform ?? process.platform;
   const exists = options.exists ?? existsSync;
   const daemonName =
     platform === "win32"
       ? "linger-computer-daemon.exe"
       : "linger-computer-daemon";
+
+  // Always resolve `toolsNodePath` even on `shellFallback` so a staged daemon
+  // under `<home>/store/runtime/daemon/<sha16>/` never crashes in
+  // `localtools.Installed()` trying to probe a nonexistent relative `runtime/bin/node`.
+  const shellToolsNodePath = resolveToolsNodePath({
+    home: options.home,
+    stagedNodePath: options.stagedNodePath,
+    resourcesPath: options.resourcesPath,
+    isPackaged: options.isPackaged,
+    platform,
+    env,
+    exists,
+    readdir: options.readdir,
+  });
+
+  const shellFallback: ColdStartDaemonLaunch = {
+    daemonPath: options.shellDaemonPath,
+    teamhubCliDirectory: options.shellTeamhubCliDirectory,
+    ...(shellToolsNodePath ? { toolsNodePath: shellToolsNodePath } : {}),
+    source: "shell",
+  };
 
   try {
     const pointer = await readJsonIfExists(
@@ -220,6 +250,7 @@ export async function resolveColdStartDaemonLaunch(
     const toolsNodePath = resolveToolsNodePath({
       home: options.home,
       releaseInfraNode: release.infra.node,
+      stagedNodePath: options.stagedNodePath,
       resourcesPath: options.resourcesPath,
       isPackaged: options.isPackaged,
       platform,

@@ -110,6 +110,13 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
 
     // Sync any daemon binary rotation that was already detected during initial attach.
     onDaemonRotationPending();
+    // Re-evaluate any components (such as deferred BundleStore seed) that were
+    // registered before this coordinator started so timers and UI state reflect
+    // the real live daemon activity count.
+    if (this.#pending.size > 0) {
+      this.#evaluateSchedule();
+      this.#emitChanged();
+    }
   }
 
   async stop(): Promise<void> {
@@ -174,6 +181,7 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
       ...(this.#targetVersion ? { target_version: this.#targetVersion } : {}),
       pending: COMPONENT_ORDER.filter((item) => this.#pending.has(item)),
     });
+    if (!this.#ctx) return;
     this.#evaluateSchedule();
     this.#emitChanged();
   }
@@ -271,6 +279,30 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
     const modelInvokes =
       typeof daemon.modelInvokes === "function" ? daemon.modelInvokes() : 0;
     return daemon.running() + modelInvokes;
+  }
+
+  async #armDrainFenceConfirmed(): Promise<{
+    readonly activeOperations: number;
+    readonly activeModelInvokes: number;
+  }> {
+    const daemon = this.#daemon();
+    if (!daemon) {
+      return { activeOperations: 0, activeModelInvokes: 0 };
+    }
+    this.#drainFenceArmed = true;
+    if (typeof daemon.enterUpdateDrainConfirmed === "function") {
+      const ack = await daemon.enterUpdateDrainConfirmed("update_install");
+      return {
+        activeOperations: ack.activeOperations,
+        activeModelInvokes: ack.activeModelInvokes,
+      };
+    }
+    daemon.enterUpdateDrain("update_install");
+    return {
+      activeOperations: daemon.running(),
+      activeModelInvokes:
+        typeof daemon.modelInvokes === "function" ? daemon.modelInvokes() : 0,
+    };
   }
 
   #armDrainFence(): void {
@@ -399,11 +431,37 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
     const runningVersion = this.#runningVersion;
 
     this.#clearDebounceTimer();
+    const daemon = this.#daemon();
+    if (!options.force) {
+      const ack = await this.#armDrainFenceConfirmed();
+      if (this.#stopped || this.#pending.size === 0) {
+        if (this.#mode !== "draining") this.#releaseDrainFence();
+        return false;
+      }
+      if (
+        ack.activeOperations + ack.activeModelInvokes > 0 ||
+        this.#activeWorkCount() > 0
+      ) {
+        if (this.#mode !== "draining") {
+          this.#releaseDrainFence();
+        }
+        this.#ctx?.log.info("deferred_upgrade.switch_aborted_busy", {
+          active_operations: ack.activeOperations,
+          active_model_invokes: ack.activeModelInvokes,
+          mode: this.#mode,
+        });
+        this.#evaluateSchedule();
+        this.#emitChanged();
+        return false;
+      }
+    } else {
+      this.#armDrainFence();
+    }
+
     this.#phase = "switching";
     this.#error = undefined;
     this.#emitChanged();
 
-    const daemon = this.#daemon();
     this.#ctx?.log.info("deferred_upgrade.switching", {
       components,
       ...(runningVersion ? { running_version: runningVersion } : {}),
@@ -411,7 +469,6 @@ export class DeferredBackgroundUpgradeCoordinator implements Module {
       forced: options.force,
     });
 
-    this.#armDrainFence();
     try {
       if (options.force && daemon && this.#activeWorkCount() > 0) {
         await daemon.interruptActiveForUpdate("update_install");

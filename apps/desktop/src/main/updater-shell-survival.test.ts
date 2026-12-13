@@ -113,7 +113,8 @@ const setup = async (
   const logs = path.join(root, "logs");
   let running = 0;
   let modelInvokes = 0;
-  let restarts = 0;
+  const restartCalls: Array<{ readonly cleanRestart?: boolean } | undefined> =
+    [];
   const announced: UpdateState[] = [];
   const runtime = {
     ...stubModule("ComputerDaemon"),
@@ -127,8 +128,8 @@ const setup = async (
     install: { kind: "app-bundle", appBundle: bundle },
     downloadDirectory: downloads,
     logDirectory: logs,
-    restart: async () => {
-      restarts += 1;
+    restart: async (opts) => {
+      restartCalls.push(opts);
     },
     quit: async () => {},
     openExternal: async () => {},
@@ -164,7 +165,8 @@ const setup = async (
     bundle,
     setRunning,
     setModelInvokes,
-    restarts: () => restarts,
+    restarts: () => restartCalls.length,
+    restartCalls,
   };
 };
 
@@ -318,6 +320,95 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
         expect(existsSync(staleOld)).toBe(false);
         expect(existsSync(staleOldInDownloads)).toBe(false);
       });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("passes cleanRestart: true to restart() when requiresCleanRestart or survival check declines even after tasks become idle (P1-3)", async () => {
+    const feed = signedRelease("0.24.0", { requiresCleanRestart: true });
+    const { updater, host, setRunning, restartCalls } = await setup(feed, {
+      canSurviveShellRestart: () => ({ eligible: true }),
+    });
+    try {
+      await updater.check();
+      setRunning(1);
+      await updater.install({ userInitiated: true });
+      expect(updater.state()).toMatchObject({
+        kind: "waiting",
+        waitingReason: "breaking_update",
+      });
+      expect(restartCalls).toEqual([]);
+
+      // Tasks become idle -> installs and requests cleanRestart (no daemon detach).
+      setRunning(0);
+      await vi.waitFor(() => expect(restartCalls).toHaveLength(1));
+      expect(restartCalls[0]).toEqual({ cleanRestart: true });
+    } finally {
+      await host.stop("quit");
+    }
+
+    // Ineligible survival (e.g. unsafe_runtime_path) also forces cleanRestart when idle.
+    const feed2 = signedRelease("0.24.1");
+    const setup2 = await setup(feed2, {
+      canSurviveShellRestart: () => ({
+        eligible: false,
+        reason: "unsafe_runtime_path",
+      }),
+    });
+    try {
+      await setup2.updater.check();
+      await setup2.updater.install({ userInitiated: true });
+      expect(setup2.restartCalls).toEqual([{ cleanRestart: true }]);
+    } finally {
+      await setup2.host.stop("quit");
+    }
+  });
+
+  it("invokes onCleanupReplacedBundlesAllowed only when replaced-bundle cleanup is permitted (P2-3)", async () => {
+    const feed = signedRelease("0.25.0");
+    let allowCleanup = false;
+    const onCleanupAllowed = vi.fn();
+    const { updater, host } = await setup(feed, {
+      cleanupDelayMs: 0,
+      canCleanupReplacedBundles: () => allowCleanup,
+      onCleanupReplacedBundlesAllowed: onCleanupAllowed,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      expect(onCleanupAllowed).not.toHaveBeenCalled();
+
+      allowCleanup = true;
+      updater.requestDeferredCleanup();
+      await vi.waitFor(() => expect(onCleanupAllowed).toHaveBeenCalledTimes(1));
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("checks canSurviveShellRestart when autoInstallUpdatesWhenIdle is enabled on an already-ready update (P2-4)", async () => {
+    const feed = signedRelease("0.26.0");
+    const canSurvive = vi.fn(() => ({
+      eligible: false as const,
+      reason: "unsafe_runtime_path" as const,
+    }));
+    const { updater, host, setRunning } = await setup(feed, {
+      canSurviveShellRestart: canSurvive,
+    });
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.26.0" });
+      setRunning(1);
+
+      updater.onAutoInstallPreferenceChanged(true);
+      await vi.waitFor(() =>
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.26.0",
+          waitingReason: "unsafe_runtime_path",
+        }),
+      );
+      expect(canSurvive).toHaveBeenCalledOnce();
     } finally {
       await host.stop("quit");
     }

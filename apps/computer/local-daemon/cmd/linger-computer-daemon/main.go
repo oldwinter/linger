@@ -264,16 +264,13 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	var bundledGitBashPath string
+	var bundledGitBashPath, toolsNodePath string
 	if toolInstallation == nil {
 		// Agents on this computer then have no browser or computer-control
 		// tools; say so instead of leaving them silently missing.
 		slog.Warn("computer_tools.missing: browser and computer-control tools are disabled", "expected", localtools.ToolsDirectory(executable))
 	} else {
-		if toolInstallation.PowerShellPath != "" {
-			baseProviderEnvironment = withBundledPowerShellPath(baseProviderEnvironment, toolInstallation.PowerShellPath, runtime.GOOS)
-		}
-		bundledGitBashPath = toolInstallation.GitBashPath
+		baseProviderEnvironment, bundledGitBashPath, toolsNodePath = applyToolInstallationProviderEnv(baseProviderEnvironment, toolInstallation, runtime.GOOS)
 	}
 	var resolvedGitBashPath string
 	if runtime.GOOS == "windows" {
@@ -540,6 +537,7 @@ func run(args []string) (resultErr error) {
 		ServiceCommand:        serviceCommand,
 		TeamHubCLIBin:         teamhubBin,
 		TeamHubCLINodePath:    teamhubCLINodePath,
+		ToolsNodePath:         toolsNodePath,
 		HostEnvironmentGuide:  hostEnvironmentGuide(runtime.GOOS),
 		WindowsGitBashEnabled: windowsGitBashEnabled,
 		ProviderLookup:        providerCatalog.Lookup, WorkspaceGrants: workspaceGrants, Views: views,
@@ -1108,23 +1106,22 @@ func run(args []string) (resultErr error) {
 			defer unregisterNativeHost()
 		}
 	}
+	wireDesktopBridgeHandlers(
+		desktopBridgeServer,
+		desktop,
+		localDaemon,
+		func(reason string) (bool, int, int) {
+			snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
+			return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
+		},
+		controller.InterruptForUpdate,
+	)
 	if desktopBridgeServer != nil {
-		desktopBridgeServer.SetComputerUseHandlers(localDaemon.StopComputerUseApp, localDaemon.StopAllComputerUse)
-		desktopBridgeServer.SetUpdateDrainHandlers(
-			func(reason string) { _ = localDaemon.BeginUpdateDrain(reason) },
-			func() { _ = localDaemon.EndUpdateDrain() },
-			controller.InterruptForUpdate,
-		)
 		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
 			return err
 		}
 		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
 	} else if desktop != nil {
-		desktop.onStopComputerUseApp = localDaemon.StopComputerUseApp
-		desktop.onStopAllComputerUse = localDaemon.StopAllComputerUse
-		desktop.onDrainEnter = func(reason string) { _ = localDaemon.BeginUpdateDrain(reason) }
-		desktop.onDrainExit = func() { _ = localDaemon.EndUpdateDrain() }
-		desktop.onInterruptForUpdate = controller.InterruptForUpdate
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
 		go reportDesktopStatus(ctx, desktop.encode, localDaemon, desktopStatusInterval)
 	}

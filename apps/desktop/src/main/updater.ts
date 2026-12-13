@@ -227,7 +227,9 @@ export interface UpdaterOptions {
   // the app bundle, which by then holds the new version and its daemon.
   // On macOS, callers cold-launch the bundle through LaunchServices after this
   // process exits so macOS assigns a fresh TCC context to the new binary.
-  readonly restart: () => Promise<void>;
+  readonly restart: (options?: {
+    readonly cleanRestart?: boolean;
+  }) => Promise<void>;
   // Stops modules and quits without relaunching: the setup program, already
   // running, replaces the files and starts the new version.
   readonly quit: () => Promise<void>;
@@ -257,6 +259,10 @@ export interface UpdaterOptions {
   // `.LingerX-old-*` bundles so startup cleanup defers removing them until
   // deferred background rotation finishes.
   readonly canCleanupReplacedBundles?: () => boolean;
+  // Invoked when replaced-bundle cleanup is permitted so stale content-addressed
+  // staged runtimes under `<home>/store/runtime/` are pruned even after ordinary
+  // idle Shell updates.
+  readonly onCleanupReplacedBundlesAllowed?: () => Promise<void> | void;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -1891,18 +1897,10 @@ export class UpdaterModule implements Module {
     if (enabled) {
       this.#autoInstallDismissedVersions.clear();
       if (this.#state.kind === "ready") {
-        const version = this.#state.version;
-        const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-        this.#ctx.log.info("update.auto_install_waiting", {
-          version,
-          running: runtime.running(),
-          model_invokes:
-            typeof runtime.modelInvokes === "function"
-              ? runtime.modelInvokes()
-              : 0,
-          debounce_ms: this.#idleDebounceMs(),
-        });
-        this.#enterWaiting(version, "auto");
+        void this.#enterAutoInstallWaiting(
+          this.#state.version,
+          this.#generation,
+        );
       }
       return;
     }
@@ -1911,6 +1909,58 @@ export class UpdaterModule implements Module {
       this.#clearWaitState();
       this.#setState({ kind: "ready", version });
     }
+  }
+
+  async #enterAutoInstallWaiting(
+    version: string,
+    generation: number,
+  ): Promise<void> {
+    if (
+      this.#stopped ||
+      !this.#ctx ||
+      this.#generation !== generation ||
+      this.#state.kind !== "ready" ||
+      this.#state.version !== version
+    ) {
+      return;
+    }
+    const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+    const activeWork = this.#activeWorkCount(runtime);
+    const survival =
+      activeWork > 0 && this.#options.canSurviveShellRestart
+        ? await this.#assessShellRestartSurvival(version)
+        : {
+            eligible: false as const,
+            reason: "platform_unsupported" as const,
+          };
+    if (
+      this.#stopped ||
+      !this.#ctx ||
+      this.#generation !== generation ||
+      this.#state.kind !== "ready" ||
+      this.#state.version !== version
+    ) {
+      return;
+    }
+    const surviveAuto = activeWork > 0 && survival.eligible;
+    const waitingReason: DesktopUpdateWaitingReason | undefined =
+      activeWork > 0 &&
+      !survival.eligible &&
+      this.#options.canSurviveShellRestart
+        ? survival.reason
+        : undefined;
+    this.#ctx.log.info("update.auto_install_waiting", {
+      version,
+      running: runtime.running(),
+      model_invokes:
+        typeof runtime.modelInvokes === "function" ? runtime.modelInvokes() : 0,
+      debounce_ms: this.#idleDebounceMs(),
+      ...(surviveAuto ? { survive_active_work: true } : {}),
+      ...(waitingReason ? { waiting_reason: waitingReason } : {}),
+    });
+    this.#enterWaiting(version, "auto", waitingReason, {
+      surviveActiveWork: surviveAuto,
+    });
   }
 
   // Cancels an active update check or download, deletes its partial download
@@ -2479,9 +2529,22 @@ export class UpdaterModule implements Module {
         this.#recordInstalledUpdate(version, force, interruptedRuns);
         await this.#options.quit();
       } else {
+        let cleanRestart = false;
+        if (!surviveActiveWork) {
+          if (force || this.#staged?.requiresCleanRestart) {
+            cleanRestart = true;
+          } else if (this.#options.canSurviveShellRestart) {
+            const assessment = await this.#assessShellRestartSurvival(version);
+            if (!assessment.eligible) cleanRestart = true;
+          }
+        }
         await this.#swap();
         this.#recordInstalledUpdate(version, force, interruptedRuns);
-        await this.#options.restart();
+        if (cleanRestart) {
+          await this.#options.restart({ cleanRestart: true });
+        } else {
+          await this.#options.restart();
+        }
       }
     } catch (error) {
       this.#releaseDrainFence();
@@ -2894,44 +2957,7 @@ export class UpdaterModule implements Module {
         this.#isAutoInstallEnabled() &&
         !this.#autoInstallDismissedVersions.has(version)
       ) {
-        const runtime = ctx.get<ComputerDaemonModule>("ComputerDaemon");
-        const activeWork = this.#activeWorkCount(runtime);
-        const survival =
-          activeWork > 0
-            ? await this.#assessShellRestartSurvival(version)
-            : {
-                eligible: false as const,
-                reason: "platform_unsupported" as const,
-              };
-        if (
-          this.#stopped ||
-          this.#generation !== generation ||
-          this.#state.kind !== "ready" ||
-          this.#state.version !== version
-        ) {
-          return;
-        }
-        const surviveAuto = activeWork > 0 && survival.eligible;
-        const waitingReason: DesktopUpdateWaitingReason | undefined =
-          activeWork > 0 &&
-          !survival.eligible &&
-          this.#options.canSurviveShellRestart
-            ? survival.reason
-            : undefined;
-        ctx.log.info("update.auto_install_waiting", {
-          version,
-          running: runtime.running(),
-          model_invokes:
-            typeof runtime.modelInvokes === "function"
-              ? runtime.modelInvokes()
-              : 0,
-          debounce_ms: this.#idleDebounceMs(),
-          ...(surviveAuto ? { survive_active_work: true } : {}),
-          ...(waitingReason ? { waiting_reason: waitingReason } : {}),
-        });
-        this.#enterWaiting(version, "auto", waitingReason, {
-          surviveActiveWork: surviveAuto,
-        });
+        await this.#enterAutoInstallWaiting(version, generation);
       }
     } catch (error) {
       if (installTookOver()) return;
@@ -4553,6 +4579,19 @@ export class UpdaterModule implements Module {
       } catch (error) {
         this.#ctx?.log.warn("update.cleanup_failed", {
           error: String(error),
+        });
+      }
+    }
+    if (this.#options.onCleanupReplacedBundlesAllowed) {
+      if (!allowReplacedBundleCleanup) {
+        this.#deferredReplacedCleanup = true;
+      } else {
+        await Promise.resolve(
+          this.#options.onCleanupReplacedBundlesAllowed(),
+        ).catch((error) => {
+          this.#ctx?.log.warn("update.staged_runtime_cleanup_failed", {
+            error: String(error),
+          });
         });
       }
     }

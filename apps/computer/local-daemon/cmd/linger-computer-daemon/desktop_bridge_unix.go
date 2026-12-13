@@ -297,8 +297,10 @@ type desktopBridge struct {
 	onStopComputerUseApp   func(bundleID string, pid int)
 	onStopAllComputerUse   func()
 	onDrainEnter           func(reason string)
+	onDrainEnterSnapshot   func(reason string) (bool, int, int)
 	onDrainExit            func()
 	onInterruptForUpdate   func(reason string)
+	statusSource           desktopStatusSource
 	shutdown               func(reason string)
 	shutdownOnce           sync.Once
 
@@ -357,6 +359,12 @@ func (b *desktopBridge) SetUpdateDrainHandlers(onEnter func(reason string), onEx
 	b.onDrainEnter = onEnter
 	b.onDrainExit = onExit
 	b.onInterruptForUpdate = onInterrupt
+	b.mu.Unlock()
+}
+
+func (b *desktopBridge) SetUpdateDrainSnapshotHandler(onEnterSnapshot func(reason string) (bool, int, int)) {
+	b.mu.Lock()
+	b.onDrainEnterSnapshot = onEnterSnapshot
 	b.mu.Unlock()
 }
 
@@ -455,6 +463,7 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 	b.ownedSocket = true
 	b.started = true
 	b.loopCancel = loopCancel
+	b.statusSource = source
 	b.shutdown = shutdown
 	b.wg.Add(2)
 	b.mu.Unlock()
@@ -788,11 +797,34 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		}
 		return false
 	case "drain_enter":
+		snapCb := b.onDrainEnterSnapshot
 		cb := b.onDrainEnter
+		source := b.statusSource
 		reason := line.Reason
+		reqID := line.ID
 		b.mu.Unlock()
-		if cb != nil {
-			cb(reason)
+		var draining bool
+		var activeOps, activeModelInvokes int
+		if snapCb != nil {
+			draining, activeOps, activeModelInvokes = snapCb(reason)
+		} else {
+			if cb != nil {
+				cb(reason)
+			}
+			draining = true
+			if source != nil {
+				activeOps = source.ActiveOperationCount()
+				activeModelInvokes = source.ActiveModelInvokeCount()
+			}
+		}
+		if reqID != "" {
+			_ = client.writeJSON(desktopDrainAck{
+				Type:               "drain_ack",
+				ID:                 reqID,
+				Draining:           draining,
+				ActiveOperations:   activeOps,
+				ActiveModelInvokes: activeModelInvokes,
+			})
 		}
 		return false
 	case "drain_exit":

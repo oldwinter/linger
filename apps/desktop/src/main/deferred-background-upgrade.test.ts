@@ -10,6 +10,12 @@ function createHarness(options: {
   readonly idleDebounceMs?: number;
   readonly drainSettleMs?: number;
   readonly isVoiceIdle?: () => boolean;
+  readonly onDrainConfirmed?: (reason: string) => Promise<{
+    readonly confirmed: boolean;
+    readonly draining: boolean;
+    readonly activeOperations: number;
+    readonly activeModelInvokes: number;
+  }>;
   readonly onBackend?: () => Promise<void>;
   readonly onRotate?: () => Promise<void>;
   readonly onSeed?: (target?: string) => Promise<void>;
@@ -38,6 +44,14 @@ function createHarness(options: {
     enterUpdateDrain: (reason: string) => {
       drainEvents.push(`enter:${reason}`);
     },
+    ...(options.onDrainConfirmed
+      ? {
+          enterUpdateDrainConfirmed: async (reason: string) => {
+            drainEvents.push(`enter_confirmed:${reason}`);
+            return options.onDrainConfirmed!(reason);
+          },
+        }
+      : {}),
     exitUpdateDrain: () => {
       drainEvents.push("exit");
     },
@@ -247,6 +261,122 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
     await vi.waitFor(() =>
       expect(harness.coordinator.state().phase).toBe("idle"),
     );
+    await harness.coordinator.stop();
+  });
+
+  it("aborts natural-idle switch and releases drain when drain_ack reports a racing operation or modelInvoke (P1-1)", async () => {
+    const order: string[] = [];
+    let ackResult = {
+      confirmed: true,
+      draining: true,
+      activeOperations: 1,
+      activeModelInvokes: 0,
+    };
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 25,
+      drainSettleMs: 5,
+      onDrainConfirmed: async () => ackResult,
+      onBackend: async () => {
+        order.push("backend");
+      },
+      onRotate: async () => {
+        order.push("daemon");
+      },
+      onSeed: async () => {
+        order.push("seed");
+      },
+    });
+
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      targetVersion: "0.16.24",
+    });
+    harness.coordinator.registerPending({
+      component: "seed",
+      targetVersion: "0.16.24",
+    });
+
+    // Cached running() is 0, but daemon drain_ack reports 1 racing operation -> must abort & exit drain!
+    await vi.waitFor(() =>
+      expect(harness.drainEvents).toEqual([
+        "enter_confirmed:update_install",
+        "exit",
+      ]),
+    );
+    expect(order).toEqual([]);
+    expect(harness.coordinator.state().phase).toBe("pending");
+
+    // Same when drain_ack reports a racing modelInvoke!
+    ackResult = {
+      confirmed: true,
+      draining: true,
+      activeOperations: 0,
+      activeModelInvokes: 1,
+    };
+    await vi.waitFor(() =>
+      expect(harness.drainEvents.length).toBeGreaterThanOrEqual(4),
+    );
+    expect(order).toEqual([]);
+    expect(harness.coordinator.state().phase).toBe("pending");
+
+    // Once transient busy work clears (without needing a new runtime.activity event),
+    // the coordinator automatically retries after debounce and completes cleanly!
+    ackResult = {
+      confirmed: true,
+      draining: true,
+      activeOperations: 0,
+      activeModelInvokes: 0,
+    };
+    await vi.waitFor(() =>
+      expect(harness.coordinator.state().phase).toBe("idle"),
+    );
+    expect(order).toEqual(["backend", "seed"]);
+    await harness.coordinator.stop();
+  });
+
+  it("defers scheduling and emits state on start() when pending seed is registered before start() (P2-2)", async () => {
+    const order: string[] = [];
+    const emitted: Array<{ phase: string; activeOperations: number }> = [];
+    const harness = createHarness({
+      running: 1,
+      modelInvokes: 0,
+      idleDebounceMs: 25,
+      drainSettleMs: 5,
+      onSeed: async () => {
+        order.push("seed");
+      },
+    });
+    harness.bus.on("deferred-upgrade.changed", () => {
+      const st = harness.coordinator.state();
+      emitted.push({ phase: st.phase, activeOperations: st.activeOperations });
+    });
+
+    // Simulate BundleStore.start() registering seed BEFORE DeferredBackgroundUpgrade.start().
+    harness.coordinator.registerPending({
+      component: "seed",
+      runningVersion: "0.16.20",
+      targetVersion: "0.16.21",
+    });
+    expect(harness.coordinator.state().debounceEndsAt).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(order).toEqual([]);
+
+    // Once coordinator starts, it observes running=1 and emits state without starting countdown.
+    await harness.coordinator.start(harness.ctx);
+    expect(emitted).toContainEqual({ phase: "pending", activeOperations: 1 });
+    expect(harness.coordinator.state().debounceEndsAt).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(order).toEqual([]);
+
+    // Going idle starts countdown and commits cleanly.
+    harness.setWork(0, 0);
+    await vi.waitFor(() =>
+      expect(harness.coordinator.state().phase).toBe("idle"),
+    );
+    expect(order).toEqual(["seed"]);
     await harness.coordinator.stop();
   });
 });

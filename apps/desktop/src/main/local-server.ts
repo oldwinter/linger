@@ -169,7 +169,10 @@ import {
 } from "./navigation.js";
 import { humanTenant, type EnrollmentModule } from "./enrollment.js";
 import {
+  executeDeferredSourceUpgrade,
+  prepareUpdateSharedNode,
   prestageBundledToolAndRuntime,
+  resolveStagedInstallerDirectory,
   resolveUpdateSourceArchive,
   tryDeferSourceUpdateOnActiveWork,
   type DeferredSourceUpgradeOptions,
@@ -1632,22 +1635,16 @@ export class LocalServerModule implements Module {
       !config.computerId
     )
       return;
-    const isWindows = (this.#options.platform ?? process.platform) === "win32";
-    const installerDirectory = isWindows
-      ? path.join(stagedBundle, "resources", "app", "dist", "installer")
-      : path.join(
-          stagedBundle,
-          "Contents",
-          "Resources",
-          "app",
-          "dist",
-          "installer",
-        );
+    const platform = this.#options.platform ?? process.platform;
+    const installerDirectory = resolveStagedInstallerDirectory(
+      stagedBundle,
+      platform,
+    );
     await prestageBundledToolAndRuntime({
       home: record.home,
       installerDirectory,
       stagedBundle,
-      platform: this.#options.platform ?? process.platform,
+      platform,
       signal: effectiveSignal,
       ctx: this.#ctx,
       preStagedLocalmodelsKeys: this.#preStagedLocalmodelsKeys,
@@ -1677,36 +1674,24 @@ export class LocalServerModule implements Module {
     });
   }
 
-  async #prepareUpdateNode(
+  #prepareUpdateNode(
     installerDirectory: string,
     signal: AbortSignal,
   ): Promise<void> {
-    signal.throwIfAborted();
-    const bundle = await this.#bundledRuntime(installerDirectory);
-    signal.throwIfAborted();
-    const isWindows = (this.#options.platform ?? process.platform) === "win32";
-    const spec = this.#sharedNodeSpec(bundle, isWindows);
-    if (!spec) return;
-    const source = this.#sharedBundledNodePath(isWindows, installerDirectory);
-    if (!source) return;
-    const directory = this.#desktopDirectory("node", `v${spec.version}`);
-    const relativeBinary = isWindows ? "node.exe" : path.join("bin", "node");
-    if (existsSync(path.join(directory, relativeBinary))) return;
-    const startedAt = Date.now();
-    const copied = await this.#copySharedNode(
-      source,
-      directory,
-      relativeBinary,
-      spec.sha256,
-      isWindows,
+    return prepareUpdateSharedNode({
+      installerDirectory,
+      isWindows: (this.#options.platform ?? process.platform) === "win32",
       signal,
-    );
-    if (copied) {
-      this.#ctx?.log.info("local_server.update_node_prepared", {
-        version: spec.version,
-        ms: Date.now() - startedAt,
-      });
-    }
+      ctx: this.#ctx,
+      readBundledRuntime: (dir) => this.#bundledRuntime(dir),
+      resolveSharedNodeSpec: (bundle, isWin) =>
+        this.#sharedNodeSpec(bundle, isWin),
+      resolveBundledNodePath: (isWin, dir) =>
+        this.#sharedBundledNodePath(isWin, dir),
+      desktopNodeDirectory: (version) =>
+        this.#desktopDirectory("node", `v${version}`),
+      copySharedNode: (...args) => this.#copySharedNode(...args),
+    });
   }
 
   async #prepareUpdateSource(
@@ -6192,19 +6177,30 @@ export class LocalServerModule implements Module {
     return this.#deferredSourceUpgradePending;
   }
 
-  async applyDeferredSourceUpgrade(): Promise<void> {
-    const record = await this.#readRecord();
-    this.#deferredSourceUpgradePending = false;
-    if (!record) return;
-    await this.#resume(record, this.#abort.signal, {
-      allowDeferSourceUpdate: false,
+  applyDeferredSourceUpgrade(): Promise<void> {
+    return executeDeferredSourceUpgrade({
+      suspendRecovery: (reason) => this.suspendRecovery(reason),
+      readRecord: () => this.#readRecord(),
+      hasSourceUpdate: (rec) => this.#sourceUpdate(rec),
+      getPhase: () => this.#phase,
+      setPending: (pending) => {
+        this.#deferredSourceUpgradePending = pending;
+      },
+      runResume: (rec) =>
+        this.#resume(rec, this.#abort.signal, {
+          allowDeferSourceUpdate: false,
+          rethrowOnError: true,
+        }),
     });
   }
 
   #resume(
     record: LocalRecord,
     signal: AbortSignal,
-    options?: { readonly allowDeferSourceUpdate?: boolean },
+    options?: {
+      readonly allowDeferSourceUpdate?: boolean;
+      readonly rethrowOnError?: boolean;
+    },
   ): Promise<void> {
     const task = this.#resumeInner(record, signal, options).finally(() => {
       if (this.#activeResume === task) this.#activeResume = undefined;
@@ -6216,7 +6212,10 @@ export class LocalServerModule implements Module {
   async #resumeInner(
     record: LocalRecord,
     signal: AbortSignal,
-    options?: { readonly allowDeferSourceUpdate?: boolean },
+    options?: {
+      readonly allowDeferSourceUpdate?: boolean;
+      readonly rethrowOnError?: boolean;
+    },
   ): Promise<void> {
     const retryingFromFailed = this.#phase === "failed";
     this.#cancelBackgroundReconcile();
@@ -6466,6 +6465,7 @@ export class LocalServerModule implements Module {
       });
       this.#set("failed", message);
       windows?.showStartFailed(message);
+      if (options?.rethrowOnError) throw error;
     } finally {
       this.#releaseBusy();
       this.#resuming = false;

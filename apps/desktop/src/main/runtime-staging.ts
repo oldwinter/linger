@@ -25,13 +25,18 @@ import {
 } from "@linger/local-installation/fs-retry";
 import { writeJsonAtomic } from "@linger/local-installation/release-descriptor";
 
-export type StagedRuntimeKind = "daemon" | "computer-tools" | "teamhub-cli";
+export type StagedRuntimeKind =
+  | "daemon"
+  | "computer-tools"
+  | "teamhub-cli"
+  | "node";
 
 export interface StagedBinaryResult {
   readonly path: string;
   readonly dir: string;
   readonly sha256: string;
   readonly reused: boolean;
+  readonly windowSharePath?: string;
 }
 
 export interface StagedDirectoryResult {
@@ -45,6 +50,7 @@ export interface StagedShellRuntime {
   readonly daemon: StagedBinaryResult;
   readonly computerTools?: StagedDirectoryResult;
   readonly teamhubCli?: StagedDirectoryResult;
+  readonly node?: StagedBinaryResult;
 }
 
 interface VerifiedRuntimeMarker {
@@ -53,6 +59,8 @@ interface VerifiedRuntimeMarker {
   readonly sha256: string;
   readonly entry?: string;
   readonly sizeBytes?: number;
+  readonly windowShareEntry?: string;
+  readonly windowShareSha256?: string;
   readonly verifiedAt: string;
 }
 
@@ -106,7 +114,8 @@ async function readVerifiedMarker(
       raw.schema !== 1 ||
       (raw.kind !== "daemon" &&
         raw.kind !== "computer-tools" &&
-        raw.kind !== "teamhub-cli") ||
+        raw.kind !== "teamhub-cli" &&
+        raw.kind !== "node") ||
       typeof raw.sha256 !== "string" ||
       !/^[0-9a-f]{64}$/.test(raw.sha256)
     ) {
@@ -237,9 +246,68 @@ async function publishStagedDirectory(
   }
 }
 
+interface WindowShareSource {
+  readonly name: string;
+  readonly sourcePath: string;
+  readonly isDirectory: boolean;
+  readonly executableRelPath: string;
+  readonly sha256: string;
+}
+
+async function discoverSiblingWindowShare(
+  daemonSourcePath: string,
+  platform: NodeJS.Platform,
+  signal?: AbortSignal,
+): Promise<WindowShareSource | undefined> {
+  if (platform !== "darwin") return undefined;
+  const sourceDir = path.dirname(daemonSourcePath);
+  const appBundle = path.join(sourceDir, "LingerWindowShare.app");
+  const appInfo = await lstat(appBundle).catch(() => undefined);
+  if (appInfo && !appInfo.isSymbolicLink() && appInfo.isDirectory()) {
+    const helperExec = path.join(
+      appBundle,
+      "Contents",
+      "MacOS",
+      "linger-window-share",
+    );
+    const execInfo = await lstat(helperExec).catch(() => undefined);
+    if (execInfo && !execInfo.isSymbolicLink() && execInfo.isFile()) {
+      const sha256 = await hashDirectoryContents(appBundle, signal);
+      return {
+        name: "LingerWindowShare.app",
+        sourcePath: appBundle,
+        isDirectory: true,
+        executableRelPath: path.join(
+          "LingerWindowShare.app",
+          "Contents",
+          "MacOS",
+          "linger-window-share",
+        ),
+        sha256,
+      };
+    }
+  }
+  const flatHelper = path.join(sourceDir, "linger-window-share");
+  const flatInfo = await lstat(flatHelper).catch(() => undefined);
+  if (flatInfo && !flatInfo.isSymbolicLink() && flatInfo.isFile()) {
+    const sha256 = await sha256File(flatHelper, signal);
+    return {
+      name: "linger-window-share",
+      sourcePath: flatHelper,
+      isDirectory: false,
+      executableRelPath: "linger-window-share",
+      sha256,
+    };
+  }
+  return undefined;
+}
+
 /**
  * Stages `linger-computer-daemon(.exe)` into `<home>/store/runtime/daemon/<sha>/`
  * so the detached daemon never runs from inside `.app` or `<installDir>`.
+ * On macOS, also stages the sibling `LingerWindowShare.app` helper bundle so
+ * ScreenCaptureKit window-share indicators and PiP keep working from the staged
+ * directory.
  */
 export async function stageDaemonBinary(options: {
   readonly home: string;
@@ -257,15 +325,173 @@ export async function stageDaemonBinary(options: {
       `Daemon source is not a regular file: ${options.sourcePath}`,
     );
   }
-  const sha256 = await sha256File(options.sourcePath, signal);
-  const hashDir = sha256.slice(0, STAGED_HASH_PREFIX_LEN);
+  const binarySha256 = await sha256File(options.sourcePath, signal);
+  const windowShare = await discoverSiblingWindowShare(
+    options.sourcePath,
+    platform,
+    signal,
+  );
+  const combinedSha = windowShare
+    ? createHash("sha256")
+        .update(`${binarySha256}\0${windowShare.name}\0${windowShare.sha256}`)
+        .digest("hex")
+    : binarySha256;
+  const hashDir = combinedSha.slice(0, STAGED_HASH_PREFIX_LEN);
   const binaryName = path.basename(options.sourcePath);
   const finalDir = path.join(kindStoreDir(options.home, "daemon"), hashDir);
   const finalPath = path.join(finalDir, binaryName);
+  const finalWindowShareExec = windowShare
+    ? path.join(finalDir, windowShare.executableRelPath)
+    : undefined;
 
   const marker = await readVerifiedMarker(finalDir);
   if (
     marker?.kind === "daemon" &&
+    marker.sha256 === combinedSha &&
+    marker.entry === binaryName &&
+    (marker.windowShareEntry ?? undefined) === windowShare?.name &&
+    (marker.windowShareSha256 ?? undefined) === windowShare?.sha256
+  ) {
+    const existing = await stat(finalPath).catch(() => undefined);
+    const windowShareOk =
+      !finalWindowShareExec ||
+      (await stat(finalWindowShareExec).catch(() => undefined))?.isFile() ===
+        true;
+    if (existing?.isFile() && existing.size === srcStat.size && windowShareOk) {
+      return {
+        path: finalPath,
+        dir: finalDir,
+        sha256: combinedSha,
+        reused: true,
+        ...(windowShare
+          ? { windowSharePath: path.join(finalDir, windowShare.name) }
+          : {}),
+      };
+    }
+  }
+
+  await mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
+  const stagingDir = `${finalDir}.staging-${process.pid}-${randomUUID().slice(0, 8)}`;
+  await removeRetrying(stagingDir);
+  try {
+    await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+    const stagedBin = path.join(stagingDir, binaryName);
+    await copyFile(options.sourcePath, stagedBin, fsConstants.COPYFILE_FICLONE);
+    const copiedSha = await sha256File(stagedBin, signal);
+    if (copiedSha !== binarySha256) {
+      throw new Error("Staged daemon binary checksum mismatch");
+    }
+    if (platform !== "win32") {
+      await chmod(stagedBin, 0o755);
+    }
+    if (windowShare) {
+      const stagedWindowShare = path.join(stagingDir, windowShare.name);
+      if (windowShare.isDirectory) {
+        await cloneDirectory(
+          windowShare.sourcePath,
+          stagedWindowShare,
+          platform,
+          signal,
+        );
+        const copiedHelperSha = await hashDirectoryContents(
+          stagedWindowShare,
+          signal,
+        );
+        if (copiedHelperSha !== windowShare.sha256) {
+          throw new Error("Staged LingerWindowShare.app checksum mismatch");
+        }
+      } else {
+        await copyFile(
+          windowShare.sourcePath,
+          stagedWindowShare,
+          fsConstants.COPYFILE_FICLONE,
+        );
+        const copiedHelperSha = await sha256File(stagedWindowShare, signal);
+        if (copiedHelperSha !== windowShare.sha256) {
+          throw new Error("Staged linger-window-share checksum mismatch");
+        }
+        await chmod(stagedWindowShare, 0o755);
+      }
+    }
+    await unquarantineIfNeeded(stagingDir, platform, signal, [
+      stagedBin,
+      options.sourcePath,
+      ...(windowShare ? [windowShare.sourcePath] : []),
+    ]);
+    if (existsSync(finalDir)) {
+      const existingSha = await sha256File(finalPath, signal).catch(
+        () => undefined,
+      );
+      const existingWsOk =
+        !finalWindowShareExec || existsSync(finalWindowShareExec);
+      if (existingSha !== binarySha256 || !existingWsOk) {
+        await removeRetrying(finalDir);
+      }
+    }
+    await publishStagedDirectory(stagingDir, finalDir, platform, signal);
+    const verifiedFinalSha = await sha256File(finalPath, signal);
+    if (verifiedFinalSha !== binarySha256) {
+      throw new Error("Published daemon binary checksum mismatch");
+    }
+    if (finalWindowShareExec && !existsSync(finalWindowShareExec)) {
+      throw new Error("Published LingerWindowShare helper missing");
+    }
+    await writeJsonAtomic(markerPathFor(finalDir), {
+      schema: 1,
+      kind: "daemon",
+      sha256: combinedSha,
+      entry: binaryName,
+      sizeBytes: srcStat.size,
+      ...(windowShare
+        ? {
+            windowShareEntry: windowShare.name,
+            windowShareSha256: windowShare.sha256,
+          }
+        : {}),
+      verifiedAt: new Date().toISOString(),
+    } satisfies VerifiedRuntimeMarker);
+    return {
+      path: finalPath,
+      dir: finalDir,
+      sha256: combinedSha,
+      reused: false,
+      ...(windowShare
+        ? { windowSharePath: path.join(finalDir, windowShare.name) }
+        : {}),
+    };
+  } catch (error) {
+    await removeRetrying(stagingDir).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Stages a standalone bundled Node.js executable (`resources/runtime/bin/node`)
+ * into `<home>/store/runtime/node/<sha>/node` so Thin Clients and fresh setups
+ * without `<home>/desktop/node` never depend on `.app` during Shell replacement.
+ */
+export async function stageBundledNodeBinary(options: {
+  readonly home: string;
+  readonly sourcePath: string;
+  readonly platform?: NodeJS.Platform;
+  readonly signal?: AbortSignal;
+}): Promise<StagedBinaryResult | undefined> {
+  const platform = options.platform ?? process.platform;
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  if (!existsSync(options.sourcePath)) return undefined;
+  const srcStat = await stat(options.sourcePath).catch(() => undefined);
+  if (!srcStat?.isFile()) return undefined;
+
+  const sha256 = await sha256File(options.sourcePath, signal);
+  const hashDir = sha256.slice(0, STAGED_HASH_PREFIX_LEN);
+  const binaryName = path.basename(options.sourcePath);
+  const finalDir = path.join(kindStoreDir(options.home, "node"), hashDir);
+  const finalPath = path.join(finalDir, binaryName);
+
+  const marker = await readVerifiedMarker(finalDir);
+  if (
+    marker?.kind === "node" &&
     marker.sha256 === sha256 &&
     marker.entry === binaryName
   ) {
@@ -284,7 +510,7 @@ export async function stageDaemonBinary(options: {
     await copyFile(options.sourcePath, stagedBin, fsConstants.COPYFILE_FICLONE);
     const copiedSha = await sha256File(stagedBin, signal);
     if (copiedSha !== sha256) {
-      throw new Error("Staged daemon binary checksum mismatch");
+      throw new Error("Staged Node binary checksum mismatch");
     }
     if (platform !== "win32") {
       await chmod(stagedBin, 0o755);
@@ -304,11 +530,11 @@ export async function stageDaemonBinary(options: {
     await publishStagedDirectory(stagingDir, finalDir, platform, signal);
     const verifiedFinalSha = await sha256File(finalPath, signal);
     if (verifiedFinalSha !== sha256) {
-      throw new Error("Published daemon binary checksum mismatch");
+      throw new Error("Published Node binary checksum mismatch");
     }
     await writeJsonAtomic(markerPathFor(finalDir), {
       schema: 1,
-      kind: "daemon",
+      kind: "node",
       sha256,
       entry: binaryName,
       sizeBytes: srcStat.size,
@@ -576,12 +802,13 @@ export async function stageShellRuntimeAssets(options: {
   readonly daemonPath: string;
   readonly computerToolsDir?: string;
   readonly teamhubCliDir?: string;
+  readonly bundledNodePath?: string;
   readonly platform?: NodeJS.Platform;
   readonly signal?: AbortSignal;
 }): Promise<StagedShellRuntime> {
   const platform = options.platform ?? process.platform;
   const signal = options.signal;
-  const [daemon, computerTools, teamhubCli] = await Promise.all([
+  const [daemon, computerTools, teamhubCli, node] = await Promise.all([
     stageDaemonBinary({
       home: options.home,
       sourcePath: options.daemonPath,
@@ -604,19 +831,30 @@ export async function stageShellRuntimeAssets(options: {
           signal,
         })
       : Promise.resolve(undefined),
+    options.bundledNodePath
+      ? stageBundledNodeBinary({
+          home: options.home,
+          sourcePath: options.bundledNodePath,
+          platform,
+          signal,
+        })
+      : Promise.resolve(undefined),
   ]);
   return {
     stagedRoot: runtimeStoreRoot(options.home),
     daemon,
     ...(computerTools ? { computerTools } : {}),
     ...(teamhubCli ? { teamhubCli } : {}),
+    ...(node ? { node } : {}),
   };
 }
 
 /**
  * Resolves the bundled runtime asset locations inside an unpacked update bundle
- * (`.app` on macOS, unpacked directory on Windows/Linux) and pre-stages them
- * into `<home>/store/runtime/` before the shell restarts.
+ * (`.app` on macOS, unpacked directory on Linux) and pre-stages them into
+ * `<home>/store/runtime/` before the shell restarts. Skips Windows in Phase 1A
+ * (where hot survival is fail-closed and portable tools stay in-place until
+ * Phase 1B).
  */
 export async function prestageRuntimeFromUpdateBundle(options: {
   readonly home: string;
@@ -625,23 +863,26 @@ export async function prestageRuntimeFromUpdateBundle(options: {
   readonly signal?: AbortSignal;
 }): Promise<StagedShellRuntime | undefined> {
   const platform = options.platform ?? process.platform;
+  if (platform === "win32") return undefined;
   const resourcesDir =
     platform === "darwin"
       ? path.join(options.stagedBundle, "Contents", "Resources")
       : path.join(options.stagedBundle, "resources");
-  const daemonName =
-    platform === "win32"
-      ? "linger-computer-daemon.exe"
-      : "linger-computer-daemon";
-  const daemonPath = path.join(resourcesDir, "computer", daemonName);
+  const daemonPath = path.join(
+    resourcesDir,
+    "computer",
+    "linger-computer-daemon",
+  );
   if (!existsSync(daemonPath)) return undefined;
   const computerToolsDir = path.join(resourcesDir, "cli", "computer-tools");
   const teamhubCliDir = path.join(resourcesDir, "app", "dist", "teamhub-cli");
+  const bundledNodePath = path.join(resourcesDir, "runtime", "bin", "node");
   return stageShellRuntimeAssets({
     home: options.home,
     daemonPath,
     ...(existsSync(computerToolsDir) ? { computerToolsDir } : {}),
     ...(existsSync(teamhubCliDir) ? { teamhubCliDir } : {}),
+    ...(existsSync(bundledNodePath) ? { bundledNodePath } : {}),
     platform,
     signal: options.signal,
   });
@@ -651,11 +892,28 @@ function normalizeForComparison(
   targetPath: string,
   platform: NodeJS.Platform,
 ): string {
-  let resolved: string;
+  const abs = path.resolve(targetPath);
+  let resolved = abs;
   try {
-    resolved = realpathSync(targetPath);
+    resolved = realpathSync(abs);
   } catch {
-    resolved = path.resolve(targetPath);
+    // Walk up to the deepest existing ancestor so macOS `/tmp -> /private/tmp`
+    // or `/var -> /private/var` symlinks still match even if the target file
+    // does not exist yet or was removed during a swap.
+    const suffix: string[] = [];
+    let cursor = abs;
+    while (true) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      suffix.unshift(path.basename(cursor));
+      cursor = parent;
+      try {
+        resolved = path.join(realpathSync(cursor), ...suffix);
+        break;
+      } catch {
+        // Keep walking up.
+      }
+    }
   }
   return platform === "win32" || platform === "darwin"
     ? resolved.toLowerCase()
@@ -730,6 +988,7 @@ export async function pruneStagedRuntimes(
     "daemon",
     "computer-tools",
     "teamhub-cli",
+    "node",
   ];
   for (const kind of kinds) {
     const root = kindStoreDir(home, kind);

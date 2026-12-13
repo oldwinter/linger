@@ -656,4 +656,20 @@ describe("BundleStoreModule", () => {
       await hostV2.stop("quit");
     }
   });
+
+  it("discards corrupt pending-shell-seed.json on start without aborting boot (P2-4)", async () => {
+    const home = await makeTempDir("linger-corrupt-deferred-seed-");
+    const stateDir = path.join(home, "state");
+    await mkdir(stateDir, { recursive: true });
+    const corruptSeedPath = path.join(stateDir, "pending-shell-seed.json");
+    await writeFile(corruptSeedPath, "{not valid json", "utf8");
+
+    const { store, host } = await startStore(home);
+    try {
+      expect(existsSync(corruptSeedPath)).toBe(false);
+      expect(await store.readDeferredSeed()).toBeUndefined();
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

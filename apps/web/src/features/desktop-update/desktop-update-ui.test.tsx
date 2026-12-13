@@ -1326,11 +1326,26 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     host.update.cancelBackgroundEngineDrain = cancelDrain;
     host.update.forceSwitchBackgroundEngine = forceSwitch;
 
-    render(<DesktopUpdateEntry />);
+    const { container } = render(
+      <aside
+        data-testid="collapsed-nav-aside"
+        style={{ width: "62px", transform: "translateX(0px)" }}
+      >
+        <DesktopUpdateEntry />
+      </aside>,
+    );
 
-    // Pending with 3 active tasks -> shows restrained status strip + drain + force buttons.
+    // Pending with 3 active tasks -> portals to document.body (outside the
+    // transformed 62px <aside> containing block) so it docks cleanly in the
+    // viewport bottom-right even in Simple/Collapsed sidebar modes.
     const strip = await screen.findByTestId("desktop-deferred-upgrade-strip");
     expect(strip).toBeVisible();
+    expect(strip.parentElement).toBe(document.body);
+    expect(
+      container
+        .querySelector('[data-testid="collapsed-nav-aside"]')
+        ?.contains(strip),
+    ).toBe(false);
     expect(strip).toHaveTextContent(/3/);
     expect(strip).toHaveTextContent(/0\.16\.20/);
 

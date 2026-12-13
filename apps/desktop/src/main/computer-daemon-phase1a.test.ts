@@ -59,6 +59,10 @@ class FakeSocketChild implements DaemonChild {
     this.written.push({ type: "detach" });
   }
 
+  emitRawLine(line: string): void {
+    for (const listener of [...this.#onLine]) listener(line);
+  }
+
   status(
     gateway_state: string,
     active_operations: number,
@@ -250,6 +254,200 @@ describe("ComputerDaemonModule Phase 1A rotation, protocol gate, and CUA hosting
         await vi.waitFor(() => expect(spawned).toHaveLength(1));
         expect(oldProtocol.detachCalls).toBe(1);
         expect(oldProtocol.killed).toBe(false);
+        await daemon.stop("quit");
+      }
+
+      // Case 4 (P1-2): rotateToExpectedBinaryNow() called during slow loginShell env resolution
+      // must await envReady before terminating the attached daemon so the new daemon spawns.
+      {
+        const { ctx, credentials } = makeCtx();
+        const attached = new FakeSocketChild("attached-slow-env", {});
+        const spawned: FakeSocketChild[] = [];
+        let resolveEnv!: (env: Record<string, string>) => void;
+        const slowEnv = new Promise<Record<string, string>>((resolve) => {
+          resolveEnv = resolve;
+        });
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawned.push(child);
+            return child;
+          },
+          credentials,
+          directory: path.join(directory, "case4"),
+          env: slowEnv,
+          detachedSocket: true,
+          platform: "darwin",
+          expectedAppVersion: "0.6.0",
+          deferBinaryRotationToCoordinator: true,
+          attachSocket: async () => {
+            setImmediate(() =>
+              attached.status("connected", 0, 0, {
+                pid: 6004,
+                computer_id: "computer-1",
+                app_version: "0.5.9",
+                bridge_protocol_version: 1,
+              }),
+            );
+            return attached;
+          },
+        });
+        await daemon.start(ctx);
+        await vi.waitFor(() =>
+          expect(daemon.pendingBinaryRotation()).toBe(true),
+        );
+
+        // Trigger rotation BEFORE slowEnv resolves.
+        const rotatePromise = daemon.rotateToExpectedBinaryNow();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(attached.stopped).toBe(false);
+        expect(spawned).toHaveLength(0);
+
+        resolveEnv({ HOME: "/Users/me", PATH: "/usr/bin:/bin" });
+        await rotatePromise;
+        await vi.waitFor(() => expect(spawned).toHaveLength(1));
+        expect(attached.stopped).toBe(true);
+        await daemon.stop("quit");
+      }
+
+      // Case 5 (P1-3 / P1-4): prepareHostRestartTermination() forces stop("update") to terminate
+      // cleanly instead of detaching (for breaking updates & macOS TCC permission relaunch).
+      {
+        const { ctx, credentials } = makeCtx();
+        const spawned: FakeSocketChild[] = [];
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawned.push(child);
+            return child;
+          },
+          credentials,
+          directory: path.join(directory, "case5"),
+          env: { HOME: "/Users/me" },
+          detachedSocket: true,
+          platform: "darwin",
+        });
+        await daemon.start(ctx);
+        await vi.waitFor(() => expect(spawned).toHaveLength(1));
+        daemon.prepareHostRestartTermination();
+        await daemon.stop("update");
+        expect(spawned[0]!.detachCalls).toBe(0);
+        expect(spawned[0]!.stopped).toBe(true);
+      }
+
+      // Case 6 (P1-6 & P1-1): Spawned child status parses bridge_protocol_version (defaulting to 0)
+      // and enterUpdateDrainConfirmed() resolves from drain_ack while updating live counts.
+      {
+        const { ctx, credentials } = makeCtx();
+        const spawned: FakeSocketChild[] = [];
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) => {
+            const child = new FakeSocketChild(configFile, env, launchOptions);
+            spawned.push(child);
+            return child;
+          },
+          credentials,
+          directory: path.join(directory, "case6"),
+          env: { HOME: "/Users/me" },
+          detachedSocket: true,
+          platform: "darwin",
+        });
+        await daemon.start(ctx);
+        await vi.waitFor(() => expect(spawned).toHaveLength(1));
+        expect(daemon.observedBridgeProtocolVersion()).toBeUndefined();
+
+        // Pre-protocol-versioned status frame without bridge_protocol_version -> Fail-Closed 0.
+        spawned[0]!.status("connected", 0, 0);
+        expect(daemon.observedBridgeProtocolVersion()).toBe(0);
+
+        // Protocol-1 status frame -> 1.
+        spawned[0]!.status("connected", 0, 0, { bridge_protocol_version: 1 });
+        expect(daemon.observedBridgeProtocolVersion()).toBe(1);
+
+        // enterUpdateDrainConfirmed sends drain_enter with id and resolves on matching drain_ack.
+        const drainPromise = daemon.enterUpdateDrainConfirmed("update_install");
+        const sent = spawned[0]!.written.at(-1) as {
+          type?: string;
+          id?: string;
+          reason?: string;
+        };
+        expect(sent).toMatchObject({
+          type: "drain_enter",
+          reason: "update_install",
+        });
+        expect(typeof sent.id).toBe("string");
+        // Emit drain_ack directly through the child's status/line channel.
+        const ackLine = JSON.stringify({
+          type: "drain_ack",
+          id: sent.id,
+          draining: true,
+          active_operations: 1,
+          active_model_invokes: 2,
+        });
+        // Reuse FakeSocketChild line delivery via a small helper call.
+        spawned[0]!.emitRawLine(ackLine);
+        const ack = await drainPromise;
+        expect(ack).toEqual({
+          confirmed: true,
+          draining: true,
+          activeOperations: 1,
+          activeModelInvokes: 2,
+        });
+        // drain_ack counts include transient prepared/unacknowledged work and
+        // must not overwrite status-driven running/modelInvokes counters.
+        expect(daemon.running()).toBe(0);
+        expect(daemon.modelInvokes()).toBe(0);
+        await daemon.stop("quit");
+      }
+
+      // Case 7 (P2-1): Slow expectedBinarySha256 hash does NOT delay waitForInitialAttach().
+      {
+        const { ctx, credentials } = makeCtx();
+        const attached = new FakeSocketChild("attached-slow-hash", {});
+        let resolveHash!: (hash: string) => void;
+        const daemon = new ComputerDaemonModule({
+          spawn: (configFile, env, launchOptions) =>
+            new FakeSocketChild(configFile, env, launchOptions),
+          credentials,
+          directory: path.join(directory, "case7"),
+          env: { HOME: "/Users/me" },
+          detachedSocket: true,
+          platform: "darwin",
+          expectedAppVersion: "0.7.0",
+          deferBinaryRotationToCoordinator: true,
+          expectedBinarySha256: () =>
+            new Promise<string>((resolve) => {
+              resolveHash = resolve;
+            }),
+          attachSocket: async () => {
+            setImmediate(() =>
+              attached.status("connected", 2, 1, {
+                pid: 6007,
+                computer_id: "computer-1",
+                app_version: "0.7.0",
+                binary_sha256: "a".repeat(64),
+                bridge_protocol_version: 1,
+              }),
+            );
+            return attached;
+          },
+        });
+        await daemon.start(ctx);
+        const started = Date.now();
+        const attachedFast = await daemon.waitForInitialAttach(2_000);
+        const elapsedMs = Date.now() - started;
+        expect(attachedFast.attached).toBe(true);
+        expect(attachedFast.keptActiveOperations).toBe(2);
+        expect(elapsedMs).toBeLessThan(300);
+        expect(daemon.running()).toBe(2);
+        expect(daemon.modelInvokes()).toBe(1);
+        // Full settle still awaits hash completion before allowing old-bundle cleanup.
+        expect(daemon.initialAttachSettled()).toBe(false);
+        resolveHash("b".repeat(64));
+        await vi.waitFor(() =>
+          expect(daemon.initialAttachSettled()).toBe(true),
+        );
+        expect(daemon.pendingBinaryRotation()).toBe(true);
         await daemon.stop("quit");
       }
     } finally {

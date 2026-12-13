@@ -123,6 +123,13 @@ export interface DaemonAttachTelemetry {
   readonly recordedAt?: string;
 }
 
+export interface UpdateDrainAck {
+  readonly confirmed: boolean;
+  readonly draining: boolean;
+  readonly activeOperations: number;
+  readonly activeModelInvokes: number;
+}
+
 interface HostDriver {
   readonly socket: string;
   start(ctx: ModuleContext): Promise<void>;
@@ -438,7 +445,12 @@ export class ComputerDaemonModule implements Module {
   #attachedAppVersion: string | undefined;
   #attachedExecutablePath: string | undefined;
   #attachedBridgeProtocolVersion: number | undefined;
+  #observedExecutablePath: string | undefined;
+  #observedBridgeProtocolVersion: number | undefined;
+  #observedAppVersion: string | undefined;
+  readonly #pendingDrainAcks = new Map<string, (ack: UpdateDrainAck) => void>();
   #initialAttachSettled = false;
+  #envReady: Promise<Readonly<Record<string, string>>> | undefined;
   #initialAttachDone: Promise<DaemonAttachTelemetry> = Promise.resolve({
     attached: false,
     detachedDaemonsKept: 0,
@@ -494,11 +506,11 @@ export class ComputerDaemonModule implements Module {
     return this.#initialAttachSettled;
   }
 
-  // Resolves once the startup attach-first probe has settled (either attached
-  // to a surviving detached Daemon or fell back to fresh launch), bounded by
-  // `timeoutMs` so startup callers never hang.
+  // Resolves once the startup attach-first probe has received the initial
+  // status frame (with live `running`/`modelInvokes` counts) or fallen back to
+  // fresh launch, without blocking on slow binary SHA-256 hashing.
   async waitForInitialAttach(
-    timeoutMs = 2_000,
+    timeoutMs = 4_000,
   ): Promise<DaemonAttachTelemetry> {
     if (timeoutMs <= 0) return this.getLastAttachTelemetry();
     let timer: NodeJS.Timeout | undefined;
@@ -519,7 +531,7 @@ export class ComputerDaemonModule implements Module {
   }
 
   attachedAppVersion(): string | undefined {
-    return this.#attachedAppVersion;
+    return this.#attachedAppVersion ?? this.#observedAppVersion;
   }
 
   attachedExecutablePath(): string | undefined {
@@ -528,6 +540,15 @@ export class ComputerDaemonModule implements Module {
 
   attachedBridgeProtocolVersion(): number | undefined {
     return this.#attachedBridgeProtocolVersion;
+  }
+
+  // Returns the bridge protocol version actually observed from the live
+  // Daemon's status frames (attached or freshly spawned), or undefined when no
+  // status frame has been received yet (callers fail-closed to 0).
+  observedBridgeProtocolVersion(): number | undefined {
+    return (
+      this.#attachedBridgeProtocolVersion ?? this.#observedBridgeProtocolVersion
+    );
   }
 
   expectedAppVersion(): string | undefined {
@@ -539,7 +560,36 @@ export class ComputerDaemonModule implements Module {
   }
 
   currentExecutablePath(): string | undefined {
-    return this.#attachedExecutablePath ?? this.#expectedDaemonExecutable;
+    return (
+      this.#attachedExecutablePath ??
+      this.#observedExecutablePath ??
+      this.#expectedDaemonExecutable
+    );
+  }
+
+  activeRuntimePaths(): {
+    readonly executablePath?: string;
+    readonly computerToolsDir?: string;
+    readonly teamhubCliDirectory?: string;
+    readonly cliNodePath?: string;
+    readonly toolsNodePath?: string;
+  } {
+    const executablePath = this.currentExecutablePath();
+    const effectiveEnv = this.#env
+      ? { ...this.#env, ...(this.#extraEnv ?? {}) }
+      : this.#extraEnv;
+    const computerToolsDir = effectiveEnv?.LINGER_COMPUTER_TOOLS_DIR?.trim();
+    const cliNodePath = effectiveEnv?.LINGER_CLI_NODE_PATH?.trim();
+    const toolsNodePath = effectiveEnv?.LINGER_TOOLS_NODE_PATH?.trim();
+    const teamhubCliDirectory =
+      this.#teamhubCliOverride ?? this.#options.teamhubCliDirectory;
+    return {
+      ...(executablePath ? { executablePath } : {}),
+      ...(computerToolsDir ? { computerToolsDir } : {}),
+      ...(teamhubCliDirectory ? { teamhubCliDirectory } : {}),
+      ...(cliNodePath ? { cliNodePath } : {}),
+      ...(toolsNodePath ? { toolsNodePath } : {}),
+    };
   }
 
   canDetachForUpdate(): boolean {
@@ -624,6 +674,63 @@ export class ComputerDaemonModule implements Module {
     reason: string = DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
   ): void {
     this.#send(this.#child, { type: "drain_enter", reason });
+  }
+
+  // Engages the reversible admission drain fence and waits for a synchronous
+  // `drain_ack` containing the Daemon's atomic post-fence active work counts.
+  // Eliminates the 500ms status-polling TOCTOU race before idle upgrades.
+  async enterUpdateDrainConfirmed(
+    reason: string = DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    timeoutMs = 1_500,
+  ): Promise<UpdateDrainAck> {
+    const child = this.#child;
+    if (!child) {
+      return {
+        confirmed: false,
+        draining: false,
+        activeOperations: this.#running,
+        activeModelInvokes: this.#modelInvokes,
+      };
+    }
+    const id = randomBytes(8).toString("hex");
+    return new Promise<UpdateDrainAck>((resolve) => {
+      let settled = false;
+      const finish = (ack: UpdateDrainAck): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#pendingDrainAcks.delete(id);
+        resolve(ack);
+      };
+      const timer = setTimeout(
+        () => {
+          finish({
+            confirmed: false,
+            draining: true,
+            activeOperations: this.#running,
+            activeModelInvokes: this.#modelInvokes,
+          });
+        },
+        Math.max(0, timeoutMs),
+      );
+      timer.unref?.();
+      this.#pendingDrainAcks.set(id, finish);
+      this.#send(child, { type: "drain_enter", reason, id });
+    });
+  }
+
+  #resolvePendingDrainAcksUnconfirmed(): void {
+    if (this.#pendingDrainAcks.size === 0) return;
+    const fallback: UpdateDrainAck = {
+      confirmed: false,
+      draining: false,
+      activeOperations: this.#running,
+      activeModelInvokes: this.#modelInvokes,
+    };
+    for (const finish of [...this.#pendingDrainAcks.values()]) {
+      finish(fallback);
+    }
+    this.#pendingDrainAcks.clear();
   }
 
   // Lifts a reversible admission drain fence on the live Daemon.
@@ -756,6 +863,7 @@ export class ComputerDaemonModule implements Module {
     const envReady = protect
       ? Promise.all([env, protect]).then(([resolved]) => resolved)
       : Promise.resolve(env);
+    this.#envReady = envReady;
 
     // Attempt detached socket attach immediately without waiting for loginShell
     // so BundleStore and LocalServer learn about active surviving tasks within
@@ -763,19 +871,34 @@ export class ComputerDaemonModule implements Module {
     const socketPath = this.desktopSocketPath();
     if (socketPath) {
       const generation = ++this.#launchGeneration;
+      let resolveStatusPhase!: (telemetry: DaemonAttachTelemetry) => void;
+      const statusPhaseDone = new Promise<DaemonAttachTelemetry>((resolve) => {
+        resolveStatusPhase = resolve;
+      });
+      let statusPhaseSettled = false;
+      const finishStatusPhase = (): void => {
+        if (statusPhaseSettled) return;
+        statusPhaseSettled = true;
+        resolveStatusPhase(this.getLastAttachTelemetry());
+      };
+      this.#initialAttachDone = statusPhaseDone;
       const attachAttempt = this.#tryEarlyStartupAttach(
         socketPath,
         generation,
+        finishStatusPhase,
       ).finally(() => {
+        finishStatusPhase();
         this.#initialAttachSettled = true;
       });
-      this.#initialAttachDone = attachAttempt.then(() =>
-        this.getLastAttachTelemetry(),
-      );
       void Promise.all([attachAttempt, envReady]).then(
         ([outcome, resolved]) => {
           this.#env = resolved;
-          if (outcome === "fallback" && !this.#stopping && !this.#child) {
+          if (
+            !this.#stopping &&
+            !this.#child &&
+            !this.#restartPending &&
+            (outcome === "fallback" || outcome === "attached")
+          ) {
             void this.#launch({ allowAttach: false });
             return;
           }
@@ -808,6 +931,7 @@ export class ComputerDaemonModule implements Module {
   async #tryEarlyStartupAttach(
     socketPath: string,
     generation: number,
+    onStatusAttached?: () => void,
   ): Promise<"attached" | "aborted" | "fallback"> {
     const ctx = this.#ctx;
     if (!ctx || this.#stopping || this.#child) return "aborted";
@@ -819,6 +943,7 @@ export class ComputerDaemonModule implements Module {
       socketPath,
       config.computerId,
       generation,
+      onStatusAttached,
     );
     return result.outcome;
   }
@@ -864,6 +989,14 @@ export class ComputerDaemonModule implements Module {
     this.#send(child, { type: "computer_use.stop_all" });
   }
 
+  // Marks the next stop("update") to terminate the live Daemon cleanly rather
+  // than detaching it (used for clean-restart updates and macOS TCC relaunches).
+  prepareHostRestartTermination(
+    reason: string = DAEMON_HOST_RESTART_SHUTDOWN_REASON,
+  ): void {
+    this.#pendingShutdownReason = reason;
+  }
+
   // Detaches from a socket-managed Daemon during an app update restart so
   // active sessions keep running uninterrupted until the new Desktop shell
   // reattaches. Falls back to normal termination in stdio mode (Windows).
@@ -873,6 +1006,7 @@ export class ComputerDaemonModule implements Module {
     this.#pendingBinaryRotation = false;
     this.#pendingShutdownReason = undefined;
     this.#pendingReloadShutdownReason = undefined;
+    this.#resolvePendingDrainAcksUnconfirmed();
     for (const off of this.#unsubscribe.splice(0)) off();
     clearTimeout(this.#retry);
     if (this.#cancelIdleRestart) {
@@ -1009,6 +1143,13 @@ export class ComputerDaemonModule implements Module {
       .then(async () => {
         // An earlier restart can arm a retry while this one is queued.
         clearTimeout(this.#retry);
+        // Wait for loginShell/protect environment resolution BEFORE terminating
+        // an attached Daemon so `#launch()` never silently returns on `!this.#env`.
+        if (!this.#env && this.#envReady) {
+          const resolvedEnv = await this.#envReady;
+          if (!this.#env) this.#env = resolvedEnv;
+          if (this.#stopping) return;
+        }
         const shutdownReason = this.#pendingBinaryRotation
           ? DAEMON_BINARY_ROTATION_SHUTDOWN_REASON
           : this.#pendingReloadShutdownReason;
@@ -1116,6 +1257,7 @@ export class ComputerDaemonModule implements Module {
     socketPath: string,
     computerId: string,
     generation: number,
+    onStatusAttached?: () => void,
   ): Promise<
     | { readonly outcome: "attached"; readonly child: DaemonChild }
     | { readonly outcome: "aborted" }
@@ -1263,6 +1405,26 @@ export class ComputerDaemonModule implements Module {
       bridge_protocol_version: reportedProtocol,
     });
 
+    const keptActiveOperations = Math.max(
+      0,
+      Math.trunc(
+        typeof firstStatus.active_operations === "number" &&
+          Number.isFinite(firstStatus.active_operations)
+          ? firstStatus.active_operations
+          : this.#running,
+      ),
+    );
+    this.#lastAttachTelemetry = {
+      attached: true,
+      detachedDaemonsKept: 1,
+      keptActiveOperations,
+      pendingBinaryRotation: false,
+      recordedAt: new Date().toISOString(),
+    };
+    // Notify startup callers (LocalServer / BundleStore) immediately once
+    // live active work counts are known, before hashing the ~80MB binary.
+    onStatusAttached?.();
+
     const outdated = await this.#isAttachedBinaryOutdated(firstStatus);
     if (
       outdated &&
@@ -1283,15 +1445,6 @@ export class ComputerDaemonModule implements Module {
         this.#requestRestart(true, { waitForModelInvokes: true });
       }
     }
-    const keptActiveOperations = Math.max(
-      0,
-      Math.trunc(
-        typeof firstStatus.active_operations === "number" &&
-          Number.isFinite(firstStatus.active_operations)
-          ? firstStatus.active_operations
-          : this.#running,
-      ),
-    );
     this.#lastAttachTelemetry = {
       attached: true,
       detachedDaemonsKept: 1,
@@ -1404,6 +1557,10 @@ export class ComputerDaemonModule implements Module {
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
+      this.#observedExecutablePath = undefined;
+      this.#observedBridgeProtocolVersion = undefined;
+      this.#observedAppVersion = undefined;
+      this.#resolvePendingDrainAcksUnconfirmed();
       const spawnFn = this.#spawnOverride ?? this.#options.spawn;
       const launchEnv = {
         ...env,
@@ -1446,10 +1603,14 @@ export class ComputerDaemonModule implements Module {
       id?: unknown;
       op?: unknown;
       permission?: unknown;
+      draining?: unknown;
       gateway_state?: unknown;
       active_operations?: unknown;
       active_model_invokes?: unknown;
       computer_use_apps?: unknown;
+      executable_path?: unknown;
+      app_version?: unknown;
+      bridge_protocol_version?: unknown;
       events?: unknown;
     };
     try {
@@ -1458,6 +1619,26 @@ export class ComputerDaemonModule implements Module {
       return;
     }
     if (this.networkActivity.receive(status)) return;
+    if (status.type === "drain_ack" && typeof status.id === "string") {
+      const activeOperations =
+        typeof status.active_operations === "number"
+          ? Math.max(0, Math.trunc(status.active_operations))
+          : this.#running;
+      const activeModelInvokes =
+        typeof status.active_model_invokes === "number"
+          ? Math.max(0, Math.trunc(status.active_model_invokes))
+          : this.#modelInvokes;
+      const pending = this.#pendingDrainAcks.get(status.id);
+      if (pending) {
+        pending({
+          confirmed: true,
+          draining: status.draining === true,
+          activeOperations,
+          activeModelInvokes,
+        });
+      }
+      return;
+    }
     if (status.type === "permission.request") {
       if (typeof status.id === "string")
         void this.#answer(child, {
@@ -1477,6 +1658,24 @@ export class ComputerDaemonModule implements Module {
       this.#setRunning(status.active_operations);
     if (typeof status.active_model_invokes === "number")
       this.#setModelInvokes(status.active_model_invokes);
+    if (
+      typeof status.executable_path === "string" &&
+      isSafeExecutablePath(status.executable_path)
+    ) {
+      this.#observedExecutablePath = status.executable_path;
+    }
+    if (typeof status.app_version === "string" && status.app_version.trim()) {
+      this.#observedAppVersion = status.app_version.trim();
+    }
+    if (
+      typeof status.bridge_protocol_version === "number" &&
+      Number.isInteger(status.bridge_protocol_version) &&
+      status.bridge_protocol_version >= 0
+    ) {
+      this.#observedBridgeProtocolVersion = status.bridge_protocol_version;
+    } else if (this.#observedBridgeProtocolVersion === undefined) {
+      this.#observedBridgeProtocolVersion = 0;
+    }
     this.#setComputerUseApps(parseComputerUseApps(status.computer_use_apps));
   }
 
@@ -1489,6 +1688,10 @@ export class ComputerDaemonModule implements Module {
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
+      this.#observedExecutablePath = undefined;
+      this.#observedBridgeProtocolVersion = undefined;
+      this.#observedAppVersion = undefined;
+      this.#resolvePendingDrainAcksUnconfirmed();
       void this.#closeDriver();
       this.#setRunning(0);
       this.#setModelInvokes(0);
