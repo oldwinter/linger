@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -426,4 +427,153 @@ func TestAntigravityKeyringUnavailableRejectsDirectoryMarker(t *testing.T) {
 	if err := SeedAntigravityAppDataDir(filepath.Join(t.TempDir(), "seed"), env); err == nil {
 		t.Fatal("SeedAntigravityAppDataDir accepted directory as keyring unavailable marker")
 	}
+}
+
+func TestAntigravitySeedFilesRejectCustomAndAPFSCaseParentSymlinkBypasses(t *testing.T) {
+	outsideTarget := t.TempDir()
+	outsideNested := filepath.Join(outsideTarget, "antigravity-cli")
+	if err := os.MkdirAll(outsideNested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideNested, antigravityOAuthTokenFile), []byte("leaked-bypass-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideDeep := filepath.Join(outsideTarget, "nested", "deep")
+	if err := os.MkdirAll(outsideDeep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDeep, antigravityOAuthTokenFile), []byte("leaked-deep-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertRejectedWithoutLeak := func(t *testing.T, env map[string]string, expectError bool) {
+		t.Helper()
+		root := filepath.Join(t.TempDir(), "runtime-homes")
+		identity := antigravityTestIdentity()
+		_, prepErr := PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, nil)
+		if expectError && prepErr == nil {
+			t.Fatalf("PrepareAntigravityRuntimeHome unexpectedly accepted symlink bypass env=%v", env)
+		}
+		homePath, err := RuntimeHomePath(root, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(AntigravityAppDataDir(homePath), antigravityOAuthTokenFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("oauth token leaked into runtimeHome: err=%v", statErr)
+		}
+
+		seedDest := filepath.Join(t.TempDir(), "seed-dest")
+		seedErr := SeedAntigravityAppDataDir(seedDest, env)
+		if expectError && seedErr == nil {
+			t.Fatalf("SeedAntigravityAppDataDir unexpectedly accepted symlink bypass env=%v", env)
+		}
+		if _, statErr := os.Lstat(filepath.Join(seedDest, antigravityOAuthTokenFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("oauth token leaked into seedDest: err=%v", statErr)
+		}
+	}
+
+	// (a) Custom ANTIGRAVITY_APP_DATA_DIR outside HOME with symlinked parent directory (single and multi-level).
+	t.Run("custom_dir_outside_home_parent_symlink", func(t *testing.T) {
+		userHome := t.TempDir()
+		customBase := t.TempDir()
+		symParent := filepath.Join(customBase, "sym-parent")
+		createTestDirSymlinkOrSkip(t, outsideTarget, symParent)
+
+		assertRejectedWithoutLeak(t, map[string]string{
+			"HOME":                     userHome,
+			"ANTIGRAVITY_APP_DATA_DIR": filepath.Join(symParent, "antigravity-cli"),
+		}, true)
+		assertRejectedWithoutLeak(t, map[string]string{
+			"HOME":                     userHome,
+			"ANTIGRAVITY_APP_DATA_DIR": filepath.Join(symParent, "nested", "deep"),
+		}, true)
+	})
+
+	// (b) Case-mismatched HOME vs ANTIGRAVITY_APP_DATA_DIR on macOS APFS / Windows.
+	t.Run("home_case_mismatch_parent_symlink", func(t *testing.T) {
+		userHome := t.TempDir()
+		symParent := filepath.Join(userHome, "profiles")
+		createTestDirSymlinkOrSkip(t, outsideTarget, symParent)
+
+		flippedHome := strings.ToUpper(userHome)
+		if flippedHome == userHome {
+			flippedHome = strings.ToLower(userHome)
+		}
+		env := map[string]string{
+			"HOME":                     flippedHome,
+			"ANTIGRAVITY_APP_DATA_DIR": filepath.Join(symParent, "antigravity-cli"),
+		}
+		assertRejectedWithoutLeak(t, env, true)
+
+		if antigravityPathCaseInsensitive() {
+			_, relDirs := resolveAntigravitySourceAnchor(env, filepath.Join(symParent, "antigravity-cli"))
+			if len(relDirs) < 2 {
+				t.Fatalf("expected case-insensitive HOME anchor to preserve relative dirs, got %v", relDirs)
+			}
+		}
+	})
+
+	// (c) Unset HOME with uppercase .GEMINI/ANTIGRAVITY-CLI pointing through a symlinked .gemini parent.
+	t.Run("uppercase_gemini_without_home_parent_symlink", func(t *testing.T) {
+		baseDir := t.TempDir()
+		geminiLink := filepath.Join(baseDir, ".gemini")
+		createTestDirSymlinkOrSkip(t, outsideTarget, geminiLink)
+
+		upperSource := filepath.Join(baseDir, ".GEMINI", "ANTIGRAVITY-CLI")
+		_, upperStatErr := os.Lstat(filepath.Join(baseDir, ".GEMINI"))
+		caseInsensitiveFS := upperStatErr == nil
+
+		env := map[string]string{
+			"ANTIGRAVITY_APP_DATA_DIR": upperSource,
+		}
+		assertRejectedWithoutLeak(t, env, caseInsensitiveFS)
+
+		if antigravityPathCaseInsensitive() {
+			_, relDirs := resolveAntigravitySourceAnchor(env, upperSource)
+			if len(relDirs) != 2 || relDirs[0] != ".GEMINI" || relDirs[1] != "ANTIGRAVITY-CLI" {
+				t.Fatalf("expected uppercase .GEMINI/ANTIGRAVITY-CLI segments, got %v", relDirs)
+			}
+		}
+	})
+
+	// Legitimate non-symlink directories (including case-mismatched paths on APFS/Windows) continue to seed cleanly.
+	t.Run("legitimate_case_variant_real_dirs_still_seed", func(t *testing.T) {
+		baseDir := t.TempDir()
+		realSource := filepath.Join(baseDir, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(realSource, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realSource, antigravityOAuthTokenFile), []byte("real-valid-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Custom real dir outside HOME works cleanly.
+		seedDestCustom := filepath.Join(t.TempDir(), "seed-custom")
+		if err := SeedAntigravityAppDataDir(seedDestCustom, map[string]string{
+			"HOME":                     t.TempDir(),
+			"ANTIGRAVITY_APP_DATA_DIR": realSource,
+		}); err != nil {
+			t.Fatalf("legitimate custom ANTIGRAVITY_APP_DATA_DIR failed: %v", err)
+		}
+		gotCustom, err := os.ReadFile(filepath.Join(seedDestCustom, antigravityOAuthTokenFile))
+		if err != nil || string(gotCustom) != "real-valid-token" {
+			t.Fatalf("custom real dir seeded token=%q err=%v", gotCustom, err)
+		}
+
+		// Case-variant real dir on case-insensitive FS (APFS/Windows) works cleanly.
+		upperSource := filepath.Join(baseDir, ".GEMINI", "ANTIGRAVITY-CLI")
+		if _, statErr := os.Stat(upperSource); statErr == nil {
+			seedDestCase := filepath.Join(t.TempDir(), "seed-case")
+			if err := SeedAntigravityAppDataDir(seedDestCase, map[string]string{
+				"HOME":                     strings.ToUpper(baseDir),
+				"ANTIGRAVITY_APP_DATA_DIR": upperSource,
+			}); err != nil {
+				t.Fatalf("legitimate case-variant real dir failed: %v", err)
+			}
+			gotCase, err := os.ReadFile(filepath.Join(seedDestCase, antigravityOAuthTokenFile))
+			if err != nil || string(gotCase) != "real-valid-token" {
+				t.Fatalf("case-variant real dir seeded token=%q err=%v", gotCase, err)
+			}
+		}
+	})
 }

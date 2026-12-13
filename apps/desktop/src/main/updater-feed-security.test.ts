@@ -175,6 +175,49 @@ describe("update feed host policy (H05)", () => {
     ).toBe(true);
   });
 
+  it("blocks RFC 8215 NAT64, 6to4, site-local, discard-only, Teredo, RFC 5737, and RFC 2544 ranges while permitting public IPv6/IPv4", () => {
+    for (const [host, url] of [
+      ["64:ff9b:1::7f00:1", "https://[64:ff9b:1::7f00:1]/releases"],
+      ["64:ff9b:1::a9fe:a9fe", "https://[64:ff9b:1::a9fe:a9fe]/releases"],
+      ["64:ff9b:1::10.0.0.1", "https://[64:ff9b:1::10.0.0.1]/releases"],
+      ["2002:7f00:1::1", "https://[2002:7f00:1::1]/releases"],
+      ["2002:a9fe:a9fe::1", "https://[2002:a9fe:a9fe::1]/releases"],
+      ["2002:0a00:0001::1", "https://[2002:0a00:0001::1]/releases"],
+      ["2002:c0a8:0101::1", "https://[2002:c0a8:0101::1]/releases"],
+      ["fec0::1", "https://[fec0::1]/releases"],
+      ["feff::1", "https://[feff::1]/releases"],
+      ["100::1", "https://[100::1]/releases"],
+      ["2001::1", "https://[2001::1]/releases"],
+      ["192.0.0.1", "https://192.0.0.1/releases"],
+      ["192.0.2.1", "https://192.0.2.1/releases"],
+      ["198.18.0.1", "https://198.18.0.1/releases"],
+      ["198.19.255.254", "https://198.19.255.254/releases"],
+      ["198.51.100.1", "https://198.51.100.1/releases"],
+      ["203.0.113.1", "https://203.0.113.1/releases"],
+    ] as const) {
+      expect(isRestrictedNetworkHost(host), host).toBe(true);
+      expect(isAllowedUpdateFeedUrl(new URL(url)), url).toBe(false);
+      expect(
+        isAllowedUpdateFeedUrl(new URL(url), { allowLocal: true }),
+        `${url} (allowLocal)`,
+      ).toBe(false);
+    }
+
+    for (const [host, url] of [
+      ["2606:4700:4700::1111", "https://[2606:4700:4700::1111]/releases"],
+      ["2001:4860:4860::8888", "https://[2001:4860:4860::8888]/releases"],
+      [
+        "2a00:1450:4001:800::200e",
+        "https://[2a00:1450:4001:800::200e]/releases",
+      ],
+      ["1.1.1.1", "https://1.1.1.1/releases"],
+      ["93.184.216.34", "https://93.184.216.34/releases"],
+    ] as const) {
+      expect(isRestrictedNetworkHost(host), host).toBe(false);
+      expect(isAllowedUpdateFeedUrl(new URL(url)), url).toBe(true);
+    }
+  });
+
   it("permits explicit loopback test feeds only when allowLocal is true and still blocks RFC1918/metadata/mapped IPv6", () => {
     for (const loopbackUrl of [
       "http://127.0.0.1:8080/feed",

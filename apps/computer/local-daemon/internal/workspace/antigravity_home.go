@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -542,7 +543,123 @@ func splitLocalRelSegments(rel string) ([]string, bool) {
 	return out, true
 }
 
+func antigravityPathCaseInsensitive() bool {
+	return runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+}
+
+func antigravityPathEqual(a, b string) bool {
+	if antigravityPathCaseInsensitive() {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// canonicalizeAntigravitySourcePath resolves path to a cleaned absolute path
+// and rewrites macOS top-level OS-managed symlinks (/var -> /private/var,
+// /tmp -> /private/tmp, /etc -> /private/etc, /home -> /System/Volumes/Data/home)
+// when they actually point to their standard OS targets. All other symlinks
+// remain unresolved so ancestor validation rejects them fail-closed.
+func canonicalizeAntigravitySourcePath(path string) (string, error) {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		abs, err := filepath.Abs(clean)
+		if err != nil {
+			return "", fmt.Errorf("resolve Antigravity directory %s: %w", filepath.Base(clean), err)
+		}
+		clean = filepath.Clean(abs)
+	}
+	if runtime.GOOS == "darwin" {
+		clean = canonicalizeDarwinRootAlias(clean)
+	}
+	return clean, nil
+}
+
+func canonicalizeDarwinRootAlias(cleanAbs string) string {
+	aliases := []struct {
+		alias  string
+		target string
+		canon  string
+	}{
+		{alias: "/var", target: "private/var", canon: "/private/var"},
+		{alias: "/tmp", target: "private/tmp", canon: "/private/tmp"},
+		{alias: "/etc", target: "private/etc", canon: "/private/etc"},
+		{alias: "/home", target: "/System/Volumes/Data/home", canon: "/System/Volumes/Data/home"},
+	}
+	for _, item := range aliases {
+		if len(cleanAbs) < len(item.alias) {
+			continue
+		}
+		prefix := cleanAbs[:len(item.alias)]
+		rest := cleanAbs[len(item.alias):]
+		if !strings.EqualFold(prefix, item.alias) {
+			continue
+		}
+		if rest != "" && rest[0] != os.PathSeparator {
+			continue
+		}
+		linkTarget, err := os.Readlink(item.alias)
+		if err != nil {
+			continue
+		}
+		if linkTarget == item.target || filepath.Clean(linkTarget) == item.canon {
+			return item.canon + rest
+		}
+	}
+	return cleanAbs
+}
+
+func splitAbsolutePath(absPath string) (string, []string, bool) {
+	clean := filepath.Clean(absPath)
+	if !filepath.IsAbs(clean) {
+		return "", nil, false
+	}
+	vol := filepath.VolumeName(clean)
+	rest := clean[len(vol):]
+	if rest == "" || rest[0] != os.PathSeparator {
+		return "", nil, false
+	}
+	volumeRoot := vol + string(os.PathSeparator)
+	trimmed := strings.TrimLeft(rest, string(os.PathSeparator))
+	if trimmed == "" {
+		return volumeRoot, nil, true
+	}
+	raw := strings.Split(trimmed, string(os.PathSeparator))
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", nil, false
+		}
+		out = append(out, seg)
+	}
+	return volumeRoot, out, true
+}
+
+func relativePathSegments(base, target string) ([]string, bool) {
+	baseVol, baseSegs, okBase := splitAbsolutePath(base)
+	targetVol, targetSegs, okTarget := splitAbsolutePath(target)
+	if !okBase || !okTarget || !antigravityPathEqual(baseVol, targetVol) {
+		return nil, false
+	}
+	if len(targetSegs) < len(baseSegs) {
+		return nil, false
+	}
+	for i := range baseSegs {
+		if !antigravityPathEqual(baseSegs[i], targetSegs[i]) {
+			return nil, false
+		}
+	}
+	if len(targetSegs) == len(baseSegs) {
+		return nil, true
+	}
+	rel := make([]string, len(targetSegs)-len(baseSegs))
+	copy(rel, targetSegs[len(baseSegs):])
+	return rel, true
+}
+
 func resolveAntigravitySourceAnchor(environment map[string]string, cleanSource string) (string, []string) {
+	if normalized, err := canonicalizeAntigravitySourcePath(cleanSource); err == nil {
+		cleanSource = normalized
+	}
 	if environment != nil {
 		for _, candidate := range []string{
 			EnvLookup(environment, "HOME"),
@@ -552,21 +669,74 @@ func resolveAntigravitySourceAnchor(environment map[string]string, cleanSource s
 			if candidate == "" {
 				continue
 			}
-			cleanBase := filepath.Clean(candidate)
-			if rel, err := filepath.Rel(cleanBase, cleanSource); err == nil {
-				if segs, ok := splitLocalRelSegments(rel); ok {
-					return cleanBase, segs
-				}
+			cleanBase, err := canonicalizeAntigravitySourcePath(candidate)
+			if err != nil {
+				continue
+			}
+			if segs, ok := relativePathSegments(cleanBase, cleanSource); ok {
+				return cleanBase, segs
 			}
 		}
 	}
-	if filepath.Base(cleanSource) == "antigravity-cli" && filepath.Base(filepath.Dir(cleanSource)) == ".gemini" {
-		parent := filepath.Dir(filepath.Dir(cleanSource))
-		if parent != "" && parent != cleanSource && parent != filepath.Dir(cleanSource) {
-			return parent, []string{".gemini", "antigravity-cli"}
+	leaf := filepath.Base(cleanSource)
+	parentDir := filepath.Dir(cleanSource)
+	parentBase := filepath.Base(parentDir)
+	if antigravityPathEqual(leaf, "antigravity-cli") && antigravityPathEqual(parentBase, ".gemini") {
+		grandparent := filepath.Dir(parentDir)
+		if grandparent != "" && grandparent != cleanSource && grandparent != parentDir {
+			return grandparent, []string{parentBase, leaf}
 		}
 	}
+	if volRoot, segs, ok := splitAbsolutePath(cleanSource); ok {
+		return volRoot, segs
+	}
 	return cleanSource, nil
+}
+
+func verifyNoAncestorSymlinks(volumeRoot string, segs []string) (bool, error) {
+	cur := volumeRoot
+	for _, seg := range segs {
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("stat Antigravity directory %s: %w", seg, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("Antigravity directory %s must not be a symlink", seg)
+		}
+		if info.Mode().Type() != os.ModeDir {
+			return false, fmt.Errorf("Antigravity directory %s must be a real directory", seg)
+		}
+	}
+	return true, nil
+}
+
+func openPathStepByStep(volumeRoot string, segs []string, fallbackBoundary int) (*os.Root, bool, error) {
+	cur, err := os.OpenRoot(volumeRoot)
+	if err != nil {
+		if fallbackBoundary > 0 && errors.Is(err, os.ErrPermission) {
+			return nil, false, nil
+		}
+		return nil, true, fmt.Errorf("open Antigravity directory %s: %w", volumeRoot, err)
+	}
+	for i, seg := range segs {
+		next, stepErr := openSubdirRootNoSymlink(cur, seg)
+		_ = cur.Close()
+		if stepErr != nil {
+			if i < fallbackBoundary && errors.Is(stepErr, os.ErrPermission) {
+				return nil, false, nil
+			}
+			return nil, true, stepErr
+		}
+		if next == nil {
+			return nil, true, nil
+		}
+		cur = next
+	}
+	return cur, true, nil
 }
 
 func openRealDirRoot(dir string) (*os.Root, error) {
@@ -639,7 +809,23 @@ func openAntigravitySourceRoot(environment map[string]string, sourceDir string) 
 	if sourceDir == "" {
 		return nil, nil
 	}
-	anchor, relDirs := resolveAntigravitySourceAnchor(environment, filepath.Clean(sourceDir))
+	cleanSource, err := canonicalizeAntigravitySourcePath(sourceDir)
+	if err != nil {
+		return nil, err
+	}
+	volumeRoot, allSegs, ok := splitAbsolutePath(cleanSource)
+	if !ok {
+		return nil, fmt.Errorf("Antigravity directory %s has invalid path", filepath.Base(cleanSource))
+	}
+	exists, err := verifyNoAncestorSymlinks(volumeRoot, allSegs)
+	if err != nil || !exists {
+		return nil, err
+	}
+	anchor, relDirs := resolveAntigravitySourceAnchor(environment, cleanSource)
+	fallbackBoundary := max(len(allSegs)-len(relDirs), 0)
+	if root, handled, walkErr := openPathStepByStep(volumeRoot, allSegs, fallbackBoundary); handled {
+		return root, walkErr
+	}
 	cur, err := openRealDirRoot(anchor)
 	if err != nil || cur == nil {
 		return nil, err
@@ -651,6 +837,15 @@ func openAntigravitySourceRoot(environment map[string]string, sourceDir string) 
 			return nil, stepErr
 		}
 		cur = next
+	}
+	exists, err = verifyNoAncestorSymlinks(volumeRoot, allSegs)
+	if err != nil {
+		_ = cur.Close()
+		return nil, err
+	}
+	if !exists {
+		_ = cur.Close()
+		return nil, nil
 	}
 	return cur, nil
 }
