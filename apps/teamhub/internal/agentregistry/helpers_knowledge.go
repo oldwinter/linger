@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -22,6 +23,8 @@ const (
 	maxKnowledgeLabelRunes   = 200
 	maxKnowledgeWikiKeyRunes = 512
 )
+
+var helperLocalVaultIDPattern = regexp.MustCompile(`^lvlt_[A-Za-z0-9_-]{8,64}$`)
 
 // ListHelperKnowledgeSources lists curated notes, linked Documents, and
 // explicitly attached Personal Wiki pages scoped to one Helper.
@@ -114,7 +117,7 @@ func (s *Service) CreateHelperKnowledgeSource(
 
 	switch request.SourceKind {
 	case httpapi.HelperKnowledgeSourceKindNote:
-		if request.DocumentId != nil || request.WikiPageKey != nil {
+		if request.DocumentId != nil || request.WikiPageKey != nil || request.LocalComputerId != nil || request.LocalVaultId != nil || request.LocalVaultMeta != nil {
 			return idempotency.Result{}, ErrHelperInvalidInput
 		}
 		content := strings.TrimSpace(optionalString(request.Content))
@@ -124,7 +127,7 @@ func (s *Service) CreateHelperKnowledgeSource(
 		params.Title = title
 		params.Content = content
 	case httpapi.HelperKnowledgeSourceKindDocument:
-		if request.DocumentId == nil || strings.TrimSpace(*request.DocumentId) == "" || request.WikiPageKey != nil {
+		if request.DocumentId == nil || strings.TrimSpace(*request.DocumentId) == "" || request.WikiPageKey != nil || request.LocalComputerId != nil || request.LocalVaultId != nil || request.LocalVaultMeta != nil {
 			return idempotency.Result{}, ErrHelperInvalidInput
 		}
 		doc, docErr := queries.GetAuthorizedDocumentForHelperKnowledge(ctx, store.GetAuthorizedDocumentForHelperKnowledgeParams{
@@ -144,7 +147,7 @@ func (s *Service) CreateHelperKnowledgeSource(
 		params.Title = title
 		params.DocumentID = textValue(doc.ID)
 	case httpapi.HelperKnowledgeSourceKindWikiPage:
-		if request.WikiPageKey == nil || request.DocumentId != nil {
+		if request.WikiPageKey == nil || request.DocumentId != nil || request.LocalComputerId != nil || request.LocalVaultId != nil || request.LocalVaultMeta != nil {
 			return idempotency.Result{}, ErrHelperInvalidInput
 		}
 		pageKey := strings.ToLower(strings.TrimSpace(*request.WikiPageKey))
@@ -168,6 +171,40 @@ func (s *Service) CreateHelperKnowledgeSource(
 		}
 		params.Title = title
 		params.WikiPageKey = textValue(page.PageKey)
+	case httpapi.HelperKnowledgeSourceKindLocalVault:
+		if request.DocumentId != nil || request.WikiPageKey != nil || request.Content != nil ||
+			request.LocalComputerId == nil || request.LocalVaultId == nil {
+			return idempotency.Result{}, ErrHelperInvalidInput
+		}
+		computerID := strings.TrimSpace(*request.LocalComputerId)
+		vaultID := strings.TrimSpace(*request.LocalVaultId)
+		if computerID == "" || utf8.RuneCountInString(computerID) > 128 || !helperLocalVaultIDPattern.MatchString(vaultID) {
+			return idempotency.Result{}, ErrHelperInvalidInput
+		}
+		if _, compErr := queries.GetSponsorLocalComputerForHelperKnowledge(ctx, store.GetSponsorLocalComputerForHelperKnowledgeParams{
+			ComputerID:   computerID,
+			TenantID:     tenantID,
+			OwnerActorID: caller.ID,
+		}); errors.Is(compErr, pgx.ErrNoRows) {
+			return idempotency.Result{}, ErrHelperNotFound
+		} else if compErr != nil {
+			return idempotency.Result{}, compErr
+		}
+		metaBytes, metaVaultName, metaErr := sanitizeHelperLocalVaultMeta(request.LocalVaultMeta)
+		if metaErr != nil {
+			return idempotency.Result{}, ErrHelperInvalidInput
+		}
+		if title == "" {
+			if metaVaultName != "" {
+				title = truncateKnowledgeExcerpt(metaVaultName, maxKnowledgeTitleRunes)
+			} else {
+				title = vaultID
+			}
+		}
+		params.Title = title
+		params.LocalComputerID = textValue(computerID)
+		params.LocalVaultID = textValue(vaultID)
+		params.LocalVaultMeta = metaBytes
 	default:
 		return idempotency.Result{}, ErrHelperInvalidInput
 	}
@@ -245,6 +282,19 @@ func knowledgeSourceModel(row store.AgentKnowledgeSource) httpapi.HelperKnowledg
 		pageKey := row.WikiPageKey.String
 		item.WikiPageKey = &pageKey
 	}
+	if row.LocalComputerID.Valid && row.LocalComputerID.String != "" {
+		compID := row.LocalComputerID.String
+		item.LocalComputerId = &compID
+	}
+	if row.LocalVaultID.Valid && row.LocalVaultID.String != "" {
+		vaultID := row.LocalVaultID.String
+		item.LocalVaultId = &vaultID
+	}
+	if row.SourceKind == string(httpapi.HelperKnowledgeSourceKindLocalVault) && len(row.LocalVaultMeta) > 0 {
+		if meta := decodeHelperLocalVaultMeta(row.LocalVaultMeta); meta != nil {
+			item.LocalVaultMeta = meta
+		}
+	}
 	if row.ProvenanceLabel != "" {
 		label := row.ProvenanceLabel
 		item.ProvenanceLabel = &label
@@ -262,4 +312,76 @@ func knowledgeSourceModel(row store.AgentKnowledgeSource) httpapi.HelperKnowledg
 		item.SourceWorkItemId = &wid
 	}
 	return item
+}
+
+func sanitizeHelperLocalVaultMeta(meta *httpapi.HelperLocalVaultMeta) ([]byte, string, error) {
+	if meta == nil {
+		return []byte(`{}`), "", nil
+	}
+	clean := httpapi.HelperLocalVaultMeta{
+		IsObsidianVault: meta.IsObsidianVault,
+	}
+	var vaultName string
+	if meta.VaultName != nil {
+		trimmed := strings.TrimSpace(*meta.VaultName)
+		if !utf8.ValidString(trimmed) || utf8.RuneCountInString(trimmed) > maxKnowledgeTitleRunes {
+			return nil, "", ErrHelperInvalidInput
+		}
+		if trimmed != "" {
+			clean.VaultName = &trimmed
+			vaultName = trimmed
+		}
+	}
+	if meta.AccessMode != nil {
+		switch *meta.AccessMode {
+		case httpapi.HelperLocalVaultAccessModeReadOnly, httpapi.HelperLocalVaultAccessModeAppendInbox:
+			mode := *meta.AccessMode
+			clean.AccessMode = &mode
+		default:
+			return nil, "", ErrHelperInvalidInput
+		}
+	}
+	if meta.WritableSubpath != nil {
+		sub := strings.TrimSpace(*meta.WritableSubpath)
+		if !utf8.ValidString(sub) || utf8.RuneCountInString(sub) > 240 ||
+			strings.Contains(sub, "..") || strings.ContainsAny(sub, "\x00\\") || strings.HasPrefix(sub, "/") {
+			return nil, "", ErrHelperInvalidInput
+		}
+		if sub != "" {
+			clean.WritableSubpath = &sub
+		}
+	}
+	if meta.NoteCount != nil {
+		if *meta.NoteCount < 0 {
+			return nil, "", ErrHelperInvalidInput
+		}
+		count := *meta.NoteCount
+		clean.NoteCount = &count
+	}
+	if meta.IndexedAt != nil {
+		ts := strings.TrimSpace(*meta.IndexedAt)
+		if !utf8.ValidString(ts) || utf8.RuneCountInString(ts) > 64 {
+			return nil, "", ErrHelperInvalidInput
+		}
+		if ts != "" {
+			clean.IndexedAt = &ts
+		}
+	}
+	encoded, err := json.Marshal(clean)
+	if err != nil {
+		return nil, "", err
+	}
+	return encoded, vaultName, nil
+}
+
+func decodeHelperLocalVaultMeta(raw []byte) *httpapi.HelperLocalVaultMeta {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil
+	}
+	var meta httpapi.HelperLocalVaultMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil
+	}
+	return &meta
 }

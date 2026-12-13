@@ -404,6 +404,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		BaseInstructions:      request.SessionOptions.BaseInstructions,
 		DeveloperInstructions: request.SessionOptions.DeveloperInstructions,
 		MCPRelays:             append(json.RawMessage(nil), request.RunResources.MCPServers...),
+		LocalVaultIDs:         slices.Clone(request.RunResources.LocalVaultIDs),
 		CodexVersion:          installation.Version,
 		WithoutNativeWebTools: installation.ModelGateway,
 		TenantID:              command.TenantID, OwnerActorID: binding.OwnerActorID, AgentID: command.AgentID,
@@ -666,7 +667,8 @@ type semanticRequest struct {
 		Text string `json:"text,omitempty"`
 	} `json:"input,omitempty"`
 	RunResources struct {
-		MCPServers json.RawMessage `json:"mcp_servers"`
+		MCPServers    json.RawMessage `json:"mcp_servers"`
+		LocalVaultIDs []string        `json:"local_vault_ids,omitempty"`
 	} `json:"run_resources,omitempty"`
 	RunContext struct {
 		ExecutionRunRef   string `json:"execution_run_ref,omitempty"`

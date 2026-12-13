@@ -1984,6 +1984,144 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: listLocalComputerLocalVaults
+      summary: List mounted Obsidian Vaults and local Markdown folders on an owned Local Computer.
+      responses:
+        '200':
+          description: Current local vault list view (with online/supported status).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultListView'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/search:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: searchLocalComputerLocalVaults
+      summary: Execute a live FTS5 test search across locally mounted Obsidian Vaults on an owned Local Computer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultSearchRequest'
+      responses:
+        '200':
+          description: Ranked bounded note excerpts with line numbers and tags.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultSearchResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/reindex:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: reindexLocalComputerLocalVaults
+      summary: Trigger an incremental or full FTS5 reindex for one or all mounted vaults on an owned Local Computer.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultReindexRequest'
+      responses:
+        '200':
+          description: Per-vault reindex summary statistics.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultReindexResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+      - name: vaultId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: '^lvlt_[A-Za-z0-9_-]{8,64}$'
+    patch:
+      tags: [Local Computers]
+      operationId: updateLocalComputerLocalVaultAccess
+      summary: Update the access mode (read_only or controlled append_inbox subpath) for one mounted local vault.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultAccessUpdateRequest'
+      responses:
+        '200':
+          description: Updated local vault status.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultStatusItem'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry:
     parameters:
       - $ref: '#/components/parameters/TenantId'

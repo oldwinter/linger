@@ -50,6 +50,7 @@ import (
 )
 
 func main() {
+	maybeDispatchLocalCLI()
 	closeInheritedFDs()
 	// On Windows, OAuth login sets BROWSER to this executable with
 	// LINGER_OAUTH_CAPTURE_FILE so CLIs invoke a native .exe without cmd.exe
@@ -491,6 +492,11 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	localVaults, err := openLocalVaults(computer.StateDirectory)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, localVaults.Close()) }()
 	managedServices, err := localprocess.NewManagedServiceRegistry(computer.StateDirectory, providerEnvironment)
 	if err != nil {
 		return err
@@ -914,7 +920,7 @@ func run(args []string) (resultErr error) {
 			DisableMicroPrefix:    !computer.UIFeatures.MicroPrefix,
 		}, OperationResolver: resolver,
 		Ledger: daemon.NewMemoryLedger(), Registrations: registrationStore, Assignments: assignmentStore, ContextViews: views,
-		LocalSkills: localSkills, LocalTools: toolBinder,
+		LocalSkills: localSkills, LocalTools: toolBinder, LocalVaults: localVaults,
 		BrowserConnections: browserConnections, Owners: owners,
 		ComputerPermissions: localtools.NewComputerPermissions(permissionOptions),
 		CLICredentials:      cliCredentials,
@@ -1080,21 +1086,11 @@ func run(args []string) (resultErr error) {
 		localModelsStateDir: localModelsStateDir,
 		kitUpdater:          kitUpdater,
 	}
-	controlServer, err := lingercontrol.New(computer.StateDirectory, controller)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults)
 	if err != nil {
 		return err
 	}
-	if toolManager != nil {
-		controlServer.SetBrowserBridge(toolManager.BrowserBridgeHandler())
-	}
-	if err := controlServer.Start(); err != nil {
-		return err
-	}
-	defer func() {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer closeCancel()
-		_ = controlServer.Close(closeCtx)
-	}()
+	defer closeControlServer()
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {

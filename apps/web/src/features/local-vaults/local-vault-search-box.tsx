@@ -1,0 +1,277 @@
+import {
+  ArrowUpRight01Icon,
+  Copy01Icon,
+  File01Icon,
+  Folder01Icon,
+  HashtagIcon,
+  Search01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useState, type FormEvent } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
+
+import { searchMountedLocalVaults } from "./api";
+import { desktopLocalVaults, isMacPlatform } from "./desktop-bridge";
+import { localVaultsMessages as m } from "./local-vaults.messages";
+import {
+  VAULT_LINE_CHIP_CLASS,
+  type LocalVaultSearchResult,
+  type LocalVaultStatus,
+} from "./types";
+
+export interface LocalVaultSearchBoxProps {
+  readonly tenantId: string;
+  readonly computerId?: string;
+  readonly vaults: readonly LocalVaultStatus[];
+  readonly defaultVaultId?: string;
+  readonly compact?: boolean;
+}
+
+export function LocalVaultSearchBox({
+  tenantId,
+  computerId,
+  vaults,
+  defaultVaultId,
+  compact = false,
+}: LocalVaultSearchBoxProps) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const [query, setQuery] = useState("");
+  const [selectedVaultId, setSelectedVaultId] = useState(defaultVaultId ?? "");
+  const [searching, setSearching] = useState(false);
+  const [result, setResult] = useState<LocalVaultSearchResult | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const desktop = desktopLocalVaults();
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    setSearching(true);
+    setErrorText(null);
+    try {
+      const res = await searchMountedLocalVaults({
+        client: client.api,
+        tenantId,
+        computerId,
+        query: trimmed,
+        ...(selectedVaultId ? { vaultId: selectedVaultId } : {}),
+        limit: compact ? 5 : 10,
+      });
+      setResult(res);
+    } catch (error) {
+      setErrorText(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  return (
+    <section
+      className="min-w-0 rounded-xl border border-border bg-card p-3.5"
+      data-local-vault-search-box="true"
+    >
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+          <Icon icon={Search01Icon} size={15} />
+          <span>{t(m.searchSectionTitle)}</span>
+        </div>
+        {result ? (
+          <span
+            className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+            data-local-vault-search-latency="true"
+          >
+            {t(m.searchLatency, {
+              count: result.hits.length,
+              ms: result.duration_ms,
+            })}
+          </span>
+        ) : null}
+      </div>
+
+      <form
+        className="flex flex-col gap-2 sm:flex-row sm:items-center"
+        onSubmit={(event) => void handleSubmit(event)}
+      >
+        <input
+          aria-label={t(m.searchSectionTitle)}
+          className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
+          data-local-vault-search-input="true"
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder={t(m.searchPlaceholder)}
+          type="search"
+          value={query}
+        />
+        {vaults.length > 1 && !defaultVaultId ? (
+          <Select
+            aria-label={t(m.allVaultsFilter)}
+            className="h-9 max-w-full text-xs sm:w-48"
+            onValueChange={(next) =>
+              setSelectedVaultId(next === "__all__" ? "" : next)
+            }
+            value={selectedVaultId || "__all__"}
+            variant="field"
+          >
+            <SelectItem value="__all__">{t(m.allVaultsFilter)}</SelectItem>
+            {vaults.map((v) => (
+              <SelectItem key={v.vault_id} value={v.vault_id}>
+                {v.label || v.vault_name}
+              </SelectItem>
+            ))}
+          </Select>
+        ) : null}
+        <Button
+          className="h-9 shrink-0"
+          data-local-vault-search-submit="true"
+          disabled={searching || query.trim().length === 0}
+          size="compact"
+          tone="primary"
+          type="submit"
+        >
+          {searching ? t(m.searchingButton) : t(m.searchButton)}
+        </Button>
+      </form>
+
+      {errorText ? (
+        <p className="mt-2 text-xs text-destructive" role="alert">
+          {errorText}
+        </p>
+      ) : null}
+
+      {result ? (
+        <div className="mt-3 space-y-2" data-local-vault-search-results="true">
+          {result.hits.length === 0 ? (
+            <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
+              {t(m.searchEmpty)}
+            </p>
+          ) : (
+            result.hits.map((hit, idx) => {
+              const key = `${hit.vault_id}:${hit.rel_path}:${String(hit.start_line)}:${String(idx)}`;
+              return (
+                <article
+                  className="min-w-0 rounded-lg border border-border bg-background p-2.5"
+                  data-local-vault-search-hit="true"
+                  key={key}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
+                        <Icon icon={File01Icon} size={13} />
+                        <span className="truncate">{hit.title}</span>
+                        <span className={VAULT_LINE_CHIP_CLASS}>
+                          L{hit.start_line}–L{hit.end_line}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                        {hit.vault_name} / {hit.rel_path}
+                        {hit.heading_path ? ` › ${hit.heading_path}` : ""}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1">
+                      {desktop && hit.is_obsidian_vault ? (
+                        <Button
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => {
+                            void desktop.openInObsidian({
+                              vaultId: hit.vault_id,
+                              relativePath: hit.rel_path,
+                              ...(hit.heading_path
+                                ? {
+                                    heading: hit.heading_path
+                                      .split(" > ")
+                                      .at(-1),
+                                  }
+                                : {}),
+                            });
+                          }}
+                          size="compact"
+                          tone="secondary"
+                          type="button"
+                        >
+                          <Icon icon={ArrowUpRight01Icon} size={12} />
+                          <span>{t(m.openInObsidian)}</span>
+                        </Button>
+                      ) : null}
+                      {desktop ? (
+                        <Button
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => {
+                            void desktop.revealFile({
+                              vaultId: hit.vault_id,
+                              relativePath: hit.rel_path,
+                            });
+                          }}
+                          size="compact"
+                          tone="ghost"
+                          type="button"
+                        >
+                          <Icon icon={Folder01Icon} size={12} />
+                          <span>
+                            {isMacPlatform()
+                              ? t(m.revealInFinder)
+                              : t(m.revealInFolder)}
+                          </span>
+                        </Button>
+                      ) : (
+                        <Button
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => {
+                            void writeClipboardText(
+                              `${hit.vault_name}/${hit.rel_path}:L${String(hit.start_line)}`,
+                            ).then(() => {
+                              setCopiedKey(key);
+                              setTimeout(() => setCopiedKey(null), 1500);
+                            });
+                          }}
+                          size="compact"
+                          tone="ghost"
+                          type="button"
+                        >
+                          <Icon
+                            icon={copiedKey === key ? Tick02Icon : Copy01Icon}
+                            size={12}
+                          />
+                          <span>
+                            {copiedKey === key
+                              ? t(m.copiedLinkButton)
+                              : t(m.copyCitationPath)}
+                          </span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {hit.snippet ? (
+                    <p className="mt-1.5 break-words text-xs leading-relaxed text-muted-foreground">
+                      {hit.snippet}
+                    </p>
+                  ) : null}
+                  {hit.tags && hit.tags.length > 0 ? (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {hit.tags.slice(0, 5).map((tag) => (
+                        <span
+                          className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                          key={tag}
+                        >
+                          <Icon icon={HashtagIcon} size={10} />
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                </article>
+              );
+            })
+          )}
+        </div>
+      ) : null}
+    </section>
+  );
+}

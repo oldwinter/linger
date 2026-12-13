@@ -391,6 +391,23 @@ Section "LingerX"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall LingerX.exe"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  ; Register dual lingerx:// (primary) and linger:// (alias) URI handlers.
+  WriteRegStr HKCU "Software\Classes\lingerx" "" "URL:LingerX Protocol"
+  WriteRegStr HKCU "Software\Classes\lingerx" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\lingerx\DefaultIcon" "" "$INSTDIR\LingerX.exe,0"
+  WriteRegStr HKCU "Software\Classes\lingerx\shell\open\command" "" '"$INSTDIR\LingerX.exe" -- "%1"'
+  WriteRegStr HKCU "Software\Classes\linger" "" "URL:Linger Protocol"
+  WriteRegStr HKCU "Software\Classes\linger" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\linger\DefaultIcon" "" "$INSTDIR\LingerX.exe,0"
+  WriteRegStr HKCU "Software\Classes\linger\shell\open\command" "" '"$INSTDIR\LingerX.exe" -- "%1"'
+  ; Install lightweight CLI wrappers forwarding to linger-computer-daemon.exe multi-call CLI.
+  CreateDirectory "$INSTDIR\bin"
+  FileOpen $0 "$INSTDIR\bin\linger.cmd" w
+  FileWrite $0 '@echo off$\r$\n"$INSTDIR\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  FileClose $0
+  FileOpen $0 "$INSTDIR\bin\lingerx.cmd" w
+  FileWrite $0 '@echo off$\r$\n"$INSTDIR\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  FileClose $0
 SectionEnd
 
 ; Neither a silent install nor an update shows the finish page to start
@@ -427,6 +444,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\LingerX.lnk"
   RMDir /r "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  DeleteRegKey HKCU "Software\Classes\lingerx"
+  DeleteRegKey HKCU "Software\Classes\linger"
   ; "Open at login", named after the app id (index.ts).
   DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"
 SectionEnd

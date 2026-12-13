@@ -13,10 +13,15 @@ import type {
   DesktopDriverInstallState,
 } from "@linger/service-kit/nvidia-driver";
 import type {
+  DesktopDeepLinkApi,
+  DesktopLocalVaultsApi,
+} from "./local-vaults-api.js";
+import type {
   MobileCompanionCommand,
   MobileCompanionState,
 } from "./mobile-companion.js";
 import type { DesktopOptionalPacksApi } from "./optional-packs-api.js";
+export type * from "./local-vaults-api.js";
 export type {
   DesktopOptionalPacksApi,
   InstallAuditComponent,
@@ -1042,6 +1047,12 @@ export interface LingerDesktopApi {
   // LingerX Companion vault keystore (Electron safeStorage), 24-word Recovery
   // Kit export, and local sync preferences. Older desktop builds lack it.
   readonly companion?: DesktopCompanionApi;
+  // Native Obsidian Vault & Markdown folder mounting, instant local search,
+  // verified Obsidian/Finder open, and local `linger` CLI PATH integration.
+  readonly localVaults?: DesktopLocalVaultsApi;
+  // Dual-scheme (`linger://` + `lingerx://`) deep-link intake with cold/warm
+  // buffering and strict anti-injection sanitization.
+  readonly deepLink?: DesktopDeepLinkApi;
   // macOS only.
   readonly imessage?: {
     // Checks again before answering.
@@ -1460,4 +1471,16 @@ export const IPC = {
   coreModulesSet: "desktop.core-modules.set",
   coreModulesReset: "desktop.core-modules.reset",
   coreModulesStateEvent: "desktop.core-modules.state.event",
+  localVaultsList: "local-vaults.list",
+  localVaultsPickAndMount: "local-vaults.pick-and-mount",
+  localVaultsUnmount: "local-vaults.unmount",
+  localVaultsUpdateAccess: "local-vaults.update-access",
+  localVaultsReindex: "local-vaults.reindex",
+  localVaultsSearch: "local-vaults.search",
+  localVaultsOpenInObsidian: "local-vaults.open-in-obsidian",
+  localVaultsRevealFile: "local-vaults.reveal-file",
+  localVaultsCliStatus: "local-vaults.cli-status",
+  localVaultsCliInstall: "local-vaults.cli-install",
+  deepLinkConsumePending: "deep-link.consume-pending",
+  deepLinkEvent: "deep-link.event",
 } as const;

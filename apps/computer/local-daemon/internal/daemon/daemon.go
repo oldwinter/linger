@@ -148,6 +148,8 @@ type Options struct {
 	// RuntimeSetup installs or updates managed local runtimes and drives their
 	// browser OAuth and API key flows.
 	RuntimeSetup RuntimeSetupManager
+	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
+	LocalVaults *localVaultService
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -209,6 +211,7 @@ type Daemon struct {
 	contextViews          *lingercontext.ViewStore
 	localSkills           LocalSkillCatalog
 	localTools            LocalToolBinder
+	localVaults           *localVaultService
 	herdrPanes            HerdrPanes
 	herdrCore             HerdrCoreClient
 	herdrCoreStreamTarget HerdrCoreStreamTarget
@@ -621,6 +624,7 @@ func New(options Options) (*Daemon, error) {
 		contextViews:             options.ContextViews,
 		localSkills:              options.LocalSkills,
 		localTools:               options.LocalTools,
+		localVaults:              options.LocalVaults,
 		feishuMail:               localtools.NewFeishuMail(),
 		browserConnections:       options.BrowserConnections,
 		computerPermissions:      options.ComputerPermissions,
@@ -645,6 +649,9 @@ func New(options Options) (*Daemon, error) {
 	}
 	if d.localAiControl != nil {
 		d.localAiControl.SetDisplayName(d.displayName)
+		if d.localVaults != nil {
+			d.localAiControl.SetLocalVaults(d.localVaults)
+		}
 		if d.systemTelemetry != nil {
 			d.localAiControl.SetSystemTelemetry(d.systemTelemetry)
 			if rollup, ok := d.systemTelemetry.(PerfRollupProvider); ok {

@@ -1,0 +1,190 @@
+import { z } from "zod";
+
+import { IPC } from "../shared/api.js";
+import type { AgentPackagesHost } from "./agent-packages.js";
+import type { DeepLinkRouter } from "./deep-link.js";
+import type { LocalVaultsBridge } from "./local-vaults.js";
+
+export interface DesktopLocalVaultsIpcHost {
+  readonly localVaults: LocalVaultsBridge;
+  readonly deepLinkRouter: DeepLinkRouter;
+  readonly setDeepLinkDeliverer: (deliver: (event: unknown) => boolean) => void;
+  readonly markDaemonReady?: () => void;
+}
+
+const vaultIdSchema = z
+  .string()
+  .regex(/^lvlt_[A-Za-z0-9_-]{8,64}$/, "Invalid vault ID");
+const accessModeSchema = z.enum(["read_only", "append_inbox"]);
+const pickMountSchema = z
+  .object({
+    label: z.string().max(200).optional(),
+    accessMode: accessModeSchema.optional(),
+    writableSubpath: z.string().max(240).optional(),
+  })
+  .strict()
+  .optional();
+const updateAccessSchema = z
+  .object({
+    vaultId: vaultIdSchema,
+    accessMode: accessModeSchema,
+    writableSubpath: z.string().max(240).optional(),
+    label: z.string().max(200).optional(),
+  })
+  .strict();
+const reindexSchema = z
+  .object({
+    vaultId: z.string().max(200).optional(),
+    full: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
+const searchSchema = z
+  .object({
+    query: z.string().max(500),
+    vaultId: z.string().max(200).optional(),
+    tags: z.array(z.string().min(1).max(100)).max(20).optional(),
+    pathPrefix: z.string().max(400).optional(),
+    limit: z.number().int().min(1).max(20).optional(),
+  })
+  .strict();
+const openObsidianSchema = z
+  .object({
+    vaultId: vaultIdSchema,
+    relativePath: z.string().min(1).max(1024),
+    heading: z.string().max(400).optional(),
+  })
+  .strict();
+const revealFileSchema = z
+  .object({
+    vaultId: vaultIdSchema,
+    relativePath: z.string().min(1).max(1024),
+  })
+  .strict();
+
+export function registerLocalVaultsIpcHandlers(
+  handleMainFrame: (
+    channel: string,
+    handler: (...args: unknown[]) => unknown,
+  ) => void,
+  sendToWindow: (channel: string, payload: unknown) => boolean,
+  rejectForbiddenKeys: (value: unknown) => unknown,
+  host: DesktopLocalVaultsIpcHost | undefined,
+  getWebContents?: () => unknown,
+): void {
+  if (!host) return;
+  const { localVaults, deepLinkRouter, setDeepLinkDeliverer } = host;
+
+  handleMainFrame(IPC.localVaultsList, () => localVaults.list());
+  handleMainFrame(IPC.localVaultsPickAndMount, (opts) =>
+    localVaults.pickAndMount(
+      opts === undefined
+        ? undefined
+        : pickMountSchema.parse(rejectForbiddenKeys(opts)),
+    ),
+  );
+  handleMainFrame(IPC.localVaultsUnmount, (vaultId) =>
+    localVaults.unmount(vaultIdSchema.parse(vaultId)),
+  );
+  handleMainFrame(IPC.localVaultsUpdateAccess, (request) =>
+    localVaults.updateAccess(
+      updateAccessSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.localVaultsReindex, (request) =>
+    localVaults.reindex(
+      request === undefined
+        ? undefined
+        : reindexSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.localVaultsSearch, (request) =>
+    localVaults.search(searchSchema.parse(rejectForbiddenKeys(request))),
+  );
+  handleMainFrame(IPC.localVaultsOpenInObsidian, (request) =>
+    localVaults.openInObsidian(
+      openObsidianSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.localVaultsRevealFile, (request) =>
+    localVaults.revealFile(
+      revealFileSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.localVaultsCliStatus, () => localVaults.getCliStatus());
+  handleMainFrame(IPC.localVaultsCliInstall, () => localVaults.installCli());
+
+  // Gate push delivery on an explicit renderer handshake (`consumePending`) so
+  // deep links arriving while the SPA is still booting stay buffered instead of
+  // being pushed before `DeepLinkShellBridge` attaches its listener.
+  let rendererReady = false;
+  const observedContents = new WeakSet<object>();
+  const observeReset = () => {
+    const contents = getWebContents?.() as
+      | { on?: (event: string, listener: (...args: unknown[]) => void) => void }
+      | undefined;
+    if (
+      !contents ||
+      typeof contents.on !== "function" ||
+      observedContents.has(contents)
+    ) {
+      return;
+    }
+    observedContents.add(contents);
+    contents.on(
+      "did-start-navigation",
+      (
+        _event: unknown,
+        _url: unknown,
+        isInPlace: unknown,
+        isMainFrame: unknown,
+      ) => {
+        if (isMainFrame !== false && isInPlace !== true) {
+          rendererReady = false;
+        }
+      },
+    );
+    contents.on("destroyed", () => {
+      rendererReady = false;
+    });
+  };
+  handleMainFrame(IPC.deepLinkConsumePending, async () => {
+    rendererReady = true;
+    observeReset();
+    return deepLinkRouter.consumePending();
+  });
+  setDeepLinkDeliverer(
+    (event) => rendererReady && sendToWindow(IPC.deepLinkEvent, event),
+  );
+}
+
+export function registerAgentPackagesIpcHandlers(
+  handleMainFrame: (
+    channel: string,
+    handler: (...args: unknown[]) => unknown,
+  ) => void,
+  agentPackages: AgentPackagesHost | undefined,
+): void {
+  if (!agentPackages) return;
+  handleMainFrame(IPC.agentPackageSave, (request) => {
+    if (
+      !request ||
+      typeof request !== "object" ||
+      typeof (request as { filename?: unknown }).filename !== "string" ||
+      !((request as { bytes?: unknown }).bytes instanceof Uint8Array)
+    ) {
+      return { ok: false, code: "INVALID_REQUEST" } as const;
+    }
+    const { bytes, filename } = request as {
+      filename: string;
+      bytes: Uint8Array;
+    };
+    return agentPackages.savePackage({ filename, bytes });
+  });
+  handleMainFrame(IPC.agentPackageReveal, (savedPath) => {
+    if (typeof savedPath !== "string" || !savedPath.trim()) {
+      return { ok: false, code: "NOT_ALLOWED" } as const;
+    }
+    return agentPackages.revealSavedPackage(savedPath);
+  });
+}
