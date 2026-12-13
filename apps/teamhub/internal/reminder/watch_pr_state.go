@@ -152,28 +152,73 @@ func DefaultWatchPREventKinds() []string {
 	}
 }
 
-func hasHTTPPrefix(lower string) bool {
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasASCIIPrefixFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if asciiLowerByte(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalASCIIFold(s, lowerTarget string) bool {
+	return len(s) == len(lowerTarget) && hasASCIIPrefixFold(s, lowerTarget)
+}
+
+func lastIndexASCIIFold(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return len(s)
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := len(s) - n; i >= 0; i-- {
+		matched := true
+		for j := 0; j < n; j++ {
+			if asciiLowerByte(s[i+j]) != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasHTTPPrefix(raw string) bool {
+	return hasASCIIPrefixFold(raw, "http://") || hasASCIIPrefixFold(raw, "https://")
 }
 
 // ParseGitHubURLPath extracts the repository path from a full github.com URL
 // or host-prefixed reference. When raw looks like an HTTP(S) or github.com
 // URL, isURL is true and ok reports whether the host is github.com.
 func ParseGitHubURLPath(raw string) (path string, isURL, ok bool) {
-	lower := strings.ToLower(raw)
-	if hasHTTPPrefix(lower) {
+	if hasHTTPPrefix(raw) {
 		parsed, err := url.Parse(raw)
 		if err != nil {
 			return "", true, false
 		}
-		host := strings.ToLower(parsed.Hostname())
-		if host != "github.com" && host != "www.github.com" {
+		host := parsed.Hostname()
+		if !equalASCIIFold(host, "github.com") && !equalASCIIFold(host, "www.github.com") {
 			return "", true, false
 		}
 		return strings.TrimPrefix(parsed.Path, "/"), true, true
 	}
 	for _, prefix := range []string{"github.com/", "www.github.com/"} {
-		if strings.HasPrefix(lower, prefix) {
+		if hasASCIIPrefixFold(raw, prefix) {
 			pathPart := raw[len(prefix):]
 			if idx := strings.IndexAny(pathPart, "?#"); idx >= 0 {
 				pathPart = pathPart[:idx]
@@ -363,19 +408,17 @@ func NormalizeWatchPRMaxAttempts(value *int) (int, error) {
 
 // StripWatchPRState removes all embedded watch-pr JSON state envelopes from an
 // instruction string, looping until no state marker blocks remain so injected
-// or nested markers in custom content cannot survive.
+// or nested markers in custom content cannot survive. Matching is performed
+// directly on the original UTF-8 bytes with ASCII case folding so Unicode
+// case-folding byte-length changes (e.g. U+023A, U+023E, U+0130) never shift
+// slice offsets or panic.
 func StripWatchPRState(instruction string) string {
-	lower := strings.ToLower(instruction)
-	if !strings.Contains(lower, watchPRStateMarkerPrefix) {
+	idx := lastIndexASCIIFold(instruction, watchPRStateMarkerPrefix)
+	if idx < 0 {
 		return instruction
 	}
 	current := instruction
 	for {
-		lower = strings.ToLower(current)
-		idx := strings.LastIndex(lower, watchPRStateMarkerPrefix)
-		if idx < 0 {
-			return current
-		}
 		start := idx
 		if start >= 2 && current[start-2] == '\r' && current[start-1] == '\n' {
 			start -= 2
@@ -400,6 +443,10 @@ func StripWatchPRState(instruction string) string {
 			}
 		} else {
 			current = cleaned
+		}
+		idx = lastIndexASCIIFold(current, watchPRStateMarkerPrefix)
+		if idx < 0 {
+			return current
 		}
 	}
 }
