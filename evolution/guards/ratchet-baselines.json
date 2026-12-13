@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "description": "Monotonic anti-regression ratchet baselines for LingerX v0.5.0+. Counts may ratchet downward freely as legacy debt is retired; any increase or new unlisted violation fails Evolution Ratchet CI.",
+  "daemon_polling_directories": [
+    "apps/computer/local-daemon/internal/telemetry",
+    "apps/computer/local-daemon/internal/computemesh",
+    "apps/computer/local-daemon/internal/daemon",
+    "apps/computer/local-daemon/internal/lookaroundprobe"
+  ],
+  "daemon_polling_spawns": {
+    "apps/computer/local-daemon/internal/computemesh/foreground_darwin.go": {
+      "execCommand": 1,
+      "runCommandBounded": 0
+    },
+    "apps/computer/local-daemon/internal/daemon/playground_tools.go": {
+      "execCommand": 1,
+      "runCommandBounded": 0
+    },
+    "apps/computer/local-daemon/internal/lookaroundprobe/power_darwin.go": {
+      "execCommand": 1,
+      "runCommandBounded": 0
+    },
+    "apps/computer/local-daemon/internal/lookaroundprobe/probe.go": {
+      "execCommand": 1,
+      "runCommandBounded": 0
+    },
+    "apps/computer/local-daemon/internal/telemetry/host_common.go": {
+      "execCommand": 1,
+      "runCommandBounded": 0
+    },
+    "apps/computer/local-daemon/internal/telemetry/host_darwin.go": {
+      "execCommand": 0,
+      "runCommandBounded": 16
+    },
+    "apps/computer/local-daemon/internal/telemetry/host_nvidia.go": {
+      "execCommand": 0,
+      "runCommandBounded": 1
+    }
+  },
+  "daemon_bin_ps_sites": {
+    "apps/computer/local-daemon/internal/linger/control/process_table_unix.go": 1,
+    "apps/computer/local-daemon/internal/linger/localtools/agent_browser.go": 2,
+    "apps/computer/local-daemon/internal/linger/localtools/agent_chrome.go": 1,
+    "apps/computer/local-daemon/internal/linger/localtools/cua_app_target.go": 2,
+    "apps/computer/local-daemon/internal/linger/localtools/focus.go": 1,
+    "apps/computer/local-daemon/internal/process/managed_service_unix.go": 1,
+    "apps/computer/local-daemon/internal/telemetry/host_darwin.go": 1
+  },
+  "daemon_spawn_allowlist_max_entries": 62
+}
