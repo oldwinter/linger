@@ -174,14 +174,18 @@ export function BackendAirlockEventsList({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
 
-  if (events.length === 0) return null;
+  const safeEvents: readonly AirlockAuditEvent[] = Array.isArray(events)
+    ? events
+    : [];
+
+  if (safeEvents.length === 0) return null;
 
   return (
     <div className="flex flex-col gap-1.5" data-privacy-backend-events="true">
       <span className="text-[11px] text-app-muted">
         {t(m.shieldBackendEventsTitle)}
       </span>
-      {events.slice(0, 4).map((event) => {
+      {safeEvents.slice(0, 4).map((event) => {
         const categories = ENTITY_CATEGORIES.filter(
           (cat) => (event.entity_counts?.[cat] ?? 0) > 0,
         );
@@ -403,7 +407,13 @@ export function RoomAirlockDecisionBanner({
     computerId,
   );
 
-  if (decisions.length === 0) return null;
+  const safeDecisions: readonly PendingAirlockDecision[] = Array.isArray(
+    decisions,
+  )
+    ? decisions
+    : [];
+
+  if (safeDecisions.length === 0) return null;
 
   async function handleChoice(
     decision: PendingAirlockDecision,
@@ -449,16 +459,20 @@ export function RoomAirlockDecisionBanner({
       className="mb-2 flex flex-col gap-2"
       data-room-airlock-decision-banner="true"
     >
-      {decisions.map((decision) => {
+      {safeDecisions.map((decision) => {
         const isInFlight = Boolean(decision.in_flight);
         const busy =
           submitDecision.isPending && submittingId === decision.decision_id;
         const categories = ENTITY_CATEGORIES.filter(
           (cat) => (decision.entity_counts?.[cat] ?? 0) > 0,
         );
+        const choices: readonly DecisionChoice[] = Array.isArray(
+          decision.choices,
+        )
+          ? decision.choices
+          : [];
         const allowFallbackLocal =
-          decision.choices.length === 0 ||
-          decision.choices.includes("fallback_local");
+          choices.length === 0 || choices.includes("fallback_local");
 
         return (
           <section

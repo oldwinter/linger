@@ -247,7 +247,7 @@ export default function NetworkActivityPanel({
           </p>
         </div>
       ) : null}
-      {server?.pending.map((e) => (
+      {(Array.isArray(server?.pending) ? server.pending : []).map((e) => (
         <Approval key={e.id} activity={activity} request={e} />
       ))}
       <div className="grid grid-cols-2 gap-2 sm:gap-3">

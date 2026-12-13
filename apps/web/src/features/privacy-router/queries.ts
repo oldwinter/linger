@@ -127,9 +127,10 @@ export function useSubmitAirlockDecisionMutation(
         current
           ? {
               ...current,
-              pending_decisions: current.pending_decisions.filter(
-                (item) => item.decision_id !== variables.decisionId,
-              ),
+              pending_decisions: (Array.isArray(current.pending_decisions)
+                ? current.pending_decisions
+                : []
+              ).filter((item) => item.decision_id !== variables.decisionId),
             }
           : current,
       );

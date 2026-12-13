@@ -209,10 +209,21 @@ export function useActivity(client: TeamHubClient, tenantId: string) {
       const snapshot = {
         client,
         tenantId,
-        server: server?.events ?? keep(prior?.server),
+        server: Array.isArray(server?.events)
+          ? server.events
+          : keep(prior?.server),
         updates:
-          server === null ? [] : (shell?.updates ?? keep(prior?.updates)),
-        daemon: server === null ? [] : (shell?.daemon ?? keep(prior?.daemon)),
+          server === null
+            ? []
+            : Array.isArray(shell?.updates)
+              ? shell.updates
+              : keep(prior?.updates),
+        daemon:
+          server === null
+            ? []
+            : Array.isArray(shell?.daemon)
+              ? shell.daemon
+              : keep(prior?.daemon),
       };
       previous.current = snapshot;
       const events = [

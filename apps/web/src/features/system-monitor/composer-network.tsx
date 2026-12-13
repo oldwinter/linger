@@ -53,16 +53,17 @@ export default function ComposerNetwork({
     useState<DesktopOnboardingLxInstallAudit | null>(null);
   const id = useId();
   const selection = { room, turn };
-  const events = data?.events ?? [];
+  const events = Array.isArray(data?.events) ? data.events : [];
   const current = events.filter((e) => inTurn(e, selection));
   const background = events.filter(
     (e) => !e.room && (e.source === "update" || e.source === "download"),
   );
   const outside = totals(current.filter(offDevice));
-  const pending = data?.server?.pending.find((e) => !e.room || e.room === room);
-  const otherPending = data?.server?.pending.find(
-    (e) => e.room && e.room !== room,
-  );
+  const pendingList = Array.isArray(data?.server?.pending)
+    ? data.server.pending
+    : [];
+  const pending = pendingList.find((e) => !e.room || e.room === room);
+  const otherPending = pendingList.find((e) => e.room && e.room !== room);
   const path =
     "/t/" + encodeURIComponent(tenantId) + "/settings/system?tab=network";
   const first = current.find(offDevice);
@@ -273,7 +274,8 @@ export default function ComposerNetwork({
                 size: byteLabel(installAudit.totalBytesReceived),
               })}
             </p>
-            {installAudit.domains.length > 0 ? (
+            {Array.isArray(installAudit.domains) &&
+            installAudit.domains.length > 0 ? (
               <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
                 {t(trustMessages.installAuditDomains, {
                   domains: installAudit.domains.join(", "),
