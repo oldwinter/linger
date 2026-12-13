@@ -538,6 +538,7 @@ export function useResultSections({
 }) {
   const t = useT();
   const coreModules = useCoreModules();
+  const labs = useExperimentalFeaturesControl();
   const showingStart = debouncedQuery === "" && tab === "all";
   const sections = useMemo<ResultSection[]>(() => {
     if (showingStart) {
@@ -579,11 +580,19 @@ export function useResultSections({
           tenantId,
           t,
         );
-        const visibleNavigation = navigation.filter((command) =>
-          coreModules.isSearchCommandVisible(command.id),
+        const visibleNavigation = navigation.filter(
+          (command) =>
+            labs.isJumpPlaceVisible(command.id) &&
+            coreModules.isSearchCommandVisible(command.id) &&
+            (!command.experimentalFeatureId ||
+              labs.isEffectiveEnabled(command.experimentalFeatureId)),
         );
-        const visibleActions = actions.filter((command) =>
-          coreModules.isSearchCommandVisible(command.id),
+        const visibleActions = actions.filter(
+          (command) =>
+            labs.isJumpPlaceVisible(command.id) &&
+            coreModules.isSearchCommandVisible(command.id) &&
+            (!command.experimentalFeatureId ||
+              labs.isEffectiveEnabled(command.experimentalFeatureId)),
         );
         if (visibleNavigation.length > 0) {
           startSections.push({
@@ -633,6 +642,7 @@ export function useResultSections({
     docsLoading,
     groups,
     kind,
+    labs,
     messagesLoading,
     roomScoped,
     setStore,

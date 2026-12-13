@@ -5,11 +5,19 @@ export const labsMessages = defineMessages("labs", {
   introDescription:
     "Try in-progress ideas before they graduate. All features start off, apply immediately without restarting, and turning one off never deletes your saved data.",
   disableAll: "Disable all",
+  disabledAllSessionOnlyToast:
+    "Turned off {count} experimental features for this session only — browser storage could not be updated.",
   disabledAllToast: "Turned off {count} experimental features.",
+  disabledOneSessionOnlyToast:
+    "Turned off 1 experimental feature for this session only — browser storage could not be updated.",
   disabledOneToast: "Turned off 1 experimental feature.",
   undo: "Undo",
   simpleModeBanner:
     "Simple Mode is active. In-chat and sidebar entries stay hidden while you are in Simple Mode, even if enabled here.",
+  storageFallbackBanner:
+    "Browser storage is unavailable or full. Changes here apply to this session only and will not persist after reload.",
+  storageFallbackToast:
+    "Applied for this session only — browser storage could not be updated.",
   sectionPreviews: "Exploring previews",
   sectionPreviewsDescription:
     "Early interfaces and workflows that are still being refined.",

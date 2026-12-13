@@ -1,9 +1,6 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
-import {
-  notifyPreferenceChange,
-  subscribePreferenceChange,
-} from "@/lib/local-preference-keys";
+import { notifyPreferenceChange } from "@/lib/local-preference-keys";
 
 import {
   EXPERIMENTAL_FEATURE_IDS,
@@ -19,10 +16,21 @@ export type ExperimentalFeaturesMap = Readonly<
   Record<ExperimentalFeatureId, boolean>
 >;
 
+export interface DisableAllExperimentalFeaturesResult {
+  readonly disabled: readonly ExperimentalFeatureId[];
+  readonly persisted: boolean;
+}
+
 interface StoredExperimentalFeaturesPayload {
   readonly version: 1;
   readonly enabled: Record<string, boolean>;
 }
+
+/**
+ * In-memory session fallback when browser localStorage rejects writes
+ * (e.g. QuotaExceededError or SecurityError in private browsing).
+ */
+const sessionFallbackByKey = new Map<string, string | null>();
 
 const EMPTY_ENABLED_MAP: ExperimentalFeaturesMap = Object.freeze(
   Object.fromEntries(
@@ -79,11 +87,32 @@ export function parseExperimentalFeatures(
   return anyEnabled ? next : EMPTY_ENABLED_MAP;
 }
 
+export function isExperimentalFeaturesSessionFallbackActive(
+  accountId?: string,
+): boolean {
+  return sessionFallbackByKey.has(experimentalFeaturesStorageKey(accountId));
+}
+
+export function resetExperimentalFeaturesSessionFallback(
+  accountId?: string,
+): void {
+  if (accountId === undefined) {
+    if (sessionFallbackByKey.size === 0) return;
+    sessionFallbackByKey.clear();
+  } else {
+    const key = experimentalFeaturesStorageKey(accountId);
+    if (!sessionFallbackByKey.delete(key)) return;
+  }
+  notifyPreferenceChange(EXPERIMENTAL_FEATURES_CHANGE_EVENT);
+}
+
 export function readRawExperimentalFeatures(accountId?: string): string | null {
+  const key = experimentalFeaturesStorageKey(accountId);
+  if (sessionFallbackByKey.has(key)) {
+    return sessionFallbackByKey.get(key) ?? null;
+  }
   try {
-    return window.localStorage.getItem(
-      experimentalFeaturesStorageKey(accountId),
-    );
+    return window.localStorage.getItem(key);
   } catch {
     return null;
   }
@@ -104,19 +133,25 @@ function writeRawRecord(
   for (const [id, value] of Object.entries(record)) {
     if (value) enabled[id] = true;
   }
-  const payload: StoredExperimentalFeaturesPayload = {
-    version: 1,
-    enabled,
-  };
+  const serialized =
+    Object.keys(enabled).length === 0
+      ? null
+      : JSON.stringify({
+          version: 1,
+          enabled,
+        } satisfies StoredExperimentalFeaturesPayload);
   try {
-    if (Object.keys(enabled).length === 0) {
+    if (serialized === null) {
       window.localStorage.removeItem(key);
     } else {
-      window.localStorage.setItem(key, JSON.stringify(payload));
+      window.localStorage.setItem(key, serialized);
     }
+    sessionFallbackByKey.delete(key);
     notifyPreferenceChange(EXPERIMENTAL_FEATURES_CHANGE_EVENT);
     return true;
   } catch {
+    sessionFallbackByKey.set(key, serialized);
+    notifyPreferenceChange(EXPERIMENTAL_FEATURES_CHANGE_EVENT);
     return false;
   }
 }
@@ -140,12 +175,13 @@ export function setExperimentalFeatureEnabled(
 }
 
 /**
- * Turns off all known experimental features for the given account and returns
- * the list of IDs that were previously enabled so callers can offer Undo.
+ * Turns off all known experimental features for the given account, reporting
+ * both the previously enabled IDs (for Undo) and whether browser storage
+ * persisted the update (false means session-only fallback was used).
  */
-export function disableAllExperimentalFeatures(
+export function disableAllExperimentalFeaturesWithStatus(
   accountId?: string,
-): readonly ExperimentalFeatureId[] {
+): DisableAllExperimentalFeaturesResult {
   const current = readRawRecord(readRawExperimentalFeatures(accountId));
   const previouslyEnabled: ExperimentalFeatureId[] = [];
   for (const id of EXPERIMENTAL_FEATURE_IDS) {
@@ -154,9 +190,21 @@ export function disableAllExperimentalFeatures(
       delete current[id];
     }
   }
-  if (previouslyEnabled.length === 0) return [];
-  writeRawRecord(accountId, current);
-  return previouslyEnabled;
+  if (previouslyEnabled.length === 0) {
+    return { disabled: [], persisted: true };
+  }
+  const persisted = writeRawRecord(accountId, current);
+  return { disabled: previouslyEnabled, persisted };
+}
+
+/**
+ * Turns off all known experimental features for the given account and returns
+ * the list of IDs that were previously enabled so callers can offer Undo.
+ */
+export function disableAllExperimentalFeatures(
+  accountId?: string,
+): readonly ExperimentalFeatureId[] {
+  return disableAllExperimentalFeaturesWithStatus(accountId).disabled;
 }
 
 /** Restores a previously disabled set of experimental feature IDs (Undo). */
@@ -177,10 +225,21 @@ export function restoreExperimentalFeatures(
 export function subscribeExperimentalFeatures(
   listener: () => void,
 ): () => void {
-  return subscribePreferenceChange(
-    EXPERIMENTAL_FEATURES_CHANGE_EVENT,
-    listener,
-  );
+  if (typeof window === "undefined") return () => undefined;
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null) {
+      sessionFallbackByKey.clear();
+    } else if (event.key.startsWith(EXPERIMENTAL_FEATURES_STORAGE_PREFIX)) {
+      sessionFallbackByKey.delete(event.key);
+    }
+    listener();
+  };
+  window.addEventListener(EXPERIMENTAL_FEATURES_CHANGE_EVENT, listener);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener(EXPERIMENTAL_FEATURES_CHANGE_EVENT, listener);
+    window.removeEventListener("storage", onStorage);
+  };
 }
 
 function subscribeNoop(): () => void {
@@ -189,6 +248,10 @@ function subscribeNoop(): () => void {
 
 function getEmptySnapshot(): null {
   return null;
+}
+
+function getFalseSnapshot(): boolean {
+  return false;
 }
 
 export function useExperimentalFeaturesStore(
@@ -204,6 +267,16 @@ export function useExperimentalFeaturesStore(
     getSnapshot,
     getEmptySnapshot,
   );
+  const getFallbackSnapshot = useCallback(
+    () =>
+      active ? isExperimentalFeaturesSessionFallbackActive(accountId) : false,
+    [accountId, active],
+  );
+  const storageFallback = useSyncExternalStore(
+    active ? subscribeExperimentalFeatures : subscribeNoop,
+    getFallbackSnapshot,
+    getFalseSnapshot,
+  );
   const enabledMap = useMemo(() => parseExperimentalFeatures(raw), [raw]);
 
   const setEnabled = useCallback(
@@ -215,6 +288,10 @@ export function useExperimentalFeaturesStore(
     () => disableAllExperimentalFeatures(accountId),
     [accountId],
   );
+  const disableAllWithStatus = useCallback(
+    () => disableAllExperimentalFeaturesWithStatus(accountId),
+    [accountId],
+  );
   const restore = useCallback(
     (ids: readonly ExperimentalFeatureId[]) =>
       restoreExperimentalFeatures(accountId, ids),
@@ -224,10 +301,19 @@ export function useExperimentalFeaturesStore(
   return useMemo(
     () => ({
       disableAll,
+      disableAllWithStatus,
       enabledMap,
       restore,
       setEnabled,
+      storageFallback,
     }),
-    [disableAll, enabledMap, restore, setEnabled],
+    [
+      disableAll,
+      disableAllWithStatus,
+      enabledMap,
+      restore,
+      setEnabled,
+      storageFallback,
+    ],
   );
 }

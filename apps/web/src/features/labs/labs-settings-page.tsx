@@ -99,16 +99,47 @@ export function LabsSettingsPage() {
     (feature) => feature.stage === "diagnostic",
   );
 
-  function handleDisableAll() {
-    const previous = labs.disableAll();
-    if (previous.length === 0) return;
+  function notifyStorageFallback() {
     showToast({
-      action: {
-        label: t(m.undo),
-        onClick: () => {
-          labs.restore(previous);
-        },
+      durationMs: 6_000,
+      message: t(m.storageFallbackToast),
+      tone: "danger",
+    });
+  }
+
+  function handleToggle(id: ExperimentalFeatureId, next: boolean) {
+    const persisted = labs.setEnabled(id, next);
+    if (!persisted) {
+      notifyStorageFallback();
+    }
+  }
+
+  function handleDisableAll() {
+    const { disabled: previous, persisted } = labs.disableAllWithStatus();
+    if (previous.length === 0) return;
+    const undoAction = {
+      label: t(m.undo),
+      onClick: () => {
+        const undoPersisted = labs.restore(previous);
+        if (!undoPersisted) {
+          notifyStorageFallback();
+        }
       },
+    };
+    if (!persisted) {
+      showToast({
+        action: undoAction,
+        durationMs: 6_000,
+        message:
+          previous.length === 1
+            ? t(m.disabledOneSessionOnlyToast)
+            : t(m.disabledAllSessionOnlyToast, { count: previous.length }),
+        tone: "danger",
+      });
+      return;
+    }
+    showToast({
+      action: undoAction,
       durationMs: 6_000,
       message:
         previous.length === 1
@@ -137,6 +168,21 @@ export function LabsSettingsPage() {
         {t(m.introDescription)}
       </p>
 
+      {labs.storageFallback ? (
+        <div
+          className="flex items-start gap-2.5 rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-3 text-xs leading-5 text-[var(--app-status-warning-text)]"
+          data-testid="labs-storage-fallback-notice"
+          role="alert"
+        >
+          <Icon
+            className="mt-0.5 shrink-0"
+            icon={InformationCircleIcon}
+            size={15}
+          />
+          <span>{t(m.storageFallbackBanner)}</span>
+        </div>
+      ) : null}
+
       {labs.isSimpleMode ? (
         <div
           className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/45 px-4 py-3 text-xs leading-5 text-muted-foreground"
@@ -162,7 +208,7 @@ export function LabsSettingsPage() {
               checked={labs.isRawEnabled(feature.id)}
               feature={feature}
               key={feature.id}
-              onToggle={(next) => labs.setEnabled(feature.id, next)}
+              onToggle={(next) => handleToggle(feature.id, next)}
               tenantId={tenantId}
             />
           ))}
@@ -179,7 +225,7 @@ export function LabsSettingsPage() {
               checked={labs.isRawEnabled(feature.id)}
               feature={feature}
               key={feature.id}
-              onToggle={(next) => labs.setEnabled(feature.id, next)}
+              onToggle={(next) => handleToggle(feature.id, next)}
               tenantId={tenantId}
             />
           ))}

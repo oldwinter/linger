@@ -9,6 +9,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { showToast } from "@/components/ui/toast-store";
 import { SettingsStatusBadge } from "@/features/settings/settings-ui";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
@@ -127,7 +128,14 @@ export function ExperimentalRouteGate({
           <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
             <Button
               onClick={() => {
-                labs.setEnabled(featureId, true);
+                const persisted = labs.setEnabled(featureId, true);
+                if (!persisted) {
+                  showToast({
+                    durationMs: 6_000,
+                    message: t(m.storageFallbackToast),
+                    tone: "danger",
+                  });
+                }
               }}
               tone="primary"
             >
