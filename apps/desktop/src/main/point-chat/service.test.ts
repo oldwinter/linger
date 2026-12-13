@@ -5,6 +5,7 @@ import {
   PointChatService,
   deriveActivityFromPresentationEvents,
   mapRuntimeActivityKind,
+  shouldRefreshForSseEvent,
 } from "./service.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -301,6 +302,7 @@ describe("PointChatService", () => {
       ok: true,
       sideChatId: "sc_42",
       parentRoomId: "room_direct_cloud",
+      resolvedActorId: "actor_cloud",
       messageId: "msg_1",
     });
 
@@ -313,9 +315,12 @@ describe("PointChatService", () => {
     );
     expect(sideChatCall?.body).toEqual({
       ephemeral: true,
-      target_agent_actor_id: "actor_cloud",
       title: "Safari: Build failed",
     });
+    expect(
+      "target_agent_actor_id" in
+        (sideChatCall?.body as Record<string, unknown>),
+    ).toBe(false);
     expect(
       (sideChatCall?.body as Record<string, unknown>).initial_prompt,
     ).toBeUndefined();
@@ -614,5 +619,177 @@ describe("PointChatService", () => {
         },
       ]),
     ).toEqual({ kind: "read", label: "Reading line 42" });
+  });
+
+  it("sends request_id on cancelRun, fails closed in Air-Gap for unresolved agents, clears screenshotAttached on upload failure, matches TeamHub SSE events, ignores stale run failures, and truncates emoji titles safely", async () => {
+    const fixtures = makeAgentsFixtures();
+    let cancelBody: unknown = null;
+    let postedBody: Record<string, unknown> | null = null;
+    let postedTitle = "";
+    let airgap = true;
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/another-me"))
+          return jsonResponse(fixtures.anotherMe);
+        if (url.endsWith("/agents")) return jsonResponse(fixtures.agents);
+        if (url.endsWith("/local-computers"))
+          return jsonResponse(fixtures.computers);
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse(fixtures.localModels);
+        }
+        const bodyText = typeof init?.body === "string" ? init.body : "{}";
+        if (url.endsWith("/side-chats")) {
+          const parsed = JSON.parse(bodyText) as {
+            title?: string;
+          };
+          postedTitle = parsed.title ?? "";
+          return jsonResponse({ id: "sc_local" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          return jsonResponse({ error: "upload_failed" }, 500);
+        }
+        if (url.endsWith("/messages") && init?.method === "POST") {
+          postedBody = JSON.parse(bodyText) as Record<string, unknown>;
+          return jsonResponse({ id: "msg_local" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ items: [] });
+        }
+        if (url.endsWith("/runs/run_77/cancel")) {
+          cancelBody = JSON.parse(bodyText);
+          return jsonResponse({ run_id: "run_77", status: "canceled" }, 200);
+        }
+        if (url.endsWith("/run-statuses")) {
+          return jsonResponse({
+            items: [
+              {
+                run_id: "run_old_failed",
+                room_id: "sc_local",
+                replied: false,
+                status: "aborted",
+                created_at: "2026-12-14T00:00:01Z",
+                updated_at: "2026-12-14T00:00:02Z",
+                failure: { code: "OLD_ERR", detail: "Turn 1 failed" },
+              },
+              {
+                run_id: "run_new_ok",
+                room_id: "sc_local",
+                replied: true,
+                status: "completed",
+                created_at: "2026-12-14T00:01:01Z",
+                updated_at: "2026-12-14T00:01:05Z",
+              },
+            ],
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => airgap,
+      fetcher,
+      uuid: () => "req-cancel-1",
+    });
+
+    // P0-2: cancelRun MUST send JSON `{ request_id }`
+    expect(await service.cancelRun("sc_local", "run_77")).toBe(true);
+    expect(cancelBody).toEqual({ request_id: "req-cancel-1" });
+
+    // P0-3: Air-Gap fails CLOSED when actorId is unknown / unresolved (both Turn 1 and follow-up)
+    const blockedStart = await service.startSideChatTurn({
+      actorId: "actor_unknown_cloud",
+      prompt: "Leak this",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: {
+        bytes: new Uint8Array([1, 2, 3]),
+        filename: "cap.png",
+        mediaType: "image/png",
+      },
+    });
+    expect(blockedStart.ok).toBe(false);
+    expect(blockedStart.code).toBe("AIRGAP_CLOUD_BLOCKED");
+
+    const blockedFollowUp = await service.sendFollowUpTurn({
+      sideChatId: "sc_local",
+      actorId: "actor_unknown_cloud",
+      prompt: "Follow-up leak",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(blockedFollowUp.ok).toBe(false);
+    expect(blockedFollowUp.code).toBe("AIRGAP_CLOUD_BLOCKED");
+
+    // P2-1 + P1-5: Failed upload clears screenshotAttached even when input.envelope had true;
+    // emoji title truncates safely at 120 code points with zero lone surrogates.
+    airgap = false;
+    service.invalidateCache();
+    const emojiTitle = "\u{1F680}".repeat(130);
+    const localStart = await service.startSideChatTurn({
+      actorId: "actor_am",
+      prompt: "Check icon",
+      envelope: { ...SAMPLE_ENVELOPE, screenshotAttached: true },
+      attachment: {
+        bytes: new Uint8Array([137, 80, 78, 71]),
+        filename: "cap.png",
+        mediaType: "image/png",
+      },
+      title: emojiTitle,
+    });
+    expect(localStart.ok).toBe(true);
+    expect(Array.from(postedTitle).length).toBe(120);
+    expect(/[\uD800-\uDFFF]/u.test(postedTitle)).toBe(false);
+    const rawPosted = postedBody as { raw_message?: string } | null;
+    expect(String(rawPosted?.raw_message)).not.toContain(
+      '"screenshotAttached":true',
+    );
+
+    // P1-1: TeamHub SSE event names & resource.invalidated matching + latest-run failure isolation
+    expect(shouldRefreshForSseEvent("stream.resync", "{}", "sc_local")).toBe(
+      true,
+    );
+    expect(
+      shouldRefreshForSseEvent(
+        "room.event",
+        JSON.stringify({ room_id: "sc_local", room_seq: 5 }),
+        "sc_local",
+      ),
+    ).toBe(true);
+    expect(
+      shouldRefreshForSseEvent(
+        "room.event",
+        JSON.stringify({ room_id: "other_room", room_seq: 5 }),
+        "sc_local",
+      ),
+    ).toBe(false);
+    expect(
+      shouldRefreshForSseEvent(
+        "resource.invalidated",
+        JSON.stringify({ resource: "room_run_status", id: "sc_local" }),
+        "sc_local",
+      ),
+    ).toBe(true);
+    expect(
+      shouldRefreshForSseEvent(
+        "resource.invalidated",
+        JSON.stringify({ resource: "room_run_status", id: "other_room" }),
+        "sc_local",
+      ),
+    ).toBe(false);
+
+    const snap = await service.fetchSnapshot("sc_local", new Map(), new Map());
+    expect(snap?.activeRun).toBeNull();
+    expect(snap?.error).toBeNull();
   });
 });

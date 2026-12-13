@@ -230,7 +230,7 @@ export interface LingerPointChatOverlayApi {
     y: number;
   }): Promise<PointChatHoverPayload | null>;
   adjustScope(input: {
-    token: string;
+    token?: string;
     delta: -1 | 1;
   }): Promise<PointChatHoverPayload | null>;
   commitElement(input: {
@@ -269,6 +269,8 @@ export interface LingerPointChatCardApi {
   openPermission(
     kind: "accessibility" | "screen_recording" | "microphone",
   ): Promise<void>;
+  armDictation(): Promise<boolean>;
+  openExternalUrl(url: string): Promise<boolean>;
   transcribeWav(input: {
     audioWavBase64: string;
     language?: string;
@@ -304,6 +306,8 @@ export const POINT_CHAT_IPC = {
   cardOpenInMain: "point-chat.card.open-in-main",
   cardSignIn: "point-chat.card.sign-in",
   cardOpenPermission: "point-chat.card.open-permission",
+  cardArmDictation: "point-chat.card.arm-dictation",
+  cardOpenExternalUrl: "point-chat.card.open-external-url",
   cardTranscribeWav: "point-chat.card.transcribe-wav",
   cardResize: "point-chat.card.resize",
   cardClose: "point-chat.card.close",

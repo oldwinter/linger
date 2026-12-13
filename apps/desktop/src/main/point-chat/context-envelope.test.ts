@@ -17,6 +17,7 @@ import {
   sanitizeBrowserUrl,
   sanitizePointChatCapture,
   serializePointChatEnvelope,
+  truncateCodePoints,
 } from "./context-envelope.js";
 
 describe("point-chat context-envelope 4-layer privacy pipeline", () => {
@@ -199,5 +200,60 @@ describe("point-chat context-envelope 4-layer privacy pipeline", () => {
     expect(
       sanitizeBrowserUrl("https://user:pw@example.com/a?token=xyz").value,
     ).toBe("https://example.com/a");
+  });
+
+  it("treats AXSecureTextArea and AXPasswordField as secure, scrubs scheme-less & SPA-hash URLs, and never splits surrogate pairs", () => {
+    for (const role of ["AXSecureTextArea", "AXPasswordField"]) {
+      const secured = sanitizePointChatCapture({
+        mode: "element",
+        appName: "Keychain",
+        role,
+        label: "Secret",
+        text: "top-secret-pass",
+        selectedText: "top-secret",
+        surrounding: "nearby",
+        isSecure: false,
+      });
+      expect(secured.isSecure).toBe(true);
+      expect(secured.text).toBe("");
+      expect(secured.selectedText).toBe("");
+      expect(secured.surrounding).toBeUndefined();
+    }
+
+    const schemeless = sanitizeBrowserUrl(
+      "user:pass@internal.corp/cb?session_id=sess999&cookie=ck888&authorization=auth777&credential=cred666&tab=overview",
+    );
+    expect(schemeless.value).not.toContain("user");
+    expect(schemeless.value).not.toContain("pass");
+    expect(schemeless.value).not.toContain("sess999");
+    expect(schemeless.value).not.toContain("ck888");
+    expect(schemeless.value).not.toContain("auth777");
+    expect(schemeless.value).not.toContain("cred666");
+    expect(schemeless.value).toContain("internal.corp/cb");
+    expect(schemeless.value).toContain("tab=overview");
+
+    const schemelessLocalhost = sanitizeBrowserUrl(
+      "localhost:3000/callback?token=tok123&tab=2",
+    );
+    expect(schemelessLocalhost.value).toBe("localhost:3000/callback?tab=2");
+
+    const spaHash = sanitizeBrowserUrl(
+      "https://app.example.com/#/cb?session_id=abc123&cookie=xyz789&view=inbox",
+    );
+    expect(spaHash.value).toBe("https://app.example.com/#/cb?view=inbox");
+
+    const spaHashAllSecrets = sanitizeBrowserUrl(
+      "https://app.example.com/#/oauth?session_id=abc123",
+    );
+    expect(spaHashAllSecrets.value).toBe("https://app.example.com/#/oauth");
+
+    // Surrogate-pair truncation safety: emoji code points must never split into lone surrogates.
+    const emojiStr = "\u{1F680}".repeat(200);
+    const truncated = truncateCodePoints(emojiStr, 120);
+    expect(Array.from(truncated).length).toBe(120);
+    expect(truncated.endsWith("\u2026")).toBe(true);
+    expect(/[\uD800-\uDFFF]/u.test(truncated)).toBe(false);
+    // Verify valid UTF-8 round-trip with zero U+FFFD replacement characters.
+    expect(Buffer.from(truncated, "utf8").toString("utf8")).toBe(truncated);
   });
 });

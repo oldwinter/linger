@@ -1,7 +1,15 @@
 // Static native accessibility bridge wiring & adapter bridging Track 2A's
 // `./native-ax.ts` (`hoverAt`, `adjustDepth`, `extractContext`) to Track 2B's
 // `PointChatController` interface (`hitTest`, `adjustScope`, `inspect`, `windowAt`).
-import { existsSync, readdirSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  statSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -106,6 +114,11 @@ export interface PointNativeBridgeLoadOptions {
 
 const MAX_CACHED_TOKEN_DEPTHS = 64;
 
+const MAX_CACHED_BINARY_INSPECT_BYTES = 16 * 1024 * 1024;
+const MACHO_MAGICS = new Set([
+  0xcffaedfe, 0xfeedfacf, 0xcefaedfe, 0xfeedface, 0xcafebabe, 0xbebafeca,
+]);
+
 function isExecutableFile(candidate: string): boolean {
   try {
     const stat = statSync(candidate);
@@ -117,9 +130,82 @@ function isExecutableFile(candidate: string): boolean {
   }
 }
 
+function isTrustedOwnerUid(uid: number): boolean {
+  if (typeof process.getuid !== "function") return true;
+  return uid === process.getuid();
+}
+
+function cachedBinarySupportsPointOps(fullPath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(fullPath, "r");
+    const header = Buffer.alloc(4);
+    const readHead = readSync(fd, header, 0, 4, 0);
+    if (readHead < 4) return false;
+    const magic = header.readUInt32BE(0);
+    if (!MACHO_MAGICS.has(magic)) {
+      // Allow non-Mach-O test scripts through to runtime ready handshake.
+      return true;
+    }
+    const stat = statSync(fullPath);
+    const size = Math.min(stat.size, MAX_CACHED_BINARY_INSPECT_BYTES);
+    const buf = Buffer.alloc(size);
+    const readBytes = readSync(fd, buf, 0, size, 0);
+    return buf.subarray(0, readBytes).includes("point_element_at");
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function isSafeCachedMacQueryDir(cacheDir: string): boolean {
+  try {
+    const dirStat = lstatSync(cacheDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    if (process.platform !== "win32") {
+      if ((dirStat.mode & 0o022) !== 0) return false;
+      if (!isTrustedOwnerUid(dirStat.uid)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeCachedMacQueryBinary(fullPath: string): {
+  readonly ok: boolean;
+  readonly mtimeMs: number;
+} {
+  try {
+    const stat = lstatSync(fullPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { ok: false, mtimeMs: -1 };
+    }
+    if (process.platform !== "win32") {
+      if ((stat.mode & 0o111) === 0) return { ok: false, mtimeMs: -1 };
+      if ((stat.mode & 0o022) !== 0) return { ok: false, mtimeMs: -1 };
+      if (stat.nlink !== 1) return { ok: false, mtimeMs: -1 };
+      if (!isTrustedOwnerUid(stat.uid)) return { ok: false, mtimeMs: -1 };
+    }
+    if (!cachedBinarySupportsPointOps(fullPath)) {
+      return { ok: false, mtimeMs: -1 };
+    }
+    return { ok: true, mtimeMs: stat.mtimeMs };
+  } catch {
+    return { ok: false, mtimeMs: -1 };
+  }
+}
+
 function findNewestCachedMacQueryBinary(cacheDir: string): string | null {
   try {
-    if (!existsSync(cacheDir)) return null;
+    if (!isSafeCachedMacQueryDir(cacheDir)) return null;
     let bestPath: string | null = null;
     let bestMtimeMs = -1;
     for (const name of readdirSync(cacheDir)) {
@@ -127,15 +213,10 @@ function findNewestCachedMacQueryBinary(cacheDir: string): string | null {
         continue;
       }
       const fullPath = path.join(cacheDir, name);
-      try {
-        const stat = statSync(fullPath);
-        if (!stat.isFile() || (stat.mode & 0o111) === 0) continue;
-        if (stat.mtimeMs > bestMtimeMs) {
-          bestMtimeMs = stat.mtimeMs;
-          bestPath = fullPath;
-        }
-      } catch {
-        // Ignore racing or unreadable cache entries.
+      const checked = isSafeCachedMacQueryBinary(fullPath);
+      if (checked.ok && checked.mtimeMs > bestMtimeMs) {
+        bestMtimeMs = checked.mtimeMs;
+        bestPath = fullPath;
       }
     }
     return bestPath;
@@ -148,12 +229,13 @@ function findNewestCachedMacQueryBinary(cacheDir: string): string | null {
  * Resolves the macOS `linger-window-share --query-daemon` binary in order:
  * 1. Explicit `helperBinaryPath` override
  * 2. Packaged app resources (`computer/LingerWindowShare.app/Contents/MacOS/linger-window-share`)
- * 3. Local dev build output (`dist/computer/darwin-<arch>/LingerWindowShare.app/...`)
- * 4. Cached daemon-compiled `~/Library/Caches/linger/mac-cg-query-*` binary
+ * 3. Local dev build output (`dist/computer/darwin-<arch>/LingerWindowShare.app/...`) — skipped when packaged
+ * 4. Validated daemon-compiled `~/Library/Caches/linger/mac-cg-query-*` binary
  */
 export function resolveMacPointHelperBinary(options: {
   readonly helperBinaryPath?: string | null;
   readonly resourcesPath?: string;
+  readonly isPackaged?: boolean;
   readonly here?: string;
   readonly arch?: string;
   readonly cacheDir?: string;
@@ -187,27 +269,29 @@ export function resolveMacPointHelperBinary(options: {
     );
   }
 
-  const devRoots = new Set<string>();
-  if (options.here) {
-    devRoots.add(path.resolve(options.here, "../.."));
-    devRoots.add(path.resolve(options.here, "../../.."));
-  }
-  const cwd = process.cwd();
-  devRoots.add(cwd);
-  devRoots.add(path.join(cwd, "apps", "desktop"));
+  if (options.isPackaged !== true) {
+    const devRoots = new Set<string>();
+    if (options.here) {
+      devRoots.add(path.resolve(options.here, "../.."));
+      devRoots.add(path.resolve(options.here, "../../.."));
+    }
+    const cwd = process.cwd();
+    devRoots.add(cwd);
+    devRoots.add(path.join(cwd, "apps", "desktop"));
 
-  for (const root of devRoots) {
-    const targetDir = path.join(root, "dist", "computer", `darwin-${arch}`);
-    candidates.push(
-      path.join(
-        targetDir,
-        "LingerWindowShare.app",
-        "Contents",
-        "MacOS",
-        "linger-window-share",
-      ),
-      path.join(targetDir, "linger-window-share"),
-    );
+    for (const root of devRoots) {
+      const targetDir = path.join(root, "dist", "computer", `darwin-${arch}`);
+      candidates.push(
+        path.join(
+          targetDir,
+          "LingerWindowShare.app",
+          "Contents",
+          "MacOS",
+          "linger-window-share",
+        ),
+        path.join(targetDir, "linger-window-share"),
+      );
+    }
   }
 
   for (const candidate of candidates) {
@@ -440,6 +524,7 @@ export function createWiredPointNativeBridge(
       ? resolveMacPointHelperBinary({
           helperBinaryPath: options.helperBinaryPath,
           resourcesPath: options.resourcesPath,
+          isPackaged: options.isPackaged,
           here: options.here,
           arch: options.arch,
           cacheDir: options.cacheDir,

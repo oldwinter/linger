@@ -1,5 +1,12 @@
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -69,6 +76,7 @@ const mockState = vi.hoisted(() => {
 
   class FakeWebContents extends MiniEmitter {
     url = "";
+    mainFrame = { url: "" };
     readonly sent: { channel: string; payload: unknown }[] = [];
     send = vi.fn((channel: string, payload: unknown) => {
       this.sent.push({ channel, payload });
@@ -96,6 +104,7 @@ const mockState = vi.hoisted(() => {
 
     loadURL = vi.fn(async (url: string) => {
       this.webContents.url = url;
+      this.webContents.mainFrame = { url };
       this.emit("ready-to-show");
       this.webContents.emit("did-finish-load");
     });
@@ -303,10 +312,11 @@ describe("Point & Chat full wired integration round-trip", () => {
   it("resolves macOS helper binaries in packaged -> dev -> cached priority order", () => {
     const dir = tempDirectory();
     const cacheDir = path.join(dir, "cache");
-    mkdirSync(cacheDir, { recursive: true });
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    chmodSync(cacheDir, 0o700);
     const cachedBin = path.join(cacheDir, "mac-cg-query-abcdef123456");
     writeFileSync(cachedBin, "#!/bin/sh\nexit 0\n");
-    chmodSync(cachedBin, 0o755);
+    chmodSync(cachedBin, 0o700);
 
     expect(
       resolveMacPointHelperBinary({
@@ -315,6 +325,86 @@ describe("Point & Chat full wired integration round-trip", () => {
         cacheDir,
       }),
     ).toBe(cachedBin);
+
+    // P1-4: Packaged builds MUST NOT pick dev build outputs under `here`/CWD.
+    const devHere = path.join(dir, "dev-app", "dist", "main");
+    const devBin = path.join(
+      dir,
+      "dev-app",
+      "dist",
+      "computer",
+      `darwin-${process.arch}`,
+      "linger-window-share",
+    );
+    mkdirSync(path.dirname(devBin), { recursive: true });
+    writeFileSync(devBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(devBin, 0o755);
+    expect(
+      resolveMacPointHelperBinary({
+        isPackaged: false,
+        resourcesPath: path.join(dir, "missing-resources"),
+        here: devHere,
+        cacheDir: path.join(dir, "missing-cache"),
+      }),
+    ).toBe(devBin);
+    expect(
+      resolveMacPointHelperBinary({
+        isPackaged: true,
+        resourcesPath: path.join(dir, "missing-resources"),
+        here: devHere,
+        cacheDir: path.join(dir, "missing-cache"),
+      }),
+    ).toBeNull();
+
+    // P1-4: Cached helper validation rejects symlinks, group/world-writable files,
+    // hard links (nlink > 1), stale Mach-O binaries without point_element_at, and writable cache dirs.
+    const badCache = path.join(dir, "bad-cache");
+    mkdirSync(badCache, { recursive: true, mode: 0o700 });
+    chmodSync(badCache, 0o700);
+    const targetScript = path.join(dir, "target.sh");
+    writeFileSync(targetScript, "#!/bin/sh\nexit 0\n");
+    chmodSync(targetScript, 0o700);
+    symlinkSync(targetScript, path.join(badCache, "mac-cg-query-symlink"));
+    const writableBin = path.join(badCache, "mac-cg-query-writable");
+    writeFileSync(writableBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(writableBin, 0o777);
+    const hardLinked = path.join(badCache, "mac-cg-query-hardlink");
+    writeFileSync(hardLinked, "#!/bin/sh\nexit 0\n");
+    chmodSync(hardLinked, 0o700);
+    linkSync(hardLinked, path.join(dir, "other-link"));
+    const staleMachO = path.join(badCache, "mac-cg-query-stale-macho");
+    writeFileSync(
+      staleMachO,
+      Buffer.concat([
+        Buffer.from([0xcf, 0xfa, 0xed, 0xfe]),
+        Buffer.from("linger-cg-query-v1-without-point-ops"),
+      ]),
+    );
+    chmodSync(staleMachO, 0o700);
+    expect(
+      resolveMacPointHelperBinary({
+        isPackaged: true,
+        resourcesPath: path.join(dir, "missing-resources"),
+        cacheDir: badCache,
+      }),
+    ).toBeNull();
+
+    const writableCacheDir = path.join(dir, "writable-cache");
+    mkdirSync(writableCacheDir, { recursive: true });
+    chmodSync(writableCacheDir, 0o777);
+    const insideWritableDir = path.join(
+      writableCacheDir,
+      "mac-cg-query-inside-writable",
+    );
+    writeFileSync(insideWritableDir, "#!/bin/sh\nexit 0\n");
+    chmodSync(insideWritableDir, 0o700);
+    expect(
+      resolveMacPointHelperBinary({
+        isPackaged: true,
+        resourcesPath: path.join(dir, "missing-resources"),
+        cacheDir: writableCacheDir,
+      }),
+    ).toBeNull();
 
     const resourcesPath = path.join(dir, "Resources");
     const bundledBin = path.join(
@@ -675,7 +765,7 @@ describe("Point & Chat full wired integration round-trip", () => {
     const overlayWin = mockState.createdWindows[0]!;
     const overlayEvent = {
       sender: overlayWin.webContents,
-      senderFrame: { url: "app://point-chat/overlay" },
+      senderFrame: overlayWin.webContents.mainFrame,
     };
 
     // Hover -> Depth Adjust -> Verify scopeDepth/maxScopeDepth
@@ -718,13 +808,13 @@ describe("Point & Chat full wired integration round-trip", () => {
     const cardWin = mockState.createdWindows[1]!;
     const cardEvent = {
       sender: cardWin.webContents,
-      senderFrame: { url: "app://point-chat/chat" },
+      senderFrame: cardWin.webContents.mainFrame,
     };
     await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardRepoint)!(cardEvent);
     const repointOverlay = mockState.createdWindows[2]!;
     const repointEvent = {
       sender: repointOverlay.webContents,
-      senderFrame: { url: "app://point-chat/overlay" },
+      senderFrame: repointOverlay.webContents.mainFrame,
     };
     await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
       repointEvent,

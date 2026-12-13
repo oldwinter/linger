@@ -1,17 +1,11 @@
 import { randomUUID } from "node:crypto";
 
 import { isAirgapPermittedUrl } from "@linger/service-kit/airgap";
-import {
-  findRuntimeModelMatch,
-  managedPiModelSource,
-  normalizeLocalPiModel,
-} from "@linger/service-kit/local-pi-model";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import type {
   PointChatActivityKind,
   PointChatAgentOption,
-  PointChatCaptureSummary,
   PointChatEnvelopeV1,
   PointChatTurnMessage,
 } from "../../shared/point-chat.js";
@@ -19,16 +13,33 @@ import { parseSse } from "../imessage-teamhub.js";
 import type { Logger } from "../log.js";
 import {
   formatPointChatTurnBody,
-  parsePointChatEnvelope,
+  truncateCodePoints,
 } from "./context-envelope.js";
+import {
+  ACTIVITY_DEFAULT_LABELS,
+  deriveActivityFromPresentationEvents,
+  extractRoomSeq,
+  mapRuntimeActivityKind,
+  parseOrdinal,
+  resolveAgentOption,
+  selectLatestRun,
+  shouldRefreshForSseEvent,
+  toPointChatTurnMessage,
+  waitAbortable,
+} from "./service-helpers.js";
+
+export {
+  deriveActivityFromPresentationEvents,
+  mapRuntimeActivityKind,
+  shouldRefreshForSseEvent,
+  toPointChatTurnMessage,
+};
 
 type Schemas = components["schemas"];
 type AnotherMe = Schemas["AnotherMe"];
-type LocalComputer = Schemas["LocalComputer"];
 type LocalComputerPage = Schemas["LocalComputerPage"];
 type LocalModelView = Schemas["LocalModelView"];
 type LocalModelsView = Schemas["LocalModelsView"];
-type Message = Schemas["Message"];
 type MessageAttachmentUpload = Schemas["MessageAttachmentUpload"];
 type MessageCreateRequest = Schemas["MessageCreateRequest"];
 type MessagePage = Schemas["MessagePage"];
@@ -37,11 +48,9 @@ type RoomEventPage = Schemas["RoomEventPage"];
 type RoomRunStatus = Schemas["RoomRunStatus"];
 type RoomRunStatusList = Schemas["RoomRunStatusList"];
 type RuntimePresentationEventPage = Schemas["RuntimePresentationEventPage"];
-type RuntimePresentationEventRecord = Schemas["RuntimePresentationEventRecord"];
 type SideChatCreateRequest = Schemas["SideChatCreateRequest"];
 type SideChatSummary = Schemas["SideChatSummary"];
 type SideChatUpdateRequest = Schemas["SideChatUpdateRequest"];
-type TenantAgent = Schemas["TenantAgent"];
 type TenantAgentPage = Schemas["TenantAgentPage"];
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -103,6 +112,7 @@ export interface PointChatStartTurnResult {
   readonly ok: boolean;
   readonly sideChatId?: string;
   readonly parentRoomId?: string;
+  readonly resolvedActorId?: string;
   readonly messageId?: string;
   readonly code?: string;
   readonly error?: string;
@@ -135,209 +145,6 @@ interface CachedAgentsEntry {
   readonly key: string;
   readonly expiresAt: number;
   readonly context: PointChatAgentsContext;
-}
-
-const ACTIVITY_KIND_MAP: Readonly<Record<string, PointChatActivityKind>> = {
-  read: "read",
-  message_read: "read",
-  search: "search",
-  review: "search",
-  browse: "browse",
-  command: "command",
-  tool: "command",
-  recovery: "command",
-  file_change: "file_change",
-  image: "image",
-  delegation: "delegation",
-  response: "response",
-  message: "response",
-  interaction: "response",
-};
-
-const ACTIVITY_DEFAULT_LABELS: Readonly<Record<PointChatActivityKind, string>> =
-  {
-    thinking: "Thinking\u2026",
-    read: "Reading\u2026",
-    search: "Searching\u2026",
-    browse: "Browsing\u2026",
-    command: "Running command\u2026",
-    file_change: "Editing files\u2026",
-    image: "Inspecting image\u2026",
-    delegation: "Delegating\u2026",
-    response: "Writing response\u2026",
-  };
-
-export function mapRuntimeActivityKind(rawKind: string): PointChatActivityKind {
-  return ACTIVITY_KIND_MAP[rawKind] ?? "thinking";
-}
-
-export function deriveActivityFromPresentationEvents(
-  records: readonly RuntimePresentationEventRecord[],
-  initial: {
-    readonly kind: PointChatActivityKind;
-    readonly label: string;
-  } = { kind: "thinking", label: ACTIVITY_DEFAULT_LABELS.thinking },
-): { readonly kind: PointChatActivityKind; readonly label: string } {
-  let kind = initial.kind;
-  let label = initial.label;
-
-  for (const record of records) {
-    const ev = record.event;
-    if (!ev || typeof ev !== "object") continue;
-    switch (ev.type) {
-      case "status.changed":
-        if (ev.status === "queued") {
-          kind = "thinking";
-          label =
-            ev.stage === "loading_local_model"
-              ? "Loading local model\u2026"
-              : ev.title?.trim() || "Queued\u2026";
-        } else if (ev.status === "thinking" || ev.status === "working") {
-          kind = "thinking";
-          label = ev.title?.trim() || ACTIVITY_DEFAULT_LABELS.thinking;
-        }
-        break;
-      case "activity.started":
-        kind = mapRuntimeActivityKind(ev.kind);
-        label = ev.title?.trim() || ACTIVITY_DEFAULT_LABELS[kind];
-        break;
-      case "activity.updated":
-        if (ev.detail?.trim()) {
-          label = ev.detail.trim();
-        }
-        break;
-      case "presentation.output_created":
-        kind = "response";
-        label = ACTIVITY_DEFAULT_LABELS.response;
-        break;
-      default:
-        break;
-    }
-  }
-  return { kind, label };
-}
-
-function envelopeToCaptureSummary(
-  envelope: PointChatEnvelopeV1,
-): PointChatCaptureSummary {
-  return {
-    mode: envelope.mode,
-    appName: envelope.app,
-    ...(envelope.label ? { label: envelope.label } : {}),
-    ...(envelope.windowTitle ? { windowTitle: envelope.windowTitle } : {}),
-    ...(envelope.browserUrl ? { browserUrl: envelope.browserUrl } : {}),
-    ...(envelope.role ? { role: envelope.role } : {}),
-    ...(envelope.text ? { text: envelope.text } : {}),
-    ...(envelope.surrounding ? { surrounding: envelope.surrounding } : {}),
-    ...(envelope.isSecure ? { isSecure: true } : {}),
-    ...(envelope.screenshotAttached ? { screenshotAttached: true } : {}),
-  };
-}
-
-export function toPointChatTurnMessage(msg: Message): PointChatTurnMessage {
-  const role: "human" | "agent" =
-    msg.author?.kind === "agent" ? "agent" : "human";
-  const rawBody = msg.raw_message ?? "";
-  if (role === "human") {
-    const parsed = parsePointChatEnvelope(rawBody);
-    if (parsed.envelope) {
-      return {
-        id: msg.id,
-        role,
-        body: parsed.prompt,
-        createdAt: msg.created_at ?? "",
-        captureSummary: envelopeToCaptureSummary(parsed.envelope),
-      };
-    }
-  }
-  return {
-    id: msg.id,
-    role,
-    body: rawBody,
-    createdAt: msg.created_at ?? "",
-  };
-}
-
-function matchLocalModelForAgent(
-  agent: TenantAgent,
-  modelsByComputer: ReadonlyMap<string, readonly LocalModelView[]>,
-): LocalModelView | undefined {
-  const computerId = agent.runtime?.placement?.computer_id;
-  const modelId = agent.runtime?.model?.trim() ?? "";
-  const normalized = normalizeLocalPiModel(modelId) ?? "";
-  const candidates: readonly LocalModelView[] = computerId
-    ? (modelsByComputer.get(computerId) ?? [])
-    : [...modelsByComputer.values()].flat();
-
-  const byUser = candidates.find((entry) =>
-    entry.used_by?.some(
-      (u) =>
-        u.agent_id === agent.actor.id ||
-        u.agent_id === agent.agent_management_id,
-    ),
-  );
-  if (byUser) return byUser;
-
-  if (!normalized) return undefined;
-  return candidates.find((entry) => {
-    const id = entry.model?.id;
-    if (!id) return false;
-    return (
-      id === modelId ||
-      id === normalized ||
-      normalized.endsWith(`/${id}`) ||
-      normalized.startsWith(`localmodels-lib-${id}/`)
-    );
-  });
-}
-
-function resolveAgentOption(
-  agent: TenantAgent,
-  anotherMeActorId: string | undefined,
-  computers: readonly LocalComputer[],
-  modelsByComputer: ReadonlyMap<string, readonly LocalModelView[]>,
-  airgapEnabled: boolean,
-): PointChatAgentOption {
-  const modelId = agent.runtime?.model?.trim() || undefined;
-  const runtimeType = agent.runtime?.placement?.runtime_type;
-  const computerId = agent.runtime?.placement?.computer_id;
-  const matchedComputer = computerId
-    ? computers.find((c) => c.computer_id === computerId)
-    : computers[0];
-  const matchedRuntime = runtimeType
-    ? matchedComputer?.runtimes?.find((r) => r.type === runtimeType)
-    : undefined;
-  const matchedRuntimeModel =
-    modelId && runtimeType
-      ? findRuntimeModelMatch(matchedRuntime?.models, runtimeType, modelId)
-      : undefined;
-
-  const matchedLocalView = matchLocalModelForAgent(agent, modelsByComputer);
-  const piSource = managedPiModelSource(modelId);
-  const isLocal = piSource === "local" || matchedLocalView !== undefined;
-  const supportsVision: boolean | "unknown" =
-    matchedLocalView?.model !== undefined
-      ? Boolean(matchedLocalView.model.vision)
-      : "unknown";
-  const modelLabel =
-    matchedLocalView?.model?.name ||
-    matchedRuntimeModel?.label ||
-    modelId ||
-    "Default";
-
-  return {
-    actorId: agent.actor.id,
-    displayName: agent.actor.display_name || "Another Me",
-    ...(agent.avatar_key ? { avatarKey: agent.avatar_key } : {}),
-    isAnotherMe: Boolean(
-      anotherMeActorId && agent.actor.id === anotherMeActorId,
-    ),
-    ...(modelId ? { modelId } : {}),
-    modelLabel,
-    isLocal,
-    supportsVision,
-    blockedByAirgap: airgapEnabled && !isLocal,
-  };
 }
 
 export class PointChatService {
@@ -749,7 +556,10 @@ export class PointChatService {
         ? (agentsContext.agents.find((a) => a.isAnotherMe) ??
           agentsContext.agents[0])
         : agentsContext.agents.find((a) => a.actorId === input.actorId);
-    if (agentsContext.airgapEnabled && selectedAgent?.blockedByAirgap) {
+    if (
+      agentsContext.airgapEnabled &&
+      (!selectedAgent || selectedAgent.blockedByAirgap)
+    ) {
       return {
         ok: false,
         code: "AIRGAP_CLOUD_BLOCKED",
@@ -769,13 +579,15 @@ export class PointChatService {
     const { auth } = authResult;
 
     try {
-      // Create an ephemeral Side Chat WITHOUT initial_prompt so the screenshot
-      // attachment can be uploaded into the Side Chat before Turn 1 is posted.
+      // Create an ephemeral standard Side Chat WITHOUT initial_prompt so the
+      // screenshot attachment can be uploaded before Turn 1 is posted. Standard
+      // Direct Room Side Chats inherit their peer Agent from `parentResult.roomId`
+      // and MUST omit `target_agent_actor_id` (TeamHub rejects it on non-/btw).
+      const trimmedTitle = input.title?.trim();
       const createBody: SideChatCreateRequest = {
         ephemeral: true,
-        target_agent_actor_id: parentResult.resolvedActorId,
-        ...(input.title?.trim()
-          ? { title: input.title.trim().slice(0, 120) }
+        ...(trimmedTitle
+          ? { title: truncateCodePoints(trimmedTitle, 120) }
           : {}),
       };
       const createRes = await this.#request(
@@ -826,7 +638,7 @@ export class PointChatService {
 
       const finalEnvelope: PointChatEnvelopeV1 = {
         ...input.envelope,
-        ...(screenshotAttached ? { screenshotAttached: true } : {}),
+        screenshotAttached,
       };
       const rawMessage = formatPointChatTurnBody(finalEnvelope, trimmedPrompt);
       const sendResult = await this.#postRoomMessage(
@@ -840,6 +652,7 @@ export class PointChatService {
           ok: false,
           sideChatId: created.id,
           parentRoomId: parentResult.roomId,
+          resolvedActorId: parentResult.resolvedActorId,
           code: sendResult.code,
           error: sendResult.error,
         };
@@ -848,6 +661,7 @@ export class PointChatService {
         ok: true,
         sideChatId: created.id,
         parentRoomId: parentResult.roomId,
+        resolvedActorId: parentResult.resolvedActorId,
         ...(sendResult.messageId ? { messageId: sendResult.messageId } : {}),
       };
     } catch (error) {
@@ -878,12 +692,22 @@ export class PointChatService {
       };
     }
     const agentsContext = await this.resolveAgents();
-    const selectedAgent = agentsContext.agents.find(
-      (a) =>
-        a.actorId === input.actorId ||
-        (input.actorId === "another-me" && a.isAnotherMe),
-    );
-    if (agentsContext.airgapEnabled && selectedAgent?.blockedByAirgap) {
+    if (!agentsContext.connected || !agentsContext.signedIn) {
+      return {
+        ok: false,
+        code: agentsContext.error?.code ?? "NOT_SIGNED_IN",
+        error: agentsContext.error?.message ?? "Sign in to LingerX first.",
+      };
+    }
+    const selectedAgent =
+      input.actorId === "another-me"
+        ? (agentsContext.agents.find((a) => a.isAnotherMe) ??
+          agentsContext.agents[0])
+        : agentsContext.agents.find((a) => a.actorId === input.actorId);
+    if (
+      agentsContext.airgapEnabled &&
+      (!selectedAgent || selectedAgent.blockedByAirgap)
+    ) {
       return {
         ok: false,
         code: "AIRGAP_CLOUD_BLOCKED",
@@ -913,7 +737,7 @@ export class PointChatService {
         ? formatPointChatTurnBody(
             {
               ...input.envelope,
-              ...(screenshotAttached ? { screenshotAttached: true } : {}),
+              screenshotAttached,
             },
             trimmedPrompt,
           )
@@ -991,7 +815,10 @@ export class PointChatService {
       const res = await this.#request(
         authResult.auth,
         `/v0/rooms/${encodeURIComponent(sideChatId)}/runs/${encodeURIComponent(runId)}/cancel`,
-        { method: "POST" },
+        {
+          method: "POST",
+          body: { request_id: this.#uuid() },
+        },
       );
       return res.ok;
     } catch {
@@ -1155,15 +982,17 @@ export class PointChatService {
           activityLabel: updatedActivity.label,
         };
       } else {
-        const failed = runs.find(
-          (run) => run.status === "aborted" || Boolean(run.failure),
-        );
-        if (failed?.failure) {
+        const latest = selectLatestRun(runs);
+        if (
+          latest &&
+          (latest.status === "aborted" || Boolean(latest.failure)) &&
+          latest.failure
+        ) {
           error = {
-            code: failed.failure.code || "RUN_FAILED",
+            code: latest.failure.code || "RUN_FAILED",
             message:
-              failed.failure.detail ||
-              failed.failure.code ||
+              latest.failure.detail ||
+              latest.failure.code ||
               "Agent run failed.",
           };
         }
@@ -1223,8 +1052,9 @@ export class PointChatService {
     readonly sideChatId: string;
     readonly onUpdate: (snapshot: PointChatWatchSnapshot) => void;
     readonly signal: AbortSignal;
+    readonly isExpectingRun?: () => boolean;
   }): Promise<void> {
-    const { sideChatId, onUpdate, signal } = input;
+    const { sideChatId, onUpdate, signal, isExpectingRun } = input;
     const ordinalByRun = new Map<string, number>();
     const activityByRun = new Map<
       string,
@@ -1250,8 +1080,8 @@ export class PointChatService {
           signal,
         );
         if (snap && !signal.aborted) {
-          lastActive = snap.activeRun !== null;
           onUpdate(snap);
+          lastActive = snap.activeRun !== null || isExpectingRun?.() === true;
         }
       } catch {
         // Transient network hiccup retried on next SSE event or poll tick.
@@ -1380,83 +1210,4 @@ export class PointChatService {
 
     return streamLoop().finally(cleanup);
   }
-}
-
-function parseOrdinal(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-    return Math.floor(value);
-  }
-  if (typeof value === "string" && /^\d+$/u.test(value.trim())) {
-    const parsed = Number(value.trim());
-    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
-  }
-  return undefined;
-}
-
-function extractRoomSeq(data: string, sideChatId: string): number | undefined {
-  try {
-    const parsed = JSON.parse(data) as {
-      room_id?: unknown;
-      room_seq?: unknown;
-    };
-    if (
-      parsed.room_id === sideChatId &&
-      typeof parsed.room_seq === "number" &&
-      Number.isFinite(parsed.room_seq)
-    ) {
-      return parsed.room_seq;
-    }
-  } catch {
-    // Non-JSON or heartbeat data.
-  }
-  return undefined;
-}
-
-function shouldRefreshForSseEvent(
-  eventName: string,
-  data: string,
-  sideChatId: string,
-): boolean {
-  if (eventName === "resync" || eventName === "room_event") return true;
-  if (!data) return false;
-  try {
-    const parsed = JSON.parse(data) as {
-      room_id?: unknown;
-      event_type?: unknown;
-      room_ids?: unknown;
-    };
-    if (parsed.room_id === sideChatId) return true;
-    if (
-      Array.isArray(parsed.room_ids) &&
-      parsed.room_ids.includes(sideChatId)
-    ) {
-      return true;
-    }
-    if (
-      parsed.event_type === "message.created" ||
-      parsed.event_type === "agent_run.status_changed" ||
-      parsed.event_type === "card.changed"
-    ) {
-      return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
-function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    timer.unref?.();
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

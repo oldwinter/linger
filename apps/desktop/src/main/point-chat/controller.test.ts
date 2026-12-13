@@ -85,6 +85,7 @@ const mockState = vi.hoisted(() => {
 
   class FakeWebContents extends MiniEmitter {
     url = "";
+    mainFrame = { url: "" };
     readonly sent: { channel: string; payload: unknown }[] = [];
     send = vi.fn((channel: string, payload: unknown) => {
       this.sent.push({ channel, payload });
@@ -116,6 +117,7 @@ const mockState = vi.hoisted(() => {
 
     loadURL = vi.fn(async (url: string) => {
       this.webContents.url = url;
+      this.webContents.mainFrame = { url };
       this.emit("ready-to-show");
       this.webContents.emit("did-finish-load");
     });
@@ -793,7 +795,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     const commitRes = await commitHandler(
       {
         sender: overlay1!.webContents,
-        senderFrame: { url: "app://point-chat/overlay" },
+        senderFrame: overlay1!.webContents.mainFrame,
       },
       {
         token: "tok_1",
@@ -825,14 +827,59 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     expect(cardWin.options.type).toBe("panel");
     expect(h.mainWindowShow).not.toHaveBeenCalled();
 
-    // Strict media permission check on linger-point-chat session:
+    // Strict media permission check on linger-point-chat session (P1-6):
+    // Unarmed requests MUST fail closed; arming via cardArmDictation allows audio-only on exact /chat.
     const permRequest = mockState.getPermissionRequestHandler()!;
+    const permCheck = mockState.getPermissionCheckHandler()!;
+    const unarmedCb = vi.fn();
+    permRequest(cardWin.webContents, "media", unarmedCb, {
+      requestingUrl: "app://point-chat/chat",
+      mediaTypes: ["audio"],
+    });
+    expect(unarmedCb).toHaveBeenCalledWith(false);
+    expect(
+      permCheck(cardWin.webContents, "media", "app://point-chat", {
+        mediaType: "audio",
+        requestingUrl: "app://point-chat/chat",
+      }),
+    ).toBe(false);
+
+    const armHandler = mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardArmDictation,
+    )!;
+    expect(
+      armHandler({
+        sender: cardWin.webContents,
+        senderFrame: cardWin.webContents.mainFrame,
+      }),
+    ).toBe(true);
+
     const cardAudioCb = vi.fn();
     permRequest(cardWin.webContents, "media", cardAudioCb, {
       requestingUrl: "app://point-chat/chat",
       mediaTypes: ["audio"],
     });
     expect(cardAudioCb).toHaveBeenCalledWith(true);
+
+    const emptyMediaCb = vi.fn();
+    permRequest(cardWin.webContents, "media", emptyMediaCb, {
+      requestingUrl: "app://point-chat/chat",
+      mediaTypes: [],
+    });
+    expect(emptyMediaCb).toHaveBeenCalledWith(false);
+
+    const evilPathCb = vi.fn();
+    permRequest(cardWin.webContents, "media", evilPathCb, {
+      requestingUrl: "app://point-chat/chat-evil",
+      mediaTypes: ["audio"],
+    });
+    expect(evilPathCb).toHaveBeenCalledWith(false);
+
+    expect(
+      permCheck(cardWin.webContents, "media", "app://point-chat", {
+        requestingUrl: "app://point-chat/chat",
+      }),
+    ).toBe(false);
 
     const cardVideoCb = vi.fn();
     permRequest(cardWin.webContents, "media", cardVideoCb, {
@@ -854,7 +901,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     const submitRes = await submitHandler(
       {
         sender: cardWin.webContents,
-        senderFrame: { url: "app://point-chat/chat" },
+        senderFrame: cardWin.webContents.mainFrame,
       },
       { prompt: "What caused this error?" },
     );
@@ -870,7 +917,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     expect(
       await openInMainHandler({
         sender: cardWin.webContents,
-        senderFrame: { url: "app://point-chat/chat" },
+        senderFrame: cardWin.webContents.mainFrame,
       }),
     ).toEqual({ ok: true });
     expect(h.promoteSideChat).toHaveBeenCalledWith({
@@ -903,7 +950,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     await commitHandler(
       {
         sender: overlay1.webContents,
-        senderFrame: { url: "app://point-chat/overlay" },
+        senderFrame: overlay1.webContents.mainFrame,
       },
       {
         token: "tok_1",
@@ -929,7 +976,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     await selectAgent(
       {
         sender: cardWin.webContents,
-        senderFrame: { url: "app://point-chat/chat" },
+        senderFrame: cardWin.webContents.mainFrame,
       },
       "actor_text",
     );
@@ -943,7 +990,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     await selectAgent(
       {
         sender: cardWin.webContents,
-        senderFrame: { url: "app://point-chat/chat" },
+        senderFrame: cardWin.webContents.mainFrame,
       },
       "actor_cloud",
     );
@@ -951,7 +998,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     const blocked = await submitHandler(
       {
         sender: cardWin.webContents,
-        senderFrame: { url: "app://point-chat/chat" },
+        senderFrame: cardWin.webContents.mainFrame,
       },
       { prompt: "Send to cloud" },
     );
@@ -1022,7 +1069,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     const res = await regionHandler(
       {
         sender: overlay1.webContents,
-        senderFrame: { url: "app://point-chat/overlay" },
+        senderFrame: overlay1.webContents.mainFrame,
       },
       { bounds: { x: 100, y: 120, width: 300, height: 180 } },
     );
@@ -1053,7 +1100,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     for (const fn of closeListeners) {
       fn({
         sender: cardWin.webContents,
-        senderFrame: { url: "app://point-chat/chat" },
+        senderFrame: cardWin.webContents.mainFrame,
       });
     }
     expect(cardWin.destroyed).toBe(true);

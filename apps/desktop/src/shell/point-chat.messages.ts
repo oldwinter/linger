@@ -27,6 +27,7 @@ export const pointChatMessages = defineMessages("pointChat", {
   stop: "Stop",
   repoint: "Re-point",
   openInMain: "Open in LingerX",
+  openInMainFailed: "Couldn't open conversation in LingerX.",
   moreActions: "More actions",
   switchAgent: "Switch Agent",
   selectAgentHeading: "Agents",
@@ -73,7 +74,7 @@ export const pointChatMessages = defineMessages("pointChat", {
   privacyLocal: "Local · 0 B outbound",
   privacyCloudModel: "Cloud · {model}",
   privacyCloud: "Cloud",
-  privacyBlockedAirgap: "Blocked by Air-Gap",
+  privacyBlockedAirgap: "Air-Gap blocked",
   airgapBlockedBanner: "Air-Gap mode blocks cloud Agents.",
   airgapSwitchLocal: "Switch to {name}",
   airgapNoLocalAgent:

@@ -650,7 +650,9 @@ function ConversationMessageRow({
   const reactionsOnBubble = bubbled;
 
   const renderText = (block: MessageTextBlock, index: number) => {
-    const { cleanBody, context } = pointChat.parsePointChatContext(block.body);
+    const { cleanBody, context } = isAgent
+      ? { cleanBody: block.body, context: null }
+      : pointChat.parsePointChatContext(block.body);
     const sweep = entering && isAgent && !card && "message-text-sweep";
     return (
       <div

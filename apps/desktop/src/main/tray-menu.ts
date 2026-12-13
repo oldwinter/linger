@@ -969,7 +969,9 @@ export const trayMenu = (
               ? { accelerator: state.quickPanelAccelerator }
               : {}),
           },
-          ...(state.pointChatEnabled || state.pointChatAccelerator !== undefined
+          ...(state.pointChatEnabled === true ||
+          (state.pointChatEnabled === undefined &&
+            state.pointChatAccelerator !== undefined)
             ? [
                 {
                   kind: "action" as const,

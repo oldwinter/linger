@@ -792,12 +792,12 @@ private func isAXTrustedForWindows(probePID: Int) -> Bool {
     return false
 }
 
-private func enableElectronAccessibility(pid: Int) -> [String: Any] {
+private func enableElectronAccessibility(pid: Int, timeout: Float = 0.25) -> [String: Any] {
     guard pid > 0, pid <= Int(Int32.max), AXIsProcessTrusted() else {
         return ["applied": false, "reason": "not_trusted_or_invalid_pid"]
     }
     let app = AXUIElementCreateApplication(pid_t(pid))
-    AXUIElementSetMessagingTimeout(app, 0.25)
+    AXUIElementSetMessagingTimeout(app, timeout)
     let manualErr = AXUIElementSetAttributeValue(
         app,
         "AXManualAccessibility" as CFString,
@@ -1188,6 +1188,7 @@ private final class PointCachedEntry {
     let token: String
     let windowHit: PointWindowHit
     let nodes: [PointChainNode]
+    let hitWasSecure: Bool
     var depthIndex: Int
     var browserURL: String
 
@@ -1195,12 +1196,14 @@ private final class PointCachedEntry {
         token: String,
         windowHit: PointWindowHit,
         nodes: [PointChainNode],
+        hitWasSecure: Bool,
         depthIndex: Int,
         browserURL: String
     ) {
         self.token = token
         self.windowHit = windowHit
         self.nodes = nodes
+        self.hitWasSecure = hitWasSecure
         self.depthIndex = depthIndex
         self.browserURL = browserURL
     }
@@ -1222,16 +1225,22 @@ private final class PointQueryState {
             return
         }
         boostedPIDs.insert(pidKey)
-        _ = enableElectronAccessibility(pid: pid)
+        _ = enableElectronAccessibility(pid: pid, timeout: 0.04)
     }
 
-    func store(windowHit: PointWindowHit, nodes: [PointChainNode], browserURL: String) -> PointCachedEntry {
+    func store(
+        windowHit: PointWindowHit,
+        nodes: [PointChainNode],
+        hitWasSecure: Bool,
+        browserURL: String
+    ) -> PointCachedEntry {
         nextTokenSeq &+= 1
         let token = "pt_\(nextTokenSeq)"
         let entry = PointCachedEntry(
             token: token,
             windowHit: windowHit,
             nodes: nodes,
+            hitWasSecure: hitWasSecure,
             depthIndex: 0,
             browserURL: browserURL
         )
@@ -1372,17 +1381,20 @@ private func pointInspectElementSecurity(
     return (role: role, subrole: subrole, isSecure: isSecure, canReadValue: canReadValue)
 }
 
-private func pointChainIsSecure(_ nodes: [PointChainNode], fromIndex: Int) -> Bool {
-    guard fromIndex >= 0, fromIndex < nodes.count else {
-        return false
+private func pointChainIsSecure(_ nodes: [PointChainNode], hitWasSecure: Bool = false) -> Bool {
+    if hitWasSecure {
+        return true
     }
-    for idx in fromIndex..<nodes.count where nodes[idx].isSelfSecure {
+    for idx in 0..<nodes.count where nodes[idx].isSelfSecure {
         return true
     }
     return false
 }
 
-private func pointChainCanReadValue(_ nodes: [PointChainNode], fromIndex: Int) -> Bool {
+private func pointChainCanReadValue(_ nodes: [PointChainNode], fromIndex: Int, hitWasSecure: Bool = false) -> Bool {
+    if pointChainIsSecure(nodes, hitWasSecure: hitWasSecure) {
+        return false
+    }
     guard fromIndex >= 0, fromIndex < nodes.count else {
         return false
     }
@@ -1465,11 +1477,15 @@ private func pointCollectChain(
     hitElement: AXUIElement,
     windowHit: PointWindowHit,
     timeout: Float
-) -> (nodes: [PointChainNode], browserURL: String, resolvedWindowTitle: String) {
+) -> (nodes: [PointChainNode], hitWasSecure: Bool, browserURL: String, resolvedWindowTitle: String) {
     var current = hitElement
     AXUIElementSetMessagingTimeout(current, timeout)
+    var hitWasSecure = false
     var liftSteps = 0
     while liftSteps < 16 {
+        if pointInspectElementSecurity(current, timeout: timeout).isSecure {
+            hitWasSecure = true
+        }
         if let frame = axElementFrame(current), frame.width >= 4.0, frame.height >= 4.0 {
             break
         }
@@ -1490,6 +1506,9 @@ private func pointCollectChain(
     var cursor: AXUIElement? = current
     while let el = cursor, nodes.count < 16 {
         let info = pointInspectElementSecurity(el, timeout: timeout)
+        if info.isSecure {
+            hitWasSecure = true
+        }
         if info.role == "AXApplication" {
             break
         }
@@ -1518,14 +1537,23 @@ private func pointCollectChain(
         }
         cursor = pointAXCopyParent(el, timeout: timeout)
     }
-    return (nodes: nodes, browserURL: browserURL, resolvedWindowTitle: resolvedWindowTitle)
+    return (
+        nodes: nodes,
+        hitWasSecure: hitWasSecure,
+        browserURL: browserURL,
+        resolvedWindowTitle: resolvedWindowTitle
+    )
 }
 
 private func pointBuildHoverPayload(reqID: Any, entry: PointCachedEntry) -> [String: Any] {
     let idx = max(0, min(entry.nodes.count - 1, entry.depthIndex))
     let node = entry.nodes[idx]
-    let isSecure = pointChainIsSecure(entry.nodes, fromIndex: idx)
-    let canReadValue = pointChainCanReadValue(entry.nodes, fromIndex: idx)
+    let isSecure = pointChainIsSecure(entry.nodes, hitWasSecure: entry.hitWasSecure)
+    let canReadValue = pointChainCanReadValue(
+        entry.nodes,
+        fromIndex: idx,
+        hitWasSecure: entry.hitWasSecure
+    )
     AXUIElementSetMessagingTimeout(node.element, 0.020)
     let roleDescription = axStringAttr(node.element, kAXRoleDescriptionAttribute as CFString)
     let title = axStringAttr(node.element, kAXTitleAttribute as CFString)
@@ -1571,7 +1599,11 @@ private func pointBuildHoverPayload(reqID: Any, entry: PointCachedEntry) -> [Str
     ]
 }
 
-private func pointWindowFallbackHoverPayload(reqID: Any, windowHit: PointWindowHit) -> [String: Any] {
+private func pointWindowFallbackHoverPayload(
+    reqID: Any,
+    windowHit: PointWindowHit,
+    isSecure: Bool = false
+) -> [String: Any] {
     [
         "id": reqID,
         "ok": true,
@@ -1583,7 +1615,7 @@ private func pointWindowFallbackHoverPayload(reqID: Any, windowHit: PointWindowH
         "bundle_id": windowHit.bundleID,
         "app_path": windowHit.appPath,
         "window_title": windowHit.windowTitle,
-        "is_secure": false,
+        "is_secure": isSecure,
         "bounds": pointRectDict(windowHit.bounds),
         "depth_index": 0,
         "max_depth_index": 0,
@@ -1613,10 +1645,19 @@ private func pointElementAt(
     }
     let collected = pointCollectChain(hitElement: resolvedHit, windowHit: windowHit, timeout: 0.020)
     guard !collected.nodes.isEmpty else {
-        return pointWindowFallbackHoverPayload(reqID: reqID, windowHit: windowHit)
+        return pointWindowFallbackHoverPayload(
+            reqID: reqID,
+            windowHit: windowHit,
+            isSecure: collected.hitWasSecure
+        )
     }
     windowHit.windowTitle = collected.resolvedWindowTitle
-    let entry = state.store(windowHit: windowHit, nodes: collected.nodes, browserURL: collected.browserURL)
+    let entry = state.store(
+        windowHit: windowHit,
+        nodes: collected.nodes,
+        hitWasSecure: collected.hitWasSecure,
+        browserURL: collected.browserURL
+    )
     return pointBuildHoverPayload(reqID: reqID, entry: entry)
 }
 
@@ -1771,6 +1812,7 @@ private func pointExtractContext(
             return ["id": reqID, "ok": true, "found": false]
         }
         state.maybeBoostElectronAX(pid: windowHit.pid, bundleID: windowHit.bundleID)
+        var fallbackSecure = false
         if AXIsProcessTrusted(),
            windowHit.pid > 0,
            windowHit.pid <= Int(Int32.max),
@@ -1782,11 +1824,13 @@ private func pointExtractContext(
                let resolvedHit = hitEl,
                let chainTimeout = remainingTimeout(cap: 0.020) {
                 let collected = pointCollectChain(hitElement: resolvedHit, windowHit: windowHit, timeout: chainTimeout)
+                fallbackSecure = collected.hitWasSecure
                 if !collected.nodes.isEmpty {
                     windowHit.windowTitle = collected.resolvedWindowTitle
                     resolvedEntry = state.store(
                         windowHit: windowHit,
                         nodes: collected.nodes,
+                        hitWasSecure: collected.hitWasSecure,
                         browserURL: collected.browserURL
                     )
                 }
@@ -1812,7 +1856,7 @@ private func pointExtractContext(
                 "description": "",
                 "value": "",
                 "selected_text": "",
-                "is_secure": false,
+                "is_secure": fallbackSecure,
                 "bounds": pointRectDict(windowHit.bounds),
                 "surrounding": [],
                 "truncated": false,
@@ -1825,8 +1869,12 @@ private func pointExtractContext(
     }
     let idx = max(0, min(entry.nodes.count - 1, entry.depthIndex))
     let targetNode = entry.nodes[idx]
-    let isSecure = pointChainIsSecure(entry.nodes, fromIndex: idx)
-    let canReadValue = pointChainCanReadValue(entry.nodes, fromIndex: idx)
+    let isSecure = pointChainIsSecure(entry.nodes, hitWasSecure: entry.hitWasSecure)
+    let canReadValue = pointChainCanReadValue(
+        entry.nodes,
+        fromIndex: idx,
+        hitWasSecure: entry.hitWasSecure
+    )
 
     var truncated = false
     var roleDescription = ""
@@ -1871,7 +1919,7 @@ private func pointExtractContext(
 
     var surrounding: [[String: String]] = []
     var remainingChars = max(0, maxChars - value.count)
-    if maxSiblings > 0 {
+    if !isSecure && maxSiblings > 0 {
         var containers: [(container: AXUIElement, skipSelf: AXUIElement?)] = []
         let parentEl: AXUIElement?
         if idx + 1 < entry.nodes.count {

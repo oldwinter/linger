@@ -552,11 +552,7 @@
         font-size: 10.5px;
         font-weight: 550;
         white-space: nowrap;
-        max-width: 156px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        flex-shrink: 1;
-        min-width: 0;
+        flex-shrink: 0;
       }
 
       .privacy-badge[data-tone="ok"] {
@@ -1017,7 +1013,9 @@
         font-size: 12px;
         font-weight: 500;
         cursor: pointer;
-        flex: none;
+        flex: 0 1 auto;
+        min-width: 0;
+        max-width: 100%;
         transition: background-color 100ms var(--ease);
       }
 
@@ -1581,7 +1579,8 @@
       const CHAT_WIDTH = 448;
       const MIN_COMPOSER_HEIGHT = 112;
       const MAX_COMPOSER_HEIGHT = 440;
-      const CHAT_HEIGHT = 520;
+      const CHAT_HEIGHT = 480;
+      const MAX_RECORDING_SECONDS = 60;
       const ENVELOPE_PREFIX = "<!-- lingerx:point-chat:v1 ";
       const ENVELOPE_SUFFIX = " -->";
 
@@ -1666,6 +1665,9 @@
       let lastResizeWidth = 0;
       let lastResizeHeight = 0;
       let resizeRaf = 0;
+      let lastRenderedStreamKey = "";
+      let lastRenderedMsgCount = 0;
+      const cachedSummaryMedia = new Map();
 
       // Voice recording state
       let isRecording = false;
@@ -1676,6 +1678,8 @@
       let audioProcessor = null;
       let recordedChunks = [];
       let recordedSampleRate = 16000;
+      let recordedSampleCount = 0;
+      let recordingStopTimer = 0;
 
       const api = () => window.lingerPointChatCard;
 
@@ -1847,6 +1851,12 @@
         if (cardState.signedIn === false || cardState.connected === false) {
           return false;
         }
+        if (
+          cardState.airgapEnabled &&
+          (!agent || agent.blockedByAirgap || !agent.isLocal)
+        ) {
+          return false;
+        }
         if (agent?.blockedByAirgap) return false;
         return true;
       };
@@ -1908,6 +1918,12 @@
               a.target = "_blank";
               a.rel = "noopener noreferrer";
               a.textContent = linkMatch[1];
+              if (href.startsWith("https://") || href.startsWith("http://")) {
+                a.addEventListener("click", (ev) => {
+                  ev.preventDefault();
+                  void api()?.openExternalUrl?.(href);
+                });
+              }
               parent.appendChild(a);
             } else {
               parent.appendChild(document.createTextNode(token));
@@ -2156,14 +2172,23 @@
           byteOffset += 2;
         }
         const bytes = new Uint8Array(buffer);
-        let binary = "";
-        for (let i = 0; i < bytes.length; i += 1) {
-          binary += String.fromCharCode(bytes[i]);
+        const CHUNK_SIZE = 0x8000;
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+          const slice = bytes.subarray(
+            i,
+            Math.min(i + CHUNK_SIZE, bytes.length),
+          );
+          parts.push(String.fromCharCode.apply(null, slice));
         }
-        return btoa(binary);
+        return btoa(parts.join(""));
       };
 
       const cleanupAudioCapture = () => {
+        if (recordingStopTimer) {
+          clearTimeout(recordingStopTimer);
+          recordingStopTimer = 0;
+        }
         try {
           audioProcessor?.disconnect();
           audioSource?.disconnect();
@@ -2218,6 +2243,15 @@
               renderGuardBanner();
               return;
             }
+            const armFn = api()?.armDictation;
+            if (typeof armFn === "function") {
+              const armed = await armFn();
+              if (armed === false) {
+                localError = t("voiceUnavailable");
+                renderGuardBanner();
+                return;
+              }
+            }
             audioStream = await media.call(navigator.mediaDevices, {
               audio: true,
             });
@@ -2226,15 +2260,34 @@
             audioCtx = new AudioContextCtor();
             recordedSampleRate = audioCtx.sampleRate || 16000;
             recordedChunks = [];
+            recordedSampleCount = 0;
+            const maxSamples = Math.round(
+              recordedSampleRate * MAX_RECORDING_SECONDS,
+            );
             audioSource = audioCtx.createMediaStreamSource(audioStream);
             audioProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
             audioProcessor.onaudioprocess = (ev) => {
+              if (!isRecording) return;
               const input = ev.inputBuffer.getChannelData(0);
-              recordedChunks.push(new Float32Array(input));
+              const remaining = maxSamples - recordedSampleCount;
+              if (remaining <= 0) {
+                void toggleVoiceRecording();
+                return;
+              }
+              const slice =
+                input.length > remaining ? input.subarray(0, remaining) : input;
+              recordedChunks.push(new Float32Array(slice));
+              recordedSampleCount += slice.length;
+              if (recordedSampleCount >= maxSamples) {
+                void toggleVoiceRecording();
+              }
             };
             audioSource.connect(audioProcessor);
             audioProcessor.connect(audioCtx.destination);
             isRecording = true;
+            recordingStopTimer = setTimeout(() => {
+              if (isRecording) void toggleVoiceRecording();
+            }, MAX_RECORDING_SECONDS * 1000);
             renderMicButton();
             renderGuardBanner();
           } catch (err) {
@@ -2540,7 +2593,11 @@
           return;
         }
 
-        if (agent?.blockedByAirgap) {
+        if (
+          (cardState.airgapEnabled &&
+            (!agent || agent.blockedByAirgap || !agent.isLocal)) ||
+          agent?.blockedByAirgap
+        ) {
           guardBanner.hidden = false;
           guardBanner.dataset.tone = "danger";
           const local = availableLocalAgent();
@@ -2632,15 +2689,86 @@
         }
       };
 
+      const resolveMergedCaptureSummary = (msg, idx) => {
+        const rawSummary =
+          msg.captureSummary || (idx === 0 ? cardState.capture : null);
+        if (!rawSummary) return null;
+        const cacheKey = `${idx}:${rawSummary.appName || ""}:${rawSummary.label || ""}`;
+        const cached = cachedSummaryMedia.get(cacheKey);
+        const turnFallback = idx === 0 ? cardState.capture : null;
+        const appIconDataUrl =
+          rawSummary.appIconDataUrl ||
+          cached?.appIconDataUrl ||
+          turnFallback?.appIconDataUrl ||
+          undefined;
+        const screenshotDataUrl =
+          rawSummary.screenshotDataUrl ||
+          cached?.screenshotDataUrl ||
+          (rawSummary.screenshotAttached !== false
+            ? turnFallback?.screenshotDataUrl
+            : undefined) ||
+          undefined;
+        if (appIconDataUrl || screenshotDataUrl) {
+          cachedSummaryMedia.set(cacheKey, {
+            appIconDataUrl,
+            screenshotDataUrl,
+          });
+        }
+        return {
+          ...rawSummary,
+          ...(appIconDataUrl ? { appIconDataUrl } : {}),
+          ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
+        };
+      };
+
       const renderChatStream = () => {
         const isChat = cardState.stage === "chat";
         chatStream.hidden = !isChat;
-        if (!isChat) return;
+        if (!isChat) {
+          lastRenderedStreamKey = "";
+          lastRenderedMsgCount = 0;
+          return;
+        }
 
         const msgs = Array.isArray(cardState.messages)
           ? cardState.messages
           : [];
         const agent = selectedAgent();
+        const agentName = agent?.displayName || t("agentLabel");
+        const expandedKey = [...expandedMsgContextIds].sort().join(",");
+        const resolvedSummaries = msgs.map((msg, idx) =>
+          msg.role === "human" || msg.role === "user"
+            ? resolveMergedCaptureSummary(msg, idx)
+            : null,
+        );
+        const streamKey = JSON.stringify({
+          lang: MESSAGES.language,
+          agentName,
+          expandedKey,
+          msgs: msgs.map((m, idx) => [
+            m.id,
+            m.role,
+            m.body,
+            resolvedSummaries[idx]?.appName || "",
+            resolvedSummaries[idx]?.label || "",
+            resolvedSummaries[idx]?.appIconDataUrl || "",
+            resolvedSummaries[idx]?.screenshotDataUrl || "",
+          ]),
+        });
+        if (streamKey === lastRenderedStreamKey) {
+          return;
+        }
+
+        const prevScrollTop = chatStream.scrollTop;
+        const distFromBottom =
+          chatStream.scrollHeight -
+          chatStream.scrollTop -
+          chatStream.clientHeight;
+        const wasNearBottom =
+          lastRenderedMsgCount === 0 || distFromBottom <= 40;
+        lastRenderedStreamKey = streamKey;
+        lastRenderedMsgCount = msgs.length;
+
         chatStream.textContent = "";
 
         msgs.forEach((msg, idx) => {
@@ -2649,8 +2777,7 @@
           row.className = isHuman ? "msg msg-human" : "msg msg-agent";
 
           if (isHuman) {
-            const summary =
-              msg.captureSummary || (idx === 0 ? cardState.capture : null);
+            const summary = resolvedSummaries[idx];
             if (summary) {
               const chip = document.createElement("button");
               chip.type = "button";
@@ -2718,7 +2845,7 @@
             head.className = "msg-head";
             const author = document.createElement("span");
             author.className = "msg-author";
-            author.textContent = agent?.displayName || t("agentLabel");
+            author.textContent = agentName;
             const copyBtn = document.createElement("button");
             copyBtn.type = "button";
             copyBtn.className = "msg-copy-btn";
@@ -2745,7 +2872,11 @@
           chatStream.appendChild(row);
         });
 
-        chatStream.scrollTop = chatStream.scrollHeight;
+        if (wasNearBottom) {
+          chatStream.scrollTop = chatStream.scrollHeight;
+        } else {
+          chatStream.scrollTop = prevScrollTop;
+        }
       };
 
       const GENERIC_ACTIVITY_LABELS = new Set([
@@ -2791,6 +2922,14 @@
         } else {
           activityLabel.textContent = t("activityWorking");
         }
+      };
+
+      const updateAgentPopoverHighlight = () => {
+        const items = agentPopover.querySelectorAll(".popover-item");
+        items.forEach((el, i) => {
+          if (i === agentFocusIdx) el.dataset.selected = "true";
+          else delete el.dataset.selected;
+        });
       };
 
       const renderAgentPopover = () => {
@@ -2871,8 +3010,9 @@
           item.appendChild(tag);
 
           item.addEventListener("mouseenter", () => {
+            if (agentFocusIdx === idx) return;
             agentFocusIdx = idx;
-            renderAgentPopover();
+            updateAgentPopoverHighlight();
           });
           item.addEventListener("click", (ev) => {
             ev.stopPropagation();
@@ -3108,9 +3248,26 @@
         });
       });
 
+      const triggerOpenInMain = async () => {
+        localError = null;
+        localErrorMicAction = false;
+        try {
+          const res = await api()?.openInMain?.();
+          if (res && res.ok === false) {
+            localError = String(res.error || t("openInMainFailed"));
+            renderGuardBanner();
+            scheduleResize();
+          }
+        } catch {
+          localError = t("openInMainFailed");
+          renderGuardBanner();
+          scheduleResize();
+        }
+      };
+
       btnComposerClose.addEventListener("click", () => api()?.close?.());
       btnChatClose.addEventListener("click", () => api()?.close?.());
-      btnOpenMain.addEventListener("click", () => api()?.openInMain?.());
+      btnOpenMain.addEventListener("click", () => void triggerOpenInMain());
       btnStop.addEventListener("click", () => api()?.cancelRun?.());
       btnRepoint.addEventListener("click", () => api()?.repoint?.());
       btnMic.addEventListener("click", () => void toggleVoiceRecording());
@@ -3202,7 +3359,7 @@
 
         if (mod && lower === "o" && !event.shiftKey && !event.altKey) {
           event.preventDefault();
-          api()?.openInMain?.();
+          void triggerOpenInMain();
           return;
         }
 
@@ -3232,13 +3389,13 @@
           if (count > 0 && event.key === "ArrowDown") {
             event.preventDefault();
             agentFocusIdx = (agentFocusIdx + 1) % count;
-            renderAgentPopover();
+            updateAgentPopoverHighlight();
             return;
           }
           if (count > 0 && event.key === "ArrowUp") {
             event.preventDefault();
             agentFocusIdx = (agentFocusIdx - 1 + count) % count;
-            renderAgentPopover();
+            updateAgentPopoverHighlight();
             return;
           }
           if (count > 0 && event.key === "Enter") {

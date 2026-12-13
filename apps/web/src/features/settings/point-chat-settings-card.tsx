@@ -356,8 +356,14 @@ export function PointChatSettingsCard({
     (entry) => entry.id === "screen_recording",
   );
 
+  const anotherMeAgent = agents.find((agent) => agent.isAnotherMe);
+  const otherAgents = agents.filter((agent) => !agent.isAnotherMe);
   const selectedAgentValue =
-    settings.defaultAgentActorId || DEFAULT_AGENT_VALUE;
+    !settings.defaultAgentActorId ||
+    settings.defaultAgentActorId === DEFAULT_AGENT_VALUE ||
+    (anotherMeAgent && settings.defaultAgentActorId === anotherMeAgent.actorId)
+      ? DEFAULT_AGENT_VALUE
+      : settings.defaultAgentActorId;
 
   async function handlePermissionAction(entry: DesktopPermissionOverviewEntry) {
     if (!permissionsBridge) return;
@@ -659,7 +665,7 @@ export function PointChatSettingsCard({
             <SelectItem value={DEFAULT_AGENT_VALUE}>
               {t(m.defaultAgentAnotherMe)}
             </SelectItem>
-            {agents.map((agent) => (
+            {otherAgents.map((agent) => (
               <SelectItem key={agent.actorId} value={agent.actorId}>
                 {agent.displayName}
               </SelectItem>

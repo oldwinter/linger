@@ -950,6 +950,7 @@
         positionCursorVisuals(pointerClientX, pointerClientY);
       };
 
+      let activeHoverToken = null;
       const runHoverQuery = async () => {
         if (hoverInFlight || !queuedHoverPoint) return;
         if (overlayState.stage !== "picking" || isDragging) {
@@ -967,6 +968,7 @@
         try {
           const result = await hoverFn(toGlobalPoint(point.x, point.y));
           if (overlayState.stage === "picking" && !isDragging) {
+            activeHoverToken = result?.token || null;
             hoveredPayload = result || null;
             renderStage();
           }
@@ -999,11 +1001,12 @@
       };
 
       const handleAdjustScope = async (delta) => {
+        const token = hoveredPayload?.token || activeHoverToken;
         if (
           overlayState.stage !== "picking" ||
           isDragging ||
           scopeInFlight ||
-          !hoveredPayload?.token
+          !token
         ) {
           return;
         }
@@ -1011,9 +1014,11 @@
         if (typeof adjustFn !== "function") return;
         scopeInFlight = true;
         try {
-          const next = await adjustFn({ token: hoveredPayload.token, delta });
+          const next = await adjustFn({ token, delta });
           if (next && overlayState.stage === "picking" && !isDragging) {
-            hoveredPayload = next;
+            activeHoverToken = next.token || token;
+            hoveredPayload =
+              next.bounds && boundsIntersectsDisplay(next.bounds) ? next : null;
             renderStage();
           }
         } catch {
@@ -1091,7 +1096,7 @@
           const width = Math.round(Math.abs(event.clientX - dragStartX));
           const height = Math.round(Math.abs(event.clientY - dragStartY));
           marqueeBox.hidden = true;
-          if (width >= 4 && height >= 4) {
+          if (width >= 8 && height >= 8) {
             const origin = getDisplayOrigin();
             api()?.commitRegion?.({
               bounds: {
@@ -1107,18 +1112,22 @@
           return;
         }
 
+        const targetBounds = hoveredPayload?.bounds;
+        if (
+          !targetBounds ||
+          hoveredPayload?.found === false ||
+          targetBounds.width < 4 ||
+          targetBounds.height < 4
+        ) {
+          renderStage();
+          return;
+        }
         const globalPt = toGlobalPoint(event.clientX, event.clientY);
-        const bounds = hoveredPayload?.bounds || {
-          x: globalPt.x,
-          y: globalPt.y,
-          width: 1,
-          height: 1,
-        };
         const commitPayload = {
           ...(hoveredPayload?.token ? { token: hoveredPayload.token } : {}),
           x: globalPt.x,
           y: globalPt.y,
-          bounds,
+          bounds: targetBounds,
           mode: hoveredPayload?.mode || "element",
         };
         api()?.commitElement?.(commitPayload);
@@ -1133,7 +1142,7 @@
         "wheel",
         (event) => {
           if (overlayState.stage !== "picking" || isDragging) return;
-          if (!hoveredPayload?.token) return;
+          if (!(hoveredPayload?.token || activeHoverToken)) return;
           wheelDeltaAccum += event.deltaY;
           if (Math.abs(wheelDeltaAccum) >= WHEEL_STEP_PX) {
             const delta = wheelDeltaAccum < 0 ? 1 : -1;
@@ -1186,8 +1195,10 @@
           pointerDown = false;
           if (overlayState.stage !== "picking") {
             hoveredPayload = null;
+            activeHoverToken = null;
           }
         } else if (overlayState.stage === "picking" && "hover" in next) {
+          activeHoverToken = next.hover?.token || null;
           hoveredPayload =
             next.hover?.bounds && boundsIntersectsDisplay(next.hover.bounds)
               ? next.hover

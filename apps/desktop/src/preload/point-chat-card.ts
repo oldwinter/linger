@@ -74,6 +74,13 @@ const api: LingerPointChatCardApi = {
       POINT_CHAT_IPC.cardOpenPermission,
       kind,
     ) as Promise<void>,
+  armDictation: () =>
+    ipcRenderer.invoke(POINT_CHAT_IPC.cardArmDictation) as Promise<boolean>,
+  openExternalUrl: (url) =>
+    ipcRenderer.invoke(
+      POINT_CHAT_IPC.cardOpenExternalUrl,
+      url,
+    ) as Promise<boolean>,
   transcribeWav: (input) =>
     ipcRenderer.invoke(POINT_CHAT_IPC.cardTranscribeWav, input) as Promise<
       | { readonly ok: true; readonly transcript: string }

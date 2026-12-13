@@ -26,6 +26,8 @@ export const POINT_CHAT_MAX_ENVELOPE_BYTES = 4096;
 
 const SECURE_ROLES = new Set([
   "axsecuretextfield",
+  "axsecuretextarea",
+  "axpasswordfield",
   "securetextfield",
   "password",
   "passwordbox",
@@ -34,7 +36,16 @@ const SECURE_ROLES = new Set([
 ]);
 
 const SENSITIVE_URL_PARAM_RE =
-  /(?:^|[_.-])(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|key|secret|client[_-]?secret|password|passwd|passphrase|auth|authorization|session|session[_-]?id|sig|signature|code|jwt|cookie|credential|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)$/i;
+  /(?:^|[_.-])(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|key|secret|client[_-]?secret|password|passwd|passphrase|auth|authorization|session|session[_-]?id|sessionid|sig|signature|code|jwt|cookie|credential|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)$/i;
+
+const SCHEMELESS_HOST_URL_RE =
+  /^(?:[^\s/?#@]+@)?[A-Za-z0-9.-]+(?::\d{1,5})?(?:[/?#].*)?$/u;
+
+const NON_HOST_URI_SCHEME_RE =
+  /^(?:mailto|data|javascript|blob|about|file|tel|urn):/i;
+
+const FALLBACK_URL_PARAM_SECRET_RE =
+  /([?&#](?:[\w.-]{0,32}[_.-])?(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|key|secret|client[_-]?secret|password|passwd|passphrase|auth|authorization|session|session[_-]?id|sessionid|sig|signature|code|jwt|cookie|credential|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)=)[^&#\s"'<>]+/gi;
 
 const REDACTED_MARKER_RE = /\[REDACTED(?:_PRIVATE_KEY)?\]/g;
 
@@ -80,10 +91,17 @@ export function isSecureFieldIndicator(input: {
   return SECURE_ROLES.has(role) || SECURE_ROLES.has(subrole);
 }
 
-function truncateChars(value: string, maxChars: number): string {
+export function truncateCodePoints(value: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
   if (value.length <= maxChars) return value;
-  if (maxChars <= 1) return value.slice(0, Math.max(0, maxChars));
-  return `${value.slice(0, maxChars - 1)}\u2026`;
+  const codePoints = Array.from(value);
+  if (codePoints.length <= maxChars) return value;
+  if (maxChars <= 1) return codePoints.slice(0, maxChars).join("");
+  return `${codePoints.slice(0, maxChars - 1).join("")}\u2026`;
+}
+
+function truncateChars(value: string, maxChars: number): string {
+  return truncateCodePoints(value, maxChars);
 }
 
 function truncateUtf8Bytes(value: string, maxBytes: number): string {
@@ -118,8 +136,32 @@ export function sanitizeBrowserUrl(raw: string): {
   if (!trimmed) return { value: "", redactions: 0 };
   let redactions = 0;
   let working = trimmed;
-  try {
-    const parsed = new URL(trimmed);
+  let parsed: URL | null = null;
+  let syntheticScheme = false;
+  const looksSchemelessHost =
+    !trimmed.includes("://") &&
+    !NON_HOST_URI_SCHEME_RE.test(trimmed) &&
+    SCHEMELESS_HOST_URL_RE.test(trimmed) &&
+    (trimmed.includes(".") ||
+      trimmed.includes("@") ||
+      trimmed.toLowerCase().startsWith("localhost"));
+  if (looksSchemelessHost) {
+    try {
+      parsed = new URL(`https://${trimmed}`);
+      syntheticScheme = true;
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed) {
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (parsed) {
     if (parsed.username || parsed.password) {
       parsed.username = "";
       parsed.password = "";
@@ -137,8 +179,11 @@ export function sanitizeBrowserUrl(raw: string): {
     }
     if (parsed.hash && parsed.hash.length > 1) {
       const hashBody = parsed.hash.slice(1);
-      if (hashBody.includes("=")) {
-        const hashParams = new URLSearchParams(hashBody);
+      const qIdx = hashBody.indexOf("?");
+      const hashPrefix = qIdx >= 0 ? hashBody.slice(0, qIdx) : "";
+      const hashQuery = qIdx >= 0 ? hashBody.slice(qIdx + 1) : hashBody;
+      if (hashQuery.includes("=")) {
+        const hashParams = new URLSearchParams(hashQuery);
         let hashChanged = false;
         for (const key of [...hashParams.keys()]) {
           if (SENSITIVE_URL_PARAM_RE.test(key)) {
@@ -149,13 +194,30 @@ export function sanitizeBrowserUrl(raw: string): {
         }
         if (hashChanged) {
           const remaining = hashParams.toString();
-          parsed.hash = remaining ? `#${remaining}` : "";
+          if (qIdx >= 0) {
+            parsed.hash = remaining
+              ? `#${hashPrefix}?${remaining}`
+              : hashPrefix
+                ? `#${hashPrefix}`
+                : "";
+          } else {
+            parsed.hash = remaining ? `#${remaining}` : "";
+          }
         }
       }
     }
-    working = parsed.toString();
-  } catch {
-    // Non-standard or partial URL string; fall through to diagnostic redaction.
+    working = syntheticScheme
+      ? parsed.toString().replace(/^https:\/\//u, "")
+      : parsed.toString();
+  } else {
+    const scrubbedParams = working.replace(
+      FALLBACK_URL_PARAM_SECRET_RE,
+      "$1[REDACTED]",
+    );
+    if (scrubbedParams !== working) {
+      redactions += countRedactions(working, scrubbedParams);
+      working = scrubbedParams;
+    }
   }
   const redacted = redactDiagnostics(working);
   redactions += countRedactions(working, redacted);

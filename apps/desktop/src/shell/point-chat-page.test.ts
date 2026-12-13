@@ -293,6 +293,52 @@ describe("point-chat-overlay.html pointer snapping, marquee drag, locked stage, 
       bounds: { x: 1100, y: 220, width: 160, height: 100 },
     });
 
+    // Bare-desktop click when no target is hovered MUST NOT commit a 1x1 rect,
+    // and tiny < 8x8 marquee drag MUST NOT commit a region.
+    stateCb?.({ stage: "picking", hover: null });
+    commitElement.mockClear();
+    commitRegion.mockClear();
+    stage.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        button: 0,
+        clientX: 40,
+        clientY: 40,
+        bubbles: true,
+      }),
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointerup", {
+        button: 0,
+        clientX: 40,
+        clientY: 40,
+        bubbles: true,
+      }),
+    );
+    expect(commitElement).not.toHaveBeenCalled();
+
+    // Secondary-display ArrowUp still adjusts scope when Display 1 has no local
+    // intersecting hover but received Display 2's active hover token via state.
+    adjustScope.mockClear();
+    stateCb?.({
+      stage: "picking",
+      hover: {
+        token: "tok-disp2",
+        bounds: { x: 2600, y: 200, width: 200, height: 48 },
+        mode: "element",
+        appName: "VS Code",
+        label: "Editor",
+        scopeDepth: 0,
+        maxScopeDepth: 2,
+        isSecure: false,
+      },
+    });
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(adjustScope).toHaveBeenCalledWith({ token: "tok-disp2", delta: 1 });
+
     // Locked stage hides cursor pill, banner, and context pill while preserving locked highlight.
     stateCb?.({
       stage: "locked",
@@ -329,9 +375,13 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     const submit = vi.fn(async () => ({ ok: true }));
     const cancelRun = vi.fn();
     const repoint = vi.fn();
-    const openInMain = vi.fn();
+    const openInMain = vi.fn(
+      async (): Promise<{ ok: boolean; error?: string }> => ({ ok: true }),
+    );
     const signIn = vi.fn();
     const openPermission = vi.fn();
+    const armDictation = vi.fn(async () => true);
+    const openExternalUrl = vi.fn(async () => true);
     const transcribeWav = vi.fn(
       async (_req: { audioWavBase64: string; language?: string }) => ({
         ok: true,
@@ -418,6 +468,8 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
         openInMain,
         signIn,
         openPermission,
+        armDictation,
+        openExternalUrl,
         transcribeWav,
         resize,
         close,
@@ -497,6 +549,8 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     micBtn.click();
     await Promise.resolve();
     await Promise.resolve();
+    await Promise.resolve();
+    expect(armDictation).toHaveBeenCalledOnce();
     expect(micBtn.dataset.recording).toBe("true");
     capturedHandler?.({
       inputBuffer: {
@@ -590,6 +644,94 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     const links = [...stream.querySelectorAll("a")];
     expect(links).toHaveLength(1);
     expect(links[0]!.href).toBe("https://example.com/");
+    links[0]!.click();
+    expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/");
+
+    // P2-2: Polling identical messages MUST NOT rebuild #chat-stream DOM nodes.
+    const firstMsgEl = stream.firstElementChild;
+    stateCb?.({
+      ...baseState,
+      stage: "chat",
+      selectedAgentActorId: "agent-local",
+      sideChatId: "sc-1",
+      activeRun: {
+        runId: "run-1",
+        status: "running",
+        activityKind: "reading",
+        activityLabel: "Reading context…",
+      },
+      messages: [
+        {
+          id: "m1",
+          role: "human",
+          body: "Check the error trace",
+          createdAt: "2026-12-14T00:00:00Z",
+          captureSummary: baseState.capture,
+        },
+        {
+          id: "m2",
+          role: "agent",
+          body: [
+            "### Diagnosis",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            "| Status | **OK** |",
+            "",
+            "Avoid `<img src=x onerror=alert(1)>` and [bad](javascript:alert(1)) or [docs](https://example.com).",
+            "",
+            "```ts",
+            "const ok = true;",
+            "```",
+          ].join("\n"),
+          createdAt: "2026-12-14T00:00:01Z",
+        },
+      ],
+    });
+    expect(stream.firstElementChild).toBe(firstMsgEl);
+
+    // P2-2: Agent popover mouseenter updates data-selected without rebuilding DOM nodes.
+    document.getElementById("btn-chat-agent")!.click();
+    const popover = document.getElementById("agent-popover")!;
+    const popItems = [...popover.querySelectorAll(".popover-item")];
+    expect(popItems).toHaveLength(2);
+    popItems[0]!.dispatchEvent(new MouseEvent("mouseenter"));
+    expect(popover.querySelector(".popover-item")).toBe(popItems[0]);
+    expect((popItems[0] as HTMLElement).dataset.selected).toBe("true");
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+
+    // P1-7 & P0-3: Air-Gap with empty agents list fails closed (cannot submit) & shows Air-Gap blocked badge.
+    stateCb?.({
+      ...baseState,
+      stage: "chat",
+      airgapEnabled: true,
+      agents: [],
+      selectedAgentActorId: null,
+    });
+    expect(document.getElementById("chat-privacy-badge")?.textContent).toBe(
+      "Air-Gap blocked",
+    );
+    input.value = "Try empty agents";
+    input.dispatchEvent(new Event("input"));
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Restore active run to verify Escape stops run before closing.
+    stateCb?.({
+      ...baseState,
+      stage: "chat",
+      selectedAgentActorId: "agent-local",
+      sideChatId: "sc-1",
+      activeRun: {
+        runId: "run-1",
+        status: "running",
+        activityKind: "reading",
+        activityLabel: "Reading context…",
+      },
+    });
 
     // Escape stops active run before closing window.
     document.dispatchEvent(
@@ -598,11 +740,22 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(cancelRun).toHaveBeenCalledOnce();
     expect(close).not.toHaveBeenCalled();
 
-    // Cmd+O opens in main, Cmd+Shift+P re-points.
+    // P1-7: Cmd+O surfaces promote failure in the guard banner instead of discarding it silently.
+    openInMain.mockResolvedValueOnce({
+      ok: false,
+      error: "Promote failed (503)",
+    });
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "o", metaKey: true, bubbles: true }),
     );
+    await Promise.resolve();
+    await Promise.resolve();
     expect(openInMain).toHaveBeenCalledOnce();
+    expect(document.getElementById("guard-banner")?.hidden).toBe(false);
+    expect(document.getElementById("guard-banner")?.textContent).toContain(
+      "Promote failed (503)",
+    );
+
     document.dispatchEvent(
       new KeyboardEvent("keydown", {
         key: "p",

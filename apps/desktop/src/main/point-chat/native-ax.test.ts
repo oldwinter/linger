@@ -395,13 +395,60 @@ describe("createPointNativeBridge", () => {
     expect(extracted?.isSecure).toBe(true);
     expect(extracted?.value).toBe("");
     expect(extracted?.selectedText).toBe("");
+    // P0-4: When target itself is secure, surrounding sibling context MUST be stripped completely.
+    expect(extracted?.surrounding).toEqual([]);
+  });
+
+  it("filters out secure siblings on non-secure targets while preserving safe siblings", async () => {
+    const helperPath = writeFakeHelper(`
+      import readline from "node:readline";
+
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        process.stdout.write(JSON.stringify({
+          id: req.id,
+          ok: true,
+          found: true,
+          kind: "ax_element",
+          app_name: "Login",
+          role: "AXButton",
+          title: "Sign In",
+          value: "",
+          selected_text: "",
+          is_secure: false,
+          bounds: { x: 10, y: 20, width: 100, height: 30 },
+          surrounding: [
+            { role: "AXStaticText", text: "Email" },
+            { role: "AXSecureTextField", text: "leaked-sibling-secret" },
+            { role: "password text", text: "leaked-linux-secret" },
+            { role: "AXButton", text: "Help" },
+          ],
+          truncated: false,
+        }) + "\\n");
+      });
+    `);
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log: createSilentLog(),
+      }),
+    );
+    const extracted = await bridge.extractContext({
+      x: 15,
+      y: 25,
+      excludePids: [],
+    });
+    expect(extracted?.isSecure).toBe(false);
     expect(extracted?.surrounding).toEqual([
-      { role: "AXStaticText", text: "Password" },
-      { role: "AXButton", text: "Sign In" },
+      { role: "AXStaticText", text: "Email" },
+      { role: "AXButton", text: "Help" },
     ]);
   });
 
-  it("recovers cleanly after a request timeout by restarting the wedged helper", async () => {
+  it("keeps helper alive across transient timeouts and restarts only after 3 consecutive timeouts", async () => {
     const dir = tempDirectory();
     const pidLog = path.join(dir, "pids.txt");
     const helperPath = writeFakeHelper(`
@@ -414,7 +461,7 @@ describe("createPointNativeBridge", () => {
       rl.on("line", (line) => {
         const req = JSON.parse(line);
         if (req.x === 999) {
-          // Intentionally hang past the 80ms hover timeout.
+          // Intentionally hang past hoverTimeoutMs.
           return;
         }
         process.stdout.write(JSON.stringify({
@@ -437,12 +484,28 @@ describe("createPointNativeBridge", () => {
       createPointNativeBridge({
         platform: "darwin",
         helperBinaryPath: helperPath,
+        hoverTimeoutMs: 50,
+        maxConsecutiveTimeouts: 3,
         log,
       }),
     );
 
-    const timedOut = await bridge.hoverAt({ x: 999, y: 10, excludePids: [] });
-    expect(timedOut).toBeNull();
+    // 1st and 2nd timeouts must NOT kill/respawn the resident helper.
+    expect(await bridge.hoverAt({ x: 999, y: 10, excludePids: [] })).toBeNull();
+    expect(await bridge.hoverAt({ x: 999, y: 10, excludePids: [] })).toBeNull();
+    let pids = readFileSync(pidLog, "utf8").trim().split("\n");
+    expect(pids.length).toBe(1);
+
+    // Successful response resets consecutive timeout counter without respawning.
+    const healthy = await bridge.hoverAt({ x: 100, y: 20, excludePids: [] });
+    expect(healthy?.token).toBe("pt_recovered");
+    pids = readFileSync(pidLog, "utf8").trim().split("\n");
+    expect(pids.length).toBe(1);
+
+    // 3 consecutive timeouts tear down and respawn the wedged helper cleanly.
+    expect(await bridge.hoverAt({ x: 999, y: 10, excludePids: [] })).toBeNull();
+    expect(await bridge.hoverAt({ x: 999, y: 10, excludePids: [] })).toBeNull();
+    expect(await bridge.hoverAt({ x: 999, y: 10, excludePids: [] })).toBeNull();
     expect(log.warn).toHaveBeenCalled();
 
     const recovered = await bridge.hoverAt({ x: 123, y: 45, excludePids: [] });
@@ -455,9 +518,25 @@ describe("createPointNativeBridge", () => {
       height: 40,
     });
 
-    const pids = readFileSync(pidLog, "utf8").trim().split("\n");
+    pids = readFileSync(pidLog, "utf8").trim().split("\n");
     expect(pids.length).toBe(2);
     expect(pids[0]).not.toBe(pids[1]);
+  });
+
+  it("embeds full-chain secure checks, DWMWA_CLOAKED, and descendant UIA hit-testing in Windows/Linux scripts", () => {
+    const src = readFileSync(
+      path.join(
+        path.dirname(new URL(import.meta.url).pathname),
+        "native-ax.ts",
+      ),
+      "utf8",
+    );
+    expect(src).toContain("DWMWA_CLOAKED");
+    expect(src).toContain("FindDeepestAt");
+    expect(src).toContain("IsChainSecure(e.Chain)");
+    expect(src).toContain("if (!secure && maxSiblings > 0)");
+    expect(src).toContain("def chain_secure(chain):");
+    expect(src).toContain("if not sec and max_sibs > 0:");
   });
 
   it("terminates the child automatically after idleTimeoutMs and respawns lazily", async () => {

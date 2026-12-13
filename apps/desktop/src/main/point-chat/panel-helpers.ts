@@ -37,6 +37,19 @@ export function configurePointChatPanelLayer(
   }
 }
 
+function isExactPointChatCardUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === "app:" &&
+      parsed.host === "point-chat" &&
+      parsed.pathname === "/chat"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function installPointChatPermissionHandlers(
   pages: Session,
   options: {
@@ -44,21 +57,23 @@ export function installPointChatPermissionHandlers(
     readonly permissions?: DesktopPermissionHost;
     readonly isActiveForAudio: (webContents: WebContents | null) => boolean;
     readonly currentStage: () => PointChatStage;
+    readonly isDictationArmed: () => boolean;
   },
 ): void {
-  const isAllowedAudioMedia = (
+  const isAllowedAudioContext = (
     webContents: WebContents | null,
     permission: string,
     requestingUrl: string,
-    mediaTypes?: readonly string[],
   ): boolean => {
     const stage = options.currentStage();
+    const contentsUrl = webContents?.getURL?.();
     return (
       permission === "media" &&
       options.isActiveForAudio(webContents) &&
-      requestingUrl.startsWith(POINT_CHAT_CARD_URL) &&
-      (stage === "composer" || stage === "chat") &&
-      (!mediaTypes || mediaTypes.every((t) => t === "audio"))
+      options.isDictationArmed() &&
+      isExactPointChatCardUrl(requestingUrl) &&
+      (!contentsUrl || isExactPointChatCardUrl(contentsUrl)) &&
+      (stage === "composer" || stage === "chat")
     );
   };
 
@@ -67,13 +82,13 @@ export function installPointChatPermissionHandlers(
       const meta = details as
         | { mediaType?: string; requestingUrl?: string }
         | undefined;
-      if (meta?.mediaType && meta.mediaType !== "audio") return false;
+      if (meta?.mediaType !== "audio") return false;
       const url =
         meta?.requestingUrl ||
         (requestingOrigin === "app://point-chat"
-          ? POINT_CHAT_CARD_URL
+          ? webContents?.getURL?.() || POINT_CHAT_CARD_URL
           : requestingOrigin);
-      return isAllowedAudioMedia(webContents, permission, url);
+      return isAllowedAudioContext(webContents, permission, url);
     },
   );
 
@@ -82,12 +97,17 @@ export function installPointChatPermissionHandlers(
       const meta = details as
         | { mediaTypes?: readonly string[]; requestingUrl?: string }
         | undefined;
+      const mediaTypes = meta?.mediaTypes;
+      const audioOnly =
+        Array.isArray(mediaTypes) &&
+        mediaTypes.length > 0 &&
+        mediaTypes.every((t) => t === "audio");
       if (
-        !isAllowedAudioMedia(
+        !audioOnly ||
+        !isAllowedAudioContext(
           webContents,
           permission,
           meta?.requestingUrl ?? "",
-          meta?.mediaTypes,
         )
       ) {
         callback(false);

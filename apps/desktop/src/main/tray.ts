@@ -597,7 +597,7 @@ export class TrayModule implements Module, DesktopTrayHost {
           : DEFAULT_QUICK_NOTE_ACCELERATOR,
         ...(pointChat
           ? {
-              pointChatEnabled: true,
+              pointChatEnabled: config.pointChat?.enabled !== false,
               pointChatAccelerator: pointChatShortcut
                 ? pointChatShortcut.enabled
                   ? pointChatShortcut.accelerator

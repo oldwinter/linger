@@ -96,6 +96,8 @@ export interface PointNativeBridgeOptions {
   };
   readonly physicalToDipRect?: (rect: NativePointRect) => NativePointRect;
   readonly idleTimeoutMs?: number;
+  readonly hoverTimeoutMs?: number;
+  readonly maxConsecutiveTimeouts?: number;
 }
 
 interface BridgeLogger {
@@ -128,8 +130,10 @@ interface QueuedHoverRequest {
 const READY_PROTOCOL = "linger-cg-query-v1";
 const DARWIN_READY_TIMEOUT_MS = 2_000;
 const WIN32_POWERSHELL_READY_TIMEOUT_MS = 4_000;
-const HOVER_TIMEOUT_MS = 80;
-const ADJUST_DEPTH_TIMEOUT_MS = 80;
+const DARWIN_HOVER_TIMEOUT_MS = 300;
+const WIN32_HOVER_TIMEOUT_MS = 550;
+const LINUX_HOVER_TIMEOUT_MS = 300;
+const DEFAULT_MAX_CONSECUTIVE_TIMEOUTS = 3;
 const EXTRACT_CONTEXT_TIMEOUT_MS = 350;
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const MAX_STDOUT_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -166,6 +170,8 @@ public static class LingerPointUIA {
   [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
   [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+  [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+  private const int DWMWA_CLOAKED = 14;
   [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
   private class WinInfo { public IntPtr Hwnd; public int Pid; public string AppName; public string AppPath; public string Title; public Rect Bounds; }
   private class Entry { public string Token; public WinInfo Win; public List<AutomationElement> Chain; public int Depth; }
@@ -193,6 +199,8 @@ public static class LingerPointUIA {
     WinInfo found = null; int selfPid = Process.GetCurrentProcess().Id;
     EnumWindows((hwnd, lp) => {
       if (!IsWindowVisible(hwnd)) return true;
+      int cloaked = 0;
+      try { if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) return true; } catch {}
       uint pidRaw; GetWindowThreadProcessId(hwnd, out pidRaw); int pid = (int)pidRaw;
       if (pid <= 0 || pid == selfPid || excluded.Contains(pid)) return true;
       RECT rc; if (!GetWindowRect(hwnd, out rc)) return true;
@@ -207,11 +215,50 @@ public static class LingerPointUIA {
     }, IntPtr.Zero);
     return found;
   }
+  private static AutomationElement FindDeepestAt(AutomationElement root, double x, double y, int maxNodes, int budgetMs) {
+    if (root == null) return null;
+    var sw = Stopwatch.StartNew();
+    var walker = TreeWalker.ControlViewWalker;
+    AutomationElement best = root;
+    double bestArea = double.MaxValue;
+    try {
+      var rr = root.Current.BoundingRectangle;
+      if (!rr.IsEmpty && rr.Width >= 4 && rr.Height >= 4) bestArea = rr.Width * rr.Height;
+    } catch {}
+    var queue = new Queue<Tuple<AutomationElement, int>>();
+    queue.Enqueue(Tuple.Create(root, 0));
+    int visited = 0;
+    while (queue.Count > 0 && visited < maxNodes && sw.ElapsedMilliseconds < budgetMs) {
+      var item = queue.Dequeue();
+      var cur = item.Item1;
+      int depth = item.Item2;
+      if (depth >= 12) continue;
+      AutomationElement child = null;
+      try { child = walker.GetFirstChild(cur); } catch {}
+      while (child != null && visited < maxNodes && sw.ElapsedMilliseconds < budgetMs) {
+        visited++;
+        AutomationElement next = null;
+        try { next = walker.GetNextSibling(child); } catch {}
+        try {
+          if (!child.Current.IsOffscreen) {
+            var r = child.Current.BoundingRectangle;
+            if (!r.IsEmpty && r.Width >= 4 && r.Height >= 4 && x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom) {
+              double area = r.Width * r.Height;
+              if (area <= bestArea) { best = child; bestArea = area; }
+              queue.Enqueue(Tuple.Create(child, depth + 1));
+            }
+          }
+        } catch {}
+        child = next;
+      }
+    }
+    return best;
+  }
   private static bool IsElemSecure(AutomationElement el) {
     try { return el.Current.IsPassword; } catch { return true; }
   }
-  private static bool IsChainSecure(List<AutomationElement> chain, int fromIdx) {
-    for (int i = fromIdx; i < chain.Count; i++) if (IsElemSecure(chain[i])) return true;
+  private static bool IsChainSecure(List<AutomationElement> chain) {
+    for (int i = 0; i < chain.Count; i++) if (IsElemSecure(chain[i])) return true;
     return false;
   }
   private static List<AutomationElement> CollectChain(AutomationElement hit) {
@@ -254,7 +301,7 @@ public static class LingerPointUIA {
   }
   private static Dictionary<string, object> HoverPayload(object id, Entry e) {
     int idx = Math.Max(0, Math.Min(e.Chain.Count - 1, e.Depth));
-    var el = e.Chain[idx]; bool secure = IsChainSecure(e.Chain, idx);
+    var el = e.Chain[idx]; bool secure = IsChainSecure(e.Chain);
     string role = ""; string desc = ""; string title = ""; Rect rect = e.Win.Bounds;
     try { role = el.Current.ControlType.ProgrammaticName ?? ""; } catch {}
     try { title = el.Current.Name ?? ""; } catch {}
@@ -285,8 +332,8 @@ public static class LingerPointUIA {
     var win = FindWindowAt(x, y, ex);
     if (win == null) return new Dictionary<string, object> { {"id", id}, {"ok", true}, {"found", false} };
     try {
-      var hit = AutomationElement.FromPoint(new Point(x, y));
-      if (hit != null && ex.Contains(hit.Current.ProcessId)) hit = AutomationElement.FromHandle(win.Hwnd);
+      var winEl = AutomationElement.FromHandle(win.Hwnd);
+      var hit = FindDeepestAt(winEl, x, y, 160, 180);
       if (hit != null) {
         var chain = CollectChain(hit);
         if (chain.Count > 0) return HoverPayload(id, Store(win, chain));
@@ -315,8 +362,8 @@ public static class LingerPointUIA {
       var win = FindWindowAt(x, y, ex);
       if (win == null) return new Dictionary<string, object> { {"id", id}, {"ok", true}, {"found", false} };
       try {
-        var hit = AutomationElement.FromPoint(new Point(x, y));
-        if (hit != null && ex.Contains(hit.Current.ProcessId)) hit = AutomationElement.FromHandle(win.Hwnd);
+        var winEl = AutomationElement.FromHandle(win.Hwnd);
+        var hit = FindDeepestAt(winEl, x, y, 160, 180);
         if (hit != null) { var chain = CollectChain(hit); if (chain.Count > 0) e = Store(win, chain); }
       } catch {}
       if (e == null) {
@@ -329,7 +376,7 @@ public static class LingerPointUIA {
       }
     }
     int idx = Math.Max(0, Math.Min(e.Chain.Count - 1, e.Depth));
-    var el = e.Chain[idx]; bool secure = IsChainSecure(e.Chain, idx);
+    var el = e.Chain[idx]; bool secure = IsChainSecure(e.Chain);
     string role = ""; string title = ""; string desc = ""; Rect rect = e.Win.Bounds;
     try { role = el.Current.ControlType.ProgrammaticName ?? ""; } catch {}
     try { title = el.Current.Name ?? ""; } catch {}
@@ -341,38 +388,40 @@ public static class LingerPointUIA {
     bool truncated = valTrunc || selTrunc;
     var surrounding = new List<Dictionary<string, string>>();
     int remChars = Math.Max(0, maxChars - val.Length);
-    var walker = TreeWalker.ControlViewWalker;
-    var containers = new List<Tuple<AutomationElement, AutomationElement>>();
-    AutomationElement parent = idx + 1 < e.Chain.Count ? e.Chain[idx + 1] : null;
-    if (parent != null) {
-      containers.Add(Tuple.Create<AutomationElement, AutomationElement>(parent, null));
-      AutomationElement gp = idx + 2 < e.Chain.Count ? e.Chain[idx + 2] : null;
-      if (gp != null) containers.Add(Tuple.Create(gp, parent));
-    }
-    foreach (var spec in containers) {
-      if (sw.ElapsedMilliseconds >= 180) { truncated = true; break; }
-      AutomationElement child = null;
-      try { child = walker.GetFirstChild(spec.Item1); } catch {}
-      while (child != null) {
+    if (!secure && maxSiblings > 0) {
+      var walker = TreeWalker.ControlViewWalker;
+      var containers = new List<Tuple<AutomationElement, AutomationElement>>();
+      AutomationElement parent = idx + 1 < e.Chain.Count ? e.Chain[idx + 1] : null;
+      if (parent != null) {
+        containers.Add(Tuple.Create<AutomationElement, AutomationElement>(parent, null));
+        AutomationElement gp = idx + 2 < e.Chain.Count ? e.Chain[idx + 2] : null;
+        if (gp != null) containers.Add(Tuple.Create(gp, parent));
+      }
+      foreach (var spec in containers) {
         if (sw.ElapsedMilliseconds >= 180) { truncated = true; break; }
-        AutomationElement next = null;
-        try { next = walker.GetNextSibling(child); } catch {}
-        bool skip = false;
-        try { skip = Automation.Compare(child, el) || (spec.Item2 != null && Automation.Compare(child, spec.Item2)); } catch {}
-        if (!skip && !IsElemSecure(child)) {
-          if (surrounding.Count >= maxSiblings || remChars <= 0) { truncated = true; break; }
-          bool itemTrunc; string t = ""; string v = ReadVal(child, Math.Min(320, remChars), out itemTrunc);
-          try { t = child.Current.Name ?? ""; } catch {}
-          string text = string.IsNullOrWhiteSpace(t) ? v : (string.IsNullOrWhiteSpace(v) || t == v ? t : t + " " + v);
-          bool clipped; text = Trunc(text, Math.Min(320, remChars), out clipped);
-          if (!string.IsNullOrEmpty(text)) {
-            if (itemTrunc || clipped) truncated = true;
-            string cRole = ""; try { cRole = child.Current.ControlType.ProgrammaticName ?? ""; } catch {}
-            surrounding.Add(new Dictionary<string, string> { {"role", cRole}, {"text", text} });
-            remChars = Math.Max(0, remChars - text.Length);
+        AutomationElement child = null;
+        try { child = walker.GetFirstChild(spec.Item1); } catch {}
+        while (child != null) {
+          if (sw.ElapsedMilliseconds >= 180) { truncated = true; break; }
+          AutomationElement next = null;
+          try { next = walker.GetNextSibling(child); } catch {}
+          bool skip = false;
+          try { skip = Automation.Compare(child, el) || (spec.Item2 != null && Automation.Compare(child, spec.Item2)); } catch {}
+          if (!skip && !IsElemSecure(child)) {
+            if (surrounding.Count >= maxSiblings || remChars <= 0) { truncated = true; break; }
+            bool itemTrunc; string t = ""; string v = ReadVal(child, Math.Min(320, remChars), out itemTrunc);
+            try { t = child.Current.Name ?? ""; } catch {}
+            string text = string.IsNullOrWhiteSpace(t) ? v : (string.IsNullOrWhiteSpace(v) || t == v ? t : t + " " + v);
+            bool clipped; text = Trunc(text, Math.Min(320, remChars), out clipped);
+            if (!string.IsNullOrEmpty(text)) {
+              if (itemTrunc || clipped) truncated = true;
+              string cRole = ""; try { cRole = child.Current.ControlType.ProgrammaticName ?? ""; } catch {}
+              surrounding.Add(new Dictionary<string, string> { {"role", cRole}, {"text", text} });
+              remChars = Math.Max(0, remChars - text.Length);
+            }
           }
+          child = next;
         }
-        child = next;
       }
     }
     return new Dictionary<string, object> {
@@ -528,13 +577,13 @@ def lookup_entry(tok):
         order.append(tok)
     return e
 
-def chain_secure(chain, idx):
-    return any(is_secure(n) for n in chain[idx:])
+def chain_secure(chain):
+    return any(is_secure(n) for n in chain)
 
 def hover_payload(rid, e):
     idx = max(0, min(len(e["chain"]) - 1, e["depth"]))
     el = e["chain"][idx]
-    sec = chain_secure(e["chain"], idx)
+    sec = chain_secure(e["chain"])
     val = "" if sec else get_text(el, 240)[0]
     return {
         "id": rid, "ok": True, "found": True, "kind": "ax_element", "token": e["token"],
@@ -584,41 +633,42 @@ for line in sys.stdin:
             else:
                 idx = max(0, min(len(e["chain"]) - 1, e["depth"]))
                 el = e["chain"][idx]
-                sec = chain_secure(e["chain"], idx)
+                sec = chain_secure(e["chain"])
                 val, vt = ("", False) if sec else get_text(el, max_chars)
                 sel, st = ("", False) if sec else get_selected(el, max_chars)
                 trunc = vt or st
                 surrounding = []
                 rem = max(0, max_chars - len(val))
-                containers = []
-                if idx + 1 < len(e["chain"]):
-                    containers.append((e["chain"][idx + 1], None))
-                if idx + 2 < len(e["chain"]):
-                    containers.append((e["chain"][idx + 2], e["chain"][idx + 1]))
-                for cont, skip_node in containers:
-                    if time.monotonic() >= deadline:
-                        trunc = True
-                        break
-                    for child in cont:
+                if not sec and max_sibs > 0:
+                    containers = []
+                    if idx + 1 < len(e["chain"]):
+                        containers.append((e["chain"][idx + 1], None))
+                    if idx + 2 < len(e["chain"]):
+                        containers.append((e["chain"][idx + 2], e["chain"][idx + 1]))
+                    for cont, skip_node in containers:
                         if time.monotonic() >= deadline:
                             trunc = True
                             break
-                        if child is None or child == el or (skip_node is not None and child == skip_node):
-                            continue
-                        if is_secure(child):
-                            continue
-                        if len(surrounding) >= max_sibs or rem <= 0:
-                            trunc = True
-                            break
-                        cap = min(320, rem)
-                        cval, ct = get_text(child, cap)
-                        cname = (getattr(child, "name", "") or "").strip()
-                        txt = (cname if cname else cval.strip())[:cap]
-                        if txt:
-                            if ct or len(cname) > cap:
+                        for child in cont:
+                            if time.monotonic() >= deadline:
                                 trunc = True
-                            surrounding.append({"role": child.getRoleName() or "", "text": txt})
-                            rem = max(0, rem - len(txt))
+                                break
+                            if child is None or child == el or (skip_node is not None and child == skip_node):
+                                continue
+                            if is_secure(child):
+                                continue
+                            if len(surrounding) >= max_sibs or rem <= 0:
+                                trunc = True
+                                break
+                            cap = min(320, rem)
+                            cval, ct = get_text(child, cap)
+                            cname = (getattr(child, "name", "") or "").strip()
+                            txt = (cname if cname else cval.strip())[:cap]
+                            if txt:
+                                if ct or len(cname) > cap:
+                                    trunc = True
+                                surrounding.append({"role": child.getRoleName() or "", "text": txt})
+                                rem = max(0, rem - len(txt))
                 out = {
                     "id": rid, "ok": True, "found": True, "kind": "ax_element", "pid": e["pid"],
                     "app_name": getattr(e["app"], "name", "") or "",
@@ -752,7 +802,8 @@ function parseExtractedContext(
   const isSecure = isSecureMetadata(raw);
   const kind: "ax_element" | "window_fallback" =
     raw.kind === "ax_element" ? "ax_element" : "window_fallback";
-  const rawSurrounding = Array.isArray(raw.surrounding) ? raw.surrounding : [];
+  const rawSurrounding =
+    !isSecure && Array.isArray(raw.surrounding) ? raw.surrounding : [];
   const surrounding: NativeSurroundingItem[] = [];
   for (const item of rawSurrounding) {
     if (!item || typeof item !== "object") continue;
@@ -858,12 +909,15 @@ class JsonLinePointBridge implements PointNativeBridge {
     rect: NativePointRect,
   ) => NativePointRect;
   private readonly idleTimeoutMs: number;
+  private readonly hoverTimeoutMs: number;
+  private readonly maxConsecutiveTimeouts: number;
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
   private startPromise: Promise<boolean> | null = null;
   private stdoutBuffer = "";
   private nextRequestSeq = 0;
+  private consecutiveTimeouts = 0;
   private readonly pending = new Map<string, PendingRpc>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -882,6 +936,8 @@ class JsonLinePointBridge implements PointNativeBridge {
       };
       readonly physicalToDipRect?: (rect: NativePointRect) => NativePointRect;
       readonly idleTimeoutMs: number;
+      readonly hoverTimeoutMs: number;
+      readonly maxConsecutiveTimeouts: number;
     },
   ) {
     this.spec = spec;
@@ -889,6 +945,8 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.dipToPhysicalPoint = options.dipToPhysicalPoint;
     this.physicalToDipRect = options.physicalToDipRect;
     this.idleTimeoutMs = options.idleTimeoutMs;
+    this.hoverTimeoutMs = options.hoverTimeoutMs;
+    this.maxConsecutiveTimeouts = options.maxConsecutiveTimeouts;
   }
 
   async warmup(): Promise<void> {
@@ -935,7 +993,7 @@ class JsonLinePointBridge implements PointNativeBridge {
         token: input.token,
         delta: input.delta,
       },
-      ADJUST_DEPTH_TIMEOUT_MS,
+      this.hoverTimeoutMs,
     );
     return raw ? parseHoverResult(raw, this.physicalToDipRect) : null;
   }
@@ -1022,7 +1080,7 @@ class JsonLinePointBridge implements PointNativeBridge {
             y: pt.y,
             exclude_pids: current.input.excludePids,
           },
-          HOVER_TIMEOUT_MS,
+          this.hoverTimeoutMs,
         );
         const parsed = raw
           ? parseHoverResult(raw, this.physicalToDipRect)
@@ -1100,6 +1158,7 @@ class JsonLinePointBridge implements PointNativeBridge {
 
       this.child = child;
       this.ready = false;
+      this.consecutiveTimeouts = 0;
       this.stdoutBuffer = "";
 
       const readyTimer = setTimeout(() => {
@@ -1225,6 +1284,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     if (!entry) return;
     this.pending.delete(idKey);
     clearTimeout(entry.timer);
+    this.consecutiveTimeouts = 0;
 
     if (msg.ok === false) {
       if (msg.error === "unsupported_op") {
@@ -1266,12 +1326,17 @@ class JsonLinePointBridge implements PointNativeBridge {
     return new Promise<Record<string, unknown> | null>((resolve) => {
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
+        this.consecutiveTimeouts += 1;
         this.log?.warn("point-chat native helper request timed out", {
           op: body.op,
           timeoutMs,
+          consecutiveTimeouts: this.consecutiveTimeouts,
         });
         resolve(null);
-        if (this.child === activeChild) {
+        if (
+          this.child === activeChild &&
+          this.consecutiveTimeouts >= this.maxConsecutiveTimeouts
+        ) {
           this.teardownChild(true);
         }
       }, timeoutMs);
@@ -1296,6 +1361,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     if (this.child !== exited) return;
     this.child = null;
     this.ready = false;
+    this.consecutiveTimeouts = 0;
     this.stdoutBuffer = "";
     this.clearIdleTimer();
     this.failAllPending();
@@ -1315,6 +1381,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     const child = this.child;
     this.child = null;
     this.ready = false;
+    this.consecutiveTimeouts = 0;
     this.stdoutBuffer = "";
     this.failAllPending();
     if (!child) return;
@@ -1379,6 +1446,22 @@ export function createPointNativeBridge(
     Number.isFinite(options.idleTimeoutMs)
       ? Math.max(10, Math.trunc(options.idleTimeoutMs))
       : DEFAULT_IDLE_TIMEOUT_MS;
+  const defaultHoverTimeoutMs =
+    options.platform === "win32"
+      ? WIN32_HOVER_TIMEOUT_MS
+      : options.platform === "linux"
+        ? LINUX_HOVER_TIMEOUT_MS
+        : DARWIN_HOVER_TIMEOUT_MS;
+  const hoverTimeoutMs =
+    typeof options.hoverTimeoutMs === "number" &&
+    Number.isFinite(options.hoverTimeoutMs)
+      ? Math.max(20, Math.trunc(options.hoverTimeoutMs))
+      : defaultHoverTimeoutMs;
+  const maxConsecutiveTimeouts =
+    typeof options.maxConsecutiveTimeouts === "number" &&
+    Number.isFinite(options.maxConsecutiveTimeouts)
+      ? Math.max(1, Math.trunc(options.maxConsecutiveTimeouts))
+      : DEFAULT_MAX_CONSECUTIVE_TIMEOUTS;
   const applyCoordTransforms =
     options.platform === "win32" || options.platform === "linux";
   return new JsonLinePointBridge(spec, {
@@ -1390,5 +1473,7 @@ export function createPointNativeBridge(
       ? options.physicalToDipRect
       : undefined,
     idleTimeoutMs,
+    hoverTimeoutMs,
+    maxConsecutiveTimeouts,
   });
 }

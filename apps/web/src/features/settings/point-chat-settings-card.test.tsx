@@ -170,9 +170,13 @@ describe("PointChatSettingsCard", () => {
       }),
     );
 
-    // Select default target Agent
+    // Select default target Agent — verify Another Me is deduplicated (rendered once, not twice)
     const agentSelect = screen.getByLabelText("Default target Agent");
     fireEvent.click(agentSelect);
+    const anotherMeOptions = await screen.findAllByRole("option", {
+      name: /Another Me/i,
+    });
+    expect(anotherMeOptions).toHaveLength(1);
     fireEvent.click(
       await screen.findByRole("option", { name: "Code Reviewer" }),
     );

@@ -37,7 +37,7 @@ const pointInputSchema = z
 
 const scopeDeltaSchema = z
   .object({
-    token: z.string().trim().min(1).max(256),
+    token: z.string().trim().min(1).max(256).optional(),
     delta: z.union([z.literal(-1), z.literal(1)]),
   })
   .strict();
@@ -108,6 +108,8 @@ const resizeSchema = z
   })
   .strict();
 
+const externalUrlSchema = z.string().trim().min(1).max(2_048);
+
 export interface PointChatDesktopHost {
   getSettings(): PointChatSettingsState;
   updateSettings(patch: PointChatSettingsPatch): PointChatSettingsState;
@@ -125,7 +127,7 @@ export interface PointChatWindowIpcHost {
     readonly y: number;
   }): Promise<PointChatHoverPayload | null>;
   adjustScope(input: {
-    token: string;
+    token?: string;
     delta: -1 | 1;
   }): Promise<PointChatHoverPayload | null>;
   commitElement(input: {
@@ -155,6 +157,8 @@ export interface PointChatWindowIpcHost {
   repoint(): Promise<void>;
   openInMain(): Promise<{ readonly ok: boolean; readonly error?: string }>;
   signIn(): void;
+  armDictation(): boolean;
+  openExternalUrl(url: string): Promise<boolean>;
   transcribeWav(input: {
     audioWavBase64: string;
     language?: string;
@@ -353,6 +357,21 @@ export function registerPointChatWindowIpc(
     },
   );
 
+  ipcMain.handle(POINT_CHAT_IPC.cardArmDictation, (event) => {
+    requireCard(event);
+    return host.armDictation();
+  });
+
+  ipcMain.handle(
+    POINT_CHAT_IPC.cardOpenExternalUrl,
+    (event, rawUrl: unknown) => {
+      requireCard(event);
+      const parsed = externalUrlSchema.safeParse(rawUrl);
+      if (!parsed.success) return false;
+      return host.openExternalUrl(parsed.data);
+    },
+  );
+
   ipcMain.handle(
     POINT_CHAT_IPC.cardTranscribeWav,
     (event, rawInput: unknown) => {
@@ -400,6 +419,8 @@ export function registerPointChatWindowIpc(
     ipcMain.removeHandler(POINT_CHAT_IPC.cardRepoint);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardOpenInMain);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardOpenPermission);
+    ipcMain.removeHandler(POINT_CHAT_IPC.cardArmDictation);
+    ipcMain.removeHandler(POINT_CHAT_IPC.cardOpenExternalUrl);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardTranscribeWav);
     ipcMain.removeListener(POINT_CHAT_IPC.cardSignIn, onCardSignIn);
     ipcMain.removeListener(POINT_CHAT_IPC.cardResize, onCardResize);
