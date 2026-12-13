@@ -25,6 +25,10 @@ export interface TrayIconSpec {
   // Active Computer Use session: macOS switches to a non-template mark with a
   // vivid Linger purple indicator dot; other platforms switch the dot purple.
   readonly computerUseActive?: boolean;
+  // Pending Needs You items: macOS cuts a monochrome attention dot into the
+  // bottom-right corner of the template mark; other platforms switch the dot
+  // to an attention amber hue.
+  readonly needsYouActive?: boolean;
   // Whether the macOS menu bar is currently dark so the non-template mark
   // renders white instead of ink black.
   readonly darkMenuBar?: boolean;
@@ -41,6 +45,7 @@ const LINGER_PURPLE_DARK: Rgb = [185, 142, 255]; // #B98EFF
 const LINGER_PURPLE_TOP: Rgb = [165, 122, 242]; // #A57AF2
 const LINGER_PURPLE_BOTTOM: Rgb = [122, 69, 208]; // #7A45D0
 const LINGER_SHADOW_RIM: Rgb = [25, 10, 50];
+const NEEDS_YOU_DOT: Rgb = [245, 158, 11]; // #F59E0B
 const DOT: Record<StatusTone, Rgb> = {
   online: [47, 158, 68],
   busy: [238, 110, 40],
@@ -75,7 +80,10 @@ const union =
 const BADGE_X = 12.6;
 const BADGE_Y = 12.6;
 const badgeClearance = circle(BADGE_X, BADGE_Y, 3.6);
-const badge = (tone: StatusTone): Shape | undefined => {
+const badge = (
+  tone: StatusTone,
+  needsYouActive?: boolean,
+): Shape | undefined => {
   if (tone === "error") {
     const disc = circle(BADGE_X, BADGE_Y, 2.8);
     const mark = union(
@@ -83,6 +91,9 @@ const badge = (tone: StatusTone): Shape | undefined => {
       circle(BADGE_X, 14.2, 0.6),
     );
     return (x, y) => Math.max(disc(x, y), -mark(x, y));
+  }
+  if (needsYouActive && (tone === "online" || tone === "busy")) {
+    return circle(BADGE_X, BADGE_Y, 2.35);
   }
   return undefined;
 };
@@ -139,7 +150,7 @@ export const renderTrayIcon = (spec: TrayIconSpec): Buffer => {
       return encodePng(size, rgba);
     }
     // Template images carry state in shape and alpha only.
-    const status = badge(tone);
+    const status = badge(tone, spec.needsYouActive);
     const alpha = tone === "offline" || tone === "setup" ? 0.45 : 1;
     for (let y = 0; y < size; y++)
       for (let x = 0; x < size; x++) {
@@ -160,7 +171,11 @@ export const renderTrayIcon = (spec: TrayIconSpec): Buffer => {
     : tone === "busy"
       ? [1.9, 2.3, 2.7][(spec.frame ?? 0) % 3]!
       : 2.6;
-  const dotColor = spec.computerUseActive ? LINGER_PURPLE_LIGHT : DOT[tone];
+  const dotColor = spec.computerUseActive
+    ? LINGER_PURPLE_LIGHT
+    : spec.needsYouActive && (tone === "online" || tone === "busy")
+      ? NEEDS_YOU_DOT
+      : DOT[tone];
   const dot = circle(12.8, 12.8, dotRadius);
   for (let y = 0; y < size; y++)
     for (let x = 0; x < size; x++) {

@@ -27,6 +27,7 @@ import {
   diagnosticsEntry,
   excludedFromDiagnostics,
   homeRedactor,
+  readRecentRedactedLogs,
   redactDiagnostics,
 } from "./diagnostics.js";
 import { savedSecretValues } from "./provider-keys.js";
@@ -1365,5 +1366,92 @@ describe("collectDiagnostics", () => {
       "resolved_at",
       "schema",
     ]);
+  });
+});
+
+describe("readRecentRedactedLogs", () => {
+  it("reads the newest regular log files, skips symlinks, redacts secrets and home paths, and respects maxBytes", async () => {
+    const root = tempDirectory();
+    const userHome = path.join(root, "people", "alice");
+    const home = path.join(userHome, ".linger");
+    const logsDir = path.join(root, "userData", "logs");
+    mkdirSync(logsDir, { recursive: true });
+
+    // Saved provider key that must never leak into copied logs.
+    write(
+      path.join(home, "instances", "desktop", "user.env"),
+      "SONIOX_API_KEY=soniox-secret-copy-99\n",
+    );
+
+    const oldLog = path.join(logsDir, "old.log");
+    const olderLog = path.join(logsDir, "older.log");
+    const midLog = path.join(logsDir, "mid.log");
+    const newestLog = path.join(logsDir, "main.log");
+    write(oldLog, "very old entry\n");
+    write(olderLog, "older entry\n");
+    write(midLog, `connected home=${userHome}/work token=secret-abc\n`);
+    write(
+      newestLog,
+      "authorization: Bearer jwt-top-secret soniox-secret-copy-99\nhealthy line\n",
+    );
+    write(path.join(logsDir, "ignore.txt"), "non-log file\n");
+
+    const now = Date.now() / 1000;
+    utimesSync(oldLog, now - 400, now - 400);
+    utimesSync(olderLog, now - 300, now - 300);
+    utimesSync(midLog, now - 200, now - 200);
+    utimesSync(newestLog, now - 100, now - 100);
+
+    // Symlink must be ignored so local file disclosure is impossible.
+    const outsideFile = path.join(root, "outside.secret");
+    write(outsideFile, "OUTSIDE_SECRET_DO_NOT_READ\n");
+    if (process.platform !== "win32") {
+      symlinkSync(outsideFile, path.join(logsDir, "linked.log"));
+    }
+
+    const result = await readRecentRedactedLogs({
+      logsDir,
+      homes: [home],
+      userHome,
+      maxBytes: 24_000,
+    });
+    expect(result).not.toBeNull();
+    expect(result).toContain("=== main.log ===");
+    expect(result).toContain("=== mid.log ===");
+    expect(result).toContain("healthy line");
+    // Only the 3 newest logs are included; oldest is dropped.
+    expect(result).not.toContain("very old entry");
+    expect(result).not.toContain("non-log file");
+    expect(result).not.toContain("OUTSIDE_SECRET_DO_NOT_READ");
+    expect(result).not.toContain("jwt-top-secret");
+    expect(result).not.toContain("soniox-secret-copy-99");
+    expect(result).not.toContain(userHome);
+    expect(result).toContain("~/work");
+
+    // Tight byte cap truncates cleanly without exceeding budget significantly.
+    const small = await readRecentRedactedLogs({
+      logsDir,
+      homes: [home],
+      userHome,
+      maxBytes: 100,
+    });
+    expect(small).not.toBeNull();
+    expect(Buffer.byteLength(small!, "utf8")).toBeLessThanOrEqual(200);
+  });
+
+  it("returns null when the logs directory is missing or has no log files", async () => {
+    const root = tempDirectory();
+    expect(
+      await readRecentRedactedLogs({
+        logsDir: path.join(root, "missing"),
+        homes: [],
+      }),
+    ).toBeNull();
+
+    const emptyLogs = path.join(root, "empty");
+    mkdirSync(emptyLogs, { recursive: true });
+    expect(
+      await readRecentRedactedLogs({ logsDir: emptyLogs, homes: [] }),
+    ).toBeNull();
   });
 });
