@@ -100,6 +100,11 @@ export function useOpenResult({
         onClose();
         return;
       }
+      if (result.command.action === "new-helper") {
+        onClose();
+        window.dispatchEvent(new CustomEvent("linger:new-helper"));
+        return;
+      }
       if (result.command.action === "new-room") {
         onClose();
         window.dispatchEvent(new CustomEvent("linger:new-room"));

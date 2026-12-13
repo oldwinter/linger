@@ -47,7 +47,7 @@ export function RoomChatTimelineSection({
 }: RoomChatTimelineSectionProps) {
   const translation = useTranslation();
   const { t } = translation;
-  const { onForkToSideChat } = useRoomOutletContext();
+  const { onForkToSideChat, onSaveHelperSnippet } = useRoomOutletContext();
   const {
     actorItems,
     linkedInTimeline,
@@ -332,6 +332,22 @@ export function RoomChatTimelineSection({
         onCreateIssueMessage={setCreateIssueMessage}
         onForkToSideChat={onForkToSideChat}
         onForwardMessage={setForwardMessage}
+        onSaveToHelper={
+          onSaveHelperSnippet
+            ? (message) => {
+                const text = message.raw_message?.trim();
+                if (!text) return;
+                const author =
+                  actions.actorDisplayNames[message.author.id] ??
+                  message.author.display_name;
+                onSaveHelperSnippet({
+                  content: text,
+                  initialTopic: text.slice(0, 36).trim(),
+                  sourceLabel: author || room.name,
+                });
+              }
+            : undefined
+        }
         onMentionAuthor={isChannelRoom ? undefined : interactions.mentionAuthor}
         onOpenMessageFile={navigation.openMessageFile}
         onOpenArtifact={navigation.previewArtifact}

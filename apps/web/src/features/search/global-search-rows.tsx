@@ -35,6 +35,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkspaceFileIcon } from "@/features/library/workspace-file-icon";
+import { HelperPurposeBadge } from "@/features/helpers/helper-purpose-badge";
 import { AgentHostTag } from "@/features/rooms/agent-computer-badge";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { RoomAvatar } from "@/features/rooms/members/room-avatar";
@@ -329,10 +330,15 @@ function TargetRowContent({
             </span>
           ) : null}
           {target.kind === "agent" ? <AgentTag /> : null}
+          {target.kind === "agent" && target.helperPurpose ? (
+            <HelperPurposeBadge purpose={target.helperPurpose} />
+          ) : null}
           {target.kind === "agent" && agentComputer ? (
             <AgentHostTag identity={agentComputer} />
           ) : null}
-          {(target.kind === "message" || target.kind === "room") &&
+          {(target.kind === "message" ||
+            target.kind === "room" ||
+            target.kind === "agent") &&
           target.archived ? (
             <ArchivedTag />
           ) : null}
@@ -409,6 +415,7 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "who-is-awake") return FlashIcon;
   if (id === "catch-up") return SparklesIcon;
   if (id === "cycle-theme") return Sun03Icon;
+  if (id === "new-helper") return SparklesIcon;
   if (id === "new-room") return Message01Icon;
   if (id === "new-work-item") return DashboardSquare01Icon;
   if (id === "new-document") return LibrariesIcon;

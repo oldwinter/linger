@@ -1,0 +1,452 @@
+import {
+  Archive02Icon,
+  ArchiveRestoreIcon,
+  ArrowDown01Icon,
+  BookOpen01Icon,
+  CheckmarkCircle02Icon,
+  Clock01Icon,
+  PlusSignIcon,
+  SparklesIcon,
+  Target02Icon,
+} from "@hugeicons/core-free-icons";
+import { useMemo, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import type {
+  TeamHubDocument,
+  TeamHubRoutine,
+  TeamHubWorkItem,
+} from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import {
+  summarizeHelperGoals,
+  type HelperProfileSummary,
+} from "./helper-model";
+import { helpersMessages as m } from "./helpers.messages";
+
+export interface HelperMaterialEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly preview?: string;
+}
+
+/**
+ * Extracts readable material headings from an Agent's real memory markdown and
+ * linked Room documents so "Ask anytime" helpers surface real reference sources.
+ */
+export function parseHelperMaterialEntries({
+  documents = [],
+  memoryMarkdown = "",
+}: {
+  readonly documents?: readonly TeamHubDocument[];
+  readonly memoryMarkdown?: string;
+}): HelperMaterialEntry[] {
+  const entries: HelperMaterialEntry[] = [];
+  for (const doc of documents) {
+    if (doc?.id && doc.title) {
+      entries.push({ id: `doc:${doc.id}`, title: doc.title });
+    }
+  }
+  const sections = memoryMarkdown.split(/^###\s+/mu).slice(1);
+  for (let index = 0; index < sections.length; index += 1) {
+    const raw = sections[index] ?? "";
+    const [firstLine, ...rest] = raw.split("\n");
+    const heading = firstLine?.trim();
+    if (!heading) continue;
+    const preview = rest
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("Source:"))
+      .join(" ")
+      .slice(0, 120);
+    entries.push({
+      id: `mem:${index}:${heading}`,
+      preview: preview || undefined,
+      title: heading,
+    });
+  }
+  return entries;
+}
+
+/**
+ * Compact, collapsible, Raycast-polished real-data workspace strip mounted
+ * gently inside a Helper's Direct Room without disturbing chat, drafts, or
+ * right-sidebar tabs.
+ * Legacy Agents without a purpose and not archived render nothing here so
+ * existing chat experience stays 100% intact.
+ */
+export function HelperWorkspaceBar({
+  activeRunsCount = 0,
+  documents = [],
+  helper,
+  memoryMarkdown = "",
+  onAddGoal,
+  onAddMaterial,
+  onCompleteGoal,
+  onConfigureReminders,
+  onInspectGoal,
+  onRestore,
+  onReuseExperience,
+  pendingDecisionsCount = 0,
+  routines = [],
+  workItems = [],
+}: {
+  readonly activeRunsCount?: number;
+  readonly documents?: readonly TeamHubDocument[];
+  readonly helper: HelperProfileSummary;
+  readonly memoryMarkdown?: string;
+  readonly onAddGoal?: () => void;
+  readonly onAddMaterial?: () => void;
+  readonly onCompleteGoal?: (item: TeamHubWorkItem) => void;
+  readonly onConfigureReminders?: () => void;
+  readonly onInspectGoal?: (item: TeamHubWorkItem) => void;
+  readonly onRestore?: () => void;
+  readonly onReuseExperience?: () => void;
+  readonly pendingDecisionsCount?: number;
+  readonly routines?: readonly TeamHubRoutine[];
+  readonly workItems?: readonly TeamHubWorkItem[];
+}) {
+  const t = useT();
+  const [expanded, setExpanded] = useState(false);
+
+  const goalSummary = useMemo(
+    () =>
+      summarizeHelperGoals({
+        activeRunsCount,
+        pendingDecisionCardsCount: pendingDecisionsCount,
+        workItems,
+      }),
+    [activeRunsCount, pendingDecisionsCount, workItems],
+  );
+  const enabledRoutines = useMemo(
+    () => routines.filter((routine) => routine.enabled),
+    [routines],
+  );
+  const materials = useMemo(
+    () => parseHelperMaterialEntries({ documents, memoryMarkdown }),
+    [documents, memoryMarkdown],
+  );
+
+  // Legacy agents without an explicit helper purpose stay completely unobtrusive.
+  if (!helper.archived && !helper.purpose) {
+    return null;
+  }
+
+  // Archived helper read-only summary bar
+  if (helper.archived) {
+    return (
+      <section
+        aria-label={t(m.archivedReadOnlyBadge)}
+        className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/45 px-3.5 py-2.5 text-xs"
+        data-testid="helper-workspace-bar"
+      >
+        <div className="flex min-w-0 items-center gap-2 text-app-muted">
+          <Icon className="shrink-0" icon={Archive02Icon} size={14} />
+          <span className="truncate font-medium text-foreground">
+            {t(m.archivedReadOnlyBadge)}
+          </span>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {onReuseExperience ? (
+            <Button
+              onClick={onReuseExperience}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={SparklesIcon} size={13} />
+              {t(m.reuseExperienceAction)}
+            </Button>
+          ) : null}
+          {helper.canArchive && onRestore ? (
+            <Button
+              onClick={onRestore}
+              size="compact"
+              tone="primary"
+              type="button"
+            >
+              <Icon icon={ArchiveRestoreIcon} size={13} />
+              {t(m.restoreHelperAction)}
+            </Button>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
+
+  // Ongoing helper: Reminders (never auto-enabled)
+  if (helper.purpose === "ongoing") {
+    const activeCount = enabledRoutines.length;
+    return (
+      <section
+        aria-label={t(m.workspaceOngoingHeading)}
+        className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2 text-xs shadow-outline"
+        data-testid="helper-workspace-bar"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-lake-500/15 text-lake-700">
+            <Icon icon={Clock01Icon} size={13} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-medium text-foreground">
+              {activeCount > 0
+                ? t(m.workspaceRemindersOn, { count: activeCount })
+                : t(m.workspaceRemindersOff)}
+            </p>
+            {helper.expectation ? (
+              <p className="truncate text-2xs text-app-muted">
+                {helper.expectation}
+              </p>
+            ) : null}
+          </div>
+        </div>
+        {onConfigureReminders ? (
+          <Button
+            onClick={onConfigureReminders}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {activeCount > 0
+              ? t(m.workspacePauseReminders)
+              : t(m.workspaceConfigureReminders)}
+          </Button>
+        ) : null}
+      </section>
+    );
+  }
+
+  // Reference helper: Quiet Q&A + saved materials
+  if (helper.purpose === "reference") {
+    return (
+      <section
+        aria-label={t(m.workspaceReferenceHeading)}
+        className="mx-3 mt-2 overflow-hidden rounded-xl border border-border bg-card text-xs shadow-outline"
+        data-testid="helper-workspace-bar"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+          <button
+            aria-expanded={expanded}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setExpanded((value) => !value)}
+            type="button"
+          >
+            <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-lavender-500/15 text-lavender-700">
+              <Icon icon={BookOpen01Icon} size={13} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-medium text-foreground">
+                {materials.length > 0
+                  ? t(m.workspaceMaterialsCount, { count: materials.length })
+                  : t(m.workspaceReferenceHeading)}
+              </span>
+              <span className="block truncate text-2xs text-app-muted">
+                {helper.expectation || t(m.workspaceReferenceQuiet)}
+              </span>
+            </span>
+            <Icon
+              className={cn(
+                "shrink-0 text-app-muted transition-transform",
+                expanded ? "rotate-180" : "",
+              )}
+              icon={ArrowDown01Icon}
+              size={14}
+            />
+          </button>
+          {helper.canWriteMaterials && onAddMaterial ? (
+            <Button
+              onClick={onAddMaterial}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={PlusSignIcon} size={13} />
+              {t(m.workspaceAddMaterial)}
+            </Button>
+          ) : null}
+        </div>
+        {expanded ? (
+          <div className="border-t border-border bg-muted/25 px-3.5 py-2.5">
+            {materials.length === 0 ? (
+              <p className="text-xs text-app-muted">
+                {t(m.workspaceMaterialEmpty)}
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {materials.slice(0, 6).map((entry) => (
+                  <li
+                    className="rounded-lg border border-border/70 bg-card px-2.5 py-1.5"
+                    key={entry.id}
+                  >
+                    <p className="truncate text-xs font-medium text-foreground">
+                      {entry.title}
+                    </p>
+                    {entry.preview ? (
+                      <p className="mt-0.5 truncate text-2xs text-app-muted">
+                        {entry.preview}
+                      </p>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
+      </section>
+    );
+  }
+
+  // Goal helper: Multiple goals, parallel progress, pending user choices, completion
+  return (
+    <section
+      aria-label={t(m.workspaceGoalsHeading)}
+      className="mx-3 mt-2 overflow-hidden rounded-xl border border-border bg-card text-xs shadow-outline"
+      data-testid="helper-workspace-bar"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+        <button
+          aria-expanded={expanded}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => setExpanded((value) => !value)}
+          type="button"
+        >
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-sun-500/15 text-sun-700">
+            <Icon icon={Target02Icon} size={13} />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <span className="font-medium text-foreground tabular-nums">
+              {t(m.workspaceGoalsSummary, {
+                count: goalSummary.activeGoals.length,
+              })}
+            </span>
+            {goalSummary.parallelActiveCount > 1 ? (
+              <span className="inline-flex items-center rounded-full bg-(--app-status-success-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-success-text) tabular-nums">
+                {t(m.workspaceParallelSummary, {
+                  count: goalSummary.parallelActiveCount,
+                })}
+              </span>
+            ) : null}
+            {goalSummary.pendingDecisionCount > 0 ? (
+              <span className="inline-flex items-center rounded-full bg-(--app-status-warning-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-warning-text) tabular-nums">
+                {t(m.workspacePendingDecision, {
+                  count: goalSummary.pendingDecisionCount,
+                })}
+              </span>
+            ) : null}
+            {goalSummary.completedGoals.length > 0 ? (
+              <span className="text-2xs text-app-muted tabular-nums">
+                {t(m.workspaceCompletedCount, {
+                  count: goalSummary.completedGoals.length,
+                })}
+              </span>
+            ) : null}
+          </span>
+          <Icon
+            className={cn(
+              "shrink-0 text-app-muted transition-transform",
+              expanded ? "rotate-180" : "",
+            )}
+            icon={ArrowDown01Icon}
+            size={14}
+          />
+        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {goalSummary.completedGoals.length > 0 && onReuseExperience ? (
+            <Button
+              onClick={onReuseExperience}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={SparklesIcon} size={13} />
+              {t(m.reuseExperienceAction)}
+            </Button>
+          ) : null}
+          {onAddGoal ? (
+            <Button
+              onClick={onAddGoal}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={PlusSignIcon} size={13} />
+              {t(m.workspaceAddGoal)}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      {expanded ? (
+        <div className="border-t border-border bg-muted/25 px-3.5 py-2.5">
+          {goalSummary.activeGoals.length === 0 &&
+          goalSummary.completedGoals.length === 0 ? (
+            <p className="text-xs text-app-muted">{t(m.workspaceGoalEmpty)}</p>
+          ) : (
+            <ul className="space-y-1.5">
+              {goalSummary.activeGoals.map((item) => {
+                const execStatus = item.task_execution?.status;
+                const isRunning = execStatus === "running";
+                const isWaiting = execStatus === "waiting_for_approval";
+                return (
+                  <li
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-card px-2.5 py-2"
+                    key={item.id}
+                  >
+                    <button
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => onInspectGoal?.(item)}
+                      type="button"
+                    >
+                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                        {item.title}
+                      </span>
+                      {isWaiting ? (
+                        <span className="shrink-0 rounded-full bg-(--app-status-warning-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-warning-text)">
+                          {t(m.workspaceGoalWaitingBadge)}
+                        </span>
+                      ) : isRunning ? (
+                        <span className="shrink-0 rounded-full bg-(--app-status-success-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-success-text)">
+                          {t(m.workspaceGoalRunningBadge)}
+                        </span>
+                      ) : null}
+                    </button>
+                    {onCompleteGoal ? (
+                      <Button
+                        disabled={isRunning || isWaiting}
+                        onClick={() => onCompleteGoal(item)}
+                        size="compact"
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={CheckmarkCircle02Icon} size={13} />
+                        {t(m.workspaceCompleteGoal)}
+                      </Button>
+                    ) : null}
+                  </li>
+                );
+              })}
+              {goalSummary.completedGoals.slice(0, 3).map((item) => (
+                <li
+                  className="flex items-center gap-2 rounded-lg border border-border/60 bg-card/70 px-2.5 py-1.5 text-app-muted"
+                  key={item.id}
+                >
+                  <Icon
+                    className="shrink-0 text-(--app-status-success-text)"
+                    icon={CheckmarkCircle02Icon}
+                    size={13}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{item.title}</span>
+                  <span className="shrink-0 text-2xs">
+                    {t(m.workspaceGoalDoneBadge)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
+    </section>
+  );
+}

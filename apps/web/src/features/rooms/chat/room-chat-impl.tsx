@@ -16,6 +16,7 @@ import { MessageForwardDialog } from "./message-forward-dialog";
 import { RoomReadStateSync } from "./room-read-state-sync";
 import { AnotherMeIntro } from "./another-me-intro";
 import { MessageVoiceSelectionControl } from "./voice-mode/message-voice-selection-control";
+import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
 import { useRoomChatData } from "./use-room-chat-data";
 import { useRoomChatConversationState } from "./use-room-chat-conversation-state";
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
@@ -27,6 +28,10 @@ const TaskConversationDialog = lazy(async () => {
     await import("../task-sidebar/adapters/task-conversation-dialog");
   return { default: module.TaskConversationDialog };
 });
+const LazyHelperMessageSelectionControl = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-snippet-saver"))
+    .HelperMessageSelectionControl,
+}));
 
 export function RoomChatImpl() {
   const t = useT();
@@ -46,7 +51,10 @@ export function RoomChatImpl() {
     tenantId,
   } = data;
   const { currentActor, interactions, onboarding, timeline } = state;
-  const { registerComposerDraftInserter } = useRoomOutletContext();
+  const { onSaveHelperSnippet, registerComposerDraftInserter } =
+    useRoomOutletContext();
+  const voiceModeSession = useOptionalVoiceModeSession();
+  const voiceSelectionActive = Boolean(voiceModeSession?.session);
   const location = useLocation();
   const mode = useInterfaceMode();
   const [showIntro, setShowIntro] = useState(false);
@@ -161,6 +169,15 @@ export function RoomChatImpl() {
           />
         ) : null}
         <MessageVoiceSelectionControl root={timeline.timelineElement} />
+        {!room.archived_at && onSaveHelperSnippet && !voiceSelectionActive ? (
+          <Suspense fallback={null}>
+            <LazyHelperMessageSelectionControl
+              enabled
+              onSaveSelection={onSaveHelperSnippet}
+              root={timeline.timelineElement}
+            />
+          </Suspense>
+        ) : null}
         <RoomChatComposerSection
           actions={actions}
           data={data}

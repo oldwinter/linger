@@ -159,6 +159,7 @@ interface MessageTimelineProps {
   onCreateIssueMessage?: (message: TeamHubMessage) => void;
   onForkToSideChat?: (message: TeamHubMessage) => void;
   onForwardMessage?: (message: TeamHubMessage) => void;
+  onSaveToHelper?: (message: TeamHubMessage) => void;
   onReply?: (message: TeamHubMessage) => void;
   onReplyWithQuote?: (reply: StagedQuoteReply) => void;
   onToggleReaction?: (
@@ -227,6 +228,7 @@ export function MessageTimeline({
   onCreateIssueMessage,
   onForkToSideChat,
   onForwardMessage,
+  onSaveToHelper,
   onReply,
   onReplyWithQuote,
   onToggleReaction,
@@ -534,6 +536,7 @@ export function MessageTimeline({
         onCreateIssueMessage={onCreateIssueMessage}
         onForkToSideChat={onForkToSideChat}
         onForwardMessage={onForwardMessage}
+        onSaveToHelper={onSaveToHelper}
         onReply={onReply}
         onReplyWithQuote={onReplyWithQuote}
         onToggleReaction={onToggleReaction}

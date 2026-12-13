@@ -41,6 +41,7 @@ export interface UseAgentComputerDirectoryOptions {
 
 export interface AgentComputerDirectoryState {
   readonly agentComputerByActorId: ReadonlyMap<string, AgentComputerIdentity>;
+  readonly agents: readonly TeamHubTenantAgent[];
   readonly directory: ComputerDirectoryIndex;
   readonly thisComputerId?: string;
 }
@@ -136,6 +137,7 @@ export function useAgentComputerDirectory({
 
   return {
     agentComputerByActorId,
+    agents: resolvedAgents,
     directory,
     thisComputerId,
   };

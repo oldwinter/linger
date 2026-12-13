@@ -1,0 +1,407 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { createAppQueryClient } from "@/app/query-client";
+import { readRoomComposerDraft } from "@/features/rooms/room-drafts";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { HelperCreateEditDialog } from "./helper-create-edit-dialog";
+import type { HelperProfileSummary } from "./helper-model";
+
+function LocationEcho() {
+  const location = useLocation();
+  return <div data-testid="location">{location.pathname}</div>;
+}
+
+function makeReadyComputerResponse() {
+  return {
+    items: [
+      {
+        computer_id: "comp-1",
+        display_name: "Studio Mac",
+        platform: "darwin",
+        status: "online",
+        workspace_grants: [
+          {
+            grant_id: "grant-1",
+            display_name: "Workspace",
+            path: "/Users/test/workspace",
+          },
+        ],
+        runtimes: [
+          {
+            type: "codex",
+            status: "ready",
+            models: [
+              {
+                id: "gpt-5",
+                label: "GPT-5",
+                allowed_reasoning_effort: ["medium", "high"],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function makeExistingHelper(
+  overrides: Partial<HelperProfileSummary> = {},
+): HelperProfileSummary {
+  return {
+    actorId: "actor-existing",
+    roomId: "room-existing",
+    name: "Packing Guide",
+    description: "Apartment move packing and handover checklist",
+    purpose: "goal",
+    expectation: "Every room boxed",
+    archived: false,
+    isAnotherMe: false,
+    canEdit: true,
+    canArchive: true,
+    canWriteMaterials: true,
+    configurationRevision: 1,
+    ...overrides,
+  };
+}
+
+describe("HelperCreateEditDialog", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("recommends purpose locally, allows manual override with dynamic follow-up, and creates a real helper", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+      makeReadyComputerResponse(),
+    );
+    const createdBodies: unknown[] = [];
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/agents", ({ body }) => {
+      createdBodies.push(body);
+      return {
+        actor: {
+          id: "actor-new",
+          tenant_id: "t-1",
+          kind: "agent",
+          display_name: "Sunday Dinner",
+          created_at: "2026-12-01T00:00:00Z",
+        },
+        agent_management_id: "mgmt-1",
+        agent_type: "general",
+        configuration_revision: 1,
+      };
+    });
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/direct-rooms", () => ({
+      id: "room-new",
+    }));
+
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/rooms"
+                element={
+                  <HelperCreateEditDialog
+                    accountId="acc-1"
+                    mode="create"
+                    onClose={onClose}
+                    tenantId="t-1"
+                  />
+                }
+              />
+              <Route
+                path="/t/:tenantId/rooms/:roomId/chat"
+                element={<LocationEcho />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Wait for ready placement summary
+    expect(await screen.findByText(/Runs on Studio Mac · GPT-5/)).toBeVisible();
+
+    const intentField = screen.getByLabelText(
+      "What would you like this helper to do?",
+    );
+    fireEvent.change(intentField, {
+      target: { value: "Remind me every Sunday to plan family dinners" },
+    });
+
+    // Local recommender suggests "Ongoing help" and surfaces the reminder follow-up
+    const ongoingChoice = screen.getByRole("button", { name: "Ongoing help" });
+    expect(ongoingChoice).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("When would you like reminders?")).toBeVisible();
+
+    // User can override manually to "Ask anytime"
+    const referenceChoice = screen.getByRole("button", { name: "Ask anytime" });
+    fireEvent.click(referenceChoice);
+    expect(referenceChoice).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("What should it check first?")).toBeVisible();
+    expect(screen.getByText("Selected manually")).toBeVisible();
+
+    fireEvent.change(screen.getByLabelText("What should it check first?"), {
+      target: { value: "My recipe notes" },
+    });
+    fireEvent.change(screen.getByLabelText("Helper name"), {
+      target: { value: "Recipe Advisor" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Create helper" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/t/t-1/rooms/room-new/chat",
+      );
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(createdBodies).toHaveLength(1);
+    expect(createdBodies[0]).toMatchObject({
+      name: "Recipe Advisor",
+      description: "Remind me every Sunday to plan family dinners",
+    });
+  });
+
+  it("suggests reusing an active similar helper and carries the draft to its room", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+      makeReadyComputerResponse(),
+    );
+
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/rooms"
+                element={
+                  <HelperCreateEditDialog
+                    accountId="acc-1"
+                    existingHelpers={[
+                      makeExistingHelper(),
+                      makeExistingHelper({
+                        actorId: "actor-arch",
+                        roomId: "room-arch",
+                        name: "Archived Packing",
+                        archived: true,
+                      }),
+                    ]}
+                    mode="create"
+                    onClose={onClose}
+                    tenantId="t-1"
+                  />
+                }
+              />
+              <Route
+                path="/t/:tenantId/rooms/:roomId/chat"
+                element={<LocationEcho />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(
+      screen.getByLabelText("What would you like this helper to do?"),
+      { target: { value: "Help me with apartment packing checklist" } },
+    );
+
+    expect(screen.getByText("You can also ask Packing Guide")).toBeVisible();
+    expect(screen.queryByText(/Archived Packing/)).toBeNull();
+
+    fireEvent.click(screen.getByText("You can also ask Packing Guide"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/t/t-1/rooms/room-existing/chat",
+      );
+    });
+    expect(
+      readRoomComposerDraft({
+        accountId: "acc-1",
+        roomId: "room-existing",
+        tenantId: "t-1",
+      }).body,
+    ).toBe("Help me with apartment packing checklist");
+  });
+
+  it("confirms purpose change and pauses enabled routines when leaving ongoing help", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const patchedAgents: unknown[] = [];
+    const patchedRoutines: unknown[] = [];
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body }) => {
+        patchedAgents.push(body);
+        return { configuration_revision: 2 };
+      },
+    );
+    runtime.server.on("PATCH", "/v0/routines/{routineId}", ({ body }) => {
+      patchedRoutines.push(body);
+      return { id: "rt-1", enabled: false, revision: 2 };
+    });
+
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms/r-1/chat"]}>
+            <HelperCreateEditDialog
+              editTarget={{
+                actorId: "actor-1",
+                configurationRevision: 1,
+                description: "Weekly dinner ideas",
+                enabledRoutines: [
+                  {
+                    id: "rt-1",
+                    enabled: true,
+                    revision: 1,
+                  } as TeamHubRoutine,
+                ],
+                expectation: "Sunday at 17:00",
+                instructions: "Weekly dinner ideas",
+                name: "Weekly Menu",
+                purpose: "ongoing",
+              }}
+              mode="edit"
+              onClose={onClose}
+              tenantId="t-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Ask anytime" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    // Conversion confirmation step appears
+    expect(screen.getByText("Change how this helper works?")).toBeVisible();
+    expect(
+      screen.getByText(
+        "Active reminders for this helper will pause until you confirm new ones.",
+      ),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm change" }));
+
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+    expect(patchedAgents).toHaveLength(1);
+    expect(patchedRoutines).toEqual([{ enabled: false, expected_revision: 1 }]);
+  });
+
+  it("carries only explicitly checked experience entries in reuse mode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+      makeReadyComputerResponse(),
+    );
+    const createdBodies: Array<{ instructions?: string }> = [];
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/agents", ({ body }) => {
+      createdBodies.push(body as { instructions?: string });
+      return {
+        actor: {
+          id: "actor-reused",
+          tenant_id: "t-1",
+          kind: "agent",
+          display_name: "Next Trip",
+          created_at: "2026-12-01T00:00:00Z",
+        },
+        agent_management_id: "mgmt-2",
+        agent_type: "general",
+        configuration_revision: 1,
+      };
+    });
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/direct-rooms", () => ({
+      id: "room-reused",
+    }));
+
+    render(
+      <QueryClientProvider client={createAppQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/t-1/rooms"]}>
+            <Routes>
+              <Route
+                path="/t/:tenantId/rooms"
+                element={
+                  <HelperCreateEditDialog
+                    mode="reuse"
+                    onClose={vi.fn()}
+                    reuseSource={{
+                      actorId: "actor-old",
+                      name: "Past Trip",
+                      experienceCandidates: [
+                        "Keep one main stop per day",
+                        "Private note that stays unchecked",
+                      ],
+                    }}
+                    tenantId="t-1"
+                  />
+                }
+              />
+              <Route
+                path="/t/:tenantId/rooms/:roomId/chat"
+                element={<LocationEcho />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText(
+        "Old chat history, permissions, and reminder schedules are not copied.",
+      ),
+    ).toBeVisible();
+
+    const firstBox = screen.getByLabelText("Keep one main stop per day");
+    const secondBox = screen.getByLabelText(
+      "Private note that stays unchecked",
+    );
+    expect(firstBox).not.toBeChecked();
+    expect(secondBox).not.toBeChecked();
+
+    fireEvent.click(firstBox);
+    expect(firstBox).toBeChecked();
+    expect(secondBox).not.toBeChecked();
+
+    fireEvent.change(
+      screen.getByLabelText("What would you like this helper to do?"),
+      { target: { value: "Plan next weekend getaway" } },
+    );
+    fireEvent.change(screen.getByLabelText("Helper name"), {
+      target: { value: "Next Trip" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Create new helper" }));
+
+    await waitFor(() => {
+      expect(createdBodies).toHaveLength(1);
+    });
+    expect(createdBodies[0]?.instructions).toContain(
+      "Keep one main stop per day",
+    );
+    expect(createdBodies[0]?.instructions).not.toContain(
+      "Private note that stays unchecked",
+    );
+  });
+});

@@ -42,6 +42,8 @@ import {
 import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
+import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-contract";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
 import { searchMessages as m } from "./global-search.messages";
 import type { SearchTarget, SearchTargetActor } from "./global-search-recent";
 
@@ -138,6 +140,7 @@ const MESSAGE_PREVIEW_LENGTH = 300;
 
 export type SearchCommandAction =
   | "cycle-theme"
+  | "new-helper"
   | "new-room"
   | "open-action-center"
   | "toggle-sidebar";
@@ -450,6 +453,23 @@ export function buildSearchCommands(
   const encodedTenant = encodeURIComponent(tenantId);
   return [
     {
+      action: "new-helper",
+      detail: t(helpersMessages.createHelperTitle),
+      id: "new-helper",
+      keywords: [
+        "new",
+        "create",
+        "helper",
+        "assistant",
+        "\u65b0\u5efa",
+        "\u52a9\u624b",
+        "\u529e\u4e00\u4ef6\u4e8b",
+        "\u957f\u671f\u5e2e\u5fd9",
+        "\u968f\u65f6\u95ee",
+      ],
+      title: t(helpersMessages.newHelper),
+    },
+    {
       action: "new-room",
       detail: t(m.actionNewRoomDetail),
       id: "new-room",
@@ -725,6 +745,8 @@ export interface ResultSection {
 export interface TargetContext {
   /** Resolved host computer identities for Agent search rows when multi-computer applies. */
   agentComputerByActorId?: ReadonlyMap<string, AgentComputerIdentity>;
+  /** Peer Actor ids whose Direct Room is archived (read-only history). */
+  archivedDirectRoomPeerIds?: ReadonlySet<string>;
   /** Direct Room id by peer Actor id: an Agent's row opens that conversation. */
   directRoomIdByPeer: Map<string, string>;
   roomNames: Map<string, string>;
@@ -857,7 +879,12 @@ export function voiceResultName(target: SearchTarget) {
 /** The render and navigation form of a live hit. */
 export function resultTarget(
   result: TargetResult,
-  { directRoomIdByPeer, roomNames, tenantId }: TargetContext,
+  {
+    archivedDirectRoomPeerIds,
+    directRoomIdByPeer,
+    roomNames,
+    tenantId,
+  }: TargetContext,
   t: Translate = translate,
 ): SearchTarget {
   switch (result.kind) {
@@ -908,6 +935,10 @@ export function resultTarget(
       const directRoomId = actorId
         ? directRoomIdByPeer.get(actorId)
         : undefined;
+      const helperProfile = resolveHelperProfileFromAgent({ agent });
+      const archived =
+        helperProfile.archived ||
+        Boolean(actorId && archivedDirectRoomPeerIds?.has(actorId));
       return {
         agentType: agent.agent_type,
         description: agentDisplayDescription(agent, t),
@@ -916,6 +947,10 @@ export function resultTarget(
         name: agent.actor ? actorTarget(agent.actor, t).name : "",
         ...(directRoomId ? { path: roomChatPath(tenantId, directRoomId) } : {}),
         ...(agent.avatar_key ? { avatarKey: agent.avatar_key } : {}),
+        ...(archived ? { archived: true } : {}),
+        ...(helperProfile.purpose
+          ? { helperPurpose: helperProfile.purpose }
+          : {}),
       };
     }
     case "place":

@@ -1,8 +1,10 @@
 import {
+  Archive02Icon,
   Cancel01Icon,
   Clock01Icon,
   Search01Icon,
   SidebarLeftIcon,
+  SparklesIcon,
   PlusSignIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -14,6 +16,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
 import { activityTimestamp } from "../sidebar-organization/sidebar-organization";
 import type { useRoomActivity } from "../use-room-activity";
 import { roomListMessages } from "../room-list.messages";
@@ -39,11 +42,13 @@ export function RecentChats({
 }) {
   const t = useT();
   const navigate = useNavigate();
+  const mode = useInterfaceMode();
   const { runningRoomIds, failedRoomIds, runningTasksByRoom } = activity;
   const recent = useMemo(() => {
     const running = new Set(runningRoomIds);
     const failed = new Set(failedRoomIds);
     return [...rooms]
+      .filter((room) => !room.archived_at)
       .sort((a, b) => activityTimestamp(b) - activityTimestamp(a))
       .map((room) => ({
         label: room.direct_peer?.display_name || room.name,
@@ -64,6 +69,7 @@ export function RecentChats({
     navigate,
     tenantId,
   ]);
+  const archivedCount = mode?.archivedHelpersCount ?? 0;
   return (
     <div className="flex items-center gap-1" data-desktop-no-drag="">
       <ActionMenu
@@ -72,14 +78,45 @@ export function RecentChats({
         trigger={<Icon icon={SidebarLeftIcon} size={18} />}
         menuClassName="app-popover-card fixed z-[100] max-h-[70dvh] w-72 max-w-[90vw] overflow-auto p-1"
         items={[
+          ...(mode?.createHelper
+            ? [
+                {
+                  label: t(helpersMessages.newHelper),
+                  icon: <Icon icon={SparklesIcon} size={15} />,
+                  onSelect: mode.createHelper,
+                },
+              ]
+            : []),
           {
             label: t(m.search),
             icon: <Icon icon={Search01Icon} size={15} />,
             onSelect: onSearch,
           },
           ...recent,
+          ...(mode?.openArchivedHelpers && archivedCount > 0
+            ? [
+                {
+                  label: t(helpersMessages.archivedHelpersTitle),
+                  icon: <Icon icon={Archive02Icon} size={15} />,
+                  trailing: String(archivedCount),
+                  onSelect: mode.openArchivedHelpers,
+                  separatorBefore: true,
+                },
+              ]
+            : []),
         ]}
       />
+      {mode?.createHelper ? (
+        <Button
+          size="compactIcon"
+          tone="ghost"
+          aria-label={t(helpersMessages.newHelper)}
+          title={t(helpersMessages.newHelper)}
+          onClick={mode.createHelper}
+        >
+          <Icon icon={PlusSignIcon} size={16} />
+        </Button>
+      ) : null}
       <Button
         size="compactIcon"
         tone="ghost"

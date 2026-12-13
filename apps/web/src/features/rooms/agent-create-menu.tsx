@@ -1,12 +1,14 @@
 import {
   BotIcon,
   PlusSignIcon,
+  SparklesIcon,
   Upload01Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 
 import { ActionMenu } from "@/components/ui/action-menu";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { roomListMessages } from "./room-list.messages";
@@ -17,10 +19,12 @@ export const navPlusButtonClass =
 
 export function AgentCreateMenu({
   onCreateAgent,
+  onCreateHelper,
   onCreateRoom,
   onImportAgentPackage,
 }: {
   onCreateAgent: () => void;
+  onCreateHelper?: () => void;
   onCreateRoom: () => void;
   onImportAgentPackage?: () => void;
 }) {
@@ -33,6 +37,15 @@ export function AgentCreateMenu({
       buttonClassName={navPlusButtonClass}
       trigger={<Icon icon={PlusSignIcon} size={16} />}
       items={[
+        ...(onCreateHelper
+          ? [
+              {
+                label: t(helpersMessages.newHelper),
+                icon: <Icon icon={SparklesIcon} size={14} />,
+                onSelect: onCreateHelper,
+              },
+            ]
+          : []),
         {
           label: t(roomListMessages.createAgent),
           icon: <Icon icon={BotIcon} size={14} />,

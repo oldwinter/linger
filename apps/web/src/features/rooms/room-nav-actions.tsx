@@ -22,6 +22,7 @@ import {
   PencilEdit02Icon,
   PinIcon,
   PinOffIcon,
+  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -36,6 +37,7 @@ import { createPortal } from "react-dom";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
 import { tenantLocalModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
@@ -844,7 +846,9 @@ export function AgentRowMenu({
   creatingSideChat = false,
   markReadThrough,
   name,
+  onAdjustHelper,
   onArchive,
+  onArchiveHelper,
   onCreateSideChat,
   onOpenChange,
   onStartRename,
@@ -862,7 +866,9 @@ export function AgentRowMenu({
   creatingSideChat?: boolean;
   markReadThrough?: number;
   name: string;
+  onAdjustHelper?: (registration: TeamHubTenantAgent) => void;
   onArchive?: () => void;
+  onArchiveHelper?: (registration: TeamHubTenantAgent) => void;
   onCreateSideChat?: () => void;
   onOpenChange?: (open: boolean) => void;
   onStartRename?: (registration: TeamHubTenantAgent) => void;
@@ -893,6 +899,18 @@ export function AgentRowMenu({
     currentActorId !== undefined &&
     registration?.created_by?.id === currentActorId &&
     !working;
+  const canAdjustHelper =
+    Boolean(onAdjustHelper) &&
+    currentActorId !== undefined &&
+    registration?.created_by?.id === currentActorId &&
+    registration?.agent_type !== "anotherme" &&
+    !working;
+  const canArchiveHelper =
+    Boolean(onArchiveHelper) &&
+    !onArchive &&
+    currentActorId !== undefined &&
+    registration?.created_by?.id === currentActorId &&
+    registration?.agent_type !== "anotherme";
   const link = useRoomClipboardCopy(() => roomChatPath(tenantId, roomId));
   const markRead = useRoomMarkRead(tenantId);
   return (
@@ -932,6 +950,15 @@ export function AgentRowMenu({
               if (registration) onStartRename?.(registration);
             },
           },
+          ...(canAdjustHelper && registration && onAdjustHelper
+            ? [
+                {
+                  icon: <Icon icon={SparklesIcon} size={14} />,
+                  label: t(helpersMessages.adjustHelperAction),
+                  onSelect: () => onAdjustHelper(registration),
+                },
+              ]
+            : []),
           {
             icon: <Icon icon={Link01Icon} size={14} />,
             label: t(roomSurfaceMessages.copyRoomLink),
@@ -949,7 +976,17 @@ export function AgentRowMenu({
                   voiceRisk: "never" as const,
                 },
               ]
-            : []),
+            : canArchiveHelper && registration && onArchiveHelper
+              ? [
+                  {
+                    icon: <Icon icon={Archive02Icon} size={14} />,
+                    label: t(helpersMessages.archiveHelperAction),
+                    onSelect: () => onArchiveHelper(registration),
+                    separatorBefore: true,
+                    voiceRisk: "never" as const,
+                  },
+                ]
+              : []),
           {
             danger: true,
             disabled: !canDelete,
@@ -957,7 +994,7 @@ export function AgentRowMenu({
             voiceRisk: "never",
             label: t(roomListMessages.deleteAgent),
             onSelect: () => setDeleting(true),
-            separatorBefore: !onArchive,
+            separatorBefore: !onArchive && !canArchiveHelper,
           },
         ]}
         label={t(roomListMessages.moreActions, { name })}

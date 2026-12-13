@@ -8,6 +8,9 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { resolveHelperProfileFromAgent } from "@/features/helpers/helper-contract";
+import { HELPER_PURPOSE_META } from "@/features/helpers/helper-purpose-badge";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
 import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
@@ -224,14 +227,32 @@ export function useSearchGroups({
       ),
     [roomItems],
   );
+  const archivedDirectRoomPeerIds = useMemo(
+    () =>
+      new Set(
+        roomItems.flatMap((room) =>
+          room?.kind === "direct" && room.archived_at && room.direct_peer?.id
+            ? [room.direct_peer.id]
+            : [],
+        ),
+      ),
+    [roomItems],
+  );
   const targetContext = useMemo<TargetContext>(
     () => ({
       agentComputerByActorId,
+      archivedDirectRoomPeerIds,
       directRoomIdByPeer,
       roomNames,
       tenantId,
     }),
-    [agentComputerByActorId, directRoomIdByPeer, roomNames, tenantId],
+    [
+      agentComputerByActorId,
+      archivedDirectRoomPeerIds,
+      directRoomIdByPeer,
+      roomNames,
+      tenantId,
+    ],
   );
 
   const groups = useMemo<ResultGroup[]>(() => {
@@ -243,17 +264,24 @@ export function useSearchGroups({
     // with it, so Direct Rooms are not listed twice.
     const people = [
       ...agentItems
-        .filter(
-          (agent) =>
-            Boolean(agent?.actor?.id) &&
-            matches([
-              agent.actor.display_name,
-              agent.actor.handle,
-              agent.description,
-              actorDisplayName(agent.actor, t),
-              agentDisplayDescription(agent, t),
-            ]),
-        )
+        .filter((agent) => {
+          if (!agent?.actor?.id) return false;
+          const profile = resolveHelperProfileFromAgent({ agent });
+          const archived =
+            profile.archived || archivedDirectRoomPeerIds.has(agent.actor.id);
+          return matches([
+            agent.actor.display_name,
+            agent.actor.handle,
+            agent.description,
+            actorDisplayName(agent.actor, t),
+            agentDisplayDescription(agent, t),
+            profile.purpose
+              ? t(HELPER_PURPOSE_META[profile.purpose].label)
+              : "",
+            profile.expectation,
+            archived ? t(helpersMessages.archived) : "",
+          ]);
+        })
         .map((agent) => {
           const displayName = actorDisplayName(agent.actor, t);
           return {
@@ -357,6 +385,7 @@ export function useSearchGroups({
     return GROUP_ORDER.map((groupTab) => byTab[groupTab]);
   }, [
     agentItems,
+    archivedDirectRoomPeerIds,
     cachedMeetings,
     debouncedQuery,
     documentSearch.data,

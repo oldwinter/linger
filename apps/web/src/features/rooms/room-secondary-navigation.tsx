@@ -207,9 +207,44 @@ import {
 import type { AgentComputerIdentity } from "./agent-computer-identity";
 import { LayoutLauncher } from "./living-ui/launcher";
 import { useAgentLayout } from "./living-ui/use-agent-layout";
+import {
+  buildHelperDirectory,
+  HELPER_CORE_CONTRACT_STATUS,
+  resolveHelperProfileFromAgent,
+} from "@/features/helpers/helper-contract";
+import {
+  groupDirectRoomsByPurpose,
+  readCollapsedPurposeGroups,
+  readHelperSidebarGrouping,
+  writeCollapsedPurposeGroups,
+  writeHelperSidebarGrouping,
+  type HelperSidebarGrouping,
+} from "@/features/helpers/helper-model";
+import {
+  HELPER_PURPOSE_META,
+  HelperPurposeIconTile,
+} from "@/features/helpers/helper-purpose-badge";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 const QuickCreateLocalAgentDialog = lazy(async () => ({
   default: (await import("./quick-create-local-agent-dialog"))
     .QuickCreateLocalAgentDialog,
+}));
+const LazyHelperCreateEditDialog = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-create-edit-dialog"))
+    .HelperCreateEditDialog,
+}));
+const LazyHelperArchivedDialog = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-archived-dialog"))
+    .HelperArchivedDialog,
+}));
+const LazyHelperArchiveDialog = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-lifecycle-dialogs"))
+    .HelperArchiveDialog,
+}));
+const LazyHelperRestoreDialog = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-lifecycle-dialogs"))
+    .HelperRestoreDialog,
 }));
 const CustomSectionDialog = lazy(async () => ({
   default: (await import("./sidebar-organization/custom-section-dialog"))
@@ -379,6 +414,90 @@ export function RoomSecondaryNavigation({
   const [localAgentDialogMode, setLocalAgentDialogMode] = useState<
     "create" | "import" | null
   >(null);
+  const [helperDialogIntent, setHelperDialogIntent] = useState<
+    | { mode: "create" }
+    | {
+        mode: "edit";
+        agent: TeamHubTenantAgent;
+        isWorking: boolean;
+      }
+    | { mode: "reuse"; actorId: string; name: string }
+    | null
+  >(null);
+  const [archivedHelpersOpen, setArchivedHelpersOpen] = useState(false);
+  const [archiveHelperTarget, setArchiveHelperTarget] = useState<{
+    agent: TeamHubTenantAgent;
+    isWorking: boolean;
+    room: TeamHubRoomListItem;
+  } | null>(null);
+  const [archiveHelperError, setArchiveHelperError] = useState<string>();
+  const [restoreHelperTarget, setRestoreHelperTarget] = useState<{
+    name: string;
+    room: TeamHubRoomListItem;
+  } | null>(null);
+  const [helperGroupingState, setHelperGroupingState] = useState<{
+    grouping: HelperSidebarGrouping;
+    key: string;
+  }>(() => ({
+    grouping: readHelperSidebarGrouping(accountId, tenant.id),
+    key: `${accountId ?? "anon"}:${tenant.id}`,
+  }));
+  const groupingScopeKey = `${accountId ?? "anon"}:${tenant.id}`;
+  const helperGrouping =
+    helperGroupingState.key === groupingScopeKey
+      ? helperGroupingState.grouping
+      : readHelperSidebarGrouping(accountId, tenant.id);
+  const handleHelperGroupingChange = useCallback(
+    (next: HelperSidebarGrouping) => {
+      writeHelperSidebarGrouping(accountId, tenant.id, next);
+      setHelperGroupingState({ grouping: next, key: groupingScopeKey });
+    },
+    [accountId, groupingScopeKey, tenant.id],
+  );
+  const [collapsedPurposeState, setCollapsedPurposeState] = useState<{
+    readonly collapsed: ReadonlySet<string>;
+    readonly tenantId: string;
+  }>(() => ({
+    collapsed: readCollapsedPurposeGroups(tenant.id),
+    tenantId: tenant.id,
+  }));
+  const collapsedPurposeGroups =
+    collapsedPurposeState.tenantId === tenant.id
+      ? collapsedPurposeState.collapsed
+      : readCollapsedPurposeGroups(tenant.id);
+  const togglePurposeGroup = useCallback(
+    (groupId: string) => {
+      setCollapsedPurposeState((current) => {
+        const base =
+          current.tenantId === tenant.id
+            ? current.collapsed
+            : readCollapsedPurposeGroups(tenant.id);
+        const next = new Set(base);
+        if (next.has(groupId)) next.delete(groupId);
+        else next.add(groupId);
+        writeCollapsedPurposeGroups(tenant.id, next);
+        return { collapsed: next, tenantId: tenant.id };
+      });
+    },
+    [tenant.id],
+  );
+  const helperDirectory = useMemo(
+    () =>
+      buildHelperDirectory({
+        agents: layout.agents,
+        currentActorId: actorId,
+        rooms,
+      }),
+    [actorId, layout.agents, rooms],
+  );
+  const helperByActorId = useMemo(
+    () => new Map(helperDirectory.map((item) => [item.actorId, item])),
+    [helperDirectory],
+  );
+  const purposeByActorId = useMemo(
+    () => new Map(helperDirectory.map((item) => [item.actorId, item.purpose])),
+    [helperDirectory],
+  );
   const [filterMode, setFilterModeState] = useState<RoomFilterMode>(() =>
     readRoomFilterMode(accountId),
   );
@@ -1431,6 +1550,8 @@ export function RoomSecondaryNavigation({
               action={
                 <>
                   <SidebarSortMenu
+                    helperGrouping={helperGrouping}
+                    onChangeHelperGrouping={handleHelperGroupingChange}
                     onChangeSortMode={handleSortModeChange}
                     onCreateSection={() =>
                       setSectionDialogIntent({ mode: "create" })
@@ -1450,6 +1571,10 @@ export function RoomSecondaryNavigation({
                     <Icon icon={TickDouble02Icon} size={16} />
                   </Button>
                   <AgentCreateMenu
+                    onCreateHelper={() => {
+                      setHelperDialogIntent({ mode: "create" });
+                      onCloseMobile();
+                    }}
                     onCreateRoom={onCreateRoom}
                     onCreateAgent={() => {
                       setLocalAgentDialogMode("create");
@@ -1538,10 +1663,21 @@ export function RoomSecondaryNavigation({
                       (item) => item.id === section.customSectionId,
                     )
                   : undefined;
-                const computerGroups = layout.groups(
-                  section,
-                  latestActivityByRoomId,
-                );
+                const isSpecialistSection =
+                  section.kind === "agents" ||
+                  (section.kind === "all" &&
+                    section.rooms.every((item) => item.kind === "direct"));
+                const purposeGroups =
+                  helperGrouping === "purpose" && isSpecialistSection
+                    ? groupDirectRoomsByPurpose({
+                        purposeByActorId,
+                        rooms: section.rooms,
+                      })
+                    : null;
+                const computerGroups =
+                  purposeGroups === null
+                    ? layout.groups(section, latestActivityByRoomId)
+                    : null;
                 const showSectionHeader = section.showHeader;
                 const sectionRooms = section.rooms;
                 const sectionRoomIds = sectionRooms.map((item) => item.id);
@@ -1986,6 +2122,13 @@ export function RoomSecondaryNavigation({
                               }
                               markReadThrough={roomMarkReadCursor(room)}
                               name={displayName}
+                              onAdjustHelper={(registration) => {
+                                setHelperDialogIntent({
+                                  agent: registration,
+                                  isWorking,
+                                  mode: "edit",
+                                });
+                              }}
                               onArchive={
                                 canArchiveOrRestoreRoom(room)
                                   ? () =>
@@ -1996,6 +2139,14 @@ export function RoomSecondaryNavigation({
                                       })
                                   : undefined
                               }
+                              onArchiveHelper={(registration) => {
+                                setArchiveHelperError(undefined);
+                                setArchiveHelperTarget({
+                                  agent: registration,
+                                  isWorking,
+                                  room,
+                                });
+                              }}
                               onCreateSideChat={
                                 canCreateForAgent
                                   ? () => createSideChatMutation.mutate(room.id)
@@ -2152,6 +2303,70 @@ export function RoomSecondaryNavigation({
                       >
                         {t(roomListMessages.sectionEmptyDropHint)}
                       </div>
+                    ) : purposeGroups ? (
+                      <div className="space-y-1">
+                        {purposeGroups.map((group) => {
+                          const containsActive = group.rooms.some(
+                            (room) =>
+                              room.id === activeRoomId ||
+                              room.id === effectiveActiveParentRoomId,
+                          );
+                          const isCollapsed =
+                            filterMode === "all" &&
+                            !containsActive &&
+                            collapsedPurposeGroups.has(group.id);
+                          const groupLabel =
+                            group.purpose !== undefined
+                              ? t(HELPER_PURPOSE_META[group.purpose].label)
+                              : t(helpersMessages.purposeUnclassified);
+                          return (
+                            <div
+                              className="space-y-0.5"
+                              data-helper-purpose-group={group.id}
+                              key={group.id}
+                            >
+                              <button
+                                aria-expanded={!isCollapsed}
+                                className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs text-app-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                onClick={() => togglePurposeGroup(group.id)}
+                                type="button"
+                              >
+                                <Icon
+                                  className={cn(
+                                    "size-3 shrink-0 transition-transform",
+                                    isCollapsed ? "-rotate-90" : "",
+                                  )}
+                                  icon={ArrowDown01Icon}
+                                  size={12}
+                                />
+                                {group.purpose ? (
+                                  <HelperPurposeIconTile
+                                    purpose={group.purpose}
+                                    size="sm"
+                                  />
+                                ) : null}
+                                <span className="min-w-0 flex-1 truncate font-medium">
+                                  {groupLabel}
+                                </span>
+                                <span className="shrink-0 text-2xs tabular-nums text-app-subtle">
+                                  {group.rooms.length}
+                                </span>
+                              </button>
+                              {isCollapsed ? null : (
+                                <div className="space-y-1">
+                                  {group.rooms.map((room) =>
+                                    renderSectionRoom(
+                                      room,
+                                      sectionRoomIndexById.get(room.id) ?? 0,
+                                      false,
+                                    ),
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
                     ) : computerGroups ? (
                       <div className="space-y-1">
                         {computerGroups.map((group) => {
@@ -2238,13 +2453,22 @@ export function RoomSecondaryNavigation({
                   canRestore={canArchiveOrRestoreRoom}
                   expandNonce={revealArchivedNonce}
                   onNavigate={completeNavigation}
-                  onRestore={(room, roomName) =>
+                  onOpenArchivedHelpers={
+                    archivedChats.some((room) => room.kind === "direct")
+                      ? () => setArchivedHelpersOpen(true)
+                      : undefined
+                  }
+                  onRestore={(room, roomName) => {
+                    if (room.kind === "direct") {
+                      setRestoreHelperTarget({ name: roomName, room });
+                      return;
+                    }
                     roomArchive.mutate({
                       archived: false,
                       roomId: room.id,
                       roomName,
-                    })
-                  }
+                    });
+                  }}
                   restoring={roomArchive.isPending}
                   rooms={archivedChats}
                   tenantId={tenant.id}
@@ -2254,6 +2478,176 @@ export function RoomSecondaryNavigation({
           </>
         )}
       </div>
+      {helperDialogIntent
+        ? createPortal(
+            <Suspense fallback={null}>
+              <LazyHelperCreateEditDialog
+                accountId={accountId}
+                editTarget={
+                  helperDialogIntent.mode === "edit"
+                    ? (() => {
+                        const profile = resolveHelperProfileFromAgent({
+                          agent: helperDialogIntent.agent,
+                          currentActorId: actorId,
+                        });
+                        return {
+                          actorId: helperDialogIntent.agent.actor.id,
+                          configurationRevision:
+                            helperDialogIntent.agent.configuration_revision,
+                          description:
+                            helperDialogIntent.agent.description ?? "",
+                          expectation: profile.expectation,
+                          instructions:
+                            helperDialogIntent.agent.instructions ?? "",
+                          isWorking: helperDialogIntent.isWorking,
+                          name: helperDialogIntent.agent.actor.display_name,
+                          purpose: profile.purpose,
+                        };
+                      })()
+                    : undefined
+                }
+                existingHelpers={helperDirectory}
+                mode={helperDialogIntent.mode}
+                onClose={() => setHelperDialogIntent(null)}
+                onOpenAdvancedTemplates={() =>
+                  setLocalAgentDialogMode("create")
+                }
+                reuseSource={
+                  helperDialogIntent.mode === "reuse"
+                    ? {
+                        actorId: helperDialogIntent.actorId,
+                        experienceCandidates: [],
+                        name: helperDialogIntent.name,
+                      }
+                    : undefined
+                }
+                tenantId={tenant.id}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : null}
+      {archivedHelpersOpen
+        ? createPortal(
+            <Suspense fallback={null}>
+              <LazyHelperArchivedDialog
+                items={archivedChats
+                  .filter((room) => room.kind === "direct")
+                  .map((room) => {
+                    const helper = room.direct_peer?.id
+                      ? helperByActorId.get(room.direct_peer.id)
+                      : undefined;
+                    return {
+                      actorId: room.direct_peer?.id,
+                      archivedAt: room.archived_at,
+                      canRestore: canArchiveOrRestoreRoom(room),
+                      description: helper?.description ?? room.description,
+                      expectation: helper?.expectation,
+                      name: room.direct_peer?.display_name || room.name,
+                      purpose: helper?.purpose,
+                      roomId: room.id,
+                    };
+                  })}
+                onClose={() => setArchivedHelpersOpen(false)}
+                onRequestRestore={(entry) => {
+                  const targetRoom = archivedChats.find(
+                    (candidate) => candidate.id === entry.roomId,
+                  );
+                  if (targetRoom) {
+                    setRestoreHelperTarget({
+                      name: entry.name,
+                      room: targetRoom,
+                    });
+                  }
+                }}
+                onRequestReuse={(entry) => {
+                  setHelperDialogIntent({
+                    actorId: entry.actorId ?? entry.roomId,
+                    mode: "reuse",
+                    name: entry.name,
+                  });
+                }}
+                tenantId={tenant.id}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : null}
+      {archiveHelperTarget
+        ? createPortal(
+            <Suspense fallback={null}>
+              <LazyHelperArchiveDialog
+                activeRunsCount={archiveHelperTarget.isWorking ? 1 : 0}
+                error={archiveHelperError}
+                helperName={archiveHelperTarget.agent.actor.display_name}
+                isPending={roomArchive.isPending}
+                onClose={() => {
+                  setArchiveHelperError(undefined);
+                  setArchiveHelperTarget(null);
+                }}
+                onConfirmArchive={() => {
+                  setArchiveHelperError(undefined);
+                  if (
+                    !HELPER_CORE_CONTRACT_STATUS.activeHelperArchiveContract &&
+                    !canArchiveOrRestoreRoom(archiveHelperTarget.room)
+                  ) {
+                    setArchiveHelperError(
+                      t(helpersMessages.archiveBackendPending),
+                    );
+                    return;
+                  }
+                  roomArchive.mutate(
+                    {
+                      archived: true,
+                      roomId: archiveHelperTarget.room.id,
+                      roomName: archiveHelperTarget.agent.actor.display_name,
+                    },
+                    {
+                      onError: (cause) =>
+                        setArchiveHelperError(
+                          cause instanceof Error && cause.message
+                            ? cause.message
+                            : t(helpersMessages.archiveBackendPending),
+                        ),
+                      onSuccess: () => setArchiveHelperTarget(null),
+                    },
+                  );
+                }}
+                purpose={
+                  helperByActorId.get(archiveHelperTarget.agent.actor.id)
+                    ?.purpose
+                }
+                routines={[]}
+                workItems={[]}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : null}
+      {restoreHelperTarget
+        ? createPortal(
+            <Suspense fallback={null}>
+              <LazyHelperRestoreDialog
+                helperName={restoreHelperTarget.name}
+                isPending={roomArchive.isPending}
+                onClose={() => setRestoreHelperTarget(null)}
+                onConfirmRestore={() => {
+                  roomArchive.mutate(
+                    {
+                      archived: false,
+                      roomId: restoreHelperTarget.room.id,
+                      roomName: restoreHelperTarget.name,
+                    },
+                    {
+                      onSuccess: () => setRestoreHelperTarget(null),
+                    },
+                  );
+                }}
+              />
+            </Suspense>,
+            document.body,
+          )
+        : null}
       {deletingRoom
         ? createPortal(
             <Suspense fallback={null}>
@@ -2478,6 +2872,7 @@ function ArchivedRoomsSection({
   canRestore,
   expandNonce = 0,
   onNavigate,
+  onOpenArchivedHelpers,
   onRestore,
   restoring,
   rooms,
@@ -2487,6 +2882,7 @@ function ArchivedRoomsSection({
   canRestore: (room: TeamHubRoomListItem) => boolean;
   expandNonce?: number;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>, roomId: string) => void;
+  onOpenArchivedHelpers?: () => void;
   onRestore: (room: TeamHubRoomListItem, roomName: string) => void;
   restoring: boolean;
   rooms: TeamHubRoomListItem[];
@@ -2508,23 +2904,36 @@ function ArchivedRoomsSection({
       className="pt-0.5"
       data-testid="sidebar-archived-section"
     >
-      <button
-        aria-expanded={expanded}
-        className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs leading-4 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        data-voice-risk="never"
-        onClick={toggleExpanded}
-        type="button"
-      >
-        <Icon
-          className={`size-3.5 shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`}
-          icon={ArrowDown01Icon}
-          size={14}
-        />
-        <Icon className="size-3.5 shrink-0" icon={Archive02Icon} size={13} />
-        <span className="truncate">
-          {t(roomListMessages.archivedSectionToggle, { count: rooms.length })}
-        </span>
-      </button>
+      <div className="flex items-center gap-1">
+        <button
+          aria-expanded={expanded}
+          className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left text-xs leading-4 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-voice-risk="never"
+          onClick={toggleExpanded}
+          type="button"
+        >
+          <Icon
+            className={`size-3.5 shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`}
+            icon={ArrowDown01Icon}
+            size={14}
+          />
+          <Icon className="size-3.5 shrink-0" icon={Archive02Icon} size={13} />
+          <span className="truncate">
+            {t(roomListMessages.archivedSectionToggle, { count: rooms.length })}
+          </span>
+        </button>
+        {onOpenArchivedHelpers ? (
+          <button
+            aria-label={t(helpersMessages.archivedHelpersTitle)}
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={onOpenArchivedHelpers}
+            title={t(helpersMessages.archivedHelpersTitle)}
+            type="button"
+          >
+            <Icon icon={Search01Icon} size={13} />
+          </button>
+        ) : null}
+      </div>
       {expanded ? (
         <ul className="mt-0.5 space-y-0.5 pb-1">
           {rooms.map((room) => {

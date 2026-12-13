@@ -19,6 +19,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
 import { HighlightedText } from "@/features/search/search-highlight";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -460,7 +461,8 @@ function RemoveMemberDialog({
   onRemove: () => void;
 }) {
   const t = useT();
-  const title = t(m.removeMemberTitle, { name: actorDisplayName(actor, t) });
+  const displayName = actorDisplayName(actor, t);
+  const title = t(m.removeMemberTitle, { name: displayName });
   return (
     <ModalDialog
       description={t(m.removeMemberDescription)}
@@ -483,6 +485,13 @@ function RemoveMemberDialog({
         </>
       }
     >
+      {actor.kind === "agent" ? (
+        <p className="px-5 py-3 text-xs leading-5 text-app-muted">
+          {t(helpersMessages.removeFromCollaborationDescription, {
+            name: displayName,
+          })}
+        </p>
+      ) : null}
       {error ? (
         <p className="px-5 py-4 text-sm text-app-danger" role="alert">
           {error}

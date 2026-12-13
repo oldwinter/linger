@@ -7,6 +7,8 @@ import {
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import type { HelperSidebarGrouping } from "@/features/helpers/helper-model";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -25,11 +27,27 @@ const SORT_MODES: readonly {
   { label: m.sortModeManual, mode: "manual" },
 ];
 
+const HELPER_GROUPINGS: readonly {
+  grouping: HelperSidebarGrouping;
+  label:
+    | typeof helpersMessages.groupByDefault
+    | typeof helpersMessages.groupByPurpose
+    | typeof helpersMessages.groupByComputer;
+}[] = [
+  { grouping: "default", label: helpersMessages.groupByDefault },
+  { grouping: "purpose", label: helpersMessages.groupByPurpose },
+  { grouping: "computer", label: helpersMessages.groupByComputer },
+];
+
 export function SidebarSortMenu({
+  helperGrouping = "default",
+  onChangeHelperGrouping,
   onChangeSortMode,
   onCreateSection,
   sortMode,
 }: {
+  helperGrouping?: HelperSidebarGrouping;
+  onChangeHelperGrouping?: (grouping: HelperSidebarGrouping) => void;
   onChangeSortMode: (mode: RoomSidebarSortMode) => void;
   onCreateSection: () => void;
   sortMode: RoomSidebarSortMode;
@@ -39,7 +57,7 @@ export function SidebarSortMenu({
     SORT_MODES.find((option) => option.mode === sortMode) ?? SORT_MODES[0]!;
   const currentModeLabel = t(activeOption.label);
   const triggerLabel = t(m.sortRoomsCurrent, { mode: currentModeLabel });
-  const isCustomSort = sortMode !== "default";
+  const isCustomSort = sortMode !== "default" || helperGrouping !== "default";
 
   const items: ActionMenuItem[] = [
     ...SORT_MODES.map((option) => ({
@@ -52,6 +70,19 @@ export function SidebarSortMenu({
       label: t(option.label),
       onSelect: () => onChangeSortMode(option.mode),
     })),
+    ...(onChangeHelperGrouping
+      ? HELPER_GROUPINGS.map((option, index) => ({
+          icon:
+            option.grouping === helperGrouping ? (
+              <Icon icon={Tick02Icon} size={14} />
+            ) : (
+              <span aria-hidden="true" className="size-3.5" />
+            ),
+          label: t(option.label),
+          onSelect: () => onChangeHelperGrouping(option.grouping),
+          separatorBefore: index === 0,
+        }))
+      : []),
     {
       icon: <Icon icon={Add01Icon} size={14} />,
       label: t(m.newSection),

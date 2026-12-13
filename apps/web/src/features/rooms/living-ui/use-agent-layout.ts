@@ -61,6 +61,7 @@ export function useAgentLayout({
 }) {
   const {
     agentComputerByActorId: identities,
+    agents,
     directory,
     thisComputerId,
   } = useAgentComputerDirectory({
@@ -123,6 +124,7 @@ export function useAgentLayout({
   }
   return {
     ...computerGroups,
+    agents,
     key,
     controls: { preference, rows, original, setOriginal },
     variant,

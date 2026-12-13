@@ -17,6 +17,7 @@ import {
   Search01Icon,
   Share08Icon,
   SidebarRightIcon,
+  SparklesIcon,
   StopIcon,
   UserGroupIcon,
   WorkflowSquare01Icon,
@@ -45,6 +46,13 @@ import {
   useSearchParams,
 } from "react-router";
 
+import {
+  buildHelperDirectory,
+  resolveHelperProfileFromAgent,
+} from "@/features/helpers/helper-contract";
+import type { HelperPurpose } from "@/features/helpers/helper-model";
+import { helpersMessages } from "@/features/helpers/helpers.messages";
+import type { HelperSnippetDraft } from "@/features/helpers/helper-snippet-saver";
 import { RecentChats } from "./interface-mode/mode-controls";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { useCloseDepartedProfile } from "./close-departed-profile";
@@ -67,6 +75,7 @@ import type {
   TeamHubActor,
   TeamHubMessage,
   TeamHubRoom,
+  TeamHubRoomListItem,
   TeamHubRoomMember,
   TeamHubRoomPage,
   TeamHubTenantAgent,
@@ -185,6 +194,14 @@ const LazyAnotherMeBackgroundFailureBanner = lazy(async () => ({
   default: (await import("./chat/another-me-background-failure-banner"))
     .AnotherMeBackgroundFailureBanner,
 }));
+const LazyHelperRoomWorkspace = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-room-workspace"))
+    .HelperRoomWorkspace,
+}));
+const LazyHelperSaveSnippetDialog = lazy(async () => ({
+  default: (await import("@/features/helpers/helper-snippet-saver"))
+    .HelperSaveSnippetDialog,
+}));
 
 function RoomPanelSidebar(
   props: Parameters<
@@ -210,6 +227,7 @@ export { LazyRoomChat, preloadRoomChat } from "./room-chat-loader";
 const EMPTY_ACTORS: TeamHubActor[] = [];
 const EMPTY_TENANT_AGENTS: TeamHubTenantAgent[] = [];
 const EMPTY_AVAILABILITY: TeamHubTenantAgentAvailabilitySnapshot[] = [];
+const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
 
 export function RoomSurface() {
   const queryClient = useQueryClient();
@@ -380,6 +398,12 @@ function RoomSurfaceContent({
   const availabilityItems =
     tenantAgentAvailability?.items ?? EMPTY_AVAILABILITY;
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [helperEditOpen, setHelperEditOpen] = useState(false);
+  const [helperArchiveOpen, setHelperArchiveOpen] = useState(false);
+  const [helperRestoreOpen, setHelperRestoreOpen] = useState(false);
+  const [snippetDraft, setSnippetDraft] = useState<HelperSnippetDraft | null>(
+    null,
+  );
   const [panelLoadingRevealed, setPanelLoadingRevealed] = useState(false);
   const revealPanelLoading = useCallback(
     () => setPanelLoadingRevealed(true),
@@ -422,6 +446,50 @@ function RoomSurfaceContent({
   const directAgent = isDirectRoom
     ? tenantAgentItems.find((agent) => agent.actor.id === room.direct_peer?.id)
     : undefined;
+  const cachedRooms =
+    queryClient.getQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId))
+      ?.items ?? EMPTY_ROOMS;
+  const directHelperProfile = useMemo(
+    () =>
+      isMainDirectRoom && directAgent && directAgent.agent_type !== "anotherme"
+        ? resolveHelperProfileFromAgent({
+            agent: directAgent,
+            currentActorId,
+            directRoom: {
+              ...room,
+              latest_room_seq: 0,
+              read_through_room_seq: 0,
+              unread_mention_count: 0,
+              unread_message_count: 0,
+            },
+          })
+        : undefined,
+    [currentActorId, directAgent, isMainDirectRoom, room],
+  );
+  const helperDirectory = useMemo(
+    () =>
+      snippetDraft
+        ? buildHelperDirectory({
+            agents: tenantAgentItems,
+            currentActorId,
+            rooms: cachedRooms,
+          })
+        : [],
+    [cachedRooms, currentActorId, snippetDraft, tenantAgentItems],
+  );
+  const mountHelperWorkspace = Boolean(
+    isMainDirectRoom &&
+    directAgent &&
+    directAgent.agent_type !== "anotherme" &&
+    (directHelperProfile?.purpose ||
+      directHelperProfile?.archived ||
+      helperEditOpen ||
+      helperArchiveOpen ||
+      helperRestoreOpen),
+  );
+  const handleSaveHelperSnippet = useCallback((draft: HelperSnippetDraft) => {
+    setSnippetDraft(draft);
+  }, []);
   const directAgentSnapshot = directAgent
     ? availabilityItems.find(
         (snapshot) => snapshot.actor_id === directAgent.actor.id,
@@ -814,6 +882,9 @@ function RoomSurfaceContent({
       ...(isMainDirectRoom && canCreateSideChat
         ? { onForkToSideChat: handleForkToSideChat }
         : {}),
+      ...(!room.archived_at
+        ? { onSaveHelperSnippet: handleSaveHelperSnippet }
+        : {}),
       ...(canOpenBtwCabin
         ? {
             openBtwCabin,
@@ -830,6 +901,7 @@ function RoomSurfaceContent({
       canOpenBtwCabin,
       focusMessageId,
       handleForkToSideChat,
+      handleSaveHelperSnippet,
       insertComposerDraft,
       isMainDirectRoom,
       lastAppliedRoomSeq,
@@ -842,6 +914,7 @@ function RoomSurfaceContent({
       recordMessagePresentation,
       registerComposerDraftInserter,
       reportMainRunSteerable,
+      room.archived_at,
     ],
   );
 
@@ -886,12 +959,18 @@ function RoomSurfaceContent({
                 directAgent={directAgent}
                 directAgentAvailability={directAgentAvailability}
                 directAgentComputer={directAgentComputer}
+                helperCanArchive={Boolean(directHelperProfile?.canArchive)}
+                helperCanEdit={Boolean(directHelperProfile?.canEdit)}
+                helperPurpose={directHelperProfile?.purpose}
                 initialRoomSeq={initialRoomSeq}
                 pendingBootstrap={pendingBootstrap}
                 isChatView={isChatView}
                 members={members.items}
                 onAppliedRoomSeq={setLastAppliedRoomSeq}
+                onArchiveHelper={() => setHelperArchiveOpen(true)}
+                onEditHelper={() => setHelperEditOpen(true)}
                 onOpenSearch={shell?.openRoomSearch}
+                onRestoreHelper={() => setHelperRestoreOpen(true)}
                 onMessageCreated={openDeliveredMessageFile}
                 onTeamMdPublished={() => {
                   if (!mode?.simple) openCollaboration();
@@ -944,6 +1023,35 @@ function RoomSurfaceContent({
                   runningRoomIds={runningRoomIds}
                   tenantId={tenantId}
                 />
+              ) : null}
+
+              {mountHelperWorkspace && directAgent ? (
+                <Suspense fallback={null}>
+                  <LazyHelperRoomWorkspace
+                    accountId={identity.account.id}
+                    archiveOpen={helperArchiveOpen}
+                    currentActorId={currentActorId}
+                    directAgent={directAgent}
+                    editOpen={helperEditOpen}
+                    isRunning={runningRoomIds.includes(roomId)}
+                    onCloseArchive={() => setHelperArchiveOpen(false)}
+                    onCloseEdit={() => setHelperEditOpen(false)}
+                    onCloseRestore={() => setHelperRestoreOpen(false)}
+                    onOpenRestore={() => setHelperRestoreOpen(true)}
+                    onOpenRoutines={() =>
+                      openPanelTabFromRoom({
+                        kind: "routines",
+                        title: PANEL_COLLECTION_TAB_TITLES.routines,
+                      })
+                    }
+                    onOpenTaskPanel={toggleTaskPanel}
+                    restoreOpen={helperRestoreOpen}
+                    room={presentationRoom}
+                    rooms={cachedRooms}
+                    tenantAgents={tenantAgentItems}
+                    tenantId={tenantId}
+                  />
+                </Suspense>
               ) : null}
 
               {/* A layout-neutral wrapper; the desktop app draws it as a card. */}
@@ -1037,6 +1145,21 @@ function RoomSurfaceContent({
                 <LazyRoomDeleteDialog
                   onClose={() => setDeleteOpen(false)}
                   room={presentationRoom}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            {snippetDraft ? (
+              <Suspense fallback={null}>
+                <LazyHelperSaveSnippetDialog
+                  defaultTargetActorId={
+                    directAgent?.agent_type !== "anotherme"
+                      ? directAgent?.actor.id
+                      : undefined
+                  }
+                  draft={snippetDraft}
+                  helpers={helperDirectory}
+                  onClose={() => setSnippetDraft(null)}
                   tenantId={tenantId}
                 />
               </Suspense>
@@ -1174,13 +1297,19 @@ function RoomHeader({
   directAgent,
   directAgentAvailability,
   directAgentComputer,
+  helperCanArchive = false,
+  helperCanEdit = false,
+  helperPurpose,
   initialRoomSeq,
   pendingBootstrap,
   isChatView,
   members,
   onAppliedRoomSeq,
+  onArchiveHelper,
   onCreateSideChat,
+  onEditHelper,
   onMessageCreated,
+  onRestoreHelper,
   onTeamMdPublished,
   onJumpToPinnedMessage,
   onOpenAgent,
@@ -1208,13 +1337,19 @@ function RoomHeader({
   directAgent?: TeamHubTenantAgent;
   directAgentAvailability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
   directAgentComputer?: AgentComputerIdentity;
+  helperCanArchive?: boolean;
+  helperCanEdit?: boolean;
+  helperPurpose?: HelperPurpose;
   initialRoomSeq: number;
   pendingBootstrap?: Promise<{ initialRoomSeq: number }>;
   isChatView: boolean;
   members: TeamHubRoomMember[];
   onAppliedRoomSeq: (roomSeq: number) => void;
+  onArchiveHelper?: () => void;
   onCreateSideChat: () => void;
+  onEditHelper?: () => void;
   onMessageCreated: (message: TeamHubMessage) => void;
+  onRestoreHelper?: () => void;
   onTeamMdPublished: () => void;
   onJumpToPinnedMessage: (messageId: string) => void;
   onOpenAgent: (actorId: string) => void;
@@ -1413,7 +1548,9 @@ function RoomHeader({
               directAgentAvailability={directAgentAvailability}
               directAgentComputer={directAgentComputer}
               headerPeer={headerPeer}
+              helperPurpose={helperPurpose}
               members={members}
+              onEditHelper={helperCanEdit ? onEditHelper : undefined}
               onOpenAgent={onOpenAgent}
               onOpenSettings={onOpenSettings}
               onTogglePanel={onTogglePanel}
@@ -1568,7 +1705,39 @@ function RoomHeader({
                 ]
               : []),
             ...roomActions,
+            ...(helperCanEdit && onEditHelper
+              ? [
+                  {
+                    icon: <Icon icon={SparklesIcon} size={14} />,
+                    label: t(helpersMessages.adjustHelperAction),
+                    onSelect: onEditHelper,
+                  },
+                ]
+              : []),
             ...archivedSideChatsMenuAction,
+            ...(!canManageArchive && helperCanArchive
+              ? [
+                  {
+                    icon: (
+                      <Icon
+                        icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
+                        size={14}
+                      />
+                    ),
+                    label: t(
+                      isArchived
+                        ? helpersMessages.restoreHelperAction
+                        : helpersMessages.archiveHelperAction,
+                    ),
+                    onSelect: () => {
+                      if (isArchived) onRestoreHelper?.();
+                      else onArchiveHelper?.();
+                    },
+                    separatorBefore: true,
+                    voiceRisk: "never" as const,
+                  },
+                ]
+              : []),
             ...(canManageArchive
               ? [
                   {
