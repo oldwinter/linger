@@ -50,5 +50,6 @@
   "runtime_status_event_db_check_legacy_gaps": {
     "agent_runtime_status_events_metadata_check": ["usage.updated"],
     "agent_runtime_status_events_type_check": ["usage.updated"]
-  }
+  },
+  "tear_model_min_count": 19
 }
