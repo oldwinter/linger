@@ -1,0 +1,259 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+func companionGinContext(method, targetURL, body string, extraParams ...gin.Param) (*gin.Context, *httptest.ResponseRecorder) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	params := gin.Params{{Key: "tenantId", Value: "tenant_1"}}
+	params = append(params, extraParams...)
+	c.Params = params
+	c.Set("request_id", "req_companion_test")
+	c.Set(principalKey, principal{
+		Session: store.GetActiveSessionRow{
+			AccountID:     "acct_1",
+			HumanTenantID: "tenant_1",
+		},
+	})
+	c.Request = httptest.NewRequest(method, targetURL, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	return c, rec
+}
+
+func newTestCompanionApp(t *testing.T, opts companionclient.Options) (*App, *companionclient.MemoryRepository) {
+	t.Helper()
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := companionclient.NewMemoryRepository()
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	gwKey, err := mobilegateway.NewStaticKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := &App{}
+	opts.ActivityLedger = &a.activity.ledger
+	a.companion = companionclient.NewService(repo, box, opts)
+	a.mobileGateway = mobilegateway.New(mobilegateway.Config{
+		Key:            gwKey,
+		ComputerName:   "test-mac",
+		ActivityLedger: &a.activity.ledger,
+		AirGapped: func() bool {
+			return a.isCompanionAirGapped(context.Background())
+		},
+	}, http.NotFoundHandler(), nil, nil)
+	return a, repo
+}
+
+func TestCompanionHandlersGardenSecret422LocalExportAndOfflineEntitlement(t *testing.T) {
+	t.Parallel()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	cleanMD := "---\npublish: true\n---\n\n# Public Architecture\n\nLocal-first design.\n"
+	secretMD := "---\npublish: true\n---\n\n# Broken Page\n\nToken: ghp_abcdefghijklmnopqrstuvwxyz1234567890\n"
+
+	syncStore := &stubWikiSyncStore{
+		wiki: document.PersonalWiki{TenantID: "tenant_1", OwnerActorID: "actor_1"},
+		revision: document.WikiDocumentRevision{
+			ID:          "rev_1",
+			PublishedAt: now,
+			Pages: []document.WikiDocumentPage{
+				{PageKey: "topics/arch.md", DocumentID: "doc_arch", DocumentVersionID: "v_arch", SHA256: shaHex(cleanMD)},
+				{PageKey: "topics/secret.md", DocumentID: "doc_secret", DocumentVersionID: "v_secret", SHA256: shaHex(secretMD)},
+			},
+		},
+		bodies: map[string]string{
+			"doc_arch:v_arch":     cleanMD,
+			"doc_secret:v_secret": secretMD,
+		},
+	}
+
+	a, _ := newTestCompanionApp(t, companionclient.Options{
+		Clock:                  func() time.Time { return now },
+		ExtraEntitlementPubKey: map[string][]byte{"test-kid": pub},
+	})
+	a.wikiSyncStoreOverride = syncStore
+	a.wikiGardenStoreOverride = newMemoryWikiGardenStore()
+
+	// 1. Default status is local_only + free with local_features_free=true.
+	cStatus, recStatus := companionGinContext(http.MethodGet, "/v0/tenants/tenant_1/companion/status", "")
+	a.getCompanionStatus(cStatus)
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("GET status = %d %s", recStatus.Code, recStatus.Body.String())
+	}
+	var statusResp httpapi.CompanionStatusResponse
+	if err := json.Unmarshal(recStatus.Body.Bytes(), &statusResp); err != nil {
+		t.Fatal(err)
+	}
+	if statusResp.Mode != httpapi.CompanionModeLocalOnly || statusResp.EndpointUrl != "" ||
+		statusResp.Entitlement.State != httpapi.CompanionEntitlementStateFree || !statusResp.Entitlement.LocalFeaturesFree {
+		t.Fatalf("unexpected default status: %+v", statusResp)
+	}
+
+	// 2. Public Garden publish with secret-bearing page returns HTTP 422 without leaking the raw token!
+	c422, rec422 := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/gardens/publish",
+		`{"slug":"demo-garden","title":"Demo","local_only":true,"page_keys":["topics/secret.md"]}`)
+	a.publishCompanionGarden(c422)
+	if rec422.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("secret garden publish = %d %s, want 422", rec422.Code, rec422.Body.String())
+	}
+	if strings.Contains(rec422.Body.String(), "ghp_abcdefghijklmnopqrstuvwxyz1234567890") {
+		t.Fatal("422 blocked response leaked raw secret token!")
+	}
+	var blocked httpapi.CompanionSecretBlockedResponse
+	if err := json.Unmarshal(rec422.Body.Bytes(), &blocked); err != nil {
+		t.Fatal(err)
+	}
+	if blocked.Code != httpapi.CompanionSecretBlockedCodeGarden || len(blocked.Findings) == 0 {
+		t.Fatalf("unexpected 422 payload: %+v", blocked)
+	}
+
+	// 3. Clean local_only static Garden export succeeds with HTTP 200 and strict CSP + base64 files.
+	cLocal, recLocal := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/gardens/publish",
+		`{"slug":"demo-garden","title":"Demo","local_only":true,"page_keys":["topics/arch.md"]}`)
+	a.publishCompanionGarden(cLocal)
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("clean local garden publish = %d %s", recLocal.Code, recLocal.Body.String())
+	}
+	var pubResp httpapi.PublishCompanionGardenResponse
+	if err := json.Unmarshal(recLocal.Body.Bytes(), &pubResp); err != nil {
+		t.Fatal(err)
+	}
+	if !pubResp.LocalOnly || pubResp.PageCount != 1 || !strings.Contains(pubResp.CspPolicy, "default-src 'none'") || len(pubResp.Files) == 0 {
+		t.Fatalf("unexpected local publish response: %+v", pubResp)
+	}
+
+	// 4. Offline Ed25519 LGRENT1 token activation via /entitlement/redeem & /entitlement.
+	signedToken, err := companioncrypto.SignEntitlement(companioncrypto.EntitlementClaims{
+		Version:    1,
+		KeyID:      "test-kid",
+		Issuer:     "lingerx",
+		Subject:    "acct_1",
+		Plan:       companioncrypto.PlanCompanionPro,
+		Features:   []string{companioncrypto.FeatureE2EESync, companioncrypto.FeatureZeroConfigRelay, companioncrypto.FeaturePublicGardenHost},
+		Quotas:     companioncrypto.EntitlementQuotas{SyncStorageBytes: 5 << 30, MaxDevices: 5, MaxGardens: 3, SnapshotRetentionDays: 30},
+		IssuedAt:   now.Add(-time.Hour).Unix(),
+		ExpiresAt:  now.Add(24 * time.Hour).Unix(),
+		GraceUntil: now.Add(72 * time.Hour).Unix(),
+		TokenID:    "jti_handler_1",
+	}, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyJSON, _ := json.Marshal(map[string]string{"token": signedToken})
+	cRedeem, recRedeem := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/entitlement/redeem", string(bodyJSON))
+	a.redeemCompanionEntitlementCode(cRedeem)
+	if recRedeem.Code != http.StatusOK {
+		t.Fatalf("redeem offline token = %d %s", recRedeem.Code, recRedeem.Body.String())
+	}
+	var entResp httpapi.CompanionEntitlementResponse
+	if err := json.Unmarshal(recRedeem.Body.Bytes(), &entResp); err != nil {
+		t.Fatal(err)
+	}
+	if entResp.State != httpapi.CompanionEntitlementStateActive || entResp.Plan != httpapi.CompanionEntitlementPlanCompanionPro {
+		t.Fatalf("unexpected redeemed entitlement: %+v", entResp)
+	}
+}
+
+func TestCompanionHandlersRelayInjectionAndAirGappedCutoff(t *testing.T) {
+	t.Parallel()
+	var cloudHits atomic.Int32
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits.Add(1)
+		switch r.URL.Path {
+		case "/v1/auth/login":
+			_ = json.NewEncoder(w).Encode(companionclient.CloudAuthResponse{Token: "sess_tok", UserID: "usr_1"})
+		case "/v1/relay/info":
+			_ = json.NewEncoder(w).Encode(companionclient.CloudRelayInfo{
+				RelayURL:        "wss://relay.selfhosted.example",
+				StaticPublicKey: "ed25519_static_pub_key_demo",
+				SPKIPins:        []string{"pin_one", "pin_two"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	a, _ := newTestCompanionApp(t, companionclient.Options{})
+
+	// Configure Companion Cloud + enable Companion Relay.
+	cfgBody, _ := json.Marshal(map[string]any{
+		"endpoint_url":  cloudSrv.URL,
+		"mode":          "self_hosted",
+		"relay_enabled": true,
+	})
+	cCfg, recCfg := companionGinContext(http.MethodPatch, "/v0/tenants/tenant_1/companion/config", string(cfgBody))
+	a.updateCompanionConfig(cCfg)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("PATCH config = %d %s", recCfg.Code, recCfg.Body.String())
+	}
+
+	cAuth, recAuth := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/auth",
+		`{"action":"login","email":"owner@example.com","password":"password1234"}`)
+	a.authenticateCompanionCloud(cAuth)
+	if recAuth.Code != http.StatusOK {
+		t.Fatalf("POST auth = %d %s", recAuth.Code, recAuth.Body.String())
+	}
+
+	// Refresh Relay info -> injects Companion Relay with StaticPublicKey & SPKIPins into mobileGateway.
+	cRelay, recRelay := companionGinContext(http.MethodGet, "/v0/tenants/tenant_1/companion/relay?refresh=true", "")
+	a.getCompanionRelayStatus(cRelay)
+	if recRelay.Code != http.StatusOK {
+		t.Fatalf("GET relay?refresh=true = %d %s", recRelay.Code, recRelay.Body.String())
+	}
+	relays := a.mobileGateway.Relays()
+	if len(relays) != 1 || relays[0].URL != "wss://relay.selfhosted.example" ||
+		relays[0].StaticPublicKey != "ed25519_static_pub_key_demo" || len(relays[0].SPKIPins) != 2 {
+		t.Fatalf("mobileGateway.Relays() = %+v, want injected Companion Relay with pins & static key", relays)
+	}
+
+	// Enable Air-Gapped mode -> immediately disconnects all relays (SetRelays(nil)) and blocks subsequent sync with 403 + 0B egress.
+	hitsBeforeAirGap := cloudHits.Load()
+	cAir, recAir := companionGinContext(http.MethodPatch, "/v0/tenants/tenant_1/companion/config", `{"air_gapped":true}`)
+	a.updateCompanionConfig(cAir)
+	if recAir.Code != http.StatusOK {
+		t.Fatalf("PATCH air_gapped=true = %d %s", recAir.Code, recAir.Body.String())
+	}
+	if len(a.mobileGateway.Relays()) != 0 || !a.mobileGateway.IsAirGapped() {
+		t.Fatalf("air_gapped=true did not clear mobileGateway relays: relays=%+v airGapped=%v", a.mobileGateway.Relays(), a.mobileGateway.IsAirGapped())
+	}
+
+	cSync, recSync := companionGinContext(http.MethodPost, "/v0/tenants/tenant_1/companion/sync", "")
+	a.triggerCompanionSync(cSync)
+	if recSync.Code != http.StatusForbidden || !strings.Contains(recSync.Body.String(), "COMPANION_AIR_GAPPED") {
+		t.Fatalf("POST sync in Air-Gapped = %d %s, want 403 COMPANION_AIR_GAPPED", recSync.Code, recSync.Body.String())
+	}
+	if cloudHits.Load() != hitsBeforeAirGap {
+		t.Fatalf("Companion Cloud received requests after Air-Gapped enabled: before=%d after=%d", hitsBeforeAirGap, cloudHits.Load())
+	}
+}

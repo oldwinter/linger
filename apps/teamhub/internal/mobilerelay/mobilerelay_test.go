@@ -169,7 +169,7 @@ func (f *fakePrepareStore) EnsureOfficialMobileRelayNode(_ context.Context, arg 
 		Url:      arg.Url,
 		Label:    arg.Label,
 		Kind:     KindOfficial,
-		Enabled:  true,
+		Enabled:  false,
 		Position: arg.Position,
 	}
 	return nil
@@ -325,5 +325,22 @@ func TestFromRowHydratesOfficialTrustAnchors(t *testing.T) {
 	node.SPKIPins[0] = "mutated"
 	if Officials[0].SPKIPins[0] != "pin_primary" {
 		t.Fatal("fromRow did not copy SPKIPins defensively")
+	}
+}
+
+func TestServicePrepareDefaultsNewOfficialRelaysDisabled(t *testing.T) {
+	fake := newFakePrepareStore()
+	svc := newTestPrepareService(fake)
+	if err := svc.Prepare(context.Background(), ""); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	for _, official := range Officials {
+		row, ok := fake.rows[official.ID]
+		if !ok {
+			t.Fatalf("official relay %s not seeded", official.ID)
+		}
+		if row.Enabled {
+			t.Fatalf("fresh official relay %s (%s) defaulted enabled=true, want false", official.ID, row.Url)
+		}
 	}
 }

@@ -38,6 +38,10 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		LANAddress:       cfg.LANAddress,
 		VoiceBridgeURL:   voiceBridgeURL(a.cfg.NodeServicesURL),
 		VoiceBridgeToken: a.cfg.NodeServicesInternalToken,
+		ActivityLedger:   &a.activity.ledger,
+		AirGapped: func() bool {
+			return a.isCompanionAirGapped(context.Background())
+		},
 	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.handler.ServeHTTP(w, r)
 	}), a.pairedPhones, a.logger)
@@ -59,7 +63,8 @@ func (a *App) startMobileRelays(ctx context.Context) {
 }
 
 // syncMobileRelays hands the Gateway the enabled nodes after the list
-// changed.
+// changed, enforcing Air-Gapped hard-disconnect and injecting any enabled
+// LingerX Companion Relay node with its StaticPublicKey and SPKIPins.
 func (a *App) syncMobileRelays(ctx context.Context) {
 	if a.mobileGateway == nil || a.mobileRelayLinksOff {
 		return
@@ -69,31 +74,64 @@ func (a *App) syncMobileRelays(ctx context.Context) {
 	// The change is already stored; a caller that stops waiting must not
 	// leave the Gateway on the old list.
 	noCancel := context.WithoutCancel(ctx)
-	enabled, err := a.mobileRelays.Enabled(noCancel)
-	if err != nil {
-		a.logger.Error("mobile.relays_unavailable", "error", err)
-		return
-	}
-	if !enabled {
+	if a.isCompanionAirGapped(noCancel) {
+		a.mobileGateway.SetAirGapped(true)
 		a.mobileGateway.SetRelays(nil)
 		return
 	}
-	nodes, err := a.mobileRelays.List(noCancel)
-	if err != nil {
-		a.logger.Error("mobile.relays_unavailable", "error", err)
-		return
+	a.mobileGateway.SetAirGapped(false)
+
+	relays := make([]mobilegateway.Relay, 0)
+	seenURLs := map[string]struct{}{}
+	if a.mobileRelays != nil {
+		enabled, err := a.mobileRelays.Enabled(noCancel)
+		if err != nil {
+			a.logger.Error("mobile.relays_unavailable", "error", err)
+		} else if enabled {
+			nodes, listErr := a.mobileRelays.List(noCancel)
+			if listErr != nil {
+				a.logger.Error("mobile.relays_unavailable", "error", listErr)
+			} else {
+				for _, node := range nodes {
+					if !node.Enabled {
+						continue
+					}
+					relays = append(relays, mobilegateway.Relay{
+						ID:              node.ID,
+						URL:             node.URL,
+						Label:           node.Label,
+						PublicOnly:      node.PublicOnly,
+						SPKIPins:        node.SPKIPins,
+						StaticPublicKey: node.StaticPublicKey,
+					})
+					seenURLs[node.URL] = struct{}{}
+				}
+			}
+		}
 	}
-	relays := make([]mobilegateway.Relay, 0, len(nodes))
-	for _, node := range nodes {
-		if node.Enabled {
-			relays = append(relays, mobilegateway.Relay{
-				ID:              node.ID,
-				URL:             node.URL,
-				Label:           node.Label,
-				PublicOnly:      node.PublicOnly,
-				SPKIPins:        node.SPKIPins,
-				StaticPublicKey: node.StaticPublicKey,
-			})
+	if a.companion != nil {
+		companionRelays, err := a.companion.ActiveRelayNodes(noCancel)
+		if err != nil {
+			a.logger.Error("companion.relays_unavailable", "error", err)
+		} else {
+			for _, node := range companionRelays {
+				normalized, normErr := mobilerelay.NormalizeURL(node.URL)
+				if normErr != nil {
+					continue
+				}
+				if _, dup := seenURLs[normalized]; dup {
+					continue
+				}
+				seenURLs[normalized] = struct{}{}
+				relays = append(relays, mobilegateway.Relay{
+					ID:              "relay_companion",
+					URL:             normalized,
+					Label:           "LingerX Companion Relay",
+					PublicOnly:      false,
+					SPKIPins:        node.SPKIPins,
+					StaticPublicKey: node.StaticPublicKey,
+				})
+			}
 		}
 	}
 	a.mobileGateway.SetRelays(relays)

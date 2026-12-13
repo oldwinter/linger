@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -589,4 +590,53 @@ func TestRelayControlStaticKeyRejectsMITMChallengeForwardingAndSlotHijack(t *tes
 
 	honestCancel()
 	<-honestDone
+}
+
+func TestRelayAirGappedBlocksDialsAndRecordsNetworkActivity(t *testing.T) {
+	var hits atomic.Int32
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be reached", http.StatusTeapot)
+	}))
+	defer relaySrv.Close()
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	ledger := &networkactivity.Ledger{}
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	key, err := NewStaticKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := New(Config{
+		Key:            key,
+		ComputerName:   "airgap-host",
+		ActivityLedger: ledger,
+	}, http.NotFoundHandler(), nil, slog.Default())
+
+	gw.SetAirGapped(true)
+	gw.SetRelays([]Relay{{ID: "relay_companion", URL: relayWS, Label: "Companion"}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = gw.relayControl(ctx, &relayLink{url: relayWS})
+	if !errors.Is(err, networkactivity.ErrBlocked) {
+		t.Fatalf("relayControl under Air-Gapped err = %v, want ErrBlocked", err)
+	}
+	if w := gw.dialRelaySocket(ctx, &relayLink{url: relayWS}, "conn_1", "ticket_1"); w != nil {
+		t.Fatal("dialRelaySocket under Air-Gapped returned non-nil wire")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("relay server received %d dial(s) while Air-Gapped, want 0", hits.Load())
+	}
+
+	events := ledger.Snapshot("")
+	if len(events) < 2 {
+		t.Fatalf("expected >= 2 blocked relay events, got %+v", events)
+	}
+	for _, e := range events {
+		if e.Source != networkactivity.SourceRelay || e.State != "blocked" || e.Boundary != "blocked" || e.Sent != 0 || e.Received != 0 {
+			t.Fatalf("unexpected Air-Gapped relay event: %+v", e)
+		}
+	}
 }
