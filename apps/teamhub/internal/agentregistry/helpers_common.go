@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -248,6 +249,92 @@ func helperPurposeText(value pgtype.Text) (string, bool) {
 		return "", false
 	}
 	return value.String, true
+}
+
+const (
+	maxGoalTitleRunes      = 240
+	maxCompleteForceReason = 500
+)
+
+func validateOptionalGoalTitle(raw *string) error {
+	if raw == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !utf8.ValidString(trimmed) || utf8.RuneCountInString(trimmed) > maxGoalTitleRunes {
+		return ErrHelperInvalidInput
+	}
+	return nil
+}
+
+func (s *Service) completeHelperIdempotency(
+	ctx context.Context,
+	idemKey idempotency.Key,
+	requestHash []byte,
+	resourceID string,
+	status int,
+	body []byte,
+) (idempotency.Result, error) {
+	if idemKey.Key == "" {
+		return idempotency.Result{Status: status, Body: body}, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return idempotency.Result{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
+		return idempotency.Result{}, err
+	}
+	err = idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
+		ResourceID: resourceID,
+		Status:     status,
+		Body:       body,
+	})
+	if errors.Is(err, idempotency.ErrNotPending) {
+		rec, found, lookupErr := idempotency.Lookup(ctx, tx, idemKey, requestHash)
+		if lookupErr != nil {
+			return idempotency.Result{}, lookupErr
+		}
+		if found && !rec.Reserved {
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return idempotency.Result{}, commitErr
+			}
+			return idempotentReplay(rec), nil
+		}
+		return idempotency.Result{}, err
+	}
+	if err != nil {
+		return idempotency.Result{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return idempotency.Result{}, err
+	}
+	return idempotency.Result{Status: status, Body: body}, nil
+}
+
+func (s *Service) deleteReservedHelperIdempotency(
+	ctx context.Context,
+	idemKey idempotency.Key,
+) error {
+	if idemKey.Key == "" {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
+		return err
+	}
+	if err := idempotency.DeleteReserved(ctx, tx, idemKey); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func isIdempotencyConflict(err error) bool {

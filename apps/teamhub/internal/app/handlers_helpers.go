@@ -135,15 +135,12 @@ func (a *App) completeHelperGoal(c *gin.Context) {
 		c.Param("workItemId"),
 		key,
 		request,
+		workItemModel,
 	)
 	if a.writeHelperError(c, "complete Helper goal", err) {
 		return
 	}
-	c.JSON(http.StatusOK, httpapi.HelperGoalCompleteResponse{
-		Agent:                   result.Agent,
-		WorkItem:                workItemModel(result.WorkItem),
-		SuggestedHandoffTargets: result.SuggestedHandoffTargets,
-	})
+	writeResultResponse(c, result)
 }
 
 func (a *App) listHelperKnowledgeSources(c *gin.Context) {

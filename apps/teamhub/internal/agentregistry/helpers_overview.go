@@ -2,11 +2,14 @@ package agentregistry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
@@ -25,14 +28,6 @@ type HelperOverviewResult struct {
 	RecentHandoffs   []httpapi.HelperHandoff
 	ActiveRunCount   int
 	SharedRoomCount  int
-}
-
-// CompleteHelperGoalResult holds the resolved goal and suggested Q&A reuse
-// targets after a goal closes without touching the Helper's lifecycle.
-type CompleteHelperGoalResult struct {
-	Agent                   httpapi.TenantAgent
-	WorkItem                workitem.Item
-	SuggestedHandoffTargets []httpapi.HelperReference
 }
 
 // GetHelperOverview returns the real goals, pending decisions, Routines,
@@ -199,38 +194,93 @@ func (s *Service) GetHelperOverview(
 
 // CompleteHelperGoal resolves a Helper's assigned Work Item through the real
 // Work Item Close Guard without archiving, deleting, or cleaning up the Helper
-// or any worktree.
+// or any worktree. Uses two-phase idempotency so partial failures after the
+// transition retry cleanly and completed replays return Idempotent-Replay: true.
 func (s *Service) CompleteHelperGoal(
 	ctx context.Context,
 	accountID, tenantID, actorID, workItemID, key string,
 	request httpapi.HelperGoalCompleteRequest,
-) (CompleteHelperGoalResult, error) {
-	if s.workItems == nil {
-		return CompleteHelperGoalResult{}, internal("complete Helper goal", errors.New("work item service is not configured"))
+	projectWorkItem func(workitem.Item) httpapi.WorkItem,
+) (idempotency.Result, error) {
+	if s.workItems == nil || projectWorkItem == nil {
+		return idempotency.Result{}, internal(
+			"complete Helper goal",
+			errors.New("work item service is not configured"),
+		)
 	}
 	if strings.TrimSpace(key) == "" || request.ExpectedVersion < 1 {
-		return CompleteHelperGoalResult{}, ErrHelperInvalidInput
+		return idempotency.Result{}, ErrHelperInvalidInput
 	}
 	var summaryText string
 	if request.Summary != nil {
 		summaryText = strings.TrimSpace(*request.Summary)
 		if !utf8.ValidString(summaryText) || utf8.RuneCountInString(summaryText) > 2000 {
-			return CompleteHelperGoalResult{}, ErrHelperInvalidInput
+			return idempotency.Result{}, ErrHelperInvalidInput
 		}
+	}
+	var forceReason string
+	if request.ForceReason != nil {
+		forceReason = strings.TrimSpace(*request.ForceReason)
+		if !utf8.ValidString(forceReason) || utf8.RuneCountInString(forceReason) > maxCompleteForceReason {
+			return idempotency.Result{}, ErrHelperInvalidInput
+		}
+	}
+
+	idemOp := "completeHelperGoal:" + tenantID + ":" + actorID + ":" + workItemID
+	idemKey := idempotency.AccountKey(accountID, idemOp, key)
+	requestHash := idempotency.HashRequest(request)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return idempotency.Result{}, err
+	}
+	defer tx.Rollback(ctx)
+	queries := s.queries.WithTx(tx)
+
+	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
+		return idempotency.Result{}, err
+	}
+	record, found, err := lookupIdempotentRecord(ctx, tx, idemKey, requestHash)
+	if isIdempotencyConflict(err) {
+		return idempotency.Result{}, idempotency.ErrConflict
+	}
+	if err != nil {
+		return idempotency.Result{}, err
+	}
+	resumedPending := false
+	if found {
+		if !record.Reserved {
+			if err := tx.Commit(ctx); err != nil {
+				return idempotency.Result{}, err
+			}
+			return idempotentReplay(record), nil
+		}
+		resumedPending = true
 	}
 
 	// Verify Sponsor authority on an active Helper and confirm the Work Item
 	// belongs to this Helper. Archived Helpers cannot complete goals.
-	caller, reg, err := requireSponsorHelperInTx(ctx, s.queries, accountID, tenantID, actorID, false)
+	caller, reg, err := requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, false)
 	if err != nil {
-		return CompleteHelperGoalResult{}, err
+		return idempotency.Result{}, err
 	}
-	if _, err := s.queries.GetHelperWorkItemByIDForAgent(ctx, store.GetHelperWorkItemByIDForAgentParams{
+	if _, err := queries.GetHelperWorkItemByIDForAgent(ctx, store.GetHelperWorkItemByIDForAgentParams{
 		WorkItemID: workItemID, TenantID: tenantID, AgentActorID: actorID,
 	}); errors.Is(err, pgx.ErrNoRows) {
-		return CompleteHelperGoalResult{}, ErrHelperNotFound
+		return idempotency.Result{}, ErrHelperNotFound
 	} else if err != nil {
-		return CompleteHelperGoalResult{}, err
+		return idempotency.Result{}, err
+	}
+
+	if !resumedPending {
+		if err := reserveIdempotencyRecord(
+			ctx, tx, idemKey, requestHash, workItemID, http.StatusOK, []byte("{}"),
+		); err != nil {
+			return idempotency.Result{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return idempotency.Result{}, err
 	}
 
 	resolution := "completed"
@@ -241,14 +291,15 @@ func (s *Service) CompleteHelperGoal(
 	}
 	if request.Force != nil && *request.Force {
 		transitionInput.Force = true
-		if request.ForceReason != nil {
-			transitionInput.ForceReason = strings.TrimSpace(*request.ForceReason)
-		}
+		transitionInput.ForceReason = forceReason
 	}
 
 	transitionResult, err := s.workItems.TransitionForHuman(ctx, accountID, workItemID, key, transitionInput)
 	if err != nil {
-		return CompleteHelperGoalResult{}, err
+		if !resumedPending {
+			_ = s.deleteReservedHelperIdempotency(ctx, idemKey)
+		}
+		return idempotency.Result{}, err
 	}
 	item := transitionResult.Value
 
@@ -258,8 +309,8 @@ func (s *Service) CompleteHelperGoal(
 			Segments: []workitem.CommentSegment{
 				{Type: "text", Content: summaryText},
 			},
-		}); commentErr != nil && !errors.Is(commentErr, workitem.ErrConflict) {
-			return CompleteHelperGoalResult{}, commentErr
+		}); commentErr != nil {
+			return idempotency.Result{}, commentErr
 		}
 		deliverables := append([]workitem.Deliverable(nil), item.Deliverables...)
 		deliverables = append(deliverables, workitem.Deliverable{
@@ -267,32 +318,38 @@ func (s *Service) CompleteHelperGoal(
 			Label:   "Goal completion summary",
 			Summary: truncateKnowledgeExcerpt(summaryText, 500),
 		})
-		if updated, updErr := s.workItems.UpdateForHuman(ctx, accountID, workItemID, key+":deliverable", workitem.UpdateInput{
+		updated, updErr := s.workItems.UpdateForHuman(ctx, accountID, workItemID, key+":deliverable", workitem.UpdateInput{
 			ExpectedVersion: item.Version,
 			Deliverables:    &deliverables,
-		}); updErr == nil {
-			item = updated.Value
+		})
+		if updErr != nil {
+			return idempotency.Result{}, updErr
 		}
+		item = updated.Value
 	}
 
 	actor, err := loadTenantActorByID(ctx, s.queries, tenantID, actorID)
 	if err != nil {
-		return CompleteHelperGoalResult{}, err
+		return idempotency.Result{}, err
 	}
 	creator, err := loadTenantActorByID(ctx, s.queries, tenantID, reg.CreatedByActorID)
 	if err != nil {
-		return CompleteHelperGoalResult{}, err
+		return idempotency.Result{}, err
 	}
 	bindings, err := listAgentRegistrationBindings(ctx, s.queries, []string{actorID})
 	if err != nil {
-		return CompleteHelperGoalResult{}, err
+		return idempotency.Result{}, err
 	}
 	images, err := loadSingleAgentAvatarVersion(ctx, s.queries, tenantID, actorID)
 	if err != nil {
-		return CompleteHelperGoalResult{}, err
+		return idempotency.Result{}, err
 	}
 	agentModel := withAgentAvatarImage(tenantAgentModelWithBindings(actor, creator, agentRegistrationFromRow(reg), bindings[actorID]), images)
-	if rid, lookupErr := findDirectRoom(ctx, s.queries, tenantID, caller.ID, actorID); lookupErr == nil && rid != nil {
+	rid, lookupErr := findDirectRoom(ctx, s.queries, tenantID, caller.ID, actorID)
+	if lookupErr != nil {
+		return idempotency.Result{}, lookupErr
+	}
+	if rid != nil {
 		agentModel.DirectRoomId = rid
 	}
 
@@ -304,18 +361,25 @@ func (s *Service) CompleteHelperGoal(
 		RowLimit:       10,
 	})
 	if err != nil {
-		return CompleteHelperGoalResult{}, err
+		return idempotency.Result{}, err
 	}
 	targets := make([]httpapi.HelperReference, 0, len(candidateRows))
 	for _, row := range candidateRows {
 		targets = append(targets, helperReferenceFromCandidate(row))
 	}
 
-	return CompleteHelperGoalResult{
+	resp := httpapi.HelperGoalCompleteResponse{
 		Agent:                   agentModel,
-		WorkItem:                item,
+		WorkItem:                projectWorkItem(item),
 		SuggestedHandoffTargets: targets,
-	}, nil
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		return idempotency.Result{}, err
+	}
+	return s.completeHelperIdempotency(
+		ctx, idemKey, requestHash, workItemID, http.StatusOK, body,
+	)
 }
 
 func helperReferenceFromCandidate(row store.ListHelperCandidateTargetsByPurposeRow) httpapi.HelperReference {

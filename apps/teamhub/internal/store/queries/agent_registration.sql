@@ -213,7 +213,25 @@ SELECT EXISTS (
       sqlc.arg(search_query)::text='' OR
       strpos(lower(agent.display_name), lower(sqlc.arg(search_query)::text))>0 OR
       strpos(lower(registration.description), lower(sqlc.arg(search_query)::text))>0 OR
-      strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0
+      strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0 OR
+      (
+        registration.created_by_actor_id=caller.id AND (
+          strpos(
+            lower(registration.helper_rule),
+            lower(sqlc.arg(search_query)::text)
+          )>0 OR
+          EXISTS (
+            SELECT 1
+            FROM agent_knowledge_sources ks
+            WHERE ks.tenant_id=registration.tenant_id
+              AND ks.agent_actor_id=registration.actor_id
+              AND strpos(
+                lower(ks.title),
+                lower(sqlc.arg(search_query)::text)
+              )>0
+          )
+        )
+      )
     )
 );
 
@@ -238,7 +256,11 @@ SELECT registration.actor_id,
        registration.updated_at,
        registration.archived_at,
        registration.helper_purpose,
-       registration.helper_rule,
+       CASE
+         WHEN registration.created_by_actor_id=caller.id
+         THEN registration.helper_rule
+         ELSE ''
+       END::text AS helper_rule,
        coalesce(direct_room.id, '')::text AS direct_room_id,
        agent.kind AS agent_kind,
        agent.display_name AS agent_display_name,
@@ -332,7 +354,25 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
     sqlc.arg(search_query)::text='' OR
     strpos(lower(agent.display_name), lower(sqlc.arg(search_query)::text))>0 OR
     strpos(lower(registration.description), lower(sqlc.arg(search_query)::text))>0 OR
-    strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0
+    strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0 OR
+    (
+      registration.created_by_actor_id=caller.id AND (
+        strpos(
+          lower(registration.helper_rule),
+          lower(sqlc.arg(search_query)::text)
+        )>0 OR
+        EXISTS (
+          SELECT 1
+          FROM agent_knowledge_sources ks
+          WHERE ks.tenant_id=registration.tenant_id
+            AND ks.agent_actor_id=registration.actor_id
+            AND strpos(
+              lower(ks.title),
+              lower(sqlc.arg(search_query)::text)
+            )>0
+        )
+      )
+    )
   )
   AND (
     sqlc.arg(cursor)::text='' OR
