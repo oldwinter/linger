@@ -8,7 +8,7 @@ import {
   VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useEffect, useRef } from "react";
-import { Link, useLocation } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import {
@@ -67,9 +67,30 @@ function BotFmMiniBarActive({
 }: BotFmMiniBarProps) {
   const t = useT();
   const location = useLocation();
+  const navigate = useNavigate();
   const botFm = useBotFmState();
   const labs = useExperimentalFeaturesControl();
   const prevTenantIdRef = useRef(tenantId);
+
+  // Lazily register World Radio Desktop IPC (shortcuts, tray submenu, power pause)
+  // whenever Labs `voice-companion-bot-fm` is enabled, with 0 B initial-entry cost.
+  useEffect(() => {
+    let cancelled = false;
+    void import("@/features/world-radio/store").then((mod) => {
+      if (cancelled) return;
+      mod.initWorldRadioSession({
+        accountId: labs.accountId,
+        labEnabled: true,
+        onOpenStageCommand: (breakMinutes) => {
+          const suffix = breakMinutes ? `?break=${breakMinutes}` : "";
+          void navigate(`/t/${encodeURIComponent(tenantId)}/radio${suffix}`);
+        },
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [labs.accountId, navigate, tenantId]);
 
   // Stop audio and clear session notices when switching tenants or leaving the
   // authenticated Room shell (logout, 401 redirect, or unmount).
@@ -112,25 +133,27 @@ function BotFmMiniBarActive({
     needsYouCount,
   });
 
-  const worldRadioActive = isWorldRadioPlaybackActive();
+  const normalizedPathname = location.pathname.replace(/\/+$/u, "");
+  const isOnRadioStage =
+    normalizedPathname === `/t/${encodeURIComponent(tenantId)}/radio` ||
+    normalizedPathname === `/t/${tenantId}/radio`;
+
+  const worldRadioActive =
+    botFm.worldRadioActive || isWorldRadioPlaybackActive();
   const shouldShowBar =
     botFm.enabled ||
     worldRadioActive ||
     botFm.audioStatus === "suspended" ||
     (botFm.hasActiveSession && !botFm.barDismissed);
-  if (!shouldShowBar) {
+  if (!shouldShowBar || isOnRadioStage) {
     return null;
   }
 
   const briefingBasePath = `/t/${encodeURIComponent(tenantId)}/briefing`;
   const briefingHref = `${briefingBasePath}?tab=bot-fm`;
-  const normalizedPathname = location.pathname.replace(/\/+$/u, "");
   const isOnBriefingPage =
     normalizedPathname === briefingBasePath ||
     normalizedPathname === `/t/${tenantId}/briefing`;
-  const isOnRadioStage =
-    normalizedPathname === `/t/${encodeURIComponent(tenantId)}/radio` ||
-    normalizedPathname === `/t/${tenantId}/radio`;
 
   const isPlayingAny = botFm.enabled || worldRadioActive;
 

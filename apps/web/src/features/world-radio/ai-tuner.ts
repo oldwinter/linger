@@ -430,13 +430,14 @@ export function applyAiTuneFilter(
     if (countrySet && !countrySet.has(station.countryCode.toUpperCase())) {
       return false;
     }
-    if (excludeSet && station.languages.length > 0) {
-      if (station.languages.some((l) => excludeSet.has(l.toLowerCase()))) {
+    const stationLangs = station.languages.map(normalizeLanguageToken);
+    if (excludeSet && stationLangs.length > 0) {
+      if (stationLangs.some((l) => excludeSet.has(l))) {
         return false;
       }
     }
     if (includeSet) {
-      if (!station.languages.some((l) => includeSet.has(l.toLowerCase()))) {
+      if (!stationLangs.some((l) => includeSet.has(l))) {
         return false;
       }
     }
@@ -463,6 +464,88 @@ export function applyAiTuneFilter(
     }
     return true;
   });
+}
+
+/**
+ * Applies an AI-tune filter strictly first, then progressively relaxes soft
+ * constraints (time-of-day -> sparse genre tags -> include-language) while
+ * preserving explicit country & language exclusions whenever matching stations
+ * exist in the catalog.
+ */
+export function applyAiTuneFilterWithFallback(
+  stations: readonly WorldRadioStation[],
+  filter: WorldRadioAiTuneFilter,
+  now: Date = new Date(),
+): WorldRadioStation[] {
+  const exact = applyAiTuneFilter(stations, filter, now);
+  if (exact.length > 0 || isAiTuneFilterEmpty(filter)) return exact;
+
+  const withoutTime: WorldRadioAiTuneFilter = {
+    ...(filter.countries?.length ? { countries: filter.countries } : {}),
+    ...(filter.tags?.length ? { tags: filter.tags } : {}),
+    ...(filter.includeLanguages?.length
+      ? { includeLanguages: filter.includeLanguages }
+      : {}),
+    ...(filter.excludeLanguages?.length
+      ? { excludeLanguages: filter.excludeLanguages }
+      : {}),
+  };
+  if (
+    (filter.localHourMin !== undefined || filter.solarPhase) &&
+    !isAiTuneFilterEmpty(withoutTime)
+  ) {
+    const res = applyAiTuneFilter(stations, withoutTime, now);
+    if (res.length > 0) return res;
+  }
+
+  if (filter.countries?.length) {
+    const countryAndLangs: WorldRadioAiTuneFilter = {
+      countries: filter.countries,
+      ...(filter.includeLanguages?.length
+        ? { includeLanguages: filter.includeLanguages }
+        : {}),
+      ...(filter.excludeLanguages?.length
+        ? { excludeLanguages: filter.excludeLanguages }
+        : {}),
+    };
+    const res1 = applyAiTuneFilter(stations, countryAndLangs, now);
+    if (res1.length > 0) return res1;
+
+    if (filter.excludeLanguages?.length) {
+      const res2 = applyAiTuneFilter(
+        stations,
+        {
+          countries: filter.countries,
+          excludeLanguages: filter.excludeLanguages,
+        },
+        now,
+      );
+      if (res2.length > 0) return res2;
+    }
+
+    const res3 = applyAiTuneFilter(
+      stations,
+      { countries: filter.countries },
+      now,
+    );
+    if (res3.length > 0) return res3;
+  }
+
+  if (filter.tags?.length) {
+    const resTag = applyAiTuneFilter(
+      stations,
+      {
+        tags: filter.tags,
+        ...(filter.excludeLanguages?.length
+          ? { excludeLanguages: filter.excludeLanguages }
+          : {}),
+      },
+      now,
+    );
+    if (resTag.length > 0) return resTag;
+  }
+
+  return [];
 }
 
 export function buildAiTuneChips(
@@ -582,6 +665,57 @@ export function isAiTuneFilterEmpty(filter: WorldRadioAiTuneFilter): boolean {
   );
 }
 
+const LANGUAGE_NAME_TO_ISO2: Readonly<Record<string, string>> = {
+  english: "en",
+  chinese: "zh",
+  mandarin: "zh",
+  cantonese: "zh",
+  japanese: "ja",
+  jp: "ja",
+  french: "fr",
+  spanish: "es",
+  german: "de",
+  korean: "ko",
+  italian: "it",
+  portuguese: "pt",
+  russian: "ru",
+  arabic: "ar",
+  dutch: "nl",
+  swedish: "sv",
+  norwegian: "no",
+  finnish: "fi",
+  danish: "da",
+  icelandic: "is",
+  turkish: "tr",
+  greek: "el",
+  polish: "pl",
+  hindi: "hi",
+  thai: "th",
+  vietnamese: "vi",
+  indonesian: "id",
+};
+
+function normalizeLanguageToken(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  return LANGUAGE_NAME_TO_ISO2[lower] ?? lower;
+}
+
+function normalizeLanguageList(
+  values: readonly string[] | undefined,
+): string[] | undefined {
+  if (!values || values.length === 0) return undefined;
+  const unique = new Set<string>();
+  for (const item of values) {
+    const norm = normalizeLanguageToken(item);
+    if (norm) unique.add(norm);
+  }
+  return unique.size > 0 ? [...unique] : undefined;
+}
+
+function utcOffsetToLocalHour(utcHour: number, offsetHours: number): number {
+  return Math.round((((utcHour + offsetHours) % 24) + 24) % 24) % 24;
+}
+
 /**
  * Resolves a natural-language tuning prompt via the local-daemon loopback bridge
  * when available, falling back seamlessly to the deterministic client parser.
@@ -608,24 +742,53 @@ export async function runAiTuneQuery(
       },
       signal,
     );
-    if (remote?.filters) {
+    if (remote) {
       const f = remote.filters;
+      const countries = f?.countries?.length
+        ? f.countries
+        : remote.country_codes?.length
+          ? remote.country_codes
+          : undefined;
+      const excludeLanguages = normalizeLanguageList(
+        f?.exclude_languages?.length
+          ? f.exclude_languages
+          : remote.exclude_languages,
+      );
+      const includeLanguages = normalizeLanguageList(
+        f?.include_languages?.length
+          ? f.include_languages
+          : remote.whitelist_languages,
+      );
+      const tags = f?.tags?.length
+        ? f.tags
+        : remote.tags?.length
+          ? remote.tags
+          : undefined;
+
+      const utcHour = now.getUTCHours() + now.getUTCMinutes() / 60;
+      const localHourMin =
+        typeof f?.local_hour_min === "number"
+          ? f.local_hour_min
+          : typeof remote.utc_offset_min === "number" &&
+              Number.isFinite(remote.utc_offset_min)
+            ? utcOffsetToLocalHour(utcHour, remote.utc_offset_min)
+            : undefined;
+      const localHourMax =
+        typeof f?.local_hour_max === "number"
+          ? f.local_hour_max
+          : typeof remote.utc_offset_max === "number" &&
+              Number.isFinite(remote.utc_offset_max)
+            ? utcOffsetToLocalHour(utcHour, remote.utc_offset_max)
+            : undefined;
+
       const mapped: WorldRadioAiTuneFilter = {
-        ...(f.countries?.length ? { countries: f.countries } : {}),
-        ...(f.exclude_languages?.length
-          ? { excludeLanguages: f.exclude_languages }
-          : {}),
-        ...(f.include_languages?.length
-          ? { includeLanguages: f.include_languages }
-          : {}),
-        ...(f.tags?.length ? { tags: f.tags } : {}),
-        ...(typeof f.local_hour_min === "number"
-          ? { localHourMin: f.local_hour_min }
-          : {}),
-        ...(typeof f.local_hour_max === "number"
-          ? { localHourMax: f.local_hour_max }
-          : {}),
-        ...(f.solar_phase ? { solarPhase: f.solar_phase } : {}),
+        ...(countries?.length ? { countries } : {}),
+        ...(excludeLanguages?.length ? { excludeLanguages } : {}),
+        ...(includeLanguages?.length ? { includeLanguages } : {}),
+        ...(tags?.length ? { tags } : {}),
+        ...(localHourMin !== undefined ? { localHourMin } : {}),
+        ...(localHourMax !== undefined ? { localHourMax } : {}),
+        ...(f?.solar_phase ? { solarPhase: f.solar_phase } : {}),
       };
       if (!isAiTuneFilterEmpty(mapped)) {
         return {

@@ -3,13 +3,17 @@ import { observeBrowser } from "./network-observation";
 export interface WorldRadioBridgeConfig {
   readonly baseUrl: string;
   readonly token: string;
+  readonly airGapped?: boolean;
 }
 
 export interface WorldRadioHealthResponse {
   readonly ok: boolean;
   readonly hasLocalAsr?: boolean;
   readonly hasLocalTts?: boolean;
+  readonly hasLocalLlm?: boolean;
   readonly airGapped?: boolean;
+  readonly activeSessionId?: string;
+  readonly bufferSeconds?: number;
   readonly version?: string;
 }
 
@@ -18,6 +22,8 @@ export interface WorldRadioProbeResponse {
   readonly contentType?: string;
   readonly bitrateKbps?: number;
   readonly icyName?: string;
+  readonly icyMetaInt?: number;
+  readonly latencyMs?: number;
   readonly finalUrl?: string;
   readonly error?: string;
 }
@@ -54,6 +60,18 @@ export interface WorldRadioAiTuneResponse {
     readonly local_hour_max?: number;
     readonly solar_phase?: "day" | "night" | "dawn" | "dusk";
   };
+  // Flat contract returned by local-daemon POST /v0/world-radio/ai-tune
+  readonly utc_offset_min?: number;
+  readonly utc_offset_max?: number;
+  readonly tags?: readonly string[];
+  readonly exclude_languages?: readonly string[];
+  readonly whitelist_languages?: readonly string[];
+  readonly country_codes?: readonly string[];
+  readonly min_bitrate_kbps?: number;
+  readonly mood_label?: string;
+  readonly used_local_llm?: boolean;
+  readonly llm_model?: string;
+  readonly external_bytes?: number;
   readonly chips?: readonly {
     readonly key: string;
     readonly label: string;
@@ -71,6 +89,7 @@ export interface WorldRadioTtsWhisperRequest {
 export interface WorldRadioTtsWhisperResponse {
   readonly ok?: boolean;
   readonly audio_base64?: string;
+  readonly audio_wav_base64?: string;
   readonly content_type?: string;
   readonly text?: string;
   readonly skipped_reason?: string;
@@ -87,12 +106,17 @@ export type WorldRadioIcyEvent =
   | {
       readonly type: "icy_title";
       readonly title: string;
+      readonly artist?: string;
       readonly stationId?: string;
     }
   | {
       readonly type: "stream_stats";
       readonly bitrateKbps?: number;
+      /** Cumulative downstream bytes reported by local-daemon (bytes_received). */
+      readonly bytesReceived?: number;
+      /** Incremental downstream bytes fallback for legacy emitters (bytes_down). */
       readonly bytesDown?: number;
+      readonly bufferSeconds?: number;
       readonly codec?: string;
     }
   | {
@@ -188,7 +212,21 @@ export async function fetchWorldRadioHealth(
     const text = await response.text();
     record("complete", 0, text.length, true);
     if (!text.trim()) return { ok: true };
-    return JSON.parse(text) as WorldRadioHealthResponse;
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    return {
+      ok: raw.ok !== false,
+      hasLocalAsr: Boolean(raw.local_asr_available ?? raw.hasLocalAsr),
+      hasLocalTts: Boolean(raw.local_tts_available ?? raw.hasLocalTts),
+      hasLocalLlm: Boolean(raw.local_llm_available ?? raw.hasLocalLlm),
+      airGapped: Boolean(raw.air_gapped ?? raw.airGapped),
+      ...(typeof raw.active_session_id === "string"
+        ? { activeSessionId: raw.active_session_id }
+        : {}),
+      ...(typeof raw.buffer_seconds === "number"
+        ? { bufferSeconds: raw.buffer_seconds }
+        : {}),
+      ...(typeof raw.version === "string" ? { version: raw.version } : {}),
+    };
   } catch {
     record("failed");
     return null;
@@ -215,14 +253,57 @@ export async function probeWorldRadioStream(
       body,
       signal: signal ?? AbortSignal.timeout(Math.max(1_500, timeoutMs + 500)),
     });
+    const text = await response.text();
     if (!response.ok) {
       record("failed");
-      return null;
+      try {
+        const rawErr = JSON.parse(text) as Record<string, unknown>;
+        return {
+          ok: false,
+          error:
+            (typeof rawErr.error_code === "string" && rawErr.error_code) ||
+            (typeof rawErr.code === "string" && rawErr.code) ||
+            (typeof rawErr.message === "string" && rawErr.message) ||
+            `http_${response.status}`,
+        };
+      } catch {
+        return null;
+      }
     }
-    const text = await response.text();
     record("complete", 0, text.length, true);
     if (!text.trim()) return null;
-    return JSON.parse(text) as WorldRadioProbeResponse;
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    const bitrateRaw = raw.bitrate_kbps ?? raw.bitrateKbps;
+    const finalUrlRaw = raw.resolved_url ?? raw.finalUrl;
+    const contentTypeRaw = raw.content_type ?? raw.contentType;
+    const icyNameRaw = raw.icy_name ?? raw.icyName;
+    const icyMetaIntRaw = raw.icy_metaint ?? raw.icyMetaInt;
+    const latencyRaw = raw.latency_ms ?? raw.latencyMs;
+    const errRaw = raw.error_code ?? raw.error ?? raw.message;
+    return {
+      ok: Boolean(raw.ok),
+      ...(typeof contentTypeRaw === "string" && contentTypeRaw
+        ? { contentType: contentTypeRaw }
+        : {}),
+      ...(typeof bitrateRaw === "number" &&
+      Number.isFinite(bitrateRaw) &&
+      bitrateRaw > 0
+        ? { bitrateKbps: bitrateRaw }
+        : {}),
+      ...(typeof icyNameRaw === "string" && icyNameRaw
+        ? { icyName: icyNameRaw }
+        : {}),
+      ...(typeof icyMetaIntRaw === "number" && Number.isFinite(icyMetaIntRaw)
+        ? { icyMetaInt: icyMetaIntRaw }
+        : {}),
+      ...(typeof latencyRaw === "number" && Number.isFinite(latencyRaw)
+        ? { latencyMs: latencyRaw }
+        : {}),
+      ...(typeof finalUrlRaw === "string" && finalUrlRaw
+        ? { finalUrl: finalUrlRaw }
+        : {}),
+      ...(typeof errRaw === "string" && errRaw ? { error: errRaw } : {}),
+    };
   } catch {
     record("failed");
     return null;
@@ -262,15 +343,17 @@ export function subscribeWorldRadioIcyEvents(
     }
   };
 
+  let lastReportedBytesReceived = 0;
+
   source.addEventListener("icy_title", (event) => {
     if (closed) return;
     const rawData: unknown = event.data;
     const data = parseJson(rawData);
     const title =
-      typeof data?.title === "string"
-        ? data.title.trim()
-        : typeof data?.stream_title === "string"
-          ? data.stream_title.trim()
+      typeof data?.stream_title === "string" && data.stream_title.trim()
+        ? data.stream_title.trim()
+        : typeof data?.title === "string" && data.title.trim()
+          ? data.title.trim()
           : typeof rawData === "string"
             ? rawData.trim()
             : "";
@@ -279,6 +362,9 @@ export function subscribeWorldRadioIcyEvents(
     onEvent({
       type: "icy_title",
       title,
+      ...(typeof data?.artist === "string" && data.artist.trim()
+        ? { artist: data.artist.trim() }
+        : {}),
       stationId:
         typeof data?.station_id === "string" ? data.station_id : undefined,
     });
@@ -288,18 +374,46 @@ export function subscribeWorldRadioIcyEvents(
     if (closed) return;
     const data = parseJson(event.data);
     if (!data) return;
+    const bytesReceived =
+      typeof data.bytes_received === "number" &&
+      Number.isFinite(data.bytes_received)
+        ? data.bytes_received
+        : undefined;
     const bytesDown =
       typeof data.bytes_down === "number" && Number.isFinite(data.bytes_down)
         ? data.bytes_down
         : undefined;
     const bitrateKbps =
       typeof data.bitrate_kbps === "number" &&
-      Number.isFinite(data.bitrate_kbps)
+      Number.isFinite(data.bitrate_kbps) &&
+      data.bitrate_kbps > 0
         ? data.bitrate_kbps
         : undefined;
+    const bufferSeconds =
+      typeof data.buffer_seconds === "number" &&
+      Number.isFinite(data.buffer_seconds)
+        ? data.buffer_seconds
+        : undefined;
     const codec = typeof data.codec === "string" ? data.codec : undefined;
-    record("receiving", 0, bytesDown ?? 0, false);
-    onEvent({ type: "stream_stats", bitrateKbps, bytesDown, codec });
+    const deltaBytes =
+      bytesReceived !== undefined
+        ? Math.max(0, bytesReceived - lastReportedBytesReceived)
+        : (bytesDown ?? 0);
+    if (bytesReceived !== undefined) {
+      lastReportedBytesReceived = Math.max(
+        lastReportedBytesReceived,
+        bytesReceived,
+      );
+    }
+    record("receiving", 0, deltaBytes, false);
+    onEvent({
+      type: "stream_stats",
+      bitrateKbps,
+      bytesReceived,
+      bytesDown,
+      bufferSeconds,
+      codec,
+    });
   });
 
   source.addEventListener("stream_error", (event) => {
@@ -350,14 +464,65 @@ export async function translateWorldRadioRecent(
     if (!response.ok) {
       record("failed");
       try {
-        return JSON.parse(text) as WorldRadioTranslateRecentResponse;
+        const rawErr = JSON.parse(text) as Record<string, unknown>;
+        const code =
+          typeof rawErr.code === "string" ? rawErr.code.toUpperCase() : "";
+        const mappedReason =
+          typeof rawErr.unavailable_reason === "string"
+            ? rawErr.unavailable_reason
+            : code === "LOCAL_ASR_UNAVAILABLE"
+              ? "no_local_asr"
+              : code === "AUDIO_WAV_REQUIRED"
+                ? "audio_required"
+                : code === "LOCAL_ASR_FAILED"
+                  ? "asr_failed"
+                  : code
+                    ? code.toLowerCase()
+                    : `http_${response.status}`;
+        return { ok: false, unavailable_reason: mappedReason };
       } catch {
         return { ok: false, unavailable_reason: `http_${response.status}` };
       }
     }
     record("complete", 0, text.length, true);
     if (!text.trim()) return null;
-    return JSON.parse(text) as WorldRadioTranslateRecentResponse;
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    const originalText =
+      typeof raw.transcript === "string"
+        ? raw.transcript
+        : typeof raw.original_text === "string"
+          ? raw.original_text
+          : undefined;
+    const translatedText =
+      typeof raw.translation === "string"
+        ? raw.translation
+        : typeof raw.translated_text === "string"
+          ? raw.translated_text
+          : undefined;
+    const detectedLanguage =
+      typeof raw.detected_language === "string"
+        ? raw.detected_language
+        : undefined;
+    const modelName =
+      typeof raw.asr_model === "string" && raw.asr_model
+        ? raw.asr_model
+        : typeof raw.model_name === "string"
+          ? raw.model_name
+          : undefined;
+    return {
+      ok: raw.ok !== false,
+      ...(originalText !== undefined ? { original_text: originalText } : {}),
+      ...(translatedText !== undefined
+        ? { translated_text: translatedText }
+        : {}),
+      ...(detectedLanguage !== undefined
+        ? { detected_language: detectedLanguage }
+        : {}),
+      ...(modelName !== undefined ? { model_name: modelName } : {}),
+      ...(typeof raw.unavailable_reason === "string"
+        ? { unavailable_reason: raw.unavailable_reason }
+        : {}),
+    };
   } catch {
     record("failed");
     return null;
@@ -423,7 +588,13 @@ export async function requestWorldRadioTtsWhisper(
     const text = await response.text();
     record("complete", 0, text.length, true);
     if (!text.trim()) return null;
-    return JSON.parse(text) as WorldRadioTtsWhisperResponse;
+    const raw = JSON.parse(text) as WorldRadioTtsWhisperResponse;
+    const audio = raw.audio_wav_base64 ?? raw.audio_base64;
+    return {
+      ...raw,
+      ok: raw.ok !== false,
+      ...(audio ? { audio_base64: audio } : {}),
+    };
   } catch {
     record("failed");
     return null;

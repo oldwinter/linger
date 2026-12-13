@@ -213,7 +213,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
             theme={resolvedGlobeTheme}
           />
           <div className="wr-popover-globe-overlay">
-            <span className="wr-mono-meta">
+            <span className="wr-mono-meta wr-popover-explored-pill">
               {t(m.exploredCountriesCount, {
                 count: radio.exploredCountries.length,
               })}
@@ -312,7 +312,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
               </span>
               <button
                 aria-pressed={radio.weatherEnabled}
-                className="wr-chip"
+                className="wr-chip wr-chip--quiet"
                 data-active={radio.weatherEnabled}
                 onClick={() =>
                   setWorldRadioWeatherEnabled(!radio.weatherEnabled)

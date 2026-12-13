@@ -289,7 +289,7 @@ func TestGatewayProbeAndAirGapBlocking(t *testing.T) {
 	if len(events) != 2 {
 		t.Fatalf("got %d networkactivity events, want 2: %+v", len(events), events)
 	}
-	if events[0].Source != networkactivity.SourceWorldRadio || events[0].Sent != 0 || events[0].Received != 512 || events[0].State != "done" {
+	if events[0].Source != networkactivity.SourceWorldRadio || events[0].Boundary != "internet" || events[0].Sent != 0 || events[0].Received != 512 || events[0].State != "complete" {
 		t.Fatalf("unexpected probe network event: %+v", events[0])
 	}
 	if events[1].Source != networkactivity.SourceWorldRadio || events[1].Boundary != "blocked" || events[1].State != "blocked" || events[1].Sent != 0 || events[1].Received != 0 {

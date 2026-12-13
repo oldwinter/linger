@@ -24,7 +24,7 @@ import {
 import { getLanguage } from "@/i18n/language";
 
 import {
-  applyAiTuneFilter,
+  applyAiTuneFilterWithFallback,
   buildAiTuneChips,
   isAiTuneFilterEmpty,
   removeAiTuneChip,
@@ -225,6 +225,7 @@ let breakCountdownTimer: ReturnType<typeof setTimeout> | null = null;
 let tuneGen = 0;
 let recentStationIds: string[] = [];
 let desktopUnsubscribes: (() => void)[] = [];
+let openStageCommandHandler: ((breakMinutes?: number) => void) | undefined;
 let deviceChangeAttached = false;
 let lastAudioOutputCount: number | null = null;
 let botFmBridgeRegistered = false;
@@ -500,7 +501,7 @@ function syncDesktopState(): void {
   const weatherLabel = weather
     ? `${weather.temperatureC}\u00b0C ${classifyWmoWeatherCode(weather.weatherCode)}`
     : undefined;
-  const localTime = station ? estimateLocalTime(station.lon).hhmm : null;
+  const localTime = station ? estimateLocalTime(station.lon).hhmm : "";
 
   syncWorldRadioDesktopState({
     labEnabled: state.labEnabled,
@@ -509,10 +510,10 @@ function syncDesktopState(): void {
     muted: state.muted,
     sourceMode: state.sourceMode,
     airGapped: state.airGapped,
-    stationId: station?.id ?? null,
-    stationName: station?.name ?? null,
-    city: station?.city ?? null,
-    countryCode: station?.countryCode ?? null,
+    stationId: station?.id ?? "",
+    stationName: station?.name ?? "",
+    city: station?.city ?? "",
+    countryCode: station?.countryCode ?? "",
     localTime,
     ...(state.icyTitle ? { icyTitle: state.icyTitle } : {}),
     ...(weatherLabel ? { weatherLabel } : {}),
@@ -548,7 +549,10 @@ async function resolveDaemonBridge(
     daemonBridgeAvailable: Boolean(health?.ok),
     daemonHasLocalAsr: Boolean(health?.hasLocalAsr),
     daemonHasLocalTts: Boolean(health?.hasLocalTts),
-    airGapped: Boolean(health?.airGapped) || isOfflineBrowser(),
+    airGapped:
+      Boolean(bridge.airGapped) ||
+      Boolean(health?.airGapped) ||
+      isOfflineBrowser(),
   });
   return health?.ok ? bridge : null;
 }
@@ -612,12 +616,16 @@ export function filterWorldRadioStations(
   }
 
   if (!isAiTuneFilterEmpty(current.aiTuneFilter)) {
-    const aiMatched = applyAiTuneFilter(pool, current.aiTuneFilter, now);
+    const aiMatched = applyAiTuneFilterWithFallback(
+      pool,
+      current.aiTuneFilter,
+      now,
+    );
     if (aiMatched.length > 0) {
       pool = aiMatched;
     } else {
       // Relax language filter if AI prompt explicitly asked for a specific combo.
-      const globalAi = applyAiTuneFilter(
+      const globalAi = applyAiTuneFilterWithFallback(
         current.stations.filter((s) => (requireHttps ? s.httpsReady : true)),
         current.aiTuneFilter,
         now,
@@ -790,6 +798,10 @@ export function initWorldRadioSession(options: {
     currentStation: state.currentStation ?? restoredStation,
   });
 
+  if (options.onOpenStageCommand) {
+    openStageCommandHandler = options.onOpenStageCommand;
+  }
+
   if (desktopUnsubscribes.length === 0 && options.labEnabled) {
     desktopUnsubscribes.push(
       subscribeDesktopWorldRadioPowerEvents((event) => {
@@ -801,7 +813,7 @@ export function initWorldRadioSession(options: {
     desktopUnsubscribes.push(
       subscribeDesktopWorldRadioCommands((command) => {
         setState({ lastDesktopCommand: command });
-        switch (command.type) {
+        switch (command.action) {
           case "toggle":
             void toggleWorldRadioPlayback();
             break;
@@ -812,13 +824,16 @@ export function initWorldRadioSession(options: {
             setWorldRadioMuted(!state.muted);
             break;
           case "open_stage":
-            options.onOpenStageCommand?.(command.breakMinutes);
+            openStageCommandHandler?.(command.breakMinutes);
             break;
           case "break_recall":
             void triggerWorldRadioBreakRecall(
-              command.reason ?? "Agent ready",
+              command.reason ?? "agent_completed",
               command.roomId ?? null,
             );
+            break;
+          case "dismiss_recall":
+            stopWorldRadioBreak();
             break;
         }
       }),
@@ -842,11 +857,31 @@ export async function ensureWorldRadioCatalogLoaded(): Promise<void> {
   try {
     const loaded = await loadWorldRadioCatalog();
     const merged = mergedStationsList(loaded.stations, state.customStations);
+    const savedLastId = readWorldRadioPreferences(
+      state.accountId,
+      getLanguage(),
+    ).lastStationId;
+    const prev = state.currentStation;
     const current =
-      state.currentStation &&
-      merged.some((s) => s.id === state.currentStation?.id)
-        ? state.currentStation
-        : (merged[0] ?? null);
+      (prev && merged.find((s) => s.id === prev.id)) ??
+      (savedLastId ? merged.find((s) => s.id === savedLastId) : undefined) ??
+      (prev
+        ? merged.find(
+            (s) =>
+              s.httpsReady &&
+              s.countryCode.toUpperCase() === prev.countryCode.toUpperCase() &&
+              s.city.toLowerCase() === prev.city.toLowerCase(),
+          )
+        : undefined) ??
+      (prev
+        ? merged.find(
+            (s) =>
+              s.httpsReady &&
+              s.countryCode.toUpperCase() === prev.countryCode.toUpperCase(),
+          )
+        : undefined) ??
+      merged[0] ??
+      null;
     setState({
       catalogLoaded: true,
       catalogLoading: false,
@@ -959,9 +994,11 @@ export async function tuneWorldRadioStation(
               ...(event.bitrateKbps
                 ? { streamBitrateKbps: event.bitrateKbps }
                 : {}),
-              ...(event.bytesDown !== undefined
-                ? { streamBytesDown: state.streamBytesDown + event.bytesDown }
-                : {}),
+              ...(event.bytesReceived !== undefined
+                ? { streamBytesDown: event.bytesReceived }
+                : event.bytesDown !== undefined
+                  ? { streamBytesDown: state.streamBytesDown + event.bytesDown }
+                  : {}),
             });
           } else if (event.type === "stream_error") {
             if (state.playbackStatus === "playing") {
@@ -1297,7 +1334,18 @@ export async function applyWorldRadioAiTunePrompt(
       setState({ errorCode: "no_matching_stations" });
       return false;
     }
-    const pick = pickNextStationFromPool(matched, new Set()) ?? matched[0]!;
+    const promptLower = trimmed.toLowerCase();
+    const cityOrNamePreferred = matched.filter((s) => {
+      const cityLower = s.city.toLowerCase();
+      if (cityLower.length >= 3 && promptLower.includes(cityLower)) return true;
+      return s.name
+        .toLowerCase()
+        .split(/[^a-z0-9]+/u)
+        .some((token) => token.length >= 4 && promptLower.includes(token));
+    });
+    const pickPool =
+      cityOrNamePreferred.length > 0 ? cityOrNamePreferred : matched;
+    const pick = pickNextStationFromPool(pickPool, new Set()) ?? pickPool[0]!;
     return await tuneWorldRadioStation(pick, { playStatic: true });
   } catch {
     setState({ aiTuneBusy: false });
@@ -1504,6 +1552,7 @@ export function resetWorldRadioSession(): void {
   detachDeviceChangeListener();
   for (const unsub of desktopUnsubscribes) unsub();
   desktopUnsubscribes = [];
+  openStageCommandHandler = undefined;
   audioEngine?.stop();
   audioEngine = null;
   bridgeChecked = false;
@@ -1511,6 +1560,7 @@ export function resetWorldRadioSession(): void {
   recentStationIds = [];
   notifyWorldRadioPlaybackActive(false);
   setState({
+    labEnabled: false,
     playbackStatus: "off",
     icyTitle: null,
     streamBitrateKbps: null,

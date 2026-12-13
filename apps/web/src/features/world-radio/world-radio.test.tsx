@@ -20,6 +20,8 @@ import {
 } from "@/features/agents/package/client-preferences";
 import {
   dispatchBotFmActivityEvent,
+  getBotFmState,
+  notifyWorldRadioPlaybackActive,
   pauseBotFmForExclusiveAudio,
   resetBotFmForTest,
 } from "@/features/bot-fm/store";
@@ -30,6 +32,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
   applyAiTuneFilter,
+  applyAiTuneFilterWithFallback,
   buildAiTuneChips,
   parseAiTunePrompt,
   removeAiTuneChip,
@@ -380,6 +383,7 @@ describe("World Radio Phases 1-3", () => {
         getBridge: async () => ({
           baseUrl: "http://127.0.0.1:4319",
           token: "tok-test",
+          airGapped: false,
         }),
         syncState: (st: unknown) => {
           syncedStates.push(st);
@@ -398,6 +402,7 @@ describe("World Radio Phases 1-3", () => {
       },
     };
 
+    // Return exact Go local-daemon snake_case wire contracts to verify cross-stack alignment.
     setWorldRadioFetchForTest(async (input) => {
       const url =
         typeof input === "string"
@@ -408,21 +413,59 @@ describe("World Radio Phases 1-3", () => {
       if (url.endsWith("/health")) {
         return Response.json({
           ok: true,
-          hasLocalAsr: true,
-          hasLocalTts: true,
-          airGapped: false,
+          air_gapped: false,
+          active_session_id: "",
+          buffer_seconds: 0,
+          local_asr_available: true,
+          local_tts_available: true,
+          local_llm_available: true,
         });
       }
       if (url.endsWith("/probe")) {
-        return Response.json({ ok: true, bitrateKbps: 192 });
+        return Response.json({
+          ok: true,
+          resolved_url: "https://ice1.somafm.com/groovesalad-128-mp3",
+          content_type: "audio/mpeg",
+          bitrate_kbps: 192,
+          icy_name: "J-Wave Nocturne Relay",
+          icy_metaint: 16000,
+          latency_ms: 88,
+        });
       }
       if (url.endsWith("/translate-recent")) {
         return Response.json({
-          ok: true,
-          original_text: "Konbanwa Tokyo",
-          translated_text: "Good evening Tokyo",
+          transcript: "Konbanwa Tokyo",
+          translation: "Good evening Tokyo",
           detected_language: "ja",
-          model_name: "whisper-small",
+          target_language: "en",
+          duration_seconds: 12.5,
+          asr_model: "whisper-small",
+          llm_model: "qwen2.5",
+          external_bytes: 0,
+        });
+      }
+      if (url.endsWith("/ai-tune")) {
+        return Response.json({
+          country_codes: ["JP"],
+          tags: ["jazz"],
+          exclude_languages: ["english"],
+          whitelist_languages: ["japanese"],
+          utc_offset_min: 8,
+          utc_offset_max: 10,
+          mood_label: "Late Night · Jazz",
+          explanation: "Late-night Tokyo jazz",
+          used_local_llm: true,
+          external_bytes: 0,
+        });
+      }
+      if (url.endsWith("/tts-whisper")) {
+        return Response.json({
+          audio_wav_base64: btoa("RIFF0000WAVE"),
+          content_type: "audio/wav",
+          sample_rate: 16000,
+          duration_seconds: 1.2,
+          model: "kokoro",
+          voice: "af_heart",
         });
       }
       return Response.json({ ok: true });
@@ -437,11 +480,36 @@ describe("World Radio Phases 1-3", () => {
 
     await tuneWorldRadioStation(FALLBACK_SEED_STATIONS[0]!);
     expect(syncedStates.length).toBeGreaterThan(0);
+    // Verify non-null string fields matching Desktop Zod schema
+    const lastSync = syncedStates.at(-1) as Record<string, unknown>;
+    expect(typeof lastSync.stationId).toBe("string");
+    expect(typeof lastSync.stationName).toBe("string");
+    expect(typeof lastSync.city).toBe("string");
+    expect(typeof lastSync.countryCode).toBe("string");
+    expect(typeof lastSync.localTime).toBe("string");
+    expect(getWorldRadioState().streamBitrateKbps).toBe(192);
+    expect(getWorldRadioState().daemonHasLocalAsr).toBe(true);
+    expect(getWorldRadioState().daemonHasLocalTts).toBe(true);
 
-    // 15s on-device translation over loopback bridge
+    // Flat Go local-daemon AI-tune contract maps cleanly into filter + normalized ISO2 languages
+    const aiRes = await runAiTuneQuery(
+      { baseUrl: "http://127.0.0.1:4319", token: "tok-test" },
+      "Tokyo jazz",
+      ["en"],
+      new Date("2026-06-21T18:00:00Z"),
+    );
+    expect(aiRes.viaDaemon).toBe(true);
+    expect(aiRes.filter.countries).toEqual(["JP"]);
+    expect(aiRes.filter.tags).toEqual(["jazz"]);
+    expect(aiRes.filter.excludeLanguages).toEqual(["en"]);
+    expect(aiRes.filter.includeLanguages).toEqual(["ja"]);
+
+    // 15s on-device translation over loopback bridge (Go transcript/translation/asr_model)
     const translation = await translateWorldRadioRecent15s("en");
     expect(translation.ok).toBe(true);
+    expect(translation.originalText).toBe("Konbanwa Tokyo");
     expect(translation.translatedText).toBe("Good evening Tokyo");
+    expect(translation.modelName).toBe("whisper-small");
 
     // Break recall fades out smoothly and fires Desktop notification
     startWorldRadioBreak({
@@ -454,8 +522,10 @@ describe("World Radio Phases 1-3", () => {
     expect(recalls).toHaveLength(1);
     expect(getWorldRadioState().breakState.recalled).toBe(true);
 
-    // Desktop command + power suspend
-    ipcHooks.cmdCb?.({ type: "open_stage", breakMinutes: 5 });
+    // Desktop command (`action` contract matching apps/desktop/src/shared/world-radio.ts) + dismiss_recall + power suspend
+    ipcHooks.cmdCb?.({ action: "dismiss_recall" });
+    expect(getWorldRadioState().breakState.recalled).toBe(false);
+    ipcHooks.cmdCb?.({ action: "open_stage", breakMinutes: 5 });
     expect(onOpenStage).toHaveBeenCalledWith(5);
     await tuneWorldRadioStation(FALLBACK_SEED_STATIONS[1]!);
     ipcHooks.powerCb?.("suspend");
@@ -611,5 +681,72 @@ describe("World Radio Phases 1-3", () => {
     // Roam works cleanly
     await roamNextWorldRadioStation({ playStatic: false });
     expect(getWorldRadioState().playbackStatus).toBe("playing");
+  });
+
+  it("updates Bot FM store snapshot identity when World Radio playback toggles and relaxes sparse AI-tune tags without dropping country", () => {
+    const before = getBotFmState();
+    expect(before.worldRadioActive).toBe(false);
+    notifyWorldRadioPlaybackActive(true);
+    const active = getBotFmState();
+    expect(active).not.toBe(before);
+    expect(active.worldRadioActive).toBe(true);
+    notifyWorldRadioPlaybackActive(false);
+    expect(getBotFmState().worldRadioActive).toBe(false);
+
+    // Sparse catalog entries in JP without a literal "jazz" tag should still match JP (excluding EN)
+    // instead of falling back to an unrelated country.
+    const sparsePool = [
+      {
+        id: "be-1",
+        name: "Belgian Jazz",
+        url: "https://example.be/jazz.mp3",
+        countryCode: "BE",
+        city: "Brussels",
+        lat: 50.85,
+        lon: 4.35,
+        languages: ["nl"],
+        tags: ["jazz"],
+        bitrate: 128,
+        codec: "MP3",
+        httpsReady: true,
+      },
+      {
+        id: "jp-en",
+        name: "Tokyo Retro",
+        url: "https://example.jp/retro.mp3",
+        countryCode: "JP",
+        city: "Tokyo",
+        lat: 35.68,
+        lon: 139.69,
+        languages: ["en", "ja", "jp"],
+        tags: ["electronic"],
+        bitrate: 128,
+        codec: "MP3",
+        httpsReady: true,
+      },
+      {
+        id: "jp-ja",
+        name: "Antenna Web Tokyo",
+        url: "https://example.jp/tokyo.mp3",
+        countryCode: "JP",
+        city: "Tokyo",
+        lat: 35.68,
+        lon: 139.69,
+        languages: ["ja"],
+        tags: ["japan"],
+        bitrate: 128,
+        codec: "MP3",
+        httpsReady: true,
+      },
+    ];
+    const relaxed = applyAiTuneFilterWithFallback(sparsePool, {
+      countries: ["JP"],
+      tags: ["jazz", "night"],
+      includeLanguages: ["ja"],
+      excludeLanguages: ["en"],
+      localHourMin: 2,
+      localHourMax: 4,
+    });
+    expect(relaxed.map((s) => s.id)).toEqual(["jp-ja"]);
   });
 });

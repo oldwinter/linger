@@ -115,7 +115,7 @@ export function WorldRadioGlobe({
 
   const rotationRef = useRef<[number, number]>([
     activeStation ? -activeStation.lon : -139.69,
-    activeStation ? -activeStation.lat * 0.6 : -22,
+    activeStation ? clampLat(-activeStation.lat) : -35.68,
   ]);
   const targetRotationRef = useRef<[number, number] | null>(null);
   const velocityRef = useRef<[number, number]>([0, 0]);
@@ -177,7 +177,7 @@ export function WorldRadioGlobe({
   useEffect(() => {
     if (!activeStation || draggingRef.current) return;
     const targetLon = normalizeLon(-activeStation.lon);
-    const targetLat = clampLat(-activeStation.lat * 0.72);
+    const targetLat = clampLat(-activeStation.lat);
     if (prefersReducedMotion()) {
       rotationRef.current = [targetLon, targetLat];
       targetRotationRef.current = null;
@@ -247,7 +247,7 @@ export function WorldRadioGlobe({
       const palette = WORLD_RADIO_THEME_PALETTES[current.theme];
       const [rotLon, rotLat] = rotationRef.current;
       const baseRadius =
-        Math.min(width, height) * (current.compact ? 0.45 : 0.41);
+        Math.min(width, height) * (current.compact ? 0.42 : 0.385);
       const radius = baseRadius * zoomRef.current;
       const cx = width / 2;
       const cy = height / 2;
@@ -321,7 +321,7 @@ export function WorldRadioGlobe({
           ctx.stroke();
 
           const dots = getFibonacciLandDots(current.atlas);
-          const dotSize = current.compact ? 0.9 : 1.15;
+          const dotSize = current.compact ? 1.05 : 1.55;
           const dayPath = new Path2D();
           const nightPath = new Path2D();
           for (let i = 0; i < dots.length; i += 1) {
@@ -619,7 +619,7 @@ export function WorldRadioGlobe({
     const width = rect.width;
     const height = rect.height;
     const radius =
-      Math.min(width, height) * (compact ? 0.45 : 0.41) * zoomRef.current;
+      Math.min(width, height) * (compact ? 0.42 : 0.385) * zoomRef.current;
     const dx = x - width / 2;
     const dy = y - height / 2;
     if (dx * dx + dy * dy > radius * radius) return null;

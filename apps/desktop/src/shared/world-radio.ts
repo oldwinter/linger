@@ -108,7 +108,10 @@ export interface WorldRadioCommand {
 
 export type WorldRadioPowerEvent = "suspend" | "resume" | "lock" | "unlock";
 
-export type WorldRadioRecallReason = "agent_completed" | "needs_you";
+export type WorldRadioRecallReason =
+  | "agent_completed"
+  | "needs_you"
+  | "break_timer_complete";
 
 export interface WorldRadioRecallPayload {
   readonly title: string;
@@ -227,7 +230,7 @@ export const worldRadioRecallPayloadSchema = z
       WORLD_RADIO_LIMITS.recallBody,
       "World Radio recall body",
     ),
-    reason: z.enum(["agent_completed", "needs_you"]),
+    reason: z.enum(["agent_completed", "needs_you", "break_timer_complete"]),
     roomId: boundedNonEmptyString(
       WORLD_RADIO_LIMITS.roomId,
       "World Radio roomId",

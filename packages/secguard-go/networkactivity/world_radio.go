@@ -27,7 +27,7 @@ func (l *Ledger) RecordWorldRadioDownstream(host string, receivedBytes int64, st
 		Source:   SourceWorldRadio,
 		Kind:     "audio",
 		Target:   sanitizeWorldRadioHost(host),
-		Boundary: "external",
+		Boundary: "internet",
 		Sent:     0,
 		Received: receivedBytes,
 		State:    normalizeWorldRadioState(state),
@@ -57,10 +57,14 @@ func RecordWorldRadioBlocked(host string) {
 
 func normalizeWorldRadioState(state string) string {
 	switch strings.ToLower(strings.TrimSpace(state)) {
-	case "active", "done", "error":
+	case "active", "receiving", "complete", "failed", "cancelled":
 		return strings.ToLower(strings.TrimSpace(state))
+	case "done":
+		return "complete"
+	case "error":
+		return "failed"
 	default:
-		return "active"
+		return "receiving"
 	}
 }
 

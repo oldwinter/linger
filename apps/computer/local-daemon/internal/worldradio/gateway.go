@@ -1325,7 +1325,7 @@ func (g *Gateway) isAllowedOrigin(canonicalOrigin string) bool {
 		return false
 	}
 	host := strings.ToLower(parsed.Hostname())
-	return host == "127.0.0.1" || host == "localhost"
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 func setCORSHeaders(w http.ResponseWriter, origin string) {

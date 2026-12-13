@@ -148,8 +148,8 @@ function drawSpecimenSeal(
     cx,
     cy,
     radius - 13.5,
-    Math.PI * 0.86,
-    Math.PI * 0.14,
+    Math.PI * 0.81,
+    Math.PI * 0.19,
     true,
   );
   ctx.restore();
@@ -167,7 +167,7 @@ function drawGlobeOnContext(
 ): void {
   const palette = WORLD_RADIO_THEME_PALETTES[theme];
   const rotLon = -station.lon;
-  const rotLat = -station.lat * 0.75;
+  const rotLat = Math.max(-72, Math.min(72, -station.lat));
   const projection = geoOrthographic()
     .translate([cx, cy])
     .scale(radius)
@@ -241,14 +241,32 @@ function drawGlobeOnContext(
 
   const pin = projection([station.lon, station.lat]);
   if (pin) {
+    // Precision cartographic crosshair ticks around active station beacon
     ctx.beginPath();
-    ctx.arc(pin[0], pin[1], 14, 0, Math.PI * 2);
+    ctx.arc(pin[0], pin[1], 18, 0, Math.PI * 2);
+    ctx.strokeStyle = palette.reticleStroke;
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(pin[0] - 24, pin[1]);
+    ctx.lineTo(pin[0] - 15, pin[1]);
+    ctx.moveTo(pin[0] + 15, pin[1]);
+    ctx.lineTo(pin[0] + 24, pin[1]);
+    ctx.moveTo(pin[0], pin[1] - 24);
+    ctx.lineTo(pin[0], pin[1] - 15);
+    ctx.moveTo(pin[0], pin[1] + 15);
+    ctx.lineTo(pin[0], pin[1] + 24);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(pin[0], pin[1], 10, 0, Math.PI * 2);
     ctx.strokeStyle = palette.activeRing;
     ctx.lineWidth = 1.25;
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.arc(pin[0], pin[1], 5, 0, Math.PI * 2);
+    ctx.arc(pin[0], pin[1], 4.5, 0, Math.PI * 2);
     ctx.fillStyle = palette.activeDot;
     ctx.fill();
   }
@@ -326,10 +344,33 @@ export async function renderWorldRadioPostcard(
   ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, width, height);
 
-  // Outer archival border hairline
+  // Outer archival border hairline + subtle observatory corner registration marks
   ctx.strokeStyle = palette.rimStroke;
   ctx.lineWidth = 1;
   ctx.strokeRect(24, 24, width - 48, height - 48);
+
+  const mk = 10;
+  const inset = 30;
+  ctx.strokeStyle = palette.reticleStroke;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  // Top-left
+  ctx.moveTo(inset, inset + mk);
+  ctx.lineTo(inset, inset);
+  ctx.lineTo(inset + mk, inset);
+  // Top-right
+  ctx.moveTo(width - inset - mk, inset);
+  ctx.lineTo(width - inset, inset);
+  ctx.lineTo(width - inset, inset + mk);
+  // Bottom-left
+  ctx.moveTo(inset, height - inset - mk);
+  ctx.lineTo(inset, height - inset);
+  ctx.lineTo(inset + mk, height - inset);
+  // Bottom-right
+  ctx.moveTo(width - inset - mk, height - inset);
+  ctx.lineTo(width - inset, height - inset);
+  ctx.lineTo(width - inset, height - inset - mk);
+  ctx.stroke();
 
   if (options.format === "landscape") {
     // Right-hand hero orthographic globe

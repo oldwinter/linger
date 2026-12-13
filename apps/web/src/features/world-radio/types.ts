@@ -163,11 +163,11 @@ export interface WorldRadioDesktopState {
   readonly muted: boolean;
   readonly sourceMode: WorldRadioSourceMode;
   readonly airGapped: boolean;
-  readonly stationId: string | null;
-  readonly stationName: string | null;
-  readonly city: string | null;
-  readonly countryCode: string | null;
-  readonly localTime: string | null;
+  readonly stationId: string;
+  readonly stationName: string;
+  readonly city: string;
+  readonly countryCode: string;
+  readonly localTime: string;
   readonly icyTitle?: string;
   readonly weatherLabel?: string;
   readonly breakMode?: {
@@ -178,15 +178,24 @@ export interface WorldRadioDesktopState {
   };
 }
 
-export type WorldRadioDesktopCommand =
-  | { readonly type: "toggle" }
-  | { readonly type: "next" }
-  | { readonly type: "mute" }
-  | { readonly type: "open_stage"; readonly breakMinutes?: number }
-  | {
-      readonly type: "break_recall";
-      readonly reason?: string;
-      readonly roomId?: string;
-    };
+export type WorldRadioDesktopCommandAction =
+  | "toggle"
+  | "next"
+  | "mute"
+  | "open_stage"
+  | "break_recall"
+  | "dismiss_recall";
+
+export interface WorldRadioDesktopCommand {
+  readonly action: WorldRadioDesktopCommandAction;
+  readonly breakMinutes?: number;
+  readonly reason?: string;
+  readonly roomId?: string;
+}
+
+export type WorldRadioRecallReason =
+  | "agent_completed"
+  | "needs_you"
+  | "break_timer_complete";
 
 export type WorldRadioPowerEvent = "suspend" | "lock" | "resume" | "unlock";

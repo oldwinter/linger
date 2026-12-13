@@ -42,6 +42,7 @@ export interface BotFmState {
   readonly barDismissed: boolean;
   readonly hasActiveSession: boolean;
   readonly pausedForExclusiveAudio: boolean;
+  readonly worldRadioActive: boolean;
 }
 
 export interface BotFmActivitySignal {
@@ -79,6 +80,7 @@ const INITIAL_STATE: BotFmState = {
   barDismissed: false,
   hasActiveSession: false,
   pausedForExclusiveAudio: false,
+  worldRadioActive: false,
 };
 
 export interface WorldRadioAudioBridge {
@@ -110,16 +112,20 @@ export function registerWorldRadioAudioBridge(
     if (worldRadioBridge === bridge) {
       worldRadioBridge = null;
       worldRadioPlaying = false;
-      emit();
+      if (state.worldRadioActive) {
+        setState({ worldRadioActive: false });
+      } else {
+        emit();
+      }
     }
   };
 }
 
 /** Called by World Radio when its live stream starts or stops so shared hooks stay synchronized. */
 export function notifyWorldRadioPlaybackActive(active: boolean): void {
-  if (worldRadioPlaying === active) return;
+  if (worldRadioPlaying === active && state.worldRadioActive === active) return;
   worldRadioPlaying = active;
-  emit();
+  setState({ worldRadioActive: active });
 }
 
 /** Triggers registered competing-audio pause listeners when World Radio claims audio focus. */

@@ -123,7 +123,8 @@ func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
 	if events[0].Source != SourceWorldRadio ||
 		events[0].Kind != "audio" ||
 		events[0].Target != "ice1.somafm.com" ||
-		events[0].Boundary != "external" ||
+		events[0].Boundary != "internet" ||
+		!IsAuditableBoundary(events[0].Boundary) ||
 		events[0].Sent != 0 ||
 		events[0].Received != 65536 ||
 		events[0].State != "active" {
@@ -132,18 +133,18 @@ func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
 
 	if events[1].Source != SourceWorldRadio ||
 		events[1].Target != "ice1.somafm.com" ||
-		events[1].Boundary != "external" ||
+		events[1].Boundary != "internet" ||
 		events[1].Sent != 0 ||
 		events[1].Received != 4096 ||
-		events[1].State != "done" {
-		t.Fatalf("unexpected done event: %+v", events[1])
+		events[1].State != "complete" {
+		t.Fatalf("unexpected complete event: %+v", events[1])
 	}
 
 	if events[2].Target != "\u2026" ||
 		events[2].Sent != 0 ||
 		events[2].Received != 0 ||
-		events[2].State != "error" {
-		t.Fatalf("unexpected error event: %+v", events[2])
+		events[2].State != "failed" {
+		t.Fatalf("unexpected failed event: %+v", events[2])
 	}
 
 	if events[3].Source != SourceWorldRadio ||

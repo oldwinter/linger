@@ -467,7 +467,7 @@ export function WorldRadioPage() {
           <Link className="wr-hud-btn" to={roomsHref}>
             <Icon icon={ArrowLeft01Icon} size={14} />
             <span>{t(m.backToWorkspace)}</span>
-            <span className="wr-mono-meta">Esc</span>
+            <kbd className="wr-kbd-hint">Esc</kbd>
           </Link>
 
           {/* 3-Swatch Theme Picker */}
@@ -501,7 +501,7 @@ export function WorldRadioPage() {
 
           <Link
             aria-label={t(m.openNetworkActivity)}
-            className="wr-hud-btn"
+            className="wr-hud-btn wr-hud-telemetry-link"
             to={networkHref}
           >
             <Icon icon={Activity01Icon} size={13} />
@@ -833,6 +833,9 @@ export function WorldRadioPage() {
             <span className="wr-vernier-readout">
               {formatLongitudeReadout(dialLon)}
             </span>
+            <span aria-hidden="true" className="wr-vernier-band">
+              SW &middot; 180&deg;W &mdash; 0&deg; &mdash; 180&deg;E
+            </span>
             <div aria-hidden="true" className="wr-vernier-track">
               {VERNIER_TICKS.map((idx) => (
                 <span
@@ -916,15 +919,20 @@ export function WorldRadioPage() {
 
                 {station && radio.sourceMode === "world-radio" ? (
                   <div className="wr-masthead-telemetry">
-                    <span className="wr-mono-meta">
-                      {formatCountryName(station.countryCode, language)}
-                    </span>
+                    {formatCountryName(
+                      station.countryCode,
+                      language,
+                    ).toLowerCase() !== station.city.toLowerCase() ? (
+                      <span className="wr-mono-meta">
+                        {formatCountryName(station.countryCode, language)}
+                      </span>
+                    ) : null}
                     <span className="wr-mono-meta">
                       {formatCoordinates(station.lat, station.lon)}
                     </span>
                     <button
                       aria-pressed={radio.weatherEnabled}
-                      className="wr-chip"
+                      className="wr-chip wr-chip--quiet"
                       data-active={radio.weatherEnabled}
                       onClick={() =>
                         setWorldRadioWeatherEnabled(!radio.weatherEnabled)
