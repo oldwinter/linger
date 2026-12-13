@@ -3,6 +3,7 @@ import type {
   LocalModelsSnapshot,
   ModelInvoked,
 } from "@linger/wire-contracts/runner-gateway/types";
+import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
 import { isBackgroundModelCall } from "../../model-tasks.js";
 
 export type LocalModelStandbyPolicy = NonNullable<
@@ -11,9 +12,11 @@ export type LocalModelStandbyPolicy = NonNullable<
 
 export type ModelInvokeFailureCode = NonNullable<ModelInvoked["failure_code"]>;
 
-/** Default policy preserves non-disruptive background behavior until the user opts in. */
-export const DEFAULT_STANDBY_POLICY: LocalModelStandbyPolicy =
-  "skip_when_standby";
+/**
+ * Default policy avoids waking idle local models while routing background work
+ * to another loaded local model or ready runtime when available.
+ */
+export const DEFAULT_STANDBY_POLICY: LocalModelStandbyPolicy = "fallback_route";
 
 /** Shared by every offline ModelCallError, so a failure that only survives as
  * a message can still be recognized. */
@@ -88,9 +91,8 @@ export function resolveStandbyPolicy(
 
 /**
  * Decides whether a model invocation may wake a standby local model on demand.
- * Interactive work always wakes; background work follows the cached
- * LocalModelsSnapshot.standby_policy (defaulting conservatively to
- * skip_when_standby).
+ * Interactive work always wakes; background work wakes only when the cached
+ * LocalModelsSnapshot.standby_policy is explicitly set to wake_on_demand.
  */
 export function shouldWakeLocalModel(
   kind: string,
@@ -98,6 +100,82 @@ export function shouldWakeLocalModel(
 ): boolean {
   if (!isBackgroundModelCall(kind)) return true;
   return resolveStandbyPolicy(snapshot) === "wake_on_demand";
+}
+
+/**
+ * Decides whether a background call targeting a standby local Pi model may
+ * reroute to another loaded local model or ready runtime on the same Computer.
+ * Interactive work always wakes its own target; explicit skip_when_standby and
+ * wake_on_demand policies disable automatic fallback rerouting.
+ */
+export function shouldFallbackWhenStandby(
+  kind: string,
+  snapshot?: Pick<LocalModelsSnapshot, "standby_policy">,
+): boolean {
+  if (!isBackgroundModelCall(kind)) return false;
+  return resolveStandbyPolicy(snapshot) === "fallback_route";
+}
+
+/**
+ * Returns true when the Computer's local models snapshot confirms that the
+ * addressed Pi local model (or any local model when unnamed/aliased) is not
+ * currently loaded (e.g. idle on standby). BYOK/cloud models on Pi are absent
+ * from snapshot.models and return false.
+ */
+export function isLocalPiModelOnStandby(
+  snapshot: LocalModelsSnapshot | undefined,
+  model?: string,
+): boolean {
+  if (!snapshot?.available) return false;
+  const normalized = model ? normalizeLocalPiModel(model) : "";
+  if (normalized && normalized !== "localmodels/localmodels-agent") {
+    const target = snapshot.models.find(
+      (entry) =>
+        entry.pi_model !== undefined &&
+        normalizeLocalPiModel(entry.pi_model) === normalized,
+    );
+    return target !== undefined && target.state !== "loaded";
+  }
+  return (
+    snapshot.models.some((entry) => Boolean(entry.pi_model)) &&
+    !snapshot.models.some((entry) => entry.state === "loaded")
+  );
+}
+
+/**
+ * Returns Pi model IDs of local models currently reported as loaded in the
+ * Computer's snapshot, preserving snapshot order.
+ */
+export function loadedLocalPiModels(
+  snapshot: LocalModelsSnapshot | undefined,
+): readonly string[] {
+  if (!snapshot?.available) return [];
+  const loaded: string[] = [];
+  for (const entry of snapshot.models) {
+    if (entry.state === "loaded" && entry.pi_model) {
+      loaded.push(entry.pi_model);
+    }
+  }
+  return loaded;
+}
+
+/**
+ * Captures the standby state and active standby_policy for a Pi target so
+ * background backoff resets immediately when a local model loads or policy changes.
+ */
+export function localStandbyFingerprint(
+  snapshot: LocalModelsSnapshot | undefined,
+  runtimeType: string,
+  model?: string,
+): string {
+  if (runtimeType !== "pi" || !snapshot?.available) return "";
+  const policy = resolveStandbyPolicy(snapshot);
+  const standby = isLocalPiModelOnStandby(snapshot, model) ? "1" : "0";
+  const loaded = loadedLocalPiModels(snapshot)
+    .map((id) => normalizeLocalPiModel(id))
+    .sort()
+    .join(",");
+  return `${policy}|${standby}|${loaded}`;
 }
 
 export const DEFAULT_CONSTRAINED_FOREGROUND_QUIET_MS = 20_000;

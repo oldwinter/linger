@@ -10,12 +10,16 @@ import type { AgentManagerApi } from "../../../src/agent/executor/agent-manager-
 import {
   classifyModelInvokeFailure,
   DEFAULT_STANDBY_POLICY,
+  isLocalPiModelOnStandby,
   isStandbyPolicy,
+  loadedLocalPiModels,
   LOCAL_MODEL_STANDBY_MESSAGE,
+  localStandbyFingerprint,
   MAX_FOREGROUND_QUIET_MS,
   normalizeForegroundQuietMs,
   resolveForegroundQuietMs,
   resolveStandbyPolicy,
+  shouldFallbackWhenStandby,
   shouldWakeLocalModel,
 } from "../../../src/agent/runner-gateway/standby-policy.js";
 import {
@@ -83,10 +87,13 @@ const snapshotWithPolicy = (
 });
 
 describe("standby-policy pure classification and wake decisions (Issue #944)", () => {
-  it("resolves standby policy with conservative default", () => {
-    expect(DEFAULT_STANDBY_POLICY).toBe("skip_when_standby");
-    expect(resolveStandbyPolicy(undefined)).toBe("skip_when_standby");
-    expect(resolveStandbyPolicy({})).toBe("skip_when_standby");
+  it("resolves standby policy defaulting to non-waking fallback_route", () => {
+    expect(DEFAULT_STANDBY_POLICY).toBe("fallback_route");
+    expect(resolveStandbyPolicy(undefined)).toBe("fallback_route");
+    expect(resolveStandbyPolicy({})).toBe("fallback_route");
+    expect(resolveStandbyPolicy({ standby_policy: "skip_when_standby" })).toBe(
+      "skip_when_standby",
+    );
     expect(resolveStandbyPolicy({ standby_policy: "wake_on_demand" })).toBe(
       "wake_on_demand",
     );
@@ -95,6 +102,89 @@ describe("standby-policy pure classification and wake decisions (Issue #944)", (
     );
     expect(isStandbyPolicy("wake_on_demand")).toBe(true);
     expect(isStandbyPolicy("unknown_policy")).toBe(false);
+  });
+
+  it("gates standby fallback to background calls under fallback_route policy only", () => {
+    for (const kind of [
+      "approval",
+      "voice_live",
+      "voice_ask",
+      "meeting_notes",
+    ]) {
+      expect(shouldFallbackWhenStandby(kind, undefined)).toBe(false);
+      expect(
+        shouldFallbackWhenStandby(kind, { standby_policy: "fallback_route" }),
+      ).toBe(false);
+    }
+    for (const kind of [
+      "memory",
+      "agent_memory",
+      "triage",
+      "wiki",
+      "profile",
+      "insight",
+    ]) {
+      expect(shouldFallbackWhenStandby(kind, undefined)).toBe(true);
+      expect(
+        shouldFallbackWhenStandby(kind, { standby_policy: "fallback_route" }),
+      ).toBe(true);
+      expect(
+        shouldFallbackWhenStandby(kind, {
+          standby_policy: "skip_when_standby",
+        }),
+      ).toBe(false);
+      expect(
+        shouldFallbackWhenStandby(kind, { standby_policy: "wake_on_demand" }),
+      ).toBe(false);
+    }
+  });
+
+  it("detects local Pi standby state, loaded local models, and standby fingerprints without misclassifying BYOK models", () => {
+    const idleSnap = snapshotWithPolicy();
+    expect(
+      isLocalPiModelOnStandby(undefined, "localmodels/qwen3-8b:Q4_K_M"),
+    ).toBe(false);
+    expect(
+      isLocalPiModelOnStandby(idleSnap, "localmodels/qwen3-8b:Q4_K_M"),
+    ).toBe(true);
+    expect(
+      isLocalPiModelOnStandby(idleSnap, "localmodels/localmodels-agent"),
+    ).toBe(true);
+    expect(isLocalPiModelOnStandby(idleSnap, undefined)).toBe(true);
+    // BYOK / cloud-gateway models on Pi are not listed in snapshot.models.
+    expect(
+      isLocalPiModelOnStandby(idleSnap, "localmodels-byok-openai/gpt-5.4"),
+    ).toBe(false);
+    expect(loadedLocalPiModels(idleSnap)).toEqual([]);
+
+    const loadedSnap: LocalModelsSnapshot = {
+      ...idleSnap,
+      models: [{ ...idleSnap.models[0]!, state: "loaded" }],
+    };
+    expect(
+      isLocalPiModelOnStandby(loadedSnap, "localmodels/qwen3-8b:Q4_K_M"),
+    ).toBe(false);
+    expect(loadedLocalPiModels(loadedSnap)).toEqual([
+      "localmodels/qwen3-8b:Q4_K_M",
+    ]);
+    expect(
+      localStandbyFingerprint(idleSnap, "pi", "localmodels/qwen3-8b:Q4_K_M"),
+    ).not.toBe(
+      localStandbyFingerprint(loadedSnap, "pi", "localmodels/qwen3-8b:Q4_K_M"),
+    );
+    expect(
+      localStandbyFingerprint(
+        snapshotWithPolicy("skip_when_standby"),
+        "pi",
+        "localmodels/qwen3-8b:Q4_K_M",
+      ),
+    ).not.toBe(
+      localStandbyFingerprint(
+        snapshotWithPolicy("wake_on_demand"),
+        "pi",
+        "localmodels/qwen3-8b:Q4_K_M",
+      ),
+    );
   });
 
   it("wakes interactive calls unconditionally and gates background calls on standby_policy", () => {

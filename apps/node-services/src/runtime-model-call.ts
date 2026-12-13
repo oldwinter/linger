@@ -1,12 +1,10 @@
 import type { ModelLease } from "./model-tasks.js";
 import { Ajv, type ValidateFunction } from "ajv";
 import { isRecord, sleep } from "@linger/service-kit";
-import {
-  findRuntimeModelMatch,
-  managedPiModelSource,
-} from "@linger/service-kit/local-pi-model";
+import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
+  LocalModelsSnapshot,
   ModelInvoke,
   ModelInvoked,
   ModelInvokeFile,
@@ -47,6 +45,22 @@ import {
   COMPUTER_OFFLINE_MESSAGE,
   LOCAL_MODEL_STANDBY_MESSAGE,
 } from "./agent/runner-gateway/standby-policy.js";
+import {
+  admitBackgroundCall,
+  backgroundBreakerFailureKind,
+  backgroundBreakerKey,
+  buildBackgroundBreakerFingerprint,
+  defaultRuntimeModel,
+  inferModelFamily,
+  isAddressableLocalPiModel,
+  isLocalPiModel,
+  logStandbyFallback,
+  normalizeModelFamily,
+  recordBackgroundBreakerFailure,
+  releaseBackgroundProbe,
+  selectStandbyFallback,
+  type BackgroundBreakerEntry,
+} from "./runtime-model-call-standby.js";
 
 export {
   COMPUTER_OFFLINE_MESSAGE,
@@ -54,6 +68,7 @@ export {
   createTeamHubAnotherMePlacementSource,
   createTeamHubBackgroundOutcomeReporter,
   createTeamHubModelCallUsageReporter,
+  inferModelFamily,
   workloadKindForModelCall,
   type AnotherMePlacementSource,
   type BackgroundCallOutcome,
@@ -451,6 +466,8 @@ export interface RuntimeModelGateway {
     computerId: string,
     runtimeType: LocalRuntimeType,
   ): readonly RuntimeModelInfo[] | undefined;
+  /** Latest local models library snapshot reported by a connected Computer. */
+  localModelsSnapshot?(computerId: string): LocalModelsSnapshot | undefined;
   acquireModelCall(
     endpoint: {
       readonly computerId: string;
@@ -531,21 +548,6 @@ const silentLogger: Pick<JsonLogger, "log"> = { log: () => undefined };
 const RESULT_TTL_MS = 60 * 60_000;
 /** Pause before another attempt after a timeout or a failed attempt. */
 const RETRY_DELAY_MS = 5_000;
-/** Background availability circuit breaker bounds per (computerId, runtimeType).
- * Interactive calls bypass this gate so background failures never starve them. */
-const BACKGROUND_BREAKER_THRESHOLD = 2;
-const BACKGROUND_BREAKER_BASE_MS = 30_000;
-const BACKGROUND_BREAKER_MAX_MS = 30 * 60_000;
-
-function defaultRuntimeModel(
-  models: readonly RuntimeModelInfo[] | undefined,
-): RuntimeModelInfo | undefined {
-  if (!models?.length) return undefined;
-  return (
-    models.find(({ isDefault }) => isDefault) ??
-    (models.length === 1 ? models[0] : undefined)
-  );
-}
 
 /**
  * Resolves the wire reasoning effort for one model call. Background calls on
@@ -582,32 +584,6 @@ function resolveModelCallEffort(
     if (allowed.has(higher)) return higher;
   }
   return target;
-}
-
-function runtimeModelsFingerprint(
-  models: readonly RuntimeModelInfo[] | undefined,
-): string {
-  if (!models?.length) return "";
-  return models
-    .map(
-      (model) =>
-        `${model.id}:${model.isDefault ? 1 : 0}:${model.contextWindow ?? ""}`,
-    )
-    .join("\n");
-}
-
-function isAvailabilityRuntimeFailure(error: ModelCallError): boolean {
-  return (
-    error.kind === "runtime_unavailable" &&
-    error.runtimeOutcome !== "unsupported"
-  );
-}
-
-interface BackgroundBreakerEntry {
-  failures: number;
-  openUntil: number;
-  modelsFingerprint: string;
-  probeInFlight: boolean;
 }
 
 /** Failures another attempt of the same call may not have. */
@@ -925,18 +901,31 @@ export function createRuntimeModelCall(
           (await resolvePlacement(state, { owner }, s)).placement,
         signal: lookupSignal,
       });
-      const { offline, model } = resolveTarget(
-        options.gateway,
-        placement,
-        overridden ? undefined : target.preferHeterogeneousFrom,
-      );
+      const preference = overridden
+        ? undefined
+        : target.preferHeterogeneousFrom;
+      const resolved = resolveTarget(options.gateway, placement, preference);
       // Work sized for the default window could outgrow the model once the
       // Computer is back, so an offline Computer fails it now.
-      if (offline) {
+      if (resolved.offline) {
         if (cacheKey !== undefined) state.placementCache.delete(cacheKey);
         throw new ModelCallError("computer_offline", COMPUTER_OFFLINE_MESSAGE);
       }
-      return model?.contextWindow;
+      const fallback = selectStandbyFallback({
+        gateway: options.gateway,
+        breakers: state.backgroundBreakers,
+        now: state.now,
+        computerId: placement.computerId,
+        placementRuntimeType: placement.runtimeType,
+        currentRuntimeType: resolved.runtimeType,
+        ...(resolved.wireModel ? { currentWireModel: resolved.wireModel } : {}),
+        ...((resolved.model?.id ?? placement.model)
+          ? { currentModelId: resolved.model?.id ?? placement.model }
+          : {}),
+        ...(target.workloadKind ? { workloadKind: target.workloadKind } : {}),
+        ...(preference ? { preference } : {}),
+      });
+      return (fallback?.model ?? resolved.model)?.contextWindow;
     },
     close: () => closeModelCall(state),
   };
@@ -947,7 +936,6 @@ function ownerKey(owner: ModelOwner | undefined): string {
 }
 
 const MAX_PLACEMENT_CACHE_ENTRIES = 1_024;
-const MAX_BACKGROUND_BREAKER_ENTRIES = 1_024;
 
 function prunePlacementCache(state: ModelCallState, now: number): void {
   for (const [entryKey, entry] of state.placementCache) {
@@ -1036,107 +1024,6 @@ const HETEROGENEOUS_RUNTIME_ORDER: readonly LocalRuntimeType[] = [
   "opencode",
   "hermes",
 ];
-
-const MODEL_FAMILY_PATTERNS: readonly (readonly [string, RegExp])[] = [
-  // Check distilled/specialized names before base architectures (e.g. deepseek-r1-distill-qwen, google/gemma).
-  ["deepseek", /(?:^|[^a-z0-9])deepseek(?:[-_.\s\d]|$)/iu],
-  ["gemma", /(?:^|[^a-z0-9])gemma(?:[-_.\s\d]|$)/iu],
-  ["anthropic", /(?:^|[^a-z0-9])(?:claude|anthropic)(?:[-_.\s\d]|$)/iu],
-  [
-    "openai",
-    /(?:^|[^a-z0-9])(?:openai|chatgpt|codex|gpt(?:[-_.\s\d]|$)|o[134](?:[-_.\s]|$))/iu,
-  ],
-  ["google", /(?:^|[^a-z0-9])(?:gemini|google\/gemini)(?:[-_.\s\d]|$)/iu],
-  ["qwen", /(?:^|[^a-z0-9])(?:qwen|qwq)(?:[-_.\s\d]|$)/iu],
-  ["llama", /(?:^|[^a-z0-9])(?:meta-llama|llama)(?:[-_.\s\d]|$)/iu],
-  [
-    "mistral",
-    /(?:^|[^a-z0-9])(?:mistral|mixtral|codestral|pixtral|devstral)(?:[-_.\s\d]|$)/iu,
-  ],
-  ["kimi", /(?:^|[^a-z0-9])(?:kimi|moonshot)(?:[-_.\s\d]|$)/iu],
-  ["minimax", /(?:^|[^a-z0-9])(?:minimax|abab\d)(?:[-_.\s\d]|$)/iu],
-  ["glm", /(?:^|[^a-z0-9])(?:glm|chatglm|zhipu)(?:[-_.\s\d]|$)/iu],
-  ["phi", /(?:^|[^a-z0-9])phi[-_.\s]?\d/iu],
-  ["yi", /(?:^|[^a-z0-9])yi[-_.\s]?\d/iu],
-  ["cohere", /(?:^|[^a-z0-9])(?:command[-_.\s]?r|cohere)(?:[-_.\s\d]|$)/iu],
-  ["xai", /(?:^|[^a-z0-9])(?:grok|xai)(?:[-_.\s\d]|$)/iu],
-];
-
-const FAMILY_ALIASES: Readonly<Record<string, string>> = {
-  claude: "anthropic",
-  anthropic: "anthropic",
-  openai: "openai",
-  gpt: "openai",
-  codex: "openai",
-  chatgpt: "openai",
-  o1: "openai",
-  o3: "openai",
-  o4: "openai",
-  google: "google",
-  gemini: "google",
-  gemma: "gemma",
-  qwen: "qwen",
-  qwq: "qwen",
-  llama: "llama",
-  meta: "llama",
-  deepseek: "deepseek",
-  mistral: "mistral",
-  mixtral: "mistral",
-  kimi: "kimi",
-  moonshot: "kimi",
-  minimax: "minimax",
-  glm: "glm",
-  zhipu: "glm",
-  phi: "phi",
-  yi: "yi",
-  cohere: "cohere",
-  grok: "xai",
-  xai: "xai",
-};
-
-function normalizeModelFamily(family: string | undefined): string | undefined {
-  const trimmed = family?.trim().toLowerCase();
-  if (!trimmed) return undefined;
-  return (
-    FAMILY_ALIASES[trimmed] ?? inferModelFamily(undefined, trimmed) ?? trimmed
-  );
-}
-
-/** Infers a canonical model family name from a Runtime type and/or model ID. */
-export function inferModelFamily(
-  runtimeType?: string,
-  modelId?: string,
-): string | undefined {
-  const normalizedModel = modelId?.trim().toLowerCase() ?? "";
-  if (normalizedModel) {
-    for (const [family, pattern] of MODEL_FAMILY_PATTERNS) {
-      if (pattern.test(normalizedModel)) return family;
-    }
-  }
-  const normalizedRuntime = runtimeType?.trim().toLowerCase() ?? "";
-  if (normalizedRuntime === "claude") return "anthropic";
-  if (normalizedRuntime === "codex") return "openai";
-  if (normalizedRuntime === "gemini") return "google";
-  return undefined;
-}
-
-function isLocalPiModel(model: RuntimeModelInfo): boolean {
-  const idSource = managedPiModelSource(model.id?.trim().toLowerCase());
-  const runtimeSource = managedPiModelSource(
-    model.runtimeModel?.trim().toLowerCase(),
-  );
-  if (idSource === "byok" || runtimeSource === "byok") {
-    return false;
-  }
-  return idSource === "local" || runtimeSource === "local";
-}
-
-function isAddressableLocalPiModel(model: RuntimeModelInfo): boolean {
-  return (
-    isLocalPiModel(model) &&
-    (model.runtimeModel !== undefined || model.isDefault === true)
-  );
-}
 
 function resolveAvoidFamily(
   preference: HeterogeneousModelPreference,
@@ -1378,82 +1265,6 @@ export function resolveTarget(
   };
 }
 
-function backgroundBreakerKey(
-  computerId: string,
-  runtimeType: ModelInvoke["runtime_type"],
-): string {
-  return `${computerId}\n${runtimeType}`;
-}
-
-function admitBackgroundCall(
-  state: ModelCallState,
-  key: string,
-  modelsFingerprint: string,
-): { readonly admitted: boolean; readonly claimedProbe: boolean } {
-  const entry = state.backgroundBreakers.get(key);
-  if (!entry) return { admitted: true, claimedProbe: false };
-  if (entry.modelsFingerprint !== modelsFingerprint) {
-    state.backgroundBreakers.delete(key);
-    return { admitted: true, claimedProbe: false };
-  }
-  if (entry.failures < BACKGROUND_BREAKER_THRESHOLD)
-    return { admitted: true, claimedProbe: false };
-  if (state.now() < entry.openUntil || entry.probeInFlight)
-    return { admitted: false, claimedProbe: false };
-  entry.probeInFlight = true;
-  return { admitted: true, claimedProbe: true };
-}
-
-function recordBackgroundBreakerFailure(
-  state: ModelCallState,
-  key: string,
-  modelsFingerprint: string,
-  releaseProbe: boolean,
-): void {
-  const existing = state.backgroundBreakers.get(key);
-  const entry =
-    existing && existing.modelsFingerprint === modelsFingerprint
-      ? existing
-      : {
-          failures: 0,
-          openUntil: 0,
-          modelsFingerprint,
-          probeInFlight: false,
-        };
-  if (releaseProbe) entry.probeInFlight = false;
-  entry.failures += 1;
-  if (entry.failures >= BACKGROUND_BREAKER_THRESHOLD) {
-    const shift = Math.min(entry.failures - BACKGROUND_BREAKER_THRESHOLD, 10);
-    const delay = Math.min(
-      BACKGROUND_BREAKER_BASE_MS * 2 ** shift,
-      BACKGROUND_BREAKER_MAX_MS,
-    );
-    entry.openUntil = state.now() + delay;
-  }
-  if (
-    !state.backgroundBreakers.has(key) &&
-    state.backgroundBreakers.size >= MAX_BACKGROUND_BREAKER_ENTRIES
-  ) {
-    const now = state.now();
-    for (const [breakerKey, candidate] of state.backgroundBreakers) {
-      if (!candidate.probeInFlight && candidate.openUntil <= now) {
-        state.backgroundBreakers.delete(breakerKey);
-      }
-    }
-    while (state.backgroundBreakers.size >= MAX_BACKGROUND_BREAKER_ENTRIES) {
-      const oldest = state.backgroundBreakers.keys().next().value;
-      if (oldest === undefined) break;
-      state.backgroundBreakers.delete(oldest);
-    }
-  }
-  state.backgroundBreakers.set(key, entry);
-}
-
-function releaseBackgroundProbe(state: ModelCallState, key: string): void {
-  const entry = state.backgroundBreakers.get(key);
-  if (entry) entry.probeInFlight = false;
-}
-
 /** The session an attempt runs in. A retry gets a fresh one: the session's
  * thread already holds the failed answer, and only a session call keeps its
  * reply cap. */
@@ -1498,10 +1309,11 @@ async function invokeAttempt(
   const overridden = entry.chain?.overridden ?? callOverridden;
   const key = resolvedKey ?? entry.chain?.placementCacheKey;
   const preference = call.target.preferHeterogeneousFrom;
+  const rawPreference = overridden ? undefined : preference;
   const resolved = resolveTarget(
     state.options.gateway,
     placement,
-    overridden ? undefined : preference,
+    rawPreference,
   );
   if (resolved.localOnlyBlocked && !entry.chain) {
     throw new ModelCallError(
@@ -1510,234 +1322,363 @@ async function invokeAttempt(
       { runtimeOutcome: "runtime_unavailable" },
     );
   }
-  const runtimeType = entry.chain?.runtimeType ?? resolved.runtimeType;
-  const runtimeModels = state.options.gateway.runtimeModels(
+  const avoidFamily = rawPreference
+    ? resolveAvoidFamily(
+        rawPreference,
+        resolved.runtimeType,
+        resolved.model?.id ?? placement.model,
+      )
+    : undefined;
+  const pickFallback = (
+    currentRuntime: ModelInvoke["runtime_type"],
+    currentWire?: string,
+    currentModel?: string,
+    reactive = false,
+  ) =>
+    selectStandbyFallback({
+      gateway: state.options.gateway,
+      breakers: state.backgroundBreakers,
+      now: state.now,
+      computerId: placement.computerId,
+      placementRuntimeType: placement.runtimeType,
+      currentRuntimeType: currentRuntime,
+      ...(currentWire ? { currentWireModel: currentWire } : {}),
+      ...(currentModel ? { currentModelId: currentModel } : {}),
+      kind: call.kind,
+      ...(rawPreference ? { preference: rawPreference } : {}),
+      ...(avoidFamily ? { avoidFamily } : {}),
+      ...(reactive ? { reactive: true } : {}),
+    });
+  const standbyFallback = !entry.chain
+    ? pickFallback(
+        resolved.runtimeType,
+        resolved.wireModel,
+        resolved.model?.id ?? placement.model,
+      )
+    : undefined;
+  if (standbyFallback) {
+    logStandbyFallback(state.logger, {
+      kind: call.kind,
+      key: call.key,
+      computerId: placement.computerId,
+      fromRuntime: resolved.runtimeType,
+      fromModel: resolved.wireModel ?? placement.model,
+      toRuntime: standbyFallback.runtimeType,
+      toModel: standbyFallback.wireModel ?? standbyFallback.model?.id,
+      trigger: "proactive",
+    });
+  }
+  let runtimeType =
+    entry.chain?.runtimeType ??
+    standbyFallback?.runtimeType ??
+    resolved.runtimeType;
+  let runtimeModels = state.options.gateway.runtimeModels(
     placement.computerId,
     runtimeType,
   );
-  const targetModel =
+  let targetModel =
     entry.chain?.model ??
-    (runtimeType === resolved.runtimeType
-      ? resolved.model
-      : defaultRuntimeModel(runtimeModels));
-  const wireModel =
+    (standbyFallback
+      ? standbyFallback.model
+      : runtimeType === resolved.runtimeType
+        ? resolved.model
+        : defaultRuntimeModel(runtimeModels));
+  let wireModel =
     entry.chain?.wireModel ??
-    (runtimeType === resolved.runtimeType
-      ? resolved.wireModel
-      : targetModel?.runtimeModel);
+    (standbyFallback
+      ? standbyFallback.wireModel
+      : runtimeType === resolved.runtimeType
+        ? resolved.wireModel
+        : targetModel?.runtimeModel);
+  let fallbackApplied = Boolean(standbyFallback);
+  let loadedLocalFallback = Boolean(standbyFallback?.loadedLocalFallback);
   const policy = modelCallPolicies[call.kind];
-  const breakerKey = backgroundBreakerKey(placement.computerId, runtimeType);
-  const modelsFingerprint = `${wireModel ?? ""}\n${runtimeModelsFingerprint(runtimeModels)}`;
-  let claimedProbe = false;
-  if (!policy.interactive) {
-    const admission = admitBackgroundCall(state, breakerKey, modelsFingerprint);
-    if (!admission.admitted) {
-      throw new ModelCallError(
-        "runtime_unavailable",
-        "Background model invocation is backing off after repeated Runtime unavailability",
-        { runtimeOutcome: "runtime_unavailable" },
-      );
-    }
-    claimedProbe = admission.claimedProbe;
-  }
-  entry.placement = placement;
-  entry.overridden = overridden;
-  const startedAt = state.now();
   const callLog = state.options.callLog;
-  callLog?.started({
-    kind: call.kind,
-    key: call.key,
-    attempt,
-    mode: call.mode,
-    ...(call.instructions ? { instructions: call.instructions } : {}),
-    input,
-  });
-  let outcome:
-    | Awaited<ReturnType<RuntimeModelGateway["invokeModel"]>>
-    | undefined;
-  let lease: ModelLease | undefined;
-  let stopBudget: (() => void) | undefined;
-  let yielded = false;
   const timeoutMs = call.timeoutMs ?? policy.timeoutMs;
-  try {
-    if (entry.chain) lease = await entry.chain.acquire(call.key, signal);
-    if (call.budget?.spent)
-      throw new ModelBudgetSpentError("The model step's budget is spent");
-    stopBudget = call.budget?.run();
-    outcome = await state.options.gateway.invokeModel(placement.computerId, {
-      tenantId: placement.tenantId,
-      ownerActorId: placement.ownerActorId,
-      agentId: placement.agentId,
+  for (;;) {
+    const breakerKey = backgroundBreakerKey(placement.computerId, runtimeType);
+    const modelsFingerprint = buildBackgroundBreakerFingerprint(
+      state.options.gateway.localModelsSnapshot?.(placement.computerId),
       runtimeType,
-      ...(wireModel ? { model: wireModel } : {}),
-      mode: call.mode,
-      reasoningEffort: resolveModelCallEffort(
-        placement.reasoningEffort ?? call.effort ?? "low",
-        policy.interactive,
-        targetModel,
-      ),
-      ...(call.instructions ? { instructions: call.instructions } : {}),
-      input,
-      ...(call.outputSchema
-        ? { outputSchema: call.outputSchema as ModelInvoke["output_schema"] }
-        : {}),
-      ...(call.files ? { workspaceFiles: [...call.files] } : {}),
-      ...(call.sessionKey
-        ? { sessionKey: attemptSession(call.sessionKey, attempt) }
-        : {}),
-      ...(attempt === 1 && call.expectedSessionInstanceId
-        ? { expectedSessionInstanceId: call.expectedSessionInstanceId }
-        : {}),
-      timeoutMs,
-      ...(call.maxOutputChars === undefined
-        ? {}
-        : { maxOutputChars: call.maxOutputChars }),
-      queue: {
-        priority: policy.priority,
-        kind: call.kind,
-        key: call.key,
-        ...(entry.chain?.batchKey ? { batchKey: entry.chain.batchKey } : {}),
-        ...(call.kind === "approval" && call.runOperationId
-          ? { runOperationId: call.runOperationId }
-          : {}),
-      },
-      ...(lease ? { callLease: lease } : {}),
-      ...(onDelta ? { onDelta } : {}),
-      signal,
-    });
-  } catch (error) {
-    yielded = error instanceof ModelCallError && error.kind === "yielded";
-    if (
-      error instanceof ModelCallError &&
-      isAvailabilityRuntimeFailure(error)
-    ) {
-      const wasProbe = claimedProbe;
-      claimedProbe = false;
-      recordBackgroundBreakerFailure(
-        state,
+      wireModel,
+      runtimeModels,
+    );
+    let claimedProbe = false;
+    if (!policy.interactive) {
+      const admission = admitBackgroundCall(
+        state.backgroundBreakers,
+        state.now(),
         breakerKey,
         modelsFingerprint,
-        wasProbe,
       );
+      if (!admission.admitted) {
+        throw admission.failureKind === "local_model_standby"
+          ? new ModelCallError(
+              "local_model_standby",
+              `${LOCAL_MODEL_STANDBY_MESSAGE}: Background model invocation is backing off while the local model is on standby`,
+              { failureCode: "local_model_standby" },
+            )
+          : new ModelCallError(
+              "runtime_unavailable",
+              "Background model invocation is backing off after repeated Runtime unavailability",
+              { runtimeOutcome: "runtime_unavailable" },
+            );
+      }
+      claimedProbe = admission.claimedProbe;
+    }
+    entry.placement = placement;
+    entry.overridden = overridden || (fallbackApplied && !loadedLocalFallback);
+    const startedAt = state.now();
+    callLog?.started({
+      kind: call.kind,
+      key: call.key,
+      attempt,
+      mode: call.mode,
+      ...(call.instructions ? { instructions: call.instructions } : {}),
+      input,
+    });
+    let outcome:
+      | Awaited<ReturnType<RuntimeModelGateway["invokeModel"]>>
+      | undefined;
+    let lease: ModelLease | undefined;
+    let stopBudget: (() => void) | undefined;
+    let yielded = false;
+    try {
+      if (entry.chain) lease = await entry.chain.acquire(call.key, signal);
+      if (call.budget?.spent)
+        throw new ModelBudgetSpentError("The model step's budget is spent");
+      stopBudget = call.budget?.run();
+      outcome = await state.options.gateway.invokeModel(placement.computerId, {
+        tenantId: placement.tenantId,
+        ownerActorId: placement.ownerActorId,
+        agentId: placement.agentId,
+        runtimeType,
+        ...(wireModel ? { model: wireModel } : {}),
+        mode: call.mode,
+        reasoningEffort: resolveModelCallEffort(
+          placement.reasoningEffort ?? call.effort ?? "low",
+          policy.interactive,
+          targetModel,
+        ),
+        ...(call.instructions ? { instructions: call.instructions } : {}),
+        input,
+        ...(call.outputSchema
+          ? { outputSchema: call.outputSchema as ModelInvoke["output_schema"] }
+          : {}),
+        ...(call.files ? { workspaceFiles: [...call.files] } : {}),
+        ...(call.sessionKey
+          ? { sessionKey: attemptSession(call.sessionKey, attempt) }
+          : {}),
+        ...(attempt === 1 && call.expectedSessionInstanceId
+          ? { expectedSessionInstanceId: call.expectedSessionInstanceId }
+          : {}),
+        timeoutMs,
+        ...(call.maxOutputChars === undefined
+          ? {}
+          : { maxOutputChars: call.maxOutputChars }),
+        queue: {
+          priority: policy.priority,
+          kind: call.kind,
+          key: call.key,
+          ...(entry.chain?.batchKey ? { batchKey: entry.chain.batchKey } : {}),
+          ...(call.kind === "approval" && call.runOperationId
+            ? { runOperationId: call.runOperationId }
+            : {}),
+        },
+        ...(lease ? { callLease: lease } : {}),
+        ...(onDelta ? { onDelta } : {}),
+        signal,
+      });
+    } catch (error) {
+      yielded = error instanceof ModelCallError && error.kind === "yielded";
+      const breakerKind =
+        error instanceof ModelCallError
+          ? backgroundBreakerFailureKind(error)
+          : undefined;
+      if (breakerKind) {
+        const wasProbe = claimedProbe;
+        claimedProbe = false;
+        recordBackgroundBreakerFailure(
+          state.backgroundBreakers,
+          state.now(),
+          breakerKey,
+          modelsFingerprint,
+          wasProbe,
+          breakerKind,
+        );
+      }
+      callLog?.finished({
+        kind: call.kind,
+        key: call.key,
+        attempt,
+        outcome: signal.aborted ? "abandoned" : yielded ? "yielded" : "failed",
+        durationMs: state.now() - startedAt,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      if (signal.aborted) throw signal.reason;
+      if (error instanceof ModelBudgetSpentError) throw error;
+      if (error instanceof ModelCallError) {
+        if (error.kind === "computer_offline" && key !== undefined)
+          state.placementCache.delete(key);
+        throw error;
+      }
+      throw new ModelCallError("failed", "Model invocation failed", {
+        cause: error,
+      });
+    } finally {
+      if (claimedProbe && outcome === undefined)
+        releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
+      stopBudget?.();
+      lease?.release({
+        outcome:
+          outcome?.outcome ??
+          (signal.aborted ? "aborted" : yielded ? "yielded" : "failed"),
+        ...(outcome?.usage === undefined ? {} : { usage: outcome.usage }),
+      });
+    }
+    const failure = outcomeFailure(outcome);
+    if (
+      failure?.kind === "local_model_standby" &&
+      !signal.aborted &&
+      !policy.interactive &&
+      !entry.chain &&
+      !fallbackApplied
+    ) {
+      const reactive = pickFallback(
+        runtimeType,
+        wireModel,
+        targetModel?.id ?? placement.model,
+        true,
+      );
+      if (reactive) {
+        if (claimedProbe)
+          releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
+        callLog?.finished({
+          kind: call.kind,
+          key: call.key,
+          attempt,
+          outcome: outcome.outcome,
+          durationMs: state.now() - startedAt,
+          error: failure.message,
+        });
+        logStandbyFallback(state.logger, {
+          kind: call.kind,
+          key: call.key,
+          computerId: placement.computerId,
+          fromRuntime: runtimeType,
+          fromModel: wireModel ?? targetModel?.id ?? placement.model,
+          toRuntime: reactive.runtimeType,
+          toModel: reactive.wireModel ?? reactive.model?.id,
+          trigger: "reactive",
+        });
+        runtimeType = reactive.runtimeType;
+        runtimeModels = state.options.gateway.runtimeModels(
+          placement.computerId,
+          runtimeType,
+        );
+        targetModel = reactive.model;
+        wireModel = reactive.wireModel;
+        fallbackApplied = true;
+        loadedLocalFallback = reactive.loadedLocalFallback;
+        continue;
+      }
+    }
+    const outcomeBreakerKind = failure
+      ? backgroundBreakerFailureKind(failure)
+      : undefined;
+    if (outcome.outcome === "completed") {
+      state.backgroundBreakers.delete(breakerKey);
+    } else if (outcomeBreakerKind) {
+      recordBackgroundBreakerFailure(
+        state.backgroundBreakers,
+        state.now(),
+        breakerKey,
+        modelsFingerprint,
+        claimedProbe,
+        outcomeBreakerKind,
+      );
+    } else if (claimedProbe) {
+      releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
     }
     callLog?.finished({
       kind: call.kind,
       key: call.key,
       attempt,
-      outcome: signal.aborted ? "abandoned" : yielded ? "yielded" : "failed",
+      outcome: outcome.outcome,
       durationMs: state.now() - startedAt,
-      error: error instanceof Error ? error.message : String(error),
+      ...(outcome.model ? { model: outcome.model } : {}),
+      ...(outcome.text ? { text: outcome.text } : {}),
+      ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+      ...(failure ? { error: failure.message } : {}),
     });
-    if (signal.aborted) throw signal.reason;
-    if (error instanceof ModelBudgetSpentError) throw error;
-    if (error instanceof ModelCallError) {
-      if (error.kind === "computer_offline" && key !== undefined)
+    state.logger.log(failure ? "warn" : "info", "model_call.invoked", {
+      kind: call.kind,
+      key: call.key.slice(0, 200),
+      attempt,
+      computer_id: placement.computerId,
+      runtime_type: runtimeType,
+      mode: call.mode,
+      outcome: outcome.outcome,
+      model: outcome.model ?? null,
+      duration_ms: state.now() - startedAt,
+      ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+      ...(failure
+        ? {
+            error_kind: failure.kind,
+            ...(failure.failureCode
+              ? { failure_code: failure.failureCode }
+              : {}),
+            reason: logReason(failure.message),
+          }
+        : {}),
+    });
+    if (failure) {
+      if (signal.aborted) throw signal.reason;
+      if (failure.kind === "computer_offline" && key !== undefined)
         state.placementCache.delete(key);
-      throw error;
+      throw failure;
     }
-    throw new ModelCallError("failed", "Model invocation failed", {
-      cause: error,
-    });
-  } finally {
-    if (claimedProbe && outcome === undefined)
-      releaseBackgroundProbe(state, breakerKey);
-    stopBudget?.();
-    lease?.release({
-      outcome:
-        outcome?.outcome ??
-        (signal.aborted ? "aborted" : yielded ? "yielded" : "failed"),
-      ...(outcome?.usage === undefined ? {} : { usage: outcome.usage }),
-    });
-  }
-  const failure = outcomeFailure(outcome);
-  if (outcome.outcome === "completed") {
-    state.backgroundBreakers.delete(breakerKey);
-  } else if (failure && isAvailabilityRuntimeFailure(failure)) {
-    recordBackgroundBreakerFailure(
-      state,
-      breakerKey,
-      modelsFingerprint,
-      claimedProbe,
-    );
-  } else if (claimedProbe) {
-    releaseBackgroundProbe(state, breakerKey);
-  }
-  callLog?.finished({
-    kind: call.kind,
-    key: call.key,
-    attempt,
-    outcome: outcome.outcome,
-    durationMs: state.now() - startedAt,
-    ...(outcome.model ? { model: outcome.model } : {}),
-    ...(outcome.text ? { text: outcome.text } : {}),
-    ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
-    ...(failure ? { error: failure.message } : {}),
-  });
-  state.logger.log(failure ? "warn" : "info", "model_call.invoked", {
-    kind: call.kind,
-    key: call.key.slice(0, 200),
-    attempt,
-    computer_id: placement.computerId,
-    runtime_type: runtimeType,
-    mode: call.mode,
-    outcome: outcome.outcome,
-    model: outcome.model ?? null,
-    duration_ms: state.now() - startedAt,
-    ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
-    ...(failure
-      ? {
-          error_kind: failure.kind,
-          ...(failure.failureCode ? { failure_code: failure.failureCode } : {}),
-          reason: logReason(failure.message),
-        }
-      : {}),
-  });
-  if (failure) {
-    if (signal.aborted) throw signal.reason;
-    if (failure.kind === "computer_offline" && key !== undefined)
-      state.placementCache.delete(key);
-    throw failure;
-  }
-  const text = outcome.text?.trim() ?? "";
-  const model = outcome.model?.trim() || runtimeType;
-  // Retries run in a fresh retry session key, so only attempt 1 reflects
-  // whether the caller's sessionKey kept resident thread state.
-  const statefulSession = attempt === 1 && outcome.stateful_session === true;
-  const sessionInstanceId =
-    statefulSession &&
-    typeof outcome.session_instance_id === "string" &&
-    outcome.session_instance_id.length > 0
-      ? outcome.session_instance_id
-      : undefined;
-  // A workspace call answers with its files; its final message is optional.
-  if (!text && call.mode !== "workspace")
-    throw new ModelCallError("invalid_output", "Model returned no answer", {
-      output: "",
+    const text = outcome.text?.trim() ?? "";
+    const model = outcome.model?.trim() || runtimeType;
+    // Retries run in a fresh retry session key, so only attempt 1 reflects
+    // whether the caller's sessionKey kept resident thread state.
+    const statefulSession = attempt === 1 && outcome.stateful_session === true;
+    const sessionInstanceId =
+      statefulSession &&
+      typeof outcome.session_instance_id === "string" &&
+      outcome.session_instance_id.length > 0
+        ? outcome.session_instance_id
+        : undefined;
+    // A workspace call answers with its files; its final message is optional.
+    if (!text && call.mode !== "workspace")
+      throw new ModelCallError("invalid_output", "Model returned no answer", {
+        output: "",
+        model,
+        statefulSession,
+        ...(sessionInstanceId ? { sessionInstanceId } : {}),
+      });
+    let effectiveHeterogeneous =
+      entry.chain?.heterogeneous ?? resolved.heterogeneous;
+    if (preference && outcome.model?.trim()) {
+      const actualFamily = inferModelFamily(runtimeType, outcome.model.trim());
+      const avoid =
+        entry.chain?.avoidFamily ??
+        resolveAvoidFamily(preference, placement.runtimeType, placement.model);
+      if (actualFamily !== undefined && avoid !== undefined) {
+        effectiveHeterogeneous = actualFamily !== avoid;
+      }
+    }
+    return {
+      text,
       model,
+      files: outcome.workspace_files ?? [],
       statefulSession,
       ...(sessionInstanceId ? { sessionInstanceId } : {}),
-    });
-  let effectiveHeterogeneous =
-    entry.chain?.heterogeneous ?? resolved.heterogeneous;
-  if (preference && outcome.model?.trim()) {
-    const actualFamily = inferModelFamily(runtimeType, outcome.model.trim());
-    const avoidFamily =
-      entry.chain?.avoidFamily ??
-      resolveAvoidFamily(preference, placement.runtimeType, placement.model);
-    if (actualFamily !== undefined && avoidFamily !== undefined) {
-      effectiveHeterogeneous = actualFamily !== avoidFamily;
-    }
+      ...(effectiveHeterogeneous !== undefined
+        ? { heterogeneous: effectiveHeterogeneous, runtimeType }
+        : {}),
+    };
   }
-  return {
-    text,
-    model,
-    files: outcome.workspace_files ?? [],
-    statefulSession,
-    ...(sessionInstanceId ? { sessionInstanceId } : {}),
-    ...(effectiveHeterogeneous !== undefined
-      ? { heterogeneous: effectiveHeterogeneous, runtimeType }
-      : {}),
-  };
 }
 
 /** Why a structured answer is rejected, or undefined when it is accepted. */
@@ -2172,18 +2113,73 @@ async function runModelChain<T>(
         (await resolvePlacement(state, { owner }, s)).placement,
       signal: controller.signal,
     });
-    const resolved = resolveTarget(
+    const chainPreference = overridden
+      ? undefined
+      : spec.preferHeterogeneousFrom;
+    const baseResolved = resolveTarget(
       state.options.gateway,
       placement,
-      overridden ? undefined : spec.preferHeterogeneousFrom,
+      chainPreference,
     );
-    if (resolved.localOnlyBlocked) {
+    if (baseResolved.localOnlyBlocked) {
       throw new ModelCallError(
         "runtime_unavailable",
         "Local-only model routing requires a ready local Pi runtime",
         { runtimeOutcome: "runtime_unavailable" },
       );
     }
+    const chainAvoid = chainPreference
+      ? resolveAvoidFamily(
+          chainPreference,
+          baseResolved.runtimeType,
+          baseResolved.model?.id ?? placement.model,
+        )
+      : undefined;
+    const standbyFallback = selectStandbyFallback({
+      gateway: state.options.gateway,
+      breakers: state.backgroundBreakers,
+      now: state.now,
+      computerId: placement.computerId,
+      placementRuntimeType: placement.runtimeType,
+      currentRuntimeType: baseResolved.runtimeType,
+      ...(baseResolved.wireModel
+        ? { currentWireModel: baseResolved.wireModel }
+        : {}),
+      ...((baseResolved.model?.id ?? placement.model)
+        ? { currentModelId: baseResolved.model?.id ?? placement.model }
+        : {}),
+      kind: spec.kind,
+      ...(chainPreference ? { preference: chainPreference } : {}),
+      ...(chainAvoid ? { avoidFamily: chainAvoid } : {}),
+    });
+    if (standbyFallback) {
+      logStandbyFallback(state.logger, {
+        kind: spec.kind,
+        key: spec.key,
+        computerId: placement.computerId,
+        fromRuntime: baseResolved.runtimeType,
+        fromModel: baseResolved.wireModel ?? placement.model,
+        toRuntime: standbyFallback.runtimeType,
+        toModel: standbyFallback.wireModel ?? standbyFallback.model?.id,
+        trigger: "proactive",
+      });
+    }
+    const resolved: ResolvedModelTarget = standbyFallback
+      ? {
+          runtimeType: standbyFallback.runtimeType,
+          offline: false,
+          ...(standbyFallback.model ? { model: standbyFallback.model } : {}),
+          ...(standbyFallback.wireModel
+            ? { wireModel: standbyFallback.wireModel }
+            : {}),
+          ...(baseResolved.heterogeneous !== undefined
+            ? { heterogeneous: baseResolved.heterogeneous }
+            : {}),
+        }
+      : baseResolved;
+    const effectiveOverridden =
+      overridden ||
+      Boolean(standbyFallback && !standbyFallback.loadedLocalFallback);
     const { runtimeType } = resolved;
     const policy = modelCallPolicies[spec.kind];
     const batchKey = isBackgroundModelCall(spec.kind)
@@ -2233,7 +2229,7 @@ async function runModelChain<T>(
         : {}),
       ...(placementCacheKey !== undefined ? { placementCacheKey } : {}),
       ...(batchKey ? { batchKey } : {}),
-      ...(overridden ? { overridden } : {}),
+      ...(effectiveOverridden ? { overridden: effectiveOverridden } : {}),
       acquire(key, signal) {
         if (!initialPlace) return acquire(key, signal);
         const place = initialPlace;

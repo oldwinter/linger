@@ -1,0 +1,872 @@
+import type {
+  LocalModelsSnapshot,
+  ModelInvoke,
+} from "@linger/wire-contracts/runner-gateway/types";
+import { describe, expect, it, vi } from "vitest";
+import type { ModelLease } from "../src/model-tasks.js";
+import {
+  createRuntimeModelCall,
+  type BackgroundCallOutcome,
+  type LocalRuntimeType,
+  type ModelPlacement,
+  type RuntimeModelGateway,
+  type RuntimeModelInfo,
+} from "../src/runtime-model-call.js";
+import { runtimeModelGateway } from "../src/agent/runner-gateway/runtime-model-gateway.js";
+import { createTestRunnerGateway } from "./agent/test-support/runner-gateway.js";
+import {
+  acceptReadyConnection,
+  defaultAgentPlacement,
+  hello,
+  RecordingPeer,
+} from "./agent/runner-gateway/runner-gateway-fixtures.js";
+import { runtimeDiagnostics } from "./agent/runner-gateway/runtime-diagnostics-fixture.js";
+
+type Invoke = RuntimeModelGateway["invokeModel"];
+type Outcome = Awaited<ReturnType<Invoke>>;
+
+const piPlacement: ModelPlacement = {
+  tenantId: "tenant-1",
+  ownerActorId: "owner-alice",
+  agentId: "agent-another-me",
+  agentActorId: "actor-another-me",
+  computerId: "computer-1",
+  runtimeType: "pi",
+  model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+};
+
+const schema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["ok"],
+  properties: { ok: { type: "boolean" } },
+};
+
+function makeLocalModelRow(
+  id: string,
+  piModel: string,
+  state: LocalModelsSnapshot["models"][number]["state"],
+): LocalModelsSnapshot["models"][number] {
+  return {
+    id,
+    name: id,
+    description: "",
+    quant: "Q4_K_M",
+    context_tokens: 32_768,
+    vision: false,
+    download_bytes: 4_000_000_000,
+    memory_bytes: 6_000_000_000,
+    fit: "unified",
+    recommended: true,
+    availability: { downloadable: true },
+    pool: "unified",
+    pi_model: piModel,
+    state,
+  };
+}
+
+function makeSnapshot(options: {
+  models?: LocalModelsSnapshot["models"];
+  standbyPolicy?: LocalModelsSnapshot["standby_policy"];
+  available?: boolean;
+}): LocalModelsSnapshot {
+  return {
+    available: options.available ?? true,
+    observed_at: "2026-12-14T03:00:00.000Z",
+    tool_version: "1.0.0",
+    pools: [
+      {
+        id: "unified",
+        kind: "unified",
+        total_bytes: 32 * 1024 ** 3,
+        used_bytes: 0,
+        holders: [],
+      },
+    ],
+    models: options.models ?? [
+      makeLocalModelRow(
+        "qwen3-8b:Q4_K_M",
+        "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+        "idle",
+      ),
+    ],
+    ...(options.standbyPolicy ? { standby_policy: options.standbyPolicy } : {}),
+  };
+}
+
+function createHarness(options: {
+  placement?: ModelPlacement;
+  readyRuntimes?: readonly LocalRuntimeType[];
+  catalogs?: Partial<Record<LocalRuntimeType, readonly RuntimeModelInfo[]>>;
+  snapshot?: () => LocalModelsSnapshot | undefined;
+  invoke?: Invoke;
+  outcomes?: Outcome[];
+}) {
+  const ready = new Set<LocalRuntimeType>(
+    options.readyRuntimes ?? ["pi", "antigravity"],
+  );
+  const catalogs: Partial<
+    Record<LocalRuntimeType, readonly RuntimeModelInfo[]>
+  > = options.catalogs ?? {
+    pi: [
+      {
+        id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+        runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+        contextWindow: 32_768,
+        isDefault: true,
+        link: "api",
+      },
+    ],
+    antigravity: [
+      {
+        id: "gemini-2.5-pro",
+        runtimeModel: "gemini-2.5-pro",
+        contextWindow: 200_000,
+        isDefault: true,
+        link: "subscription",
+      },
+    ],
+  };
+  const queuedOutcomes = [...(options.outcomes ?? [])];
+  const invokeModel = vi.fn<Invoke>(
+    options.invoke ??
+      (async (_computerId, req) => {
+        const next = queuedOutcomes.shift();
+        if (next) return next;
+        return {
+          outcome: "completed",
+          text: req.mode === "structured" ? '{"ok":true}' : "done",
+          model: req.model ?? req.runtimeType,
+          duration_ms: 8,
+        };
+      }),
+  );
+  const acquiredEndpoints: Array<{
+    computerId: string;
+    runtimeType: LocalRuntimeType;
+  }> = [];
+  const lease: ModelLease = {
+    borrow: () => ({ release: () => undefined }),
+    suspend: () => undefined,
+    resume: async () => undefined,
+    release: () => undefined,
+  };
+  const logs: Array<{
+    level: string;
+    event: string;
+    fields?: Record<string, unknown>;
+  }> = [];
+  const backgroundOutcomes: BackgroundCallOutcome[] = [];
+  let nowMs = 1_000_000;
+  const gateway: RuntimeModelGateway = {
+    supportsModelInvoke: (_computerId, runtimeType) => ready.has(runtimeType),
+    runtimeModels: (_computerId, runtimeType) => catalogs[runtimeType] ?? [],
+    localModelsSnapshot: () => options.snapshot?.(),
+    acquireModelCall: async (endpoint) => {
+      acquiredEndpoints.push({
+        computerId: endpoint.computerId,
+        runtimeType: endpoint.runtimeType,
+      });
+      return lease;
+    },
+    invokeModel,
+  };
+  const placement = options.placement ?? piPlacement;
+  const modelCall = createRuntimeModelCall({
+    gateway,
+    placements: async () => [placement],
+    logger: {
+      log: (level, event, fields) => {
+        logs.push({ level, event, fields });
+      },
+    },
+    onBackgroundOutcome: (outcome) => {
+      backgroundOutcomes.push(outcome);
+    },
+    now: () => nowMs,
+  });
+  return {
+    modelCall,
+    invokeModel,
+    acquiredEndpoints,
+    logs,
+    backgroundOutcomes,
+    advance: (ms: number) => {
+      nowMs += ms;
+    },
+  };
+}
+
+describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () => {
+  it("proactively reroutes background calls, chains, and contextWindow to a ready non-Pi runtime when Pi local model is on standby", async () => {
+    const snap = makeSnapshot({});
+    const h = createHarness({
+      readyRuntimes: ["pi", "antigravity"],
+      snapshot: () => snap,
+    });
+    try {
+      const windowTokens = await h.modelCall.contextWindow!({
+        placement: piPlacement,
+        workloadKind: "agent_memory",
+      });
+      expect(windowTokens).toBe(200_000);
+
+      const structured = await h.modelCall.call({
+        kind: "memory",
+        key: "memory.facts:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "Extract session facts",
+        schemaName: "facts",
+        outputSchema: schema,
+      });
+      expect(structured).toEqual({
+        output: { ok: true },
+        model: "gemini-2.5-pro",
+      });
+      expect(h.invokeModel).toHaveBeenCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "antigravity",
+          model: "gemini-2.5-pro",
+        }),
+      );
+      expect(h.logs).toContainEqual(
+        expect.objectContaining({
+          level: "info",
+          event: "model_call.standby_fallback",
+          fields: expect.objectContaining({
+            kind: "memory",
+            from_runtime: "pi",
+            to_runtime: "antigravity",
+            trigger: "proactive",
+          }),
+        }),
+      );
+
+      // Chain admission (used by wiki/memory pipelines) also acquires on the fallback runtime.
+      await h.modelCall.chain(
+        {
+          kind: "wiki",
+          key: "wiki:refresh:1",
+          owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        },
+        async (chain) => {
+          const reply = await chain.text({ step: "draft", input: "Refresh" });
+          expect(reply.output).toBe("done");
+        },
+      );
+      expect(h.acquiredEndpoints).toEqual([
+        { computerId: "computer-1", runtimeType: "antigravity" },
+      ]);
+      expect(h.invokeModel).toHaveBeenLastCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "antigravity",
+          model: "gemini-2.5-pro",
+        }),
+      );
+
+      // Interactive calls still target Pi directly so they wake the local model.
+      await h.modelCall.text({
+        kind: "approval",
+        key: "approval:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "Approve?",
+      });
+      expect(h.invokeModel).toHaveBeenLastCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "pi",
+          model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+        }),
+      );
+    } finally {
+      h.modelCall.close();
+    }
+  });
+
+  it("prefers another already-loaded local Pi model before cloud runtimes and preserves localOnly airlock", async () => {
+    const snap = makeSnapshot({
+      models: [
+        makeLocalModelRow(
+          "qwen3-8b:Q4_K_M",
+          "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+          "idle",
+        ),
+        makeLocalModelRow(
+          "llama3-8b:Q4_K_M",
+          "localmodels-lib-llama/llama3-8b:Q4_K_M",
+          "loaded",
+        ),
+      ],
+    });
+    const h = createHarness({
+      readyRuntimes: ["pi", "claude", "codex"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+          },
+          {
+            id: "localmodels-lib-llama/llama3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-llama/llama3-8b:Q4_K_M",
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+          },
+        ],
+      },
+      snapshot: () => snap,
+    });
+    try {
+      const result = await h.modelCall.text({
+        kind: "agent_memory",
+        key: "agent-memory:1",
+        placement: piPlacement,
+        input: "Consolidate memory",
+      });
+      expect(result.model).toBe("localmodels-lib-llama/llama3-8b:Q4_K_M");
+      expect(h.invokeModel).toHaveBeenCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "pi",
+          model: "localmodels-lib-llama/llama3-8b:Q4_K_M",
+        }),
+      );
+    } finally {
+      h.modelCall.close();
+    }
+
+    // Strict localOnly: true never jumps to cloud runtimes when all local models are idle.
+    const idleSnap = makeSnapshot({});
+    const airlock = createHarness({
+      readyRuntimes: ["pi", "claude", "codex"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+          },
+        ],
+      },
+      snapshot: () => idleSnap,
+      outcomes: [
+        {
+          outcome: "unavailable",
+          failure_code: "local_model_standby",
+          reason: "Local model is on standby",
+          duration_ms: 2,
+        },
+      ],
+    });
+    try {
+      await expect(
+        airlock.modelCall.call({
+          kind: "wiki",
+          key: "wiki:lint:private",
+          owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+          preferHeterogeneousFrom: {
+            runtimeType: "pi",
+            modelId: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            localOnly: true,
+          },
+          input: "Private wiki lint",
+          schemaName: "lint",
+          outputSchema: schema,
+        }),
+      ).rejects.toMatchObject({ kind: "local_model_standby" });
+      expect(airlock.invokeModel).toHaveBeenCalledTimes(1);
+      expect(airlock.invokeModel.mock.calls[0]![1].runtimeType).toBe("pi");
+    } finally {
+      airlock.modelCall.close();
+    }
+  });
+
+  it("does not misclassify Pi BYOK/cloud-gateway models as standby when a local model is idle", async () => {
+    const byokPlacement: ModelPlacement = {
+      ...piPlacement,
+      model: "localmodels-byok-openai/gpt-5.4",
+    };
+    const h = createHarness({
+      placement: byokPlacement,
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok-openai/gpt-5.4",
+            runtimeModel: "localmodels-byok-openai/gpt-5.4",
+            isDefault: true,
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({}),
+    });
+    try {
+      const reply = await h.modelCall.text({
+        kind: "profile",
+        key: "profile:byok",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "Sync profile",
+      });
+      expect(reply.model).toBe("localmodels-byok-openai/gpt-5.4");
+      expect(h.invokeModel).toHaveBeenCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "pi",
+          model: "localmodels-byok-openai/gpt-5.4",
+        }),
+      );
+    } finally {
+      h.modelCall.close();
+    }
+  });
+
+  it("recovers reactively on a ready fallback runtime when Daemon replies local_model_standby before snapshot sync", async () => {
+    // Stale snapshot still claims loaded, yet Daemon rejects with local_model_standby.
+    const staleLoaded = makeSnapshot({
+      models: [
+        makeLocalModelRow(
+          "qwen3-8b:Q4_K_M",
+          "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+          "loaded",
+        ),
+      ],
+    });
+    const h = createHarness({
+      readyRuntimes: ["pi", "codex"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+          },
+        ],
+        codex: [
+          {
+            id: "gpt-5.4",
+            runtimeModel: "gpt-5.4",
+            isDefault: true,
+          },
+        ],
+      },
+      snapshot: () => staleLoaded,
+      invoke: async (_computerId, req) => {
+        if (req.runtimeType === "pi") {
+          return {
+            outcome: "unavailable",
+            failure_code: "local_model_standby",
+            reason: "Local model is on standby",
+            duration_ms: 3,
+          };
+        }
+        return {
+          outcome: "completed",
+          text: "recovered on codex",
+          model: "gpt-5.4",
+          duration_ms: 12,
+        };
+      },
+    });
+    try {
+      const reply = await h.modelCall.text({
+        kind: "triage",
+        key: "triage:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "Triage event",
+      });
+      expect(reply).toEqual({ output: "recovered on codex", model: "gpt-5.4" });
+      expect(h.invokeModel).toHaveBeenCalledTimes(2);
+      expect(h.invokeModel.mock.calls[0]![1].runtimeType).toBe("pi");
+      expect(h.invokeModel.mock.calls[1]![1].runtimeType).toBe("codex");
+      expect(h.logs).toContainEqual(
+        expect.objectContaining({
+          level: "info",
+          event: "model_call.standby_fallback",
+          fields: expect.objectContaining({
+            from_runtime: "pi",
+            to_runtime: "codex",
+            trigger: "reactive",
+          }),
+        }),
+      );
+      // No warn log for the recovered standby rejection.
+      expect(h.logs.filter((entry) => entry.level === "warn")).toEqual([]);
+    } finally {
+      h.modelCall.close();
+    }
+  });
+
+  it("skips a fallback runtime whose background breaker is open and picks the next healthy runtime", async () => {
+    const snap = makeSnapshot({});
+    const h = createHarness({
+      readyRuntimes: ["pi", "claude", "codex"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+          },
+        ],
+        codex: [
+          {
+            id: "gpt-5.4",
+            runtimeModel: "gpt-5.4",
+            isDefault: true,
+          },
+        ],
+      },
+      snapshot: () => snap,
+      invoke: async (_computerId, req) => {
+        if (req.runtimeType === "claude") {
+          return {
+            outcome: "auth_required",
+            reason: "Claude sign-in expired",
+            duration_ms: 4,
+          };
+        }
+        return {
+          outcome: "completed",
+          text: "codex fallback ok",
+          model: "gpt-5.4",
+          duration_ms: 9,
+        };
+      },
+    });
+    try {
+      // First two standby fallback calls hit claude and trip claude's background breaker.
+      for (const key of ["bg:1", "bg:2"]) {
+        await expect(
+          h.modelCall.text({
+            kind: "memory",
+            key,
+            owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+            input: key,
+          }),
+        ).rejects.toMatchObject({ kind: "runtime_unavailable" });
+      }
+      // Fallback failures do not falsely blame Another Me's primary Pi runtime.
+      expect(h.backgroundOutcomes).toEqual([]);
+
+      // Third call skips breaker-open claude and routes directly to healthy codex.
+      const recovered = await h.modelCall.text({
+        kind: "memory",
+        key: "bg:3",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "bg:3",
+      });
+      expect(recovered).toEqual({
+        output: "codex fallback ok",
+        model: "gpt-5.4",
+      });
+      expect(h.invokeModel).toHaveBeenLastCalledWith(
+        "computer-1",
+        expect.objectContaining({ runtimeType: "codex", model: "gpt-5.4" }),
+      );
+    } finally {
+      h.modelCall.close();
+    }
+  });
+
+  it("backs off repeated local_model_standby failures without spamming Daemon and resets immediately when snapshot loads or policy switches", async () => {
+    let currentSnap = makeSnapshot({ standbyPolicy: "skip_when_standby" });
+    const h = createHarness({
+      readyRuntimes: ["pi", "antigravity"],
+      snapshot: () => currentSnap,
+      invoke: async (_computerId, req) => {
+        if (
+          req.runtimeType === "pi" &&
+          currentSnap.models[0]!.state !== "loaded" &&
+          currentSnap.standby_policy !== "wake_on_demand" &&
+          req.queue.kind !== "approval"
+        ) {
+          return {
+            outcome: "unavailable",
+            failure_code: "local_model_standby",
+            reason: "Local model is on standby",
+            duration_ms: 2,
+          };
+        }
+        return {
+          outcome: "completed",
+          text: `ok:${req.runtimeType}`,
+          model: req.model ?? req.runtimeType,
+          duration_ms: 10,
+        };
+      },
+    });
+    try {
+      // Explicit skip_when_standby disables fallback; 2 failures open standby backoff.
+      for (const key of ["s:1", "s:2"]) {
+        await expect(
+          h.modelCall.text({
+            kind: "agent_memory",
+            key,
+            owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+            input: key,
+          }),
+        ).rejects.toMatchObject({
+          kind: "local_model_standby",
+          failureCode: "local_model_standby",
+        });
+      }
+      expect(h.invokeModel).toHaveBeenCalledTimes(2);
+
+      // Subsequent background call during cooldown fails fast with local_model_standby (0 Daemon RPCs).
+      await expect(
+        h.modelCall.text({
+          kind: "memory",
+          key: "s:3",
+          owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+          input: "s:3",
+        }),
+      ).rejects.toMatchObject({
+        kind: "local_model_standby",
+        failureCode: "local_model_standby",
+      });
+      expect(h.invokeModel).toHaveBeenCalledTimes(2);
+      expect(h.backgroundOutcomes).toEqual([]);
+
+      // Interactive call bypasses standby breaker unconditionally.
+      const approval = await h.modelCall.text({
+        kind: "approval",
+        key: "a:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "approve",
+      });
+      expect(approval.output).toBe("ok:pi");
+      expect(h.invokeModel).toHaveBeenCalledTimes(3);
+
+      // Re-open standby breaker, then transition snapshot to loaded -> resets immediately without waiting for cooldown.
+      for (const key of ["s:4", "s:5"]) {
+        await expect(
+          h.modelCall.text({
+            kind: "memory",
+            key,
+            owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+            input: key,
+          }),
+        ).rejects.toMatchObject({ kind: "local_model_standby" });
+      }
+      await expect(
+        h.modelCall.text({
+          kind: "memory",
+          key: "s:6",
+          owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+          input: "s:6",
+        }),
+      ).rejects.toMatchObject({ kind: "local_model_standby" });
+      expect(h.invokeModel).toHaveBeenCalledTimes(5);
+
+      currentSnap = makeSnapshot({
+        standbyPolicy: "skip_when_standby",
+        models: [
+          makeLocalModelRow(
+            "qwen3-8b:Q4_K_M",
+            "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            "loaded",
+          ),
+        ],
+      });
+      const resumed = await h.modelCall.text({
+        kind: "memory",
+        key: "s:7",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "s:7",
+      });
+      expect(resumed.output).toBe("ok:pi");
+      expect(h.invokeModel).toHaveBeenCalledTimes(6);
+    } finally {
+      h.modelCall.close();
+    }
+  });
+
+  it("integrates RunnerGateway hot runner.local_models snapshots end-to-end across standby, loaded, wake_on_demand, and skip_when_standby", async () => {
+    const gateway = createTestRunnerGateway();
+    const peer = new RecordingPeer();
+    const baseDiagnostics = runtimeDiagnostics({
+      ready: ["pi", "antigravity"],
+      link: "api",
+    }).map((diag) =>
+      diag.type === "pi"
+        ? {
+            ...diag,
+            models: [
+              {
+                id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+                label: "Qwen3 8B",
+                allowed_reasoning_effort: [],
+                is_default: true,
+                link: "api" as const,
+              },
+            ],
+          }
+        : diag.type === "antigravity"
+          ? {
+              ...diag,
+              models: [
+                {
+                  id: "gemini-2.5-pro",
+                  label: "Gemini 2.5 Pro",
+                  allowed_reasoning_effort: [],
+                  is_default: true,
+                  link: "subscription" as const,
+                },
+              ],
+            }
+          : diag,
+    ) as ReturnType<typeof runtimeDiagnostics>;
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...hello(),
+        runtimes: ["pi", "antigravity"],
+        runtime_diagnostics: baseDiagnostics,
+      },
+      defaultAgentPlacement({
+        agentId: "agent-another-me",
+        runtime: { type: "pi" },
+      }),
+    );
+
+    const modelCall = createRuntimeModelCall({
+      gateway: runtimeModelGateway(gateway),
+      placements: async () => [
+        {
+          ...piPlacement,
+          computerId: "runner-local",
+          ownerActorId: "actor-alice",
+          tenantId: "tenant-acme",
+        },
+      ],
+    });
+
+    const sentModelInvokes = (): ModelInvoke[] =>
+      peer.sent.filter(
+        (frame): frame is ModelInvoke =>
+          frame.type === "execute" && frame.kind === "model_invoke",
+      );
+
+    const runBackground = async (key: string): Promise<ModelInvoke> => {
+      const before = sentModelInvokes().length;
+      const pending = modelCall.text({
+        kind: "memory",
+        key,
+        owner: { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
+        input: `work:${key}`,
+      });
+      await vi.waitFor(() =>
+        expect(sentModelInvokes()).toHaveLength(before + 1),
+      );
+      const cmd = sentModelInvokes().at(-1)!;
+      await connection.receive({
+        type: "executed",
+        kind: "model_invoke",
+        command_id: cmd.command_id,
+        runner_id: "runner-local",
+        invoke_id: cmd.invoke_id,
+        outcome: "completed",
+        text: "ok",
+        model: cmd.model ?? cmd.runtime_type,
+        duration_ms: 5,
+      });
+      await pending;
+      return cmd;
+    };
+
+    try {
+      // 1. Local model idle with unset standby_policy -> routes to ready antigravity.
+      await connection.receive({
+        type: "runner.local_models",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-14T03:00:01.000Z",
+        revision: 1,
+        local_models: makeSnapshot({}),
+      });
+      const cmdFallback = await runBackground("e2e-1");
+      expect(cmdFallback.runtime_type).toBe("antigravity");
+      expect(cmdFallback.model).toBe("gemini-2.5-pro");
+
+      // 2. Local model loads -> automatically returns to local Pi.
+      await connection.receive({
+        type: "runner.local_models",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-14T03:00:02.000Z",
+        revision: 2,
+        local_models: makeSnapshot({
+          models: [
+            makeLocalModelRow(
+              "qwen3-8b:Q4_K_M",
+              "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+              "loaded",
+            ),
+          ],
+        }),
+      });
+      const cmdLoaded = await runBackground("e2e-2");
+      expect(cmdLoaded.runtime_type).toBe("pi");
+      expect(cmdLoaded.wake_local_model).toBe(false);
+
+      // 3. Standby + wake_on_demand -> stays on Pi with wake_local_model=true.
+      await connection.receive({
+        type: "runner.local_models",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-14T03:00:03.000Z",
+        revision: 3,
+        local_models: makeSnapshot({ standbyPolicy: "wake_on_demand" }),
+      });
+      const cmdWake = await runBackground("e2e-3");
+      expect(cmdWake.runtime_type).toBe("pi");
+      expect(cmdWake.wake_local_model).toBe(true);
+
+      // 4. Standby + explicit skip_when_standby -> stays on Pi with wake_local_model=false.
+      await connection.receive({
+        type: "runner.local_models",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-14T03:00:04.000Z",
+        revision: 4,
+        local_models: makeSnapshot({ standbyPolicy: "skip_when_standby" }),
+      });
+      const cmdSkip = await runBackground("e2e-4");
+      expect(cmdSkip.runtime_type).toBe("pi");
+      expect(cmdSkip.wake_local_model).toBe(false);
+    } finally {
+      modelCall.close();
+      connection.disconnect();
+    }
+  });
+});

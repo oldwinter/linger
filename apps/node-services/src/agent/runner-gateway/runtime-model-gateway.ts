@@ -19,6 +19,12 @@ export function runtimeModelGateway(
       gateway.supportsModelInvoke(computerId, runtimeType),
     runtimeModels: (computerId, runtimeType) =>
       gateway.runtimeModels(computerId, runtimeType),
+    ...(gateway.localModelsSnapshot
+      ? {
+          localModelsSnapshot: (computerId) =>
+            gateway.localModelsSnapshot!(computerId),
+        }
+      : {}),
     acquireModelCall: async (endpoint, work, signal) => {
       try {
         return await gateway.acquireModelCall(endpoint, work, signal);
