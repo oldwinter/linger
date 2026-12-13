@@ -31,8 +31,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import {
   anotherMeQueryKey,
+  invalidateRoutineQueries,
   roomQueriesKey,
-  roomRoutinesQueryKey,
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
@@ -290,13 +290,7 @@ export async function invalidateHelperQueries(
     queryClient.invalidateQueries({
       queryKey: ["teamhub", tenantId, "work-items"],
     }),
-    ...(roomId
-      ? [
-          queryClient.invalidateQueries({
-            queryKey: roomRoutinesQueryKey(tenantId, roomId),
-          }),
-        ]
-      : []),
+    invalidateRoutineQueries(queryClient, tenantId, roomId),
     ...(agentId
       ? [
           queryClient.invalidateQueries({

@@ -1147,7 +1147,10 @@ function RoomSurfaceContent({
                   }
                   panelTabRevision={panelTabRevision}
                   panelVisible={panelVisible}
-                  roomArchived={Boolean(room.archived_at)}
+                  roomArchived={
+                    Boolean(room.archived_at) ||
+                    Boolean(room.direct_peer_archived)
+                  }
                   roomId={roomId}
                   roomName={roomTitle}
                   directPeer={
