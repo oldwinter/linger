@@ -500,14 +500,14 @@ func (o *Orchestrator) Apply(
 	})
 	if err != nil {
 		if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error()); compErr != nil {
-			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("apply daemon step failed (needs_reconcile; daemon compensation failed: %v): %w", compErr, err)
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("apply daemon step failed (needs_reconcile; daemon compensation failed: %s): %w", compErr.Error(), err)
 		}
 		return httpapi.ApplyLocalHealthTuningResponse{}, err
 	}
 	daemonApplied, err := convertJSON[applyDaemonResponse](rawApplyDaemon)
 	if err != nil {
 		if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error()); compErr != nil {
-			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("decode apply daemon response failed (needs_reconcile; daemon compensation failed: %v): %w", compErr, err)
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("decode apply daemon response failed (needs_reconcile; daemon compensation failed: %s): %w", compErr.Error(), err)
 		}
 		return httpapi.ApplyLocalHealthTuningResponse{}, err
 	}
@@ -588,7 +588,7 @@ func (o *Orchestrator) Apply(
 				"inspect_error", inspErr,
 			)
 			o.broadcastRefresh(ctx, viewer.TenantID, computer.ComputerID)
-			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("finalize snapshot uncertain (needs_reconcile; inspect failed: %v): %w", inspErr, err)
+			return httpapi.ApplyLocalHealthTuningResponse{}, fmt.Errorf("finalize snapshot uncertain (needs_reconcile; inspect failed: %s): %w", inspErr.Error(), err)
 		}
 		unrestored := o.compensateTeamHubSteps(ctx, viewer, computer, appliedSteps)
 		if compErr := o.compensateDaemonSnapshot(ctx, computer, prep.Snapshot.SnapshotId, err.Error()); compErr != nil {

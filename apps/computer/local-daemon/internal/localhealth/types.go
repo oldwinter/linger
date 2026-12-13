@@ -156,7 +156,7 @@ const (
 	KnobMaxConcurrencyPrefix  = "daemon.max_concurrency:"
 	KnobForegroundQuietMs     = "daemon.foreground_quiet_ms"
 	KnobPiCompactionPrefix    = "daemon.pi_compaction:"
-	KnobOMLXMaxContextTokens  = "daemon.omlx.max_context_tokens"
+	KnobOMLXMaxContextTokens  = "daemon.omlx.max_context_tokens" //nolint:gosec // knob key identifier, not a credential
 	KnobOMLXMaxConcurrentReqs = "daemon.omlx.max_concurrent_requests"
 	KnobOMLXA8PrefillPrefix   = "daemon.omlx.a8_prefill_enabled:"
 	KnobOMLXMemoryGuardGB     = "daemon.omlx.memory_guard_gb"

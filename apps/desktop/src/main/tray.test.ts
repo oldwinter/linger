@@ -1351,7 +1351,11 @@ describe("TrayModule availability", () => {
     await host.start();
     const latestTray = state.trays.at(-1)!;
     // Tray bar dual counts remain empty even when checkup is critical.
-    expect(latestTray.setTitle).toHaveBeenLastCalledWith("");
+    if (process.platform === "darwin") {
+      expect(latestTray.setTitle).toHaveBeenLastCalledWith("");
+    } else {
+      expect(latestTray.setTitle).not.toHaveBeenCalled();
+    }
 
     const flat = () =>
       flattenElectronMenu(

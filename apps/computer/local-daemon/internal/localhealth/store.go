@@ -1111,10 +1111,6 @@ func round1(v float64) float64 {
 	return math.Round(v*10) / 10
 }
 
-func round2(v float64) float64 {
-	return math.Round(v*100) / 100
-}
-
 func calcPercentile(vals []float64, p float64) *float64 {
 	if len(vals) == 0 {
 		return nil

@@ -83,14 +83,6 @@ func (l *Library) SetIdleUnloadTTL(d time.Duration) {
 	}
 }
 
-func (l *Library) markIdleSweeperStarted() {
-	if st := l.tuningState(); st != nil {
-		st.mu.Lock()
-		st.sweeperStarted = true
-		st.mu.Unlock()
-	}
-}
-
 func (l *Library) ensureIdleSweeperRunning() {
 	st := l.tuningState()
 	if st == nil {
