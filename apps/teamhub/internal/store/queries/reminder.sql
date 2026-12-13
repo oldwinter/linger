@@ -87,6 +87,41 @@ WHERE reminder.tenant_id=sqlc.arg(tenant_id)::text
     OR reminder.room_id=sqlc.narg(room_id)::text
   )
   AND (
+    sqlc.narg(room_id)::text IS NOT NULL
+    OR (
+      (
+        room.direct_agent_actor_id IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM agent_registrations peer
+          WHERE peer.actor_id=room.direct_agent_actor_id
+            AND peer.tenant_id=room.tenant_id
+            AND peer.status='active'
+        )
+      )
+      AND (
+        reminder.template_agent_actor_id IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM agent_registrations template_agent
+          WHERE template_agent.actor_id=reminder.template_agent_actor_id
+            AND template_agent.tenant_id=reminder.tenant_id
+            AND template_agent.status='active'
+        )
+      )
+      AND (
+        reminder.mention_actor_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1
+          FROM agent_registrations mentioned
+          WHERE mentioned.actor_id=reminder.mention_actor_id
+            AND mentioned.tenant_id=reminder.tenant_id
+            AND mentioned.status<>'active'
+        )
+      )
+    )
+  )
+  AND (
     sqlc.narg(enabled)::boolean IS NULL
     OR reminder.enabled=sqlc.narg(enabled)::boolean
   )

@@ -506,6 +506,45 @@ func TestHelperArchiveRestoreAllExecutionGatesAndConcurrency(t *testing.T) {
 	}
 	decode(t, sharedRoutineRaw, &sharedRoutine)
 
+	// Create a sibling active Helper with its own Direct Room Routine to verify
+	// Global Routines isolation (#958) when archiving the first Helper.
+	status, _, otherBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/agents", map[string]any{
+		"name":             "Sibling Helper " + suffix,
+		"description":      "Unaffected sibling Helper.",
+		"instructions":     "Keep running normally.",
+		"helper_purpose":   "ongoing_help",
+		"open_direct_room": true,
+		"runtime":          fixtureRuntime("gpt-5"),
+	}, "")
+	if status != http.StatusCreated {
+		t.Fatalf("create sibling Helper status=%d body=%s", status, otherBody)
+	}
+	var otherHelper struct {
+		Actor struct {
+			ID string `json:"id"`
+		} `json:"actor"`
+		DirectRoomID string `json:"direct_room_id"`
+	}
+	decode(t, otherBody, &otherHelper)
+	status, _, otherRoutineRaw := env.request(alice, http.MethodPost, "/v0/rooms/"+otherHelper.DirectRoomID+"/routines", map[string]any{
+		"name":        "Sibling check-in",
+		"instruction": "Continue normally.",
+		"cadence":     map[string]any{"kind": "daily", "timezone": "UTC", "hour": 12, "minute": 0},
+	}, "other-routine-"+suffix)
+	if status != http.StatusCreated {
+		t.Fatalf("create sibling Routine status=%d body=%s", status, otherRoutineRaw)
+	}
+	var otherRoutine struct {
+		ID string `json:"id"`
+	}
+	decode(t, otherRoutineRaw, &otherRoutine)
+
+	// Global Routines endpoint (#958) lists all three before archive.
+	status, _, globalBefore := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?limit=100", nil, "")
+	if status != http.StatusOK || !containsJSONText(globalBefore, directRoutine.ID) || !containsJSONText(globalBefore, sharedRoutine.ID) || !containsJSONText(globalBefore, otherRoutine.ID) {
+		t.Fatalf("global Routines before archive missing expected items: status=%d body=%s", status, globalBefore)
+	}
+
 	// Create an open Work Item assigned to Helper.
 	status, _, wiBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/work-items", map[string]any{
 		"kind":               "issue",
@@ -750,7 +789,30 @@ func TestHelperArchiveRestoreAllExecutionGatesAndConcurrency(t *testing.T) {
 		t.Fatalf("@mentioning archived Helper in shared Room must fail with 400, got status=%d body=%s", status, mentionArchived)
 	}
 
-	// 6) Direct Room Routine is paused and cannot be manually run or re-enabled while archived.
+	// 6) Direct Room Routine is paused, excluded from Global Routines (#958),
+	// cannot be created, manually run, or re-enabled, and already-queued/due
+	// triggers never wake the archived Helper while sibling Helpers still fire.
+	status, _, globalWhileArchived := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?limit=100", nil, "")
+	if status != http.StatusOK || containsJSONText(globalWhileArchived, directRoutine.ID) || containsJSONText(globalWhileArchived, sharedRoutine.ID) || !containsJSONText(globalWhileArchived, otherRoutine.ID) {
+		t.Fatalf("global Routines while archived mismatch: status=%d body=%s", status, globalWhileArchived)
+	}
+	status, _, createInArchivedDM := env.request(alice, http.MethodPost, "/v0/rooms/"+directRoomID+"/routines", map[string]any{
+		"name":        "Sneaky new routine",
+		"instruction": "Should be blocked.",
+		"cadence":     map[string]any{"kind": "daily", "timezone": "UTC", "hour": 9, "minute": 0},
+	}, "create-archived-dm-routine-"+suffix)
+	if status != http.StatusConflict {
+		t.Fatalf("creating Routine in archived Helper Direct Room must fail 409, got status=%d body=%s", status, createInArchivedDM)
+	}
+	status, _, createMentionArchived := env.request(alice, http.MethodPost, "/v0/rooms/"+sharedRoomID+"/routines", map[string]any{
+		"name":             "Sneaky mention routine",
+		"instruction":      "Should be blocked.",
+		"mention_actor_id": helper.Actor.ID,
+		"cadence":          map[string]any{"kind": "daily", "timezone": "UTC", "hour": 9, "minute": 0},
+	}, "create-archived-mention-routine-"+suffix)
+	if status != http.StatusConflict {
+		t.Fatalf("creating Routine mentioning archived Helper must fail 409, got status=%d body=%s", status, createMentionArchived)
+	}
 	status, _, runPaused := env.request(alice, http.MethodPost, "/v0/routines/"+directRoutine.ID+"/run", nil, "run-archived-routine-"+suffix)
 	if status != http.StatusConflict {
 		t.Fatalf("manual run of archived Helper Routine must fail 409, got status=%d body=%s", status, runPaused)
@@ -761,6 +823,25 @@ func TestHelperArchiveRestoreAllExecutionGatesAndConcurrency(t *testing.T) {
 	}, "enable-archived-routine-"+suffix)
 	if status != http.StatusConflict {
 		t.Fatalf("re-enabling archived Helper Routine must fail 409, got status=%d body=%s", status, enablePaused)
+	}
+	// Make both sharedRoutine (mentioning archived helper) and otherRoutine
+	// (active sibling helper) due and drain queued River fire jobs.
+	if _, err := env.pool.Exec(t.Context(), `UPDATE room_reminders SET next_run_at=now()-interval '1 hour' WHERE id IN ($1, $2)`, sharedRoutine.ID, otherRoutine.ID); err != nil {
+		t.Fatal(err)
+	}
+	duplicateReminderOccurrenceJob(t, env, sharedRoutine.ID)
+	duplicateReminderOccurrenceJob(t, env, otherRoutine.ID)
+	var otherFired bool
+	for _, res := range runReminderWorker(t, env) {
+		if res.ReminderID == directRoutine.ID || res.ReminderID == sharedRoutine.ID {
+			t.Fatalf("queued Routine fire must NOT wake archived Helper: %+v", res)
+		}
+		if res.ReminderID == otherRoutine.ID {
+			otherFired = true
+		}
+	}
+	if !otherFired {
+		t.Fatalf("expected active sibling Helper Routine %s to fire unaffected", otherRoutine.ID)
 	}
 
 	// 7) Working memory is readable read-only by Sponsor while archived, and writes fail!
@@ -819,9 +900,18 @@ func TestHelperArchiveRestoreAllExecutionGatesAndConcurrency(t *testing.T) {
 		t.Fatalf("restore replay status=%d body=%s", status, restoreReplay)
 	}
 
-	// Paused Direct Room Routine MUST remain disabled after restore (never auto-re-enabled).
+	// Paused Direct Room Routine MUST remain disabled after restore (never auto-re-enabled)
+	// and reappears as disabled in Global Routines (#958).
 	if enabled := countRows(t, env, `SELECT count(*) FROM room_reminders WHERE id=$1 AND enabled=true`, directRoutine.ID); enabled != 0 {
 		t.Fatalf("paused Routine must NOT auto-re-enable on restore")
+	}
+	status, _, globalAfterRestore := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?limit=100", nil, "")
+	if status != http.StatusOK || !containsJSONText(globalAfterRestore, directRoutine.ID) || !containsJSONText(globalAfterRestore, otherRoutine.ID) {
+		t.Fatalf("global Routines after restore missing restored or sibling routine: status=%d body=%s", status, globalAfterRestore)
+	}
+	status, _, globalEnabledOnly := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/routines?enabled=true&limit=100", nil, "")
+	if status != http.StatusOK || containsJSONText(globalEnabledOnly, directRoutine.ID) || !containsJSONText(globalEnabledOnly, otherRoutine.ID) {
+		t.Fatalf("restored paused Routine must not appear under enabled=true: status=%d body=%s", status, globalEnabledOnly)
 	}
 
 	// Past-due enabled shared Routine advanced into the future (no backfill).
