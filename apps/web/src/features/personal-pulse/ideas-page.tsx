@@ -74,10 +74,11 @@ function routeForEvidence(
 }
 
 function localizeScannedSource(
-  raw: string,
+  raw: string | null | undefined,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
-  switch (raw) {
+  const normalized = typeof raw === "string" ? raw : "";
+  switch (normalized) {
     case "work_items":
       return t(m.sourceNameWorkItems);
     case "pocket_notes":
@@ -89,7 +90,7 @@ function localizeScannedSource(
     case "personal_wiki":
       return t(m.sourceNamePersonalWiki);
     default:
-      return raw.replace(/_/g, " ");
+      return normalized.replace(/_/g, " ");
   }
 }
 
@@ -188,11 +189,12 @@ export function IdeasPage() {
   const promoteIdea = usePromoteIdeaToGoal(tenantId);
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
-  const counts = ideasQuery.data?.counts ?? {
-    dismissed: 0,
-    fresh: 0,
-    incubating: 0,
-    promoted: 0,
+  const rawCounts = ideasQuery.data?.counts;
+  const counts = {
+    dismissed: rawCounts?.dismissed ?? 0,
+    fresh: rawCounts?.fresh ?? 0,
+    incubating: rawCounts?.incubating ?? 0,
+    promoted: rawCounts?.promoted ?? 0,
   };
 
   const totalIdeasCount =
@@ -227,7 +229,9 @@ export function IdeasPage() {
     );
 
   const visibleIdeas = useMemo(() => {
-    const items = ideasQuery.data?.items ?? [];
+    const items = Array.isArray(ideasQuery.data?.items)
+      ? ideasQuery.data.items
+      : [];
     if (originFilter === "all") return items;
     return items.filter((item) => item.origin_kind === originFilter);
   }, [ideasQuery.data?.items, originFilter]);
@@ -275,12 +279,13 @@ export function IdeasPage() {
   }
 
   function startEditingIdea(idea: PersonalIdea) {
+    const safeTags = Array.isArray(idea.tags) ? idea.tags : [];
     setEditingIdeaId(idea.id);
-    setEditTitle(idea.title);
-    setEditSummary(idea.summary);
-    setEditWhyNow(idea.why_now);
-    setEditFirstStep(idea.suggested_first_step);
-    setEditTags(idea.tags.join(", "));
+    setEditTitle(idea.title ?? "");
+    setEditSummary(idea.summary ?? "");
+    setEditWhyNow(idea.why_now ?? "");
+    setEditFirstStep(idea.suggested_first_step ?? "");
+    setEditTags(safeTags.join(", "));
   }
 
   async function handleSaveIdeaEdit(event: FormEvent, ideaId: string) {
@@ -315,23 +320,51 @@ export function IdeasPage() {
     setBanner(null);
     try {
       const res = await distillIdeas.mutateAsync();
-      const sourceText = res.scanned_sources
+      const scannedSources = Array.isArray(res?.scanned_sources)
+        ? res.scanned_sources
+        : [];
+      const sourceText = scannedSources
         .map((src) => localizeScannedSource(src, t))
+        .filter(Boolean)
         .join(", ");
+      const createdCount = res?.created_count ?? 0;
       setBanner({
         text:
-          res.created_count > 0
+          createdCount > 0
             ? t(m.distillResultCreated, {
-                count: res.created_count,
+                count: createdCount,
                 sources: sourceText,
               })
             : t(m.distillResultNone, { sources: sourceText }),
       });
-      if (res.created_count > 0 && statusFilter !== "fresh") {
+      if (createdCount > 0 && statusFilter !== "fresh") {
         setStatusFilter("fresh");
       }
     } catch {
       setBanner({ isError: true, text: t(m.distillFailed) });
+    }
+  }
+
+  async function handleCaptureStarter(tpl: {
+    readonly firstStep: string;
+    readonly origin: PersonalIdeaOriginKind;
+    readonly summary: string;
+    readonly tags: string[];
+    readonly title: string;
+    readonly whyNow: string;
+  }) {
+    setBanner(null);
+    try {
+      await createIdea.mutateAsync({
+        origin_kind: tpl.origin,
+        suggested_first_step: tpl.firstStep,
+        summary: tpl.summary,
+        tags: tpl.tags,
+        title: tpl.title,
+        why_now: tpl.whyNow,
+      });
+    } catch {
+      setBanner({ isError: true, text: t(m.captureFailed) });
     }
   }
 
@@ -431,8 +464,8 @@ export function IdeasPage() {
   ];
 
   return (
-    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
+    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto bg-app-surface">
+      <div className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
         <PersonalPulseNav active="ideas" tenantId={tenantId} />
 
         {/* Header */}
@@ -571,8 +604,9 @@ export function IdeasPage() {
             }`}
             role={banner.isError ? "alert" : "status"}
           >
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
               <Icon
+                className="shrink-0"
                 icon={banner.isError ? AlertCircleIcon : CheckmarkCircle02Icon}
                 size={14}
               />
@@ -660,8 +694,19 @@ export function IdeasPage() {
             <Skeleton className="h-56 rounded-xl" />
           </div>
         ) : visibleIdeas.length > 0 ? (
-          <div className="grid gap-4 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {visibleIdeas.map((idea, index) => {
+              const evidence = Array.isArray(idea.evidence)
+                ? idea.evidence.filter((ev): ev is NonNullable<typeof ev> =>
+                    Boolean(ev),
+                  )
+                : [];
+              const tags = Array.isArray(idea.tags)
+                ? idea.tags.filter(
+                    (tag): tag is string =>
+                      typeof tag === "string" && tag.trim().length > 0,
+                  )
+                : [];
               const expanded = expandedIds.has(idea.id);
               const isRunning = runningIdeaIds.has(idea.id);
               const isUpdating = updatingIdeaIds.has(idea.id);
@@ -671,17 +716,17 @@ export function IdeasPage() {
               const serial = `SPK-${String(index + 1).padStart(2, "0")}`;
               return (
                 <article
-                  className="flex flex-col justify-between gap-4 rounded-xl border border-border bg-card p-5 transition-colors hover:border-border-hover"
+                  className="flex min-w-0 flex-col justify-between gap-4 overflow-hidden rounded-xl border border-border bg-card p-5 transition-colors hover:border-border-hover"
                   key={idea.id}
                 >
-                  <div className="flex flex-col gap-3">
+                  <div className="flex min-w-0 flex-col gap-3">
                     {/* Card Masthead */}
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
                         <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
                           <span
                             aria-hidden="true"
-                            className={`size-1.5 rounded-full ${ORIGIN_DOT_COLORS[idea.origin_kind]}`}
+                            className={`size-1.5 rounded-full ${ORIGIN_DOT_COLORS[idea.origin_kind] ?? ORIGIN_DOT_COLORS.manual}`}
                           />
                           {t(originLabel(idea.origin_kind))}
                         </span>
@@ -696,7 +741,7 @@ export function IdeasPage() {
                         ) : null}
                       </div>
 
-                      <div className="flex items-center gap-1">
+                      <div className="flex shrink-0 items-center gap-1">
                         {idea.status !== "promoted" &&
                         editingIdeaId !== idea.id ? (
                           <button
@@ -798,12 +843,12 @@ export function IdeasPage() {
                         </div>
                       </form>
                     ) : (
-                      <div>
-                        <h2 className="text-base font-medium leading-snug text-foreground">
+                      <div className="min-w-0">
+                        <h2 className="text-base font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
                           {idea.title}
                         </h2>
                         {idea.summary ? (
-                          <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+                          <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                             {idea.summary}
                           </p>
                         ) : null}
@@ -813,68 +858,70 @@ export function IdeasPage() {
                     {/* Expandable Evidence & Suggested First Step Drawer */}
                     {idea.why_now ||
                     idea.suggested_first_step ||
-                    idea.evidence.length > 0 ? (
-                      <div className="rounded-lg border border-border/80 bg-muted/45 px-3.5 py-2.5">
+                    evidence.length > 0 ? (
+                      <div className="min-w-0 rounded-lg border border-border/80 bg-muted/45 px-3.5 py-2.5">
                         <button
                           aria-expanded={expanded}
-                          className="flex w-full items-center justify-between rounded-md text-left text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="flex w-full items-center justify-between gap-2 rounded-md text-left text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onClick={() => toggleEvidence(idea.id)}
                           type="button"
                         >
-                          <span>
+                          <span className="min-w-0 [overflow-wrap:anywhere]">
                             {t(expanded ? m.whyNowHide : m.whyNowToggle)}
                           </span>
                           <Icon
+                            className="shrink-0"
                             icon={expanded ? ArrowUp01Icon : ArrowDown01Icon}
                             size={13}
                           />
                         </button>
                         {expanded ? (
-                          <div className="mt-2.5 flex flex-col gap-2.5 border-t border-border/70 pt-2.5 text-xs">
+                          <div className="mt-2.5 flex min-w-0 flex-col gap-2.5 border-t border-border/70 pt-2.5 text-xs">
                             {idea.why_now ? (
-                              <p className="leading-relaxed text-muted-foreground">
+                              <p className="leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                                 {idea.why_now}
                               </p>
                             ) : null}
                             {idea.suggested_first_step ? (
-                              <div className="rounded-md bg-card px-2.5 py-2">
+                              <div className="min-w-0 rounded-md bg-card px-2.5 py-2">
                                 <p className="text-[11px] font-medium text-muted-foreground">
                                   {t(m.suggestedFirstStepLabel)}
                                 </p>
-                                <p className="mt-0.5 text-foreground">
+                                <p className="mt-0.5 text-foreground [overflow-wrap:anywhere]">
                                   {idea.suggested_first_step}
                                 </p>
                               </div>
                             ) : null}
-                            {idea.evidence.length > 0 ? (
-                              <div className="flex flex-col gap-1">
+                            {evidence.length > 0 ? (
+                              <div className="flex min-w-0 flex-col gap-1">
                                 <p className="text-[11px] font-medium text-muted-foreground">
                                   {t(m.localEvidenceLabel)}
                                 </p>
-                                <div className="flex flex-wrap gap-1.5">
-                                  {idea.evidence.map((ev, evIdx) => {
+                                <div className="flex min-w-0 flex-wrap gap-1.5">
+                                  {evidence.map((ev, evIdx) => {
                                     const href = routeForEvidence(
                                       tenantId,
                                       ev.kind,
                                       ev.ref,
                                       lifeAlchemyEnabled,
                                     );
-                                    const label = `${ev.label}${ev.date ? ` · ${ev.date}` : ""}`;
+                                    const label = `${ev.label ?? ""}${ev.date ? ` · ${ev.date}` : ""}`;
                                     return href ? (
                                       <Link
-                                        className="inline-flex items-center gap-1 rounded bg-card px-2 py-0.5 text-[11px] font-medium text-foreground underline-offset-2 hover:underline"
+                                        className="inline-flex max-w-full items-center gap-1 rounded bg-card px-2 py-0.5 text-[11px] font-medium text-foreground underline-offset-2 hover:underline [overflow-wrap:anywhere]"
                                         key={`${ev.kind}-${evIdx}`}
                                         to={href}
                                       >
                                         {label}
                                         <Icon
+                                          className="shrink-0"
                                           icon={ArrowRight01Icon}
                                           size={10}
                                         />
                                       </Link>
                                     ) : (
                                       <span
-                                        className="rounded bg-card px-2 py-0.5 text-[11px] text-foreground"
+                                        className="max-w-full rounded bg-card px-2 py-0.5 text-[11px] text-foreground [overflow-wrap:anywhere]"
                                         key={`${ev.kind}-${evIdx}`}
                                       >
                                         {label}
@@ -890,23 +937,27 @@ export function IdeasPage() {
                     ) : null}
 
                     {/* Tags & Last Run Room link */}
-                    {idea.tags.length > 0 || idea.last_run_room_id ? (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {idea.tags.map((tag) => (
+                    {tags.length > 0 || idea.last_run_room_id ? (
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        {tags.map((tag, tagIdx) => (
                           <span
-                            className="rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
-                            key={tag}
+                            className="max-w-full rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground [overflow-wrap:anywhere]"
+                            key={`${tag}-${tagIdx}`}
                           >
                             #{tag}
                           </span>
                         ))}
                         {idea.last_run_room_id ? (
                           <Link
-                            className="inline-flex items-center gap-1 rounded-md bg-muted/80 px-2 py-0.5 text-[11px] font-medium text-foreground hover:underline"
+                            className="inline-flex max-w-full items-center gap-1 rounded-md bg-muted/80 px-2 py-0.5 text-[11px] font-medium text-foreground hover:underline"
                             to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(idea.last_run_room_id)}/chat`}
                           >
                             {t(m.ideaContinueChat)}
-                            <Icon icon={ArrowRight01Icon} size={10} />
+                            <Icon
+                              className="shrink-0"
+                              icon={ArrowRight01Icon}
+                              size={10}
+                            />
                           </Link>
                         ) : null}
                       </div>
@@ -1070,33 +1121,24 @@ export function IdeasPage() {
                     },
                   ].map((tpl, idx) => (
                     <div
-                      className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4"
+                      className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4"
                       key={tpl.title}
                     >
-                      <div>
+                      <div className="min-w-0">
                         <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                           0{idx + 1}
                         </span>
-                        <p className="mt-1 text-sm font-medium leading-snug text-foreground">
+                        <p className="mt-1 text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
                           {tpl.title}
                         </p>
-                        <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                        <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                           {tpl.summary}
                         </p>
                       </div>
                       <Button
                         className="self-start rounded-lg"
                         disabled={createIdea.isPending}
-                        onClick={() =>
-                          void createIdea.mutateAsync({
-                            origin_kind: tpl.origin,
-                            suggested_first_step: tpl.firstStep,
-                            summary: tpl.summary,
-                            tags: tpl.tags,
-                            title: tpl.title,
-                            why_now: tpl.whyNow,
-                          })
-                        }
+                        onClick={() => void handleCaptureStarter(tpl)}
                         size="compact"
                         tone="secondary"
                         type="button"
@@ -1126,9 +1168,11 @@ export function IdeasPage() {
                 ideaId: promotingIdea.id,
               });
               setPromotingIdea(null);
-              void navigate(
-                `/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(res.goal.id)}`,
-              );
+              if (res?.goal?.id) {
+                void navigate(
+                  `/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(res.goal.id)}`,
+                );
+              }
             } catch {
               const message = t(m.promoteFailed);
               setBanner({ isError: true, text: message });
@@ -1184,8 +1228,8 @@ function PromoteIdeaModal({
   }) => Promise<void>;
 }) {
   const { t } = useTranslation();
-  const [title, setTitle] = useState(idea.title);
-  const [outcome, setOutcome] = useState(idea.summary || idea.why_now);
+  const [title, setTitle] = useState(idea.title ?? "");
+  const [outcome, setOutcome] = useState(idea.summary || idea.why_now || "");
   const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
   const [targetDate, setTargetDate] = useState("");
   const [checkpointsText, setCheckpointsText] = useState(() =>

@@ -31,7 +31,6 @@ import {
   startLocalBenchmarkRun,
   submitLocalBenchmarkResult,
   type BenchmarkAxis,
-  type BenchmarkBadge,
   type BenchmarkHardwareClass,
   type LocalBenchmarkReport,
   type LocalBenchmarkRunStatus,
@@ -40,13 +39,13 @@ import {
 } from "./system-monitor-queries";
 
 function inferHardwareClass(
-  hardware: SystemTelemetryHardware,
+  hardware: SystemTelemetryHardware | null | undefined,
 ): BenchmarkHardwareClass {
   const combined =
-    `${hardware.chip_name} ${hardware.gpu_name ?? ""}`.toLowerCase();
+    `${hardware?.chip_name ?? ""} ${hardware?.gpu_name ?? ""}`.toLowerCase();
   if (
     combined.includes("apple m") ||
-    (hardware.platform === "darwin" && hardware.architecture === "uma")
+    (hardware?.platform === "darwin" && hardware?.architecture === "uma")
   ) {
     return "apple_silicon_uma";
   }
@@ -122,15 +121,19 @@ export function BenchmarkLeaderboardPanel({
 
   const runStatus: LocalBenchmarkRunStatus | null = runQuery.data ?? null;
   const report: LocalBenchmarkReport | null = runStatus?.report ?? null;
+  const reportSpeed = report?.speed ?? null;
+  const reportEfficiency = report?.efficiency ?? null;
+  const reportEndurance = report?.endurance ?? null;
+  const reportAgentProbe = report?.agent_probe ?? null;
   const isRunning = runStatus?.state === "running";
   const isUnsupported = runStatus?.supported === false;
-  const memoryCritical = hardware.memory.memory_pressure === "critical";
+  const memoryCritical = hardware?.memory?.memory_pressure === "critical";
 
   const hostHardwareClass = inferHardwareClass(hardware);
   const hostMemoryGb = roundedGb(
-    hardware.memory.system_ram_total_bytes || hardware.memory.total_bytes,
+    hardware?.memory?.system_ram_total_bytes || hardware?.memory?.total_bytes,
   );
-  const hostGpuModel = hardware.gpu_name || hardware.chip_name || "";
+  const hostGpuModel = hardware?.gpu_name || hardware?.chip_name || "";
 
   const leaderboardQuery = useQuery(
     benchmarkLeaderboardQueryOptions(client, {
@@ -146,10 +149,10 @@ export function BenchmarkLeaderboardPanel({
       memoryGb: hostMemoryGb,
       hardwareClass: hostHardwareClass,
       modelId: report?.model_id || effectiveModelId || undefined,
-      decodeTokS: report?.speed.decode_tok_s,
-      toksPerWatt: report?.efficiency.tok_s_per_watt ?? undefined,
-      stabilityScore: report?.endurance.stability_score,
-      agentCompositeScore: report?.agent_probe.composite_score,
+      decodeTokS: reportSpeed?.decode_tok_s ?? undefined,
+      toksPerWatt: reportEfficiency?.tok_s_per_watt ?? undefined,
+      stabilityScore: reportEndurance?.stability_score ?? undefined,
+      agentCompositeScore: reportAgentProbe?.composite_score ?? undefined,
     }),
   );
 
@@ -222,14 +225,14 @@ export function BenchmarkLeaderboardPanel({
     },
     onSuccess: (res) => {
       setActionError(null);
-      setSubmittedOverall(res.percentiles.overall);
+      setSubmittedOverall(res?.percentiles?.overall ?? null);
       void queryClient.invalidateQueries({
         queryKey: ["teamhub", "local-benchmarks"],
       });
     },
   });
 
-  function badgeLabel(badge: BenchmarkBadge): string {
+  function badgeLabel(badge: string): string {
     switch (badge) {
       case "bandwidth_maximizer":
         return t(m.benchmarkBadgeBandwidthMaximizer);
@@ -239,6 +242,10 @@ export function BenchmarkLeaderboardPanel({
         return t(m.benchmarkBadgeThermalIronman);
       case "tool_precision_ace":
         return t(m.benchmarkBadgeToolPrecisionAce);
+      default: {
+        const normalized = typeof badge === "string" ? badge.trim() : "";
+        return normalized ? normalized.replace(/_/g, " ") : "";
+      }
     }
   }
 
@@ -265,15 +272,23 @@ export function BenchmarkLeaderboardPanel({
     }
   }
 
-  function formatAxisScore(axis: BenchmarkAxis, score: number): string {
+  function formatAxisScore(
+    axis: BenchmarkAxis,
+    score: number | null | undefined,
+  ): string {
+    if (score == null || !Number.isFinite(score)) {
+      return t(m.unavailableValue);
+    }
     switch (axis) {
       case "speed":
         return `${formatRate(score, language)} ${t(m.tokPerSec)}`;
       case "efficiency":
-        return Number.isFinite(score) ? `${score.toFixed(2)} tok/s/W` : "—";
+        return `${score.toFixed(2)} tok/s/W`;
       case "endurance":
       case "agent":
         return formatPercent(score, language);
+      default:
+        return formatRate(score, language);
     }
   }
 
@@ -307,11 +322,37 @@ export function BenchmarkLeaderboardPanel({
 
   const rec = recommendationsQuery.data;
   const leaderboard = leaderboardQuery.data;
+  const leaderboardEntries = Array.isArray(leaderboard?.entries)
+    ? leaderboard.entries.filter((entry): entry is NonNullable<typeof entry> =>
+        Boolean(entry && entry.submission),
+      )
+    : [];
+  const reportBadges = (Array.isArray(report?.badges) ? report.badges : [])
+    .map((badge) => ({
+      badge: typeof badge === "string" ? badge : "",
+      label: badgeLabel(badge),
+    }))
+    .filter((item) => item.label.length > 0);
+  const progressPct =
+    typeof runStatus?.progress_pct === "number" &&
+    Number.isFinite(runStatus.progress_pct)
+      ? runStatus.progress_pct
+      : 0;
+  const stabilityBarPct =
+    typeof reportEndurance?.stability_score === "number" &&
+    Number.isFinite(reportEndurance.stability_score)
+      ? Math.min(100, Math.max(4, reportEndurance.stability_score))
+      : 0;
+  const agentBarPct =
+    typeof reportAgentProbe?.composite_score === "number" &&
+    Number.isFinite(reportAgentProbe.composite_score)
+      ? Math.min(100, Math.max(4, reportAgentProbe.composite_score))
+      : 0;
 
   return (
     <section
       aria-label={t(m.benchmarkRegion)}
-      className="rounded-xl border border-border bg-card p-4 shadow-2xs"
+      className="min-w-0 overflow-hidden rounded-xl border border-border bg-card p-4 shadow-2xs"
       data-benchmark-panel=""
     >
       {/* Header & Single-Flight Trigger Controls */}
@@ -329,7 +370,7 @@ export function BenchmarkLeaderboardPanel({
           {loadedModels.length > 0 ? (
             <Select
               aria-label={t(m.benchmarkModelLabel)}
-              className="min-w-[160px]"
+              className="max-w-full min-w-0 sm:min-w-[160px]"
               disabled={isRunning}
               onValueChange={setSelectedModelId}
               value={effectiveModelId}
@@ -370,15 +411,17 @@ export function BenchmarkLeaderboardPanel({
 
       {/* Safety / Opt-In / Error Notices */}
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <label className="inline-flex items-center gap-1.5 text-muted-foreground">
+        <label className="inline-flex min-w-0 items-center gap-1.5 text-muted-foreground">
           <input
             checked={optInSubmit}
-            className="size-3.5 rounded border-border accent-foreground"
+            className="size-3.5 shrink-0 rounded border-border accent-foreground"
             disabled={isRunning}
             onChange={(e) => setOptInSubmit(e.target.checked)}
             type="checkbox"
           />
-          <span>{t(m.benchmarkOptInLabel)}</span>
+          <span className="[overflow-wrap:anywhere]">
+            {t(m.benchmarkOptInLabel)}
+          </span>
         </label>
 
         {isUnsupported ? (
@@ -419,7 +462,7 @@ export function BenchmarkLeaderboardPanel({
               {phaseLabel(runStatus.phase)}
             </span>
             <span className="font-mono text-muted-foreground">
-              {runStatus.progress_pct}%
+              {progressPct}%
             </span>
           </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted">
@@ -427,7 +470,7 @@ export function BenchmarkLeaderboardPanel({
               className="h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none"
               style={{
                 backgroundColor: "var(--telemetry-weights)",
-                width: `${Math.max(4, Math.min(100, runStatus.progress_pct))}%`,
+                width: `${Math.max(4, Math.min(100, progressPct))}%`,
               }}
             />
           </div>
@@ -436,16 +479,16 @@ export function BenchmarkLeaderboardPanel({
 
       {/* 4-Axis Visual Scorecard */}
       {report ? (
-        <div className="mt-4 space-y-3" data-benchmark-scorecard="">
+        <div className="mt-4 min-w-0 space-y-3" data-benchmark-scorecard="">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {/* Axis 1: Speed */}
-            <div className="rounded-lg border border-border/80 bg-muted/25 p-3">
+            <div className="min-w-0 rounded-lg border border-border/80 bg-muted/25 p-3">
               <div className="text-[11px] font-medium text-muted-foreground">
                 {t(m.benchmarkAxisSpeed)}
               </div>
               <div className="mt-1 flex items-baseline gap-1 tabular-nums">
                 <span className="text-lg font-semibold text-foreground">
-                  {formatRate(report.speed.decode_tok_s, language)}
+                  {formatRate(reportSpeed?.decode_tok_s, language)}
                 </span>
                 <span className="text-xs text-muted-foreground">
                   {t(m.tokPerSec)}
@@ -454,32 +497,34 @@ export function BenchmarkLeaderboardPanel({
               <div className="mt-1 space-y-0.5 text-[11px] tabular-nums text-muted-foreground">
                 <div>
                   {t(m.benchmarkPrefillLabel, {
-                    val: formatRate(report.speed.prefill_tok_s, language),
+                    val: formatRate(reportSpeed?.prefill_tok_s, language),
                   })}
                 </div>
                 <div>
                   {t(m.benchmarkTtftLabel, {
-                    val: formatMs(report.speed.ttft_ms, language),
+                    val: formatMs(reportSpeed?.ttft_ms, language),
                   })}
                 </div>
-                {report.speed.bandwidth_efficiency_pct != null ? (
+                {reportSpeed?.bandwidth_efficiency_pct != null &&
+                Number.isFinite(reportSpeed.bandwidth_efficiency_pct) ? (
                   <div>
                     {t(m.benchmarkBwEffLabel, {
                       pct: formatInteger(
-                        report.speed.bandwidth_efficiency_pct,
+                        reportSpeed.bandwidth_efficiency_pct,
                         language,
                       ),
                     })}
                   </div>
                 ) : null}
               </div>
-              {report.speed.bandwidth_efficiency_pct != null ? (
+              {reportSpeed?.bandwidth_efficiency_pct != null &&
+              Number.isFinite(reportSpeed.bandwidth_efficiency_pct) ? (
                 <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-muted">
                   <div
                     className="h-full rounded-full"
                     style={{
                       backgroundColor: "var(--telemetry-weights)",
-                      width: `${Math.min(100, Math.max(4, report.speed.bandwidth_efficiency_pct))}%`,
+                      width: `${Math.min(100, Math.max(4, reportSpeed.bandwidth_efficiency_pct))}%`,
                     }}
                   />
                 </div>
@@ -487,39 +532,42 @@ export function BenchmarkLeaderboardPanel({
             </div>
 
             {/* Axis 2: Efficiency */}
-            <div className="rounded-lg border border-border/80 bg-muted/25 p-3">
+            <div className="min-w-0 rounded-lg border border-border/80 bg-muted/25 p-3">
               <div className="text-[11px] font-medium text-muted-foreground">
                 {t(m.benchmarkAxisEfficiency)}
               </div>
               <div className="mt-1 flex items-baseline gap-1 tabular-nums">
                 <span className="text-lg font-semibold text-foreground">
-                  {report.efficiency.tok_s_per_watt != null
-                    ? report.efficiency.tok_s_per_watt.toFixed(2)
+                  {reportEfficiency?.tok_s_per_watt != null &&
+                  Number.isFinite(reportEfficiency.tok_s_per_watt)
+                    ? reportEfficiency.tok_s_per_watt.toFixed(2)
                     : t(m.unavailableValue)}
                 </span>
-                {report.efficiency.tok_s_per_watt != null ? (
+                {reportEfficiency?.tok_s_per_watt != null &&
+                Number.isFinite(reportEfficiency.tok_s_per_watt) ? (
                   <span className="text-xs text-muted-foreground">tok/s/W</span>
                 ) : null}
               </div>
               <div className="mt-1 text-[11px] tabular-nums text-muted-foreground">
-                {report.efficiency.average_power_w != null
+                {reportEfficiency?.average_power_w != null &&
+                Number.isFinite(reportEfficiency.average_power_w)
                   ? t(m.benchmarkAvgPowerLabel, {
-                      power: report.efficiency.average_power_w.toFixed(1),
+                      power: reportEfficiency.average_power_w.toFixed(1),
                     })
                   : t(m.benchmarkPowerUnavailable)}
               </div>
             </div>
 
             {/* Axis 3: Endurance */}
-            <div className="rounded-lg border border-border/80 bg-muted/25 p-3">
+            <div className="min-w-0 rounded-lg border border-border/80 bg-muted/25 p-3">
               <div className="text-[11px] font-medium text-muted-foreground">
                 {t(m.benchmarkAxisEndurance)}
               </div>
               <div className="mt-1 flex items-baseline gap-1.5 tabular-nums">
                 <span className="text-lg font-semibold text-foreground">
-                  {formatPercent(report.endurance.stability_score, language)}
+                  {formatPercent(reportEndurance?.stability_score, language)}
                 </span>
-                {report.endurance.thermal_throttled ? (
+                {reportEndurance?.thermal_throttled ? (
                   <span className="town-badge town-badge-warning">
                     {t(m.thermalThrottled)}
                   </span>
@@ -529,15 +577,16 @@ export function BenchmarkLeaderboardPanel({
                 <div>
                   {t(m.benchmarkRetentionLabel, {
                     pct: formatInteger(
-                      report.endurance.throughput_retention_pct,
+                      reportEndurance?.throughput_retention_pct,
                       language,
                     ),
                   })}
                 </div>
-                {report.endurance.peak_temp_c != null ? (
+                {reportEndurance?.peak_temp_c != null &&
+                Number.isFinite(reportEndurance.peak_temp_c) ? (
                   <div>
                     {t(m.benchmarkPeakTempLabel, {
-                      temp: report.endurance.peak_temp_c.toFixed(0),
+                      temp: reportEndurance.peak_temp_c.toFixed(0),
                     })}
                   </div>
                 ) : null}
@@ -546,30 +595,30 @@ export function BenchmarkLeaderboardPanel({
                 <div
                   className="h-full rounded-full"
                   style={{
-                    backgroundColor: report.endurance.thermal_throttled
+                    backgroundColor: reportEndurance?.thermal_throttled
                       ? "var(--telemetry-warn)"
                       : "var(--telemetry-ok)",
-                    width: `${Math.min(100, Math.max(4, report.endurance.stability_score))}%`,
+                    width: `${stabilityBarPct}%`,
                   }}
                 />
               </div>
             </div>
 
             {/* Axis 4: Agent Probe */}
-            <div className="rounded-lg border border-border/80 bg-muted/25 p-3">
+            <div className="min-w-0 rounded-lg border border-border/80 bg-muted/25 p-3">
               <div className="text-[11px] font-medium text-muted-foreground">
                 {t(m.benchmarkAxisAgent)}
               </div>
               <div className="mt-1 flex items-baseline gap-1 tabular-nums">
                 <span className="text-lg font-semibold text-foreground">
-                  {formatPercent(report.agent_probe.composite_score, language)}
+                  {formatPercent(reportAgentProbe?.composite_score, language)}
                 </span>
               </div>
               <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-muted-foreground">
                 <span>
                   {t(m.benchmarkSchemaLabel, {
                     pct: formatInteger(
-                      report.agent_probe.json_schema_compliance_pct,
+                      reportAgentProbe?.json_schema_compliance_pct,
                       language,
                     ),
                   })}
@@ -577,7 +626,7 @@ export function BenchmarkLeaderboardPanel({
                 <span>
                   {t(m.benchmarkToolLabel, {
                     pct: formatInteger(
-                      report.agent_probe.tool_call_fidelity_pct,
+                      reportAgentProbe?.tool_call_fidelity_pct,
                       language,
                     ),
                   })}
@@ -585,7 +634,7 @@ export function BenchmarkLeaderboardPanel({
                 <span>
                   {t(m.benchmarkLongCtxLabel, {
                     pct: formatInteger(
-                      report.agent_probe.long_context_accuracy_pct,
+                      reportAgentProbe?.long_context_accuracy_pct,
                       language,
                     ),
                   })}
@@ -596,7 +645,7 @@ export function BenchmarkLeaderboardPanel({
                   className="h-full rounded-full"
                   style={{
                     backgroundColor: "var(--telemetry-kv)",
-                    width: `${Math.min(100, Math.max(4, report.agent_probe.composite_score))}%`,
+                    width: `${agentBarPct}%`,
                   }}
                 />
               </div>
@@ -606,13 +655,13 @@ export function BenchmarkLeaderboardPanel({
           {/* Badges + Opt-in Submit Action */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              {(report.badges ?? []).map((badge) => (
+              {reportBadges.map(({ badge, label }, badgeIdx) => (
                 <span
                   className="town-badge town-badge-success"
                   data-benchmark-badge={badge}
-                  key={badge}
+                  key={`${badge}-${badgeIdx}`}
                 >
-                  {badgeLabel(badge)}
+                  {label}
                 </span>
               ))}
             </div>
@@ -643,15 +692,15 @@ export function BenchmarkLeaderboardPanel({
 
       {/* Peer Hardware Recommendation Strip */}
       <div
-        className="mt-4 rounded-lg border border-border/70 bg-muted/20 p-3"
+        className="mt-4 min-w-0 rounded-lg border border-border/70 bg-muted/20 p-3"
         data-benchmark-recommendations=""
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-medium text-foreground">
             {t(m.benchmarkRecTitle)}
           </h3>
-          {rec && rec.sample_count > 0 ? (
-            <span className="text-[11px] tabular-nums text-muted-foreground">
+          {rec && (rec.sample_count ?? 0) > 0 ? (
+            <span className="text-[11px] tabular-nums text-muted-foreground [overflow-wrap:anywhere]">
               {t(m.benchmarkRecSamples, { count: rec.sample_count })} ·{" "}
               {t(m.benchmarkRecMedianP90, {
                 median: formatRate(rec.median_decode_tok_s, language),
@@ -660,25 +709,25 @@ export function BenchmarkLeaderboardPanel({
             </span>
           ) : null}
         </div>
-        {rec && rec.sample_count > 0 ? (
+        {rec && (rec.sample_count ?? 0) > 0 ? (
           <div className="mt-2 grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-5">
-            <div>
+            <div className="min-w-0">
               <div className="text-[10px] text-muted-foreground">
                 {t(m.benchmarkRecBestQuant)}
               </div>
-              <div className="font-mono font-medium text-foreground">
+              <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
                 {rec.best_quant || t(m.unavailableValue)}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-[10px] text-muted-foreground">
                 {t(m.benchmarkRecEngine)}
               </div>
-              <div className="font-mono font-medium text-foreground">
+              <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
                 {rec.recommended_engine || t(m.unavailableValue)}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-[10px] text-muted-foreground">
                 {t(m.benchmarkRecSlots)}
               </div>
@@ -686,7 +735,7 @@ export function BenchmarkLeaderboardPanel({
                 {rec.recommended_slots || t(m.unavailableValue)}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-[10px] text-muted-foreground">
                 {t(m.benchmarkRecContext)}
               </div>
@@ -696,11 +745,11 @@ export function BenchmarkLeaderboardPanel({
                   : t(m.unavailableValue)}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-[10px] text-muted-foreground">
                 {t(m.benchmarkRecKv)}
               </div>
-              <div className="font-mono font-medium text-foreground">
+              <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
                 {rec.recommended_kv_quant || t(m.unavailableValue)}
               </div>
             </div>
@@ -713,14 +762,14 @@ export function BenchmarkLeaderboardPanel({
       </div>
 
       {/* Hardware Leaderboard Table */}
-      <div className="mt-4" data-benchmark-leaderboard="">
+      <div className="mt-4 min-w-0" data-benchmark-leaderboard="">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <h3 className="text-xs font-medium text-foreground">
             {t(m.benchmarkLeaderboardTitle)}
           </h3>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <div
-              className="inline-flex rounded-lg border border-border bg-muted/60 p-0.5 text-[11px]"
+              className="inline-flex max-w-full flex-wrap rounded-lg border border-border bg-muted/60 p-0.5 text-[11px]"
               role="group"
             >
               {axisTabs.map((tab) => (
@@ -767,8 +816,8 @@ export function BenchmarkLeaderboardPanel({
           </div>
         </div>
 
-        {leaderboard && leaderboard.entries.length > 0 ? (
-          <div className="mt-2.5 overflow-x-auto">
+        {leaderboardEntries.length > 0 ? (
+          <div className="mt-2.5 max-w-full overflow-x-auto">
             <table className="w-full min-w-[520px] border-collapse text-left text-xs tabular-nums">
               <thead>
                 <tr className="border-b border-border text-[11px] text-muted-foreground">
@@ -790,50 +839,59 @@ export function BenchmarkLeaderboardPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/60">
-                {leaderboard.entries.map((entry) => (
-                  <tr key={entry.submission.id}>
-                    <td className="py-2 pr-2 font-mono text-muted-foreground">
-                      #{entry.rank}
-                    </td>
-                    <td className="py-2 pr-3">
-                      <div className="font-medium text-foreground">
-                        {entry.submission.gpu_model}
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        {entry.submission.memory_total_gb} GB ·{" "}
-                        {entry.submission.engine}
-                      </div>
-                    </td>
-                    <td className="py-2 pr-3">
-                      <div className="font-medium text-foreground">
-                        {entry.submission.model_id}
-                      </div>
-                      <div className="font-mono text-[11px] text-muted-foreground">
-                        {entry.submission.quant} · {entry.submission.slots}s
-                      </div>
-                    </td>
-                    <td className="py-2 pr-3 text-right font-mono font-medium text-foreground">
-                      {formatAxisScore(leaderboardAxis, entry.axis_score)}
-                    </td>
-                    <td className="py-2">
-                      <div className="flex flex-wrap gap-1">
-                        {(Array.isArray(entry.submission.badges)
-                          ? entry.submission.badges
-                          : []
-                        )
-                          .slice(0, 2)
-                          .map((badge) => (
+                {leaderboardEntries.map((entry, idx) => {
+                  const rowBadges = (
+                    Array.isArray(entry.submission.badges)
+                      ? entry.submission.badges
+                      : []
+                  )
+                    .map((badge) => ({
+                      badge: typeof badge === "string" ? badge : "",
+                      label: badgeLabel(badge),
+                    }))
+                    .filter((item) => item.label.length > 0)
+                    .slice(0, 2);
+                  return (
+                    <tr key={entry.submission.id || `entry-${idx}`}>
+                      <td className="py-2 pr-2 font-mono text-muted-foreground">
+                        #{entry.rank ?? idx + 1}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <div className="font-medium text-foreground">
+                          {entry.submission.gpu_model || t(m.unavailableValue)}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          {entry.submission.memory_total_gb ?? 0} GB ·{" "}
+                          {entry.submission.engine || t(m.unavailableValue)}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-3">
+                        <div className="font-medium text-foreground">
+                          {entry.submission.model_id || t(m.unavailableValue)}
+                        </div>
+                        <div className="font-mono text-[11px] text-muted-foreground">
+                          {entry.submission.quant || t(m.unavailableValue)} ·{" "}
+                          {entry.submission.slots ?? 0}s
+                        </div>
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono font-medium text-foreground">
+                        {formatAxisScore(leaderboardAxis, entry.axis_score)}
+                      </td>
+                      <td className="py-2">
+                        <div className="flex flex-wrap gap-1">
+                          {rowBadges.map(({ badge, label }, badgeIdx) => (
                             <span
                               className="town-badge town-badge-neutral"
-                              key={badge}
+                              key={`${badge}-${badgeIdx}`}
                             >
-                              {badgeLabel(badge)}
+                              {label}
                             </span>
                           ))}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

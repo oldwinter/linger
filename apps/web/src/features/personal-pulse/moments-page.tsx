@@ -8,6 +8,7 @@ import {
   BellIcon,
   BellOffIcon,
   Building02Icon,
+  Cancel01Icon,
   CheckmarkCircle02Icon,
   Clock01Icon,
   Flag01Icon,
@@ -31,6 +32,7 @@ import {
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
+import { showToast } from "@/components/ui/toast-store";
 import { dispatchOpenActionCenter } from "@/features/rooms/action-center/action-center-events";
 import {
   needsYouInboxCount,
@@ -58,6 +60,7 @@ import {
   type MomentsCategoryFilter,
   type PersonalMomentFeedbackAction,
   type PersonalMomentItem,
+  type PersonalMomentsEdition,
   type PersonalMomentsEditionSlot,
 } from "./queries";
 
@@ -124,10 +127,11 @@ function proofBadgeTone(status: string): PillTone {
 }
 
 function localizeSourceLabel(
-  raw: string,
+  raw: string | null | undefined,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
-  switch (raw) {
+  const value = typeof raw === "string" ? raw : "";
+  switch (value) {
     case "Goal Contract":
     case "Goals":
       return t(m.sourceGoalContract);
@@ -144,15 +148,16 @@ function localizeSourceLabel(
     case "Life Alchemy":
       return t(m.sourceLifeAlchemy);
     default:
-      return raw;
+      return value;
   }
 }
 
 function localizeFocusStatus(
-  raw: string,
+  raw: string | null | undefined,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
-  switch (raw) {
+  const value = typeof raw === "string" ? raw : "";
+  switch (value) {
     case "on_track":
       return t(m.focusStatusOnTrack);
     case "drifting":
@@ -170,8 +175,21 @@ function localizeFocusStatus(
     case "fresh_spark":
       return t(m.focusStatusFreshSpark);
     default:
-      return raw.replace(/_/g, " ");
+      return value.replace(/_/g, " ");
   }
+}
+
+function safeEditionMetrics(
+  metrics: Partial<PersonalMomentsEdition["metrics"]> | null | undefined,
+) {
+  return {
+    active_goals: metrics?.active_goals ?? 0,
+    active_proactive_rules: metrics?.active_proactive_rules ?? 0,
+    completed_work_items: metrics?.completed_work_items ?? 0,
+    fresh_ideas: metrics?.fresh_ideas ?? 0,
+    locked_contracts: metrics?.locked_contracts ?? 0,
+    verified_checkpoints: metrics?.verified_checkpoints ?? 0,
+  };
 }
 
 function localizeEditionHeadline(
@@ -179,7 +197,8 @@ function localizeEditionHeadline(
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
   const momentsList = Array.isArray(edition.moments) ? edition.moments : [];
-  const { active_goals, fresh_ideas, verified_checkpoints } = edition.metrics;
+  const { active_goals, fresh_ideas, verified_checkpoints } =
+    safeEditionMetrics(edition.metrics);
   if (active_goals === 0 && fresh_ideas === 0 && momentsList.length === 0) {
     return t(m.headlineQuiet);
   }
@@ -210,13 +229,14 @@ function localizeEditionNarration(
   pendingNeedsYouCount: number,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
+  const metrics = safeEditionMetrics(edition.metrics);
   const parts = [
     t(m.narrationSummary, {
-      contracts: edition.metrics.locked_contracts,
+      contracts: metrics.locked_contracts,
       edition: t(editionLabel(localSlot)),
-      goals: edition.metrics.active_goals,
-      rules: edition.metrics.active_proactive_rules,
-      sparks: edition.metrics.fresh_ideas,
+      goals: metrics.active_goals,
+      rules: metrics.active_proactive_rules,
+      sparks: metrics.fresh_ideas,
     }),
   ];
   if (pendingNeedsYouCount > 0) {
@@ -225,13 +245,13 @@ function localizeEditionNarration(
   const top = Array.isArray(edition.focus_priorities)
     ? edition.focus_priorities[0]
     : undefined;
-  if (top) {
+  if (top?.title) {
     parts.push(t(m.narrationFocusLead, { title: top.title }));
   }
   const latest = Array.isArray(edition.moments)
     ? edition.moments[0]
     : undefined;
-  if (latest) {
+  if (latest?.title) {
     parts.push(t(m.narrationLatestMoment, { title: latest.title }));
   }
   return parts.join(" ");
@@ -258,6 +278,7 @@ export function MomentsPage() {
   const [pendingFeedbackKeys, setPendingFeedbackKeys] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  const [markSeenError, setMarkSeenError] = useState<string | null>(null);
 
   const isViewingToday = selectedDay >= todayStr;
   const editionQuery = useMomentsEdition(
@@ -315,9 +336,9 @@ export function MomentsPage() {
       });
       let confirmation = t(m.feedbackSavedAck);
       let canPromoteRule = false;
-      if (res.applied_rule_text) {
+      if (res?.applied_rule_text) {
         confirmation = t(m.feedbackSavedRule, { rule: res.applied_rule_text });
-      } else if (res.saved_to_pocket_note) {
+      } else if (res?.saved_to_pocket_note) {
         confirmation = t(m.feedbackSavedNote);
       } else if (action === "follow_up_later") {
         confirmation = t(m.feedbackSnoozed, { hours: 8 });
@@ -325,7 +346,7 @@ export function MomentsPage() {
       } else if (action === "stay_silent") {
         confirmation = t(m.feedbackMuted);
         canPromoteRule = true;
-      } else if (action === "tell_sooner" && res.recorded_clue) {
+      } else if (action === "tell_sooner" && res?.recorded_clue) {
         confirmation = t(m.feedbackClueLogged);
         canPromoteRule = true;
       }
@@ -357,14 +378,41 @@ export function MomentsPage() {
     }
   }
 
+  async function handleMarkEditionRead() {
+    setMarkSeenError(null);
+    try {
+      await markMomentsSeen.mutateAsync();
+    } catch {
+      const message = t(m.feedbackFailed);
+      setMarkSeenError(message);
+      showToast({ message, tone: "danger" });
+    }
+  }
+
   const edition = editionQuery.data;
+  const editionMetrics = safeEditionMetrics(edition?.metrics);
+  const focusPriorities = Array.isArray(edition?.focus_priorities)
+    ? edition.focus_priorities.filter(
+        (item): item is NonNullable<typeof item> => Boolean(item),
+      )
+    : [];
+  const momentsList = Array.isArray(edition?.moments)
+    ? edition.moments.filter((item): item is NonNullable<typeof item> =>
+        Boolean(item),
+      )
+    : [];
+  const dreamingRules = Array.isArray(edition?.dreaming_rules)
+    ? edition.dreaming_rules.filter((rule): rule is NonNullable<typeof rule> =>
+        Boolean(rule),
+      )
+    : [];
   const localEditionSlot = edition
     ? resolveLocalEditionSlot(edition.generated_at, edition.edition_slot)
     : editionSlotForDate(new Date());
 
   return (
-    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
+    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto bg-app-surface">
+      <div className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
         <PersonalPulseNav active="moments" tenantId={tenantId} />
 
         {/* Editorial Masthead */}
@@ -387,7 +435,7 @@ export function MomentsPage() {
                   <span>
                     {formatEditorialDate(
                       isViewingToday ? edition.generated_at : undefined,
-                      edition.reference_day,
+                      edition.reference_day ?? "",
                       locale,
                     )}
                   </span>
@@ -405,9 +453,10 @@ export function MomentsPage() {
                 <button
                   aria-label={t(m.editionPreviousDay)}
                   className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() =>
-                    setSelectedDay((current) => shiftDayKey(current, -1))
-                  }
+                  onClick={() => {
+                    setMarkSeenError(null);
+                    setSelectedDay((current) => shiftDayKey(current, -1));
+                  }}
                   type="button"
                 >
                   <Icon icon={ArrowLeft01Icon} size={13} />
@@ -415,7 +464,10 @@ export function MomentsPage() {
                 {!isViewingToday ? (
                   <button
                     className="rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => setSelectedDay(todayStr)}
+                    onClick={() => {
+                      setMarkSeenError(null);
+                      setSelectedDay(todayStr);
+                    }}
                     type="button"
                   >
                     {t(m.editionToday)}
@@ -425,12 +477,13 @@ export function MomentsPage() {
                   aria-label={t(m.editionNextDay)}
                   className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                   disabled={isViewingToday}
-                  onClick={() =>
+                  onClick={() => {
+                    setMarkSeenError(null);
                     setSelectedDay((current) => {
                       const next = shiftDayKey(current, 1);
                       return next > todayStr ? todayStr : next;
-                    })
-                  }
+                    });
+                  }}
                   type="button"
                 >
                   <Icon icon={ArrowRight01Icon} size={13} />
@@ -441,7 +494,7 @@ export function MomentsPage() {
                 <Button
                   className="rounded-lg"
                   loading={markMomentsSeen.isPending}
-                  onClick={() => void markMomentsSeen.mutateAsync()}
+                  onClick={() => void handleMarkEditionRead()}
                   size="compact"
                   tone="secondary"
                   type="button"
@@ -468,6 +521,39 @@ export function MomentsPage() {
               </Button>
             </div>
           </div>
+
+          {markSeenError ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
+              role="alert"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+                <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+                {markSeenError}
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  className="rounded-lg"
+                  loading={markMomentsSeen.isPending}
+                  onClick={() => void handleMarkEditionRead()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(m.retry)}
+                </Button>
+                <button
+                  aria-label={t(m.close)}
+                  className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  data-voice-close
+                  onClick={() => setMarkSeenError(null)}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={13} />
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           <div className="flex flex-col gap-5">
             <div className="max-w-3xl">
@@ -505,27 +591,27 @@ export function MomentsPage() {
               <dl className="grid grid-cols-2 divide-y divide-border/70 border-y border-border sm:grid-cols-3 sm:divide-x sm:divide-y-0 lg:grid-cols-6">
                 <LedgerMetric
                   label={t(m.metricActiveGoals)}
-                  value={edition.metrics.active_goals}
+                  value={editionMetrics.active_goals}
                 />
                 <LedgerMetric
                   label={t(m.metricLockedContracts)}
-                  value={edition.metrics.locked_contracts}
+                  value={editionMetrics.locked_contracts}
                 />
                 <LedgerMetric
                   label={t(m.metricVerifiedProofs)}
-                  value={edition.metrics.verified_checkpoints}
+                  value={editionMetrics.verified_checkpoints}
                 />
                 <LedgerMetric
                   label={t(m.metricFreshIdeas)}
-                  value={edition.metrics.fresh_ideas}
+                  value={editionMetrics.fresh_ideas}
                 />
                 <LedgerMetric
                   label={t(m.metricCompletedWork)}
-                  value={edition.metrics.completed_work_items}
+                  value={editionMetrics.completed_work_items}
                 />
                 <LedgerMetric
                   label={t(m.metricDreamingRules)}
-                  value={edition.metrics.active_proactive_rules}
+                  value={editionMetrics.active_proactive_rules}
                 />
               </dl>
             ) : null}
@@ -538,11 +624,11 @@ export function MomentsPage() {
             aria-label={t(m.needsYouSpotlightTitle)}
             className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3"
           >
-            <div className="flex items-center gap-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-3">
               <StatusPill tone="warning">
                 {t(m.needsYouSpotlightTitle)}
               </StatusPill>
-              <p className="text-sm text-foreground">
+              <p className="text-sm text-foreground [overflow-wrap:anywhere]">
                 {pendingNeedsYouCount === 1
                   ? t(m.needsYouSpotlightCountSingle)
                   : t(m.needsYouSpotlightCount, {
@@ -577,11 +663,11 @@ export function MomentsPage() {
               <Skeleton className="h-28 rounded-xl" />
               <Skeleton className="h-28 rounded-xl" />
             </div>
-          ) : edition && edition.focus_priorities.length > 0 ? (
-            <div className="grid gap-3 md:grid-cols-3">
-              {edition.focus_priorities.map((item, idx) => (
+          ) : edition && focusPriorities.length > 0 ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {focusPriorities.map((item, idx) => (
                 <Link
-                  className="group relative flex flex-col justify-between gap-3 overflow-hidden rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="group relative flex min-w-0 flex-col justify-between gap-3 overflow-hidden rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   key={`${item.kind}-${item.rank}`}
                   to={
                     item.route_path ??
@@ -600,11 +686,11 @@ export function MomentsPage() {
                       {localizeFocusStatus(item.status_label, t)}
                     </StatusPill>
                   </div>
-                  <div className="pl-1">
-                    <h3 className="text-[15px] font-medium leading-snug text-foreground group-hover:underline">
+                  <div className="min-w-0 pl-1">
+                    <h3 className="text-[15px] font-medium leading-snug text-foreground group-hover:underline [overflow-wrap:anywhere]">
                       {item.title}
                     </h3>
-                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                       {item.subtitle}
                     </p>
                   </div>
@@ -650,7 +736,7 @@ export function MomentsPage() {
         </section>
 
         {/* Two-column Editorial Stream & Dreaming Margin */}
-        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_310px]">
+        <div className="grid min-w-0 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_310px]">
           <section className="flex min-w-0 flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5">
@@ -672,7 +758,7 @@ export function MomentsPage() {
                 ) : null}
               </div>
               <SegmentedTabs
-                className="flex-wrap"
+                className="max-w-full flex-wrap"
                 items={filterTabs}
                 label={t(m.streamTitle)}
                 onChange={setCategory}
@@ -701,15 +787,15 @@ export function MomentsPage() {
                 <Skeleton className="h-36 rounded-xl" />
                 <Skeleton className="h-36 rounded-xl" />
               </div>
-            ) : edition && edition.moments.length > 0 ? (
-              <ol className="flex flex-col gap-3">
-                {edition.moments.map((item) => {
+            ) : edition && momentsList.length > 0 ? (
+              <ol className="flex min-w-0 flex-col gap-3">
+                {momentsList.map((item) => {
                   const proofOpen = expandedProofKeys.has(item.key);
                   const notice = feedbackNotices[item.key];
                   const isFeedbackPending = pendingFeedbackKeys.has(item.key);
                   return (
                     <li
-                      className="rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
+                      className="min-w-0 overflow-hidden rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
                       key={item.key}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -746,7 +832,7 @@ export function MomentsPage() {
                             </StatusPill>
                           ) : null}
                           <span className="text-xs text-muted-foreground">
-                            {formatMomentTime(item.timestamp, locale)}
+                            {formatMomentTime(item.timestamp ?? "", locale)}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -774,28 +860,28 @@ export function MomentsPage() {
                         </div>
                       </div>
 
-                      <h3 className="mt-2.5 text-[15px] font-medium leading-snug text-foreground">
+                      <h3 className="mt-2.5 text-[15px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
                         {item.title}
                       </h3>
-                      <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                      <p className="mt-1 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                         {item.summary}
                       </p>
 
                       {/* Proof-of-Work Evidence Strip */}
                       {item.proof ? (
-                        <div className="mt-3 rounded-lg border border-border/80 bg-muted/45 px-3 py-2">
+                        <div className="mt-3 min-w-0 rounded-lg border border-border/80 bg-muted/45 px-3 py-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                               <Icon
-                                className="text-foreground/75"
+                                className="shrink-0 text-foreground/75"
                                 icon={ShieldCheckIcon}
                                 size={14}
                               />
-                              <span className="font-medium text-foreground">
+                              <span className="font-medium text-foreground [overflow-wrap:anywhere]">
                                 {item.proof.label}
                               </span>
                               {item.proof.digest ? (
-                                <span className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                                <span className="max-w-full rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
                                   {item.proof.digest}
                                 </span>
                               ) : null}
@@ -803,7 +889,7 @@ export function MomentsPage() {
                             {item.proof.detail ? (
                               <button
                                 aria-expanded={proofOpen}
-                                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                 onClick={() => toggleProof(item.key)}
                                 type="button"
                               >
@@ -818,7 +904,7 @@ export function MomentsPage() {
                             ) : null}
                           </div>
                           {proofOpen && item.proof.detail ? (
-                            <p className="mt-2 border-t border-border/70 pt-2 text-xs leading-relaxed text-muted-foreground">
+                            <p className="mt-2 border-t border-border/70 pt-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                               {item.proof.detail}
                             </p>
                           ) : null}
@@ -907,14 +993,20 @@ export function MomentsPage() {
                                   className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted"
                                   onClick={() => {
                                     setPromotingRuleKey(item.key);
-                                    const suffix =
+                                    const localizedAction =
                                       notice.action === "tell_sooner"
-                                        ? "Tell now"
+                                        ? t(m.feedbackTellSooner)
                                         : notice.action === "stay_silent"
-                                          ? "Stay silent"
-                                          : "Follow up later";
+                                          ? t(m.feedbackSilent)
+                                          : t(m.feedbackLater);
+                                    const localizedSource = localizeSourceLabel(
+                                      item.source_label,
+                                      t,
+                                    ).trim();
                                     setPromoteRuleDraft(
-                                      `${item.source_label}: ${suffix}`,
+                                      localizedSource
+                                        ? `${localizedSource} → ${localizedAction}`
+                                        : localizedAction,
                                     );
                                   }}
                                   type="button"
@@ -979,8 +1071,7 @@ export function MomentsPage() {
                 <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
                   {t(m.momentsEmptyBody)}
                 </p>
-                {(edition?.focus_priorities.length ?? 0) > 0 ||
-                category !== "all" ? (
+                {focusPriorities.length > 0 || category !== "all" ? (
                   <div className="flex flex-wrap gap-2 pt-1">
                     <Link
                       className={buttonClassName({
@@ -1011,8 +1102,8 @@ export function MomentsPage() {
           </section>
 
           {/* Right Editorial Margin: Dreaming Rules + Flywheel Links */}
-          <aside className="flex flex-col gap-4">
-            <section className="rounded-xl border border-border bg-card p-4">
+          <aside className="flex min-w-0 flex-col gap-4">
+            <section className="min-w-0 rounded-xl border border-border bg-card p-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <h2 className="flex items-center gap-1.5 text-sm font-medium text-foreground">
@@ -1025,11 +1116,11 @@ export function MomentsPage() {
                 </div>
               </div>
 
-              {edition && edition.dreaming_rules.length > 0 ? (
+              {edition && dreamingRules.length > 0 ? (
                 <ul className="mt-3.5 flex flex-col divide-y divide-border/70">
-                  {edition.dreaming_rules.map((rule) => (
+                  {dreamingRules.map((rule) => (
                     <li className="py-2.5 first:pt-0 last:pb-0" key={rule.id}>
-                      <p className="text-xs leading-relaxed text-foreground">
+                      <p className="text-xs leading-relaxed text-foreground [overflow-wrap:anywhere]">
                         {rule.text}
                       </p>
                       <div className="mt-1.5 flex items-center gap-1.5">
@@ -1126,7 +1217,7 @@ function LedgerMetric({
   readonly value: number;
 }) {
   return (
-    <div className="flex flex-col gap-1.5 px-4 py-3 first:pl-0">
+    <div className="flex min-w-0 flex-col gap-1.5 px-4 py-3 first:pl-0">
       <dt className="truncate text-xs text-muted-foreground">{label}</dt>
       <dd className="text-[22px] leading-none font-medium tracking-[-0.02em] tabular-nums text-foreground">
         {value}
