@@ -28,6 +28,11 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import {
+  CompanionWikiGardenPublishBanner,
+  CompanionWikiGardenPublishButton,
+  useCompanionWikiGardenPublish,
+} from "@/features/companion/companion-wiki-garden-publish";
+import {
   TeamHubError,
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
@@ -64,92 +69,55 @@ type CopyState = "idle" | "copied" | "failed";
 
 const COPY_FEEDBACK_MS = 1800;
 
-function redactionKindMessage(kind: string) {
-  switch (kind) {
-    case "internal_frontmatter":
-      return m.gardenRedactionInternalFrontmatter;
-    case "teamhub_links":
-      return m.gardenRedactionTeamhubLinks;
-    case "internal_citations":
-      return m.gardenRedactionInternalCitations;
-    case "unpublished_links":
-      return m.gardenRedactionUnpublishedLinks;
-    case "personal_emails":
-      return m.gardenRedactionPersonalEmails;
-    case "phone_numbers":
-      return m.gardenRedactionPhoneNumbers;
-    case "internal_ids":
-      return m.gardenRedactionInternalIds;
-    case "internal_addresses":
-      return m.gardenRedactionInternalAddresses;
-    case "private_contacts":
-      return m.gardenRedactionPrivateContacts;
-    case "private_source_entries":
-      return m.gardenRedactionPrivateSourceEntries;
-    default:
-      return null;
-  }
-}
+const REDACTION_KIND_MESSAGES = {
+  internal_frontmatter: m.gardenRedactionInternalFrontmatter,
+  teamhub_links: m.gardenRedactionTeamhubLinks,
+  internal_citations: m.gardenRedactionInternalCitations,
+  unpublished_links: m.gardenRedactionUnpublishedLinks,
+  personal_emails: m.gardenRedactionPersonalEmails,
+  phone_numbers: m.gardenRedactionPhoneNumbers,
+  internal_ids: m.gardenRedactionInternalIds,
+  internal_addresses: m.gardenRedactionInternalAddresses,
+  private_contacts: m.gardenRedactionPrivateContacts,
+  private_source_entries: m.gardenRedactionPrivateSourceEntries,
+} as const;
 
-function severityMessage(severity: string) {
-  switch (severity.trim().toLowerCase()) {
-    case "critical":
-      return m.gardenSeverityCritical;
-    case "high":
-      return m.gardenSeverityHigh;
-    case "medium":
-      return m.gardenSeverityMedium;
-    case "low":
-      return m.gardenSeverityLow;
-    default:
-      return null;
-  }
-}
+const SEVERITY_MESSAGES = {
+  critical: m.gardenSeverityCritical,
+  high: m.gardenSeverityHigh,
+  medium: m.gardenSeverityMedium,
+  low: m.gardenSeverityLow,
+} as const;
 
-function secretRuleMessage(rule: string) {
-  switch (rule.trim().toLowerCase()) {
-    case "openai_api_key":
-      return m.gardenRuleOpenaiApiKey;
-    case "anthropic_api_key":
-      return m.gardenRuleAnthropicApiKey;
-    case "github_token":
-      return m.gardenRuleGithubToken;
-    case "slack_token":
-      return m.gardenRuleSlackToken;
-    case "aws_access_key":
-      return m.gardenRuleAwsAccessKey;
-    case "pem_private_key":
-    case "private_key_block":
-      return m.gardenRulePrivateKey;
-    case "linger_credential":
-      return m.gardenRuleLingerCredential;
-    case "jwt_token":
-      return m.gardenRuleJwtToken;
-    case "bearer_token":
-      return m.gardenRuleBearerToken;
-    case "url_credentials":
-      return m.gardenRuleUrlCredentials;
-    case "url_secret_query_param":
-      return m.gardenRuleUrlSecretParam;
-    case "env_secret_assignment":
-      return m.gardenRuleEnvSecret;
-    case "high_entropy_secret":
-      return m.gardenRuleHighEntropy;
-    case "encoded_secret":
-      return m.gardenRuleEncodedSecret;
-    case "linger_context_token":
-      return m.gardenRuleContextToken;
-    case "playwright_extension_token":
-      return m.gardenRulePlaywrightToken;
-    case "http_cookie_header":
-      return m.gardenRuleCookieHeader;
-    case "proxy_authorization_header":
-      return m.gardenRuleProxyAuthHeader;
-    case "inline_data_uri_secret_blob":
-      return m.gardenRuleInlineSecretBlob;
-    default:
-      return null;
-  }
+const SECRET_RULE_MESSAGES = {
+  openai_api_key: m.gardenRuleOpenaiApiKey,
+  anthropic_api_key: m.gardenRuleAnthropicApiKey,
+  github_token: m.gardenRuleGithubToken,
+  slack_token: m.gardenRuleSlackToken,
+  aws_access_key: m.gardenRuleAwsAccessKey,
+  pem_private_key: m.gardenRulePrivateKey,
+  private_key_block: m.gardenRulePrivateKey,
+  linger_credential: m.gardenRuleLingerCredential,
+  jwt_token: m.gardenRuleJwtToken,
+  bearer_token: m.gardenRuleBearerToken,
+  url_credentials: m.gardenRuleUrlCredentials,
+  url_secret_query_param: m.gardenRuleUrlSecretParam,
+  env_secret_assignment: m.gardenRuleEnvSecret,
+  high_entropy_secret: m.gardenRuleHighEntropy,
+  encoded_secret: m.gardenRuleEncodedSecret,
+  linger_context_token: m.gardenRuleContextToken,
+  playwright_extension_token: m.gardenRulePlaywrightToken,
+  http_cookie_header: m.gardenRuleCookieHeader,
+  proxy_authorization_header: m.gardenRuleProxyAuthHeader,
+  inline_data_uri_secret_blob: m.gardenRuleInlineSecretBlob,
+} as const;
+
+function lookupMessage<T extends Record<string, unknown>>(
+  table: T,
+  key: string,
+): T[keyof T] | null {
+  const normalized = key.trim().toLowerCase();
+  return Object.hasOwn(table, normalized) ? table[normalized as keyof T] : null;
 }
 
 function formatMaskedLocation(raw: string, t: ReturnType<typeof useT>): string {
@@ -486,8 +454,14 @@ function GardenBlockedAlertCard({
       </div>
       <ul className="space-y-1.5 text-xs">
         {findings.map((finding) => {
-          const sevMsg = severityMessage(finding.severity ?? "");
-          const ruleMsg = secretRuleMessage(finding.rule ?? "");
+          const sevMsg = lookupMessage(
+            SEVERITY_MESSAGES,
+            finding.severity ?? "",
+          );
+          const ruleMsg = lookupMessage(
+            SECRET_RULE_MESSAGES,
+            finding.rule ?? "",
+          );
           const sevLabel = sevMsg ? t(sevMsg) : finding.severity;
           const ruleLabel = ruleMsg ? t(ruleMsg) : finding.rule;
           const matchedDocId =
@@ -695,6 +669,13 @@ export function WikiGardenExportDialog({
       setSnapshotDescription("");
       void queryClient.invalidateQueries({ queryKey: snapshotsQueryKey });
     },
+  });
+
+  const companionPublish = useCompanionWikiGardenPublish({
+    description: snapshotDescription,
+    onBlocked: setSnapshotBlocked,
+    tenantId,
+    title: snapshotTitle,
   });
 
   const revokeSnapshotMutation = useMutation({
@@ -1122,7 +1103,10 @@ export function WikiGardenExportDialog({
                     data-testid="garden-redaction-pills"
                   >
                     {redactions.map((item) => {
-                      const kindMsg = redactionKindMessage(item.kind);
+                      const kindMsg = lookupMessage(
+                        REDACTION_KIND_MESSAGES,
+                        item.kind,
+                      );
                       const label = kindMsg ? t(kindMsg) : item.description;
                       return (
                         <span
@@ -1383,6 +1367,12 @@ export function WikiGardenExportDialog({
               </div>
             ) : null}
 
+            <CompanionWikiGardenPublishBanner
+              onClose={onClose}
+              state={companionPublish}
+              tenantId={tenantId}
+            />
+
             {snapshotBlocked ? (
               <GardenBlockedAlertCard
                 blockedResponse={snapshotBlocked}
@@ -1480,23 +1470,33 @@ export function WikiGardenExportDialog({
                   label={t(m.gardenSnapshotGuideToggle)}
                   onChange={setSnapshotGuideEnabled}
                 />
-                <Button
-                  className="h-auto min-h-11 sm:min-h-8"
-                  disabled={
-                    allowlistedItems.length === 0 ||
-                    createSnapshotMutation.isPending
-                  }
-                  onClick={() => createSnapshotMutation.mutate()}
-                  size="compact"
-                  tone="primary"
-                >
-                  <Icon icon={Shield01Icon} size={14} />
-                  <span>
-                    {createSnapshotMutation.isPending
-                      ? t(m.gardenSnapshotPublishing)
-                      : t(m.gardenSnapshotPublishAction)}
-                  </span>
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CompanionWikiGardenPublishButton
+                    disabled={
+                      allowlistedItems.length === 0 ||
+                      createSnapshotMutation.isPending
+                    }
+                    state={companionPublish}
+                  />
+                  <Button
+                    className="h-auto min-h-11 sm:min-h-8"
+                    disabled={
+                      allowlistedItems.length === 0 ||
+                      createSnapshotMutation.isPending ||
+                      companionPublish.isPending
+                    }
+                    onClick={() => createSnapshotMutation.mutate()}
+                    size="compact"
+                    tone="primary"
+                  >
+                    <Icon icon={Shield01Icon} size={14} />
+                    <span>
+                      {createSnapshotMutation.isPending
+                        ? t(m.gardenSnapshotPublishing)
+                        : t(m.gardenSnapshotPublishAction)}
+                    </span>
+                  </Button>
+                </div>
               </div>
             </section>
 

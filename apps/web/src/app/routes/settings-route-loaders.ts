@@ -4,6 +4,7 @@ export type SettingsRouteKey =
   | "layout"
   | "general"
   | "data"
+  | "companion"
   | "my-rules-review"
   | "my-rules"
   | "skills"
@@ -43,6 +44,12 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/settings/data-migration-settings-page")
         ).DataMigrationSettingsPage,
+      };
+    case "companion":
+      return {
+        Component: (
+          await import("@/features/companion/companion-settings-page")
+        ).CompanionSettingsPage,
       };
     case "my-rules-review":
       return {
