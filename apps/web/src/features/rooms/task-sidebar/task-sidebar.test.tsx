@@ -297,8 +297,14 @@ describe("TaskSidebar", () => {
         onCloseTab,
         onAgentInfoActivityChange,
       });
-      fireEvent.click(
-        await screen.findByRole("button", { name: "Close Alpha task" }),
+      const sourceTab = await screen.findByRole("tab", { name: "Alpha task" });
+      fireEvent(
+        sourceTab,
+        new MouseEvent("auxclick", {
+          bubbles: true,
+          cancelable: true,
+          button: 1,
+        }),
       );
       if (linked)
         expect(onAgentInfoActivityChange).toHaveBeenCalledWith("actor-codex");
@@ -1355,6 +1361,61 @@ describe("TaskSidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close Alpha task" }));
     expect(onCollapse).not.toHaveBeenCalled();
+  });
+
+  it("closes all other tabs from a tab context menu without collapsing the sidebar", () => {
+    const onCollapse = vi.fn();
+    const onCloseTab = vi.fn();
+    const onActiveChange = vi.fn();
+    const alpha = threadTab("msg-a", "Alpha task", 1);
+    const beta = threadTab("msg-b", "Beta task", 2);
+    const files: PanelTab = {
+      id: "file:library",
+      kind: "file",
+      title: "Files",
+      lastActivatedAt: 3,
+    };
+    renderSidebar({
+      activeTabId: alpha.id,
+      onActiveChange,
+      onCloseTab,
+      onCollapse,
+      tabs: [alpha, beta, files],
+    });
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "Files" }), {
+      clientX: 160,
+      clientY: 28,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close other tabs" }));
+
+    expect(onActiveChange).toHaveBeenCalledWith("file:library");
+    expect(onCloseTab).toHaveBeenCalledTimes(2);
+    expect(onCloseTab).toHaveBeenCalledWith(alpha.id);
+    expect(onCloseTab).toHaveBeenCalledWith(beta.id);
+    expect(onCollapse).not.toHaveBeenCalled();
+  });
+
+  it("dismisses an open tab context menu on Escape without closing the active tab", () => {
+    const onCloseTab = vi.fn();
+    const alpha = threadTab("msg-a", "Alpha task", 1);
+    const beta = threadTab("msg-b", "Beta task", 2);
+    renderSidebar({
+      activeTabId: alpha.id,
+      onCloseTab,
+      tabs: [alpha, beta],
+    });
+
+    fireEvent.contextMenu(screen.getByRole("tab", { name: "Beta task" }), {
+      clientX: 140,
+      clientY: 28,
+    });
+    expect(
+      screen.getByRole("menu", { name: "Actions for Beta task" }),
+    ).toBeVisible();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(onCloseTab).not.toHaveBeenCalled();
   });
 
   it("keeps the strip when the active message is missing", () => {

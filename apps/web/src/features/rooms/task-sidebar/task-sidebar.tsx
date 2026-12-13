@@ -321,6 +321,33 @@ export function TaskSidebar({
       collapseSidebar();
   }
 
+  function closeOtherTabs(keepTabId: string) {
+    const keepTab = tabsById[keepTabId];
+    const others = tabs.filter((tab) => tab.id !== keepTabId);
+    if (!keepTab || others.length === 0) return;
+    if (
+      keepTab.kind === "agentInfo" &&
+      keepTab.actorId &&
+      keepTab.anchorMessageId &&
+      (keepTab.activityRunId || keepTab.activityRunStatusId) &&
+      others.some(
+        (other) =>
+          other.kind === "thread" &&
+          other.anchorMessageId === keepTab.anchorMessageId,
+      )
+    ) {
+      onAgentInfoActivityChange(keepTab.actorId);
+    }
+    if (keepTabId !== activeTabId) {
+      focusActiveTabRef.current = true;
+      onActiveChange(keepTabId);
+    }
+    for (const other of others) {
+      if (other.kind === "terminals") setParkedTerminal(undefined);
+      onCloseTab(other.id);
+    }
+  }
+
   function collapseSidebar() {
     onCollapse();
   }
@@ -419,6 +446,7 @@ export function TaskSidebar({
             onActiveChange(tabId);
           }}
           onClose={closeTab}
+          onCloseOthers={closeOtherTabs}
           onReorder={onReorderTab}
           onCollapse={collapseSidebar}
           onCreate={(choice) => {
