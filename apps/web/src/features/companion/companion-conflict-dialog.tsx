@@ -72,6 +72,7 @@ export function CompanionConflictDialog({
               {t(commonMessages.cancel)}
             </Button>
             <Button
+              data-voice-close
               disabled={busy}
               onClick={() => resolveMutation.mutate({ resolution: "dismiss" })}
               size="compact"

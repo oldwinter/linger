@@ -15,7 +15,6 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { pairedPhonesQueryOptions } from "@/features/settings/phone-queries";
-import { SettingsCard, SettingsSection } from "@/features/settings/settings-ui";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -32,6 +31,11 @@ import {
   type CompanionMode,
   type CompanionStatus,
 } from "./companion-queries";
+import {
+  CompanionCard,
+  CompanionMetaRow,
+  CompanionSection,
+} from "./companion-ui";
 
 function entitlementBadge(entitlement: CompanionEntitlement) {
   if (entitlement.state === "grace_period") {
@@ -136,12 +140,12 @@ export function CompanionPlanSection({
   const gardenPct = quotaPercent(activeGardenCount, quotas.max_gardens);
 
   return (
-    <SettingsSection
+    <CompanionSection
       description={t(m.planSectionDescription)}
       meta={<StatusPill tone={badge.tone}>{t(badge.text)}</StatusPill>}
       title={t(m.planSectionTitle)}
     >
-      <SettingsCard>
+      <CompanionCard>
         <div
           className="flex items-start gap-3 px-4 py-3"
           data-testid="companion-free-promise"
@@ -242,10 +246,10 @@ export function CompanionPlanSection({
             </span>
           </div>
         </div>
-      </SettingsCard>
+      </CompanionCard>
 
       {expert ? (
-        <SettingsCard>
+        <CompanionCard>
           <div className="space-y-3 px-4 py-3">
             <div className="flex items-center gap-2">
               <Icon
@@ -339,11 +343,11 @@ export function CompanionPlanSection({
               </Button>
             </div>
           </div>
-        </SettingsCard>
+        </CompanionCard>
       ) : null}
 
       {expert ? (
-        <SettingsCard>
+        <CompanionCard>
           <div className="space-y-3 px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -368,7 +372,7 @@ export function CompanionPlanSection({
               </Button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <CompanionMetaRow>
               <StatusPill tone={badge.tone}>{t(badge.text)}</StatusPill>
               {entitlement.key_id ? (
                 <span className="font-mono">
@@ -397,7 +401,7 @@ export function CompanionPlanSection({
                   })}
                 </span>
               ) : null}
-            </div>
+            </CompanionMetaRow>
 
             <div className="space-y-1.5">
               <p className="text-xs font-medium text-muted-foreground">
@@ -507,8 +511,8 @@ export function CompanionPlanSection({
               </FormFeedback>
             ) : null}
           </div>
-        </SettingsCard>
+        </CompanionCard>
       ) : null}
-    </SettingsSection>
+    </CompanionSection>
   );
 }

@@ -25,6 +25,11 @@ import {
   invalidateCompanionQueries,
   type CompanionRecoveryPhraseResponse,
 } from "./companion-queries";
+import {
+  CompanionMetaRow,
+  CompanionSegmentedTabs,
+  CompanionWarningCallout,
+} from "./companion-ui";
 
 export type CompanionRecoveryDialogMode = "generate" | "unlock";
 
@@ -187,7 +192,12 @@ export function CompanionRecoveryDialog({
       description={description}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
-          <Button disabled={busy} onClick={onClose} tone="secondary">
+          <Button
+            data-voice-close
+            disabled={busy}
+            onClick={onClose}
+            tone="secondary"
+          >
             {t(commonMessages.close)}
           </Button>
           {mode === "generate" && !generated ? (
@@ -227,53 +237,26 @@ export function CompanionRecoveryDialog({
       title={title}
     >
       <div className="flex flex-col gap-4 px-5 pt-1 pb-5">
-        <div
-          aria-label={title}
-          className="inline-flex w-fit items-center gap-1 rounded-xl border border-border bg-muted/40 p-1"
-          role="tablist"
-        >
-          <button
-            aria-selected={mode === "generate"}
-            className={
-              mode === "generate"
-                ? "rounded-lg bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-xs"
-                : "rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-            }
-            disabled={busy}
-            onClick={() => setMode("generate")}
-            role="tab"
-            type="button"
-          >
-            {t(m.recoveryTabGenerate)}
-          </button>
-          <button
-            aria-selected={mode === "unlock"}
-            className={
-              mode === "unlock"
-                ? "rounded-lg bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-xs"
-                : "rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-            }
-            disabled={busy}
-            onClick={() => setMode("unlock")}
-            role="tab"
-            type="button"
-          >
-            {t(m.recoveryTabUnlock)}
-          </button>
-        </div>
+        <CompanionSegmentedTabs
+          ariaLabel={title}
+          disabled={busy}
+          items={[
+            { id: "generate", label: t(m.recoveryTabGenerate) },
+            { id: "unlock", label: t(m.recoveryTabUnlock) },
+          ]}
+          onChange={setMode}
+          value={mode}
+        />
 
         {mode === "generate" ? (
           generated ? (
             <div className="flex flex-col gap-3">
-              <div
-                className="rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
-                role="status"
-              >
+              <CompanionWarningCallout>
                 {t(m.recoveryOnceWarning)}
-              </div>
+              </CompanionWarningCallout>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <CompanionMetaRow>
                   <span className="font-mono">
                     {t(m.syncVaultIdLabel, { id: generated.vault_id })}
                   </span>
@@ -281,8 +264,9 @@ export function CompanionRecoveryDialog({
                   <span className="font-mono">
                     {t(m.recoveryVerifyTagLabel, { tag: generated.verify_tag })}
                   </span>
-                </div>
+                </CompanionMetaRow>
                 <Button
+                  data-voice-close
                   onClick={() => setWordsVisible((visible) => !visible)}
                   size="compact"
                   tone="ghost"

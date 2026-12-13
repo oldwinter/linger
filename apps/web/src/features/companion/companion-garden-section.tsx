@@ -1,5 +1,4 @@
 import {
-  Alert02Icon,
   CheckmarkCircle02Icon,
   Copy01Icon,
   Delete02Icon,
@@ -16,7 +15,6 @@ import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
-import { SettingsCard, SettingsSection } from "@/features/settings/settings-ui";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
@@ -35,6 +33,12 @@ import {
   type CompanionSecretBlockedResponse,
   type CompanionStatus,
 } from "./companion-queries";
+import {
+  CompanionCard,
+  CompanionMetaRow,
+  CompanionSecretBlockedCard,
+  CompanionSection,
+} from "./companion-ui";
 
 const COPY_FEEDBACK_MS = 1_800;
 
@@ -186,7 +190,7 @@ export function CompanionGardenSection({
   const gardens = Array.isArray(status.gardens) ? status.gardens : [];
 
   return (
-    <SettingsSection
+    <CompanionSection
       actions={
         <>
           <Button
@@ -235,36 +239,14 @@ export function CompanionGardenSection({
       ) : null}
 
       {blocked ? (
-        <div
-          className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-3 text-xs text-[var(--app-status-danger-text)]"
-          role="alert"
-        >
-          <div className="flex items-start gap-2">
-            <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={15} />
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <p className="font-semibold">{t(m.gardenBlockedTitle)}</p>
-              <p className="opacity-90">{t(m.gardenBlockedSummary)}</p>
-              <ul className="space-y-1">
-                {blocked.findings.map((finding) => (
-                  <li
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 font-mono text-[11px] text-foreground"
-                    key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
-                  >
-                    <span className="[overflow-wrap:anywhere]">
-                      {finding.masked_location}
-                    </span>
-                    <span className="text-muted-foreground">
-                      {finding.severity} · {finding.rule}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </div>
-        </div>
+        <CompanionSecretBlockedCard
+          blocked={blocked}
+          summary={t(m.gardenBlockedSummary)}
+          title={t(m.gardenBlockedTitle)}
+        />
       ) : null}
 
-      <SettingsCard>
+      <CompanionCard>
         {gardens.length === 0 ? (
           <p className="px-4 py-6 text-center text-xs text-muted-foreground">
             {t(m.gardenListEmpty)}
@@ -308,7 +290,7 @@ export function CompanionGardenSection({
                           {t(m.gardenPageCount, { count: garden.page_count })}
                         </span>
                       </div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                      <CompanionMetaRow>
                         {garden.public_url ? (
                           <span className="truncate font-mono text-foreground">
                             {garden.public_url}
@@ -328,7 +310,7 @@ export function CompanionGardenSection({
                             })}
                           </span>
                         ) : null}
-                      </div>
+                      </CompanionMetaRow>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -549,7 +531,7 @@ export function CompanionGardenSection({
             })}
           </ul>
         )}
-      </SettingsCard>
-    </SettingsSection>
+      </CompanionCard>
+    </CompanionSection>
   );
 }

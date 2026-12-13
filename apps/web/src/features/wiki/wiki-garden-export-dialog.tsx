@@ -1,7 +1,6 @@
 import {
   Alert02Icon,
   CheckmarkCircle02Icon,
-  CloudUploadIcon,
   Copy01Icon,
   Delete02Icon,
   Download04Icon,
@@ -14,7 +13,6 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Middleware } from "openapi-fetch";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -29,6 +27,11 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  CompanionWikiGardenPublishBanner,
+  CompanionWikiGardenPublishButton,
+  useCompanionWikiGardenPublish,
+} from "@/features/companion/companion-wiki-garden-publish";
 import {
   TeamHubError,
   type TeamHubClient,
@@ -58,12 +61,6 @@ export type WikiGardenExportOutcome =
 export type WikiGardenCreateSnapshotOutcome =
   | { readonly blocked: false; readonly snapshot: WikiGardenSnapshotSummary }
   | { readonly blocked: true; readonly response: WikiGardenBlockedResponse };
-export type WikiGardenHostedPublishOutcome =
-  | {
-      readonly blocked: false;
-      readonly garden: components["schemas"]["PublishCompanionGardenResponse"];
-    }
-  | { readonly blocked: true; readonly response: WikiGardenBlockedResponse };
 
 export type WikiGardenDialogSection = "preview" | "allowlist" | "snapshots";
 
@@ -72,92 +69,55 @@ type CopyState = "idle" | "copied" | "failed";
 
 const COPY_FEEDBACK_MS = 1800;
 
-function redactionKindMessage(kind: string) {
-  switch (kind) {
-    case "internal_frontmatter":
-      return m.gardenRedactionInternalFrontmatter;
-    case "teamhub_links":
-      return m.gardenRedactionTeamhubLinks;
-    case "internal_citations":
-      return m.gardenRedactionInternalCitations;
-    case "unpublished_links":
-      return m.gardenRedactionUnpublishedLinks;
-    case "personal_emails":
-      return m.gardenRedactionPersonalEmails;
-    case "phone_numbers":
-      return m.gardenRedactionPhoneNumbers;
-    case "internal_ids":
-      return m.gardenRedactionInternalIds;
-    case "internal_addresses":
-      return m.gardenRedactionInternalAddresses;
-    case "private_contacts":
-      return m.gardenRedactionPrivateContacts;
-    case "private_source_entries":
-      return m.gardenRedactionPrivateSourceEntries;
-    default:
-      return null;
-  }
-}
+const REDACTION_KIND_MESSAGES = {
+  internal_frontmatter: m.gardenRedactionInternalFrontmatter,
+  teamhub_links: m.gardenRedactionTeamhubLinks,
+  internal_citations: m.gardenRedactionInternalCitations,
+  unpublished_links: m.gardenRedactionUnpublishedLinks,
+  personal_emails: m.gardenRedactionPersonalEmails,
+  phone_numbers: m.gardenRedactionPhoneNumbers,
+  internal_ids: m.gardenRedactionInternalIds,
+  internal_addresses: m.gardenRedactionInternalAddresses,
+  private_contacts: m.gardenRedactionPrivateContacts,
+  private_source_entries: m.gardenRedactionPrivateSourceEntries,
+} as const;
 
-function severityMessage(severity: string) {
-  switch (severity.trim().toLowerCase()) {
-    case "critical":
-      return m.gardenSeverityCritical;
-    case "high":
-      return m.gardenSeverityHigh;
-    case "medium":
-      return m.gardenSeverityMedium;
-    case "low":
-      return m.gardenSeverityLow;
-    default:
-      return null;
-  }
-}
+const SEVERITY_MESSAGES = {
+  critical: m.gardenSeverityCritical,
+  high: m.gardenSeverityHigh,
+  medium: m.gardenSeverityMedium,
+  low: m.gardenSeverityLow,
+} as const;
 
-function secretRuleMessage(rule: string) {
-  switch (rule.trim().toLowerCase()) {
-    case "openai_api_key":
-      return m.gardenRuleOpenaiApiKey;
-    case "anthropic_api_key":
-      return m.gardenRuleAnthropicApiKey;
-    case "github_token":
-      return m.gardenRuleGithubToken;
-    case "slack_token":
-      return m.gardenRuleSlackToken;
-    case "aws_access_key":
-      return m.gardenRuleAwsAccessKey;
-    case "pem_private_key":
-    case "private_key_block":
-      return m.gardenRulePrivateKey;
-    case "linger_credential":
-      return m.gardenRuleLingerCredential;
-    case "jwt_token":
-      return m.gardenRuleJwtToken;
-    case "bearer_token":
-      return m.gardenRuleBearerToken;
-    case "url_credentials":
-      return m.gardenRuleUrlCredentials;
-    case "url_secret_query_param":
-      return m.gardenRuleUrlSecretParam;
-    case "env_secret_assignment":
-      return m.gardenRuleEnvSecret;
-    case "high_entropy_secret":
-      return m.gardenRuleHighEntropy;
-    case "encoded_secret":
-      return m.gardenRuleEncodedSecret;
-    case "linger_context_token":
-      return m.gardenRuleContextToken;
-    case "playwright_extension_token":
-      return m.gardenRulePlaywrightToken;
-    case "http_cookie_header":
-      return m.gardenRuleCookieHeader;
-    case "proxy_authorization_header":
-      return m.gardenRuleProxyAuthHeader;
-    case "inline_data_uri_secret_blob":
-      return m.gardenRuleInlineSecretBlob;
-    default:
-      return null;
-  }
+const SECRET_RULE_MESSAGES = {
+  openai_api_key: m.gardenRuleOpenaiApiKey,
+  anthropic_api_key: m.gardenRuleAnthropicApiKey,
+  github_token: m.gardenRuleGithubToken,
+  slack_token: m.gardenRuleSlackToken,
+  aws_access_key: m.gardenRuleAwsAccessKey,
+  pem_private_key: m.gardenRulePrivateKey,
+  private_key_block: m.gardenRulePrivateKey,
+  linger_credential: m.gardenRuleLingerCredential,
+  jwt_token: m.gardenRuleJwtToken,
+  bearer_token: m.gardenRuleBearerToken,
+  url_credentials: m.gardenRuleUrlCredentials,
+  url_secret_query_param: m.gardenRuleUrlSecretParam,
+  env_secret_assignment: m.gardenRuleEnvSecret,
+  high_entropy_secret: m.gardenRuleHighEntropy,
+  encoded_secret: m.gardenRuleEncodedSecret,
+  linger_context_token: m.gardenRuleContextToken,
+  playwright_extension_token: m.gardenRulePlaywrightToken,
+  http_cookie_header: m.gardenRuleCookieHeader,
+  proxy_authorization_header: m.gardenRuleProxyAuthHeader,
+  inline_data_uri_secret_blob: m.gardenRuleInlineSecretBlob,
+} as const;
+
+function lookupMessage<T extends Record<string, unknown>>(
+  table: T,
+  key: string,
+): T[keyof T] | null {
+  const normalized = key.trim().toLowerCase();
+  return Object.hasOwn(table, normalized) ? table[normalized as keyof T] : null;
 }
 
 function formatMaskedLocation(raw: string, t: ReturnType<typeof useT>): string {
@@ -221,12 +181,7 @@ function extractBlockedGardenPayload(
 ): WikiGardenBlockedResponse | null {
   if (!candidate || typeof candidate !== "object") return null;
   const obj = candidate as Partial<WikiGardenBlockedResponse>;
-  const hasBlockedFlag = obj.blocked === true;
-  const hasSecretBlockedCode =
-    obj.code === "SECRET_SCAN_BLOCKED" ||
-    obj.code === "GARDEN_SECRET_SCAN_BLOCKED" ||
-    obj.code === "COMPANION_SECRET_SCAN_BLOCKED";
-  if ((hasBlockedFlag || hasSecretBlockedCode) && Array.isArray(obj.findings)) {
+  if (obj.blocked === true && Array.isArray(obj.findings)) {
     return {
       blocked: true,
       code: typeof obj.code === "string" ? obj.code : "SECRET_SCAN_BLOCKED",
@@ -361,59 +316,6 @@ export async function revokeWikiGardenSnapshot(
       params: { path: { tenantId, snapshotId } },
     },
   );
-}
-
-export async function publishWikiGardenToCompanion(
-  client: Pick<TeamHubClient, "api">,
-  tenantId: string,
-  body: components["schemas"]["PublishCompanionGardenRequest"],
-): Promise<WikiGardenHostedPublishOutcome> {
-  let captured: WikiGardenBlockedResponse | null = null;
-  const captureBlocked: Middleware = {
-    async onResponse({ response }) {
-      if (response.status === 422) {
-        try {
-          captured = extractBlockedGardenPayload(
-            await response.clone().json(),
-            "Publish blocked: potential secrets were detected.",
-          );
-        } catch {
-          captured = null;
-        }
-      }
-      return undefined;
-    },
-  };
-  try {
-    const result = await client.api.POST(
-      "/v0/tenants/{tenantId}/companion/gardens/publish",
-      {
-        body,
-        middleware: [captureBlocked],
-        params: { path: { tenantId } },
-      },
-    );
-    if (result.response.status === 422) {
-      const blocked =
-        captured ??
-        extractBlockedGardenPayload(
-          result.error,
-          "Publish blocked: potential secrets were detected.",
-        );
-      if (blocked) return { blocked: true, response: blocked };
-    }
-    if (!result.data) {
-      throw new Error("Hosted Public Garden publish returned no payload.");
-    }
-    return { blocked: false, garden: result.data };
-  } catch (error) {
-    if (captured) return { blocked: true, response: captured };
-    if (error instanceof TeamHubError && error.status === 422) {
-      const blocked = extractBlockedGardenPayload(error.details, error.message);
-      if (blocked) return { blocked: true, response: blocked };
-    }
-    throw error;
-  }
 }
 
 function triggerMarkdownDownload(
@@ -552,8 +454,14 @@ function GardenBlockedAlertCard({
       </div>
       <ul className="space-y-1.5 text-xs">
         {findings.map((finding) => {
-          const sevMsg = severityMessage(finding.severity ?? "");
-          const ruleMsg = secretRuleMessage(finding.rule ?? "");
+          const sevMsg = lookupMessage(
+            SEVERITY_MESSAGES,
+            finding.severity ?? "",
+          );
+          const ruleMsg = lookupMessage(
+            SECRET_RULE_MESSAGES,
+            finding.rule ?? "",
+          );
           const sevLabel = sevMsg ? t(sevMsg) : finding.severity;
           const ruleLabel = ruleMsg ? t(ruleMsg) : finding.rule;
           const matchedDocId =
@@ -644,13 +552,6 @@ export function WikiGardenExportDialog({
   const [snapshotGuideEnabled, setSnapshotGuideEnabled] = useState(false);
   const [createdSnapshot, setCreatedSnapshot] =
     useState<WikiGardenSnapshotSummary | null>(null);
-  const [publishedHostedGarden, setPublishedHostedGarden] = useState<
-    components["schemas"]["PublishCompanionGardenResponse"] | null
-  >(null);
-  const [hostedPublishError, setHostedPublishError] = useState<string | null>(
-    null,
-  );
-  const [hostedCopyState, setHostedCopyState] = useState<CopyState>("idle");
   const [snapshotBlocked, setSnapshotBlocked] =
     useState<WikiGardenBlockedResponse | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
@@ -662,13 +563,11 @@ export function WikiGardenExportDialog({
 
   const copyTimerRef = useRef<number | undefined>(undefined);
   const snapshotCopyTimerRef = useRef<number | undefined>(undefined);
-  const hostedCopyTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(
     () => () => {
       window.clearTimeout(copyTimerRef.current);
       window.clearTimeout(snapshotCopyTimerRef.current);
-      window.clearTimeout(hostedCopyTimerRef.current);
     },
     [],
   );
@@ -772,35 +671,11 @@ export function WikiGardenExportDialog({
     },
   });
 
-  const publishHostedMutation = useMutation({
-    mutationFn: () =>
-      publishWikiGardenToCompanion(client, tenantId, {
-        description: snapshotDescription.trim() || undefined,
-        local_only: false,
-        title: snapshotTitle.trim() || undefined,
-      }),
-    onError: (error) => {
-      setSnapshotBlocked(null);
-      setPublishedHostedGarden(null);
-      setHostedPublishError(
-        error instanceof TeamHubError && error.message
-          ? error.message
-          : t(m.gardenCompanionPublishFailed),
-      );
-    },
-    onSuccess: (outcome) => {
-      setHostedPublishError(null);
-      if (outcome.blocked) {
-        setPublishedHostedGarden(null);
-        setSnapshotBlocked(outcome.response);
-        return;
-      }
-      setSnapshotBlocked(null);
-      setPublishedHostedGarden(outcome.garden);
-      void queryClient.invalidateQueries({
-        queryKey: ["teamhub", tenantId, "companion"],
-      });
-    },
+  const companionPublish = useCompanionWikiGardenPublish({
+    description: snapshotDescription,
+    onBlocked: setSnapshotBlocked,
+    tenantId,
+    title: snapshotTitle,
   });
 
   const revokeSnapshotMutation = useMutation({
@@ -913,21 +788,6 @@ export function WikiGardenExportDialog({
     }
     snapshotCopyTimerRef.current = window.setTimeout(
       () => setSnapshotCopyState("idle"),
-      COPY_FEEDBACK_MS,
-    );
-  };
-
-  const handleCopyHostedLink = async (publicUrl: string | undefined) => {
-    if (!publicUrl) return;
-    window.clearTimeout(hostedCopyTimerRef.current);
-    try {
-      await navigator.clipboard.writeText(publicUrl);
-      setHostedCopyState("copied");
-    } catch {
-      setHostedCopyState("failed");
-    }
-    hostedCopyTimerRef.current = window.setTimeout(
-      () => setHostedCopyState("idle"),
       COPY_FEEDBACK_MS,
     );
   };
@@ -1243,7 +1103,10 @@ export function WikiGardenExportDialog({
                     data-testid="garden-redaction-pills"
                   >
                     {redactions.map((item) => {
-                      const kindMsg = redactionKindMessage(item.kind);
+                      const kindMsg = lookupMessage(
+                        REDACTION_KIND_MESSAGES,
+                        item.kind,
+                      );
                       const label = kindMsg ? t(kindMsg) : item.description;
                       return (
                         <span
@@ -1504,91 +1367,11 @@ export function WikiGardenExportDialog({
               </div>
             ) : null}
 
-            {publishedHostedGarden ? (
-              <div
-                className="rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] p-3 text-xs text-[var(--app-status-success-text)]"
-                data-testid="garden-companion-published-banner"
-                role="status"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-semibold">
-                    {t(m.gardenCompanionPublishedTitle)}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      className="h-auto min-h-11 sm:min-h-8"
-                      onClick={() =>
-                        void handleCopyHostedLink(
-                          publishedHostedGarden.public_url,
-                        )
-                      }
-                      size="compact"
-                      tone="secondary"
-                    >
-                      <Icon
-                        icon={
-                          hostedCopyState === "copied"
-                            ? CheckmarkCircle02Icon
-                            : Copy01Icon
-                        }
-                        size={13}
-                      />
-                      <span>
-                        {hostedCopyState === "copied"
-                          ? t(m.gardenCompanionCopiedLink)
-                          : hostedCopyState === "failed"
-                            ? t(m.gardenCopyFailed)
-                            : t(m.gardenCompanionCopyLink)}
-                      </span>
-                    </Button>
-                    {publishedHostedGarden.public_url ? (
-                      <a
-                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                        href={publishedHostedGarden.public_url}
-                        rel="noopener noreferrer"
-                        target="_blank"
-                      >
-                        <Icon icon={LinkSquare02Icon} size={13} />
-                        <span>{t(m.gardenCompanionOpenLink)}</span>
-                      </a>
-                    ) : null}
-                  </div>
-                </div>
-                <p className="mt-1 opacity-90">
-                  {t(m.gardenCompanionPublishedHint)}
-                </p>
-                {publishedHostedGarden.public_url ? (
-                  <code className="mt-2 block overflow-x-auto rounded border border-current/20 bg-app-surface px-2.5 py-1.5 font-mono text-[11px] text-app-ink">
-                    {publishedHostedGarden.public_url}
-                  </code>
-                ) : null}
-                <div className="mt-2">
-                  <RouterAwareWikiLink
-                    className="font-medium underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onBeforeNavigate={onClose}
-                    to={`/t/${encodeURIComponent(tenantId)}/settings/companion`}
-                  >
-                    {t(m.gardenCompanionManageLink)}
-                  </RouterAwareWikiLink>
-                </div>
-              </div>
-            ) : null}
-
-            {hostedPublishError ? (
-              <div
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]"
-                role="alert"
-              >
-                <span>{hostedPublishError}</span>
-                <RouterAwareWikiLink
-                  className="font-medium underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onBeforeNavigate={onClose}
-                  to={`/t/${encodeURIComponent(tenantId)}/settings/companion`}
-                >
-                  {t(m.gardenCompanionManageLink)}
-                </RouterAwareWikiLink>
-              </div>
-            ) : null}
+            <CompanionWikiGardenPublishBanner
+              onClose={onClose}
+              state={companionPublish}
+              tenantId={tenantId}
+            />
 
             {snapshotBlocked ? (
               <GardenBlockedAlertCard
@@ -1688,30 +1471,19 @@ export function WikiGardenExportDialog({
                   onChange={setSnapshotGuideEnabled}
                 />
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    className="h-auto min-h-11 sm:min-h-8"
+                  <CompanionWikiGardenPublishButton
                     disabled={
                       allowlistedItems.length === 0 ||
-                      publishHostedMutation.isPending ||
                       createSnapshotMutation.isPending
                     }
-                    onClick={() => publishHostedMutation.mutate()}
-                    size="compact"
-                    tone="secondary"
-                  >
-                    <Icon icon={CloudUploadIcon} size={14} />
-                    <span>
-                      {publishHostedMutation.isPending
-                        ? t(m.gardenCompanionPublishing)
-                        : t(m.gardenCompanionPublishAction)}
-                    </span>
-                  </Button>
+                    state={companionPublish}
+                  />
                   <Button
                     className="h-auto min-h-11 sm:min-h-8"
                     disabled={
                       allowlistedItems.length === 0 ||
                       createSnapshotMutation.isPending ||
-                      publishHostedMutation.isPending
+                      companionPublish.isPending
                     }
                     onClick={() => createSnapshotMutation.mutate()}
                     size="compact"

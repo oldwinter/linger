@@ -22,11 +22,6 @@ import {
   removePairedPhone,
 } from "@/features/settings/phone-queries";
 import {
-  SettingRow,
-  SettingsCard,
-  SettingsSection,
-} from "@/features/settings/settings-ui";
-import {
   activityPath,
   isLocalClient,
 } from "@/features/teamhub/network-observation";
@@ -45,6 +40,49 @@ import {
   updateCompanionConfig,
   type CompanionStatus,
 } from "./companion-queries";
+import {
+  CompanionCard,
+  CompanionRow,
+  CompanionSection,
+  CompanionSwitchRow,
+} from "./companion-ui";
+
+function RoutingTierCard({
+  address,
+  badge,
+  badgeTone,
+  dotTone,
+  hint,
+  title,
+}: {
+  address: string;
+  badge: string;
+  badgeTone: "neutral" | "success" | "warning";
+  dotTone: "neutral" | "success";
+  hint: string;
+  title: string;
+}) {
+  return (
+    <li className="rounded-xl border border-border bg-muted/40 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span
+          className={cn(
+            "inline-flex items-center gap-1.5",
+            "text-xs font-medium text-foreground",
+          )}
+        >
+          <StatusDot tone={dotTone} />
+          {title}
+        </span>
+        <StatusPill tone={badgeTone}>{badge}</StatusPill>
+      </div>
+      <p className="mt-1 text-[11px] text-muted-foreground">{hint}</p>
+      <p className="mt-1.5 truncate font-mono text-[11px] text-foreground">
+        {address}
+      </p>
+    </li>
+  );
+}
 
 export function CompanionRemoteSection({
   expert,
@@ -137,7 +175,7 @@ export function CompanionRemoteSection({
   const relayEnabledEffective = relay.enabled && !status.air_gapped;
 
   return (
-    <SettingsSection
+    <CompanionSection
       actions={
         <Button
           onClick={() => setPairingOpen(true)}
@@ -151,7 +189,7 @@ export function CompanionRemoteSection({
       description={t(m.remoteSectionDescription)}
       title={t(m.remoteSectionTitle)}
     >
-      <SettingsCard>
+      <CompanionCard>
         <div className="space-y-2.5 px-4 py-3">
           <p className="text-xs font-medium text-muted-foreground">
             {t(m.remoteTopologyHeading)}
@@ -160,153 +198,96 @@ export function CompanionRemoteSection({
             className="grid grid-cols-1 gap-2 sm:grid-cols-3"
             data-testid="companion-routing-topology"
           >
-            <li className="rounded-xl border border-border bg-muted/40 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-                  <StatusDot
-                    tone={lanAddresses.length > 0 ? "success" : "neutral"}
-                  />
-                  {t(m.remoteTierLanTitle)}
-                </span>
-                <StatusPill
-                  tone={lanAddresses.length > 0 ? "success" : "neutral"}
-                >
-                  {lanAddresses.length > 0
-                    ? t(m.remoteTierActiveBadge)
-                    : t(m.remoteTierStandbyBadge)}
-                </StatusPill>
-              </div>
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {t(m.remoteTierLanHint)}
-              </p>
-              <p className="mt-1.5 truncate font-mono text-[11px] text-foreground">
-                {lanAddresses[0] ?? t(m.remoteTierNotDetected)}
-              </p>
-            </li>
-
-            <li className="rounded-xl border border-border bg-muted/40 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-                  <StatusDot
-                    tone={tailscaleAddresses.length > 0 ? "success" : "neutral"}
-                  />
-                  {t(m.remoteTierTailscaleTitle)}
-                </span>
-                <StatusPill
-                  tone={tailscaleAddresses.length > 0 ? "success" : "neutral"}
-                >
-                  {tailscaleAddresses.length > 0
-                    ? t(m.remoteTierActiveBadge)
-                    : t(m.remoteTierStandbyBadge)}
-                </StatusPill>
-              </div>
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {t(m.remoteTierTailscaleHint)}
-              </p>
-              <p className="mt-1.5 truncate font-mono text-[11px] text-foreground">
-                {tailscaleAddresses[0] ?? t(m.remoteTierNotDetected)}
-              </p>
-            </li>
-
-            <li className="rounded-xl border border-border bg-muted/40 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-                  <StatusDot
-                    tone={
-                      relayEnabledEffective && relay.connected
-                        ? "success"
-                        : "neutral"
-                    }
-                  />
-                  {t(m.remoteTierRelayTitle)}
-                </span>
-                <StatusPill
-                  tone={
-                    status.air_gapped
-                      ? "warning"
-                      : relayEnabledEffective && relay.connected
-                        ? "success"
-                        : "neutral"
-                  }
-                >
-                  {status.air_gapped
-                    ? t(m.remoteTierBlockedBadge)
-                    : relayEnabledEffective
-                      ? relay.connected
-                        ? t(m.remoteTierConnectedBadge)
-                        : t(m.remoteTierStandbyBadge)
-                      : t(m.remoteTierOffBadge)}
-                </StatusPill>
-              </div>
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {t(m.remoteTierRelayHint)}
-              </p>
-              <p className="mt-1.5 truncate font-mono text-[11px] text-foreground">
-                {relay.relay_url || t(m.remoteTierOffBadge)}
-              </p>
-            </li>
+            <RoutingTierCard
+              address={lanAddresses[0] ?? t(m.remoteTierNotDetected)}
+              badge={
+                lanAddresses.length > 0
+                  ? t(m.remoteTierActiveBadge)
+                  : t(m.remoteTierStandbyBadge)
+              }
+              badgeTone={lanAddresses.length > 0 ? "success" : "neutral"}
+              dotTone={lanAddresses.length > 0 ? "success" : "neutral"}
+              hint={t(m.remoteTierLanHint)}
+              title={t(m.remoteTierLanTitle)}
+            />
+            <RoutingTierCard
+              address={tailscaleAddresses[0] ?? t(m.remoteTierNotDetected)}
+              badge={
+                tailscaleAddresses.length > 0
+                  ? t(m.remoteTierActiveBadge)
+                  : t(m.remoteTierStandbyBadge)
+              }
+              badgeTone={tailscaleAddresses.length > 0 ? "success" : "neutral"}
+              dotTone={tailscaleAddresses.length > 0 ? "success" : "neutral"}
+              hint={t(m.remoteTierTailscaleHint)}
+              title={t(m.remoteTierTailscaleTitle)}
+            />
+            <RoutingTierCard
+              address={relay.relay_url || t(m.remoteTierOffBadge)}
+              badge={
+                status.air_gapped
+                  ? t(m.remoteTierBlockedBadge)
+                  : relayEnabledEffective
+                    ? relay.connected
+                      ? t(m.remoteTierConnectedBadge)
+                      : t(m.remoteTierStandbyBadge)
+                    : t(m.remoteTierOffBadge)
+              }
+              badgeTone={
+                status.air_gapped
+                  ? "warning"
+                  : relayEnabledEffective && relay.connected
+                    ? "success"
+                    : "neutral"
+              }
+              dotTone={
+                relayEnabledEffective && relay.connected ? "success" : "neutral"
+              }
+              hint={t(m.remoteTierRelayHint)}
+              title={t(m.remoteTierRelayTitle)}
+            />
           </ol>
         </div>
 
-        <div className="px-4 py-3">
-          <label
-            className={cn(
-              "flex min-h-8 w-full items-center justify-between gap-4",
-              relaySwitchDisabled ? "cursor-default" : "cursor-pointer",
-            )}
-          >
-            <span className="flex min-w-0 flex-1 items-center gap-3">
-              <span className="flex size-8 shrink-0 items-center justify-center text-foreground/70">
-                <Icon icon={Shield01Icon} size={18} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-medium text-foreground">
-                  {t(m.remoteRelayToggleLabel)}
-                </span>
-                <span className="mt-0.5 block text-xs text-muted-foreground">
-                  {t(m.remoteRelayToggleDescription)}
-                </span>
-              </span>
-            </span>
-            <input
-              aria-checked={relayEnabledEffective}
-              aria-label={t(m.remoteRelayToggleLabel)}
-              checked={relayEnabledEffective}
-              className="agent-connector-switch"
-              disabled={relaySwitchDisabled}
-              onChange={(event) =>
-                toggleRelayMutation.mutate(event.target.checked)
-              }
-              role="switch"
-              type="checkbox"
-            />
-          </label>
-          {relay.static_public_key || (expert && spkiPins.length > 0) ? (
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              {relay.static_public_key ? (
-                <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px]">
-                  {t(m.remoteRelayKeyPinLabel, {
-                    digest: shortKeyDigest(relay.static_public_key),
-                  })}
-                </span>
+        <CompanionSwitchRow
+          checked={relayEnabledEffective}
+          description={t(m.remoteRelayToggleDescription)}
+          disabled={relaySwitchDisabled}
+          footer={
+            <>
+              {relay.static_public_key || (expert && spkiPins.length > 0) ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  {relay.static_public_key ? (
+                    <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px]">
+                      {t(m.remoteRelayKeyPinLabel, {
+                        digest: shortKeyDigest(relay.static_public_key),
+                      })}
+                    </span>
+                  ) : null}
+                  {expert && spkiPins.length > 0 ? (
+                    <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 text-[11px]">
+                      {t(m.remoteRelaySpkiPinsLabel, {
+                        count: spkiPins.length,
+                      })}
+                    </span>
+                  ) : null}
+                </div>
               ) : null}
-              {expert && spkiPins.length > 0 ? (
-                <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 text-[11px]">
-                  {t(m.remoteRelaySpkiPinsLabel, { count: spkiPins.length })}
-                </span>
+              {toggleRelayMutation.isError ? (
+                <div className="mt-2">
+                  <FormFeedback tone="danger">
+                    {toggleRelayMutation.error.message}
+                  </FormFeedback>
+                </div>
               ) : null}
-            </div>
-          ) : null}
-          {toggleRelayMutation.isError ? (
-            <div className="mt-2">
-              <FormFeedback tone="danger">
-                {toggleRelayMutation.error.message}
-              </FormFeedback>
-            </div>
-          ) : null}
-        </div>
+            </>
+          }
+          icon={<Icon icon={Shield01Icon} size={18} />}
+          label={t(m.remoteRelayToggleLabel)}
+          onChange={(checked) => toggleRelayMutation.mutate(checked)}
+        />
 
-        <SettingRow
+        <CompanionRow
           description={
             relayTraffic.sent > 0 || relayTraffic.received > 0
               ? t(m.remoteTrafficSummary, {
@@ -343,10 +324,10 @@ export function CompanionRemoteSection({
               <span>{t(m.remoteRelayRefreshAction)}</span>
             </Button>
           ) : null}
-        </SettingRow>
-      </SettingsCard>
+        </CompanionRow>
+      </CompanionCard>
 
-      <SettingsCard>
+      <CompanionCard>
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
           <div className="flex items-center gap-2">
             <Icon
@@ -396,6 +377,7 @@ export function CompanionRemoteSection({
                   <div className="flex flex-wrap items-center gap-2">
                     {phone.status === "pending" ? (
                       <Button
+                        data-voice-risk="confirm"
                         loading={approvePhoneMutation.isPending}
                         onClick={() => approvePhoneMutation.mutate(phone.id)}
                         size="compact"
@@ -415,7 +397,7 @@ export function CompanionRemoteSection({
                           {t(commonMessages.cancel)}
                         </Button>
                         <Button
-                          data-voice-risk="never"
+                          data-voice-risk="confirm"
                           loading={revokePhoneMutation.isPending}
                           onClick={() => revokePhoneMutation.mutate(phone.id)}
                           size="compact"
@@ -426,7 +408,7 @@ export function CompanionRemoteSection({
                       </>
                     ) : (
                       <Button
-                        data-voice-risk="never"
+                        data-voice-risk="confirm"
                         onClick={() => setConfirmRevokeId(phone.id)}
                         size="compact"
                         tone="ghost"
@@ -441,7 +423,7 @@ export function CompanionRemoteSection({
             })}
           </ul>
         )}
-      </SettingsCard>
+      </CompanionCard>
 
       {pairingOpen ? (
         <PhonePairingDialog
@@ -455,6 +437,6 @@ export function CompanionRemoteSection({
           }}
         />
       ) : null}
-    </SettingsSection>
+    </CompanionSection>
   );
 }

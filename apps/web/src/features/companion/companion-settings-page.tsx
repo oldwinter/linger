@@ -80,9 +80,9 @@ export function CompanionSettingsPage() {
             aria-label={t(m.airGapTitle)}
             className={cn(
               "rounded-2xl border p-4",
-              status.air_gapped
-                ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]"
-                : "border-border bg-card shadow-outline",
+              status.air_gapped && "border-[var(--app-status-warning-border)]",
+              status.air_gapped && "bg-[var(--app-status-warning-surface)]",
+              !status.air_gapped && "border-border bg-card shadow-outline",
             )}
             data-air-gapped={status.air_gapped ? "true" : "false"}
             data-testid="companion-airgap-bar"

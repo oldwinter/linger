@@ -1,5 +1,4 @@
 import {
-  Alert02Icon,
   ArrowTurnBackwardIcon,
   Clock01Icon,
   CloudUploadIcon,
@@ -19,17 +18,10 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
 import { StatusDot } from "@/features/local-computer/computer-row";
-import {
-  SettingRow,
-  SettingsCard,
-  SettingsSection,
-  SettingsStatusBadge,
-} from "@/features/settings/settings-ui";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
@@ -55,6 +47,15 @@ import {
   CompanionRecoveryDialog,
   type CompanionRecoveryDialogMode,
 } from "./companion-recovery-dialog";
+import {
+  CompanionCard,
+  CompanionRow,
+  CompanionSecretBlockedCard,
+  CompanionSection,
+  CompanionSegmentedTabs,
+  CompanionStatusBadge,
+  CompanionSwitchRow,
+} from "./companion-ui";
 
 export function CompanionSyncSection({
   expert,
@@ -219,61 +220,37 @@ export function CompanionSyncSection({
     : [];
 
   return (
-    <SettingsSection
+    <CompanionSection
       description={t(m.syncSectionDescription)}
       meta={
         status.open_conflict_count > 0 ? (
-          <SettingsStatusBadge tone="warning">
+          <CompanionStatusBadge tone="warning">
             {t(m.syncConflictsOpenBadge, { count: status.open_conflict_count })}
-          </SettingsStatusBadge>
+          </CompanionStatusBadge>
         ) : null
       }
       title={t(m.syncSectionTitle)}
     >
-      <SettingsCard>
-        <div className="px-4 py-3">
-          <label
-            className={cn(
-              "flex min-h-8 w-full items-center justify-between gap-4",
-              syncDisabled ? "cursor-default" : "cursor-pointer",
-            )}
-          >
-            <span className="flex min-w-0 flex-1 items-center gap-3">
-              <span className="flex size-8 shrink-0 items-center justify-center text-foreground/70">
-                <Icon icon={CloudUploadIcon} size={18} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-medium text-foreground">
-                  {t(m.syncToggleLabel)}
-                </span>
-                <span className="mt-0.5 block text-xs text-muted-foreground">
-                  {t(m.syncToggleDescription)}
-                </span>
-              </span>
-            </span>
-            <input
-              aria-checked={status.sync_enabled && !status.air_gapped}
-              aria-label={t(m.syncToggleLabel)}
-              checked={status.sync_enabled && !status.air_gapped}
-              className="agent-connector-switch"
-              disabled={syncDisabled}
-              onChange={(event) =>
-                toggleSyncMutation.mutate(event.target.checked)
-              }
-              role="switch"
-              type="checkbox"
-            />
-          </label>
-          {toggleSyncMutation.isError ? (
-            <div className="mt-2">
-              <FormFeedback tone="danger">
-                {toggleSyncMutation.error.message}
-              </FormFeedback>
-            </div>
-          ) : null}
-        </div>
+      <CompanionCard>
+        <CompanionSwitchRow
+          checked={status.sync_enabled && !status.air_gapped}
+          description={t(m.syncToggleDescription)}
+          disabled={syncDisabled}
+          footer={
+            toggleSyncMutation.isError ? (
+              <div className="mt-2">
+                <FormFeedback tone="danger">
+                  {toggleSyncMutation.error.message}
+                </FormFeedback>
+              </div>
+            ) : null
+          }
+          icon={<Icon icon={CloudUploadIcon} size={18} />}
+          label={t(m.syncToggleLabel)}
+          onChange={(checked) => toggleSyncMutation.mutate(checked)}
+        />
 
-        <SettingRow
+        <CompanionRow
           description={
             <span className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5">
@@ -336,36 +313,12 @@ export function CompanionSyncSection({
                 </div>
               ) : null}
               {syncBlocked ? (
-                <div
-                  className="mt-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-3 text-xs text-[var(--app-status-danger-text)]"
-                  role="alert"
-                >
-                  <div className="flex items-start gap-2">
-                    <Icon
-                      className="mt-0.5 shrink-0"
-                      icon={Alert02Icon}
-                      size={15}
-                    />
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <p className="font-semibold">{t(m.syncBlockedTitle)}</p>
-                      <p className="opacity-90">{t(m.syncBlockedSummary)}</p>
-                      <ul className="space-y-1">
-                        {syncBlocked.findings.map((finding) => (
-                          <li
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 font-mono text-[11px] text-foreground"
-                            key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
-                          >
-                            <span className="[overflow-wrap:anywhere]">
-                              {finding.masked_location}
-                            </span>
-                            <span className="text-muted-foreground">
-                              {finding.severity} · {finding.rule}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
+                <div className="mt-2">
+                  <CompanionSecretBlockedCard
+                    blocked={syncBlocked}
+                    summary={t(m.syncBlockedSummary)}
+                    title={t(m.syncBlockedTitle)}
+                  />
                 </div>
               ) : null}
             </div>
@@ -404,10 +357,10 @@ export function CompanionSyncSection({
               {syncMutation.isPending ? t(m.syncingAction) : t(m.syncNowAction)}
             </span>
           </Button>
-        </SettingRow>
+        </CompanionRow>
 
         {desktopBridge && desktopSettings.data ? (
-          <SettingRow
+          <CompanionRow
             description={
               desktopSettings.data.encryptionAvailable
                 ? desktopSettings.data.hasCachedVaultKey
@@ -473,7 +426,7 @@ export function CompanionSyncSection({
                 </Button>
               )
             ) : null}
-          </SettingRow>
+          </CompanionRow>
         ) : null}
 
         {expert &&
@@ -490,38 +443,15 @@ export function CompanionSyncSection({
                   {t(m.syncAuthDescription)}
                 </p>
               </div>
-              <div
-                aria-label={t(m.syncAuthHeading)}
-                className="inline-flex items-center gap-1 rounded-xl border border-border bg-muted/40 p-1"
-                role="tablist"
-              >
-                <button
-                  aria-selected={authAction === "login"}
-                  className={
-                    authAction === "login"
-                      ? "rounded-lg bg-background px-2.5 py-1 text-xs font-medium text-foreground shadow-xs"
-                      : "rounded-lg px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-                  }
-                  onClick={() => setAuthAction("login")}
-                  role="tab"
-                  type="button"
-                >
-                  {t(m.syncAuthModeLogin)}
-                </button>
-                <button
-                  aria-selected={authAction === "register"}
-                  className={
-                    authAction === "register"
-                      ? "rounded-lg bg-background px-2.5 py-1 text-xs font-medium text-foreground shadow-xs"
-                      : "rounded-lg px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-                  }
-                  onClick={() => setAuthAction("register")}
-                  role="tab"
-                  type="button"
-                >
-                  {t(m.syncAuthModeRegister)}
-                </button>
-              </div>
+              <CompanionSegmentedTabs
+                ariaLabel={t(m.syncAuthHeading)}
+                items={[
+                  { id: "login", label: t(m.syncAuthModeLogin) },
+                  { id: "register", label: t(m.syncAuthModeRegister) },
+                ]}
+                onChange={setAuthAction}
+                value={authAction}
+              />
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field
@@ -567,10 +497,10 @@ export function CompanionSyncSection({
             </div>
           </div>
         ) : null}
-      </SettingsCard>
+      </CompanionCard>
 
       {expert ? (
-        <SettingsCard>
+        <CompanionCard>
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
             <div className="flex items-center gap-2">
               <Icon
@@ -582,11 +512,11 @@ export function CompanionSyncSection({
                 {t(m.syncConflictsHeading)}
               </h3>
               {status.open_conflict_count > 0 ? (
-                <SettingsStatusBadge tone="warning">
+                <CompanionStatusBadge tone="warning">
                   {t(m.syncConflictsOpenBadge, {
                     count: status.open_conflict_count,
                   })}
-                </SettingsStatusBadge>
+                </CompanionStatusBadge>
               ) : null}
             </div>
             <Button
@@ -654,11 +584,11 @@ export function CompanionSyncSection({
               ))}
             </ul>
           )}
-        </SettingsCard>
+        </CompanionCard>
       ) : null}
 
       {expert ? (
-        <SettingsCard>
+        <CompanionCard>
           <div className="px-4 py-3">
             <div className="flex items-center gap-2">
               <Icon
@@ -736,7 +666,7 @@ export function CompanionSyncSection({
               ))}
             </ul>
           )}
-        </SettingsCard>
+        </CompanionCard>
       ) : null}
 
       {recoveryMode ? (
@@ -803,6 +733,6 @@ export function CompanionSyncSection({
           </div>
         </ModalDialog>
       ) : null}
-    </SettingsSection>
+    </CompanionSection>
   );
 }
