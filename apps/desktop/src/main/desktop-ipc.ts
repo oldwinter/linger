@@ -1370,11 +1370,10 @@ export class DesktopIpcModule implements Module {
     }
 
     const piPrewarmer = this.#piPrewarmer;
-    if (piPrewarmer) {
-      handleMainFrame(IPC.piRuntimePrewarm, (reason) => {
-        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
-      });
-    }
+    if (piPrewarmer)
+      handleMainFrame(IPC.piRuntimePrewarm, (reason) =>
+        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`),
+      );
 
     handleMainFrame(IPC.localGatewayGetInstallSpec, () =>
       getMagpieInstallSpec(),

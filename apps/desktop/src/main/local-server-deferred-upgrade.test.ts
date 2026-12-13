@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import { NODE_RUNTIME_VERSION } from "../../../../scripts/local-computer-node-distributions.mjs";
 import { ConfigStore } from "./config.js";
 import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
+import { buildStagedRuntimeEnv } from "./deferred-upgrade-wiring.js";
 import { LocalServerModule } from "./local-server.js";
 import { EventBus, ModuleHost } from "./modules.js";
 import {
@@ -354,6 +355,150 @@ describe("LocalServerModule deferred Shell source upgrade", () => {
       expect(localServer.hasDeferredSourceUpgrade()).toBe(true);
       expect(commitSeed).not.toHaveBeenCalled();
       expect(onSwitchCompleted).not.toHaveBeenCalled();
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("forwards staged LINGER_COMPUTER_TOOLS_DIR, LINGER_TOOLS_NODE_PATH, and LINGER_WINDOWS_RUNTIME_DIR into installer.js env (Round-2 Polish #1)", async () => {
+    const root = tempDirectory();
+    const home = path.join(root, "home");
+    const installerDirectory = path.join(root, "installer");
+    const stagedTools = path.join(
+      home,
+      "store",
+      "runtime",
+      "computer-tools",
+      "abc",
+    );
+    const stagedNode = path.join(
+      home,
+      "store",
+      "runtime",
+      "node",
+      "abc",
+      "node",
+    );
+    const stagedWinRuntime = path.join(
+      home,
+      "store",
+      "runtime",
+      "win-runtime",
+      "abc",
+    );
+    mkdirSync(installerDirectory, { recursive: true });
+    mkdirSync(stagedTools, { recursive: true });
+    mkdirSync(path.dirname(stagedNode), { recursive: true });
+    mkdirSync(stagedWinRuntime, { recursive: true });
+    writeFileSync(stagedNode, "#!/bin/sh\n", "utf8");
+
+    expect(
+      buildStagedRuntimeEnv({
+        computerToolsDir: stagedTools,
+        toolsNodePath: stagedNode,
+        windowsRuntimeDir: stagedWinRuntime,
+      }),
+    ).toEqual({
+      LINGER_COMPUTER_TOOLS_DIR: stagedTools,
+      LINGER_TOOLS_NODE_PATH: stagedNode,
+      LINGER_WINDOWS_RUNTIME_DIR: stagedWinRuntime,
+    });
+
+    const oldRepo = createValidRepo(path.join(root, "old-source"));
+    const capturedEnvFile = path.join(installerDirectory, "captured-env.json");
+    writeFileSync(
+      path.join(installerDirectory, "installer.js"),
+      `
+const fs = require("node:fs");
+const path = require("node:path");
+fs.writeFileSync(${JSON.stringify(capturedEnvFile)}, JSON.stringify({
+  toolsDir: process.env.LINGER_COMPUTER_TOOLS_DIR || "",
+  toolsNode: process.env.LINGER_TOOLS_NODE_PATH || "",
+  winRuntime: process.env.LINGER_WINDOWS_RUNTIME_DIR || "",
+}));
+process.stdout.write(JSON.stringify({ ok: true, origin: "http://localhost:3000" }) + "\\n");
+`,
+    );
+    writeFileSync(
+      path.join(installerDirectory, "package.json"),
+      '{"type":"commonjs"}',
+    );
+    const node = path.join(home, "desktop", "node", `v${NODE_RUNTIME_VERSION}`);
+    mkdirSync(path.join(node, "bin"), { recursive: true });
+    fixtureNode(path.join(node, "bin", "node"));
+
+    mkdirSync(path.join(home, "desktop"), { recursive: true });
+    writeFileSync(
+      path.join(home, "desktop", "local-server.json"),
+      JSON.stringify({
+        home,
+        repo: oldRepo,
+        origin: "http://localhost:3000",
+        version: "0.16.19",
+      }),
+    );
+    writeAppliedInstance(home, true);
+
+    const localServer = new LocalServerModule({
+      home,
+      version: "0.16.20",
+      installerDirectory,
+      platform: "linux",
+      arch: "x64",
+      pollMs: 10,
+      signIn: async () => {},
+      fetch: async () => new Response("ok", { status: 200 }),
+      stagedRuntimeEnv: () =>
+        buildStagedRuntimeEnv({
+          computerToolsDir: stagedTools,
+          toolsNodePath: stagedNode,
+          windowsRuntimeDir: stagedWinRuntime,
+        }),
+    });
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("WindowManager"),
+          setServer: vi.fn(() => true),
+          hide: vi.fn(),
+          loadServer: vi.fn(),
+          showStarting: vi.fn(),
+          showUpdating: vi.fn(),
+          showStartFailed: vi.fn(),
+        } as never,
+        {
+          ...stubModule("Enrollment"),
+          unenroll: vi.fn(async () => {}),
+        } as never,
+        localServer,
+      ],
+      {
+        config: new ConfigStore(path.join(root, "config.json"), {
+          serverUrl: "http://localhost:3000",
+          computerId: "cmp_1",
+        }),
+        bus: new EventBus(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      },
+    );
+
+    await host.start();
+    try {
+      await vi.waitFor(() => expect(existsSync(capturedEnvFile)).toBe(true), {
+        timeout: 5_000,
+      });
+      const captured = JSON.parse(readFileSync(capturedEnvFile, "utf8")) as {
+        toolsDir: string;
+        toolsNode: string;
+        winRuntime: string;
+      };
+      expect(captured).toEqual({
+        toolsDir: stagedTools,
+        toolsNode: stagedNode,
+        winRuntime: stagedWinRuntime,
+      });
     } finally {
       await host.stop("quit");
     }
