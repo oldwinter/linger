@@ -1,4 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises";
 import {
   encodeExecutionContextRef,
   type ExecutionContextRef,
@@ -8,11 +7,22 @@ import type { AgentLogger } from "../observability/agent-log.js";
 
 export const RESTART_RESTORE_CONCURRENCY = 20;
 export const RESTART_RESTORE_RETRY_DELAY_MS = 5_000;
+/**
+ * Grace window for a connected Local Computer whose target Runtime has not yet
+ * finished cold-start diagnostics (typically 12-25s, or longer across a daemon
+ * reload). Retries use exponential backoff and wake immediately on ready events.
+ */
+export const RESTART_RESTORE_RUNTIME_UNAVAILABLE_WINDOW_MS = 90_000;
+export const RESTART_RESTORE_RUNTIME_UNAVAILABLE_INITIAL_DELAY_MS = 2_000;
+export const RESTART_RESTORE_RUNTIME_UNAVAILABLE_MAX_DELAY_MS = 16_000;
 /** TeamHub's recently-used window: a Context parked longer is no longer recent. */
 export const RESTART_RESTORE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+const MAX_RUNTIME_UNAVAILABLE_READY_WAKES = 16;
+const ZERO_DELAY_RUNTIME_UNAVAILABLE_MAX_RETRIES = 8;
+
 export type RestartRestoreAdmission =
-  | { readonly status: "eligible" }
+  | { readonly status: "eligible"; readonly computerId?: string }
   | { readonly status: "ineligible" }
   | { readonly status: "offline"; readonly computerId: string };
 
@@ -25,6 +35,17 @@ export interface RestartRestoreDeps {
   /** Never waits for a Computer: an offline one is parked until it is ready. */
   admit(ref: Readonly<ExecutionContextRef>): Promise<RestartRestoreAdmission>;
   isRecoverableFailure(error: unknown): boolean;
+  /**
+   * True when the Local Computer is online but the target Runtime is still
+   * initializing (or mid-reconnect). Retried across the startup grace window
+   * with exponential backoff and immediate Computer-ready wakeups.
+   */
+  isRuntimeUnavailableFailure?: (error: unknown) => boolean;
+  /**
+   * True when activation was permanently rejected as ineligible (e.g. HTTP 409
+   * for a terminated Task) and must be skipped without retrying.
+   */
+  isIneligibleFailure?: (error: unknown) => boolean;
   subscribeLocalComputerReady(
     listener: (computerId: string) => void,
   ): () => void;
@@ -32,12 +53,23 @@ export interface RestartRestoreDeps {
   signal: AbortSignal;
   concurrency?: number;
   retryDelayMs?: number;
+  runtimeUnavailableWindowMs?: number;
+  runtimeUnavailableInitialDelayMs?: number;
+  runtimeUnavailableMaxDelayMs?: number;
   windowMs?: number;
 }
 
 type AttemptOutcome =
   | { readonly status: "restored" | "skipped" | "failed" | "ineligible" }
   | { readonly status: "offline"; readonly computerId: string };
+
+type WaitResult = "timeout" | "woken" | "stopped";
+
+interface ActiveWait {
+  readonly computerId?: string;
+  readonly wakeOnReady: boolean;
+  finish(result: WaitResult): void;
+}
 
 /**
  * Restores recently used Contexts after an Agent Service restart. Activation
@@ -93,12 +125,32 @@ export const restoreRecentlyUsedContexts = async (
   // Offline candidates wait per Computer; one ready event restores each once.
   // The parked set is dropped when the recently-used window has passed.
   const windowMs = deps.windowMs ?? RESTART_RESTORE_WINDOW_MS;
+  const runtimeUnavailableWindowMs =
+    deps.runtimeUnavailableWindowMs ??
+    RESTART_RESTORE_RUNTIME_UNAVAILABLE_WINDOW_MS;
+  const runtimeUnavailableInitialDelayMs =
+    deps.runtimeUnavailableInitialDelayMs ??
+    RESTART_RESTORE_RUNTIME_UNAVAILABLE_INITIAL_DELAY_MS;
+  const runtimeUnavailableMaxDelayMs =
+    deps.runtimeUnavailableMaxDelayMs ??
+    RESTART_RESTORE_RUNTIME_UNAVAILABLE_MAX_DELAY_MS;
   const parked = new Map<string, Map<string, Readonly<ExecutionContextRef>>>();
+  const activeWaits = new Set<ActiveWait>();
+  const readyEpochs = new Map<string, number>();
+  let anyReadyEpoch = 0;
   let unsubscribe: (() => void) | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let initialPassDone = false;
   let pendingDeferred = 0;
+  let activeRuntimeUnavailable = 0;
   let abortListening = false;
+  let stopped = false;
+
+  const readyEpoch = (computerId?: string): number =>
+    computerId === undefined
+      ? anyReadyEpoch
+      : (readyEpochs.get(computerId) ?? 0);
+
   const releaseSubscription = () => {
     unsubscribe?.();
     unsubscribe = undefined;
@@ -111,70 +163,198 @@ export const restoreRecentlyUsedContexts = async (
     signal.removeEventListener("abort", stop);
   };
   const ensureAbortListener = () => {
-    if (abortListening || signal.aborted) return;
+    if (abortListening || signal.aborted || stopped) return;
     abortListening = true;
     signal.addEventListener("abort", stop, { once: true });
   };
   const stop = () => {
+    stopped = true;
     releaseSubscription();
     parked.clear();
+    for (const wait of [...activeWaits]) wait.finish("stopped");
     removeAbortListener();
   };
   const releaseIfIdle = () => {
-    if (parked.size !== 0) return;
+    if (
+      parked.size !== 0 ||
+      pendingDeferred !== 0 ||
+      activeRuntimeUnavailable !== 0
+    ) {
+      return;
+    }
     releaseSubscription();
-    if (initialPassDone && pendingDeferred === 0) removeAbortListener();
+    if (initialPassDone) removeAbortListener();
   };
   const ensureSubscription = () => {
+    if (stopped || signal.aborted || performance.now() - startedAt >= windowMs)
+      return;
     ensureAbortListener();
     unsubscribe ??= deps.subscribeLocalComputerReady(onComputerReady);
     if (expiry) return;
-    expiry = setTimeout(stop, windowMs - (performance.now() - startedAt));
+    expiry = setTimeout(
+      stop,
+      Math.max(0, windowMs - (performance.now() - startedAt)),
+    );
     expiry.unref?.();
   };
   ensureAbortListener();
 
+  const waitForRetry = (
+    waitMs: number,
+    wakeOnReady: boolean,
+    computerId?: string,
+  ): Promise<WaitResult> => {
+    if (stopped || signal.aborted) return Promise.resolve("stopped");
+    if (wakeOnReady) ensureSubscription();
+    return new Promise<WaitResult>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const entry: ActiveWait = {
+        ...(computerId === undefined ? {} : { computerId }),
+        wakeOnReady,
+        finish(result) {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          activeWaits.delete(entry);
+          resolve(result);
+        },
+      };
+      activeWaits.add(entry);
+      timer = setTimeout(() => entry.finish("timeout"), Math.max(0, waitMs));
+      timer.unref?.();
+    });
+  };
+
   const attempt = async (
     ref: Readonly<ExecutionContextRef>,
   ): Promise<AttemptOutcome> => {
-    for (let attemptNumber = 1; ; attemptNumber += 1) {
-      let error: unknown;
-      try {
-        // Re-admit every attempt: the Agent may have switched placement or
-        // Computer since the Context was listed, parked, or last retried.
-        const admission = await deps.admit(ref);
-        if (signal.aborted) return { status: "skipped" };
-        if (admission.status === "ineligible") return { status: "ineligible" };
-        if (admission.status === "offline") return admission;
-        const outcome = await deps.restore(ref);
-        if (outcome.status !== "failed") return { status: outcome.status };
-        error = outcome.error;
-      } catch (thrown) {
-        error = thrown;
-      }
-      if (signal.aborted) return { status: "skipped" };
-      const recoverable =
-        attemptNumber === 1 && deps.isRecoverableFailure(error);
-      if (recoverable) {
-        try {
-          await delay(
-            deps.retryDelayMs ?? RESTART_RESTORE_RETRY_DELAY_MS,
-            undefined,
-            {
-              signal,
-              ref: false,
-            },
-          );
-        } catch {
-          return { status: "skipped" };
+    let firstRuntimeUnavailableAt: number | undefined;
+    let runtimeUnavailableTimerRetries = 0;
+    let runtimeUnavailableWakeRetries = 0;
+    let recoverableRetries = 0;
+    let trackingRuntimeUnavailable = false;
+    try {
+      for (;;) {
+        if (stopped || signal.aborted) return { status: "skipped" };
+        let computerId: string | undefined;
+        let readyEpochBefore = anyReadyEpoch;
+        // Hold a concurrency slot only during the admission + restore attempt,
+        // never while sleeping for a retry, so slow-probing runtimes do not
+        // head-of-line block already-ready runtimes.
+        const step = await limiter.run(
+          async (): Promise<
+            | { readonly done: true; readonly outcome: AttemptOutcome }
+            | { readonly done: false; readonly error: unknown }
+          > => {
+            if (stopped || signal.aborted) {
+              return { done: true, outcome: { status: "skipped" } };
+            }
+            try {
+              // Re-admit every attempt: the Agent may have switched placement or
+              // Computer since the Context was listed, parked, or last retried.
+              const admission = await deps.admit(ref);
+              if (stopped || signal.aborted) {
+                return { done: true, outcome: { status: "skipped" } };
+              }
+              if (admission.status === "ineligible") {
+                return { done: true, outcome: { status: "ineligible" } };
+              }
+              if (admission.status === "offline") {
+                return { done: true, outcome: admission };
+              }
+              computerId = admission.computerId;
+              readyEpochBefore = readyEpoch(computerId);
+              const outcome = await deps.restore(ref);
+              if (outcome.status !== "failed") {
+                return { done: true, outcome: { status: outcome.status } };
+              }
+              return { done: false, error: outcome.error };
+            } catch (thrown) {
+              return { done: false, error: thrown };
+            }
+          },
+        );
+        if (step.done) return step.outcome;
+        const { error } = step;
+        if (stopped || signal.aborted) return { status: "skipped" };
+        if (deps.isIneligibleFailure?.(error)) {
+          return { status: "ineligible" };
         }
-        continue;
+        if (deps.isRuntimeUnavailableFailure?.(error)) {
+          const now = performance.now();
+          if (!trackingRuntimeUnavailable) {
+            trackingRuntimeUnavailable = true;
+            activeRuntimeUnavailable += 1;
+            ensureSubscription();
+          }
+          firstRuntimeUnavailableAt ??= now;
+          const remainingGraceMs = Math.min(
+            runtimeUnavailableWindowMs - (now - firstRuntimeUnavailableAt),
+            windowMs - (now - startedAt),
+          );
+          // A runtime diagnostic / Computer ready event arrived while restore()
+          // was running; retry immediately without sleeping through a backoff.
+          if (
+            remainingGraceMs > 0 &&
+            readyEpoch(computerId) !== readyEpochBefore &&
+            runtimeUnavailableWakeRetries < MAX_RUNTIME_UNAVAILABLE_READY_WAKES
+          ) {
+            runtimeUnavailableWakeRetries += 1;
+            continue;
+          }
+          const canScheduleTimerRetry =
+            remainingGraceMs > 0 &&
+            (runtimeUnavailableInitialDelayMs > 0 ||
+              runtimeUnavailableTimerRetries <
+                ZERO_DELAY_RUNTIME_UNAVAILABLE_MAX_RETRIES);
+          if (canScheduleTimerRetry) {
+            const backoffMs = Math.min(
+              runtimeUnavailableMaxDelayMs,
+              runtimeUnavailableInitialDelayMs *
+                2 ** Math.min(runtimeUnavailableTimerRetries, 10),
+            );
+            const wakeOnReady =
+              runtimeUnavailableWakeRetries <
+              MAX_RUNTIME_UNAVAILABLE_READY_WAKES;
+            const waitResult = await waitForRetry(
+              Math.min(backoffMs, remainingGraceMs),
+              wakeOnReady,
+              computerId,
+            );
+            if (waitResult === "stopped") return { status: "skipped" };
+            if (waitResult === "woken") {
+              runtimeUnavailableWakeRetries += 1;
+            } else {
+              runtimeUnavailableTimerRetries += 1;
+            }
+            continue;
+          }
+        } else if (
+          recoverableRetries === 0 &&
+          deps.isRecoverableFailure(error)
+        ) {
+          recoverableRetries += 1;
+          const waitResult = await waitForRetry(
+            deps.retryDelayMs ?? RESTART_RESTORE_RETRY_DELAY_MS,
+            false,
+          );
+          if (waitResult === "stopped") return { status: "skipped" };
+          continue;
+        }
+        logger.log("warn", "manager.restart_restore_failed", {
+          contextKey: encodeExecutionContextRef(ref),
+          error,
+        });
+        return { status: "failed" };
       }
-      logger.log("warn", "manager.restart_restore_failed", {
-        contextKey: encodeExecutionContextRef(ref),
-        error,
-      });
-      return { status: "failed" };
+    } finally {
+      if (trackingRuntimeUnavailable) {
+        activeRuntimeUnavailable -= 1;
+      }
     }
   };
 
@@ -182,7 +362,8 @@ export const restoreRecentlyUsedContexts = async (
     ref: Readonly<ExecutionContextRef>,
     computerId: string,
   ): void => {
-    if (signal.aborted || performance.now() - startedAt >= windowMs) return;
+    if (stopped || signal.aborted || performance.now() - startedAt >= windowMs)
+      return;
     let waiting = parked.get(computerId);
     if (!waiting) {
       waiting = new Map();
@@ -198,15 +379,26 @@ export const restoreRecentlyUsedContexts = async (
     outcome: AttemptOutcome,
   ): AttemptOutcome => {
     if (outcome.status === "offline") park(ref, outcome.computerId);
+    releaseIfIdle();
     return outcome;
   };
 
   function onComputerReady(computerId: string): void {
+    if (stopped || signal.aborted) return;
+    readyEpochs.set(computerId, (readyEpochs.get(computerId) ?? 0) + 1);
+    anyReadyEpoch += 1;
+    for (const wait of [...activeWaits]) {
+      if (
+        wait.wakeOnReady &&
+        (wait.computerId === undefined || wait.computerId === computerId)
+      ) {
+        wait.finish("woken");
+      }
+    }
     const waiting = parked.get(computerId);
-    if (!waiting || signal.aborted) return;
+    if (!waiting) return;
     // Removed before dispatch: a later reconnect never repeats this restore.
     parked.delete(computerId);
-    releaseIfIdle();
     const deferredStartedAt = performance.now();
     const deferred = [...waiting.values()];
     pendingDeferred += 1;
@@ -214,18 +406,19 @@ export const restoreRecentlyUsedContexts = async (
     // again under its current Computer and waits for the next ready event.
     // attempt never throws: it logs and reports each Context's failure.
     void Promise.all(
-      deferred.map((ref) =>
-        limiter.run(async () => settle(ref, await attempt(ref))),
-      ),
+      deferred.map(async (ref) => settle(ref, await attempt(ref))),
     )
       .then(
         (outcomes) => {
-          if (signal.aborted) return;
+          if (stopped || signal.aborted) return;
           logger.log("info", "manager.restart_restore_deferred_restored", {
             computerId,
             count: deferred.length,
             restoredCount: outcomes.filter((o) => o.status === "restored")
               .length,
+            ineligibleCount: outcomes.filter((o) => o.status === "ineligible")
+              .length,
+            offlineCount: outcomes.filter((o) => o.status === "offline").length,
             failedCount: outcomes.filter((o) => o.status === "failed").length,
             durationMs: performance.now() - deferredStartedAt,
           });
@@ -242,18 +435,16 @@ export const restoreRecentlyUsedContexts = async (
 
   try {
     await Promise.all(
-      refs.map((ref) =>
-        limiter.run(async () => {
-          if (signal.aborted) return;
-          count(settle(ref, await attempt(ref)).status);
-        }),
-      ),
+      refs.map(async (ref) => {
+        if (stopped || signal.aborted) return;
+        count(settle(ref, await attempt(ref)).status);
+      }),
     );
   } finally {
     initialPassDone = true;
     releaseIfIdle();
   }
-  if (signal.aborted) return;
+  if (stopped || signal.aborted) return;
   logger.log("info", "manager.restart_restore_completed", {
     ...counts,
     durationMs: performance.now() - startedAt,

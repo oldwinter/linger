@@ -918,11 +918,9 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
   });
 
   it("restoreRecentlyUsedContexts cleans up both ready subscriptions and AbortSignal listeners on drain or abort (executor-restart-restore-listener-cleanup)", async () => {
-    const keyStateArb = fc.constantFrom<"restored" | "offline" | "ineligible">(
-      "restored",
-      "offline",
-      "ineligible",
-    );
+    const keyStateArb = fc.constantFrom<
+      "restored" | "offline" | "ineligible" | "runtime_unavailable" | "conflict"
+    >("restored", "offline", "ineligible", "runtime_unavailable", "conflict");
 
     await fc.assert(
       fc.asyncProperty(
@@ -942,7 +940,14 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
           const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
 
           let computerOnline = false;
+          let runtimeReady = false;
           const stateByKey = new Map(keys.map((k, i) => [k, states[i]!]));
+          const runtimeUnavailableErr = new Error("runtime_unavailable");
+          const conflictErr = new TeamHubRuntimeStateError(
+            409,
+            "conflict",
+            "AGENT_RUNTIME_CONFLICT",
+          );
 
           const deps: RestartRestoreDeps = {
             listRecentlyUsed: async () => keys,
@@ -952,10 +957,21 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
               if (kind === "offline" && !computerOnline) {
                 return { status: "offline", computerId: "comp-1" };
               }
-              return { status: "eligible" };
+              return { status: "eligible", computerId: "comp-1" };
             },
-            restore: async () => ({ status: "restored" }),
+            restore: async (target) => {
+              const kind = stateByKey.get(encodeExecutionContextRef(target));
+              if (kind === "conflict") {
+                return { status: "failed", error: conflictErr };
+              }
+              if (kind === "runtime_unavailable" && !runtimeReady) {
+                return { status: "failed", error: runtimeUnavailableErr };
+              }
+              return { status: "restored" };
+            },
             isRecoverableFailure: () => false,
+            isRuntimeUnavailableFailure: (err) => err === runtimeUnavailableErr,
+            isIneligibleFailure: (err) => err === conflictErr,
             subscribeLocalComputerReady: (listener) => {
               readyListeners.add(listener);
               return () => readyListeners.delete(listener);
@@ -963,16 +979,32 @@ describe("Agent Executor reliability & concurrency invariants (bb6c94fc8)", () =
             logger: silentLogger,
             signal: controller.signal,
             retryDelayMs: 0,
+            runtimeUnavailableInitialDelayMs: 60_000,
           };
 
-          await restoreRecentlyUsedContexts(deps);
+          const running = restoreRecentlyUsedContexts(deps);
           const hasOffline = states.includes("offline");
+          const hasRuntimeUnavailable = states.includes("runtime_unavailable");
 
-          if (hasOffline) {
+          if (hasRuntimeUnavailable) {
+            await vi.waitFor(() => expect(readyListeners.size).toBe(1));
             if (abortInsteadOfReady) {
               controller.abort();
             } else {
               computerOnline = true;
+              runtimeReady = true;
+              for (const fn of [...readyListeners]) fn("comp-1");
+            }
+          }
+
+          await running;
+
+          if (hasOffline && !computerOnline && !controller.signal.aborted) {
+            if (abortInsteadOfReady) {
+              controller.abort();
+            } else {
+              computerOnline = true;
+              runtimeReady = true;
               for (const fn of [...readyListeners]) fn("comp-1");
             }
           }

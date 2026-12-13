@@ -30,6 +30,7 @@ import {
 import { createAgentLogger } from "../observability/agent-log.js";
 import { AgentRunnerDesiredStateError } from "../runner-gateway/agent-runner-desired-state.js";
 import {
+  LocalAgentRunnerReadinessError,
   LocalComputerOfflineError,
   isLocalComputerOfflineError,
 } from "../runner-gateway/local-computer-management.js";
@@ -400,6 +401,52 @@ export const isRecoverableContextRestoreFailure = (input: {
 }): boolean =>
   isRecoverableIdentityRestoreFailure(input.error) ||
   isRecoverableLocalContextRestoreFailure(input.error);
+
+const TRANSIENT_RUNNER_READINESS_MESSAGES = new Set([
+  "Local Computer disconnected",
+  "Local Agent Runner was superseded",
+]);
+
+/**
+ * True when restart restore raced a connected Local Computer whose target
+ * Runtime has not yet reported ready diagnostics (or disconnected/reloaded
+ * mid-handshake). Retried across the startup grace window rather than failing
+ * after a single 5s retry.
+ */
+export const isRestartRestoreRuntimeUnavailableFailure = (
+  error: unknown,
+): boolean => {
+  if (error instanceof AggregateError) {
+    return (
+      error.errors.length > 0 &&
+      error.errors.every(isRestartRestoreRuntimeUnavailableFailure)
+    );
+  }
+  return (
+    isLocalComputerOfflineError(error) ||
+    (error instanceof LocalAgentRunnerReadinessError &&
+      TRANSIENT_RUNNER_READINESS_MESSAGES.has(error.message))
+  );
+};
+
+/**
+ * True when TeamHub permanently rejected activating a Context during restart
+ * restore (for example HTTP 409 after SetContextResidency already confirmed
+ * state_revision did not advance for a terminated Task).
+ */
+export const isIneligibleRestartRestoreFailure = (error: unknown): boolean => {
+  if (error instanceof AggregateError) {
+    return (
+      error.errors.length > 0 &&
+      error.errors.every(isIneligibleRestartRestoreFailure)
+    );
+  }
+  return (
+    error instanceof TeamHubRuntimeStateError &&
+    error.status === 409 &&
+    (error.code === undefined || error.code === "AGENT_RUNTIME_CONFLICT")
+  );
+};
 
 export const shouldSuspendContextRestoreFailure = (input: {
   readonly error: unknown;
@@ -843,11 +890,13 @@ export const createAgentManagerApplication = (
           const runtime = (await ghostStore.get(ref.agentId))?.runtime;
           if (!runtime || !gateway) return { status: "ineligible" };
           return isLocalRuntimeExecutionReady(runtime, gateway)
-            ? { status: "eligible" }
+            ? { status: "eligible", computerId: runtime.placement.computerId }
             : { status: "offline", computerId: runtime.placement.computerId };
         },
         isRecoverableFailure: (error) =>
           isRecoverableContextRestoreFailure({ error }),
+        isRuntimeUnavailableFailure: isRestartRestoreRuntimeUnavailableFailure,
+        isIneligibleFailure: isIneligibleRestartRestoreFailure,
         subscribeLocalComputerReady: (listener) =>
           gateway?.subscribeLocalComputerReady?.(listener) ?? (() => {}),
         logger: createAgentLogger({ component: "agent-manager" }),
