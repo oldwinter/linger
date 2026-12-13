@@ -920,3 +920,274 @@ func TestExportImportCrossTenantCleanEnvironmentPostgresE2E(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified v1 summary: %s", v1Doc.Summary)
 }
+
+func TestExportImportCrossDeviceBreakpoints1074PostgresE2E(t *testing.T) {
+	pool := setupIsolatedMigratedPool(t)
+	ctx := t.Context()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatalf("artifactstore.NewLocalStore: %v", err)
+	}
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x53}, 32)))
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
+	mgmtSpy := &spyAgentManagement{}
+	runtimeState := agentruntimestate.New(pool)
+	cards := typedcard.New(pool)
+	collab := collaboration.New(pool, artifacts, nil, cards, []byte("test-signing-key-32-bytes-long!!"), logger)
+	agentsSvc := agentregistry.New(pool, artifacts, collab, mgmtSpy, logger)
+	mcpSvc := mcpserver.New(pool, box, nil, logger)
+	pkgSvc := NewService(pool, artifacts, agentsSvc, runtimeState, collab, mcpSvc, logger)
+	queries := store.New(pool)
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, execErr := pool.Exec(ctx, sql, args...); execErr != nil {
+			t.Fatalf("SQL failed: %v\n%s", execErr, sql)
+		}
+	}
+
+	tenantID := "ten_1074"
+	ownerAccount := "acc_owner_1074"
+	adminAccount := "acc_admin_1074"
+	ownerHuman := "actor_owner_1074"
+	adminHuman := "actor_admin_1074"
+	compOld := "comp_old_mac_1074"
+	grantOld := "grant_old_1074"
+	compNew := "comp_new_linux_1074"
+	grantNew := "grant_new_1074"
+	compForeign := "comp_foreign_1074"
+	grantForeign := "grant_foreign_1074"
+
+	mustExec(`INSERT INTO accounts (id, email, password_hash, profile_bio, profile_organization) VALUES
+		($1, 'owner1074@example.com', 'hash_o', 'Owner bio', 'Linger'),
+		($2, 'admin1074@example.com', 'hash_a', 'Admin bio', 'Linger')`, ownerAccount, adminAccount)
+	mustExec(`INSERT INTO actors (id, tenant_id, kind, display_name, account_id) VALUES
+		($1, $3, 'human', 'Owner Human', $4),
+		($2, $3, 'human', 'Admin Human', $5)`, ownerHuman, adminHuman, tenantID, ownerAccount, adminAccount)
+
+	// Two owner computers (compOld online with Claude, compNew online with Codex) plus a foreign computer owned by admin.
+	mustExec(`
+		INSERT INTO local_computers(computer_id, display_name, status, owner_tenant_id, owner_actor_id, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at)
+		VALUES
+		($1, 'Old Mac', 'online', $3, $4, '["claude"]',
+			jsonb_build_array(jsonb_build_object('grant_id', $2::text, 'tenant_id', $3::text, 'scope', 'owner', 'label', 'Old WS', 'mode', 'workspace-write')),
+			jsonb_build_array(jsonb_build_object('type', 'claude', 'status', 'ready', 'protocol', 'stream-json', 'checked_at', to_jsonb(now()),
+				'models', jsonb_build_array(jsonb_build_object('id', 'claude-sonnet-4-5', 'label', 'Sonnet 4.5', 'allowed_reasoning_effort', jsonb_build_array('medium', 'high'), 'default_reasoning_effort', 'medium')))),
+			now()),
+		($5, 'New Linux Node', 'online', $3, $4, '["codex"]',
+			jsonb_build_array(jsonb_build_object('grant_id', $6::text, 'tenant_id', $3::text, 'scope', 'owner', 'label', 'Linux WS', 'mode', 'workspace-write')),
+			jsonb_build_array(jsonb_build_object('type', 'codex', 'status', 'ready', 'protocol', 'app-server', 'checked_at', to_jsonb(now()),
+				'models', jsonb_build_array(jsonb_build_object('id', 'openai/gpt-5.4', 'label', 'GPT-5.4', 'allowed_reasoning_effort', jsonb_build_array('medium', 'high'), 'default_reasoning_effort', 'high')))),
+			now()),
+		($7, 'Admin Machine', 'online', $3, $8, '["codex"]',
+			jsonb_build_array(jsonb_build_object('grant_id', $9::text, 'tenant_id', $3::text, 'scope', 'owner', 'label', 'Admin WS', 'mode', 'workspace-write')),
+			jsonb_build_array(jsonb_build_object('type', 'codex', 'status', 'ready', 'protocol', 'app-server', 'checked_at', to_jsonb(now()),
+				'models', jsonb_build_array(jsonb_build_object('id', 'openai/gpt-5.4', 'label', 'GPT-5.4')))),
+			now())`,
+		compOld, grantOld, tenantID, ownerHuman,
+		compNew, grantNew,
+		compForeign, adminHuman, grantForeign)
+
+	// Parity check: Another Me created by admin (created_by_actor_id != represented_human_actor_id)
+	// must be visible in ListTenantAgentsForAccount and exportable by ownerHuman.
+	amActorID := idgen.New("actor")
+	amMgmtID := idgen.New("agent")
+	mustExec(`INSERT INTO actors (id, tenant_id, kind, display_name) VALUES ($1, $2, 'agent', 'Linger')`, amActorID, tenantID)
+	mustExec(`
+		INSERT INTO agent_registrations (
+			actor_id, tenant_id, agent_management_id, status, description, instructions,
+			runtime_model, computer_id, local_runtime_type, workspace_grant_id,
+			created_by_actor_id, visibility_scope, agent_type, represented_human_actor_id, receives_all_messages
+		) VALUES (
+			$1, $2, $3, 'active', 'Admin provisioned Another Me', '# Another Me\nOriginal instructions',
+			'claude-sonnet-4-5', $4, 'claude', $5,
+			$6, 'sponsor', 'anotherme', $7, true
+		)`, amActorID, tenantID, amMgmtID, compOld, grantOld, adminHuman, ownerHuman)
+
+	listedAgents, err := queries.ListTenantAgentsForAccount(ctx, store.ListTenantAgentsForAccountParams{
+		TenantID:  tenantID,
+		AccountID: ownerAccount,
+		PageLimit: 50,
+	})
+	if err != nil {
+		t.Fatalf("ListTenantAgentsForAccount: %v", err)
+	}
+	foundProvisionedAM := false
+	for _, row := range listedAgents {
+		if row.ActorID == amActorID {
+			foundProvisionedAM = true
+			break
+		}
+	}
+	if !foundProvisionedAM {
+		t.Fatalf("expected admin-provisioned Another Me %s in ListTenantAgentsForAccount for represented human", amActorID)
+	}
+
+	// Create existing General Agent on compOld with follows_another_me_runtime=true and a pending deferred switch.
+	genDesc := "Initial release engineer"
+	genType := httpapi.CreatableAgentTypeGeneral
+	genVis := httpapi.AgentVisibilityScopeSponsor
+	oldRuntimeCfg, err := buildValidatedRuntimeConfig(compOld, grantOld, "claude", "claude-sonnet-4-5", "medium")
+	if err != nil {
+		t.Fatalf("buildValidatedRuntimeConfig: %v", err)
+	}
+	regRes, err := agentsSvc.ExecuteTenantAgentRegistration(ctx, ownerAccount, tenantID, httpapi.TenantAgentCreateRequest{
+		Name:            "Release Engineer",
+		Description:     &genDesc,
+		Instructions:    "# Release Engineer\nOld prompt.",
+		AgentType:       &genType,
+		VisibilityScope: &genVis,
+		Runtime:         agentregistry.AgentRuntimeCreateConfig(oldRuntimeCfg),
+	}, "")
+	if err != nil {
+		t.Fatalf("create Release Engineer: %v", err)
+	}
+	var createdGen httpapi.TenantAgent
+	if err := json.Unmarshal(regRes.Body, &createdGen); err != nil {
+		t.Fatalf("decode created General Agent: %v", err)
+	}
+	genActorID := createdGen.Actor.Id
+	mustExec(`UPDATE agent_registrations
+		SET follows_another_me_runtime = true,
+		    pending_runtime_type = 'claude',
+		    pending_runtime_model = 'claude-opus-4-6'
+		WHERE actor_id = $1 AND tenant_id = $2`, genActorID, tenantID)
+
+	var beforeConfigRev, beforeRuntimeRev, beforeAssignRev int64
+	var genMgmtID string
+	if err := pool.QueryRow(ctx, `
+		SELECT agent_management_id, configuration_revision, runtime_configuration_revision, assignment_revision
+		FROM agent_registrations
+		WHERE actor_id = $1 AND tenant_id = $2`, genActorID, tenantID).Scan(&genMgmtID, &beforeConfigRev, &beforeRuntimeRev, &beforeAssignRev); err != nil {
+		t.Fatalf("read initial revisions: %v", err)
+	}
+
+	// Build a single-Agent package to overwrite Release Engineer.
+	pkgRes, err := BuildArchive(ExportSource{
+		ExportedAt:              time.Now().UTC().Truncate(time.Second),
+		Name:                    "Release Engineer",
+		Description:             "Migrated release engineer",
+		AgentType:               "general",
+		VisibilityScope:         "workspace",
+		InheritSharedMCPs:       true,
+		FollowsAnotherMeRuntime: true,
+		SoulMarkdown:            "# Release Engineer\nUpdated prompt on Linux node.",
+	})
+	if err != nil {
+		t.Fatalf("BuildArchive: %v", err)
+	}
+
+	// Breakpoint 3a: Overwrite with explicit target computer/grant/runtime/model/effort updates all runtime columns & bumps revisions.
+	overwriteOpts := DefaultImportOptions()
+	overwriteOpts.ConflictPolicy = ConflictPolicyOverwrite
+	overwriteOpts.ComputerID = compNew
+	overwriteOpts.WorkspaceGrantID = grantNew
+	overwriteOpts.RuntimeType = "codex"
+	overwriteOpts.Model = "openai/gpt-5.4"
+	overwriteOpts.ReasoningEffort = "high"
+
+	notifiedBefore := len(mgmtSpy.snapshot())
+	overOutcome, err := pkgSvc.ImportForSponsor(ctx, ownerAccount, tenantID, pkgRes.Archive, overwriteOpts)
+	if err != nil {
+		t.Fatalf("ImportForSponsor(overwrite with runtime override): %v", err)
+	}
+	if overOutcome.ImportedAgent == nil || overOutcome.ImportedAgent.Action != "overwritten" || overOutcome.ImportedAgent.ActorID != genActorID {
+		t.Fatalf("unexpected overwrite outcome: %+v", overOutcome.ImportedAgent)
+	}
+
+	var gotComp, gotGrant, gotRT, gotModel, gotVis string
+	var gotEffort, gotPendingRT, gotPendingModel pgtype.Text
+	var gotFollows, gotInherit bool
+	var afterConfigRev, afterRuntimeRev, afterAssignRev int64
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(computer_id, ''), COALESCE(workspace_grant_id, ''), COALESCE(local_runtime_type, ''),
+		       runtime_model, runtime_reasoning_effort, follows_another_me_runtime,
+		       visibility_scope, inherit_shared_mcps,
+		       configuration_revision, runtime_configuration_revision, assignment_revision,
+		       pending_runtime_type, pending_runtime_model
+		FROM agent_registrations
+		WHERE actor_id = $1 AND tenant_id = $2`, genActorID, tenantID).Scan(
+		&gotComp, &gotGrant, &gotRT, &gotModel, &gotEffort, &gotFollows,
+		&gotVis, &gotInherit, &afterConfigRev, &afterRuntimeRev, &afterAssignRev,
+		&gotPendingRT, &gotPendingModel,
+	); err != nil {
+		t.Fatalf("query overwritten agent_registrations: %v", err)
+	}
+	if gotComp != compNew || gotGrant != grantNew || gotRT != "codex" || gotModel != "openai/gpt-5.4" ||
+		!gotEffort.Valid || gotEffort.String != "high" || gotFollows {
+		t.Fatalf("overwrite did not persist runtime override: comp=%q grant=%q rt=%q model=%q effort=%+v follows=%v",
+			gotComp, gotGrant, gotRT, gotModel, gotEffort, gotFollows)
+	}
+	if gotVis != "workspace" || !gotInherit {
+		t.Fatalf("overwrite profile fields mismatch: vis=%q inherit=%v", gotVis, gotInherit)
+	}
+	if afterConfigRev != beforeConfigRev+1 || afterRuntimeRev != afterConfigRev || afterAssignRev != beforeAssignRev+1 {
+		t.Fatalf("revisions did not advance on reassignment: config %d->%d runtime %d->%d assign %d->%d",
+			beforeConfigRev, afterConfigRev, beforeRuntimeRev, afterRuntimeRev, beforeAssignRev, afterAssignRev)
+	}
+	if gotPendingRT.Valid || gotPendingModel.Valid {
+		t.Fatalf("overwrite did not clear superseded pending runtime switch: rt=%+v model=%+v", gotPendingRT, gotPendingModel)
+	}
+	notifiedAfter := mgmtSpy.snapshot()[notifiedBefore:]
+	if !slices.Contains(notifiedAfter, genMgmtID) {
+		t.Fatalf("expected NotifyAgentRegistrationChanged for overwritten agent %s, got %+v", genMgmtID, notifiedAfter)
+	}
+
+	// Breakpoint 3b: Overwrite attempting to bind to another user's computer is rejected.
+	foreignOpts := overwriteOpts
+	foreignOpts.ComputerID = compForeign
+	foreignOpts.WorkspaceGrantID = grantForeign
+	if _, err := pkgSvc.ImportForSponsor(ctx, ownerAccount, tenantID, pkgRes.Archive, foreignOpts); !errors.Is(err, agentregistry.ErrAgentPlacementTargetUnavailable) {
+		t.Fatalf("expected ErrAgentPlacementTargetUnavailable for foreign computer overwrite, got %v", err)
+	}
+
+	// Breakpoint 1: 0-Agent workspace-only bundle exports, dry-runs with len(Agents)==0, and imports cleanly.
+	mustExec(`INSERT INTO proactive_guidelines (tenant_id, owner_actor_id, version, rules, deleted_rules, clues, change_note)
+		VALUES ($1, $2, 1, '[{"id":"r_1074","text":"Verify cross-device backups","source":"user","created_at":"2026-12-01T00:00:00Z"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'seed')`,
+		tenantID, ownerHuman)
+	wsOnlyBundle, err := pkgSvc.ExportBundleForSponsor(ctx, ownerAccount, tenantID, BundleExportOptions{
+		IncludeAllAgents: false,
+		IncludeMyRules:   true,
+	})
+	if err != nil {
+		t.Fatalf("ExportBundleForSponsor(0-agent workspace): %v", err)
+	}
+	wsDryOpts := DefaultImportOptions()
+	wsDryOpts.DryRun = true
+	wsDryOutcome, err := pkgSvc.ImportForSponsor(ctx, ownerAccount, tenantID, wsOnlyBundle.Archive, wsDryOpts)
+	if err != nil {
+		t.Fatalf("ImportForSponsor(0-agent workspace dry-run): %v", err)
+	}
+	if wsDryOutcome.PackageKind != BundlePackageKind || len(wsDryOutcome.Agents) != 0 || wsDryOutcome.WorkspacePreview == nil || wsDryOutcome.WorkspacePreview.MyRulesCount != 1 {
+		t.Fatalf("unexpected 0-agent workspace dry-run: kind=%q agents=%d ws=%+v", wsDryOutcome.PackageKind, len(wsDryOutcome.Agents), wsDryOutcome.WorkspacePreview)
+	}
+	wsConfirmOutcome, err := pkgSvc.ImportForSponsor(ctx, ownerAccount, tenantID, wsOnlyBundle.Archive, DefaultImportOptions())
+	if err != nil {
+		t.Fatalf("ImportForSponsor(0-agent workspace confirmed): %v", err)
+	}
+	if len(wsConfirmOutcome.Agents) != 0 || wsConfirmOutcome.WorkspaceImport == nil || wsConfirmOutcome.WorkspaceImport.MyRulesAction == "" {
+		t.Fatalf("unexpected 0-agent workspace confirmed outcome: agents=%d ws=%+v", len(wsConfirmOutcome.Agents), wsConfirmOutcome.WorkspaceImport)
+	}
+
+	// Breakpoint 2: Offline target (no ready runtimes, no fallback) still allows overwrite on conflict while preserving existing runtime.
+	mustExec(`UPDATE local_computers SET status = 'removed', removed_at = now() WHERE owner_actor_id = $1`, ownerHuman)
+	mustExec(`UPDATE agent_registrations SET computer_id = NULL, workspace_grant_id = NULL, local_runtime_type = NULL WHERE actor_id IN ($1, $2)`, amActorID, genActorID)
+
+	offlineOverwriteOpts := DefaultImportOptions()
+	offlineOverwriteOpts.ConflictPolicy = ConflictPolicyOverwrite
+	offlineOutcome, err := pkgSvc.ImportForSponsor(ctx, ownerAccount, tenantID, pkgRes.Archive, offlineOverwriteOpts)
+	if err != nil {
+		t.Fatalf("ImportForSponsor(offline overwrite): %v", err)
+	}
+	if offlineOutcome.ImportedAgent == nil || offlineOutcome.ImportedAgent.Action != "overwritten" {
+		t.Fatalf("unexpected offline overwrite outcome: %+v", offlineOutcome.ImportedAgent)
+	}
+	// Verify rename (new agent) still fails with ErrRuntimeRequired when offline.
+	if _, err := pkgSvc.ImportForSponsor(ctx, ownerAccount, tenantID, pkgRes.Archive, DefaultImportOptions()); !errors.Is(err, ErrRuntimeRequired) {
+		t.Fatalf("expected ErrRuntimeRequired for offline rename import, got %v", err)
+	}
+}

@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import {
+  anotherMeQueryOptions,
   teamHubIdentityQueryOptions,
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
@@ -102,6 +103,10 @@ export function AgentPackageExportView({
   const { client } = useTeamHubRuntime();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
+  const anotherMeQuery = useQuery({
+    ...anotherMeQueryOptions(client, tenantId),
+    retry: false,
+  });
   const roomsQuery = useQuery({
     ...tenantRoomsQueryOptions(client, tenantId),
     enabled: variant === "workspace",
@@ -120,14 +125,21 @@ export function AgentPackageExportView({
     (actor) => actor.tenant_id === tenantId,
   )?.id;
   const accountId = identityQuery.data?.account?.id;
+  const anotherMeActorId = anotherMeQuery.data?.agent_actor_id;
 
   const exportableAgents = useMemo(() => {
     const items = Array.isArray(agentsQuery.data?.items)
       ? agentsQuery.data.items
       : [];
-    const owned = items.filter(
-      (agent) => !currentActorId || agent.created_by?.id === currentActorId,
-    );
+    const owned = items.filter((agent) => {
+      if (!currentActorId) return true;
+      if (agent.created_by?.id === currentActorId) return true;
+      return (
+        agent.agent_type === "anotherme" &&
+        Boolean(anotherMeActorId) &&
+        agent.actor.id === anotherMeActorId
+      );
+    });
     return [...owned].sort((left, right) => {
       if (left.agent_type === "anotherme" && right.agent_type !== "anotherme") {
         return -1;
@@ -137,7 +149,7 @@ export function AgentPackageExportView({
       }
       return left.actor.display_name.localeCompare(right.actor.display_name);
     });
-  }, [agentsQuery.data?.items, currentActorId]);
+  }, [agentsQuery.data?.items, anotherMeActorId, currentActorId]);
 
   const routineCountByAgent = useMemo(() => {
     const counts = new Map<string, number>();

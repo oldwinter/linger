@@ -480,6 +480,8 @@ func (s *Service) ImportForSponsor(
 		rtOverride := nonEmptyOrDefault(ov.RuntimeType, opts.RuntimeType)
 		modelOverride := nonEmptyOrDefault(ov.Model, opts.Model)
 		effortOverride := nonEmptyOrDefault(ov.ReasoningEffort, opts.ReasoningEffort)
+		hasExplicitRuntimeOverride := hasAnyExplicitRuntimeOverride(compOverride, grantOverride, rtOverride, modelOverride, effortOverride)
+		hasExplicitPlacementOverride := strings.TrimSpace(compOverride) != "" || strings.TrimSpace(grantOverride) != ""
 
 		runtimeCfg, runtimeRes, rtErr := s.resolveImportRuntimePlan(
 			ctx, queries, tenantID, caller.ID,
@@ -536,7 +538,7 @@ func (s *Service) ImportForSponsor(
 			continue
 		}
 
-		if rtErr != nil && !(conflictDetected && (effPolicy == ConflictPolicyMergeIntoAnotherMe || effPolicy == ConflictPolicyOverwrite)) {
+		if shouldRejectUnresolvedImportRuntime(rtErr, conflictDetected, effPolicy, hasExplicitRuntimeOverride) {
 			return ImportOutcome{}, rtErr
 		}
 
@@ -544,7 +546,8 @@ func (s *Service) ImportForSponsor(
 		impSummary, mgmtID, updatedPkg, impErr := s.importSingleAgentConfirmed(
 			ctx, queries, accountID, tenantID, caller.ID,
 			pkg, targetName, effPolicy, conflictDetected, existingMatch,
-			runtimeCfg, runtimeRes, visibilityOverride, opts, usedNames,
+			runtimeCfg, runtimeRes, hasExplicitRuntimeOverride, hasExplicitPlacementOverride,
+			visibilityOverride, opts, usedNames,
 		)
 		if impErr != nil {
 			return ImportOutcome{}, impErr
@@ -637,6 +640,8 @@ type existingSponsorAgent struct {
 	description       string
 	agentType         string
 	avatarKey         string
+	computerID        string
+	workspaceGrantID  string
 }
 
 func (s *Service) listSponsorOwnedAgentIDs(ctx context.Context, tenantID, sponsorActorID string) ([]string, error) {
@@ -666,7 +671,7 @@ func (s *Service) listSponsorOwnedAgentIDs(ctx context.Context, tenantID, sponso
 
 func (s *Service) listSponsorExistingAgents(ctx context.Context, tenantID, sponsorActorID string) ([]existingSponsorAgent, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.actor_id, COALESCE(r.agent_management_id, ''), a.display_name, r.description, r.agent_type, COALESCE(r.avatar_key, '')
+		SELECT r.actor_id, COALESCE(r.agent_management_id, ''), a.display_name, r.description, r.agent_type, COALESCE(r.avatar_key, ''), COALESCE(r.computer_id, ''), COALESCE(r.workspace_grant_id, '')
 		FROM agent_registrations r
 		JOIN actors a ON a.id = r.actor_id AND a.tenant_id = r.tenant_id
 		WHERE r.tenant_id = $1
@@ -681,7 +686,7 @@ func (s *Service) listSponsorExistingAgents(ctx context.Context, tenantID, spons
 	out := make([]existingSponsorAgent, 0)
 	for rows.Next() {
 		var item existingSponsorAgent
-		if err := rows.Scan(&item.actorID, &item.agentManagementID, &item.displayName, &item.description, &item.agentType, &item.avatarKey); err != nil {
+		if err := rows.Scan(&item.actorID, &item.agentManagementID, &item.displayName, &item.description, &item.agentType, &item.avatarKey, &item.computerID, &item.workspaceGrantID); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -907,6 +912,7 @@ func (s *Service) importSingleAgentConfirmed(
 	existingMatch existingSponsorAgent,
 	runtimeCfg httpapi.AgentRuntimeConfig,
 	runtimeRes RuntimeResolution,
+	hasExplicitRuntimeOverride, hasExplicitPlacementOverride bool,
 	visibilityOverride string,
 	opts ImportOptions,
 	usedNames map[string]bool,
@@ -998,17 +1004,58 @@ func (s *Service) importSingleAgentConfirmed(
 		finalAgentType = existingMatch.agentType
 		action = "overwritten"
 
-		if _, err := s.pool.Exec(ctx, `
-			UPDATE agent_registrations
-			SET description = $3,
-			    instructions = $4,
-			    visibility_scope = $5,
-			    inherit_shared_mcps = $6,
-			    configuration_revision = configuration_revision + 1,
-			    updated_at = clock_timestamp()
-			WHERE actor_id = $1 AND tenant_id = $2 AND status = 'active'
-		`, actorID, tenantID, finalDescription, parsed.SoulMarkdown, string(visibility), parsed.Manifest.Agent.InheritSharedMCPs); err != nil {
-			return nil, "", parsed, err
+		if rtUpdate, applyRuntime := buildOverwriteRuntimeUpdate(runtimeCfg, runtimeRes, parsed, hasExplicitRuntimeOverride); applyRuntime {
+			placementChanged := rtUpdate.computerID != existingMatch.computerID || rtUpdate.workspaceGrantID != existingMatch.workspaceGrantID
+			if placementChanged || hasExplicitPlacementOverride {
+				if err := s.validateOwnedWritablePlacement(ctx, queries, tenantID, callerActorID, rtUpdate.computerID, rtUpdate.workspaceGrantID); err != nil {
+					return nil, "", parsed, err
+				}
+			}
+			if placementChanged && existingMatch.computerID != "" {
+				prevComp, prevErr := queries.GetAgentRuntimeLocalComputer(ctx, existingMatch.computerID)
+				if prevErr == nil && prevComp.Status != "online" {
+					if _, termErr := agentruntimestate.TerminateLocalWorkForUnreachableComputer(ctx, queries, tenantID, actorID); termErr != nil {
+						return nil, "", parsed, termErr
+					}
+				} else if prevErr != nil && !errors.Is(prevErr, pgx.ErrNoRows) {
+					return nil, "", parsed, prevErr
+				}
+			}
+			updatedRows, err := queries.OverwriteImportedAgentRegistrationWithRuntime(ctx, store.OverwriteImportedAgentRegistrationWithRuntimeParams{
+				Description:             finalDescription,
+				Instructions:            parsed.SoulMarkdown,
+				VisibilityScope:         string(visibility),
+				InheritSharedMcps:       parsed.Manifest.Agent.InheritSharedMCPs,
+				ComputerID:              rtUpdate.computerID,
+				LocalRuntimeType:        rtUpdate.localRuntimeType,
+				WorkspaceGrantID:        rtUpdate.workspaceGrantID,
+				RuntimeModel:            rtUpdate.runtimeModel,
+				RuntimeReasoningEffort:  rtUpdate.reasoningEffort,
+				FollowsAnotherMeRuntime: rtUpdate.followsAnotherMeRuntime,
+				ActorID:                 actorID,
+				TenantID:                tenantID,
+			})
+			if err != nil {
+				return nil, "", parsed, err
+			}
+			if updatedRows != 1 {
+				return nil, "", parsed, ErrNotFound
+			}
+		} else {
+			updatedRows, err := queries.OverwriteImportedAgentRegistrationProfile(ctx, store.OverwriteImportedAgentRegistrationProfileParams{
+				Description:       finalDescription,
+				Instructions:      parsed.SoulMarkdown,
+				VisibilityScope:   string(visibility),
+				InheritSharedMcps: parsed.Manifest.Agent.InheritSharedMCPs,
+				ActorID:           actorID,
+				TenantID:          tenantID,
+			})
+			if err != nil {
+				return nil, "", parsed, err
+			}
+			if updatedRows != 1 {
+				return nil, "", parsed, ErrNotFound
+			}
 		}
 		if ak, ok := validPackageAvatarKey(parsed); ok {
 			finalAvatarKey = ak
