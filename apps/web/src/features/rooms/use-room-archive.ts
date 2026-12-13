@@ -19,8 +19,8 @@ import { translate } from "@/i18n/language";
 
 import { needsYouInboxQueryKey } from "./action-center/needs-you-query-key";
 import {
+  invalidateRoutineQueries,
   roomQueryKey,
-  roomRoutinesQueryKey,
   tenantRoomsQueryKey,
 } from "./room-queries";
 import { roomSurfaceMessages } from "./room-surface.messages";
@@ -90,9 +90,7 @@ export async function applyRoomArchiveResult(
         : current,
   );
   await Promise.all([
-    queryClient.invalidateQueries({
-      queryKey: roomRoutinesQueryKey(tenantId, updated.id),
-    }),
+    invalidateRoutineQueries(queryClient, tenantId, updated.id),
     queryClient.invalidateQueries({
       queryKey: needsYouInboxQueryKey(tenantId),
     }),

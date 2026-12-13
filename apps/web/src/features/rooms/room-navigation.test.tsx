@@ -16,6 +16,16 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { RoomNavigation } from "./room-navigation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
+const DEFAULT_PRIMARY_NAV_LABELS = [
+  "Messages",
+  "Library",
+  "Pulse",
+  "Wiki",
+  "Tasks",
+  "Routines",
+  "Connectors",
+];
+
 describe("Room navigation", () => {
   // The Room list is a lazy chunk and most tests query it synchronously, so
   // load it once before any test regardless of the order they run in.
@@ -154,14 +164,7 @@ describe("Room navigation", () => {
         within(primary)
           .getAllByRole("link")
           .map((link) => link.getAttribute("aria-label")),
-      ).toEqual([
-        "Messages",
-        "Library",
-        "Pulse",
-        "Wiki",
-        "Tasks",
-        "Connectors",
-      ]);
+      ).toEqual(DEFAULT_PRIMARY_NAV_LABELS);
       expect(
         within(navigation).getByRole("button", { name: "Pocket Notes" }),
       ).toBeVisible();
@@ -266,14 +269,7 @@ describe("Room navigation", () => {
         links.map((link) =>
           link.querySelector(".primary-navigation-label")?.textContent?.trim(),
         ),
-      ).toEqual([
-        "Messages",
-        "Library",
-        "Pulse",
-        "Wiki",
-        "Tasks",
-        "Connectors",
-      ]);
+      ).toEqual(DEFAULT_PRIMARY_NAV_LABELS);
       const toolbar = await screen.findByRole("toolbar", {
         name: "Message actions",
       });
@@ -540,15 +536,8 @@ describe("Room navigation", () => {
       within(
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
-    ).toHaveLength(6);
-    for (const label of [
-      "Messages",
-      "Library",
-      "Pulse",
-      "Wiki",
-      "Tasks",
-      "Connectors",
-    ]) {
+    ).toHaveLength(7);
+    for (const label of DEFAULT_PRIMARY_NAV_LABELS) {
       const link = screen.getByRole("link", { name: label });
       expect(link).toHaveAttribute("title", label);
       expect(link.querySelector("svg.room-rail-glyph")).not.toBeNull();
@@ -673,6 +662,7 @@ describe("Room navigation", () => {
     ["/moments", "Pulse"],
     ["/ideas", "Pulse"],
     ["/goals", "Pulse"],
+    ["/routines", "Routines"],
     ["/apps", "Connectors"],
     ["/work-items/wi-1", "Tasks"],
     ["/studio", "Live Studio"],
@@ -1162,7 +1152,7 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["Messages", "Library", "Pulse", "Wiki", "Tasks", "Connectors"]);
+    ).toEqual(DEFAULT_PRIMARY_NAV_LABELS);
 
     fireEvent.click(within(primary).getByRole("button", { name: "More" }));
     const moreMenu = screen.getByRole("menu", { name: "More" });
@@ -1266,6 +1256,7 @@ describe("Room navigation", () => {
       "Pulse",
       "Wiki",
       "Tasks",
+      "Routines",
       "Connectors",
       "Live Studio",
     ]);
@@ -1480,6 +1471,7 @@ function renderNavigation(
             <Route element={navigation} path="/t/:tenantId/moments" />
             <Route element={navigation} path="/t/:tenantId/ideas" />
             <Route element={navigation} path="/t/:tenantId/goals" />
+            <Route element={navigation} path="/t/:tenantId/routines" />
             <Route element={navigation} path="/t/:tenantId/apps" />
             <Route element={navigation} path="/t/:tenantId/computers" />
             <Route element={navigation} path="/t/:tenantId/settings/*" />

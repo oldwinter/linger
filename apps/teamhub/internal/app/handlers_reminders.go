@@ -12,6 +12,34 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+func (a *App) listTenantRoutines(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	params := contractParams[httpapi.ListTenantRoutinesParams](c)
+	filter := reminder.TenantListFilter{
+		RoomID:  params.RoomId,
+		Enabled: params.Enabled,
+		Limit:   50,
+	}
+	if params.Cursor != nil {
+		filter.Cursor = *params.Cursor
+	}
+	if params.Limit != nil {
+		filter.Limit = int32(*params.Limit)
+	}
+	page, err := a.reminders.ListForTenantHuman(c.Request.Context(), currentPrincipal(c).Session.AccountID, tenantID, filter)
+	if a.writeReminderError(c, "list tenant Routines", err) {
+		return
+	}
+	items := make([]httpapi.Routine, 0, len(page.Items))
+	for _, item := range page.Items {
+		items = append(items, reminderModel(item))
+	}
+	c.JSON(http.StatusOK, httpapi.RoutinePage{Items: items, Page: pageMeta(page.HasMore, page.NextCursor)})
+}
+
 func (a *App) listRoomRoutines(c *gin.Context) {
 	params := contractParams[httpapi.ListRoomRoutinesParams](c)
 	authority, err := a.reminders.HumanRoomAuthority(c, currentPrincipal(c).Session.AccountID, c.Param("roomId"))

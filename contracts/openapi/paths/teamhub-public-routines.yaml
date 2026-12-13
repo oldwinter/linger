@@ -1,3 +1,43 @@
+tenantRoutines:
+  get:
+    tags: [Routines]
+    operationId: listTenantRoutines
+    summary: List Routines across accessible Rooms in the Tenant.
+    description: >-
+      A signed-in Human may list Routines across every non-deleted Room in the Tenant where
+      they are a current participating Room member. Archived Rooms remain visible as read-only;
+      deleted Rooms and Rooms the caller cannot participate in are excluded.
+    parameters:
+      - $ref: "../components/common.yaml#/components/parameters/Cursor"
+      - $ref: "../components/common.yaml#/components/parameters/Limit"
+      - name: room_id
+        in: query
+        required: false
+        description: >-
+          Narrows results to Routines in this Room. A Room the caller cannot participate in
+          returns an empty items array.
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: enabled
+        in: query
+        required: false
+        description: Filter Routines by enabled state.
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Tenant-scoped Routines accessible to the caller, newest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/RoutinePage"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
 roomRoutines:
   get:
     tags: [Routines]

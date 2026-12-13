@@ -14,6 +14,7 @@ export const PRIMARY_NAV_ITEM_IDS = [
   "pulse",
   "wiki",
   "dashboard",
+  "routines",
   "connectors",
   "briefing",
   "studio",
@@ -65,6 +66,12 @@ const DEFINITION_BY_ID: Readonly<
   },
   dashboard: {
     id: "dashboard",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  routines: {
+    id: "routines",
     kind: "route",
     defaultPlacement: "primary",
     lockedVisible: false,
@@ -318,8 +325,11 @@ export function normalizePrimaryNavPreferences(
   const utilityIds = order.filter((id) => utilitySet.has(id));
 
   // Promote an untouched legacy default snapshot to the current default so
-  // users who never reordered the rail automatically get Live Center at #2.
-  if (isLegacyDefaultSnapshot(order, utilityIds, hiddenIds)) {
+  // users who never reordered the rail automatically get Live Center at #2
+  // and newly introduced primary destinations at their canonical positions.
+  const savedUtilityIds = savedOrder.filter((id) => utilitySet.has(id));
+  const savedHiddenIds = savedOrder.filter((id) => hiddenSet.has(id));
+  if (isLegacyDefaultSnapshot(savedOrder, savedUtilityIds, savedHiddenIds)) {
     return {
       version: 1,
       order: [...DEFAULT_PRIMARY_NAV_PREFERENCES.order],

@@ -30,6 +30,7 @@ export type SecondaryRouteKey =
   | "surprise-room"
   | "agent-can-do"
   | "connected-apps"
+  | "routines"
   | "briefing"
   | "studio"
   | "moments"
@@ -149,6 +150,11 @@ export async function loadSecondaryRoute(
       return {
         Component: (await import("@/features/apps/connected-apps-page"))
           .ConnectedAppsPage,
+      };
+    case "routines":
+      return {
+        Component: (await import("@/features/routines/routines-page"))
+          .RoutinesPage,
       };
     case "briefing":
       return {
