@@ -59,5 +59,11 @@
   },
   "slim_optional_packs": ["computer-use", "voice", "windows-shell"],
   "slim_pack_wiring_legacy_gaps": [],
-  "go_casefold_slice_legacy_sites": {}
+  "go_casefold_slice_legacy_sites": {},
+  "ipv6_ssrf_parity_legacy_gaps": [
+    "web-installer:6to4",
+    "web-installer:nat64_local_use",
+    "web-installer:nat64_well_known",
+    "web-installer:site_local"
+  ]
 }

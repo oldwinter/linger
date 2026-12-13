@@ -7,6 +7,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  checkApfsSymlinkAndWebhookRedactionBoundary,
+  checkCrossPlatformIpv6SsrfParity,
+  checkPermissionOutputGuardParity,
+} from "./cross-layer-security-ratchet.mjs";
 import { checkTearKnownBugCeiling } from "./run-tear-suite.mjs";
 import {
   checkTaskWikiContextAuthIsolation,
@@ -913,6 +918,9 @@ export function runAllAntiRegressionRatchets(
     checkAgentPackageSecurityBoundary(repoRoot),
     checkDesktopPointChatPrivacyBoundary(repoRoot),
     checkWorldRadioCspAirgapBoundary(repoRoot),
+    checkCrossPlatformIpv6SsrfParity(repoRoot, baseline),
+    checkPermissionOutputGuardParity(repoRoot),
+    checkApfsSymlinkAndWebhookRedactionBoundary(repoRoot),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
