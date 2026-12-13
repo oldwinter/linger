@@ -80,6 +80,7 @@ import {
   type TrayUpdateState,
 } from "./tray-menu.js";
 import { trayMessages } from "./tray.messages.js";
+import { sanitizeNonNegativeInt } from "./tray-sanitize.js";
 import {
   cancelWaitingDesktopUpdate,
   installDesktopUpdate,
@@ -248,22 +249,45 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#lastIconKey = undefined;
     this.#lastMenuSignature = undefined;
     this.#lastUpdateSignature = undefined;
+    let createdTray: Tray | undefined;
     try {
       if (headlessDisplay()) throw new Error("No display");
-      this.#tray = new Tray(this.#icon().image);
-      this.#tray.setToolTip("LingerX");
+      createdTray = new Tray(this.#icon().image);
+      createdTray.setToolTip("LingerX");
       // Windows and Linux open the window on click; macOS shows the menu.
       if (process.platform !== "darwin")
-        this.#tray.on("click", () => this.#openApp());
+        createdTray.on("click", () => this.#openApp());
+      this.#tray = createdTray;
     } catch (error) {
+      if (
+        createdTray &&
+        !(
+          typeof createdTray.isDestroyed === "function" &&
+          createdTray.isDestroyed()
+        )
+      ) {
+        try {
+          createdTray.destroy();
+        } catch {
+          // Best-effort cleanup after partial tray initialization failure.
+        }
+      }
       ctx.log.warn("tray.unavailable", { error: String(error) });
     }
     this.#started = true;
     const onThemeUpdated = (): void => {
+      if (!this.#activeTray()) {
+        this.#stopAnimation();
+        return;
+      }
       if (this.#computerUseApps().length > 0) this.#refresh();
     };
     nativeTheme.on("updated", onThemeUpdated);
     const onUpdateChanged = (): void => {
+      if (!this.#activeTray()) {
+        this.#stopAnimation();
+        return;
+      }
       const update = this.#mergedUpdateState();
       if (trayUpdateSignature(update) === this.#lastUpdateSignature) return;
       this.#refresh(update);
@@ -307,26 +331,23 @@ export class TrayModule implements Module, DesktopTrayHost {
   async stop(): Promise<void> {
     this.#started = false;
     for (const off of this.#unsubscribe.splice(0)) off();
-    if (this.#animation) {
-      clearInterval(this.#animation);
-      this.#animation = undefined;
-    }
-    this.#frame = 0;
+    this.#stopAnimation();
     this.#interfaceMode = null;
     this.#lastTitle = undefined;
     this.#lastToolTip = undefined;
     this.#lastIconKey = undefined;
     this.#lastMenuSignature = undefined;
     this.#lastUpdateSignature = undefined;
-    this.#tray?.destroy();
+    const tray = this.#activeTray();
     this.#tray = undefined;
+    tray?.destroy();
     this.#icons.clear();
     this.#menuIcons.clear();
     this.#computerUseBadge = undefined;
   }
 
   setUnreadCount(count: number): void {
-    this.#unreadCount = count;
+    this.#unreadCount = sanitizeNonNegativeInt(count);
     this.#applyToolTip();
   }
 
@@ -342,7 +363,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   // Linger before the panel/AppIndicator extension (or toggle the panel later)
   // always observe current StatusNotifierHost availability.
   async checkAvailable(): Promise<boolean> {
-    if (this.#started && !this.#tray) return false;
+    if (this.#started && !this.#activeTray()) return false;
     if (process.platform !== "linux") return true;
     try {
       const probe =
@@ -381,10 +402,28 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
   }
 
+  #activeTray(): Tray | undefined {
+    const tray = this.#tray;
+    if (!tray) return undefined;
+    if (typeof tray.isDestroyed === "function" && tray.isDestroyed()) {
+      return undefined;
+    }
+    return tray;
+  }
+
+  #stopAnimation(): void {
+    if (this.#animation) {
+      clearInterval(this.#animation);
+      this.#animation = undefined;
+    }
+    this.#frame = 0;
+  }
+
   // Shows the compact dual Needs You / Running count beside the macOS menu bar icon.
   #applyTitle(): void {
-    if (!this.#tray || process.platform !== "darwin") return;
-    if (typeof this.#tray.setTitle !== "function") return;
+    const tray = this.#activeTray();
+    if (!tray || process.platform !== "darwin") return;
+    if (typeof tray.setTitle !== "function") return;
     const title = trayTitle({
       status: this.#status(),
       activity: this.#activity(),
@@ -392,14 +431,15 @@ export class TrayModule implements Module, DesktopTrayHost {
     if (title === this.#lastTitle) return;
     this.#lastTitle = title;
     if (title) {
-      this.#tray.setTitle(title, { fontType: "monospacedDigit" });
+      tray.setTitle(title, { fontType: "monospacedDigit" });
     } else {
-      this.#tray.setTitle("");
+      tray.setTitle("");
     }
   }
 
   #applyToolTip(): void {
-    if (!this.#tray) return;
+    const tray = this.#activeTray();
+    if (!tray) return;
     const text = trayToolTip(
       {
         status: this.#status(),
@@ -411,7 +451,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     );
     if (text === this.#lastToolTip) return;
     this.#lastToolTip = text;
-    this.#tray.setToolTip(text);
+    tray.setToolTip(text);
   }
 
   #computerUseApps(): readonly ComputerUseApp[] {
@@ -451,6 +491,11 @@ export class TrayModule implements Module, DesktopTrayHost {
   }
 
   #refresh(precomputedUpdate?: TrayUpdateState): void {
+    const tray = this.#activeTray();
+    if (!tray) {
+      this.#stopAnimation();
+      return;
+    }
     const update = precomputedUpdate ?? this.#mergedUpdateState();
     this.#lastUpdateSignature = trayUpdateSignature(update);
     const status = this.#status();
@@ -463,22 +508,24 @@ export class TrayModule implements Module, DesktopTrayHost {
       process.platform !== "darwin";
     if (animate && !this.#animation) {
       this.#animation = setInterval(() => {
+        const liveTray = this.#activeTray();
+        if (!liveTray) {
+          this.#stopAnimation();
+          return;
+        }
         this.#frame = (this.#frame + 1) % 3;
         const next = this.#icon();
         this.#lastIconKey = next.key;
-        this.#tray?.setImage(next.image);
+        liveTray.setImage(next.image);
       }, BUSY_FRAME_MS);
       this.#animation.unref?.();
     } else if (!animate && this.#animation) {
-      clearInterval(this.#animation);
-      this.#animation = undefined;
-      this.#frame = 0;
+      this.#stopAnimation();
     }
-    if (!this.#tray) return;
     const currentIcon = this.#icon();
     if (currentIcon.key !== this.#lastIconKey) {
       this.#lastIconKey = currentIcon.key;
-      this.#tray.setImage(currentIcon.image);
+      tray.setImage(currentIcon.image);
     }
     this.#applyTitle();
     this.#applyToolTip();
@@ -630,7 +677,8 @@ export class TrayModule implements Module, DesktopTrayHost {
   }
 
   #applyContextMenu(precomputedUpdate?: TrayUpdateState): void {
-    if (!this.#tray) return;
+    const tray = this.#activeTray();
+    if (!tray) return;
     const items = this.#menuItems(precomputedUpdate);
     const signature = JSON.stringify(items);
     if (signature === this.#lastMenuSignature) return;
@@ -643,7 +691,7 @@ export class TrayModule implements Module, DesktopTrayHost {
           .catch(() => undefined);
       });
     }
-    this.#tray.setContextMenu(menu);
+    tray.setContextMenu(menu);
   }
 
   #item(item: TrayMenuItem): MenuItemConstructorOptions {
@@ -1077,7 +1125,7 @@ export class TrayModule implements Module, DesktopTrayHost {
             ? error.message
             : String(error),
       };
-      await (window
+      await (window && !window.isDestroyed?.()
         ? dialog.showMessageBox(window, options)
         : dialog.showMessageBox(options));
     }
