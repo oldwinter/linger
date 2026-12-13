@@ -1478,7 +1478,9 @@ SELECT coalesce(redeliver_agent_runtime_input(sqlc.arg(context_key)::text,sqlc.a
 -- Restart restore candidates. An active registration always runs on a Local
 -- Computer (agent_registrations_placement_check), the same predicate as
 -- ListPresencePreparableContextKeys, so the limit is not spent on Contexts the
--- Agent Service would discard.
+-- Agent Service would discard. Keep activation eligibility aligned with
+-- SetAgentExecutionContextResidency so terminated Tasks and unreadable
+-- Document Contexts are not returned only to fail activation with HTTP 409.
 SELECT context.context_key
 FROM agent_execution_contexts context
 JOIN agent_registrations registration ON registration.agent_management_id=context.agent_management_id
@@ -1495,6 +1497,48 @@ WHERE context.terminal_reason IS NULL
   AND (context.room_id IS NULL OR EXISTS(SELECT 1 FROM active_room_members membership
     WHERE membership.tenant_id=context.tenant_id AND membership.actor_id=context.agent_actor_id
       AND membership.room_id=context.room_id AND membership.membership_epoch_id=context.membership_epoch_id))
+  -- Match SetAgentExecutionContextResidency activation eligibility for alter_ego Contexts.
+  AND (
+      context.context_kind<>'alter_ego'
+      OR EXISTS (
+          SELECT 1
+          FROM work_items item
+          JOIN task_execution_generations generation
+            ON generation.task_id=item.id
+           AND generation.tenant_id=item.tenant_id
+           AND generation.generation=item.task_execution_generation
+           AND generation.terminal_at IS NULL
+          JOIN task_execution_participants participant
+            ON participant.task_id=item.id
+           AND participant.tenant_id=item.tenant_id
+           AND participant.generation=item.task_execution_generation
+           AND participant.actor_id=context.agent_actor_id
+           AND participant.agent_management_id=context.agent_management_id
+          JOIN work_item_room_links work_room
+            ON work_room.work_item_id=item.id
+           AND work_room.tenant_id=item.tenant_id
+           AND work_room.link_type='work'
+          JOIN rooms room
+            ON room.id=work_room.room_id
+           AND room.tenant_id=work_room.tenant_id
+           AND room.deleted_at IS NULL
+          WHERE item.id=context.task_id
+            AND item.tenant_id=context.tenant_id
+            AND item.kind='task'
+            AND item.archived_at IS NULL
+            AND item.state<>'resolved'
+            AND item.task_execution_generation IS NOT NULL
+      )
+  )
+  -- Match SetAgentExecutionContextResidency activation eligibility for document Contexts.
+  AND (
+      context.context_kind<>'document'
+      OR document_comment_agent_readable(
+          context.tenant_id,
+          context.document_id,
+          context.agent_actor_id
+      )
+  )
 ORDER BY last.created_at DESC, context.context_key
 LIMIT sqlc.arg(row_limit)::integer;
 
