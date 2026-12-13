@@ -132,6 +132,32 @@ const imessageSettings = z
   })
   .catch({ enabled: false, handles: [], automationAsked: false });
 
+export function isValidCompanionEndpointUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === "https:") return Boolean(parsed.hostname);
+    if (parsed.protocol === "http:") {
+      const host = parsed.hostname.toLowerCase();
+      return (
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "::1" ||
+        host === "[::1]"
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 // Non-secret desktop settings. The Gateway credential is kept apart
 // (computer-credential.ts). Keys of older versions, such as sandboxMode,
 // are dropped on read.
@@ -279,6 +305,16 @@ const desktopConfig = z.object({
     })
     .optional()
     .catch(undefined),
+  // LingerX Companion endpoint and local sync preference. Air-gapped mode
+  // itself is owned separately so Companion stays conflict-free.
+  companionEndpoint: z
+    .string()
+    .trim()
+    .url()
+    .refine(isValidCompanionEndpointUrl)
+    .optional()
+    .catch(undefined),
+  companionAutoSync: z.boolean().optional().catch(undefined),
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
 

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 
+import { UpstreamAttributionFooter } from "@/components/upstream-attribution";
 import { LANGUAGES, setLanguage, type Language } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -39,7 +40,9 @@ export function AuthShell({
         </section>
       </div>
 
-      <footer className="auth-footer">&copy; 2026 LingerX</footer>
+      <footer className="auth-footer">
+        <UpstreamAttributionFooter />
+      </footer>
     </main>
   );
 }

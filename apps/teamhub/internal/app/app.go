@@ -36,6 +36,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/antigravityaccounts"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/companionclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/crew"
@@ -233,6 +234,7 @@ type App struct {
 	// mobileRelaySync makes each read of the node list and its hand-over to
 	// the Gateway one step, so an older read never lands last.
 	mobileRelaySync            sync.Mutex
+	companion                  *companionclient.Service
 	agents                     *agentregistry.Service
 	agentPackages              agentPackageService
 	pinnedWidgets              pinnedWidgetService
@@ -315,6 +317,9 @@ type Deps struct {
 	// VerifyPassword replaces login's password check, so a test can hold a
 	// login while it hashes.
 	VerifyPassword func(password, encoded string) (bool, error)
+	// CompanionAirGapChecker injects an external Air-Gapped zero-egress
+	// policy hook into the Companion engine and Mobile Gateway.
+	CompanionAirGapChecker companionclient.AirGapChecker
 }
 
 // Worker names one part of the background work StartWorkers starts.
@@ -679,6 +684,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	a.registerAgentTools(cfg, deps, agentAuthorization, core.models)
 	a.registerAccounts(deps)
+	if err := a.registerCompanion(cfg, deps); err != nil {
+		return err
+	}
 	a.registerMobile(cfg.Mobile)
 	a.registerVoiceService()
 	if err := a.registerIMChannels(cfg); err != nil {

@@ -1691,10 +1691,10 @@ class FakeSocketChild extends FakeChild {
 }
 
 describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
-  it("computes owner-scoped desktop-bridge.sock path with symmetric private fallback hierarchy on Unix and undefined on Windows", () => {
+  it("computes owner-scoped desktop-bridge.sock path on Unix and Named Pipe path on Windows", () => {
     expect(
       desktopBridgeSocketPath("/tmp/linger/state", { platform: "win32" }),
-    ).toBeUndefined();
+    ).toMatch(/^\\\\\.\\pipe\\linger-desktop-bridge-[0-9a-f]{32}$/);
     expect(
       desktopBridgeSocketPath("/tmp/linger/state", { platform: "darwin" }),
     ).toBe(path.resolve("/tmp/linger/state", "desktop-bridge.sock"));
@@ -2219,12 +2219,11 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       expect(silent.detachCalls).toBe(1);
       await unixDaemon.stop("quit");
 
-      // Windows ignores detachedSocket and keeps stdio mode.
-      const winSpawned: FakeChild[] = [];
+      const winSpawned: FakeSocketChild[] = [];
       const attachSpy = vi.fn(async () => undefined);
       const winDaemon = new ComputerDaemonModule({
         spawn: (configFile, env, launchOptions) => {
-          const child = new FakeChild(configFile, env, launchOptions);
+          const child = new FakeSocketChild(configFile, env, launchOptions);
           winSpawned.push(child);
           return child;
         },
@@ -2235,13 +2234,14 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         platform: "win32",
         attachSocket: attachSpy,
       });
-      expect(winDaemon.desktopSocketPath()).toBeUndefined();
+      const expectedWinPipe = winDaemon.desktopSocketPath();
+      expect(expectedWinPipe).toMatch(/^\\\\\.\\pipe\\linger-desktop-bridge-/);
       await winDaemon.start(ctx);
       await vi.waitFor(() => expect(winSpawned).toHaveLength(1));
-      expect(attachSpy).not.toHaveBeenCalled();
-      expect(winSpawned[0]!.launchOptions).toBeUndefined();
+      expect(attachSpy).toHaveBeenCalledTimes(1);
+      expect(winSpawned[0]!.launchOptions?.desktopSocket).toBe(expectedWinPipe);
       await winDaemon.stop("update");
-      expect(winSpawned[0]!.stopped).toBe(true);
+      expect(winSpawned[0]!.detached).toBe(true);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

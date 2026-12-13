@@ -404,6 +404,182 @@ export interface DesktopInterfaceModeApi {
   onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
 }
 
+export type DesktopOnboardingLxMilestoneId =
+  | "first_chat"
+  | "quick_panel"
+  | "folder_grant"
+  | "routine_or_helper"
+  | "phone_paired"
+  | "expert_preview";
+
+export type DesktopOnboardingLxMilestones = Partial<
+  Record<DesktopOnboardingLxMilestoneId, string>
+>;
+
+export interface DesktopOnboardingLxGrantedFolder {
+  readonly grantId: string;
+  readonly label: string;
+  readonly path: string;
+  readonly access: "read_only" | "read_write";
+}
+
+export interface DesktopOnboardingLxHarnessProbe {
+  readonly id: string;
+  readonly label: string;
+  readonly installed: boolean;
+  readonly authenticated: boolean;
+  readonly version?: string;
+}
+
+export interface DesktopOnboardingLxLocalEngineProbe {
+  readonly id: string;
+  readonly label: string;
+  readonly status: "ready" | "installed" | "unavailable" | "timeout";
+  readonly baseUrl?: string;
+  readonly modelCount: number;
+  readonly models: readonly string[];
+  readonly recommendedModel?: string;
+  readonly localOnly: boolean;
+}
+
+export interface DesktopOnboardingLxInstallAudit {
+  readonly schema: "linger.web-installer-audit/v1";
+  readonly verified: boolean;
+  readonly ed25519Verified: boolean;
+  readonly sha256AllVerified: boolean;
+  readonly installerVersion?: string;
+  readonly completedAt?: string;
+  readonly installMode?: string;
+  readonly componentCount: number;
+  readonly verifiedComponentCount: number;
+  readonly totalBytesReceived: number;
+  readonly domains: readonly string[];
+  readonly publicKeyFingerprint?: string;
+}
+
+export interface DesktopOnboardingLxRadarSnapshot {
+  readonly scannedAt: string;
+  readonly durationMs: number;
+  readonly outboundBytes: 0;
+  readonly scanning: boolean;
+  readonly hardware: {
+    readonly platform: DesktopPlatform;
+    readonly arch: string;
+    readonly totalMemoryBytes: number;
+    readonly freeDiskBytes?: number;
+    readonly gpuName?: string;
+    readonly unifiedMemory: boolean;
+    readonly tier: "high" | "medium" | "light" | "cpu_only";
+    readonly recommendedModelName?: string;
+    readonly recommendedModelBytes?: number;
+    readonly diskSufficient: boolean;
+  };
+  readonly harnesses: readonly DesktopOnboardingLxHarnessProbe[];
+  readonly engines: readonly DesktopOnboardingLxLocalEngineProbe[];
+  readonly installAudit: DesktopOnboardingLxInstallAudit | null;
+  readonly summary: {
+    readonly hasReadyLocalEngine: boolean;
+    readonly hasReadyHarness: boolean;
+    readonly hasMagpie: boolean;
+    readonly readyCount: number;
+  };
+}
+
+export interface DesktopOnboardingLxBackgroundResume {
+  readonly modelId: string;
+  readonly modelName?: string;
+  readonly state:
+    | "pending"
+    | "downloading"
+    | "verifying"
+    | "done"
+    | "failed"
+    | "cancelled";
+  readonly completed: number;
+  readonly total?: number;
+  readonly bytesPerSecond?: number;
+  readonly updatedAt: string;
+  readonly message?: string;
+}
+
+export interface DesktopOnboardingLxState {
+  readonly platform: DesktopPlatform;
+  readonly version: string;
+  readonly enrolled: boolean;
+  readonly openAtLogin: boolean;
+  readonly hudIslandEnabled: boolean;
+  readonly shortcuts: {
+    readonly quickPanel: {
+      readonly enabled: boolean;
+      readonly accelerator: string;
+      readonly defaultAccelerator: string;
+      readonly alternateAccelerator: string;
+      readonly registered: boolean;
+      readonly conflict: boolean;
+    };
+    readonly quickNoteAccelerator: string;
+    readonly platform: DesktopPlatform;
+  };
+  readonly radar: DesktopOnboardingLxRadarSnapshot;
+  readonly backgroundResume: DesktopOnboardingLxBackgroundResume | null;
+  readonly grantedFolders: readonly DesktopOnboardingLxGrantedFolder[];
+  readonly completedAt?: string;
+  readonly skippedAt?: string;
+  readonly checklistDismissed: boolean;
+  readonly milestones: DesktopOnboardingLxMilestones;
+}
+
+export interface DesktopOnboardingLxOpenRequest {
+  readonly mode?: "first_run" | "revisit";
+  readonly step?: 1 | 2;
+}
+
+export interface DesktopOnboardingLxStatePatch {
+  readonly completedAt?: string | null;
+  readonly skippedAt?: string | null;
+  readonly checklistDismissed?: boolean;
+  readonly milestones?: Partial<
+    Record<DesktopOnboardingLxMilestoneId, string | null>
+  >;
+}
+
+export interface DesktopOnboardingLxApi {
+  getState(): Promise<DesktopOnboardingLxState>;
+  onState(callback: (state: DesktopOnboardingLxState) => void): () => void;
+  onOpen(
+    callback: (request: DesktopOnboardingLxOpenRequest) => void,
+  ): () => void;
+  open?(options?: DesktopOnboardingLxOpenRequest): Promise<void>;
+  refreshRadar(): Promise<DesktopOnboardingLxState>;
+  setQuickPanelShortcut(
+    accelerator: string | null,
+  ): Promise<DesktopOnboardingLxState>;
+  tryQuickPanel(): Promise<DesktopOnboardingLxState>;
+  setOpenAtLogin(on: boolean): Promise<DesktopOnboardingLxState>;
+  setHudIsland(on: boolean): Promise<DesktopOnboardingLxState>;
+  pickReadOnlyFolder(): Promise<{
+    readonly granted: DesktopOnboardingLxGrantedFolder | null;
+    readonly state: DesktopOnboardingLxState;
+  }>;
+  updateState(
+    patch: DesktopOnboardingLxStatePatch,
+  ): Promise<DesktopOnboardingLxState>;
+  cancelBackgroundDownload(): Promise<DesktopOnboardingLxState>;
+}
+
+/** Headless Desktop onboarding native capabilities bridge (absent in browsers). */
+export function desktopOnboardingLx(): DesktopOnboardingLxApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { onboardingLx?: DesktopOnboardingLxApi } }
+  ).lingerDesktop?.onboardingLx;
+  return typeof candidate?.getState === "function" &&
+    typeof candidate?.onState === "function" &&
+    typeof candidate?.onOpen === "function"
+    ? candidate
+    : undefined;
+}
+
 /** Active account interface mode sync bridge when running in LingerX Desktop. */
 export function desktopInterfaceMode(): DesktopInterfaceModeApi | undefined {
   if (typeof window === "undefined") return undefined;

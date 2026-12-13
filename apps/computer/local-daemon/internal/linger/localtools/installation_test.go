@@ -460,6 +460,35 @@ func TestInstalledToolsDetectsBundledWindowsPowerShell(t *testing.T) {
 			t.Fatalf("externalized Windows git-bash = %+v, want %q, err=%v", got, gitBash, err)
 		}
 	})
+	t.Run("staged Windows daemon prefers LINGER_WINDOWS_RUNTIME_DIR outside installDir", func(t *testing.T) {
+		stagedTools := filepath.Join(filepath.Dir(filepath.Dir(winExecutable)), "cli", "computer-tools")
+		stagedNode := filepath.Join(filepath.Dir(filepath.Dir(winExecutable)), "runtime", "bin", "node.exe")
+		stagedWinRuntime := filepath.Join(resources, "store", "runtime", "win-runtime", "deadbeef01234567")
+		stagedPwsh := filepath.Join(stagedWinRuntime, "pwsh", "pwsh.exe")
+		stagedGitBash := filepath.Join(stagedWinRuntime, "git-bash", "bin", "bash.exe")
+		for _, p := range []string{stagedPwsh, stagedGitBash} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("MZ"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("LINGER_COMPUTER_TOOLS_DIR", stagedTools)
+		t.Setenv("LINGER_TOOLS_NODE_PATH", stagedNode)
+		t.Setenv("LINGER_WINDOWS_RUNTIME_DIR", stagedWinRuntime)
+		stagedDaemon := filepath.Join(resources, "store", "runtime", "daemon", "0123456789abcdef", "linger-computer-daemon.exe")
+		got, err := Installed(stagedDaemon)
+		if err != nil || got == nil {
+			t.Fatalf("staged Windows Installed() failed: got=%+v err=%v", got, err)
+		}
+		if got.PowerShellPath != stagedPwsh {
+			t.Fatalf("PowerShellPath = %q, want %q", got.PowerShellPath, stagedPwsh)
+		}
+		if got.GitBashPath != stagedGitBash {
+			t.Fatalf("GitBashPath = %q, want %q", got.GitBashPath, stagedGitBash)
+		}
+	})
 	posixGitBash := filepath.Join(filepath.Dir(filepath.Dir(posixExecutable)), "runtime", "git-bash", "bin", "bash.exe")
 	if err := os.MkdirAll(filepath.Dir(posixGitBash), 0o700); err != nil {
 		t.Fatal(err)

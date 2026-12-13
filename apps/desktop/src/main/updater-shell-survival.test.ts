@@ -10,6 +10,7 @@ import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { AppLifecycle } from "./app-window.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import type { DesktopConfig } from "./config.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
@@ -411,6 +412,227 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
       expect(canSurvive).toHaveBeenCalledOnce();
     } finally {
       await host.stop("quit");
+    }
+  });
+
+  it("passes cleanRestart: true to quit() for Windows updates only when survival is ineligible or clean restart is required (Phase 1B)", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const setupFile = "LingerX-0.27.0-x64-setup.exe";
+    const makeWinFeed = (extra: { requiresCleanRestart?: boolean } = {}) => {
+      const manifest = Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          version: "0.27.0",
+          ...(extra.requiresCleanRestart ? { requiresCleanRestart: true } : {}),
+          packages: {
+            "win32-x64": {
+              file: setupFile,
+              sha256: createHash("sha256").update(PACKAGE).digest("hex"),
+              size: PACKAGE.length,
+            },
+          },
+        }),
+      );
+      const files: Record<string, Buffer> = {
+        [`${RELEASES}/download/desktop-channel-stable/manifest.json`]: manifest,
+        [`${RELEASES}/download/desktop-channel-stable/manifest.json.sig`]:
+          Buffer.from(sign(null, manifest, privateKey).toString("base64")),
+        [`${RELEASES}/download/v0.27.0/${setupFile}`]: PACKAGE,
+      };
+      return {
+        fetch: (async (url: URL) => {
+          const content = files[url.toString()];
+          return content
+            ? new Response(new Uint8Array(content))
+            : new Response("missing", { status: 404 });
+        }) as unknown as typeof globalThis.fetch,
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      };
+    };
+    const fakeSpawn = (() => {
+      const child = Object.assign(new EventTarget(), {
+        once: (event: string, fn: () => void) => {
+          if (event === "spawn") queueMicrotask(fn);
+        },
+        unref: () => {},
+      });
+      return child;
+    }) as never;
+
+    // 1) Eligible hot survival on Windows calls quit() without cleanRestart -> daemon detaches.
+    {
+      const quitCalls: Array<{ readonly cleanRestart?: boolean } | undefined> =
+        [];
+      const winFeed = makeWinFeed();
+      const { updater, host, setRunning } = await setup(
+        { ...winFeed, files: {}, requested: [] },
+        {
+          platform: "win32",
+          arch: "x64",
+          install: { kind: "windows-setup" },
+          spawn: fakeSpawn,
+          canSurviveShellRestart: () => ({ eligible: true }),
+          quit: async (opts) => {
+            quitCalls.push(opts);
+          },
+        },
+      );
+      try {
+        await updater.check();
+        setRunning(2);
+        await updater.install({ userInitiated: true });
+        expect(quitCalls).toEqual([undefined]);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // 2) requiresCleanRestart on Windows waits for idle, then calls quit({ cleanRestart: true }).
+    {
+      const quitCalls: Array<{ readonly cleanRestart?: boolean } | undefined> =
+        [];
+      const winFeed = makeWinFeed({ requiresCleanRestart: true });
+      const { updater, host, setRunning } = await setup(
+        { ...winFeed, files: {}, requested: [] },
+        {
+          platform: "win32",
+          arch: "x64",
+          install: { kind: "windows-setup" },
+          spawn: fakeSpawn,
+          canSurviveShellRestart: () => ({ eligible: true }),
+          quit: async (opts) => {
+            quitCalls.push(opts);
+          },
+        },
+      );
+      try {
+        await updater.check();
+        setRunning(1);
+        await updater.install({ userInitiated: true });
+        expect(updater.state()).toMatchObject({
+          kind: "waiting",
+          waitingReason: "breaking_update",
+        });
+        setRunning(0);
+        await vi.waitFor(() => expect(quitCalls).toHaveLength(1));
+        expect(quitCalls[0]).toEqual({ cleanRestart: true });
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // 3) AppLifecycle.requestUpdateQuit honors detachDaemon option.
+    const quitFn = vi.fn();
+    const lcDetach = new AppLifecycle({ quit: quitFn });
+    lcDetach.requestUpdateQuit();
+    expect(lcDetach.shouldDetachDaemonOnUpdate()).toBe(true);
+    expect(lcDetach.beginQuit()).toBe("update");
+
+    const lcClean = new AppLifecycle({ quit: quitFn });
+    lcClean.requestUpdateQuit({ detachDaemon: false });
+    expect(lcClean.shouldDetachDaemonOnUpdate()).toBe(false);
+    expect(lcClean.beginQuit()).toBe("update");
+
+    // 4) P1-1: windows-setup calls prepareQuit BEFORE spawning setup.exe so a
+    // racing setup.exe --quit --keep-services cannot bypass cleanRestart or
+    // accidentally tear down a hot-survival daemon; spawn failure resets it.
+    for (const cleanRestart of [true, false]) {
+      const lc = new AppLifecycle({ quit: vi.fn() });
+      const events: string[] = [];
+      const winFeed = makeWinFeed(
+        cleanRestart ? { requiresCleanRestart: true } : {},
+      );
+      const racingSpawn = (() => {
+        events.push(`spawn:detach=${String(lc.shouldDetachDaemonOnUpdate())}`);
+        // Simulate setup.exe immediately signaling the running instance.
+        lc.handleSecondInstance(["LingerX.exe", "--quit", "--keep-services"]);
+        events.push(
+          `after-race:detach=${String(lc.shouldDetachDaemonOnUpdate())}`,
+        );
+        const child = Object.assign(new EventTarget(), {
+          once: (event: string, fn: () => void) => {
+            if (event === "spawn") queueMicrotask(fn);
+          },
+          unref: () => {},
+        });
+        return child;
+      }) as never;
+      const { updater, host } = await setup(
+        { ...winFeed, files: {}, requested: [] },
+        {
+          platform: "win32",
+          arch: "x64",
+          install: { kind: "windows-setup" },
+          spawn: racingSpawn,
+          canSurviveShellRestart: () => ({ eligible: true }),
+          prepareQuit: (opts) => {
+            events.push(`prepareQuit:${JSON.stringify(opts ?? {})}`);
+            if (opts?.reset) lc.cancelPreparedUpdateQuit();
+            else lc.prepareUpdateQuit({ detachDaemon: !opts?.cleanRestart });
+          },
+          quit: async (opts) => {
+            events.push(`quit:${JSON.stringify(opts ?? {})}`);
+            lc.requestUpdateQuit(
+              opts?.cleanRestart ? { detachDaemon: false } : undefined,
+            );
+          },
+        },
+      );
+      try {
+        await updater.check();
+        await updater.install({ userInitiated: true });
+        expect(events[0]).toBe(
+          cleanRestart ? 'prepareQuit:{"cleanRestart":true}' : "prepareQuit:{}",
+        );
+        expect(events[1]).toBe(`spawn:detach=${String(!cleanRestart)}`);
+        expect(events[2]).toBe(`after-race:detach=${String(!cleanRestart)}`);
+        expect(lc.shouldDetachDaemonOnUpdate()).toBe(!cleanRestart);
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // 5) P1-1: setup.exe spawn failure triggers prepareQuit({ reset: true }).
+    {
+      const lc = new AppLifecycle({ quit: vi.fn() });
+      const prepareCalls: Array<
+        | { readonly cleanRestart?: boolean; readonly reset?: boolean }
+        | undefined
+      > = [];
+      const winFeed = makeWinFeed({ requiresCleanRestart: true });
+      const failingSpawn = (() => {
+        const child = Object.assign(new EventTarget(), {
+          once: (event: string, fn: (err?: Error) => void) => {
+            if (event === "error")
+              queueMicrotask(() => fn(new Error("EACCES")));
+          },
+          unref: () => {},
+        });
+        return child;
+      }) as never;
+      const { updater, host } = await setup(
+        { ...winFeed, files: {}, requested: [] },
+        {
+          platform: "win32",
+          arch: "x64",
+          install: { kind: "windows-setup" },
+          spawn: failingSpawn,
+          canSurviveShellRestart: () => ({ eligible: true }),
+          prepareQuit: (opts) => {
+            prepareCalls.push(opts);
+            if (opts?.reset) lc.cancelPreparedUpdateQuit();
+            else lc.prepareUpdateQuit({ detachDaemon: !opts?.cleanRestart });
+          },
+        },
+      );
+      try {
+        await updater.check();
+        await updater.install({ userInitiated: true });
+        expect(prepareCalls).toEqual([{ cleanRestart: true }, { reset: true }]);
+        expect(lc.shouldDetachDaemonOnUpdate()).toBe(true);
+      } finally {
+        await host.stop("quit");
+      }
     }
   });
 });

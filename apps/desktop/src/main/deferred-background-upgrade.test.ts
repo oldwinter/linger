@@ -379,4 +379,249 @@ describe("DeferredBackgroundUpgradeCoordinator", () => {
     expect(order).toEqual(["seed"]);
     await harness.coordinator.stop();
   });
+
+  it("completes forceSwitchNow() when clicked during an in-flight non-force drain_ack RTT (Round-2 Polish #4)", async () => {
+    const order: string[] = [];
+    let resolveDrainAck!: (ack: {
+      confirmed: boolean;
+      draining: boolean;
+      activeOperations: number;
+      activeModelInvokes: number;
+    }) => void;
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 10,
+      drainSettleMs: 5,
+      onDrainConfirmed: () =>
+        new Promise((resolve) => {
+          resolveDrainAck = resolve;
+        }),
+      onBackend: async () => {
+        order.push("backend");
+      },
+      onSeed: async () => {
+        order.push("seed");
+      },
+    });
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+    harness.coordinator.registerPending({
+      component: "seed",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+
+    await vi.waitFor(() => expect(resolveDrainAck).toBeDefined());
+    // User clicks "Interrupt & Switch Now" while drain_ack is still in flight.
+    harness.setWork(1, 0);
+    const forcePromise = harness.coordinator.forceSwitchNow();
+    // In-flight drain_ack resolves reporting busy work.
+    resolveDrainAck({
+      confirmed: true,
+      draining: true,
+      activeOperations: 1,
+      activeModelInvokes: 0,
+    });
+
+    expect(await forcePromise).toBe(true);
+    expect(harness.interrupted).toEqual(["update_install"]);
+    expect(order).toEqual(["backend", "seed"]);
+    expect(harness.coordinator.state().phase).toBe("idle");
+    await harness.coordinator.stop();
+  });
+
+  it("aborts cutover and releases drain fence if cancelDrain() fires during an in-flight drain_ack RTT (Round-2 Polish #4)", async () => {
+    const order: string[] = [];
+    let resolveDrainAck!: (ack: {
+      confirmed: boolean;
+      draining: boolean;
+      activeOperations: number;
+      activeModelInvokes: number;
+    }) => void;
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 60_000,
+      drainSettleMs: 5,
+      onDrainConfirmed: () =>
+        new Promise((resolve) => {
+          resolveDrainAck = resolve;
+        }),
+      onBackend: async () => {
+        order.push("backend");
+      },
+    });
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+    harness.coordinator.requestDrainAndSwitch();
+    await vi.waitFor(() => expect(resolveDrainAck).toBeDefined());
+
+    // User cancels manual drain while drain_ack is still in flight.
+    harness.coordinator.cancelDrain();
+    resolveDrainAck({
+      confirmed: true,
+      draining: true,
+      activeOperations: 0,
+      activeModelInvokes: 0,
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(order).toEqual([]);
+    expect(harness.coordinator.state().phase).toBe("pending");
+    expect(harness.coordinator.state().mode).toBe("natural_idle");
+    expect(harness.drainEvents.at(-1)).toBe("exit");
+    await harness.coordinator.stop();
+  });
+
+  it("does not leak force-switch state when forceSwitchNow() joins a succeeding non-force switch before a second deferred upgrade (P1-2)", async () => {
+    const backendVersions: string[] = [];
+    let releaseFirstBackend!: () => void;
+    let firstBackendEntered!: () => void;
+    const firstBackendGate = new Promise<void>((resolve) => {
+      firstBackendEntered = resolve;
+    });
+    let callCount = 0;
+
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 10,
+      drainSettleMs: 5,
+      onBackend: async () => {
+        callCount += 1;
+        backendVersions.push(`run-${callCount}`);
+        if (callCount === 1) {
+          firstBackendEntered();
+          await new Promise<void>((resolve) => {
+            releaseFirstBackend = resolve;
+          });
+        }
+      },
+    });
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+
+    // Wait until the automatic non-force switch enters onBackend.
+    await firstBackendGate;
+    // User clicks forceSwitchNow() while the non-force switch is already running.
+    const forcePromise = harness.coordinator.forceSwitchNow();
+    // Complete the first switch cleanly.
+    releaseFirstBackend();
+    expect(await forcePromise).toBe(true);
+    expect(harness.coordinator.state().phase).toBe("idle");
+    expect(harness.interrupted).toEqual([]);
+    expect(harness.drainEvents.at(-1)).toBe("exit");
+
+    // Now register a SECOND deferred upgrade in the same session while busy;
+    // it must NOT hold a leaked drain fence or deadlock in drain mode.
+    const drainCountBeforeSecond = harness.drainEvents.length;
+    harness.setWork(1, 0);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.17.1",
+      targetVersion: "0.17.2",
+    });
+    expect(harness.coordinator.state().phase).toBe("pending");
+    expect(harness.coordinator.state().mode).toBe("natural_idle");
+    expect(harness.drainEvents.length).toBe(drainCountBeforeSecond);
+
+    // Once idle, the second deferred upgrade completes cleanly and releases drain.
+    harness.setWork(0, 0);
+    await vi.waitFor(() => {
+      expect(backendVersions).toEqual(["run-1", "run-2"]);
+      expect(harness.coordinator.state().phase).toBe("idle");
+    });
+    expect(harness.drainEvents.at(-1)).toBe("exit");
+    await harness.coordinator.stop();
+  });
+
+  it("does not emit a spurious drain_exit when cancelDrain() and re-entrant requestDrainAndSwitch() fire during drain_ack RTT (P1-2)", async () => {
+    const order: string[] = [];
+    const ackResolvers: Array<
+      (ack: {
+        confirmed: boolean;
+        draining: boolean;
+        activeOperations: number;
+        activeModelInvokes: number;
+      }) => void
+    > = [];
+    const harness = createHarness({
+      running: 0,
+      modelInvokes: 0,
+      idleDebounceMs: 60_000,
+      drainSettleMs: 5,
+      onDrainConfirmed: () =>
+        new Promise((resolve) => {
+          ackResolvers.push(resolve);
+        }),
+      onBackend: async () => {
+        order.push("backend");
+      },
+    });
+    await harness.coordinator.start(harness.ctx);
+    harness.coordinator.registerPending({
+      component: "backend",
+      runningVersion: "0.17.0",
+      targetVersion: "0.17.1",
+    });
+
+    // Trigger manual drain -> in-flight drain_ack #1.
+    harness.coordinator.requestDrainAndSwitch();
+    await vi.waitFor(() => expect(ackResolvers).toHaveLength(1));
+
+    // User cancels drain and immediately re-clicks drain while drain_ack #1 is
+    // still pending. The newly re-armed drain fence MUST NOT be torn down when
+    // drain_ack #1 resolves.
+    harness.coordinator.cancelDrain();
+    const drainEventsAfterCancel = harness.drainEvents.length;
+    harness.coordinator.requestDrainAndSwitch();
+    expect(harness.drainEvents.slice(drainEventsAfterCancel)).toEqual([
+      "enter:update_install",
+    ]);
+
+    // Resolve drain_ack #1 (stale generation).
+    ackResolvers[0]!({
+      confirmed: true,
+      draining: true,
+      activeOperations: 0,
+      activeModelInvokes: 0,
+    });
+
+    // No spurious drain_exit was emitted after re-arming drain mode!
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      harness.drainEvents.slice(drainEventsAfterCancel).includes("exit"),
+    ).toBe(false);
+
+    // Wait for drain_ack #2 to be requested (or if already pending), resolve it,
+    // and verify the cutover finishes cleanly and releases drain at the end.
+    await vi.waitFor(() =>
+      expect(ackResolvers.length).toBeGreaterThanOrEqual(2),
+    );
+    ackResolvers[1]!({
+      confirmed: true,
+      draining: true,
+      activeOperations: 0,
+      activeModelInvokes: 0,
+    });
+    await vi.waitFor(() => {
+      expect(order).toEqual(["backend"]);
+      expect(harness.coordinator.state().phase).toBe("idle");
+    });
+    expect(harness.drainEvents.at(-1)).toBe("exit");
+    await harness.coordinator.stop();
+  });
 });

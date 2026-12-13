@@ -2443,12 +2443,10 @@ export class LocalServerModule implements Module {
       this.#resolveAppVersion(),
     ]);
     const env = applyLocalServerDefaults(sanitizeChildEnv(process.env));
-    if (daemon) {
-      env.LINGER_COMPUTER_DAEMON = daemon;
-    }
-    if (!env.LINGER_APP_VERSION && appVersion) {
+    if (daemon) env.LINGER_COMPUTER_DAEMON = daemon;
+    if (!env.LINGER_APP_VERSION && appVersion)
       env.LINGER_APP_VERSION = appVersion;
-    }
+    Object.assign(env, this.#options.stagedRuntimeEnv?.());
     return env;
   }
 
@@ -2459,12 +2457,10 @@ export class LocalServerModule implements Module {
       this.#resolveAppVersion(),
     ]);
     const base = sanitizeChildEnv(resolved ?? process.env);
-    if (daemon) {
-      base.LINGER_COMPUTER_DAEMON = daemon;
-    }
-    if (!base.LINGER_APP_VERSION && appVersion) {
+    if (daemon) base.LINGER_COMPUTER_DAEMON = daemon;
+    if (!base.LINGER_APP_VERSION && appVersion)
       base.LINGER_APP_VERSION = appVersion;
-    }
+    Object.assign(base, this.#options.stagedRuntimeEnv?.());
     return base;
   }
 

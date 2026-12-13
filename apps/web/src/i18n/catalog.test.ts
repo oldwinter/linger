@@ -153,9 +153,17 @@ describe("message catalogs", () => {
   it("uses canonical LingerX branding and Another Me spelling across English and zh-CN catalogs", () => {
     const legacyBrand = /\bLinger\b/u;
     const anotherMeTypo = /\bAnotherme\b/iu;
+    // Only the dedicated Modified Apache 2.0 Section 1(b) legal attribution
+    // namespace may explicitly name upstream "Linger".
+    const isUpstreamAttributionKey = (id: string) =>
+      id.startsWith("upstreamAttribution.");
 
     const englishBrandOffenders = [...source.entries()]
-      .filter(([, text]) => forms(text).some((form) => legacyBrand.test(form)))
+      .filter(
+        ([id, text]) =>
+          !isUpstreamAttributionKey(id) &&
+          forms(text).some((form) => legacyBrand.test(form)),
+      )
       .map(([id]) => id);
     expect(englishBrandOffenders).toEqual([]);
 
@@ -172,7 +180,11 @@ describe("message catalogs", () => {
       ),
     );
     const zhBrandOffenders = zhEntries
-      .filter(([, text]) => forms(text).some((form) => legacyBrand.test(form)))
+      .filter(
+        ([id, text]) =>
+          !isUpstreamAttributionKey(id) &&
+          forms(text).some((form) => legacyBrand.test(form)),
+      )
       .map(([id]) => id);
     expect(zhBrandOffenders).toEqual([]);
 

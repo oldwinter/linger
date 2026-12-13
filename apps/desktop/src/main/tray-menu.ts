@@ -52,6 +52,7 @@ export type TrayMenuIconName =
   | "mobile-companion"
   | "about"
   | "evolution-atlas"
+  | "onboarding"
   | "update"
   | "settings"
   | "logs"
@@ -92,6 +93,7 @@ export type TrayAction =
   | "stop-all-computer-use"
   | "open-about"
   | "open-evolution-atlas"
+  | "open-onboarding"
   | "open-settings"
   | "install-update"
   | "install-update-now"
@@ -830,6 +832,12 @@ export const trayMenu = (
       icon: "settings",
       label: t(m.settings),
       accelerator: "CommandOrControl+,",
+    },
+    {
+      kind: "action",
+      action: "open-onboarding",
+      icon: "onboarding",
+      label: t(m.gettingStarted),
     },
   ];
 

@@ -256,3 +256,28 @@ func protectDesktopDirectories(configPath, stateDirectory string) error {
 	}
 	return errors.Join(errs...)
 }
+
+func ensureWindowsBridgeTokenDir(dir string) error {
+	if err := privatefs.EnsureDir(dir); err != nil {
+		return err
+	}
+	return privatefs.CheckPath(dir, "directory", true)
+}
+
+func writeWindowsBridgeToken(filePath, token string) error {
+	return privatefs.WriteFile(filePath, []byte(token+"\n"), false)
+}
+
+func windowsBridgePipeSDDL() (string, error) {
+	return privatefs.PipeSecurityDescriptor()
+}
+
+func removeWindowsBridgeToken(filePath string) error {
+	if err := privatefs.CheckPath(filePath, "file", true); err != nil {
+		return nil
+	}
+	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}

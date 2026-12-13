@@ -85,6 +85,14 @@ export interface BusEvents {
   // The same server answers at another origin; enrollments follow it.
   "server.moved": [from: string, to: string];
   "setup.open": [];
+  // LingerX onboarding-lx
+  "onboarding-lx.open": [
+    options?: {
+      readonly mode?: "first_run" | "revisit";
+      readonly step?: 1 | 2;
+    },
+  ];
+  "quick-panel.shown": [mode: "ask" | "dispatch" | "note"];
   "shortcuts.changed": [];
   "status.changed": [status: { tone: string; label: string }];
   "update.changed": [state: string];

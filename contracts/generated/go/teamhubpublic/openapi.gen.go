@@ -1535,6 +1535,270 @@ func (e CliActionRiskFlag) Valid() bool {
 	}
 }
 
+// Defines values for CompanionAuthRequestAction.
+const (
+	CompanionAuthActionLogin    CompanionAuthRequestAction = "login"
+	CompanionAuthActionRegister CompanionAuthRequestAction = "register"
+)
+
+// Valid indicates whether the value is a known member of the CompanionAuthRequestAction enum.
+func (e CompanionAuthRequestAction) Valid() bool {
+	switch e {
+	case CompanionAuthActionLogin:
+		return true
+	case CompanionAuthActionRegister:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionEntitlementPlan.
+const (
+	CompanionEntitlementPlanCompanionPro  CompanionEntitlementPlan = "companion_pro"
+	CompanionEntitlementPlanCompanionSync CompanionEntitlementPlan = "companion_sync"
+	CompanionEntitlementPlanFree          CompanionEntitlementPlan = "free"
+	CompanionEntitlementPlanSelfHosted    CompanionEntitlementPlan = "self_hosted"
+)
+
+// Valid indicates whether the value is a known member of the CompanionEntitlementPlan enum.
+func (e CompanionEntitlementPlan) Valid() bool {
+	switch e {
+	case CompanionEntitlementPlanCompanionPro:
+		return true
+	case CompanionEntitlementPlanCompanionSync:
+		return true
+	case CompanionEntitlementPlanFree:
+		return true
+	case CompanionEntitlementPlanSelfHosted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionEntitlementState.
+const (
+	CompanionEntitlementStateActive      CompanionEntitlementState = "active"
+	CompanionEntitlementStateExpired     CompanionEntitlementState = "expired"
+	CompanionEntitlementStateFree        CompanionEntitlementState = "free"
+	CompanionEntitlementStateGracePeriod CompanionEntitlementState = "grace_period"
+	CompanionEntitlementStateSelfHosted  CompanionEntitlementState = "self_hosted"
+)
+
+// Valid indicates whether the value is a known member of the CompanionEntitlementState enum.
+func (e CompanionEntitlementState) Valid() bool {
+	switch e {
+	case CompanionEntitlementStateActive:
+		return true
+	case CompanionEntitlementStateExpired:
+		return true
+	case CompanionEntitlementStateFree:
+		return true
+	case CompanionEntitlementStateGracePeriod:
+		return true
+	case CompanionEntitlementStateSelfHosted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionGardenCustomDomainResponseStatus.
+const (
+	CompanionCustomDomainResponseStatusFailed   CompanionGardenCustomDomainResponseStatus = "failed"
+	CompanionCustomDomainResponseStatusNone     CompanionGardenCustomDomainResponseStatus = "none"
+	CompanionCustomDomainResponseStatusPending  CompanionGardenCustomDomainResponseStatus = "pending"
+	CompanionCustomDomainResponseStatusVerified CompanionGardenCustomDomainResponseStatus = "verified"
+)
+
+// Valid indicates whether the value is a known member of the CompanionGardenCustomDomainResponseStatus enum.
+func (e CompanionGardenCustomDomainResponseStatus) Valid() bool {
+	switch e {
+	case CompanionCustomDomainResponseStatusFailed:
+		return true
+	case CompanionCustomDomainResponseStatusNone:
+		return true
+	case CompanionCustomDomainResponseStatusPending:
+		return true
+	case CompanionCustomDomainResponseStatusVerified:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionGardenDeploymentCustomDomainStatus.
+const (
+	CompanionGardenDomainStatusFailed   CompanionGardenDeploymentCustomDomainStatus = "failed"
+	CompanionGardenDomainStatusNone     CompanionGardenDeploymentCustomDomainStatus = "none"
+	CompanionGardenDomainStatusPending  CompanionGardenDeploymentCustomDomainStatus = "pending"
+	CompanionGardenDomainStatusVerified CompanionGardenDeploymentCustomDomainStatus = "verified"
+)
+
+// Valid indicates whether the value is a known member of the CompanionGardenDeploymentCustomDomainStatus enum.
+func (e CompanionGardenDeploymentCustomDomainStatus) Valid() bool {
+	switch e {
+	case CompanionGardenDomainStatusFailed:
+		return true
+	case CompanionGardenDomainStatusNone:
+		return true
+	case CompanionGardenDomainStatusPending:
+		return true
+	case CompanionGardenDomainStatusVerified:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionGardenDeploymentStatus.
+const (
+	CompanionGardenStatusPublished   CompanionGardenDeploymentStatus = "published"
+	CompanionGardenStatusUnpublished CompanionGardenDeploymentStatus = "unpublished"
+)
+
+// Valid indicates whether the value is a known member of the CompanionGardenDeploymentStatus enum.
+func (e CompanionGardenDeploymentStatus) Valid() bool {
+	switch e {
+	case CompanionGardenStatusPublished:
+		return true
+	case CompanionGardenStatusUnpublished:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionMode.
+const (
+	CompanionModeLocalOnly  CompanionMode = "local_only"
+	CompanionModeOfficial   CompanionMode = "official"
+	CompanionModeSelfHosted CompanionMode = "self_hosted"
+)
+
+// Valid indicates whether the value is a known member of the CompanionMode enum.
+func (e CompanionMode) Valid() bool {
+	switch e {
+	case CompanionModeLocalOnly:
+		return true
+	case CompanionModeOfficial:
+		return true
+	case CompanionModeSelfHosted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionRecoveryPhraseRequestAction.
+const (
+	CompanionRecoveryActionGenerate CompanionRecoveryPhraseRequestAction = "generate"
+	CompanionRecoveryActionUnlock   CompanionRecoveryPhraseRequestAction = "unlock"
+)
+
+// Valid indicates whether the value is a known member of the CompanionRecoveryPhraseRequestAction enum.
+func (e CompanionRecoveryPhraseRequestAction) Valid() bool {
+	switch e {
+	case CompanionRecoveryActionGenerate:
+		return true
+	case CompanionRecoveryActionUnlock:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSecretBlockedResponseCode.
+const (
+	CompanionSecretBlockedCodeGarden CompanionSecretBlockedResponseCode = "GARDEN_SECRET_SCAN_BLOCKED"
+	CompanionSecretBlockedCodeSync   CompanionSecretBlockedResponseCode = "COMPANION_SECRET_SCAN_BLOCKED"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSecretBlockedResponseCode enum.
+func (e CompanionSecretBlockedResponseCode) Valid() bool {
+	switch e {
+	case CompanionSecretBlockedCodeGarden:
+		return true
+	case CompanionSecretBlockedCodeSync:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSnapshotSummaryKind.
+const (
+	CompanionSnapshotKindManual         CompanionSnapshotSummaryKind = "manual"
+	CompanionSnapshotKindPreRollback    CompanionSnapshotSummaryKind = "pre_rollback"
+	CompanionSnapshotKindRollback       CompanionSnapshotSummaryKind = "rollback"
+	CompanionSnapshotKindSync           CompanionSnapshotSummaryKind = "sync"
+	CompanionSnapshotKindSyncCheckpoint CompanionSnapshotSummaryKind = "sync_checkpoint"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSnapshotSummaryKind enum.
+func (e CompanionSnapshotSummaryKind) Valid() bool {
+	switch e {
+	case CompanionSnapshotKindManual:
+		return true
+	case CompanionSnapshotKindPreRollback:
+		return true
+	case CompanionSnapshotKindRollback:
+		return true
+	case CompanionSnapshotKindSync:
+		return true
+	case CompanionSnapshotKindSyncCheckpoint:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSnapshotSummarySource.
+const (
+	CompanionSnapshotSourceCloud CompanionSnapshotSummarySource = "cloud"
+	CompanionSnapshotSourceLocal CompanionSnapshotSummarySource = "local"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSnapshotSummarySource enum.
+func (e CompanionSnapshotSummarySource) Valid() bool {
+	switch e {
+	case CompanionSnapshotSourceCloud:
+		return true
+	case CompanionSnapshotSourceLocal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CompanionSyncConflictStatus.
+const (
+	CompanionConflictStatusDismissed      CompanionSyncConflictStatus = "dismissed"
+	CompanionConflictStatusOpen           CompanionSyncConflictStatus = "open"
+	CompanionConflictStatusResolvedLocal  CompanionSyncConflictStatus = "resolved_local"
+	CompanionConflictStatusResolvedMerged CompanionSyncConflictStatus = "resolved_merged"
+	CompanionConflictStatusResolvedRemote CompanionSyncConflictStatus = "resolved_remote"
+)
+
+// Valid indicates whether the value is a known member of the CompanionSyncConflictStatus enum.
+func (e CompanionSyncConflictStatus) Valid() bool {
+	switch e {
+	case CompanionConflictStatusDismissed:
+		return true
+	case CompanionConflictStatusOpen:
+		return true
+	case CompanionConflictStatusResolvedLocal:
+		return true
+	case CompanionConflictStatusResolvedMerged:
+		return true
+	case CompanionConflictStatusResolvedRemote:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ComputerPermissionActionAction.
 const (
 	ComputerPermissionActionOpenSettings ComputerPermissionActionAction = "open_settings"
@@ -9065,6 +9329,30 @@ func (e ReferenceSegmentTargetType) Valid() bool {
 	}
 }
 
+// Defines values for ResolveCompanionSyncConflictRequestResolution.
+const (
+	CompanionConflictResolutionDismiss    ResolveCompanionSyncConflictRequestResolution = "dismiss"
+	CompanionConflictResolutionKeepLocal  ResolveCompanionSyncConflictRequestResolution = "keep_local"
+	CompanionConflictResolutionKeepMerged ResolveCompanionSyncConflictRequestResolution = "keep_merged"
+	CompanionConflictResolutionKeepRemote ResolveCompanionSyncConflictRequestResolution = "keep_remote"
+)
+
+// Valid indicates whether the value is a known member of the ResolveCompanionSyncConflictRequestResolution enum.
+func (e ResolveCompanionSyncConflictRequestResolution) Valid() bool {
+	switch e {
+	case CompanionConflictResolutionDismiss:
+		return true
+	case CompanionConflictResolutionKeepLocal:
+		return true
+	case CompanionConflictResolutionKeepMerged:
+		return true
+	case CompanionConflictResolutionKeepRemote:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomBackgroundTaskCancelResultStatus.
 const (
 	RoomBackgroundTaskCancelResultStatusCanceled   RoomBackgroundTaskCancelResultStatus = "canceled"
@@ -12413,6 +12701,24 @@ func (e ListAgentLookAroundSuggestionsParamsStatus) Valid() bool {
 	}
 }
 
+// Defines values for ListCompanionSyncConflictsParamsStatus.
+const (
+	CompanionConflictFilterAll  ListCompanionSyncConflictsParamsStatus = "all"
+	CompanionConflictFilterOpen ListCompanionSyncConflictsParamsStatus = "open"
+)
+
+// Valid indicates whether the value is a known member of the ListCompanionSyncConflictsParamsStatus enum.
+func (e ListCompanionSyncConflictsParamsStatus) Valid() bool {
+	switch e {
+	case CompanionConflictFilterAll:
+		return true
+	case CompanionConflictFilterOpen:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SearchLocalModelsHubParamsHub.
 const (
 	SearchLocalModelsHubParamHubAll         SearchLocalModelsHubParamsHub = "all"
@@ -14564,6 +14870,271 @@ type CommuteBriefing struct {
 
 	// Seconds Target length. Short inputs produce shorter briefings.
 	Seconds int `json:"seconds"`
+}
+
+// CompanionAuthRequest defines model for CompanionAuthRequest.
+type CompanionAuthRequest struct {
+	Action   CompanionAuthRequestAction `json:"action"`
+	Email    string                     `json:"email"`
+	Password string                     `json:"password"`
+}
+
+// CompanionAuthRequestAction defines model for CompanionAuthRequest.Action.
+type CompanionAuthRequestAction string
+
+// CompanionEntitlementPlan defines model for CompanionEntitlementPlan.
+type CompanionEntitlementPlan string
+
+// CompanionEntitlementQuotas defines model for CompanionEntitlementQuotas.
+type CompanionEntitlementQuotas struct {
+	MaxDevices            int   `json:"max_devices"`
+	MaxGardens            int   `json:"max_gardens"`
+	SnapshotRetentionDays int   `json:"snapshot_retention_days"`
+	SyncStorageBytes      int64 `json:"sync_storage_bytes"`
+}
+
+// CompanionEntitlementResponse defines model for CompanionEntitlementResponse.
+type CompanionEntitlementResponse struct {
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt *Timestamp `json:"expires_at,omitempty"`
+	Features  []string   `json:"features"`
+
+	// GraceUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	GraceUntil *Timestamp `json:"grace_until,omitempty"`
+	KeyId      *string    `json:"key_id,omitempty"`
+
+	// LocalFeaturesFree Always true. Local core features, LAN/Tailscale pairing, local export/import, and local static Garden export are permanently free.
+	LocalFeaturesFree bool                       `json:"local_features_free"`
+	Plan              CompanionEntitlementPlan   `json:"plan"`
+	Quotas            CompanionEntitlementQuotas `json:"quotas"`
+
+	// State Offline Ed25519 entitlement lifecycle state.
+	State CompanionEntitlementState `json:"state"`
+}
+
+// CompanionEntitlementState Offline Ed25519 entitlement lifecycle state.
+type CompanionEntitlementState string
+
+// CompanionGardenCustomDomainRequest defines model for CompanionGardenCustomDomainRequest.
+type CompanionGardenCustomDomainRequest struct {
+	Domain string `json:"domain"`
+	Verify *bool  `json:"verify,omitempty"`
+}
+
+// CompanionGardenCustomDomainResponse defines model for CompanionGardenCustomDomainResponse.
+type CompanionGardenCustomDomainResponse struct {
+	CnameTarget       string                                    `json:"cname_target"`
+	Domain            string                                    `json:"domain"`
+	Slug              string                                    `json:"slug"`
+	Status            CompanionGardenCustomDomainResponseStatus `json:"status"`
+	VerificationToken string                                    `json:"verification_token"`
+}
+
+// CompanionGardenCustomDomainResponseStatus defines model for CompanionGardenCustomDomainResponse.Status.
+type CompanionGardenCustomDomainResponseStatus string
+
+// CompanionGardenDeployment defines model for CompanionGardenDeployment.
+type CompanionGardenDeployment struct {
+	BundleSha256       string                                      `json:"bundle_sha256"`
+	CustomDomain       string                                      `json:"custom_domain"`
+	CustomDomainStatus CompanionGardenDeploymentCustomDomainStatus `json:"custom_domain_status"`
+	PageCount          int                                         `json:"page_count"`
+	PublicUrl          string                                      `json:"public_url"`
+
+	// PublishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PublishedAt Timestamp                       `json:"published_at"`
+	Slug        string                          `json:"slug"`
+	Status      CompanionGardenDeploymentStatus `json:"status"`
+	Title       string                          `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt         Timestamp `json:"updated_at"`
+	VerificationToken string    `json:"verification_token"`
+}
+
+// CompanionGardenDeploymentCustomDomainStatus defines model for CompanionGardenDeployment.CustomDomainStatus.
+type CompanionGardenDeploymentCustomDomainStatus string
+
+// CompanionGardenDeploymentStatus defines model for CompanionGardenDeployment.Status.
+type CompanionGardenDeploymentStatus string
+
+// CompanionGardenListResponse defines model for CompanionGardenListResponse.
+type CompanionGardenListResponse struct {
+	Items []CompanionGardenDeployment `json:"items"`
+}
+
+// CompanionGardenPublishedFile defines model for CompanionGardenPublishedFile.
+type CompanionGardenPublishedFile struct {
+	// ContentBase64 Populated for local_only static exports so the client can save the bundle offline.
+	ContentBase64 *string `json:"content_base64,omitempty"`
+	ContentType   string  `json:"content_type"`
+	Path          string  `json:"path"`
+	Sha256        string  `json:"sha256"`
+}
+
+// CompanionMode Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+type CompanionMode string
+
+// CompanionRecoveryPhraseRequest defines model for CompanionRecoveryPhraseRequest.
+type CompanionRecoveryPhraseRequest struct {
+	Action CompanionRecoveryPhraseRequestAction `json:"action"`
+
+	// Mnemonic 24-word BIP-39 English recovery phrase required when action is unlock.
+	Mnemonic *string `json:"mnemonic,omitempty"`
+}
+
+// CompanionRecoveryPhraseRequestAction defines model for CompanionRecoveryPhraseRequest.Action.
+type CompanionRecoveryPhraseRequestAction string
+
+// CompanionRecoveryPhraseResponse defines model for CompanionRecoveryPhraseResponse.
+type CompanionRecoveryPhraseResponse struct {
+	// Mnemonic Returned once only when action is generate so the Human can back up their 24-word phrase offline.
+	Mnemonic  *string `json:"mnemonic,omitempty"`
+	Unlocked  bool    `json:"unlocked"`
+	VaultId   string  `json:"vault_id"`
+	VerifyTag string  `json:"verify_tag"`
+}
+
+// CompanionRelayStatusResponse defines model for CompanionRelayStatusResponse.
+type CompanionRelayStatusResponse struct {
+	AirGapped          bool     `json:"air_gapped"`
+	Connected          bool     `json:"connected"`
+	Enabled            bool     `json:"enabled"`
+	LanAddresses       []string `json:"lan_addresses"`
+	RelayUrl           string   `json:"relay_url"`
+	SpkiPins           []string `json:"spki_pins"`
+	StaticPublicKey    string   `json:"static_public_key"`
+	TailscaleAddresses []string `json:"tailscale_addresses"`
+}
+
+// CompanionRollbackResponse defines model for CompanionRollbackResponse.
+type CompanionRollbackResponse struct {
+	NewCommitId           string `json:"new_commit_id"`
+	PreRollbackSnapshotId string `json:"pre_rollback_snapshot_id"`
+	RestoredFiles         int    `json:"restored_files"`
+	RestoredSnapshotId    string `json:"restored_snapshot_id"`
+
+	// RolledBackAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RolledBackAt Timestamp `json:"rolled_back_at"`
+}
+
+// CompanionSecretBlockedResponse defines model for CompanionSecretBlockedResponse.
+type CompanionSecretBlockedResponse struct {
+	Code     CompanionSecretBlockedResponseCode `json:"code"`
+	Findings []CompanionSecretFinding           `json:"findings"`
+	Message  string                             `json:"message"`
+}
+
+// CompanionSecretBlockedResponseCode defines model for CompanionSecretBlockedResponse.Code.
+type CompanionSecretBlockedResponseCode string
+
+// CompanionSecretFinding defines model for CompanionSecretFinding.
+type CompanionSecretFinding struct {
+	Column         int    `json:"column"`
+	File           string `json:"file"`
+	Line           int    `json:"line"`
+	MaskedLocation string `json:"masked_location"`
+	Rule           string `json:"rule"`
+	Severity       string `json:"severity"`
+}
+
+// CompanionSnapshotListResponse defines model for CompanionSnapshotListResponse.
+type CompanionSnapshotListResponse struct {
+	Items []CompanionSnapshotSummary `json:"items"`
+}
+
+// CompanionSnapshotSummary defines model for CompanionSnapshotSummary.
+type CompanionSnapshotSummary struct {
+	CommitId string `json:"commit_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt      Timestamp                      `json:"created_at"`
+	DeviceId       string                         `json:"device_id"`
+	FileCount      int                            `json:"file_count"`
+	Id             string                         `json:"id"`
+	Kind           CompanionSnapshotSummaryKind   `json:"kind"`
+	ServerSeq      int64                          `json:"server_seq"`
+	Source         CompanionSnapshotSummarySource `json:"source"`
+	Summary        string                         `json:"summary"`
+	TargetCommitId *string                        `json:"target_commit_id,omitempty"`
+	TotalBytes     int64                          `json:"total_bytes"`
+}
+
+// CompanionSnapshotSummaryKind defines model for CompanionSnapshotSummary.Kind.
+type CompanionSnapshotSummaryKind string
+
+// CompanionSnapshotSummarySource defines model for CompanionSnapshotSummary.Source.
+type CompanionSnapshotSummarySource string
+
+// CompanionStatusResponse defines model for CompanionStatusResponse.
+type CompanionStatusResponse struct {
+	AirGapped                  bool                         `json:"air_gapped"`
+	AirGappedByEnv             bool                         `json:"air_gapped_by_env"`
+	Authenticated              bool                         `json:"authenticated"`
+	Configured                 bool                         `json:"configured"`
+	CustomEntitlementPublicKey string                       `json:"custom_entitlement_public_key"`
+	DeviceId                   string                       `json:"device_id"`
+	DeviceName                 string                       `json:"device_name"`
+	EndpointUrl                string                       `json:"endpoint_url"`
+	Entitlement                CompanionEntitlementResponse `json:"entitlement"`
+	Gardens                    []CompanionGardenDeployment  `json:"gardens"`
+	LastHeadCommitId           string                       `json:"last_head_commit_id"`
+	LastServerSeq              int64                        `json:"last_server_seq"`
+	LastSyncError              string                       `json:"last_sync_error"`
+
+	// LastSyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSyncedAt *Timestamp `json:"last_synced_at,omitempty"`
+
+	// Mode Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+	Mode              CompanionMode                `json:"mode"`
+	OpenConflictCount int                          `json:"open_conflict_count"`
+	Relay             CompanionRelayStatusResponse `json:"relay"`
+	RelayEnabled      bool                         `json:"relay_enabled"`
+	SyncEnabled       bool                         `json:"sync_enabled"`
+	VaultId           string                       `json:"vault_id"`
+	VaultUnlocked     bool                         `json:"vault_unlocked"`
+}
+
+// CompanionSyncConflict defines model for CompanionSyncConflict.
+type CompanionSyncConflict struct {
+	ConflictPath string `json:"conflict_path"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id             Id     `json:"id"`
+	LocalCommitId  string `json:"local_commit_id"`
+	LocalContent   string `json:"local_content"`
+	RemoteCommitId string `json:"remote_commit_id"`
+	RemoteContent  string `json:"remote_content"`
+	RemoteDeviceId string `json:"remote_device_id"`
+
+	// ResolvedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ResolvedAt *Timestamp                  `json:"resolved_at,omitempty"`
+	SourcePath string                      `json:"source_path"`
+	Status     CompanionSyncConflictStatus `json:"status"`
+}
+
+// CompanionSyncConflictStatus defines model for CompanionSyncConflict.Status.
+type CompanionSyncConflictStatus string
+
+// CompanionSyncConflictListResponse defines model for CompanionSyncConflictListResponse.
+type CompanionSyncConflictListResponse struct {
+	Items []CompanionSyncConflict `json:"items"`
+}
+
+// CompanionSyncResponse defines model for CompanionSyncResponse.
+type CompanionSyncResponse struct {
+	CommitId         string `json:"commit_id"`
+	ConflictsCreated int    `json:"conflicts_created"`
+	ReusedBlobs      int    `json:"reused_blobs"`
+	ServerSeq        int64  `json:"server_seq"`
+
+	// SyncedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	SyncedAt      Timestamp `json:"synced_at"`
+	SyncedFiles   int       `json:"synced_files"`
+	UploadedBlobs int       `json:"uploaded_blobs"`
 }
 
 // CompleteExternalConnectionAuthorizationRequest defines model for CompleteExternalConnectionAuthorizationRequest.
@@ -23509,6 +24080,32 @@ type PublicEnterpriseSSOProviderListResponse struct {
 	Providers      []PublicEnterpriseSSOProvider `json:"providers"`
 }
 
+// PublishCompanionGardenRequest defines model for PublishCompanionGardenRequest.
+type PublishCompanionGardenRequest struct {
+	Description *string `json:"description,omitempty"`
+
+	// LocalOnly When true, builds and returns the static zero-CDN bundle locally without making any outbound network call (permanently free).
+	LocalOnly *bool     `json:"local_only,omitempty"`
+	PageKeys  *[]string `json:"page_keys,omitempty"`
+	Slug      *string   `json:"slug,omitempty"`
+	Title     *string   `json:"title,omitempty"`
+}
+
+// PublishCompanionGardenResponse defines model for PublishCompanionGardenResponse.
+type PublishCompanionGardenResponse struct {
+	BundleSha256 string                         `json:"bundle_sha256"`
+	CspPolicy    string                         `json:"csp_policy"`
+	Files        []CompanionGardenPublishedFile `json:"files"`
+	LocalOnly    bool                           `json:"local_only"`
+	PageCount    int                            `json:"page_count"`
+	PublicUrl    string                         `json:"public_url"`
+
+	// PublishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	PublishedAt Timestamp `json:"published_at"`
+	Slug        string    `json:"slug"`
+	Title       string    `json:"title"`
+}
+
 // PutWikiGardenPublishApprovalsRequest defines model for PutWikiGardenPublishApprovalsRequest.
 type PutWikiGardenPublishApprovalsRequest struct {
 	Updates []WikiGardenPublishApprovalUpdate `json:"updates"`
@@ -23551,6 +24148,15 @@ type ReadSharedWikiGardenResponse struct {
 	Snapshot   SharedWikiGardenSnapshotMeta  `json:"snapshot"`
 }
 
+// RedeemCompanionEntitlementRequest defines model for RedeemCompanionEntitlementRequest.
+type RedeemCompanionEntitlementRequest struct {
+	// Code License or voucher redemption code submitted to Companion Cloud POST /v1/billing/redeem.
+	Code *string `json:"code,omitempty"`
+
+	// Token Optional offline LGRENT1 Ed25519 entitlement token installed directly without network access.
+	Token *string `json:"token,omitempty"`
+}
+
 // ReferenceSegment defines model for ReferenceSegment.
 type ReferenceSegment struct {
 	Content string `json:"content"`
@@ -23565,6 +24171,15 @@ type ReferenceSegment struct {
 
 // ReferenceSegmentTargetType user references a Human Actor; agent references an Agent Actor.
 type ReferenceSegmentTargetType string
+
+// ResolveCompanionSyncConflictRequest defines model for ResolveCompanionSyncConflictRequest.
+type ResolveCompanionSyncConflictRequest struct {
+	MergedContent *string                                       `json:"merged_content,omitempty"`
+	Resolution    ResolveCompanionSyncConflictRequestResolution `json:"resolution"`
+}
+
+// ResolveCompanionSyncConflictRequestResolution defines model for ResolveCompanionSyncConflictRequest.Resolution.
+type ResolveCompanionSyncConflictRequestResolution string
 
 // Room A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID.
 type Room struct {
@@ -26371,6 +26986,19 @@ type UnifiedDocumentVersionRef struct {
 	VersionNumber int    `json:"version_number"`
 }
 
+// UpdateCompanionConfigRequest defines model for UpdateCompanionConfigRequest.
+type UpdateCompanionConfigRequest struct {
+	AirGapped                  *bool   `json:"air_gapped,omitempty"`
+	CustomEntitlementPublicKey *string `json:"custom_entitlement_public_key,omitempty"`
+	DeviceName                 *string `json:"device_name,omitempty"`
+	EndpointUrl                *string `json:"endpoint_url,omitempty"`
+
+	// Mode Deployment mode for the LingerX Companion engine. local_only makes zero outbound requests.
+	Mode         *CompanionMode `json:"mode,omitempty"`
+	RelayEnabled *bool          `json:"relay_enabled,omitempty"`
+	SyncEnabled  *bool          `json:"sync_enabled,omitempty"`
+}
+
 // UpdateEnterpriseInferenceNodeRequest defines model for UpdateEnterpriseInferenceNodeRequest.
 type UpdateEnterpriseInferenceNodeRequest struct {
 	ApiKey         *string                          `json:"api_key,omitempty"`
@@ -28741,6 +29369,24 @@ type UploadAgentSkillPackageParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// ListCompanionSyncConflictsParams defines parameters for ListCompanionSyncConflicts.
+type ListCompanionSyncConflictsParams struct {
+	Status *ListCompanionSyncConflictsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+}
+
+// ListCompanionSyncConflictsParamsStatus defines parameters for ListCompanionSyncConflicts.
+type ListCompanionSyncConflictsParamsStatus string
+
+// GetCompanionEntitlementParams defines parameters for GetCompanionEntitlement.
+type GetCompanionEntitlementParams struct {
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
+}
+
+// GetCompanionRelayStatusParams defines parameters for GetCompanionRelayStatus.
+type GetCompanionRelayStatusParams struct {
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
+}
+
 // UndoCrewRevisionParams defines parameters for UndoCrewRevision.
 type UndoCrewRevisionParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -29542,6 +30188,27 @@ type PutAgentSkillBindingJSONRequestBody = AgentSkillBindingPutRequest
 
 // UploadAgentSkillPackageMultipartRequestBody defines body for UploadAgentSkillPackage for multipart/form-data ContentType.
 type UploadAgentSkillPackageMultipartRequestBody = AgentSkillPackageUploadRequest
+
+// AuthenticateCompanionCloudJSONRequestBody defines body for AuthenticateCompanionCloud for application/json ContentType.
+type AuthenticateCompanionCloudJSONRequestBody = CompanionAuthRequest
+
+// UpdateCompanionConfigJSONRequestBody defines body for UpdateCompanionConfig for application/json ContentType.
+type UpdateCompanionConfigJSONRequestBody = UpdateCompanionConfigRequest
+
+// ResolveCompanionSyncConflictJSONRequestBody defines body for ResolveCompanionSyncConflict for application/json ContentType.
+type ResolveCompanionSyncConflictJSONRequestBody = ResolveCompanionSyncConflictRequest
+
+// RedeemCompanionEntitlementCodeJSONRequestBody defines body for RedeemCompanionEntitlementCode for application/json ContentType.
+type RedeemCompanionEntitlementCodeJSONRequestBody = RedeemCompanionEntitlementRequest
+
+// PublishCompanionGardenJSONRequestBody defines body for PublishCompanionGarden for application/json ContentType.
+type PublishCompanionGardenJSONRequestBody = PublishCompanionGardenRequest
+
+// BindCompanionGardenCustomDomainJSONRequestBody defines body for BindCompanionGardenCustomDomain for application/json ContentType.
+type BindCompanionGardenCustomDomainJSONRequestBody = CompanionGardenCustomDomainRequest
+
+// InitializeCompanionRecoveryPhraseJSONRequestBody defines body for InitializeCompanionRecoveryPhrase for application/json ContentType.
+type InitializeCompanionRecoveryPhraseJSONRequestBody = CompanionRecoveryPhraseRequest
 
 // SaveGoogleDirectOAuthConfigJSONRequestBody defines body for SaveGoogleDirectOAuthConfig for application/json ContentType.
 type SaveGoogleDirectOAuthConfigJSONRequestBody = GoogleDirectOAuthConfigPutRequest

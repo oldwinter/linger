@@ -47,6 +47,7 @@ import {
 } from "./config.js";
 import type * as DeferredUpgradeModule from "./deferred-background-upgrade.js";
 import {
+  buildStagedRuntimeEnv,
   createCanSurviveShellRestart,
   createDeferredSeedGuard,
   createDesktopDeferredUpgradeCoordinator,
@@ -56,6 +57,7 @@ import {
   reloadDaemonBinaryForRelease,
   reloadDaemonBinaryWithRuntime,
   resolveStartupDaemonContext,
+  type StagedRuntimeEnvRefs,
 } from "./deferred-upgrade-wiring.js";
 import { DesktopIpcModule } from "./desktop-ipc.js";
 import { readDevLocalmodelsOverride } from "./dev-localmodels.js";
@@ -116,6 +118,7 @@ import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { SetupWindowModule } from "./setup-window.js";
+import * as lx from "./onboarding-lx/wire.js";
 import { loginShellEnvironment, withLoginShell } from "./shell-env.js";
 import { applyShellTheme } from "./shell-theme.js";
 import { markStartMenuShortcut } from "./start-menu-shortcut.js";
@@ -139,6 +142,7 @@ import {
   UpdaterModule,
   updateInstallFor,
 } from "./updater.js";
+import { applyDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
 import { leaveInstallDir } from "./working-directory.js";
@@ -182,6 +186,7 @@ if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
 
 async function main(lifecycle: AppLifecycle): Promise<void> {
   if (lifecycle.shouldAbortStart()) return;
+  applyDesktopAboutPanelOptions(app, VERSION);
   if (process.platform === "darwin" && process.env.LINGER_NO_FOCUS === "1") {
     app.dock?.hide();
   }
@@ -350,6 +355,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       .catch(() => undefined);
     return release?.appVersion ?? shellVersion;
   };
+  const effectiveRuntimeRefs: StagedRuntimeEnvRefs = {
+    computerToolsDir: computerToolsDirectory(),
+  };
   const localServer = new LocalServerModule({
     home,
     daemonDirectory,
@@ -392,6 +400,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     ...createDetachedWorkCallbacks({
       getDaemon: () => daemonRef.current,
       getDeferredUpgrade: () => deferredUpgradeRef.current,
+      getStagedRuntimeEnv: () => buildStagedRuntimeEnv(effectiveRuntimeRefs),
     }),
   });
   // Start resolving the active local home in parallel with module construction
@@ -456,11 +465,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }
       : {}),
   });
-  const effectiveComputerToolsDirRef = { current: computerToolsDirectory() };
-  const effectiveToolsNodePathRef: { current?: string } = {};
   const piPrewarmer = new BundledPiPrewarmer({
-    computerToolsDir: () => effectiveComputerToolsDirRef.current,
-    toolsNodePath: () => effectiveToolsNodePathRef.current,
+    computerToolsDir: () => effectiveRuntimeRefs.computerToolsDir,
+    toolsNodePath: () => effectiveRuntimeRefs.toolsNodePath,
     log,
   });
   const macPermissions =
@@ -490,6 +497,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     onClosedWithoutApp: () => app.quit(),
     ...(macPermissions ? { permissions: macPermissions } : {}),
   });
+  const onboardingLx = lx.create(here, VERSION, activeDaemonExecutable);
   const language = new LanguageModule({
     systemLanguages: () => app.getPreferredSystemLanguages(),
   });
@@ -513,9 +521,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   const effectiveShellDaemonPath = stagedRuntime.daemonPath;
   const effectiveComputerToolsDir = stagedRuntime.computerToolsDir;
-  const effectiveShellTeamhubCliDirectory = stagedRuntime.teamhubCliDir;
   effectiveShellDaemonPathRef.current = effectiveShellDaemonPath;
-  effectiveComputerToolsDirRef.current = effectiveComputerToolsDir;
+  effectiveRuntimeRefs.computerToolsDir = effectiveComputerToolsDir;
+  effectiveRuntimeRefs.windowsRuntimeDir = stagedRuntime.windowsRuntimeDir;
 
   const updater = new UpdaterModule({
     version: VERSION,
@@ -531,9 +539,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     canSurviveShellRestart: createCanSurviveShellRestart({
       platform: process.platform,
       shellVersion,
-      installBundleRoots: stagedRuntime.installBundleRoots,
-      effectiveComputerToolsDir,
-      effectiveTeamhubCliDir: effectiveShellTeamhubCliDirectory,
+      stagedRuntime,
       getDaemon: () => daemonRef.current,
       getBundleStore: () => bundleStoreRef.current,
     }),
@@ -558,12 +564,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       });
       notice.show();
     },
-    restart: async (opts) => {
-      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart });
-    },
-    quit: async () => {
-      lifecycle.requestUpdateQuit();
-    },
+    restart: async (opts) =>
+      lifecycle.requestRestart({ detachDaemon: !opts?.cleanRestart }),
+    prepareQuit: (opts) =>
+      opts.reset
+        ? lifecycle.cancelPreparedUpdateQuit()
+        : lifecycle.prepareUpdateQuit({ detachDaemon: !opts.cleanRestart }),
+    quit: async (opts) =>
+      lifecycle.requestUpdateQuit({ detachDaemon: !opts?.cleanRestart }),
     enterUpdateDrain: (reason) => {
       daemon.enterUpdateDrain(reason);
     },
@@ -642,7 +650,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       execPath: process.execPath,
       log,
     });
-  effectiveToolsNodePathRef.current = initialDaemon.toolsNodePath;
+  effectiveRuntimeRefs.toolsNodePath = initialDaemon.toolsNodePath;
   const optionalPacks = createDesktopOptionalPacks(
     app.isPackaged,
     outboundFetch,
@@ -657,7 +665,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       initialDaemon.daemonPath,
       path.join(userData, "logs", "computer-daemon.log"),
     ),
-    detachedSocket: process.platform !== "win32",
+    detachedSocket: true,
     expectedDaemonExecutable: initialDaemon.daemonPath,
     expectedAppVersion: initialDaemon.appVersion || shellVersion,
     credentials,
@@ -672,6 +680,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       initialDaemon.appVersion || shellVersion,
       effectiveComputerToolsDir,
       initialCliNodePath,
+      stagedRuntime.windowsRuntimeDir,
     ),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     ...(devLocalmodels ? { devLocalmodels } : {}),
@@ -910,12 +919,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       if (changed.includes("backend")) {
         reloadDaemonBinaryWithRuntime({
           daemon,
-          daemonPath: effectiveShellDaemonPath,
-          teamhubCliDirectory: effectiveShellTeamhubCliDirectory,
-          toolsDir: effectiveComputerToolsDir,
-          ...(stagedRuntime.stagedNodePath
-            ? { stagedNodePath: stagedRuntime.stagedNodePath }
-            : {}),
+          stagedRuntime,
           storeHome: bundleStore.home,
           userData,
           appVersion: shellVersion,
@@ -1162,6 +1166,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     releaseOrchestrator,
     diagnostics,
     setup,
+    onboardingLx,
     new QuickNoteModule({
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
@@ -1357,14 +1362,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         });
       });
     },
-    ...(process.platform !== "win32"
-      ? {
-          detachDaemonForUpdate: async () =>
-            lifecycle.shouldDetachDaemonOnUpdate()
-              ? daemon.detachForUpdate()
-              : daemon.prepareHostRestartTermination(),
-        }
-      : {}),
+    detachDaemonForUpdate: async () =>
+      lifecycle.shouldDetachDaemonOnUpdate()
+        ? daemon.detachForUpdate()
+        : daemon.prepareHostRestartTermination(),
     // Stop local models through the live Go Computer Daemon in parallel with
     // `prepareShutdown` and `stopTasksBeforeQuit` before `ModuleHost.stop()`
     // terminates the Daemon, falling back to stateless CLI or `--stop` if
@@ -1590,6 +1591,7 @@ async function daemonEnv(
   appVersion?: string,
   toolsDirOverride?: string,
   cliNodePath?: string,
+  windowsRuntimeDir?: string,
 ): Promise<Record<string, string>> {
   const login = await loginShell;
   const env: Record<string, string> = {};
@@ -1604,16 +1606,15 @@ async function daemonEnv(
     if (value) env[name] = value;
   }
   env.LINGER_CLI_NODE_PATH = cliNodePath || process.execPath;
-  if (appVersion && isValidSemver(appVersion)) {
+  if (appVersion && isValidSemver(appVersion))
     env.LINGER_APP_VERSION = appVersion;
-  }
   const kitFeedUrl = process.env.LINGER_LOCALMODELS_KIT_FEED_URL?.trim();
-  if (kitFeedUrl) {
-    env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
-  }
+  if (kitFeedUrl) env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
   if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
   const toolsDir = toolsDirOverride ?? computerToolsDirectory();
   if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;
+  if (windowsRuntimeDir && existsSync(windowsRuntimeDir))
+    env.LINGER_WINDOWS_RUNTIME_DIR = windowsRuntimeDir;
   return env;
 }
 

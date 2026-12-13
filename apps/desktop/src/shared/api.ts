@@ -28,6 +28,7 @@ export type {
   OptionalPackStatus,
   PackageProfile,
 } from "./optional-packs-api.js";
+import type { DesktopOnboardingLxApi } from "./onboarding-lx.js";
 import type {
   DesktopTailscaleMeshApi,
   TailscaleMeshCommand,
@@ -404,7 +405,13 @@ export type DesktopAboutPathTarget =
   | "logs"
   | "localHome"
   | "updates";
-export type DesktopAboutLinkTarget = "repo" | "releases" | "issues";
+export type DesktopAboutLinkTarget =
+  | "repo"
+  | "releases"
+  | "issues"
+  | "upstream"
+  | "license"
+  | "notice";
 
 export interface DesktopUpdateDiagnosticsSnapshot {
   readonly lastCheckedAt?: string;
@@ -1014,6 +1021,9 @@ export interface LingerDesktopApi {
   // Isolated zero-preload floating windows for personal pinned live cards (max 3).
   readonly pinnedCards?: DesktopPinnedCardsApi;
   readonly localGateway?: DesktopLocalGatewayApi;
+  // LingerX Companion vault keystore (Electron safeStorage), 24-word Recovery
+  // Kit export, and local sync preferences. Older desktop builds lack it.
+  readonly companion?: DesktopCompanionApi;
   // macOS only.
   readonly imessage?: {
     // Checks again before answering.
@@ -1022,6 +1032,8 @@ export interface LingerDesktopApi {
     set(patch: IMessagePatch): Promise<IMessageSetResult>;
     act(action: IMessageAction): Promise<IMessageStatus>;
   };
+  // LingerX onboarding-lx
+  readonly onboardingLx?: DesktopOnboardingLxApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1070,6 +1082,135 @@ export interface DesktopLocalGatewayApi {
   installMagpie(
     request: DesktopLocalGatewayInstallRequest,
   ): Promise<DesktopLocalGatewayInstallResult>;
+}
+
+export type DesktopCompanionVaultKeyErrorCode =
+  | "INVALID_REQUEST"
+  | "INVALID_KEY_LENGTH"
+  | "SAFE_STORAGE_UNAVAILABLE"
+  | "NOT_FOUND"
+  | "DECRYPT_FAILED"
+  | "STORAGE_FAILED"
+  | "CLEAR_FAILED";
+
+export interface DesktopCompanionStoreVaultKeyRequest {
+  /** 32-byte Vault Master Key as raw Uint8Array, base64/base64url, or 64-char hex. */
+  readonly vaultMasterKey: Uint8Array | string;
+  readonly vaultId?: string;
+  /** Optional signed offline entitlement token; pass null to clear a cached token. */
+  readonly offlineEntitlement?: string | null;
+}
+
+export type DesktopCompanionStoreVaultKeyResult =
+  | {
+      readonly ok: true;
+      readonly encryptionAvailable: true;
+      readonly vaultId?: string;
+      readonly hasCachedEntitlement: boolean;
+      readonly updatedAt: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "INVALID_REQUEST"
+        | "INVALID_KEY_LENGTH"
+        | "SAFE_STORAGE_UNAVAILABLE"
+        | "STORAGE_FAILED";
+      readonly encryptionAvailable: boolean;
+      readonly message: string;
+    };
+
+export type DesktopCompanionLoadVaultKeyResult =
+  | {
+      readonly ok: true;
+      readonly encryptionAvailable: true;
+      readonly vaultMasterKey: Uint8Array;
+      readonly vaultMasterKeyBase64: string;
+      readonly vaultId?: string;
+      readonly offlineEntitlement?: string;
+      readonly updatedAt?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "NOT_FOUND"
+        | "SAFE_STORAGE_UNAVAILABLE"
+        | "DECRYPT_FAILED";
+      readonly encryptionAvailable: boolean;
+      readonly message?: string;
+    };
+
+export type DesktopCompanionClearVaultKeyResult =
+  | {
+      readonly ok: true;
+      readonly clearedVaultKey: boolean;
+      readonly clearedEntitlement: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "CLEAR_FAILED";
+      readonly message: string;
+    };
+
+export interface DesktopCompanionRecoveryKitRequest {
+  /** Exactly 24 recovery words as an array or whitespace-separated phrase. */
+  readonly recoveryPhrase: readonly string[] | string;
+  readonly vaultId: string;
+  readonly companionEndpoint?: string;
+  readonly accountLabel?: string;
+  readonly createdAt?: string;
+}
+
+export type DesktopCompanionSaveRecoveryKitCode =
+  | "CANCELLED"
+  | "INVALID_REQUEST"
+  | "SAVE_FAILED";
+
+export type DesktopCompanionSaveRecoveryKitResult =
+  | {
+      readonly ok: true;
+      readonly path: string;
+      readonly filename: string;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly ok: false;
+      readonly code: DesktopCompanionSaveRecoveryKitCode;
+      readonly message?: string;
+    };
+
+export interface DesktopCompanionSettings {
+  readonly companionEndpoint?: string;
+  readonly companionAutoSync: boolean;
+  readonly effectiveAutoSync: boolean;
+  readonly airGapped: boolean;
+  readonly encryptionAvailable: boolean;
+  readonly hasCachedVaultKey: boolean;
+  readonly hasCachedEntitlement: boolean;
+  readonly vaultId?: string;
+  readonly updatedAt?: string;
+  readonly degradedReason?: string;
+}
+
+export interface DesktopCompanionSettingsPatch {
+  readonly companionEndpoint?: string | null;
+  readonly companionAutoSync?: boolean;
+}
+
+export interface DesktopCompanionApi {
+  hasCachedVaultKey(): Promise<boolean>;
+  storeVaultKey(
+    request: DesktopCompanionStoreVaultKeyRequest,
+  ): Promise<DesktopCompanionStoreVaultKeyResult>;
+  loadVaultKey(): Promise<DesktopCompanionLoadVaultKeyResult>;
+  clearVaultKey(): Promise<DesktopCompanionClearVaultKeyResult>;
+  saveRecoveryKit(
+    request: DesktopCompanionRecoveryKitRequest,
+  ): Promise<DesktopCompanionSaveRecoveryKitResult>;
+  getSettings(): Promise<DesktopCompanionSettings>;
+  updateSettings(
+    patch: DesktopCompanionSettingsPatch,
+  ): Promise<DesktopCompanionSettings>;
 }
 
 export interface DesktopHerdrCoreDetection {
@@ -1267,4 +1408,25 @@ export const IPC = {
   pinnedCardsStateEvent: "pinned-cards.state.event",
   localGatewayGetInstallSpec: "local-gateway.get-install-spec",
   localGatewayInstallMagpie: "local-gateway.install-magpie",
+  // LingerX onboarding-lx
+  onboardingLxOpen: "onboarding-lx.open",
+  onboardingLxOpenEvent: "onboarding-lx.open.event",
+  onboardingLxState: "onboarding-lx.state",
+  onboardingLxStateEvent: "onboarding-lx.state.event",
+  onboardingLxRefreshRadar: "onboarding-lx.refresh-radar",
+  onboardingLxSetQuickPanelShortcut: "onboarding-lx.set-quick-panel-shortcut",
+  onboardingLxTryQuickPanel: "onboarding-lx.try-quick-panel",
+  onboardingLxSetOpenAtLogin: "onboarding-lx.set-open-at-login",
+  onboardingLxSetHudIsland: "onboarding-lx.set-hud-island",
+  onboardingLxPickReadOnlyFolder: "onboarding-lx.pick-read-only-folder",
+  onboardingLxUpdateState: "onboarding-lx.update-state",
+  onboardingLxCancelBackgroundDownload:
+    "onboarding-lx.cancel-background-download",
+  companionHasCachedVaultKey: "companion.has-cached-vault-key",
+  companionStoreVaultKey: "companion.store-vault-key",
+  companionLoadVaultKey: "companion.load-vault-key",
+  companionClearVaultKey: "companion.clear-vault-key",
+  companionSaveRecoveryKit: "companion.save-recovery-kit",
+  companionGetSettings: "companion.get-settings",
+  companionUpdateSettings: "companion.update-settings",
 } as const;
