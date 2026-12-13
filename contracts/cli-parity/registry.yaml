@@ -2136,6 +2136,13 @@ operations:
       - status
     server_action: system_status
     notes: Read-only Node Services companion retrieval, decision engine, and ModelQueue lane health summary.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-health/summary
+    operation_id: getTenantLocalHealthSummary
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lightweight tenant-wide local model health summary backing UI status dots, Live Center, and Desktop tray menu.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computer-enrollments
     operation_id: createLocalComputerEnrollment
@@ -2350,6 +2357,48 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Owner-triggered benchmark cancellation from Settings > System.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health
+    operation_id: getLocalHealthOverview
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive local model health checkup overview, findings, snapshots, and 48h verification ledger in Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/run
+    operation_id: runLocalHealthCheckup
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-triggered on-demand local model health checkup execution from Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/apply
+    operation_id: applyLocalHealthTuning
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-confirmed one-click local model tuning application with rollback snapshot backup in Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/rollback
+    operation_id: rollbackLocalHealthTuning
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-confirmed local model tuning snapshot rollback with drift protection in Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/dismiss
+    operation_id: dismissLocalHealthFinding
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive UI snooze, dismiss, and viewed state updates for local model health checkup reports.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/policy
+    operation_id: updateLocalHealthPolicy
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner local model health checkup policy configuration in Settings > Models.
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hub-search
     operation_id: searchLocalModelsHub

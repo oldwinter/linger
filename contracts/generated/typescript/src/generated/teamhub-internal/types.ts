@@ -3789,6 +3789,14 @@ export interface components {
       /** @description Optional per-model inference engine drift and in-place upgrade status reported by decoupled localmodels kits. Sent only when service_features declares local_models_engine_upgrade. */
       engine_update?: components["schemas"]["LocalModelEngineUpdate"];
     };
+    /**
+     * @description Policy governing background model calls when the target local model is unloaded on standby.
+     * @enum {string}
+     */
+    LocalModelStandbyPolicy:
+      | "skip_when_standby"
+      | "wake_on_demand"
+      | "fallback_route";
     /** @description Present only when localmodels debug mode (tiny or simulate) is active on the Computer. config_path is shown only to the Computer owner. */
     LocalModelsDebugInfo: {
       /** @enum {string} */
@@ -3809,6 +3817,13 @@ export interface components {
       host?: components["schemas"]["LocalModelHost"];
       pools: components["schemas"]["LocalModelPool"][];
       models: components["schemas"]["LocalModel"][];
+      /**
+       * Format: int64
+       * @description Optional quiet window in milliseconds after foreground activity before background inference may resume on constrained local hardware.
+       */
+      foreground_quiet_ms?: number;
+      /** @description Optional background call policy when the target local model is on standby. */
+      standby_policy?: components["schemas"]["LocalModelStandbyPolicy"];
       /** @description Present only when localmodels debug mode is active on the Computer. */
       debug?: components["schemas"]["LocalModelsDebugInfo"];
     };

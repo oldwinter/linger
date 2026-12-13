@@ -1381,6 +1381,7 @@ export interface components {
       | "INVALID_MODEL_CALL"
       | "MODEL_OWNER_UNRESOLVED"
       | "LOCAL_COMPUTER_OFFLINE"
+      | "LOCAL_MODEL_STANDBY"
       | "MODEL_CALL_PENDING"
       | "LOCAL_RUNTIME_UNAVAILABLE"
       | "MODEL_CALL_TIMED_OUT"
@@ -3810,7 +3811,16 @@ export interface components {
         | "local_benchmark_status"
         | "local_benchmark_cancel"
         | "local_models_hub_search"
-        | "local_perf_rollup";
+        | "local_perf_rollup"
+        | "local_health_summary"
+        | "local_health_overview"
+        | "local_health_run_checkup"
+        | "local_health_prepare_apply"
+        | "local_health_apply_daemon"
+        | "local_health_finalize_snapshot"
+        | "local_health_rollback_daemon"
+        | "local_health_dismiss"
+        | "local_health_policy_update";
       payload?: {
         [key: string]: unknown;
       };

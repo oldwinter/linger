@@ -403,7 +403,9 @@
         "runner_draining",
         "routine_precheck",
         "look_around_probe",
-        "agent_task_worktree"
+        "agent_task_worktree",
+        "model_invoke_failure_code",
+        "local_health_tuning"
       ]
     },
     "ReasoningEffort": {
@@ -3008,7 +3010,16 @@
         "local_benchmark_status",
         "local_benchmark_cancel",
         "local_models_hub_search",
-        "local_perf_rollup"
+        "local_perf_rollup",
+        "local_health_summary",
+        "local_health_overview",
+        "local_health_run_checkup",
+        "local_health_prepare_apply",
+        "local_health_apply_daemon",
+        "local_health_finalize_snapshot",
+        "local_health_rollback_daemon",
+        "local_health_dismiss",
+        "local_health_policy_update"
       ]
     },
     "CapabilityLocalAiControl": {
@@ -5329,6 +5340,11 @@
         }
       }
     },
+    "LocalModelStandbyPolicy": {
+      "description": "Policy governing background model calls when the target local model is unloaded on standby.",
+      "type": "string",
+      "enum": ["skip_when_standby", "wake_on_demand", "fallback_route"]
+    },
     "LocalModelsSnapshot": {
       "description": "The Computer's model library, mapped from localmodels.library-status/v1. When available is false only reason and observed_at are meaningful and the lists are empty.",
       "type": "object",
@@ -5367,6 +5383,14 @@
           "items": {
             "$ref": "#/$defs/LocalModel"
           }
+        },
+        "foreground_quiet_ms": {
+          "description": "Configured quiet window in milliseconds after foreground activity before background inference may resume on constrained local hardware. Sent only after a runner.welcome whose service_features names local_health_tuning.",
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "standby_policy": {
+          "description": "Configured policy for background model calls when the target local model is on standby. Sent only after a runner.welcome whose service_features names local_health_tuning.",
+          "$ref": "#/$defs/LocalModelStandbyPolicy"
         },
         "debug": {
           "description": "Present only when localmodels debug mode is active and the Agent Service declared local_models_diagnostics.",
@@ -8855,6 +8879,10 @@
         },
         "run_resources": {
           "$ref": "#/$defs/LocalRunResources"
+        },
+        "queue_wait_ms": {
+          "description": "Milliseconds the Run waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics.",
+          "$ref": "#/$defs/NonNegativeInteger"
         }
       }
     },
@@ -9665,6 +9693,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128
+        },
+        "queue_wait_ms": {
+          "description": "Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.",
+          "$ref": "#/$defs/NonNegativeInteger"
         }
       }
     },
@@ -9720,6 +9752,26 @@
         }
       }
     },
+    "ModelInvokeFailureCode": {
+      "description": "Structured failure classification for non-completed ModelInvoked outcomes so callers never match on human-readable reason text.",
+      "type": "string",
+      "enum": [
+        "local_model_standby",
+        "computer_offline",
+        "daemon_draining",
+        "agent_locally_stopped",
+        "local_model_load_failed",
+        "model_gateway_unavailable",
+        "runtime_unavailable",
+        "auth_required",
+        "rate_limited",
+        "context_too_long",
+        "unsupported",
+        "timed_out",
+        "canceled",
+        "failed"
+      ]
+    },
     "ModelInvoked": {
       "description": "Advisory outcome of one model.invoke. An outcome nobody waits for is ignored.",
       "type": "object",
@@ -9762,6 +9814,10 @@
             "rate_limited",
             "failed"
           ]
+        },
+        "failure_code": {
+          "description": "Optional structured failure classification for non-completed outcomes, keeping local_model_standby distinct from computer_offline. Sent only after a runner.welcome whose service_features names model_invoke_failure_code.",
+          "$ref": "#/$defs/ModelInvokeFailureCode"
         },
         "text": {
           "description": "The reply of a completed call. For a session call that timed_out, was output_limited or canceled, what the model had streamed so far, when anything.",

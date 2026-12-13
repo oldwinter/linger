@@ -778,6 +778,15 @@ components:
             - local_benchmark_cancel
             - local_models_hub_search
             - local_perf_rollup
+            - local_health_summary
+            - local_health_overview
+            - local_health_run_checkup
+            - local_health_prepare_apply
+            - local_health_apply_daemon
+            - local_health_finalize_snapshot
+            - local_health_rollback_daemon
+            - local_health_dismiss
+            - local_health_policy_update
         payload:
           type: object
           additionalProperties: true

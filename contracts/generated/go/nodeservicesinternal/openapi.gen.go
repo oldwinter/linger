@@ -1039,26 +1039,35 @@ func (e InternalErrorCode) Valid() bool {
 
 // Defines values for LocalAiControlRequestAction.
 const (
-	AirlockStatus        LocalAiControlRequestAction = "airlock_status"
-	LocalBenchmarkCancel LocalAiControlRequestAction = "local_benchmark_cancel"
-	LocalBenchmarkStart  LocalAiControlRequestAction = "local_benchmark_start"
-	LocalBenchmarkStatus LocalAiControlRequestAction = "local_benchmark_status"
-	LocalGatewayModels   LocalAiControlRequestAction = "local_gateway_models"
-	LocalGatewayRestore  LocalAiControlRequestAction = "local_gateway_restore"
-	LocalGatewayStatus   LocalAiControlRequestAction = "local_gateway_status"
-	LocalGatewayTakeover LocalAiControlRequestAction = "local_gateway_takeover"
-	LocalMediaManage     LocalAiControlRequestAction = "local_media_manage"
-	LocalMediaModels     LocalAiControlRequestAction = "local_media_models"
-	LocalMediaStatus     LocalAiControlRequestAction = "local_media_status"
-	LocalModelsHubSearch LocalAiControlRequestAction = "local_models_hub_search"
-	LocalPerfRollup      LocalAiControlRequestAction = "local_perf_rollup"
-	MeshStatus           LocalAiControlRequestAction = "mesh_status"
-	PrivacyCompare       LocalAiControlRequestAction = "privacy_compare"
-	PurgeVault           LocalAiControlRequestAction = "purge_vault"
-	SetGameMode          LocalAiControlRequestAction = "set_game_mode"
-	SubmitDecision       LocalAiControlRequestAction = "submit_decision"
-	UpdateGlossary       LocalAiControlRequestAction = "update_glossary"
-	UpdatePolicy         LocalAiControlRequestAction = "update_policy"
+	AirlockStatus               LocalAiControlRequestAction = "airlock_status"
+	LocalBenchmarkCancel        LocalAiControlRequestAction = "local_benchmark_cancel"
+	LocalBenchmarkStart         LocalAiControlRequestAction = "local_benchmark_start"
+	LocalBenchmarkStatus        LocalAiControlRequestAction = "local_benchmark_status"
+	LocalGatewayModels          LocalAiControlRequestAction = "local_gateway_models"
+	LocalGatewayRestore         LocalAiControlRequestAction = "local_gateway_restore"
+	LocalGatewayStatus          LocalAiControlRequestAction = "local_gateway_status"
+	LocalGatewayTakeover        LocalAiControlRequestAction = "local_gateway_takeover"
+	LocalHealthApplyDaemon      LocalAiControlRequestAction = "local_health_apply_daemon"
+	LocalHealthDismiss          LocalAiControlRequestAction = "local_health_dismiss"
+	LocalHealthFinalizeSnapshot LocalAiControlRequestAction = "local_health_finalize_snapshot"
+	LocalHealthOverview         LocalAiControlRequestAction = "local_health_overview"
+	LocalHealthPolicyUpdate     LocalAiControlRequestAction = "local_health_policy_update"
+	LocalHealthPrepareApply     LocalAiControlRequestAction = "local_health_prepare_apply"
+	LocalHealthRollbackDaemon   LocalAiControlRequestAction = "local_health_rollback_daemon"
+	LocalHealthRunCheckup       LocalAiControlRequestAction = "local_health_run_checkup"
+	LocalHealthSummary          LocalAiControlRequestAction = "local_health_summary"
+	LocalMediaManage            LocalAiControlRequestAction = "local_media_manage"
+	LocalMediaModels            LocalAiControlRequestAction = "local_media_models"
+	LocalMediaStatus            LocalAiControlRequestAction = "local_media_status"
+	LocalModelsHubSearch        LocalAiControlRequestAction = "local_models_hub_search"
+	LocalPerfRollup             LocalAiControlRequestAction = "local_perf_rollup"
+	MeshStatus                  LocalAiControlRequestAction = "mesh_status"
+	PrivacyCompare              LocalAiControlRequestAction = "privacy_compare"
+	PurgeVault                  LocalAiControlRequestAction = "purge_vault"
+	SetGameMode                 LocalAiControlRequestAction = "set_game_mode"
+	SubmitDecision              LocalAiControlRequestAction = "submit_decision"
+	UpdateGlossary              LocalAiControlRequestAction = "update_glossary"
+	UpdatePolicy                LocalAiControlRequestAction = "update_policy"
 )
 
 // Valid indicates whether the value is a known member of the LocalAiControlRequestAction enum.
@@ -1079,6 +1088,24 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalGatewayStatus:
 		return true
 	case LocalGatewayTakeover:
+		return true
+	case LocalHealthApplyDaemon:
+		return true
+	case LocalHealthDismiss:
+		return true
+	case LocalHealthFinalizeSnapshot:
+		return true
+	case LocalHealthOverview:
+		return true
+	case LocalHealthPolicyUpdate:
+		return true
+	case LocalHealthPrepareApply:
+		return true
+	case LocalHealthRollbackDaemon:
+		return true
+	case LocalHealthRunCheckup:
+		return true
+	case LocalHealthSummary:
 		return true
 	case LocalMediaManage:
 		return true

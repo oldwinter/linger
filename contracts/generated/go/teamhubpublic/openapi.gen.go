@@ -3971,6 +3971,564 @@ func (e LocalGatewayRuntimeTier) Valid() bool {
 	}
 }
 
+// Defines values for LocalHealthActionKind.
+const (
+	LocalHealthActionKindApplyTuning LocalHealthActionKind = "apply_tuning"
+	LocalHealthActionKindManualGuide LocalHealthActionKind = "manual_guide"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthActionKind enum.
+func (e LocalHealthActionKind) Valid() bool {
+	switch e {
+	case LocalHealthActionKindApplyTuning:
+		return true
+	case LocalHealthActionKindManualGuide:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthApplyConflictErrorCode.
+const (
+	LocalHealthApplyConflictApplyInProgress LocalHealthApplyConflictErrorCode = "APPLY_IN_PROGRESS"
+	LocalHealthApplyConflictConfigDrifted   LocalHealthApplyConflictErrorCode = "CONFIG_DRIFTED"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthApplyConflictErrorCode enum.
+func (e LocalHealthApplyConflictErrorCode) Valid() bool {
+	switch e {
+	case LocalHealthApplyConflictApplyInProgress:
+		return true
+	case LocalHealthApplyConflictConfigDrifted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthApplyPolicy.
+const (
+	LocalHealthApplyPolicyAutoEligible    LocalHealthApplyPolicy = "auto_eligible"
+	LocalHealthApplyPolicyConfirmRequired LocalHealthApplyPolicy = "confirm_required"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthApplyPolicy enum.
+func (e LocalHealthApplyPolicy) Valid() bool {
+	switch e {
+	case LocalHealthApplyPolicyAutoEligible:
+		return true
+	case LocalHealthApplyPolicyConfirmRequired:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthAutoRiskLevel.
+const (
+	LocalHealthAutoRiskLevelLow    LocalHealthAutoRiskLevel = "low"
+	LocalHealthAutoRiskLevelMedium LocalHealthAutoRiskLevel = "medium"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthAutoRiskLevel enum.
+func (e LocalHealthAutoRiskLevel) Valid() bool {
+	switch e {
+	case LocalHealthAutoRiskLevelLow:
+		return true
+	case LocalHealthAutoRiskLevelMedium:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthConfidence.
+const (
+	LocalHealthConfidenceHigh   LocalHealthConfidence = "high"
+	LocalHealthConfidenceMedium LocalHealthConfidence = "medium"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthConfidence enum.
+func (e LocalHealthConfidence) Valid() bool {
+	switch e {
+	case LocalHealthConfidenceHigh:
+		return true
+	case LocalHealthConfidenceMedium:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthDeltaDirection.
+const (
+	LocalHealthDeltaDirectionImproved  LocalHealthDeltaDirection = "improved"
+	LocalHealthDeltaDirectionNeutral   LocalHealthDeltaDirection = "neutral"
+	LocalHealthDeltaDirectionRegressed LocalHealthDeltaDirection = "regressed"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthDeltaDirection enum.
+func (e LocalHealthDeltaDirection) Valid() bool {
+	switch e {
+	case LocalHealthDeltaDirectionImproved:
+		return true
+	case LocalHealthDeltaDirectionNeutral:
+		return true
+	case LocalHealthDeltaDirectionRegressed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthDismissAction.
+const (
+	LocalHealthDismissActionDismiss    LocalHealthDismissAction = "dismiss"
+	LocalHealthDismissActionMarkViewed LocalHealthDismissAction = "mark_viewed"
+	LocalHealthDismissActionSnooze     LocalHealthDismissAction = "snooze"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthDismissAction enum.
+func (e LocalHealthDismissAction) Valid() bool {
+	switch e {
+	case LocalHealthDismissActionDismiss:
+		return true
+	case LocalHealthDismissActionMarkViewed:
+		return true
+	case LocalHealthDismissActionSnooze:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthEngineKind.
+const (
+	LocalHealthEngineKindByokOther    LocalHealthEngineKind = "byok_other"
+	LocalHealthEngineKindLlamacpp     LocalHealthEngineKind = "llamacpp"
+	LocalHealthEngineKindLmstudio     LocalHealthEngineKind = "lmstudio"
+	LocalHealthEngineKindNone         LocalHealthEngineKind = "none"
+	LocalHealthEngineKindOllama       LocalHealthEngineKind = "ollama"
+	LocalHealthEngineKindOmlxAttached LocalHealthEngineKind = "omlx_attached"
+	LocalHealthEngineKindOmlxManaged  LocalHealthEngineKind = "omlx_managed"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthEngineKind enum.
+func (e LocalHealthEngineKind) Valid() bool {
+	switch e {
+	case LocalHealthEngineKindByokOther:
+		return true
+	case LocalHealthEngineKindLlamacpp:
+		return true
+	case LocalHealthEngineKindLmstudio:
+		return true
+	case LocalHealthEngineKindNone:
+		return true
+	case LocalHealthEngineKindOllama:
+		return true
+	case LocalHealthEngineKindOmlxAttached:
+		return true
+	case LocalHealthEngineKindOmlxManaged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthExecutionMode.
+const (
+	LocalHealthExecutionModeAutoSafe      LocalHealthExecutionMode = "auto_safe"
+	LocalHealthExecutionModeUserConfirmed LocalHealthExecutionMode = "user_confirmed"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthExecutionMode enum.
+func (e LocalHealthExecutionMode) Valid() bool {
+	switch e {
+	case LocalHealthExecutionModeAutoSafe:
+		return true
+	case LocalHealthExecutionModeUserConfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthFindingSeverity.
+const (
+	LocalHealthFindingSeverityAdvisory LocalHealthFindingSeverity = "advisory"
+	LocalHealthFindingSeverityCritical LocalHealthFindingSeverity = "critical"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthFindingSeverity enum.
+func (e LocalHealthFindingSeverity) Valid() bool {
+	switch e {
+	case LocalHealthFindingSeverityAdvisory:
+		return true
+	case LocalHealthFindingSeverityCritical:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthImpactCategory.
+const (
+	LocalHealthImpactCategoryLatency        LocalHealthImpactCategory = "latency"
+	LocalHealthImpactCategoryMemory         LocalHealthImpactCategory = "memory"
+	LocalHealthImpactCategoryQualityUpgrade LocalHealthImpactCategory = "quality_upgrade"
+	LocalHealthImpactCategoryReliability    LocalHealthImpactCategory = "reliability"
+	LocalHealthImpactCategoryStability      LocalHealthImpactCategory = "stability"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthImpactCategory enum.
+func (e LocalHealthImpactCategory) Valid() bool {
+	switch e {
+	case LocalHealthImpactCategoryLatency:
+		return true
+	case LocalHealthImpactCategoryMemory:
+		return true
+	case LocalHealthImpactCategoryQualityUpgrade:
+		return true
+	case LocalHealthImpactCategoryReliability:
+		return true
+	case LocalHealthImpactCategoryStability:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthParamLayer.
+const (
+	LocalHealthParamLayerDaemon   LocalHealthParamLayer = "daemon"
+	LocalHealthParamLayerExternal LocalHealthParamLayer = "external"
+	LocalHealthParamLayerTeamhub  LocalHealthParamLayer = "teamhub"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthParamLayer enum.
+func (e LocalHealthParamLayer) Valid() bool {
+	switch e {
+	case LocalHealthParamLayerDaemon:
+		return true
+	case LocalHealthParamLayerExternal:
+		return true
+	case LocalHealthParamLayerTeamhub:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthPolicyMode.
+const (
+	LocalHealthPolicyModeAutoSafe      LocalHealthPolicyMode = "auto_safe"
+	LocalHealthPolicyModeDisabled      LocalHealthPolicyMode = "disabled"
+	LocalHealthPolicyModeRecommendOnly LocalHealthPolicyMode = "recommend_only"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthPolicyMode enum.
+func (e LocalHealthPolicyMode) Valid() bool {
+	switch e {
+	case LocalHealthPolicyModeAutoSafe:
+		return true
+	case LocalHealthPolicyModeDisabled:
+		return true
+	case LocalHealthPolicyModeRecommendOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthReportSeverity.
+const (
+	LocalHealthReportSeverityAdvisory LocalHealthReportSeverity = "advisory"
+	LocalHealthReportSeverityCritical LocalHealthReportSeverity = "critical"
+	LocalHealthReportSeverityHealthy  LocalHealthReportSeverity = "healthy"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthReportSeverity enum.
+func (e LocalHealthReportSeverity) Valid() bool {
+	switch e {
+	case LocalHealthReportSeverityAdvisory:
+		return true
+	case LocalHealthReportSeverityCritical:
+		return true
+	case LocalHealthReportSeverityHealthy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthReportStatus.
+const (
+	LocalHealthReportStatusApplied          LocalHealthReportStatus = "applied"
+	LocalHealthReportStatusDismissed        LocalHealthReportStatus = "dismissed"
+	LocalHealthReportStatusPartiallyApplied LocalHealthReportStatus = "partially_applied"
+	LocalHealthReportStatusReady            LocalHealthReportStatus = "ready"
+	LocalHealthReportStatusSnoozed          LocalHealthReportStatus = "snoozed"
+	LocalHealthReportStatusSuperseded       LocalHealthReportStatus = "superseded"
+	LocalHealthReportStatusViewed           LocalHealthReportStatus = "viewed"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthReportStatus enum.
+func (e LocalHealthReportStatus) Valid() bool {
+	switch e {
+	case LocalHealthReportStatusApplied:
+		return true
+	case LocalHealthReportStatusDismissed:
+		return true
+	case LocalHealthReportStatusPartiallyApplied:
+		return true
+	case LocalHealthReportStatusReady:
+		return true
+	case LocalHealthReportStatusSnoozed:
+		return true
+	case LocalHealthReportStatusSuperseded:
+		return true
+	case LocalHealthReportStatusViewed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthRiskLevel.
+const (
+	LocalHealthRiskLevelHigh   LocalHealthRiskLevel = "high"
+	LocalHealthRiskLevelLow    LocalHealthRiskLevel = "low"
+	LocalHealthRiskLevelMedium LocalHealthRiskLevel = "medium"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthRiskLevel enum.
+func (e LocalHealthRiskLevel) Valid() bool {
+	switch e {
+	case LocalHealthRiskLevelHigh:
+		return true
+	case LocalHealthRiskLevelLow:
+		return true
+	case LocalHealthRiskLevelMedium:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthRollbackConflictErrorCode.
+const (
+	LocalHealthRollbackConflictManualDriftDetected LocalHealthRollbackConflictErrorCode = "MANUAL_DRIFT_DETECTED"
+	LocalHealthRollbackConflictRollbackInProgress  LocalHealthRollbackConflictErrorCode = "ROLLBACK_IN_PROGRESS"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthRollbackConflictErrorCode enum.
+func (e LocalHealthRollbackConflictErrorCode) Valid() bool {
+	switch e {
+	case LocalHealthRollbackConflictManualDriftDetected:
+		return true
+	case LocalHealthRollbackConflictRollbackInProgress:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthRuleId.
+const (
+	LocalHealthRuleR01OomStepdown                LocalHealthRuleId = "R01_OOM_STEPDOWN"
+	LocalHealthRuleR02ExternalVramContention     LocalHealthRuleId = "R02_EXTERNAL_VRAM_CONTENTION"
+	LocalHealthRuleR03QueueContention            LocalHealthRuleId = "R03_QUEUE_CONTENTION"
+	LocalHealthRuleR04KvCacheThrash              LocalHealthRuleId = "R04_KV_CACHE_THRASH"
+	LocalHealthRuleR05DecodeTooSlowForTier       LocalHealthRuleId = "R05_DECODE_TOO_SLOW_FOR_TIER"
+	LocalHealthRuleR06ReasoningBloat             LocalHealthRuleId = "R06_REASONING_BLOAT"
+	LocalHealthRuleR07TtlTooShortColdChurn       LocalHealthRuleId = "R07_TTL_TOO_SHORT_COLD_CHURN"
+	LocalHealthRuleR08TtlTooLongMemPressure      LocalHealthRuleId = "R08_TTL_TOO_LONG_MEM_PRESSURE"
+	LocalHealthRuleR09StandbyBgStarvation        LocalHealthRuleId = "R09_STANDBY_BG_STARVATION"
+	LocalHealthRuleR10OmlxStallOrErrorSpike      LocalHealthRuleId = "R10_OMLX_STALL_OR_ERROR_SPIKE"
+	LocalHealthRuleR11ThermalThrottleSustained   LocalHealthRuleId = "R11_THERMAL_THROTTLE_SUSTAINED"
+	LocalHealthRuleR12HeadroomUpgradeOpportunity LocalHealthRuleId = "R12_HEADROOM_UPGRADE_OPPORTUNITY"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthRuleId enum.
+func (e LocalHealthRuleId) Valid() bool {
+	switch e {
+	case LocalHealthRuleR01OomStepdown:
+		return true
+	case LocalHealthRuleR02ExternalVramContention:
+		return true
+	case LocalHealthRuleR03QueueContention:
+		return true
+	case LocalHealthRuleR04KvCacheThrash:
+		return true
+	case LocalHealthRuleR05DecodeTooSlowForTier:
+		return true
+	case LocalHealthRuleR06ReasoningBloat:
+		return true
+	case LocalHealthRuleR07TtlTooShortColdChurn:
+		return true
+	case LocalHealthRuleR08TtlTooLongMemPressure:
+		return true
+	case LocalHealthRuleR09StandbyBgStarvation:
+		return true
+	case LocalHealthRuleR10OmlxStallOrErrorSpike:
+		return true
+	case LocalHealthRuleR11ThermalThrottleSustained:
+		return true
+	case LocalHealthRuleR12HeadroomUpgradeOpportunity:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthSnapshotStatus.
+const (
+	LocalHealthSnapshotStatusApplied              LocalHealthSnapshotStatus = "applied"
+	LocalHealthSnapshotStatusApplying             LocalHealthSnapshotStatus = "applying"
+	LocalHealthSnapshotStatusFailedNeedsReconcile LocalHealthSnapshotStatus = "failed_needs_reconcile"
+	LocalHealthSnapshotStatusPendingApply         LocalHealthSnapshotStatus = "pending_apply"
+	LocalHealthSnapshotStatusRolledBack           LocalHealthSnapshotStatus = "rolled_back"
+	LocalHealthSnapshotStatusRolledBackOnError    LocalHealthSnapshotStatus = "rolled_back_on_error"
+	LocalHealthSnapshotStatusRollingBack          LocalHealthSnapshotStatus = "rolling_back"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthSnapshotStatus enum.
+func (e LocalHealthSnapshotStatus) Valid() bool {
+	switch e {
+	case LocalHealthSnapshotStatusApplied:
+		return true
+	case LocalHealthSnapshotStatusApplying:
+		return true
+	case LocalHealthSnapshotStatusFailedNeedsReconcile:
+		return true
+	case LocalHealthSnapshotStatusPendingApply:
+		return true
+	case LocalHealthSnapshotStatusRolledBack:
+		return true
+	case LocalHealthSnapshotStatusRolledBackOnError:
+		return true
+	case LocalHealthSnapshotStatusRollingBack:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthStatus.
+const (
+	LocalHealthStatusAdvisory        LocalHealthStatus = "advisory"
+	LocalHealthStatusCollecting      LocalHealthStatus = "collecting"
+	LocalHealthStatusCritical        LocalHealthStatus = "critical"
+	LocalHealthStatusHealthy         LocalHealthStatus = "healthy"
+	LocalHealthStatusHiddenCloudOnly LocalHealthStatus = "hidden_cloud_only"
+	LocalHealthStatusRegressed       LocalHealthStatus = "regressed"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthStatus enum.
+func (e LocalHealthStatus) Valid() bool {
+	switch e {
+	case LocalHealthStatusAdvisory:
+		return true
+	case LocalHealthStatusCollecting:
+		return true
+	case LocalHealthStatusCritical:
+		return true
+	case LocalHealthStatusHealthy:
+		return true
+	case LocalHealthStatusHiddenCloudOnly:
+		return true
+	case LocalHealthStatusRegressed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthSummarySeverity.
+const (
+	LocalHealthSummarySeverityAdvisory   LocalHealthSummarySeverity = "advisory"
+	LocalHealthSummarySeverityCollecting LocalHealthSummarySeverity = "collecting"
+	LocalHealthSummarySeverityCritical   LocalHealthSummarySeverity = "critical"
+	LocalHealthSummarySeverityHealthy    LocalHealthSummarySeverity = "healthy"
+	LocalHealthSummarySeverityNone       LocalHealthSummarySeverity = "none"
+	LocalHealthSummarySeverityRegressed  LocalHealthSummarySeverity = "regressed"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthSummarySeverity enum.
+func (e LocalHealthSummarySeverity) Valid() bool {
+	switch e {
+	case LocalHealthSummarySeverityAdvisory:
+		return true
+	case LocalHealthSummarySeverityCollecting:
+		return true
+	case LocalHealthSummarySeverityCritical:
+		return true
+	case LocalHealthSummarySeverityHealthy:
+		return true
+	case LocalHealthSummarySeverityNone:
+		return true
+	case LocalHealthSummarySeverityRegressed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthTriggerMode.
+const (
+	LocalHealthTriggerModeCriticalEvent LocalHealthTriggerMode = "critical_event"
+	LocalHealthTriggerModeManual        LocalHealthTriggerMode = "manual"
+	LocalHealthTriggerModePeriodic      LocalHealthTriggerMode = "periodic"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthTriggerMode enum.
+func (e LocalHealthTriggerMode) Valid() bool {
+	switch e {
+	case LocalHealthTriggerModeCriticalEvent:
+		return true
+	case LocalHealthTriggerModeManual:
+		return true
+	case LocalHealthTriggerModePeriodic:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHealthVerificationVerdict.
+const (
+	LocalHealthVerificationVerdictCollecting                LocalHealthVerificationVerdict = "collecting"
+	LocalHealthVerificationVerdictImproved                  LocalHealthVerificationVerdict = "improved"
+	LocalHealthVerificationVerdictInconclusiveConfigDrifted LocalHealthVerificationVerdict = "inconclusive_config_drifted"
+	LocalHealthVerificationVerdictInconclusiveLowSample     LocalHealthVerificationVerdict = "inconclusive_low_sample"
+	LocalHealthVerificationVerdictNeutral                   LocalHealthVerificationVerdict = "neutral"
+	LocalHealthVerificationVerdictRegressed                 LocalHealthVerificationVerdict = "regressed"
+	LocalHealthVerificationVerdictRolledBack                LocalHealthVerificationVerdict = "rolled_back"
+)
+
+// Valid indicates whether the value is a known member of the LocalHealthVerificationVerdict enum.
+func (e LocalHealthVerificationVerdict) Valid() bool {
+	switch e {
+	case LocalHealthVerificationVerdictCollecting:
+		return true
+	case LocalHealthVerificationVerdictImproved:
+		return true
+	case LocalHealthVerificationVerdictInconclusiveConfigDrifted:
+		return true
+	case LocalHealthVerificationVerdictInconclusiveLowSample:
+		return true
+	case LocalHealthVerificationVerdictNeutral:
+		return true
+	case LocalHealthVerificationVerdictRegressed:
+		return true
+	case LocalHealthVerificationVerdictRolledBack:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelActionAcceptedAction.
 const (
 	LocalModelActionAcceptedCancel        LocalModelActionAcceptedAction = "cancel"
@@ -12659,6 +13217,27 @@ type AntigravityQuotaWindow string
 // AntigravityStorageMode Antigravity credential backing store detected on the host Computer.
 type AntigravityStorageMode string
 
+// ApplyLocalHealthTuningRequest defines model for ApplyLocalHealthTuningRequest.
+type ApplyLocalHealthTuningRequest struct {
+	ExpectedDaemonConfigGen *int64   `json:"expected_daemon_config_gen,omitempty"`
+	FindingIds              []string `json:"finding_ids"`
+
+	// IdempotencyKey Client-generated key scoped to the authenticated principal and operation.
+	IdempotencyKey IdempotencyKey `json:"idempotency_key"`
+	ReportId       string         `json:"report_id"`
+}
+
+// ApplyLocalHealthTuningResponse defines model for ApplyLocalHealthTuningResponse.
+type ApplyLocalHealthTuningResponse struct {
+	EstimatedReloadSec   int  `json:"estimated_reload_sec"`
+	PendingAgentSwitches []Id `json:"pending_agent_switches"`
+	ReloadRequired       bool `json:"reload_required"`
+
+	// Snapshot Immutable configuration snapshot recorded before one-click tuning application to guarantee rollback.
+	Snapshot     LocalHealthTuningSnapshot `json:"snapshot"`
+	Verification *LocalHealthVerification  `json:"verification,omitempty"`
+}
+
 // ApplySystemModelRoutePresetRequest defines model for ApplySystemModelRoutePresetRequest.
 type ApplySystemModelRoutePresetRequest struct {
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -13722,6 +14301,25 @@ type DiscordChannelKind string
 // DiscordChannelList defines model for DiscordChannelList.
 type DiscordChannelList struct {
 	Channels []DiscordChannel `json:"channels"`
+}
+
+// DismissLocalHealthFindingRequest defines model for DismissLocalHealthFindingRequest.
+type DismissLocalHealthFindingRequest struct {
+	Action           LocalHealthDismissAction `json:"action"`
+	DedupFingerprint *string                  `json:"dedup_fingerprint,omitempty"`
+	FindingId        *string                  `json:"finding_id,omitempty"`
+	ReportId         string                   `json:"report_id"`
+
+	// RuleId Deterministic local model health checkup rule identifier.
+	RuleId     *LocalHealthRuleId `json:"rule_id,omitempty"`
+	SnoozeDays *int               `json:"snooze_days,omitempty"`
+}
+
+// DismissLocalHealthFindingResponse defines model for DismissLocalHealthFindingResponse.
+type DismissLocalHealthFindingResponse struct {
+	MutedUntilMs *int64                  `json:"muted_until_ms,omitempty"`
+	Ok           bool                    `json:"ok"`
+	ReportStatus LocalHealthReportStatus `json:"report_status"`
 }
 
 // DistillPersonalIdeasResponse defines model for DistillPersonalIdeasResponse.
@@ -17236,6 +17834,426 @@ type LocalGatewayView struct {
 	// Supported True when the connected Local Computer supports local_gateway_v1 actions.
 	Supported     *bool `json:"supported,omitempty"`
 	ViewerIsOwner bool  `json:"viewer_is_owner"`
+}
+
+// LocalHealthActionKind defines model for LocalHealthActionKind.
+type LocalHealthActionKind string
+
+// LocalHealthApplyConflictError Error payload returned when tuning application hits concurrency or configuration drift.
+type LocalHealthApplyConflictError struct {
+	Code        LocalHealthApplyConflictErrorCode `json:"code"`
+	Details     *[]ErrorDetail                    `json:"details,omitempty"`
+	DriftedKeys *[]string                         `json:"drifted_keys,omitempty"`
+	Message     string                            `json:"message"`
+	RequestId   string                            `json:"request_id"`
+	Retryable   *bool                             `json:"retryable,omitempty"`
+}
+
+// LocalHealthApplyConflictErrorCode defines model for LocalHealthApplyConflictErrorCode.
+type LocalHealthApplyConflictErrorCode string
+
+// LocalHealthApplyConflictErrorResponse defines model for LocalHealthApplyConflictErrorResponse.
+type LocalHealthApplyConflictErrorResponse struct {
+	// Error Error payload returned when tuning application hits concurrency or configuration drift.
+	Error LocalHealthApplyConflictError `json:"error"`
+}
+
+// LocalHealthApplyPolicy Whether a finding requires explicit user confirmation or is eligible for future safe auto-apply.
+type LocalHealthApplyPolicy string
+
+// LocalHealthAutoRiskLevel Maximum risk tier eligible for future safe automatic tuning.
+type LocalHealthAutoRiskLevel string
+
+// LocalHealthAutoRollbackGuard Regression guard thresholds frozen with a finding and evaluated during post-tuning verification.
+type LocalHealthAutoRollbackGuard struct {
+	MaxDecodeTokSDropPct      float64 `json:"max_decode_tok_s_drop_pct"`
+	MaxErrorRateDeltaPct      float64 `json:"max_error_rate_delta_pct"`
+	MaxNewOomStepdowns        int     `json:"max_new_oom_stepdowns"`
+	MaxTtftMsIncreasePct      float64 `json:"max_ttft_ms_increase_pct"`
+	MaxUserCancelRateDeltaPct float64 `json:"max_user_cancel_rate_delta_pct"`
+	MinTurns                  int     `json:"min_turns"`
+	WindowSec                 int     `json:"window_sec"`
+}
+
+// LocalHealthComputerSummary Lightweight per-computer health summary for ambient badges, Live Center, and Desktop tray surfaces.
+type LocalHealthComputerSummary struct {
+	ActionableFindingCount  int     `json:"actionable_finding_count"`
+	ActiveReportFingerprint *string `json:"active_report_fingerprint,omitempty"`
+	ActiveReportId          *string `json:"active_report_id,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId   Id     `json:"computer_id"`
+	ComputerName string `json:"computer_name"`
+
+	// EngineKind Active local inference engine family observed on the Local Computer.
+	EngineKind          LocalHealthEngineKind `json:"engine_kind"`
+	HealthScore         int                   `json:"health_score"`
+	MinSampleTurns      int                   `json:"min_sample_turns"`
+	Online              bool                  `json:"online"`
+	RollbackRecommended bool                  `json:"rollback_recommended"`
+	SampleTurns         int                   `json:"sample_turns"`
+	SnoozedUntilMs      *int64                `json:"snoozed_until_ms,omitempty"`
+
+	// Status Current local model health lifecycle state for one Local Computer.
+	Status              LocalHealthStatus               `json:"status"`
+	Supported           bool                            `json:"supported"`
+	TopBottleneckCode   *string                         `json:"top_bottleneck_code,omitempty"`
+	TopRuleId           *LocalHealthRuleId              `json:"top_rule_id,omitempty"`
+	UpdatedAtMs         int64                           `json:"updated_at_ms"`
+	VerificationVerdict *LocalHealthVerificationVerdict `json:"verification_verdict,omitempty"`
+	ViewerIsOwner       bool                            `json:"viewer_is_owner"`
+	Writable            bool                            `json:"writable"`
+}
+
+// LocalHealthConfidence defines model for LocalHealthConfidence.
+type LocalHealthConfidence string
+
+// LocalHealthDeltaDirection defines model for LocalHealthDeltaDirection.
+type LocalHealthDeltaDirection string
+
+// LocalHealthDismissAction defines model for LocalHealthDismissAction.
+type LocalHealthDismissAction string
+
+// LocalHealthEngineKind Active local inference engine family observed on the Local Computer.
+type LocalHealthEngineKind string
+
+// LocalHealthEvidenceMetric Single structured numeric measurement supporting a diagnostic finding.
+type LocalHealthEvidenceMetric struct {
+	BaselineValue *float64 `json:"baseline_value,omitempty"`
+	Key           string   `json:"key"`
+	Threshold     *float64 `json:"threshold,omitempty"`
+	Unit          string   `json:"unit"`
+	Value         float64  `json:"value"`
+}
+
+// LocalHealthExecutionMode defines model for LocalHealthExecutionMode.
+type LocalHealthExecutionMode string
+
+// LocalHealthExternalHolder External desktop application holding significant GPU VRAM or unified memory.
+type LocalHealthExternalHolder struct {
+	MemoryGb float64 `json:"memory_gb"`
+	Name     string  `json:"name"`
+}
+
+// LocalHealthFinding Deterministic diagnostic finding with structured evidence, parameter diffs, and rollback guard.
+type LocalHealthFinding struct {
+	ActionKind LocalHealthActionKind `json:"action_kind"`
+	Applied    bool                  `json:"applied"`
+
+	// ApplyPolicy Whether a finding requires explicit user confirmation or is eligible for future safe auto-apply.
+	ApplyPolicy LocalHealthApplyPolicy `json:"apply_policy"`
+
+	// AutoRollbackGuard Regression guard thresholds frozen with a finding and evaluated during post-tuning verification.
+	AutoRollbackGuard LocalHealthAutoRollbackGuard `json:"auto_rollback_guard"`
+	BenefitCode       string                       `json:"benefit_code"`
+
+	// BenefitParams Structured key-value map for localized benefit or cost message interpolation.
+	BenefitParams  LocalHealthTemplateParams `json:"benefit_params"`
+	BottleneckCode string                    `json:"bottleneck_code"`
+	Confidence     LocalHealthConfidence     `json:"confidence"`
+	CostCode       string                    `json:"cost_code"`
+
+	// CostParams Structured key-value map for localized benefit or cost message interpolation.
+	CostParams         LocalHealthTemplateParams   `json:"cost_params"`
+	DedupFingerprint   string                      `json:"dedup_fingerprint"`
+	Dismissed          bool                        `json:"dismissed"`
+	Engine             string                      `json:"engine"`
+	EstimatedReloadSec int                         `json:"estimated_reload_sec"`
+	EvidenceMetrics    []LocalHealthEvidenceMetric `json:"evidence_metrics"`
+	EvidenceRuleIds    []LocalHealthRuleId         `json:"evidence_rule_ids"`
+	ExternalHolders    []LocalHealthExternalHolder `json:"external_holders"`
+	FindingId          string                      `json:"finding_id"`
+	ImpactCategory     LocalHealthImpactCategory   `json:"impact_category"`
+	ManualCommands     []LocalHealthManualCommand  `json:"manual_commands"`
+	ModelId            string                      `json:"model_id"`
+	ParamDiffs         []LocalHealthParamDiff      `json:"param_diffs"`
+	RequiresReload     bool                        `json:"requires_reload"`
+	RiskLevel          LocalHealthRiskLevel        `json:"risk_level"`
+
+	// RuleId Deterministic local model health checkup rule identifier.
+	RuleId             LocalHealthRuleId          `json:"rule_id"`
+	Severity           LocalHealthFindingSeverity `json:"severity"`
+	SparklinePoints    []float64                  `json:"sparkline_points"`
+	SparklineThreshold *float64                   `json:"sparkline_threshold,omitempty"`
+	Writable           bool                       `json:"writable"`
+}
+
+// LocalHealthFindingSeverity defines model for LocalHealthFindingSeverity.
+type LocalHealthFindingSeverity string
+
+// LocalHealthImpactCategory defines model for LocalHealthImpactCategory.
+type LocalHealthImpactCategory string
+
+// LocalHealthManualCommand Copyable shell or environment tuning instruction for read-only external BYOK engines.
+type LocalHealthManualCommand struct {
+	Command string `json:"command"`
+
+	// Engine Active local inference engine family observed on the Local Computer.
+	Engine    LocalHealthEngineKind `json:"engine"`
+	LabelCode string                `json:"label_code"`
+}
+
+// LocalHealthMetricDelta Before-versus-after comparison for one metric during post-tuning verification.
+type LocalHealthMetricDelta struct {
+	AfterValue  float64                   `json:"after_value"`
+	BeforeValue float64                   `json:"before_value"`
+	DeltaPct    float64                   `json:"delta_pct"`
+	Direction   LocalHealthDeltaDirection `json:"direction"`
+	MetricKey   string                    `json:"metric_key"`
+	Unit        string                    `json:"unit"`
+}
+
+// LocalHealthOverviewResponse Full local model health overview for one Local Computer, including reports, snapshots, verification, and policy.
+type LocalHealthOverviewResponse struct {
+	ActiveVerification *LocalHealthVerification `json:"active_verification"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// CurrentMetrics Deterministic aggregated local inference metrics over a checkup or verification window.
+	CurrentMetrics  LocalHealthWindowMetrics `json:"current_metrics"`
+	DaemonConfigGen int64                    `json:"daemon_config_gen"`
+
+	// EngineKind Active local inference engine family observed on the Local Computer.
+	EngineKind   LocalHealthEngineKind `json:"engine_kind"`
+	HealthScore  int                   `json:"health_score"`
+	LatestReport *LocalHealthReport    `json:"latest_report"`
+	Online       bool                  `json:"online"`
+
+	// Policy Local checkup cadence, verification window, and future auto-apply policy on one Local Computer.
+	Policy        LocalHealthPolicy          `json:"policy"`
+	RecentReports []LocalHealthReportSummary `json:"recent_reports"`
+
+	// SamplingProgress Sample gate progress before automatic periodic checkup reports are emitted.
+	SamplingProgress LocalHealthSamplingProgress `json:"sampling_progress"`
+	Snapshots        []LocalHealthTuningSnapshot `json:"snapshots"`
+
+	// Status Current local model health lifecycle state for one Local Computer.
+	Status        LocalHealthStatus `json:"status"`
+	Supported     bool              `json:"supported"`
+	ViewerIsOwner bool              `json:"viewer_is_owner"`
+	Writable      bool              `json:"writable"`
+}
+
+// LocalHealthParamDiff Exact before and after configuration diff for one tuning knob.
+type LocalHealthParamDiff struct {
+	AfterValue  string `json:"after_value"`
+	BeforeValue string `json:"before_value"`
+	KnobKey     string `json:"knob_key"`
+
+	// Layer Control plane layer that owns one tuning parameter change.
+	Layer    LocalHealthParamLayer `json:"layer"`
+	TargetId *string               `json:"target_id,omitempty"`
+	Unit     *string               `json:"unit,omitempty"`
+}
+
+// LocalHealthParamLayer Control plane layer that owns one tuning parameter change.
+type LocalHealthParamLayer string
+
+// LocalHealthParamValue Scalar parameter value used to interpolate localized benefit and cost copy.
+type LocalHealthParamValue struct {
+	union json.RawMessage
+}
+
+// LocalHealthParamValue0 defines model for .
+type LocalHealthParamValue0 = string
+
+// LocalHealthParamValue1 defines model for .
+type LocalHealthParamValue1 = float64
+
+// LocalHealthPolicy Local checkup cadence, verification window, and future auto-apply policy on one Local Computer.
+type LocalHealthPolicy struct {
+	AutoRollbackEnabled bool `json:"auto_rollback_enabled"`
+
+	// MaxAutoRiskLevel Maximum risk tier eligible for future safe automatic tuning.
+	MaxAutoRiskLevel      LocalHealthAutoRiskLevel `json:"max_auto_risk_level"`
+	MinSampleTurns        int                      `json:"min_sample_turns"`
+	Mode                  LocalHealthPolicyMode    `json:"mode"`
+	PeriodicIntervalHours int                      `json:"periodic_interval_hours"`
+	UpdatedAtMs           int64                    `json:"updated_at_ms"`
+	VerificationHours     int                      `json:"verification_hours"`
+}
+
+// LocalHealthPolicyMode defines model for LocalHealthPolicyMode.
+type LocalHealthPolicyMode string
+
+// LocalHealthPolicyPatch Partial update to a Local Computer's health checkup policy.
+type LocalHealthPolicyPatch struct {
+	AutoRollbackEnabled *bool `json:"auto_rollback_enabled,omitempty"`
+
+	// MaxAutoRiskLevel Maximum risk tier eligible for future safe automatic tuning.
+	MaxAutoRiskLevel      *LocalHealthAutoRiskLevel `json:"max_auto_risk_level,omitempty"`
+	MinSampleTurns        *int                      `json:"min_sample_turns,omitempty"`
+	Mode                  *LocalHealthPolicyMode    `json:"mode,omitempty"`
+	PeriodicIntervalHours *int                      `json:"periodic_interval_hours,omitempty"`
+	VerificationHours     *int                      `json:"verification_hours,omitempty"`
+}
+
+// LocalHealthReport Complete locally computed diagnostic checkup report with ranked findings and frozen metrics.
+type LocalHealthReport struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId          Id                   `json:"computer_id"`
+	CreatedAtMs         int64                `json:"created_at_ms"`
+	DismissedAtMs       *int64               `json:"dismissed_at_ms,omitempty"`
+	Findings            []LocalHealthFinding `json:"findings"`
+	HardwareFingerprint string               `json:"hardware_fingerprint"`
+	HealthScore         int                  `json:"health_score"`
+	LowSampleWarning    bool                 `json:"low_sample_warning"`
+
+	// Metrics Deterministic aggregated local inference metrics over a checkup or verification window.
+	Metrics               LocalHealthWindowMetrics  `json:"metrics"`
+	NotifiedAtMs          *int64                    `json:"notified_at_ms,omitempty"`
+	PrimaryBottleneckCode string                    `json:"primary_bottleneck_code"`
+	ReportId              string                    `json:"report_id"`
+	SampleTurns           int                       `json:"sample_turns"`
+	SecondaryFindings     []LocalHealthFinding      `json:"secondary_findings"`
+	Severity              LocalHealthReportSeverity `json:"severity"`
+	SnoozedUntilMs        *int64                    `json:"snoozed_until_ms,omitempty"`
+	Status                LocalHealthReportStatus   `json:"status"`
+	TriggerMode           LocalHealthTriggerMode    `json:"trigger_mode"`
+	WindowEndMs           int64                     `json:"window_end_ms"`
+	WindowStartMs         int64                     `json:"window_start_ms"`
+}
+
+// LocalHealthReportSeverity defines model for LocalHealthReportSeverity.
+type LocalHealthReportSeverity string
+
+// LocalHealthReportStatus defines model for LocalHealthReportStatus.
+type LocalHealthReportStatus string
+
+// LocalHealthReportSummary Compact history item for a previously generated local health checkup report.
+type LocalHealthReportSummary struct {
+	CreatedAtMs           int64                     `json:"created_at_ms"`
+	FindingCount          int                       `json:"finding_count"`
+	HealthScore           int                       `json:"health_score"`
+	LowSampleWarning      bool                      `json:"low_sample_warning"`
+	PrimaryBottleneckCode string                    `json:"primary_bottleneck_code"`
+	ReportId              string                    `json:"report_id"`
+	SampleTurns           int                       `json:"sample_turns"`
+	Severity              LocalHealthReportSeverity `json:"severity"`
+	Status                LocalHealthReportStatus   `json:"status"`
+	TriggerMode           LocalHealthTriggerMode    `json:"trigger_mode"`
+}
+
+// LocalHealthRiskLevel defines model for LocalHealthRiskLevel.
+type LocalHealthRiskLevel string
+
+// LocalHealthRollbackConflictError Error payload returned when rollback detects manual configuration drift or an in-progress rollback.
+type LocalHealthRollbackConflictError struct {
+	Code        LocalHealthRollbackConflictErrorCode `json:"code"`
+	Details     *[]ErrorDetail                       `json:"details,omitempty"`
+	DriftedKeys []string                             `json:"drifted_keys"`
+	Message     string                               `json:"message"`
+	RequestId   string                               `json:"request_id"`
+	Retryable   *bool                                `json:"retryable,omitempty"`
+}
+
+// LocalHealthRollbackConflictErrorCode defines model for LocalHealthRollbackConflictErrorCode.
+type LocalHealthRollbackConflictErrorCode string
+
+// LocalHealthRollbackConflictErrorResponse defines model for LocalHealthRollbackConflictErrorResponse.
+type LocalHealthRollbackConflictErrorResponse struct {
+	// Error Error payload returned when rollback detects manual configuration drift or an in-progress rollback.
+	Error LocalHealthRollbackConflictError `json:"error"`
+}
+
+// LocalHealthRuleId Deterministic local model health checkup rule identifier.
+type LocalHealthRuleId string
+
+// LocalHealthSamplingProgress Sample gate progress before automatic periodic checkup reports are emitted.
+type LocalHealthSamplingProgress struct {
+	ActiveHours    float64 `json:"active_hours"`
+	MinActiveHours float64 `json:"min_active_hours"`
+	MinSampleTurns int     `json:"min_sample_turns"`
+	Ready          bool    `json:"ready"`
+	ValidTurns     int     `json:"valid_turns"`
+	WindowDays     int     `json:"window_days"`
+}
+
+// LocalHealthSnapshotStatus defines model for LocalHealthSnapshotStatus.
+type LocalHealthSnapshotStatus string
+
+// LocalHealthStatus Current local model health lifecycle state for one Local Computer.
+type LocalHealthStatus string
+
+// LocalHealthSummarySeverity Highest tenant-wide local model health severity across owned Local Computers.
+type LocalHealthSummarySeverity string
+
+// LocalHealthTemplateParams Structured key-value map for localized benefit or cost message interpolation.
+type LocalHealthTemplateParams map[string]LocalHealthParamValue
+
+// LocalHealthTriggerMode defines model for LocalHealthTriggerMode.
+type LocalHealthTriggerMode string
+
+// LocalHealthTuningSnapshot Immutable configuration snapshot recorded before one-click tuning application to guarantee rollback.
+type LocalHealthTuningSnapshot struct {
+	AppliedAtMs *int64 `json:"applied_at_ms,omitempty"`
+	CanRollback bool   `json:"can_rollback"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId     Id                        `json:"computer_id"`
+	CreatedAtMs    int64                     `json:"created_at_ms"`
+	ErrorDetail    *string                   `json:"error_detail,omitempty"`
+	ExecutionMode  LocalHealthExecutionMode  `json:"execution_mode"`
+	FindingIds     []string                  `json:"finding_ids"`
+	IdempotencyKey string                    `json:"idempotency_key"`
+	ParamDiffs     []LocalHealthParamDiff    `json:"param_diffs"`
+	ReportId       string                    `json:"report_id"`
+	RollbackReason *string                   `json:"rollback_reason,omitempty"`
+	RolledBackAtMs *int64                    `json:"rolled_back_at_ms,omitempty"`
+	SnapshotId     string                    `json:"snapshot_id"`
+	Status         LocalHealthSnapshotStatus `json:"status"`
+}
+
+// LocalHealthVerification Post-tuning 48-hour / N-turn baseline comparison and regression verdict.
+type LocalHealthVerification struct {
+	AutoRollbackTriggered bool  `json:"auto_rollback_triggered"`
+	BaselineEndMs         int64 `json:"baseline_end_ms"`
+
+	// BaselineMetrics Deterministic aggregated local inference metrics over a checkup or verification window.
+	BaselineMetrics LocalHealthWindowMetrics `json:"baseline_metrics"`
+	BaselineStartMs int64                    `json:"baseline_start_ms"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId      Id                       `json:"computer_id"`
+	Deltas          []LocalHealthMetricDelta `json:"deltas"`
+	EvalStartMs     int64                    `json:"eval_start_ms"`
+	EvalTargetEndMs int64                    `json:"eval_target_end_ms"`
+	EvaluatedAtMs   *int64                   `json:"evaluated_at_ms,omitempty"`
+	MinPostTurns    int                      `json:"min_post_turns"`
+
+	// PostMetrics Deterministic aggregated local inference metrics over a checkup or verification window.
+	PostMetrics         LocalHealthWindowMetrics       `json:"post_metrics"`
+	PostValidTurns      int                            `json:"post_valid_turns"`
+	ReportId            string                         `json:"report_id"`
+	RollbackRecommended bool                           `json:"rollback_recommended"`
+	SnapshotId          string                         `json:"snapshot_id"`
+	UpdatedAtMs         int64                          `json:"updated_at_ms"`
+	Verdict             LocalHealthVerificationVerdict `json:"verdict"`
+	VerificationId      string                         `json:"verification_id"`
+}
+
+// LocalHealthVerificationVerdict defines model for LocalHealthVerificationVerdict.
+type LocalHealthVerificationVerdict string
+
+// LocalHealthWindowMetrics Deterministic aggregated local inference metrics over a checkup or verification window.
+type LocalHealthWindowMetrics struct {
+	CacheHitRatePct        *float64 `json:"cache_hit_rate_pct,omitempty"`
+	ColdLoadRatePct        float64  `json:"cold_load_rate_pct"`
+	DecodeTokSAvg          *float64 `json:"decode_tok_s_avg,omitempty"`
+	DecodeTokSP50          *float64 `json:"decode_tok_s_p50,omitempty"`
+	DecodeTokSP95          *float64 `json:"decode_tok_s_p95,omitempty"`
+	ErrorRatePct           float64  `json:"error_rate_pct"`
+	OmlxStallCount         int64    `json:"omlx_stall_count"`
+	OomStepdownCount       int64    `json:"oom_stepdown_count"`
+	QueuedMsP95            *float64 `json:"queued_ms_p95,omitempty"`
+	ReasoningTokenRatioPct *float64 `json:"reasoning_token_ratio_pct,omitempty"`
+	StandbyRejectCount     int64    `json:"standby_reject_count"`
+	ThermalThrottleCount   int64    `json:"thermal_throttle_count"`
+	TtftMsP50              *float64 `json:"ttft_ms_p50,omitempty"`
+	TtftMsP95              *float64 `json:"ttft_ms_p95,omitempty"`
+	UserCancelRatePct      float64  `json:"user_cancel_rate_pct"`
+	ValidTurns             int64    `json:"valid_turns"`
 }
 
 // LocalIdentityChallenge defines model for LocalIdentityChallenge.
@@ -20931,6 +21949,26 @@ type ReferenceSegment struct {
 // ReferenceSegmentTargetType user references a Human Actor; agent references an Agent Actor.
 type ReferenceSegmentTargetType string
 
+// RollbackLocalHealthTuningRequest defines model for RollbackLocalHealthTuningRequest.
+type RollbackLocalHealthTuningRequest struct {
+	Force *bool `json:"force,omitempty"`
+
+	// IdempotencyKey Client-generated key scoped to the authenticated principal and operation.
+	IdempotencyKey  IdempotencyKey `json:"idempotency_key"`
+	Reason          *string        `json:"reason,omitempty"`
+	SkipDriftedKeys *bool          `json:"skip_drifted_keys,omitempty"`
+	SnapshotId      string         `json:"snapshot_id"`
+}
+
+// RollbackLocalHealthTuningResponse defines model for RollbackLocalHealthTuningResponse.
+type RollbackLocalHealthTuningResponse struct {
+	RestoredKeys []string `json:"restored_keys"`
+	SkippedKeys  []string `json:"skipped_keys"`
+
+	// Snapshot Immutable configuration snapshot recorded before one-click tuning application to guarantee rollback.
+	Snapshot LocalHealthTuningSnapshot `json:"snapshot"`
+}
+
 // Room A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID.
 type Room struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -21892,6 +22930,21 @@ type RoutineWatchPrStopResponse struct {
 
 // RoutineWeekday defines model for RoutineWeekday.
 type RoutineWeekday string
+
+// RunLocalHealthCheckupRequest defines model for RunLocalHealthCheckupRequest.
+type RunLocalHealthCheckupRequest struct {
+	// Force When true, emit an on-demand report during the sampling window with low_sample_warning set.
+	Force *bool `json:"force,omitempty"`
+}
+
+// RunLocalHealthCheckupResponse defines model for RunLocalHealthCheckupResponse.
+type RunLocalHealthCheckupResponse struct {
+	// Overview Full local model health overview for one Local Computer, including reports, snapshots, verification, and policy.
+	Overview LocalHealthOverviewResponse `json:"overview"`
+
+	// Report Complete locally computed diagnostic checkup report with ranked findings and frozen metrics.
+	Report LocalHealthReport `json:"report"`
+}
 
 // RuntimePermissionComputerApp Per-app desktop control approval metadata when a runtime_permission card grants window-scoped control of one macOS application.
 type RuntimePermissionComputerApp struct {
@@ -23464,6 +24517,16 @@ type TenantList struct {
 	Items []Tenant `json:"items"`
 }
 
+// TenantLocalHealthSummaryResponse Lightweight tenant-wide rollup of local model health across the viewer's Local Computers.
+type TenantLocalHealthSummaryResponse struct {
+	ActionableCount int                          `json:"actionable_count"`
+	Computers       []LocalHealthComputerSummary `json:"computers"`
+
+	// HighestSeverity Highest tenant-wide local model health severity across owned Local Computers.
+	HighestSeverity LocalHealthSummarySeverity `json:"highest_severity"`
+	RegressedCount  int                        `json:"regressed_count"`
+}
+
 // TenantQuickAskRequest defines model for TenantQuickAskRequest.
 type TenantQuickAskRequest struct {
 	IncludeAudio *bool           `json:"include_audio,omitempty"`
@@ -23729,6 +24792,12 @@ type UpdateLifeTicketRequest struct {
 
 	// StampKind Minimal woodcut-style stamp emblem embossed on a monthly ticket stub.
 	StampKind *LifeTicketStampKind `json:"stamp_kind,omitempty"`
+}
+
+// UpdateLocalHealthPolicyResponse defines model for UpdateLocalHealthPolicyResponse.
+type UpdateLocalHealthPolicyResponse struct {
+	// Policy Local checkup cadence, verification window, and future auto-apply policy on one Local Computer.
+	Policy LocalHealthPolicy `json:"policy"`
 }
 
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
@@ -25494,6 +26563,12 @@ type Gone = ErrorResponse
 // InternalError defines model for InternalError.
 type InternalError = ErrorResponse
 
+// LocalHealthApplyConflict defines model for LocalHealthApplyConflict.
+type LocalHealthApplyConflict = LocalHealthApplyConflictErrorResponse
+
+// LocalHealthRollbackConflict defines model for LocalHealthRollbackConflict.
+type LocalHealthRollbackConflict = LocalHealthRollbackConflictErrorResponse
+
 // LocalModelsKitRefused defines model for LocalModelsKitRefused.
 type LocalModelsKitRefused = LocalModelsKitErrorResponse
 
@@ -26786,6 +27861,21 @@ type CancelLocalComputerBenchmarkRunJSONRequestBody = LocalBenchmarkCancelReques
 
 // TakeoverLocalComputerLocalGatewayJSONRequestBody defines body for TakeoverLocalComputerLocalGateway for application/json ContentType.
 type TakeoverLocalComputerLocalGatewayJSONRequestBody = LocalGatewayTakeoverRequest
+
+// ApplyLocalHealthTuningJSONRequestBody defines body for ApplyLocalHealthTuning for application/json ContentType.
+type ApplyLocalHealthTuningJSONRequestBody = ApplyLocalHealthTuningRequest
+
+// DismissLocalHealthFindingJSONRequestBody defines body for DismissLocalHealthFinding for application/json ContentType.
+type DismissLocalHealthFindingJSONRequestBody = DismissLocalHealthFindingRequest
+
+// UpdateLocalHealthPolicyJSONRequestBody defines body for UpdateLocalHealthPolicy for application/json ContentType.
+type UpdateLocalHealthPolicyJSONRequestBody = LocalHealthPolicyPatch
+
+// RollbackLocalHealthTuningJSONRequestBody defines body for RollbackLocalHealthTuning for application/json ContentType.
+type RollbackLocalHealthTuningJSONRequestBody = RollbackLocalHealthTuningRequest
+
+// RunLocalHealthCheckupJSONRequestBody defines body for RunLocalHealthCheckup for application/json ContentType.
+type RunLocalHealthCheckupJSONRequestBody = RunLocalHealthCheckupRequest
 
 // SetLocalComputerDownloadSourceJSONRequestBody defines body for SetLocalComputerDownloadSource for application/json ContentType.
 type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceRequest
@@ -29998,6 +31088,68 @@ func (t DocumentPlacementNode) MarshalJSON() ([]byte, error) {
 }
 
 func (t *DocumentPlacementNode) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsLocalHealthParamValue0 returns the union data inside the LocalHealthParamValue as a LocalHealthParamValue0
+func (t LocalHealthParamValue) AsLocalHealthParamValue0() (LocalHealthParamValue0, error) {
+	var body LocalHealthParamValue0
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLocalHealthParamValue0 overwrites any union data inside the LocalHealthParamValue as the provided LocalHealthParamValue0
+func (t *LocalHealthParamValue) FromLocalHealthParamValue0(v LocalHealthParamValue0) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLocalHealthParamValue0 performs a merge with any union data inside the LocalHealthParamValue, using the provided LocalHealthParamValue0
+func (t *LocalHealthParamValue) MergeLocalHealthParamValue0(v LocalHealthParamValue0) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsLocalHealthParamValue1 returns the union data inside the LocalHealthParamValue as a LocalHealthParamValue1
+func (t LocalHealthParamValue) AsLocalHealthParamValue1() (LocalHealthParamValue1, error) {
+	var body LocalHealthParamValue1
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLocalHealthParamValue1 overwrites any union data inside the LocalHealthParamValue as the provided LocalHealthParamValue1
+func (t *LocalHealthParamValue) FromLocalHealthParamValue1(v LocalHealthParamValue1) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLocalHealthParamValue1 performs a merge with any union data inside the LocalHealthParamValue, using the provided LocalHealthParamValue1
+func (t *LocalHealthParamValue) MergeLocalHealthParamValue1(v LocalHealthParamValue1) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t LocalHealthParamValue) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *LocalHealthParamValue) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }
