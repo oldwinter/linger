@@ -505,7 +505,7 @@ export function CompanionSyncSection({
         ) : null}
       </CompanionCard>
 
-      {expert ? (
+      {expert || status.open_conflict_count > 0 || conflicts.length > 0 ? (
         <CompanionCard>
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
             <div className="flex items-center gap-2">
@@ -525,22 +525,37 @@ export function CompanionSyncSection({
                 </CompanionStatusBadge>
               ) : null}
             </div>
-            <Button
-              onClick={() =>
-                setConflictFilter((current) =>
-                  current === "open" ? "all" : "open",
-                )
-              }
-              size="compact"
-              tone="ghost"
-            >
-              {conflictFilter === "open"
-                ? t(m.syncConflictsShowAll)
-                : t(m.syncConflictsShowOpen)}
-            </Button>
+            {expert ? (
+              <Button
+                onClick={() =>
+                  setConflictFilter((current) =>
+                    current === "open" ? "all" : "open",
+                  )
+                }
+                size="compact"
+                tone="ghost"
+              >
+                {conflictFilter === "open"
+                  ? t(m.syncConflictsShowAll)
+                  : t(m.syncConflictsShowOpen)}
+              </Button>
+            ) : null}
           </div>
 
-          {conflicts.length === 0 ? (
+          {conflictsQuery.isError ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+              <FormFeedback tone="danger">
+                {conflictsQuery.error?.message || t(m.syncConflictsLoadFailed)}
+              </FormFeedback>
+              <Button
+                onClick={() => void conflictsQuery.refetch()}
+                size="compact"
+                tone="secondary"
+              >
+                {t(commonMessages.retry)}
+              </Button>
+            </div>
+          ) : conflicts.length === 0 ? (
             <p className="px-4 py-4 text-xs text-muted-foreground">
               {t(m.syncConflictsEmpty)}
             </p>

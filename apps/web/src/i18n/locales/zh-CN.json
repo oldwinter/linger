@@ -2708,6 +2708,8 @@
     "gardenListEmpty": "尚未托管任何公开知识花园。请先在 Wiki › 公开知识花园中授权页面，再从此处或 Wiki 一键发布。",
     "gardenLocalExportAction": "本地静态导出（免费）",
     "gardenLocalExportDone": "已在本地生成 {pages} 个页面（0 B 出站 · SHA-256 {digest}）。",
+    "gardenLocalExportDownloaded": "已下载 {filename}（{pages} 个页面 · 0 B 出站 · SHA-256 {digest}）。",
+    "gardenLocalExportEmpty": "本地导出已生成 {pages} 个页面，但服务端未返回可下载文件。",
     "gardenOpenUrlAction": "打开",
     "gardenPageCount": {
       "other": "{count} 个页面"
@@ -2859,6 +2861,7 @@
     "syncConflictStatusResolved": "已解决",
     "syncConflictsEmpty": "当前没有待解决的同步冲突。",
     "syncConflictsHeading": "无损同步冲突",
+    "syncConflictsLoadFailed": "暂时无法加载同步冲突，请稍后重试。",
     "syncConflictsOpenBadge": {
       "other": "{count} 个待解决冲突"
     },
@@ -12064,6 +12067,7 @@
     "pageCount": {
       "other": "共 {count} 个公开页面"
     },
+    "pageLoadFailed": "暂时无法加载该页面，当前保留上一次已加载的内容。",
     "pagesHeading": "公开页面",
     "searchLabel": "筛选公开页面",
     "searchPlaceholder": "筛选此快照中的页面…",
@@ -15437,6 +15441,7 @@
     "includeSurroundingLabel": "附带周围应用上下文",
     "permissionAccessibility": "辅助功能",
     "permissionAccessibilityHint": "用于跨应用实时吸附界面元素并读取文本。",
+    "permissionActionFailed": "无法更新 macOS 系统权限，请打开「系统设置」检查后重试。",
     "permissionGrant": "授权",
     "permissionGranted": "已授权",
     "permissionNotGranted": "未授权",

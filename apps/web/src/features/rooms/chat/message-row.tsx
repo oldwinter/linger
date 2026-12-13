@@ -650,20 +650,19 @@ function ConversationMessageRow({
   const reactionsOnBubble = bubbled;
 
   const renderText = (block: MessageTextBlock, index: number) => {
-    const { cleanBody, context } = isAgent
-      ? { cleanBody: block.body, context: null }
-      : pointChat.parsePointChatContext(block.body);
+    const { cleanBody, context, segments } =
+      pointChat.resolvePointChatTextBlock(block.body, block.segments, isAgent);
     const sweep = entering && isAgent && !card && "message-text-sweep";
     return (
       <div
-        className={cn("message-row-body text-app-ink", sweep)}
+        className={cn("message-row-body min-w-0 text-app-ink", sweep)}
         key={`text:${index}`}
       >
         {context ? <pointChat.PointChatContextChip context={context} /> : null}
         <MessageMarkdown
           authorKind={message.author.kind}
           body={cleanBody}
-          segments={context ? undefined : block.segments}
+          segments={segments}
           documentTitles={documentTitles}
           mentions={presentationMentions}
           onOpenActor={onOpenProfile}

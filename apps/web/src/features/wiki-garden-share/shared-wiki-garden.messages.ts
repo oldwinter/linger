@@ -18,6 +18,8 @@ export const sharedWikiGardenMessages = defineMessages("sharedWikiGarden", {
   unavailableTitle: "Public Garden unavailable",
   unavailableBody:
     "This Public Garden snapshot link is invalid, expired, or has been revoked.",
+  pageLoadFailed:
+    "Could not load that page right now. Showing the last loaded page.",
   emptySnapshot: "No published pages are included in this snapshot.",
   searchPlaceholder: "Filter pages in this snapshot…",
   searchLabel: "Filter published pages",

@@ -75,8 +75,12 @@ export function CompanionPlanSection({
   const queryClient = useQueryClient();
 
   const phonesQuery = useQuery(pairedPhonesQueryOptions(client));
-  const pairedDeviceCount = phonesQuery.data?.items.length ?? 0;
-  const activeGardenCount = status.gardens.filter(
+  const pairedDevices = Array.isArray(phonesQuery.data?.items)
+    ? phonesQuery.data.items
+    : [];
+  const pairedDeviceCount = pairedDevices.length;
+  const gardens = Array.isArray(status.gardens) ? status.gardens : [];
+  const activeGardenCount = gardens.filter(
     (garden) => garden.status === "published",
   ).length;
 
@@ -134,8 +138,24 @@ export function CompanionPlanSection({
   });
 
   const entitlement = status.entitlement;
+  const entitlementFeatures = Array.isArray(entitlement?.features)
+    ? entitlement.features
+    : [];
   const badge = entitlementBadge(entitlement);
   const quotas = entitlement.quotas;
+  const storageUsedBytesRaw = (
+    status as CompanionStatus & { readonly sync_storage_used_bytes?: unknown }
+  ).sync_storage_used_bytes;
+  const storageUsedBytes =
+    typeof storageUsedBytesRaw === "number" &&
+    Number.isFinite(storageUsedBytesRaw) &&
+    storageUsedBytesRaw >= 0
+      ? storageUsedBytesRaw
+      : null;
+  const storagePct =
+    storageUsedBytes !== null
+      ? quotaPercent(storageUsedBytes, quotas.sync_storage_bytes)
+      : null;
   const devicePct = quotaPercent(pairedDeviceCount, quotas.max_devices);
   const gardenPct = quotaPercent(activeGardenCount, quotas.max_gardens);
 
@@ -171,20 +191,22 @@ export function CompanionPlanSection({
               </span>
               <span className="font-medium text-foreground tabular-nums">
                 {quotas.sync_storage_bytes > 0
-                  ? formatCompanionBytes(quotas.sync_storage_bytes)
+                  ? storageUsedBytes !== null
+                    ? `${formatCompanionBytes(storageUsedBytes)} / ${formatCompanionBytes(quotas.sync_storage_bytes)}`
+                    : formatCompanionBytes(quotas.sync_storage_bytes)
                   : entitlement.plan === "self_hosted"
                     ? t(m.planQuotaUnlimited)
                     : "0 B"}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-              <div
-                className="h-full rounded-full bg-primary"
-                style={{
-                  width: quotas.sync_storage_bytes > 0 ? "15%" : "0%",
-                }}
-              />
-            </div>
+            {storagePct !== null ? (
+              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className="h-full rounded-full bg-primary"
+                  style={{ width: `${storagePct}%` }}
+                />
+              </div>
+            ) : null}
           </div>
 
           <div className="space-y-1.5 rounded-xl border border-border bg-muted/40 p-3">
@@ -407,9 +429,9 @@ export function CompanionPlanSection({
               <p className="text-xs font-medium text-muted-foreground">
                 {t(m.planEntitlementFeaturesLabel)}
               </p>
-              {entitlement.features.length > 0 ? (
+              {entitlementFeatures.length > 0 ? (
                 <ul className="flex flex-wrap gap-1.5">
-                  {entitlement.features.map((feature) => (
+                  {entitlementFeatures.map((feature) => (
                     <li
                       className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground"
                       key={feature}

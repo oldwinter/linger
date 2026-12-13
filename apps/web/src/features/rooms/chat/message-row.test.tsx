@@ -512,6 +512,47 @@ describe("MessageRow hover sent timestamp", () => {
       }),
     ).toBeVisible();
   });
+
+  it("preserves interactive @mention chips alongside PointChatContextChip without leaking the raw comment envelope (#1101)", () => {
+    const onOpenProfile = vi.fn();
+    const envelope =
+      '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"VS Code","label":"Editor"} -->';
+    const raw = `${envelope}\n\n@Codex please review this.`;
+    const view = render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <MessageRow
+            {...baseRowProps}
+            onOpenProfile={onOpenProfile}
+            message={makeMessage({
+              author: aliceActor,
+              raw_message: raw,
+              segments: [
+                { content: `${envelope}\n\n`, type: "text" },
+                {
+                  content: "@Codex",
+                  target: agentAuthor.id,
+                  target_type: "agent",
+                  type: "reference",
+                },
+                { content: " please review this.", type: "text" },
+              ],
+            })}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      view.getByRole("button", { name: "Point & Chat context from VS Code" }),
+    ).toBeVisible();
+    expect(view.container.textContent).not.toContain("lingerx:point-chat:v1");
+
+    const mentionButton = view.getByRole("button", { name: "@Codex" });
+    expect(mentionButton).toBeVisible();
+    fireEvent.click(mentionButton);
+    expect(onOpenProfile).toHaveBeenCalledWith(agentAuthor.id);
+  });
 });
 
 describe("MessageRow tear-off room eligibility (#924)", () => {

@@ -56,6 +56,18 @@ describe("markdownPlainText", () => {
     expect(stripMarkdownForTts(null)).toBe("");
     expect(stripMarkdownForTts(undefined)).toBe("");
   });
+
+  it("strips Point & Chat comment envelopes so sidebar previews never expose raw JSON metadata (#1101)", () => {
+    const withBody =
+      '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"Chrome","windowTitle":"Docs","browserUrl":"https://secret.example/internal","label":"Submit"} -->\n\n@codex why is this disabled?';
+    expect(markdownPlainText(withBody)).toBe("@codex why is this disabled?");
+    expect(markdownPlainText(withBody)).not.toContain("lingerx:point-chat:v1");
+    expect(markdownPlainText(withBody)).not.toContain("secret.example");
+
+    const contextOnly =
+      '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"Chrome","label":"Submit"} -->\n\n';
+    expect(markdownPlainText(contextOnly)).toBe("Chrome · Submit");
+  });
 });
 
 describe("stripMarkdownForTts", () => {

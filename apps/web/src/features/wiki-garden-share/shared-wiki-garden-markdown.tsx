@@ -1,11 +1,13 @@
+import { isValidElement, type ReactNode } from "react";
 import type { Components } from "react-markdown";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 const SAFE_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const SAFE_RELATIVE_GARDEN_PAGE_RE =
-  /^\.\/[a-z0-9][a-z0-9._-]*\.md(?:#[a-z0-9_-]*)?$/iu;
-const SAFE_HASH_ANCHOR_RE = /^#[a-z0-9_-]+$/iu;
+  /^\.\/[a-z0-9][a-z0-9._-]*\.md(?:#[\p{L}\p{N}_-]*)?$/iu;
+const SAFE_HASH_ANCHOR_RE = /^#[\p{L}\p{N}_-]+$/iu;
+const OBSIDIAN_LINK_RE = /\[\[([^[\]|]+?)(?:\|([^[\]]+))?\]\]/gu;
 
 function safePublicImageUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl) return null;
@@ -22,7 +24,10 @@ function safePublicImageUrl(rawUrl: string | undefined): string | null {
   return null;
 }
 
-function stripLeadingFrontmatter(markdown: string): string {
+function stripLeadingFrontmatter(markdown: string | null | undefined): string {
+  if (typeof markdown !== "string" || markdown.length === 0) {
+    return "";
+  }
   const normalized = markdown.replaceAll("\r\n", "\n");
   const lines = normalized.split("\n");
   if (lines.length < 2 || lines[0]?.trimEnd() !== "---") {
@@ -36,6 +41,39 @@ function stripLeadingFrontmatter(markdown: string): string {
     .slice(closeIdx + 1)
     .join("\n")
     .replace(/^\n+/u, "");
+}
+
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") {
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map(extractNodeText).join("");
+  }
+  if (isValidElement<{ readonly children?: ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return "";
+}
+
+function slugifyHeadingText(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]+/gu, "")
+    .replace(/\s+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+}
+
+function nextUniqueHeadingId(
+  children: ReactNode,
+  usedCounts: Map<string, number>,
+): string | undefined {
+  const base = slugifyHeadingText(extractNodeText(children));
+  if (!base) return undefined;
+  const seen = usedCounts.get(base) ?? 0;
+  usedCounts.set(base, seen + 1);
+  return seen === 0 ? base : `${base}-${seen}`;
 }
 
 function resolveSnapshotSlug(
@@ -77,10 +115,103 @@ function safePublicUrlTransform(rawUrl: string): string {
   return "";
 }
 
+function replaceObsidianLinksInProse(
+  segment: string,
+  approvedSlugs: ReadonlySet<string>,
+): string {
+  return segment.replace(
+    OBSIDIAN_LINK_RE,
+    (full, rawTarget: string, rawLabel?: string) => {
+      const targetSlug = rawTarget.trim().replace(/\.md$/iu, "").toLowerCase();
+      if (!approvedSlugs.has(targetSlug)) {
+        return full;
+      }
+      const label = (rawLabel ?? rawTarget).trim() || targetSlug;
+      return `[${label}](./${targetSlug}.md)`;
+    },
+  );
+}
+
+/**
+ * Rewrites approved Obsidian `[[slug]]` links only in prose segments outside
+ * CommonMark inline backtick code spans of arbitrary delimiter length.
+ */
+function rewriteObsidianLinksOutsideInlineCode(
+  line: string,
+  approvedSlugs: ReadonlySet<string>,
+): string {
+  if (!line.includes("[[")) return line;
+  if (!line.includes("`")) {
+    return replaceObsidianLinksInProse(line, approvedSlugs);
+  }
+
+  let result = "";
+  let proseStart = 0;
+  let index = 0;
+
+  while (index < line.length) {
+    if (line[index] !== "`") {
+      index++;
+      continue;
+    }
+
+    let runEnd = index;
+    while (runEnd < line.length && line[runEnd] === "`") {
+      runEnd++;
+    }
+    const tickCount = runEnd - index;
+
+    let closeStart = -1;
+    let search = runEnd;
+    while (search < line.length) {
+      if (line[search] !== "`") {
+        search++;
+        continue;
+      }
+      let closeEnd = search;
+      while (closeEnd < line.length && line[closeEnd] === "`") {
+        closeEnd++;
+      }
+      if (closeEnd - search === tickCount) {
+        closeStart = search;
+        break;
+      }
+      search = closeEnd;
+    }
+
+    if (closeStart < 0) {
+      // Unmatched backtick run: keep scanning as prose.
+      index = runEnd;
+      continue;
+    }
+
+    if (index > proseStart) {
+      result += replaceObsidianLinksInProse(
+        line.slice(proseStart, index),
+        approvedSlugs,
+      );
+    }
+    const codeSpanEnd = closeStart + tickCount;
+    result += line.slice(index, codeSpanEnd);
+    index = codeSpanEnd;
+    proseStart = codeSpanEnd;
+  }
+
+  if (proseStart < line.length) {
+    result += replaceObsidianLinksInProse(
+      line.slice(proseStart),
+      approvedSlugs,
+    );
+  }
+
+  return result;
+}
+
 function rewriteApprovedObsidianLinks(
   markdown: string,
   approvedSlugs: ReadonlySet<string>,
 ): string {
+  if (!markdown) return "";
   const lines = markdown.split("\n");
   let inFence = false;
   let fenceChar = "";
@@ -98,20 +229,7 @@ function rewriteApprovedObsidianLinks(
       return line;
     }
     if (inFence) return line;
-    return line.replace(
-      /\[\[([^[\]|]+?)(?:\|([^[\]]+))?\]\]/gu,
-      (full, rawTarget: string, rawLabel?: string) => {
-        const targetSlug = rawTarget
-          .trim()
-          .replace(/\.md$/iu, "")
-          .toLowerCase();
-        if (!approvedSlugs.has(targetSlug)) {
-          return full;
-        }
-        const label = (rawLabel ?? rawTarget).trim() || targetSlug;
-        return `[${label}](./${targetSlug}.md)`;
-      },
-    );
+    return rewriteObsidianLinksOutsideInlineCode(line, approvedSlugs);
   });
   return out.join("\n");
 }
@@ -127,13 +245,14 @@ export function SharedWikiGardenMarkdown({
   onSelectSlug,
 }: {
   approvedSlugs: ReadonlySet<string>;
-  markdown: string;
+  markdown: string | null | undefined;
   onSelectSlug: (slug: string) => void;
 }) {
   const body = rewriteApprovedObsidianLinks(
     stripLeadingFrontmatter(markdown),
     approvedSlugs,
   );
+  const usedHeadingIds = new Map<string, number>();
 
   const components: Components = {
     a({ children, href }) {
@@ -152,6 +271,16 @@ export function SharedWikiGardenMarkdown({
       const safeHref = href ? safePublicUrlTransform(href) : "";
       if (!safeHref || safeHref.startsWith("./")) {
         return <span className="text-app-muted">{children}</span>;
+      }
+      if (safeHref.startsWith("#")) {
+        return (
+          <a
+            className="font-medium text-primary underline decoration-primary/40 underline-offset-2 hover:decoration-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            href={safeHref}
+          >
+            {children}
+          </a>
+        );
       }
       return (
         <a
@@ -183,23 +312,62 @@ export function SharedWikiGardenMarkdown({
     },
     h1({ children }) {
       return (
-        <h1 className="mb-4 text-2xl font-semibold tracking-tight text-app-ink">
+        <h1
+          className="mb-4 scroll-mt-6 text-2xl font-semibold tracking-tight text-app-ink"
+          id={nextUniqueHeadingId(children, usedHeadingIds)}
+        >
           {children}
         </h1>
       );
     },
     h2({ children }) {
       return (
-        <h2 className="mt-7 mb-3 border-b border-app-border pb-1.5 text-lg font-semibold text-app-ink">
+        <h2
+          className="mt-7 mb-3 scroll-mt-6 border-b border-app-border pb-1.5 text-lg font-semibold text-app-ink"
+          id={nextUniqueHeadingId(children, usedHeadingIds)}
+        >
           {children}
         </h2>
       );
     },
     h3({ children }) {
       return (
-        <h3 className="mt-5 mb-2 text-base font-semibold text-app-ink">
+        <h3
+          className="mt-5 mb-2 scroll-mt-6 text-base font-semibold text-app-ink"
+          id={nextUniqueHeadingId(children, usedHeadingIds)}
+        >
           {children}
         </h3>
+      );
+    },
+    h4({ children }) {
+      return (
+        <h4
+          className="mt-4 mb-2 scroll-mt-6 text-sm font-semibold text-app-ink"
+          id={nextUniqueHeadingId(children, usedHeadingIds)}
+        >
+          {children}
+        </h4>
+      );
+    },
+    h5({ children }) {
+      return (
+        <h5
+          className="mt-3 mb-1.5 scroll-mt-6 text-xs font-semibold text-app-ink"
+          id={nextUniqueHeadingId(children, usedHeadingIds)}
+        >
+          {children}
+        </h5>
+      );
+    },
+    h6({ children }) {
+      return (
+        <h6
+          className="mt-3 mb-1.5 scroll-mt-6 text-xs font-semibold text-app-muted"
+          id={nextUniqueHeadingId(children, usedHeadingIds)}
+        >
+          {children}
+        </h6>
       );
     },
     p({ children }) {

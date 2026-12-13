@@ -689,4 +689,143 @@ describe("CompanionSettingsPage", () => {
       await screen.findByText("Entitlement verified and saved locally."),
     ).toBeVisible();
   });
+
+  it("survives Go null gardens, features, and phones arrays without crashing and never renders a hardcoded 15% storage bar (#1099)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, {
+      phones: null as unknown as [],
+      status: baseStatus({
+        entitlement: {
+          ...baseStatus().entitlement,
+          features: null as unknown as string[],
+        },
+        gardens: null as unknown as CompanionStatus["gardens"],
+        open_conflict_count: 0,
+      }),
+    });
+
+    const { container } = renderCompanionPage(runtime, { simple: false });
+
+    expect(await screen.findByTestId("companion-airgap-bar")).toBeVisible();
+    expect(screen.getByText("0 / 3")).toBeVisible();
+    expect(screen.getByText("Local core features only")).toBeVisible();
+    expect(container.querySelectorAll('[style*="15%"]')).toHaveLength(0);
+  });
+
+  it("packages and triggers a real ZIP download for free local static Public Garden export (#1099)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, { status: baseStatus() });
+
+    const createdBlobs: Blob[] = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      if (blob instanceof Blob) createdBlobs.push(blob);
+      return "blob:local-garden-test";
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    const clickedDownloads: Array<{ download: string; href: string }> = [];
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(function mockClick(this: HTMLAnchorElement) {
+        clickedDownloads.push({
+          download: this.download,
+          href: this.href,
+        });
+      });
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/gardens/publish",
+      async ({ request }) => {
+        const body = (await request.json()) as { local_only?: boolean };
+        expect(body.local_only).toBe(true);
+        return {
+          bundle_sha256: "d".repeat(64),
+          csp_policy: "default-src 'none'",
+          files: [
+            {
+              content_base64: btoa("<!doctype html><h1>My Garden</h1>"),
+              content_type: "text/html",
+              path: "index.html",
+              sha256: "1".repeat(64),
+            },
+            {
+              content_base64: btoa("<p>Note body</p>"),
+              content_type: "text/html",
+              path: "pages/notes.html",
+              sha256: "2".repeat(64),
+            },
+            {
+              content_base64: btoa("ignored"),
+              content_type: "text/plain",
+              path: "../escape.txt",
+              sha256: "3".repeat(64),
+            },
+          ],
+          local_only: true,
+          page_count: 2,
+          public_url: "",
+          published_at: "2026-12-13T10:00:00Z",
+          slug: "my-notes",
+          title: "My Notes",
+        };
+      },
+    );
+
+    try {
+      renderCompanionPage(runtime, { simple: true });
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Export local bundle (Free)",
+        }),
+      );
+
+      await waitFor(() => expect(clickedDownloads).toHaveLength(1));
+      expect(clickedDownloads[0]).toEqual({
+        download: "my-notes-static-bundle.zip",
+        href: "blob:local-garden-test",
+      });
+      expect(createdBlobs).toHaveLength(1);
+      expect(
+        await screen.findByText(/Downloaded my-notes-static-bundle\.zip/i),
+      ).toBeVisible();
+
+      const { default: JSZip } = await import("jszip");
+      const zip = await JSZip.loadAsync(await createdBlobs[0]!.arrayBuffer());
+      expect(Object.keys(zip.files).sort()).toEqual([
+        "index.html",
+        "pages/",
+        "pages/notes.html",
+      ]);
+      expect(await zip.file("index.html")?.async("string")).toContain(
+        "My Garden",
+      );
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("allows resolving open sync conflicts directly in Simple mode instead of trapping the user with a badge (#1099)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, {
+      status: baseStatus({ open_conflict_count: 1 }),
+    });
+
+    renderCompanionPage(runtime, { simple: true });
+
+    expect(
+      await screen.findByRole("button", { name: "Compare & resolve" }),
+    ).toBeVisible();
+    // Expert-only panels remain hidden in Simple mode.
+    expect(screen.queryByText("Cloud Time Machine")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Compare & resolve" }));
+    expect(
+      screen.getByRole("dialog", { name: "Resolve lossless sync conflict" }),
+    ).toBeVisible();
+  });
 });

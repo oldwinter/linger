@@ -349,10 +349,13 @@ export function PointChatSettingsCard({
     !coreModuleSuspended &&
     (!shortcutRegistered || Boolean(shortcutError));
 
-  const accessibilityPerm = permOverview?.permissions.find(
+  const permissionEntries = Array.isArray(permOverview?.permissions)
+    ? permOverview.permissions
+    : [];
+  const accessibilityPerm = permissionEntries.find(
     (entry) => entry.id === "accessibility",
   );
-  const screenRecPerm = permOverview?.permissions.find(
+  const screenRecPerm = permissionEntries.find(
     (entry) => entry.id === "screen_recording",
   );
 
@@ -368,6 +371,7 @@ export function PointChatSettingsCard({
   async function handlePermissionAction(entry: DesktopPermissionOverviewEntry) {
     if (!permissionsBridge) return;
     setPermBusy(true);
+    setError(null);
     try {
       if (entry.relaunch_required) {
         await permissionsBridge.act({ action: "relaunch", subject: "linger" });
@@ -387,8 +391,14 @@ export function PointChatSettingsCard({
           permission: entry.id,
         });
       }
+    } catch {
+      setError(t(m.permissionActionFailed));
     } finally {
-      await refreshPermissions();
+      try {
+        await refreshPermissions();
+      } finally {
+        setPermBusy(false);
+      }
     }
   }
 

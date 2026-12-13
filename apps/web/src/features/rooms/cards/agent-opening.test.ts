@@ -87,4 +87,32 @@ describe("agent-opening Go null safety (#999)", () => {
       ),
     ).toBeUndefined();
   });
+
+  it("strips Point & Chat envelopes from human latest_message previews (#1101)", () => {
+    const room = {
+      direct_peer: {
+        display_name: "Codex",
+        id: "actor-codex",
+        kind: "agent" as const,
+        tenant_id: "tenant-northstar",
+      },
+      kind: "direct" as const,
+      latest_message: {
+        author: {
+          display_name: "Alice",
+          id: "actor-alice",
+          kind: "human" as const,
+          tenant_id: "tenant-northstar",
+        },
+        created_at: "2026-12-13T10:00:00Z",
+        id: "msg-pc-1",
+        raw_message:
+          '<!-- lingerx:point-chat:v1 {"v":1,"untrustedScreenContext":true,"mode":"element","app":"VS Code","windowTitle":"app.tsx"} -->\n\nExplain this stack trace',
+        room_seq: 5,
+      },
+    };
+    expect(displayRoomLatestMessage(room, translate)).toBe(
+      "Explain this stack trace",
+    );
+  });
 });

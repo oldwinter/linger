@@ -245,4 +245,52 @@ describe("PointChatSettingsCard", () => {
       screen.getByRole("button", { name: zhCN.pointChatSettings.tryNow }),
     ).toBeVisible();
   });
+
+  it("survives null permissions array and surfaces permission action errors without unhandled rejections (#1101)", async () => {
+    const bridge = createMockPointChatBridge();
+    const permAct = vi.fn(async () => {
+      throw new Error("IPC_PERMISSION_ACT_FAILED_500");
+    });
+    const permGetOverview = vi.fn(async () => ({
+      permissions: null as unknown as [],
+      signing: { mode: "developer-id" as const, stableIdentity: true },
+    }));
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      permissions: {
+        act: permAct,
+        getOverview: permGetOverview,
+      },
+      platform: "darwin",
+      pointChat: bridge,
+    };
+
+    try {
+      render(<PointChatSettingsCard />);
+
+      expect(
+        await screen.findByTestId("point-chat-permissions-strip"),
+      ).toBeVisible();
+      const openSettingsButtons = screen.getAllByRole("button", {
+        name: "Open System Settings",
+      });
+      expect(openSettingsButtons).toHaveLength(2);
+
+      fireEvent.click(openSettingsButtons[0]!);
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not update macOS permissions. Open System Settings and try again.",
+      );
+      await waitFor(() => expect(openSettingsButtons[0]).toBeEnabled());
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
