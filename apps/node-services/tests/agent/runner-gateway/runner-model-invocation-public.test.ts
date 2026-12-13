@@ -345,6 +345,7 @@ describe("RunnerGateway model invocation", () => {
         output_schema: { type: "object" },
         session_key: "permission-review:abc",
         wake_local_model: false,
+        queue_wait_ms: 0,
         timeout_ms: 60_000,
         max_output_chars: 24_000,
       });

@@ -928,6 +928,7 @@ const modelCallFailures: Record<
   readonly [JsonStatus, string]
 > = {
   computer_offline: [503, "local_computer_offline"],
+  local_model_standby: [503, "local_model_standby"],
   pending: [503, "model_call_pending"],
   runtime_unavailable: [503, "local_runtime_unavailable"],
   owner_unresolved: [409, "model_owner_unresolved"],
