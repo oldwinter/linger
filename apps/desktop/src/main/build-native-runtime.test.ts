@@ -30,13 +30,20 @@ import {
 } from "../../scripts/stage-v2-node-native-deps.mjs";
 
 interface BuildNativeRuntimeExtras {
+  isUnloadedPackage(name: string): boolean;
   OPTIONAL_IMPORTS: Set<string>;
   RUNTIME_PACKAGES: string[];
+  UNLOADED_PACKAGES: Set<string>;
   unusedPackageEntry(name: string, relativePath: string): boolean;
 }
 
-const { OPTIONAL_IMPORTS, RUNTIME_PACKAGES, unusedPackageEntry } =
-  buildNativeRuntimeModule as unknown as BuildNativeRuntimeExtras;
+const {
+  isUnloadedPackage,
+  OPTIONAL_IMPORTS,
+  RUNTIME_PACKAGES,
+  UNLOADED_PACKAGES,
+  unusedPackageEntry,
+} = buildNativeRuntimeModule as unknown as BuildNativeRuntimeExtras;
 
 const roots: string[] = [];
 afterEach(() => {
@@ -60,17 +67,47 @@ const deployed = () => {
   };
   add("officeparser", { "pdfjs-dist": "1", "tesseract.js": "1" });
   add("pdfjs-dist");
+  const pdfjsManifestPath = path.join(
+    root,
+    "deploy/node_modules/pdfjs-dist/package.json",
+  );
+  writeFileSync(
+    pdfjsManifestPath,
+    JSON.stringify({
+      name: "pdfjs-dist",
+      version: "1.0.0",
+      optionalDependencies: { "@napi-rs/canvas": "^1.0.0" },
+    }),
+  );
+  add("@napi-rs/canvas");
+  writeFileSync(
+    path.join(root, "deploy/node_modules/@napi-rs/canvas/package.json"),
+    JSON.stringify({
+      name: "@napi-rs/canvas",
+      version: "1.0.0",
+      optionalDependencies: {
+        "@napi-rs/canvas-darwin-arm64": "1.0.0",
+        "@napi-rs/canvas-linux-x64-gnu": "1.0.0",
+        "@napi-rs/canvas-win32-x64-msvc": "1.0.0",
+      },
+    }),
+  );
+  add("@napi-rs/canvas-darwin-arm64");
+  add("@napi-rs/canvas-linux-x64-gnu");
+  add("@napi-rs/canvas-win32-x64-msvc");
   add("tesseract.js", { "tesseract.js-core": "1", "node-fetch": "1" });
   add("tesseract.js-core");
   add("node-fetch");
   return root;
 };
 
-it("leaves out the OCR engine officeparser only loads with OCR on", async () => {
+it("leaves out unused tesseract.js and @napi-rs/canvas packages and their platform bindings", async () => {
   const root = deployed();
   const output = path.join(root, "output");
   const result = await copyExternals(path.join(root, "deploy"), output, [
     "officeparser",
+    "@napi-rs/canvas",
+    "@napi-rs/canvas-win32-x64-msvc",
   ]);
   expect(result.packages.map((item) => item.package).sort()).toEqual([
     "node_modules/officeparser",
@@ -78,7 +115,15 @@ it("leaves out the OCR engine officeparser only loads with OCR on", async () => 
   ]);
   expect(result.excluded).toEqual({});
   expect(existsSync(path.join(output, "node_modules/officeparser"))).toBe(true);
-  for (const name of ["tesseract.js", "tesseract.js-core", "node-fetch"])
+  for (const name of [
+    "tesseract.js",
+    "tesseract.js-core",
+    "node-fetch",
+    "@napi-rs/canvas",
+    "@napi-rs/canvas-darwin-arm64",
+    "@napi-rs/canvas-linux-x64-gnu",
+    "@napi-rs/canvas-win32-x64-msvc",
+  ])
     expect(existsSync(path.join(output, "node_modules", name))).toBe(false);
 });
 
@@ -481,6 +526,21 @@ it("prunes unused browser viewer and non-legacy subtrees from pdfjs-dist", async
   expect(unusedPackageEntry("pdfjs-dist", "types")).toBe(true);
   expect(unusedPackageEntry("pdfjs-dist", "types/src/pdf.d.ts")).toBe(true);
   expect(unusedPackageEntry("pdfjs-dist", "legacy/build/pdf.mjs")).toBe(false);
+  expect(unusedPackageEntry("pdfjs-dist", "legacy/build/pdf.worker.mjs")).toBe(
+    false,
+  );
+  expect(unusedPackageEntry("pdfjs-dist", "legacy/build/pdf.min.mjs")).toBe(
+    true,
+  );
+  expect(
+    unusedPackageEntry("pdfjs-dist", "legacy/build/pdf.worker.min.mjs"),
+  ).toBe(true);
+  expect(unusedPackageEntry("pdfjs-dist", "legacy/build/pdf.sandbox.mjs")).toBe(
+    true,
+  );
+  expect(
+    unusedPackageEntry("pdfjs-dist", "legacy/build/pdf.sandbox.min.mjs"),
+  ).toBe(true);
   expect(unusedPackageEntry("pdfjs-dist", "cmaps/Adobe-GB1-UCS2.bcmap")).toBe(
     false,
   );
@@ -506,8 +566,12 @@ it("prunes unused browser viewer and non-legacy subtrees from pdfjs-dist", async
   write("LICENSE", "Apache-2.0");
   write("README.md", "# pdfjs-dist");
   write("legacy/build/pdf.mjs", "export const getDocument = () => {};");
+  write("legacy/build/pdf.min.mjs", "export const getDocument=()=>{};");
   write("legacy/build/pdf.mjs.map", "{}");
   write("legacy/build/pdf.worker.mjs", "export const worker = true;");
+  write("legacy/build/pdf.worker.min.mjs", "export const worker=true;");
+  write("legacy/build/pdf.sandbox.mjs", "export const sandbox = true;");
+  write("legacy/build/pdf.sandbox.min.mjs", "export const sandbox=true;");
   write("cmaps/Adobe-GB1-UCS2.bcmap", "cmap");
   write("standard_fonts/Helvetica.pfb", "font");
   write("wasm/openjpeg.wasm", "wasm");
@@ -541,14 +605,24 @@ it("prunes unused browser viewer and non-legacy subtrees from pdfjs-dist", async
     "legacy/web",
     "types",
     "legacy/build/pdf.mjs.map",
+    "legacy/build/pdf.min.mjs",
+    "legacy/build/pdf.worker.min.mjs",
+    "legacy/build/pdf.sandbox.mjs",
+    "legacy/build/pdf.sandbox.min.mjs",
     "README.md",
   ]) {
     expect(existsSync(path.join(outPkg, dropped))).toBe(false);
   }
 });
 
-it("bundles word-extractor and ignores optional tesseract.js and canvas imports", () => {
+it("bundles word-extractor and ignores optional tesseract.js, canvas, and @napi-rs/canvas imports", () => {
   expect(RUNTIME_PACKAGES).toEqual(["@livekit/local-inference"]);
   expect(OPTIONAL_IMPORTS.has("tesseract.js")).toBe(true);
   expect(OPTIONAL_IMPORTS.has("canvas")).toBe(true);
+  expect(OPTIONAL_IMPORTS.has("@napi-rs/canvas")).toBe(true);
+  expect(UNLOADED_PACKAGES.has("@napi-rs/canvas")).toBe(true);
+  expect(isUnloadedPackage("@napi-rs/canvas")).toBe(true);
+  expect(isUnloadedPackage("@napi-rs/canvas-darwin-arm64")).toBe(true);
+  expect(isUnloadedPackage("@napi-rs/canvas-win32-x64-msvc")).toBe(true);
+  expect(isUnloadedPackage("pdfjs-dist")).toBe(false);
 });

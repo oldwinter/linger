@@ -1249,6 +1249,123 @@ class MacSigningTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             native_bundle.check_runtime("win32-x64", native=native_dir, computer_tools_dir=tools_dir)
 
+    def test_build_dmg_prefers_hdiutil_ulmo_on_macos_and_falls_back_to_dmgtool(self):
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "build_dmg_ulmo") as ulmo_mock,
+            mock.patch.object(self.mac, "build_dmg_dmgtool") as dmgtool_mock,
+        ):
+            self.mac.build_dmg("/tmp/stage", "/tmp/work", "/tmp/out.dmg", "LingerX 1.0.0")
+            ulmo_mock.assert_called_once_with("/tmp/stage", "/tmp/work", "/tmp/out.dmg", "LingerX 1.0.0")
+            dmgtool_mock.assert_not_called()
+
+            ulmo_mock.reset_mock()
+            self.mac.build_dmg("/tmp/stage", "/tmp/work", "/tmp/out.dmg", "LingerX 1.0.0", dmg_format="udbz")
+            ulmo_mock.assert_not_called()
+            dmgtool_mock.assert_called_once_with("/tmp/stage", "/tmp/work", "/tmp/out.dmg", "LingerX 1.0.0")
+
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=False),
+            mock.patch.object(self.mac, "build_dmg_ulmo") as ulmo_mock,
+            mock.patch.object(self.mac, "build_dmg_dmgtool") as dmgtool_mock,
+        ):
+            self.mac.build_dmg("/tmp/stage", "/tmp/work", "/tmp/out.dmg", "LingerX 1.0.0")
+            ulmo_mock.assert_not_called()
+            dmgtool_mock.assert_called_once_with("/tmp/stage", "/tmp/work", "/tmp/out.dmg", "LingerX 1.0.0")
+
+    def test_convert_dmg_ulmo_verifies_format_and_converts_real_dmg_on_macos(self):
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "run") as run_mock,
+            mock.patch.object(self.mac, "dmg_format_of", return_value="UDBZ"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Expected ULMO DMG"):
+                self.mac.convert_dmg_ulmo("/tmp/in.dmg", "/tmp/out.dmg")
+            run_mock.assert_called_once()
+
+        if self.mac.hdiutil_available():
+            root = tempfile.mkdtemp(prefix="linger-ulmo-test-")
+            self.addCleanup(shutil.rmtree, root, True)
+            stage = os.path.join(root, "stage")
+            os.makedirs(os.path.join(stage, "LingerX.app", "Contents"))
+            # Use non-trivial structured binary/text data (~1.5 MB) where LZMA
+            # clearly outperforms bzip2 instead of an all-identical repeat that
+            # reduces both payloads to HFS+ header overhead alone.
+            payload = bytearray()
+            state = 0x12345678
+            for index in range(60_000):
+                state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+                payload.extend(f"sym_{index % 4096:04x}_{state & 0xFFFF:04x}\n".encode("ascii"))
+            with open(os.path.join(stage, "LingerX.app", "Contents", "Info.plist"), "wb") as out:
+                out.write(payload)
+            udbz = os.path.join(root, "input.dmg")
+            ulmo = os.path.join(root, "output.dmg")
+            self.mac.run(
+                "hdiutil",
+                "create",
+                "-volname",
+                "LingerX Test",
+                "-srcfolder",
+                stage,
+                "-fs",
+                "HFS+",
+                "-format",
+                "UDBZ",
+                "-ov",
+                udbz,
+                stdout=subprocess.DEVNULL,
+            )
+            self.assertEqual(self.mac.dmg_format_of(udbz), "UDBZ")
+            self.mac.convert_dmg_ulmo(udbz, ulmo)
+            self.assertEqual(self.mac.dmg_format_of(ulmo), "ULMO")
+            self.assertLess(os.path.getsize(ulmo), os.path.getsize(udbz))
+
+    def test_emit_outputs_skip_dmg_signing_still_notarizes_app(self):
+        root, stage, app, out_dir = self._emit_fixture()
+        ticket = os.path.join(app, "Contents", "CodeResources")
+        events = []
+
+        class FakeSigning:
+            notary_key = "notary.json"
+
+            def sign_dmg(self, dmg):
+                events.append(("sign_dmg", os.path.basename(dmg)))
+
+            def notarize(self, path):
+                events.append(("notarize", os.path.basename(path)))
+                if path == app:
+                    with open(ticket, "wb") as out:
+                        out.write(b"ticket")
+
+        def fake_build_dmg(dmg_stage, dmg_workdir, output, volume_name):
+            events.append(("build_dmg", os.path.basename(output)))
+            with open(output, "wb") as out:
+                out.write(b"dmg")
+
+        def fake_update_archive(target_app, output):
+            events.append(("update_archive", os.path.basename(output)))
+
+        def fake_check_archive(archive_path, prefix, target):
+            events.append(("check_archive", os.path.basename(archive_path), target))
+
+        self._stub_emit_tools(fake_build_dmg, fake_update_archive, fake_check_archive)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.mac.emit_outputs(
+                stage,
+                app,
+                root,
+                out_dir,
+                "1.2.3",
+                "arm64",
+                FakeSigning(),
+                False,
+                skip_dmg_signing=True,
+            )
+        self.assertEqual(events, [
+            ("notarize", "LingerX.app"),
+            ("build_dmg", "LingerX-1.2.3-arm64.dmg"),
+        ])
+
 
 class ArchiveHelperTest(unittest.TestCase):
     def setUp(self):
