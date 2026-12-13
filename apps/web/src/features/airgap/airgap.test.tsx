@@ -197,4 +197,54 @@ describe("Air-Gapped Mode Web UI", () => {
     fireEvent.click(toggleBtn);
     expect(setEnabled).not.toHaveBeenCalled();
   });
+
+  it("portals AirgapPopover into document.body with no-drag guards and closes on Escape or outside click", () => {
+    renderWithAirgap(
+      <div className="overflow-hidden" data-testid="clipping-header">
+        <AirgapCapsule tenantId="tenant_1" />
+      </div>,
+      {
+        available: true,
+        enabled: false,
+        blockedCount: 0,
+        enforcement: {
+          desktop: "inactive",
+          daemon: "inactive",
+          teamhub: "inactive",
+          nodeServices: "inactive",
+        },
+      },
+    );
+
+    const header = screen.getByTestId("clipping-header");
+    const trigger = screen.getByTestId("airgap-capsule-trigger");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveAttribute("data-desktop-no-drag");
+
+    // Opens synchronously on click and portals outside the clipping ancestor.
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const popover = screen.getByTestId("airgap-popover");
+    expect(popover).toBeInTheDocument();
+    expect(popover.parentElement).toBe(document.body);
+    expect(header.contains(popover)).toBe(false);
+    expect(popover).toHaveAttribute("data-desktop-no-drag");
+
+    // Clicking inside the portaled popover keeps it open.
+    fireEvent.mouseDown(popover);
+    expect(screen.getByTestId("airgap-popover")).toBeInTheDocument();
+
+    // Pressing Escape closes the popover and restores focus to the trigger.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("airgap-popover")).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(document.activeElement).toBe(trigger);
+
+    // Re-open and verify outside pointerdown closes the popover.
+    fireEvent.click(trigger);
+    expect(screen.getByTestId("airgap-popover")).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByTestId("airgap-popover")).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+  });
 });

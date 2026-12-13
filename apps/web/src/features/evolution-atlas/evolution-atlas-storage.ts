@@ -15,7 +15,7 @@ export const EVOLUTION_ATLAS_EXPLORED_KEY =
 export const EVOLUTION_ATLAS_CHANGE_EVENT = "linger:evolution-atlas-changed";
 
 /** Latest Evolution Atlas edition marker tied to current fork milestones. */
-export const EVOLUTION_ATLAS_EDITION = "0.5.0-main.20261213";
+export const EVOLUTION_ATLAS_EDITION = "0.6.0.20261214";
 
 const MAX_STORED_NODE_IDS = 128;
 

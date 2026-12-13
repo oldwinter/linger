@@ -286,9 +286,16 @@ describe("CompanionSettingsPage", () => {
     ).toBeVisible();
     expect(screen.getByText(/LAN Direct and Tailscale access/i)).toBeVisible();
 
-    // Expert sections present
+    // Expert sections present & clear Air-Gap OFF status pill + Time Machine header padding
+    const airgapBar = screen.getByTestId("companion-airgap-bar");
+    expect(within(airgapBar).getByText("Off (outbound allowed)")).toBeVisible();
     expect(screen.getByText("Lossless sync conflicts")).toBeVisible();
     expect(screen.getByText("Cloud Time Machine")).toBeVisible();
+    expect(screen.getByTestId("companion-snapshots-header")).toHaveClass(
+      "px-4",
+      "pt-3.5",
+      "pb-4",
+    );
     expect(
       screen.getByText("Custom domain & DNS TXT verification"),
     ).toBeVisible();
@@ -364,6 +371,7 @@ describe("CompanionSettingsPage", () => {
     renderCompanionPage(runtime, { simple: false });
 
     await screen.findByText("Air-Gapped mode active · 0 B outbound");
+    expect(screen.getByText("Active · 0 B outbound")).toBeVisible();
     expect(
       screen.getByText("Enforced by environment policy on this host."),
     ).toBeVisible();

@@ -79,8 +79,13 @@ describe("EvolutionAtlasPage", () => {
     expect(strip).toHaveTextContent("simplexai-labs/linger");
     expect(strip).toHaveTextContent("@edc9f5de");
     expect(strip).toHaveTextContent("oldwinter/linger");
-    expect(strip).toHaveTextContent("2,069");
+    expect(strip).toHaveTextContent(
+      GENESIS_TELEMETRY.forkExclusiveCommits.toLocaleString(),
+    );
     expect(strip).toHaveTextContent(String(GENESIS_TELEMETRY.upstreamSyncs));
+    expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
+      "v0.6.0 · NOW",
+    );
 
     // Default focused node is Network Activity & Full Telemetry; its ancestors
     // stay causally illuminated while unrelated nodes dim.
@@ -100,23 +105,86 @@ describe("EvolutionAtlasPage", () => {
     );
   });
 
+  it("tracks dynamic running desktop and app-bundle versions on the genesis ruler", async () => {
+    const win = window as unknown as {
+      lingerDesktop?: {
+        version?: string;
+        update?: { getInfo?: () => Promise<{ appVersion?: string }> };
+      };
+    };
+    const previous = win.lingerDesktop;
+    win.lingerDesktop = {
+      version: "0.7.0",
+      update: {
+        getInfo: vi.fn(async () => ({ appVersion: "0.7.2" })),
+      },
+    };
+    try {
+      renderAtlas();
+      expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
+        "v0.7.0 · NOW",
+      );
+      await vi.waitFor(() => {
+        expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
+          "v0.7.2 · NOW",
+        );
+      });
+    } finally {
+      win.lingerDesktop = previous;
+    }
+  });
+
+  it("renders full non-truncated wrapping lineage filter chips and horizontal-scroll orbital tracks", () => {
+    renderAtlas();
+
+    const filterBar = screen.getByTestId("evolution-lineage-filter-bar");
+    expect(filterBar).toHaveClass("flex-wrap");
+    expect(filterBar).not.toHaveClass("lg:hidden");
+    expect(
+      within(filterBar).getByTestId("evolution-lineage-chip-sovereignty"),
+    ).toHaveTextContent("Sovereignty");
+    expect(
+      within(filterBar).getByTestId("evolution-lineage-chip-horizon"),
+    ).toHaveTextContent("Cross-Device");
+
+    // Clicking a chip filters the map without hiding the other chips.
+    fireEvent.click(
+      within(filterBar).getByTestId("evolution-lineage-chip-sovereignty"),
+    );
+    expect(
+      screen.getByTestId("atlas-node-airgap-core-modules"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("atlas-node-living-wiki-diff"),
+    ).not.toBeInTheDocument();
+
+    // Reset via All lineages chip to verify full orbital matrix & card overflow guards.
+    fireEvent.click(
+      within(filterBar).getByTestId("evolution-lineage-chip-all"),
+    );
+    const desktopMatrix = screen.getByTestId("evolution-strata-desktop");
+    expect(desktopMatrix).toHaveClass("overflow-x-auto");
+    const liveStudioCard = screen.getByTestId("atlas-node-live-studio-bot-fm");
+    expect(liveStudioCard).toHaveClass("overflow-hidden", "min-w-0");
+  });
+
   it("filters by lineage via column click and keyboard 1-6, and toggles Horizon & Delta filters", () => {
     renderAtlas();
 
     expect(
-      screen.getByTestId("atlas-node-horizon-my-helpers"),
+      screen.getByTestId("atlas-node-horizon-another-me-crew"),
     ).toBeInTheDocument();
 
     // Toggle Horizon off
     fireEvent.click(screen.getByTestId("evolution-filter-horizon"));
     expect(
-      screen.queryByTestId("atlas-node-horizon-my-helpers"),
+      screen.queryByTestId("atlas-node-horizon-another-me-crew"),
     ).not.toBeInTheDocument();
 
     // Re-enable Horizon via Escape reset
     fireEvent.keyDown(window, { key: "Escape" });
     expect(
-      screen.getByTestId("atlas-node-horizon-my-helpers"),
+      screen.getByTestId("atlas-node-horizon-another-me-crew"),
     ).toBeInTheDocument();
 
     // Press "4" to isolate Code Workbench lineage

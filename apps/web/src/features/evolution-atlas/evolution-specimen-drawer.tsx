@@ -95,7 +95,7 @@ export function EvolutionSpecimenInspector({
       {/* Desktop persistent right-hand inspector */}
       <aside
         aria-label={t(m.pageTitle)}
-        className="hidden w-96 shrink-0 flex-col border-l border-border bg-card lg:flex"
+        className="hidden w-80 shrink-0 flex-col border-l border-border bg-card lg:flex xl:w-96"
         data-testid="evolution-specimen-inspector"
       >
         {content}
@@ -305,13 +305,13 @@ function SpecimenInspectorBody({
 
         {/* Epoch Coordinate & Heading */}
         <div className="space-y-1.5">
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
             <span className="font-slab font-semibold text-foreground">
               {epoch.numeral}
             </span>
             <span>{t(epochTitleMessage(epoch.id))}</span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono text-[11px] tabular-nums">
+            <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums">
               {node.date}
             </span>
           </div>

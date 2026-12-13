@@ -59,7 +59,11 @@ export interface EvolutionStrataCanvasProps {
  *   vertical Chronolith epoch stream with tap-to-inspect specimen rows.
  */
 const DESKTOP_MATRIX_COLUMNS = {
-  gridTemplateColumns: "126px repeat(6, minmax(0, 1fr))",
+  gridTemplateColumns: "128px repeat(6, minmax(150px, 1fr))",
+} as const;
+
+const DESKTOP_MATRIX_MIN_WIDTH = {
+  minWidth: "1088px",
 } as const;
 
 export function EvolutionStrataCanvas({
@@ -76,6 +80,9 @@ export function EvolutionStrataCanvas({
   const t = useT();
   const reduceMotion = useReducedMotion();
   const matrixRef = useRef<HTMLDivElement>(null);
+  const columnHeaderRefs = useRef<Map<EvolutionLineageId, HTMLButtonElement>>(
+    new Map(),
+  );
   const nodeElementsRef = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [edges, setEdges] = useState<readonly MeasuredEdge[]>([]);
   const [svgSize, setSvgSize] = useState<{ width: number; height: number }>({
@@ -210,276 +217,289 @@ export function EvolutionStrataCanvas({
     };
   }, [measureEdges]);
 
+  useLayoutEffect(() => {
+    if (!activeLineage) return;
+    const header = columnHeaderRefs.current.get(activeLineage);
+    if (header && typeof header.scrollIntoView === "function") {
+      header.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+        inline: "nearest",
+      });
+    }
+  }, [activeLineage]);
+
   return (
     <div className="min-w-0">
       {/* =================================================================== */}
       {/* DESKTOP 2D ORBITAL STRATA COORDINATE MATRIX (lg+)                   */}
       {/* =================================================================== */}
-      <div className="hidden lg:block" data-testid="evolution-strata-desktop">
-        {/* Sticky 6-Lineage Coordinate Column Header */}
-        <div
-          className="sticky top-0 z-30 grid gap-2.5 border-b border-border bg-background py-2.5"
-          style={DESKTOP_MATRIX_COLUMNS}
-        >
-          <div className="flex flex-col justify-end px-1">
-            <span className="text-[11px] font-medium text-muted-foreground">
-              {t(m.genesisOriginLabel)}
-            </span>
-          </div>
-          {EVOLUTION_LINEAGES.map((lineage) => {
-            const active = activeLineage === lineage.id;
-            const dimmed = activeLineage !== null && !active;
-            return (
-              <button
-                aria-pressed={active}
-                className={cn(
-                  "group relative flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-lg border px-2 py-1.5 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
-                  active
-                    ? "border-app-border-strong bg-card shadow-xs"
-                    : "border-transparent bg-muted/40 hover:border-border hover:bg-card",
-                  dimmed && "opacity-50 hover:opacity-100",
-                )}
-                data-testid={`lineage-column-${lineage.id}`}
-                key={lineage.id}
-                onClick={() => onToggleLineage(lineage.id)}
-                title={t(lineageTitleMessage(lineage.id))}
-                type="button"
-              >
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="flex min-w-0 items-center gap-1.5">
+      <div
+        className="workspace-scrollbar hidden overflow-x-auto pb-2 lg:block"
+        data-testid="evolution-strata-desktop"
+      >
+        <div style={DESKTOP_MATRIX_MIN_WIDTH}>
+          {/* 6-Lineage Coordinate Column Header */}
+          <div
+            className="z-30 grid gap-2.5 border-b border-border bg-background py-2.5"
+            style={DESKTOP_MATRIX_COLUMNS}
+          >
+            <div className="flex flex-col justify-end px-1">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t(m.genesisOriginLabel)}
+              </span>
+            </div>
+            {EVOLUTION_LINEAGES.map((lineage) => {
+              const active = activeLineage === lineage.id;
+              const dimmed = activeLineage !== null && !active;
+              return (
+                <button
+                  aria-pressed={active}
+                  className={cn(
+                    "group relative flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
+                    active
+                      ? "border-app-border-strong bg-card shadow-xs"
+                      : "border-transparent bg-muted/40 hover:border-border hover:bg-card",
+                    dimmed && "opacity-50 hover:opacity-100",
+                  )}
+                  data-testid={`lineage-column-${lineage.id}`}
+                  key={lineage.id}
+                  onClick={() => onToggleLineage(lineage.id)}
+                  ref={(el) => {
+                    if (el) columnHeaderRefs.current.set(lineage.id, el);
+                    else columnHeaderRefs.current.delete(lineage.id);
+                  }}
+                  title={t(lineageTitleMessage(lineage.id))}
+                  type="button"
+                >
+                  <div className="flex items-center gap-1.5">
                     <span
                       aria-hidden="true"
                       className="size-2 shrink-0 rounded-full"
                       style={{ backgroundColor: lineage.svgStrokeVar }}
                     />
-                    <span className="truncate text-xs font-medium text-foreground">
+                    <span className="whitespace-nowrap text-xs font-medium text-foreground">
                       {t(lineageTitleMessage(lineage.id))}
                     </span>
-                  </span>
-                  <kbd
-                    aria-hidden="true"
-                    className="shrink-0 rounded border border-border bg-background px-1 font-mono text-[10px] text-muted-foreground tabular-nums"
-                  >
-                    {lineage.shortcutKey}
-                  </kbd>
-                </div>
-                {active ? (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-x-2.5 bottom-0 h-0.5 rounded-full"
-                    style={{ backgroundColor: lineage.svgStrokeVar }}
-                  />
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
+                  </div>
+                  {active ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-x-2.5 bottom-0 h-0.5 rounded-full"
+                      style={{ backgroundColor: lineage.svgStrokeVar }}
+                    />
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
 
-        {/* Strata Grid + SVG Causal Curve Overlay */}
-        <div className="relative" ref={matrixRef}>
-          {/* Measured SVG Bezier Causal Curves */}
-          {svgSize.width > 0 && svgSize.height > 0 ? (
-            <svg
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-10 overflow-visible"
-              data-testid="evolution-causal-svg"
-              height={svgSize.height}
-              viewBox={`0 0 ${svgSize.width} ${svgSize.height}`}
-              width={svgSize.width}
-            >
-              {/* Render non-highlighted edges underneath highlighted causal chain */}
-              {edges
-                .filter((edge) => !edge.inCausalChain)
-                .map((edge) => (
-                  <path
-                    d={edge.path}
-                    fill="none"
-                    key={edge.key}
-                    stroke={edge.strokeVar}
-                    strokeDasharray={edge.isHorizon ? "4 4" : undefined}
-                    strokeLinecap="round"
-                    strokeOpacity={selectedNodeId ? 0.12 : 0.28}
-                    strokeWidth="1.2"
-                  />
-                ))}
-              {edges
-                .filter((edge) => edge.inCausalChain)
-                .map((edge) => (
-                  <g data-causal-edge="active" key={edge.key}>
+          {/* Strata Grid + SVG Causal Curve Overlay */}
+          <div className="relative" ref={matrixRef}>
+            {/* Measured SVG Bezier Causal Curves */}
+            {svgSize.width > 0 && svgSize.height > 0 ? (
+              <svg
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-10 overflow-visible"
+                data-testid="evolution-causal-svg"
+                height={svgSize.height}
+                viewBox={`0 0 ${svgSize.width} ${svgSize.height}`}
+                width={svgSize.width}
+              >
+                {/* Render non-highlighted edges underneath highlighted causal chain */}
+                {edges
+                  .filter((edge) => !edge.inCausalChain)
+                  .map((edge) => (
                     <path
                       d={edge.path}
                       fill="none"
+                      key={edge.key}
                       stroke={edge.strokeVar}
-                      strokeDasharray={edge.isHorizon ? "5 4" : undefined}
+                      strokeDasharray={edge.isHorizon ? "4 4" : undefined}
                       strokeLinecap="round"
-                      strokeOpacity="0.92"
-                      strokeWidth="2.25"
+                      strokeOpacity={selectedNodeId ? 0.12 : 0.28}
+                      strokeWidth="1.2"
                     />
-                    <circle
-                      cx={edge.endX}
-                      cy={edge.endY}
-                      fill={edge.strokeVar}
-                      r="3"
-                    />
-                  </g>
-                ))}
-            </svg>
-          ) : null}
-
-          {/* 5 Epoch Strata Rows */}
-          {visibleEpochs.map((epoch) => {
-            const epochNodes = nodesByEpoch.get(epoch.id) ?? [];
-            return (
-              <section
-                aria-label={t(epochTitleMessage(epoch.id))}
-                className={cn(
-                  "relative grid gap-2.5 border-b py-5",
-                  epoch.isHorizon
-                    ? "mt-3 rounded-2xl border border-dashed border-app-border-strong bg-muted/40 px-2.5 py-5"
-                    : "border-border",
-                )}
-                data-epoch-id={epoch.id}
-                data-horizon={epoch.isHorizon ? "true" : undefined}
-                key={epoch.id}
-                ref={(el) => registerEpochRef(epoch.id, el)}
-                style={DESKTOP_MATRIX_COLUMNS}
-              >
-                {/* Left Geological Epoch Coordinate Axis */}
-                <div className="relative z-20 flex flex-col gap-1 pr-2">
-                  <div className="flex items-baseline gap-2">
-                    <span className="font-slab text-xl leading-none font-semibold text-foreground">
-                      {epoch.numeral}
-                    </span>
-                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                      {epochNodes.length}
-                    </span>
-                  </div>
-                  <h2 className="text-xs leading-snug font-semibold text-foreground">
-                    {t(epochTitleMessage(epoch.id))}
-                  </h2>
-                  <span className="font-mono text-[11px] leading-tight text-muted-foreground tabular-nums">
-                    {epoch.versionSpan}
-                  </span>
-                  <span className="text-[11px] leading-tight text-muted-foreground">
-                    {epoch.dateSpan}
-                  </span>
-                  {epoch.isHorizon ? (
-                    <span className="mt-1 inline-flex w-fit items-center rounded border border-dashed border-app-border-strong px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                      {t(m.statusHorizon)}
-                    </span>
-                  ) : null}
-                </div>
-
-                {/* 6 Lineage Track Columns */}
-                {EVOLUTION_LINEAGES.map((lineage) => {
-                  const cellNodes =
-                    nodesByCell.get(`${epoch.id}:${lineage.id}`) ?? [];
-                  const columnDimmed =
-                    activeLineage !== null && activeLineage !== lineage.id;
-                  return (
-                    <div
-                      className={cn(
-                        "relative flex flex-col justify-center gap-2.5",
-                        columnDimmed && "opacity-30",
-                      )}
-                      key={lineage.id}
-                      style={{ minHeight: "92px" }}
-                    >
-                      {/* Subtle coordinate track hairline */}
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2",
-                          epoch.isHorizon
-                            ? "border-l border-dashed border-border"
-                            : "bg-border/60",
-                        )}
+                  ))}
+                {edges
+                  .filter((edge) => edge.inCausalChain)
+                  .map((edge) => (
+                    <g data-causal-edge="active" key={edge.key}>
+                      <path
+                        d={edge.path}
+                        fill="none"
+                        stroke={edge.strokeVar}
+                        strokeDasharray={edge.isHorizon ? "5 4" : undefined}
+                        strokeLinecap="round"
+                        strokeOpacity="0.92"
+                        strokeWidth="2.25"
                       />
-                      {cellNodes.map((node) => {
-                        const nodeMessages = getNodeMessages(node.id);
-                        const selected = selectedNodeId === node.id;
-                        const inCausal =
-                          causalClosure === null ||
-                          causalClosure.all.has(node.id);
-                        const awakening = awakeningById[node.id] ?? {
-                          awakened: false,
-                          source: "none",
-                        };
-                        const isAnchor = node.prominence === "anchor";
-                        const isHorizonNode = node.status === "horizon";
-                        return (
-                          <motionElem.button
-                            aria-current={selected ? "true" : undefined}
-                            className={cn(
-                              "group relative z-20 flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border px-2.5 py-2 text-left transition-all duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
-                              isHorizonNode
-                                ? "border-dashed border-app-border-strong bg-card hover:bg-popover"
-                                : isAnchor
-                                  ? "border-app-border-strong bg-card shadow-xs hover:border-foreground"
-                                  : "border-border bg-card hover:border-app-border-strong",
-                              selected &&
-                                "border-foreground bg-popover shadow-md ring-2 ring-app-focus",
-                              !inCausal && "opacity-35 hover:opacity-90",
-                            )}
-                            data-atlas-node-id={node.id}
-                            data-causal-active={inCausal ? "true" : "false"}
-                            data-selected={selected ? "true" : undefined}
-                            data-testid={`atlas-node-${node.id}`}
-                            key={node.id}
-                            onClick={() => onSelectNode(node.id, false)}
-                            ref={(el) => registerNodeRef(node.id, el)}
-                            type="button"
-                            whileTap={
-                              reduceMotion ? undefined : { scale: 0.985 }
-                            }
-                          >
-                            {/* Top status markers row */}
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="flex items-center gap-1.5">
-                                <NodeOrb
-                                  awakened={awakening.awakened}
-                                  colorVar={lineage.svgStrokeVar}
-                                  isAnchor={isAnchor}
-                                  isHorizon={isHorizonNode}
-                                />
-                                <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                                  {node.version}
-                                </span>
-                              </span>
+                      <circle
+                        cx={edge.endX}
+                        cy={edge.endY}
+                        fill={edge.strokeVar}
+                        r="3"
+                      />
+                    </g>
+                  ))}
+              </svg>
+            ) : null}
 
-                              <span className="flex items-center gap-1">
-                                {node.tier === "labs" ? (
-                                  <Icon
-                                    className="text-muted-foreground"
-                                    icon={BeakerIcon}
-                                    size={11}
-                                  />
-                                ) : null}
-                                {node.recentDelta ? (
-                                  <span
-                                    aria-label={t(m.recentDeltaBadge, {
-                                      version: node.version,
-                                    })}
-                                    className="size-1.5 shrink-0 rounded-full bg-(--app-unread)"
-                                    data-testid={`atlas-delta-dot-${node.id}`}
-                                  />
-                                ) : null}
-                              </span>
-                            </div>
-
-                            {/* Node title */}
-                            <span className="line-clamp-2 text-xs leading-snug font-medium text-foreground">
-                              {t(nodeMessages.title)}
-                            </span>
-                          </motionElem.button>
-                        );
-                      })}
+            {/* 5 Epoch Strata Rows */}
+            {visibleEpochs.map((epoch) => {
+              const epochNodes = nodesByEpoch.get(epoch.id) ?? [];
+              return (
+                <section
+                  aria-label={t(epochTitleMessage(epoch.id))}
+                  className={cn(
+                    "relative grid gap-2.5 border-b py-5",
+                    epoch.isHorizon
+                      ? "mt-3 rounded-2xl border border-dashed border-app-border-strong bg-muted/40 px-2.5 py-5"
+                      : "border-border",
+                  )}
+                  data-epoch-id={epoch.id}
+                  data-horizon={epoch.isHorizon ? "true" : undefined}
+                  key={epoch.id}
+                  ref={(el) => registerEpochRef(epoch.id, el)}
+                  style={DESKTOP_MATRIX_COLUMNS}
+                >
+                  {/* Left Geological Epoch Coordinate Axis */}
+                  <div className="relative z-20 flex flex-col gap-1 pr-2">
+                    <div className="flex items-baseline gap-2">
+                      <span className="font-slab text-xl leading-none font-semibold text-foreground">
+                        {epoch.numeral}
+                      </span>
+                      <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                        {epochNodes.length}
+                      </span>
                     </div>
-                  );
-                })}
-              </section>
-            );
-          })}
+                    <h2 className="text-xs leading-snug font-semibold text-foreground">
+                      {t(epochTitleMessage(epoch.id))}
+                    </h2>
+                    <span className="font-mono text-[11px] leading-tight text-muted-foreground tabular-nums">
+                      {epoch.versionSpan}
+                    </span>
+                    <span className="text-[11px] leading-tight text-muted-foreground">
+                      {epoch.dateSpan}
+                    </span>
+                    {epoch.isHorizon ? (
+                      <span className="mt-1 inline-flex w-fit items-center rounded border border-dashed border-app-border-strong px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                        {t(m.statusHorizon)}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* 6 Lineage Track Columns */}
+                  {EVOLUTION_LINEAGES.map((lineage) => {
+                    const cellNodes =
+                      nodesByCell.get(`${epoch.id}:${lineage.id}`) ?? [];
+                    const columnDimmed =
+                      activeLineage !== null && activeLineage !== lineage.id;
+                    return (
+                      <div
+                        className={cn(
+                          "relative flex flex-col justify-center gap-2.5",
+                          columnDimmed && "opacity-30",
+                        )}
+                        key={lineage.id}
+                        style={{ minHeight: "92px" }}
+                      >
+                        {/* Subtle coordinate track hairline */}
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2",
+                            epoch.isHorizon
+                              ? "border-l border-dashed border-border"
+                              : "bg-border/60",
+                          )}
+                        />
+                        {cellNodes.map((node) => {
+                          const nodeMessages = getNodeMessages(node.id);
+                          const selected = selectedNodeId === node.id;
+                          const inCausal =
+                            causalClosure === null ||
+                            causalClosure.all.has(node.id);
+                          const awakening = awakeningById[node.id] ?? {
+                            awakened: false,
+                            source: "none",
+                          };
+                          const isAnchor = node.prominence === "anchor";
+                          const isHorizonNode = node.status === "horizon";
+                          return (
+                            <motionElem.button
+                              aria-current={selected ? "true" : undefined}
+                              className={cn(
+                                "group relative z-20 flex w-full min-w-0 cursor-pointer flex-col gap-1.5 overflow-hidden rounded-xl border px-2.5 py-2 text-left transition-all duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
+                                isHorizonNode
+                                  ? "border-dashed border-app-border-strong bg-card hover:bg-popover"
+                                  : isAnchor
+                                    ? "border-app-border-strong bg-card shadow-xs hover:border-foreground"
+                                    : "border-border bg-card hover:border-app-border-strong",
+                                selected &&
+                                  "border-foreground bg-popover shadow-md ring-2 ring-app-focus",
+                                !inCausal && "opacity-35 hover:opacity-90",
+                              )}
+                              data-atlas-node-id={node.id}
+                              data-causal-active={inCausal ? "true" : "false"}
+                              data-selected={selected ? "true" : undefined}
+                              data-testid={`atlas-node-${node.id}`}
+                              key={node.id}
+                              onClick={() => onSelectNode(node.id, false)}
+                              ref={(el) => registerNodeRef(node.id, el)}
+                              type="button"
+                              whileTap={
+                                reduceMotion ? undefined : { scale: 0.985 }
+                              }
+                            >
+                              {/* Top status markers row */}
+                              <div className="flex min-w-0 items-center justify-between gap-1.5">
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <NodeOrb
+                                    awakened={awakening.awakened}
+                                    colorVar={lineage.svgStrokeVar}
+                                    isAnchor={isAnchor}
+                                    isHorizon={isHorizonNode}
+                                  />
+                                  <span className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
+                                    {node.version}
+                                  </span>
+                                </span>
+
+                                <span className="flex shrink-0 items-center gap-1">
+                                  {node.tier === "labs" ? (
+                                    <Icon
+                                      className="shrink-0 text-muted-foreground"
+                                      icon={BeakerIcon}
+                                      size={11}
+                                    />
+                                  ) : null}
+                                  {node.recentDelta ? (
+                                    <span
+                                      aria-label={t(m.recentDeltaBadge, {
+                                        version: node.version,
+                                      })}
+                                      className="size-1.5 shrink-0 rounded-full bg-(--app-unread)"
+                                      data-testid={`atlas-delta-dot-${node.id}`}
+                                    />
+                                  ) : null}
+                                </span>
+                              </div>
+
+                              {/* Node title */}
+                              <span className="line-clamp-2 text-xs leading-snug font-medium text-foreground">
+                                {t(nodeMessages.title)}
+                              </span>
+                            </motionElem.button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </section>
+              );
+            })}
+          </div>
         </div>
       </div>
 

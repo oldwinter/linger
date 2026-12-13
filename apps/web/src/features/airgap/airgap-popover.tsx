@@ -5,6 +5,8 @@ import {
 } from "@hugeicons/core-free-icons";
 import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
+import { useLayoutEffect, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -39,19 +41,99 @@ function statusToneClasses(status: AirgapEnforcementStatus): string {
   }
 }
 
+const POPOVER_MAX_WIDTH = 420;
+const VIEWPORT_MARGIN = 12;
+const ANCHOR_GAP = 8;
+
+interface PopoverCoords {
+  readonly left: number;
+  readonly top: number;
+  readonly maxHeight: number;
+}
+
+function computeAirgapPopoverCoords(
+  anchor: HTMLElement | null,
+  measuredWidth?: number,
+): PopoverCoords {
+  if (typeof window === "undefined") {
+    return { left: VIEWPORT_MARGIN, top: 52, maxHeight: 600 };
+  }
+  const viewportWidth = Math.max(window.innerWidth || 0, 320);
+  const viewportHeight = Math.max(window.innerHeight || 0, 320);
+  const width = Math.min(
+    measuredWidth && measuredWidth > 0 ? measuredWidth : POPOVER_MAX_WIDTH,
+    viewportWidth - VIEWPORT_MARGIN * 2,
+  );
+  const rect = anchor?.getBoundingClientRect();
+  const hasAnchorBox = Boolean(rect && (rect.width > 0 || rect.height > 0));
+  const rawLeft = hasAnchorBox
+    ? rect!.right - width
+    : viewportWidth - width - VIEWPORT_MARGIN;
+  const left = Math.max(
+    VIEWPORT_MARGIN,
+    Math.min(rawLeft, viewportWidth - width - VIEWPORT_MARGIN),
+  );
+  const top = Math.max(
+    VIEWPORT_MARGIN,
+    hasAnchorBox ? rect!.bottom + ANCHOR_GAP : 52,
+  );
+  const maxHeight = Math.max(200, viewportHeight - top - VIEWPORT_MARGIN);
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    maxHeight: Math.round(maxHeight),
+  };
+}
+
 export default function AirgapPopover({
+  anchorRef,
   onClose,
   popoverId,
+  popoverRef,
   tenantId,
 }: {
+  readonly anchorRef?: RefObject<HTMLElement | null>;
   readonly onClose: () => void;
   readonly popoverId: string;
+  readonly popoverRef?: RefObject<HTMLDivElement | null>;
   readonly tenantId: string;
 }) {
   const t = useT();
   const navigate = useNavigate();
   const airgap = useAirgap();
   const disableLockedByOrg = airgap.orgPolicyLocked && airgap.enabled;
+  const [coords, setCoords] = useState<PopoverCoords>(() =>
+    computeAirgapPopoverCoords(anchorRef?.current ?? null),
+  );
+
+  useLayoutEffect(() => {
+    const updatePosition = () => {
+      const next = computeAirgapPopoverCoords(
+        anchorRef?.current ?? null,
+        popoverRef?.current?.offsetWidth,
+      );
+      setCoords((prev) =>
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.maxHeight === next.maxHeight
+          ? prev
+          : next,
+      );
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    const observer =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(updatePosition)
+        : undefined;
+    if (popoverRef?.current) observer?.observe(popoverRef.current);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+      observer?.disconnect();
+    };
+  }, [anchorRef, popoverRef]);
 
   const statusLabel = (status: AirgapEnforcementStatus) =>
     status === "active"
@@ -60,13 +142,24 @@ export default function AirgapPopover({
         ? t(m.enforcementUnreachable)
         : t(m.enforcementInactive);
 
-  return (
+  const portalTarget =
+    anchorRef?.current?.closest("dialog[open]") ??
+    (typeof document !== "undefined" ? document.body : null);
+
+  const popoverNode = (
     <div
       aria-label={t(m.modeName)}
-      className="absolute top-full right-0 z-50 mt-2 w-[420px] max-w-[calc(100vw-1.5rem)] rounded-xl border border-border bg-card p-4 text-foreground shadow-lg"
+      className="fixed z-[100] w-[420px] max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-xl border border-border bg-card p-4 text-foreground shadow-lg"
+      data-desktop-no-drag=""
       data-testid="airgap-popover"
       id={popoverId}
+      ref={popoverRef}
       role="dialog"
+      style={{
+        left: `${coords.left}px`,
+        top: `${coords.top}px`,
+        maxHeight: `${coords.maxHeight}px`,
+      }}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-2.5">
@@ -216,4 +309,6 @@ export default function AirgapPopover({
       </div>
     </div>
   );
+
+  return portalTarget ? createPortal(popoverNode, portalTarget) : popoverNode;
 }

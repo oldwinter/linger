@@ -12,9 +12,11 @@ import {
   EVOLUTION_LINEAGES,
   EVOLUTION_LINEAGE_IDS,
   EVOLUTION_NODES,
+  GENESIS_TELEMETRY,
   NODE_BY_ID,
   buildLineageTrail,
   computeCausalClosure,
+  resolveCurrentVersionTag,
 } from "./evolution-manifest";
 import {
   epochSubtitleMessage,
@@ -55,6 +57,7 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
     "/ideas",
     "/goals",
     "/evolution",
+    "/radio",
     "/library/wiki",
     "/library/pinned-cards",
     "/library/life-alchemy",
@@ -68,7 +71,9 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
         "shortcuts",
         "computers",
         "channels",
+        "companion",
         "models",
+        "modules",
         "system-models",
         "phones",
         "voice",
@@ -87,6 +92,16 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
 describe("evolution-atlas manifest invariants", () => {
   it("keeps schema version, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
+    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.6.0");
+    expect(resolveCurrentVersionTag(undefined)).toBe("v0.6.0");
+    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.6.0");
+    expect(resolveCurrentVersionTag("0.6.0")).toBe("v0.6.0");
+    expect(resolveCurrentVersionTag("0.7.1")).toBe("v0.7.1");
+    expect(resolveCurrentVersionTag("v0.8.0-beta.1")).toBe("v0.8.0-beta.1");
+    expect(NODE_BY_ID["horizon-my-helpers"]?.status).toBe("released");
+    expect(NODE_BY_ID["horizon-my-helpers"]?.version).toBe("v0.6.0");
+    expect(NODE_BY_ID["airgap-core-modules"]?.version).toBe("v0.6.0");
+    expect(NODE_BY_ID["companion-cloud-e2ee"]?.version).toBe("v0.6.0");
     expect(EVOLUTION_EPOCHS.map((epoch) => epoch.id)).toEqual([
       ...EVOLUTION_EPOCH_IDS,
     ]);
