@@ -10,6 +10,7 @@ import {
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
@@ -675,6 +676,9 @@ describe("Room navigation", () => {
   ])(
     "marks %s active under %s in the primary rail",
     async (suffix, activeLabel) => {
+      if (suffix === "/studio") {
+        setExperimentalFeatureEnabled(undefined, "live-studio", true);
+      }
       const fixture = await navigationFixture();
       renderNavigation(
         fixture,
@@ -1140,6 +1144,8 @@ describe("Room navigation", () => {
 
   it("tucks non-core destinations into More, anchors hidden routes temporarily, and lets users customize order and placement", async () => {
     window.localStorage.clear();
+    setExperimentalFeatureEnabled(undefined, "live-studio", true);
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
     const fixture = await navigationFixture();
     renderNavigation(fixture, new QueryClient());
 

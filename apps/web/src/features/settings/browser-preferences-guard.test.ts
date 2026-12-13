@@ -25,6 +25,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
   "features/herdr-core/terminal-project.ts":
     "Per-account, Computer and Room terminal layout and local launch receipts, managed inside the terminal workspace.",
+  "features/labs/experimental-features-store.ts":
+    "Account-scoped Experimental Features (Labs) toggles (`linger.labs.v1:*`), owned by Settings -> Experimental features; clearing browser caches must not reset explicit opt-in flags.",
   "features/life-alchemy/life-alchemy-page.tsx":
     "Per-Tenant muted undercurrent experiment marker (`lingerx:life-alchemy:muted-undercurrent:*`), toggled and unmuted inline on the Life Alchemy page.",
   "features/life-alchemy/sunday-zine-storage.ts":

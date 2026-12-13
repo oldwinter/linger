@@ -17,11 +17,11 @@ import { useInRouterContext, useNavigate } from "react-router";
 import { subscribeToTheme } from "@/app/theme";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import {
   FragmentPinControl,
   type FragmentPinContext,
 } from "@/features/pinned-widgets/fragment-pin-control";
-import { pinnedWidgetsPath } from "@/features/pinned-widgets/pinned-widgets-api";
 import { pinnedWidgetsMessages } from "@/features/pinned-widgets/pinned-widgets.messages";
 
 import { commonMessages } from "@/i18n/common.messages";
@@ -407,16 +407,24 @@ function RouterAwareFragmentMenu({
 }) {
   const t = useT();
   const navigate = useNavigate();
+  const pinnedCardsEnabled = useExperimentalFeature("tear-off-pinned-cards");
   return (
     <ActionMenu
       buttonClassName="flex size-8 items-center justify-center rounded-md border border-transparent bg-app-surface text-app-muted opacity-0 shadow-sm transition-opacity hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"
       itemClassName="flex min-h-9 w-full items-center gap-2 whitespace-nowrap rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50"
       items={[
-        {
-          icon: <Icon icon={LayoutGridIcon} size={14} />,
-          label: t(pinnedWidgetsMessages.viewWallMenuItem),
-          onSelect: () => void navigate(pinnedWidgetsPath(tenantId)),
-        },
+        ...(pinnedCardsEnabled
+          ? [
+              {
+                icon: <Icon icon={LayoutGridIcon} size={14} />,
+                label: t(pinnedWidgetsMessages.viewWallMenuItem),
+                onSelect: () =>
+                  void navigate(
+                    `/t/${encodeURIComponent(tenantId)}/library/pinned-cards`,
+                  ),
+              },
+            ]
+          : []),
         {
           icon: (
             <Icon

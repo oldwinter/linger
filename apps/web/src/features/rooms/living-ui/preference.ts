@@ -55,10 +55,11 @@ function subscribe(update: () => void) {
   };
 }
 
-export function useLayoutPreference(key: string) {
+export function useLayoutPreference(key: string, enabled = true) {
   const raw = useSyncExternalStore(
     subscribe,
     () => {
+      if (!enabled) return null;
       try {
         return window.localStorage.getItem(key);
       } catch {
@@ -67,11 +68,14 @@ export function useLayoutPreference(key: string) {
     },
     () => null,
   );
-  const choice = useMemo(() => parseChoice(raw), [raw]);
-  const expiresAt = choice?.expiresAt;
+  const choice = useMemo(
+    () => (enabled ? parseChoice(raw) : null),
+    [enabled, raw],
+  );
+  const expiresAt = enabled ? choice?.expiresAt : undefined;
   const [, refresh] = useState(0);
   useEffect(() => {
-    if (!expiresAt) return;
+    if (!enabled || !expiresAt) return;
     let timer: number;
     function check() {
       window.clearTimeout(timer);
@@ -88,7 +92,7 @@ export function useLayoutPreference(key: string) {
       window.removeEventListener("focus", check);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [expiresAt]);
+  }, [enabled, expiresAt]);
   const save = useCallback(
     (value: LayoutChoice | null) => {
       try {

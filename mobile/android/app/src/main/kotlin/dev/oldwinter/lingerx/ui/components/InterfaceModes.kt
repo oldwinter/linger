@@ -40,6 +40,7 @@ import dev.oldwinter.lingerx.core.AdvancedAction
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.ContextAvailability
 import dev.oldwinter.lingerx.core.CoreScopeDto
+import dev.oldwinter.lingerx.core.ExperimentalFeaturesSession
 import dev.oldwinter.lingerx.core.InterfaceMode
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
@@ -63,12 +64,16 @@ internal class ModeControls(
 )
 
 internal val LocalModes = compositionLocalOf<ModeControls?> { null }
+internal val LocalExperimentalFeatures = compositionLocalOf<ExperimentalFeaturesSession?> { null }
 
 @Composable
 internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, content: @Composable () -> Unit) {
     val core = state.core
     val session = remember(core.identity, core.activeHost?.id, core.activeHost?.accountId, core.activeHost?.tenantId, core.tenantId, core.demoMode) {
         viewModel.modes.bind(core)
+    }
+    val labsSession = remember(core.identity, core.activeHost?.id, core.activeHost?.accountId, core.activeHost?.tenantId, core.tenantId, core.demoMode) {
+        viewModel.experimentalFeatures.bind(core)
     }
     key(session.target) {
         var picking by remember { mutableStateOf(false) }
@@ -77,7 +82,10 @@ internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, conte
             session, core, state.pendingCount(), !quickTalk.open && !picking && state.canInvite(),
             { picking = true }, viewModel::openTool, viewModel::beginAction,
         )
-        CompositionLocalProvider(LocalModes provides controls) {
+        CompositionLocalProvider(
+            LocalModes provides controls,
+            LocalExperimentalFeatures provides labsSession,
+        ) {
             val previewBar = session.preview && state.route !is AppRoute.Connect && state.route !is AppRoute.Voice
             Column {
                 if (previewBar) {

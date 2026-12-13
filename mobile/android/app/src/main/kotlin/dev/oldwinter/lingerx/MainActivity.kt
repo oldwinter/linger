@@ -1631,6 +1631,9 @@ private fun RenderSettingsDetailDestination(
         onBack = { viewModel.navigateBack() },
         onRefreshSettingsScope = { viewModel.refreshSettingsScope() },
         onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },
+        onShowUndoToast = { msg, actionLabel, onAction ->
+            viewModel.showToast(message = msg, actionLabel = actionLabel, onAction = onAction)
+        },
         showBackButton = showBackButton,
     )
 }

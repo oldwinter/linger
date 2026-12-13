@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -10,6 +11,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 import { localCalendarDay } from "@/features/memory/on-this-day";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import {
@@ -754,6 +756,10 @@ it("displays and searches ADRs, Runbooks, and Ideas collections on Wiki home", a
     screen.getByRole("link", { name: /Cross-Bot Proposals/ }),
   ).toHaveAttribute("href", "/t/tenant-northstar/documents/idea-proposal");
   expect(screen.getByRole("heading", { name: "Idea notes" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Monthly receipts/ })).toBeNull();
+  act(() => {
+    setExperimentalFeatureEnabled(undefined, "life-alchemy", true);
+  });
   expect(
     screen.getByRole("link", { name: /Monthly receipts/ }),
   ).toHaveAttribute("href", "/t/tenant-northstar/library/life-alchemy");

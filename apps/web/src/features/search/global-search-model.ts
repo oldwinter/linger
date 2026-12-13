@@ -329,6 +329,26 @@ export function buildSearchPlaces(
     },
     {
       detail: t(jumpMessages.placeSettingsTitle),
+      id: "labs",
+      keywords: [
+        "labs",
+        "experimental",
+        "experimental features",
+        "beta",
+        "preview",
+        "flags",
+        "settings \u203a experimental features",
+        "\u5b9e\u9a8c\u6027\u529f\u80fd",
+        "\u5b9e\u9a8c\u5ba4",
+        "\u5b9e\u9a8c",
+        "\u5f00\u5173",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/labs`,
+      title: t(settingsMessages.labs),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
       id: "about",
       keywords: [
         "about",
