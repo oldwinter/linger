@@ -40,9 +40,20 @@ export function mergedStationsList(
   return out;
 }
 
+export type WorldRadioStationFilterInput = Pick<
+  WorldRadioState,
+  | "stations"
+  | "daemonBridgeAvailable"
+  | "countryLock"
+  | "languageFilterMode"
+  | "skipKnownLanguages"
+  | "learnLanguages"
+  | "aiTuneFilter"
+>;
+
 /** Filters available stations by HTTPS safety, country lock, language mode, and AI-tune chips. */
 export function filterWorldRadioStations(
-  current: WorldRadioState,
+  current: WorldRadioStationFilterInput,
   now: Date = new Date(),
 ): WorldRadioStation[] {
   const requireHttps = !current.daemonBridgeAvailable && isHttpsPage();

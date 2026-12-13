@@ -595,13 +595,25 @@ export function WorldRadioGlobe({
       document.removeEventListener("visibilitychange", onVisibility);
       releaseCanvas();
     };
-  }, [active, atlas, countryLock, favorites, favoritesOnly, stations, theme]);
+  }, [active]);
 
-  // Trigger animation whenever targetRotation changes.
+  // Schedule a repaint (without tearing down Canvas or ResizeObserver) when visual data changes.
   useEffect(() => {
     if (!active) return;
     scheduleFrameRef.current();
-  }, [active, activeStation, externalRotationLon]);
+  }, [
+    active,
+    activeStation,
+    atlas,
+    compact,
+    countryLock,
+    externalRotationLon,
+    favorites,
+    favoritesOnly,
+    showReticle,
+    stations,
+    theme,
+  ]);
 
   function scheduleRender(): void {
     scheduleFrameRef.current();

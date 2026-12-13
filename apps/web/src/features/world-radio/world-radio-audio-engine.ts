@@ -200,6 +200,7 @@ export function createWorldRadioAudioEngine(
   let isDucked = false;
   let activeStreamGen = 0;
   let activeStreamTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelPendingAttach: (() => void) | null = null;
   let htmlDuckTimer: ReturnType<typeof setInterval> | null = null;
 
   function setStatus(next: WorldRadioAudioEngineStatus): void {
@@ -362,7 +363,30 @@ export function createWorldRadioAudioEngine(
     }, 25);
   }
 
+  function clearPendingAttach(): void {
+    if (cancelPendingAttach) {
+      const cancel = cancelPendingAttach;
+      cancelPendingAttach = null;
+      cancel();
+    }
+  }
+
+  function disposeDetachedAudioElement(el: HTMLAudioElement): void {
+    el.onplaying = null;
+    el.oncanplay = null;
+    el.onerror = null;
+    el.onstalled = null;
+    try {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    } catch {
+      // Ignore jsdom / detached audio cleanup errors.
+    }
+  }
+
   function teardownAudioElement(): void {
+    clearPendingAttach();
     clearStreamTimer();
     clearHtmlDuckTimer();
     if (mediaSource) {
@@ -374,17 +398,7 @@ export function createWorldRadioAudioEngine(
       mediaSource = null;
     }
     if (audioEl) {
-      audioEl.onplaying = null;
-      audioEl.oncanplay = null;
-      audioEl.onerror = null;
-      audioEl.onstalled = null;
-      try {
-        audioEl.pause();
-        audioEl.removeAttribute("src");
-        audioEl.load();
-      } catch {
-        // Ignore jsdom / detached audio cleanup errors.
-      }
+      disposeDetachedAudioElement(audioEl);
       audioEl = null;
     }
     usingWebAudioStream = false;
@@ -397,9 +411,10 @@ export function createWorldRadioAudioEngine(
     myGen: number,
   ): Promise<boolean> {
     if (typeof Audio === "undefined") {
-      setStatus("unsupported");
+      if (myGen === activeStreamGen) setStatus("unsupported");
       return false;
     }
+    if (myGen !== activeStreamGen) return false;
     teardownAudioElement();
 
     const el = new Audio();
@@ -422,6 +437,10 @@ export function createWorldRadioAudioEngine(
           if (audioCtx.state === "suspended") {
             await audioCtx.resume().catch(() => {});
           }
+          if (myGen !== activeStreamGen || audioEl !== el) {
+            if (audioEl !== el) disposeDetachedAudioElement(el);
+            return false;
+          }
           mediaSource = audioCtx.createMediaElementSource(el);
           mediaSource.connect(streamBusGain);
           routedWebAudio = true;
@@ -429,6 +448,11 @@ export function createWorldRadioAudioEngine(
           routedWebAudio = false;
         }
       }
+    }
+
+    if (myGen !== activeStreamGen || audioEl !== el) {
+      if (audioEl !== el) disposeDetachedAudioElement(el);
+      return false;
     }
 
     usingWebAudioStream = routedWebAudio;
@@ -443,14 +467,28 @@ export function createWorldRadioAudioEngine(
 
     return await new Promise<boolean>((resolve) => {
       let settled = false;
+      let localTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearLocalTimer = () => {
+        if (localTimer !== null) {
+          clearTimeout(localTimer);
+          if (activeStreamTimer === localTimer) {
+            activeStreamTimer = null;
+          }
+          localTimer = null;
+        }
+      };
       const done = (ok: boolean, reason?: string) => {
         if (settled) return;
         settled = true;
-        clearStreamTimer();
+        clearLocalTimer();
+        if (cancelPendingAttach === abortAttach) {
+          cancelPendingAttach = null;
+        }
         el.onplaying = null;
         el.oncanplay = null;
         el.onerror = null;
-        if (myGen !== activeStreamGen) {
+        if (myGen !== activeStreamGen || audioEl !== el) {
+          if (audioEl !== el) disposeDetachedAudioElement(el);
           resolve(false);
           return;
         }
@@ -462,10 +500,13 @@ export function createWorldRadioAudioEngine(
           resolve(false);
         }
       };
+      const abortAttach = () => done(false);
+      cancelPendingAttach = abortAttach;
 
-      activeStreamTimer = setTimeout(() => {
+      localTimer = setTimeout(() => {
         done(false, "timeout");
       }, timeoutMs);
+      activeStreamTimer = localTimer;
 
       el.onplaying = () => done(true);
       el.oncanplay = () => {
@@ -527,6 +568,7 @@ export function createWorldRadioAudioEngine(
 
     pause() {
       activeStreamGen += 1;
+      clearPendingAttach();
       clearStreamTimer();
       if (audioEl) {
         try {
@@ -541,6 +583,8 @@ export function createWorldRadioAudioEngine(
     },
 
     async resume() {
+      const myGen = activeStreamGen;
+      const targetEl = audioEl;
       if (ctx && ctx.state === "suspended") {
         try {
           await ctx.resume();
@@ -548,17 +592,22 @@ export function createWorldRadioAudioEngine(
           // Autoplay policy may block resume.
         }
       }
-      if (audioEl) {
-        try {
-          await audioEl.play();
-          setStatus("playing");
-          return true;
-        } catch {
-          setStatus("error");
+      if (myGen !== activeStreamGen || audioEl !== targetEl || !targetEl) {
+        return false;
+      }
+      try {
+        await targetEl.play();
+        if (myGen !== activeStreamGen || audioEl !== targetEl) {
           return false;
         }
+        setStatus("playing");
+        return true;
+      } catch {
+        if (myGen === activeStreamGen) {
+          setStatus("error");
+        }
+        return false;
       }
-      return false;
     },
 
     stop() {
@@ -587,6 +636,7 @@ export function createWorldRadioAudioEngine(
 
     suspendSync() {
       activeStreamGen += 1;
+      clearPendingAttach();
       clearStreamTimer();
       clearHtmlDuckTimer();
       ringBuffer.clear();
@@ -634,6 +684,7 @@ export function createWorldRadioAudioEngine(
     },
 
     async fadeOutAndPause(durationMs = 2_500) {
+      const startGen = activeStreamGen;
       const sec = Math.max(0.1, durationMs / 1000);
       if (ctx && streamBusGain) {
         const now = ctx.currentTime;
@@ -646,6 +697,7 @@ export function createWorldRadioAudioEngine(
       await new Promise<void>((resolve) => {
         setTimeout(resolve, durationMs);
       });
+      if (activeStreamGen !== startGen) return;
       this.pause();
       applyEffectiveVolume(0.05);
     },
