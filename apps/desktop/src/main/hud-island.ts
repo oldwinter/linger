@@ -140,6 +140,12 @@ const handoffFilesInput = z.object({
 const openTargetInput = z
   .object({
     roomId: z.string().min(1).max(128).optional(),
+    terminal: z
+      .object({
+        computerId: z.string().min(1).max(128),
+        address: z.string().min(1).max(512),
+      })
+      .optional(),
     decisionId: z.string().min(1).max(128).optional(),
     view: z.enum(["main", "action-center", "running"]).optional(),
   })
@@ -1284,6 +1290,12 @@ export class HudIslandModule implements Module {
     }
     windows?.show();
     const tenantId = ctx.config.get().tenantId;
+    if (target?.terminal && tenantId) {
+      windows?.navigate(
+        `/t/${encodeURIComponent(tenantId)}/terminal?${new URLSearchParams(target.terminal)}`,
+      );
+      return;
+    }
     if (target?.roomId && tenantId) {
       windows?.navigate(
         `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(target.roomId)}`,

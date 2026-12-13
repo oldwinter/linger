@@ -61,6 +61,7 @@ export interface HudActiveAgentItem {
   readonly isRemote?: boolean;
   readonly progressPercent?: number;
   readonly roomId?: string;
+  readonly terminal?: { readonly computerId: string; readonly address: string };
 }
 
 export type HudQuickPanelMode = "ask" | "dispatch" | "note";
@@ -133,6 +134,7 @@ export interface HudLocalePayload {
 
 export interface HudOpenTarget {
   readonly roomId?: string;
+  readonly terminal?: { readonly computerId: string; readonly address: string };
   readonly decisionId?: string;
   readonly view?: HudOpenView;
 }

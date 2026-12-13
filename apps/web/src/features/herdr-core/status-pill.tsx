@@ -24,6 +24,10 @@ export function HerdrCoreStatusPill({
       ? Math.max(0, Math.min(100, Math.round(rawProgress)))
       : null;
 
+  const agent =
+    terminal.status?.app?.trim() ||
+    terminal.labels?.["linger.agent"]?.trim() ||
+    terminal.template?.trim();
   const presentation = resolvePresentation(word, isLive, t);
 
   return (
@@ -40,6 +44,7 @@ export function HerdrCoreStatusPill({
             aria-hidden="true"
             className={cn("size-1.5 rounded-full", presentation.dotClass)}
           />
+          {agent ? <span className="max-w-24 truncate">{agent}</span> : null}
           <span>{presentation.label}</span>
           {progress !== null ? (
             <span className="tabular-nums opacity-80">{progress}%</span>

@@ -105,6 +105,11 @@ import {
   useNavigationHistory,
 } from "./primary-navigation/use-navigation-history";
 import { roomListMessages } from "./room-list.messages";
+import {
+  RoomRailGlyph,
+  RailSearchButton,
+  TerminalRailButton,
+} from "./primary-navigation/terminal-rail-button";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
 import { ACTION_CENTER_COMPLETED_TTL_MS } from "./working-now";
@@ -1374,6 +1379,14 @@ export function RoomNavigation({
                 handleZoneContainerDrop(event, "primary");
               }}
             >
+              <TerminalRailButton
+                pending={actionCenterSummary.activeTerminals[0]}
+                accountId={accountId}
+                roomId={roomId}
+                tenantId={tenant.id}
+                inert={inert}
+                onCloseMobile={onCloseMobile}
+              />
               {navZones.primaryItems.map((id) => renderRailItem(id, "primary"))}
               {navZones.temporaryActiveItem
                 ? renderRailItem(navZones.temporaryActiveItem, "primary", {
@@ -1712,16 +1725,6 @@ function SidebarLeftVisibilityIcon({ open }: { open: boolean }) {
   );
 }
 
-function RoomRailGlyph({ icon }: { icon: IconSvgElement }) {
-  return (
-    <Icon
-      className="room-rail-glyph pointer-events-none size-5 shrink-0"
-      icon={icon}
-      size={20}
-    />
-  );
-}
-
 function RailLink({
   active,
   draggable = false,
@@ -1872,37 +1875,6 @@ function RailActionCenterButton({
           }
           data-testid="action-center-running-dot"
         />
-      ) : null}
-    </button>
-  );
-}
-
-function RailSearchButton({
-  expanded,
-  onClick,
-}: {
-  expanded: boolean;
-  onClick: () => void;
-}) {
-  const t = useT();
-  const shortcut = searchShortcutLabel();
-  return (
-    <button
-      aria-keyshortcuts="Control+k Meta+k"
-      aria-label={t(navigationMessages.search)}
-      className="room-rail-link flex cursor-pointer select-none items-center text-app-muted"
-      onClick={onClick}
-      title={t(navigationMessages.searchShortcut, { shortcut })}
-      type="button"
-    >
-      <RoomRailGlyph icon={Search01Icon} />
-      <span className="primary-navigation-label truncate">
-        {t(navigationMessages.search)}
-      </span>
-      {expanded ? (
-        <kbd className="ml-auto mr-2 hidden shrink-0 font-sans text-2xs text-app-subtle md:inline">
-          {shortcut}
-        </kbd>
       ) : null}
     </button>
   );

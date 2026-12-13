@@ -1,3 +1,4 @@
+import { TaskTerminalButton } from "../herdr-core/task-terminal-button";
 import {
   Cancel01Icon,
   Delete02Icon,
@@ -443,6 +444,7 @@ export function WorkItemDetailDrawer({
             </div>
           </div>
           <WorkItemSpecialistBadge item={item} />
+          <TaskTerminalButton item={item} />
         </header>
 
         <div className="workspace-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-5 pt-4 pb-6">

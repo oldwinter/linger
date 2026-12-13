@@ -708,6 +708,15 @@ fun TerminalDetailScreen(
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                if (!isFinished) {
+                    TownSecondaryButton(
+                        label = stringResource(if (detail.canControl) R.string.terminals_release_control else R.string.terminals_take_control),
+                        enabled = detail.attachActive && detail.attachMode == "websocket" && !detail.actionBusy,
+                        onClick = { controller.toggleControl() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (!detail.canControl && !isFinished) return@Column
                 val keysDisabled = detail.actionBusy || isFinished
 
                 // Primary tactile keycap row (44dp outer hit targets)

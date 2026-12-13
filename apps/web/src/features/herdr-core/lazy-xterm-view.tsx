@@ -1,3 +1,4 @@
+import { readPreference, writePreference } from "./terminal-project";
 import {
   Attachment01Icon,
   Cancel01Icon,
@@ -15,6 +16,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type RefObject,
+  type ReactNode,
 } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -37,6 +39,10 @@ interface XtermLike {
   rows: number;
   options?: { theme?: unknown };
   textarea?: HTMLTextAreaElement;
+  buffer?: { active: { baseY: number; viewportY: number } };
+  onScroll?(callback: () => void): { dispose(): void };
+  onWriteParsed?(callback: () => void): { dispose(): void };
+  scrollToLine?(line: number): void;
   open(container: HTMLElement): void;
   write(data: Uint8Array | string): void;
   resize(cols: number, rows: number): void;
@@ -53,6 +59,12 @@ interface FitAddonLike {
 export interface LazyXtermViewProps {
   readonly client: HerdrCoreClient;
   readonly address: string;
+  readonly toolbar?: (writable: boolean) => ReactNode;
+  readonly compact?: boolean;
+  readonly scrollKey?: string;
+  readonly interactive?: boolean;
+  readonly focused?: boolean;
+  readonly onModeChange?: (interactive: boolean) => void;
   readonly initialCols?: number;
   readonly initialRows?: number;
   readonly history?: number;
@@ -76,6 +88,12 @@ const MAX_RECONNECT_ATTEMPTS = 5;
 export function LazyXtermView({
   client,
   address,
+  compact = false,
+  toolbar,
+  scrollKey,
+  interactive = false,
+  focused = true,
+  onModeChange,
   initialCols = 100,
   initialRows = 30,
   history = 200,
@@ -87,7 +105,12 @@ export function LazyXtermView({
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XtermLike | null>(null);
   const fitRef = useRef<FitAddonLike | null>(null);
-  const observeRef = useRef(true);
+  const observeRef = useRef(!interactive);
+  const focusRef = useRef(focused);
+  useEffect(() => {
+    focusRef.current = focused;
+    if (focused && !observeRef.current) termRef.current?.focus();
+  }, [focused]);
   const dragDepthRef = useRef(0);
   const initialSizeRef = useRef({ cols: initialCols, rows: initialRows });
   const onStatusRef = useRef(onStatusMessage);
@@ -100,7 +123,7 @@ export function LazyXtermView({
     initialSizeRef.current = { cols: initialCols, rows: initialRows };
   }, [initialCols, initialRows]);
 
-  const [observe, setObserve] = useState(true);
+  const [observe, setObserve] = useState(!interactive);
   const [phase, setPhase] = useState<ConnectionPhase>("connecting");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -120,6 +143,7 @@ export function LazyXtermView({
     const nextObserve = !observeRef.current;
     observeRef.current = nextObserve;
     setObserve(nextObserve);
+    onModeChange?.(!nextObserve);
     setObserveNudge(false);
     setErrorText(null);
     const fit = fitRef.current;
@@ -140,7 +164,7 @@ export function LazyXtermView({
       sendControl({ type: "focus", focused: true });
       term?.focus();
     }
-  }, [sendControl]);
+  }, [sendControl, onModeChange]);
 
   const uploadFile = useCallback(
     async (file: File) => {
@@ -177,7 +201,7 @@ export function LazyXtermView({
   );
 
   const pasteLandedPath = useCallback(() => {
-    if (!landedFile) return;
+    if (!landedFile || observeRef.current) return;
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN && !observeRef.current) {
       ws.send(new TextEncoder().encode(landedFile.path));
@@ -221,6 +245,8 @@ export function LazyXtermView({
         termRef,
         fitRef,
         observeRef,
+        focusRef,
+        scrollKey,
         onStatusRef,
         setObserve,
         setPhase,
@@ -229,7 +255,7 @@ export function LazyXtermView({
         setLandedFile,
         setObserveNudge,
       }),
-    [address, client, history, reconnectToken],
+    [address, client, history, reconnectToken, scrollKey],
   );
 
   function handleDragEnter(event: DragEvent<HTMLDivElement>) {
@@ -302,7 +328,10 @@ export function LazyXtermView({
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col gap-2"
+      className={cn(
+        "flex min-h-0 flex-1 flex-col",
+        compact ? "gap-0.5" : "gap-2",
+      )}
       data-testid="herdr-xterm-view"
       onDragEnter={handleDragEnter}
       onDragLeave={handleDragLeave}
@@ -313,8 +342,21 @@ export function LazyXtermView({
       onPaste={handlePaste}
     >
       {/* Top control bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <div
+        className={cn(
+          "flex items-center justify-between",
+          compact
+            ? "gap-1 overflow-x-auto"
+            : "flex-wrap gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5",
+        )}
+      >
+        {toolbar?.(!observe && phase === "connected")}
+        <div
+          className={cn(
+            "flex items-center gap-2",
+            !compact && "min-w-0 flex-wrap",
+          )}
+        >
           <span
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
@@ -322,6 +364,7 @@ export function LazyXtermView({
                 ? "border-[var(--app-status-neutral-border)] bg-[var(--app-status-neutral-surface)] text-[var(--app-status-neutral-text)]"
                 : "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]",
             )}
+            hidden={compact}
             data-testid="herdr-pty-mode-badge"
           >
             <Icon icon={observe ? EyeIcon : FlashIcon} size={12} />
@@ -344,7 +387,13 @@ export function LazyXtermView({
                 phasePresentation.dotClass,
               )}
             />
-            <span>{phasePresentation.label}</span>
+            <span
+              className={
+                compact && phase === "connected" ? "sr-only" : undefined
+              }
+            >
+              {phasePresentation.label}
+            </span>
           </span>
         </div>
 
@@ -361,6 +410,7 @@ export function LazyXtermView({
             type="file"
           />
           <Button
+            aria-label={t(m.uploadFileAction)}
             loading={uploading}
             onClick={() => fileInputRef.current?.click()}
             size="compact"
@@ -368,7 +418,11 @@ export function LazyXtermView({
           >
             <Icon icon={Attachment01Icon} size={13} />
             <span>
-              {uploading ? t(m.uploadingFile) : t(m.uploadFileAction)}
+              {compact
+                ? null
+                : uploading
+                  ? t(m.uploadingFile)
+                  : t(m.uploadFileAction)}
             </span>
           </Button>
           {phase === "closed" || phase === "error" ? (
@@ -397,7 +451,7 @@ export function LazyXtermView({
       </div>
 
       {/* Clear Observe Spectator Banner */}
-      {observe ? (
+      {observe && (!compact || observeNudge) ? (
         <div
           className={cn(
             "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] transition-colors",
@@ -448,6 +502,7 @@ export function LazyXtermView({
             </Button>
             <Button
               data-voice-risk="confirm"
+              disabled={observe}
               onClick={pasteLandedPath}
               size="compact"
               tone="primary"
@@ -479,7 +534,8 @@ export function LazyXtermView({
       {/* xterm.js canvas host */}
       <div
         className={cn(
-          "relative min-h-[240px] flex-1 overflow-hidden rounded-lg border bg-card p-2",
+          "relative flex-1 overflow-hidden rounded-md bg-card",
+          compact ? "min-h-0 p-1" : "min-h-[240px] border p-2",
           dragActive
             ? "border-foreground ring-2 ring-ring"
             : observe
@@ -515,6 +571,8 @@ interface StartXtermAttachSessionOptions {
   readonly wsRef: RefObject<WebSocket | null>;
   readonly termRef: RefObject<XtermLike | null>;
   readonly fitRef: RefObject<FitAddonLike | null>;
+  readonly scrollKey?: string;
+  readonly focusRef: RefObject<boolean>;
   readonly observeRef: RefObject<boolean>;
   readonly onStatusRef: RefObject<
     ((message: HerdrCoreAttachServerMessage) => void) | undefined
@@ -540,6 +598,8 @@ function startXtermAttachSession(
     termRef,
     fitRef,
     observeRef,
+    focusRef,
+    scrollKey,
     onStatusRef,
     setObserve,
     setPhase,
@@ -565,11 +625,22 @@ function startXtermAttachSession(
   let term: XtermLike | null = null;
   let fitAddon: FitAddonLike | null = null;
   let onDataSub: { dispose(): void } | null = null;
+  let scrollSub: { dispose(): void } | undefined;
+  let writeSub: { dispose(): void } | undefined;
+  let scrollTimer: number | undefined;
+  let restoring = Number(readPreference(scrollKey)) || 0;
+  function saveScroll() {
+    const buffer = term?.buffer?.active;
+    if (scrollKey && buffer && !restoring)
+      writePreference(
+        scrollKey,
+        String(buffer.viewportY < buffer.baseY ? buffer.viewportY + 1 : 0),
+      );
+  }
   let lastSentCols = 0;
   let lastSentRows = 0;
 
-  observeRef.current = true;
-  setObserve(true);
+  setObserve(observeRef.current);
   setPhase("connecting");
   setErrorText(null);
 
@@ -637,6 +708,7 @@ function startXtermAttachSession(
         if (typeof parsed.observe === "boolean") {
           observeRef.current = parsed.observe;
           setObserve(parsed.observe);
+          if (!parsed.observe && focusRef.current) term?.focus();
         }
         if (
           typeof parsed.cols === "number" &&
@@ -730,13 +802,31 @@ function startXtermAttachSession(
       if (hostRef.current) {
         instance.open(hostRef.current);
         try {
-          fit.fit();
+          if (
+            hostRef.current.clientWidth > 0 &&
+            hostRef.current.clientHeight > 0
+          )
+            fit.fit();
         } catch {
           // Container may not have layout metrics yet (e.g. hidden or jsdom).
         }
       }
 
       term = instance;
+      if (scrollKey) {
+        scrollSub = instance.onScroll?.(() => {
+          window.clearTimeout(scrollTimer);
+          scrollTimer = window.setTimeout(saveScroll, 150);
+        });
+        if (restoring > 0)
+          writeSub = instance.onWriteParsed?.(() => {
+            const buffer = instance.buffer?.active;
+            if (!buffer?.baseY) return;
+            instance.scrollToLine?.(Math.min(buffer.baseY, restoring - 1));
+            restoring = 0;
+            writeSub?.dispose();
+          });
+      }
       fitAddon = fit;
       termRef.current = instance;
       fitRef.current = fit;
@@ -821,6 +911,7 @@ function startXtermAttachSession(
           if (resizeTimer !== null) window.clearTimeout(resizeTimer);
           resizeTimer = window.setTimeout(() => {
             if (disposed || !fitAddon || !term) return;
+            if (!hostEl?.clientWidth || !hostEl.clientHeight) return;
             const prevCols = term.cols;
             const prevRows = term.rows;
             try {
@@ -879,6 +970,10 @@ function startXtermAttachSession(
         term.textarea.removeEventListener("focus", focusHandler);
       if (blurHandler) term.textarea.removeEventListener("blur", blurHandler);
     }
+    window.clearTimeout(scrollTimer);
+    saveScroll();
+    scrollSub?.dispose();
+    writeSub?.dispose();
     onDataSub?.dispose();
     const ws = wsRef.current;
     wsRef.current = null;

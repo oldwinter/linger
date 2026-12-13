@@ -33,12 +33,14 @@ type AttachOptions struct {
 
 // AttachOutput represents either a full screen snapshot (Replace=true) or an incremental chunk.
 type AttachOutput struct {
-	Data     []byte
-	Text     string
-	Replace  bool
-	Complete bool
-	How      string
-	Why      string
+	Data    []byte
+	Text    string
+	Replace bool
+	// RepaintRows is the viewport height of an hc screen repaint after attach.
+	RepaintRows int
+	Complete    bool
+	How         string
+	Why         string
 }
 
 // AttachCallbacks receives live output, status changes, transport mode changes, and errors.
@@ -64,10 +66,11 @@ type ControlFrame struct {
 // automatically falling back to periodic terminal/read polling when WS attach is unavailable
 // and upgrading back to WebSocket after transient mid-session disconnects.
 type AttachClient struct {
-	client  *Client
-	address string
-	opts    AttachOptions
-	cb      AttachCallbacks
+	client    *Client
+	address   string
+	opts      AttachOptions
+	cb        AttachCallbacks
+	paintRows int // owned by the WebSocket read loop
 
 	mu                    sync.Mutex
 	mode                  AttachMode
@@ -586,6 +589,7 @@ func (a *AttachClient) runSessionLoop(ctx context.Context, initialWS *wsConn, ca
 }
 
 func (a *AttachClient) readWebSocketOnce(ctx context.Context, ws *wsConn) {
+	a.paintRows = 0
 	defer func() {
 		_ = ws.Close()
 		a.mu.Lock()
@@ -616,10 +620,14 @@ func (a *AttachClient) readWebSocketOnce(ctx context.Context, ws *wsConn) {
 			return
 		}
 		if op == wsOpBinary {
-			a.emitOutput(AttachOutput{
-				Data: append([]byte(nil), payload...),
-				Text: string(payload),
-			})
+			out := AttachOutput{Data: append([]byte(nil), payload...), Text: string(payload)}
+			// hc starts a channel with CAN, DECSTR, mode resets, home and erase display.
+			// Ordinary PTY output, including repeated lines, remains incremental.
+			if a.paintRows > 0 && bytes.HasPrefix(payload, []byte("\x18\x1b[!p")) && bytes.Contains(payload, []byte("\x1b[H\x1b[2J")) {
+				out.RepaintRows = a.paintRows
+			}
+			a.paintRows = 0
+			a.emitOutput(out)
 			continue
 		}
 		if a.handleTextFrame(payload) {
@@ -671,6 +679,7 @@ func (a *AttachClient) handleTextFrame(payload []byte) bool {
 		if env.Rows > 0 {
 			a.opts.Rows = env.Rows
 		}
+		a.paintRows = a.opts.Rows
 		if env.Observe != nil {
 			obs := *env.Observe
 			if a.pendingObserve != nil {
@@ -701,6 +710,7 @@ func (a *AttachClient) handleTextFrame(payload []byte) bool {
 	case "pong":
 		return false
 	case "output", "data", "screen", "snapshot":
+		a.paintRows = 0
 		rawStr := env.Data
 		if rawStr == "" {
 			rawStr = env.Text

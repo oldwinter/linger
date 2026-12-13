@@ -213,46 +213,6 @@ func (st *terminalsRuntimeState) ensureDemo() *terminalsDemoState {
 	return st.demo
 }
 
-func (st *terminalsRuntimeState) stopAttach() {
-	st.mu.Lock()
-	att := st.attach
-	st.attach = nil
-	st.attachAddr = ""
-	st.attachCompID = ""
-	st.attachMode = herdr.AttachModeDisconnected
-	st.attachObserve = false
-	st.attachBuffer = ""
-
-	demoCancel := st.demoAttachStop
-	st.demoAttachStop = nil
-	st.demoAttachAddr = ""
-	st.demoAttachComp = ""
-	st.mu.Unlock()
-
-	if demoCancel != nil {
-		demoCancel()
-	}
-	if att != nil {
-		_ = att.Close()
-	}
-}
-
-func (st *terminalsRuntimeState) closeAll() {
-	st.stopAttach()
-}
-
-func (st *terminalsRuntimeState) attachSnapshotFor(compID, address string) (herdr.AttachMode, bool, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.attach != nil && st.attachAddr == address && (compID == "" || st.attachCompID == compID) {
-		return st.attachMode, true, st.attachObserve
-	}
-	if st.demoAttachStop != nil && st.demoAttachAddr == address && (compID == "" || st.demoAttachComp == compID) {
-		return herdr.AttachModeWebSocket, true, false
-	}
-	return herdr.AttachModeDisconnected, false, false
-}
-
 func (r *Runtime) dispatchTerminalsAction(
 	ctx context.Context,
 	actionType string,
@@ -271,6 +231,9 @@ func (r *Runtime) dispatchTerminalsAction(
 		data, code, err := r.handleTerminalsAttachStart(ctx, payload)
 		return data, code, true, err
 
+	case "terminals.attach.mode":
+		data, code, err := r.changeTerminalControl(ctx, payload)
+		return data, code, true, err
 	case "terminals.attach.stop":
 		data, code, err := r.handleTerminalsAttachStop(payload)
 		return data, code, true, err
@@ -596,6 +559,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 		ts.demoAttachStop = cancel
 		ts.demoAttachAddr = addr
 		ts.demoAttachComp = snap.ComputerID
+		ts.attachObserve = p.Observe
 		ts.mu.Unlock()
 
 		// Emit initial attached mode + snapshot asynchronously so callers that
@@ -644,7 +608,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 			ComputerID: snap.ComputerID,
 			Active:     true,
 			Mode:       string(herdr.AttachModeWebSocket),
-			Observe:    false,
+			Observe:    p.Observe,
 			Demo:       true,
 		}, "", nil
 	}
@@ -672,15 +636,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 				ts.mu.Unlock()
 				return
 			}
-			if out.Replace {
-				ts.attachBuffer = clean
-			} else {
-				combined := ts.attachBuffer + clean
-				if len(combined) > maxTerminalAttachBufferBytes {
-					combined = combined[len(combined)-maxTerminalAttachBufferBytes:]
-				}
-				ts.attachBuffer = combined
-			}
+			clean, replace := ts.applyTerminalOutput(out, clean)
 			mode := ts.attachMode
 			ts.mu.Unlock()
 
@@ -689,7 +645,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 				Address:    addr,
 				ComputerID: compID,
 				Text:       clean,
-				Replace:    out.Replace,
+				Replace:    replace,
 				Mode:       string(mode),
 				Complete:   out.Complete,
 				How:        out.How,
@@ -866,6 +822,10 @@ func (r *Runtime) handleTerminalsSendPrompt(ctx context.Context, payload json.Ra
 	}
 
 	ts := r.terminalsState()
+	if _, active, observe := ts.attachSnapshotFor(strings.TrimSpace(p.ComputerID), addr); active && observe {
+		return nil, "OBSERVE_ONLY", errors.New("take over the terminal to send input")
+	}
+
 	if r.hasDemo() {
 		demo := ts.ensureDemo()
 		res, chunk, unblockedID, ok := demo.sendPrompt(strings.TrimSpace(p.ComputerID), addr, text)
@@ -961,6 +921,10 @@ func (r *Runtime) handleTerminalsSendKeys(ctx context.Context, payload json.RawM
 	}
 
 	ts := r.terminalsState()
+	if _, active, observe := ts.attachSnapshotFor(strings.TrimSpace(p.ComputerID), addr); active && observe {
+		return nil, "OBSERVE_ONLY", errors.New("take over the terminal to send input")
+	}
+
 	if r.hasDemo() {
 		demo := ts.ensureDemo()
 		res, chunk, unblockedID, ok := demo.sendKeys(strings.TrimSpace(p.ComputerID), addr, keys)
@@ -1039,6 +1003,10 @@ func (r *Runtime) handleTerminalsInterrupt(ctx context.Context, payload json.Raw
 	}
 
 	ts := r.terminalsState()
+	if _, active, observe := ts.attachSnapshotFor(strings.TrimSpace(p.ComputerID), addr); active && observe {
+		return nil, "OBSERVE_ONLY", errors.New("take over the terminal to send input")
+	}
+
 	if r.hasDemo() {
 		demo := ts.ensureDemo()
 		res, chunk, unblockedID, ok := demo.interrupt(strings.TrimSpace(p.ComputerID), addr)
@@ -1098,6 +1066,10 @@ func (r *Runtime) handleTerminalsKill(ctx context.Context, payload json.RawMessa
 	}
 
 	ts := r.terminalsState()
+	if _, active, observe := ts.attachSnapshotFor(strings.TrimSpace(p.ComputerID), addr); active && observe {
+		return nil, "OBSERVE_ONLY", errors.New("take over the terminal to send input")
+	}
+
 	if r.hasDemo() {
 		demo := ts.ensureDemo()
 		res, chunk, unblockedID, ok := demo.kill(strings.TrimSpace(p.ComputerID), addr)

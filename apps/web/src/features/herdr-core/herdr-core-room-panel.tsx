@@ -1,7 +1,11 @@
+import { useNavigate } from "react-router";
+import { workItemStoryPath } from "@/features/work-items/work-item-story";
+import type { TerminalTarget } from "./terminal-navigation";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Select, SelectItem } from "@/components/ui/select";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -10,11 +14,20 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { herdrCoreMessages as m } from "./herdr-core.messages";
+import {
+  terminalProjectScope,
+  readPreference,
+  writePreference,
+} from "./terminal-project";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 
 export interface HerdrCoreRoomPanelProps {
   readonly tenantId: string;
-  readonly roomId: string;
+  readonly accountId?: string;
+  readonly roomId?: string;
+  readonly directOpen?: boolean;
+  readonly target?: TerminalTarget;
+  readonly onDismiss?: () => void;
   readonly hidden?: boolean;
 }
 
@@ -25,14 +38,24 @@ export interface HerdrCoreRoomPanelProps {
  */
 export function HerdrCoreRoomPanel({
   tenantId,
+  accountId,
+  directOpen,
+  target,
+  onDismiss,
   roomId,
   hidden = false,
 }: HerdrCoreRoomPanelProps) {
   const t = useT();
+  const navigate = useNavigate();
   const { client } = useTeamHubRuntime();
   const { insertComposerDraft } = useRoomOutletContext();
   const desktop = useDesktopComputer();
-  const [chosenComputerId, setChosenComputerId] = useState<string | null>(null);
+  const scope = accountId
+    ? terminalProjectScope(accountId, tenantId, roomId)
+    : undefined;
+  const [chosenComputerId, setChosenComputerId] = useState(() =>
+    readPreference(scope),
+  );
 
   const computersQuery = useQuery({
     ...localComputersQueryOptions(client, tenantId),
@@ -41,13 +64,12 @@ export function HerdrCoreRoomPanel({
 
   const computers = computersQuery.data?.items ?? [];
   const desktopComputerId = desktop?.status?.computerId;
-  const preferredComputer =
-    computers.find((c) => c.computer_id === chosenComputerId) ??
-    computers.find(
-      (c) => c.computer_id === desktopComputerId && c.status === "online",
-    ) ??
-    computers.find((c) => c.status === "online") ??
-    computers[0];
+  const preferredComputer = target?.computerId
+    ? computers.find((c) => c.computer_id === target.computerId)
+    : (computers.find((c) => c.computer_id === chosenComputerId) ??
+      computers.find((c) => c.computer_id === desktopComputerId) ??
+      computers.find((c) => c.status === "online") ??
+      computers[0]);
 
   if (hidden) return null;
 
@@ -71,7 +93,7 @@ export function HerdrCoreRoomPanel({
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 py-10 text-center">
         <p className="text-sm font-semibold text-foreground">
-          {t(m.noComputersTitle)}
+          {t(target?.computerId ? m.unreachablePane : m.noComputersTitle)}
         </p>
         <p className="mt-1 max-w-xs text-xs text-muted-foreground">
           {t(m.noComputersBody)}
@@ -82,7 +104,7 @@ export function HerdrCoreRoomPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {computers.length > 1 ? (
+      {!target?.computerId && computers.length > 1 ? (
         <div className="flex items-center justify-between gap-2 border-b border-border bg-sidebar/40 px-3 py-1.5">
           <label
             className="text-[11px] font-medium text-muted-foreground"
@@ -94,7 +116,10 @@ export function HerdrCoreRoomPanel({
             aria-label={t(m.selectComputer)}
             className="min-h-0 h-7 max-w-[200px] shrink-0 rounded-md border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
             id="herdr-room-computer-picker"
-            onValueChange={setChosenComputerId}
+            onValueChange={(value) => {
+              setChosenComputerId(value);
+              if (!target) writePreference(scope, value);
+            }}
             value={preferredComputer.computer_id}
             variant="field"
           >
@@ -122,12 +147,42 @@ export function HerdrCoreRoomPanel({
           Boolean(desktopComputerId) &&
           preferredComputer.computer_id === desktopComputerId
         }
-        key={preferredComputer.computer_id}
+        key={JSON.stringify([scope, preferredComputer.computer_id])}
+        directOpen={directOpen && !target}
+        initialAddress={target?.address}
+        defaultWorkItemId={target?.workItemId}
+        onOpenWorkItem={(id) => {
+          onDismiss?.();
+          void navigate(workItemStoryPath(tenantId, id));
+        }}
+        projectKey={
+          !target && scope
+            ? scope + "." + preferredComputer.computer_id
+            : undefined
+        }
         onSendToRoomChat={insertComposerDraft}
         roomId={roomId}
         teamHubApi={client.api}
         tenantId={tenantId}
       />
     </div>
+  );
+}
+
+export function ProjectTerminalDialog({
+  onClose,
+  ...props
+}: HerdrCoreRoomPanelProps & { onClose: () => void }) {
+  const t = useT();
+  return (
+    <ModalDialog
+      title={t(m.workbenchTitle)}
+      onClose={onClose}
+      className="w-[min(1180px,96vw)] max-w-none !max-h-[96dvh]"
+    >
+      <div className="h-[min(760px,calc(92dvh-88px))] min-h-0 px-3">
+        <HerdrCoreRoomPanel {...props} directOpen onDismiss={onClose} />
+      </div>
+    </ModalDialog>
   );
 }

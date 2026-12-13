@@ -76,7 +76,7 @@ data class TerminalDetailUiState(
     val actionBusy: Boolean = false,
     val attachActive: Boolean = false,
     val attachMode: String = "disconnected", // "websocket" | "polling" | "disconnected"
-    val observe: Boolean = false,
+    val observe: Boolean = true,
     val wrapLines: Boolean = false,
     val searchOpen: Boolean = false,
     val searchQuery: String = "",
@@ -85,6 +85,9 @@ data class TerminalDetailUiState(
     val error: String? = null,
     val scrollBottomSeq: Long = 0L,
 ) {
+    val canControl: Boolean
+        get() = attachActive && attachMode == "websocket" && !observe && terminal?.isStatusFinished == false
+
     val filteredOutput: OutputFilterResult
         get() = if (searchOpen && searchQuery.isNotBlank()) {
             TerminalsLogic.filterOutputLines(output, searchQuery)
@@ -361,7 +364,7 @@ class TerminalsController(
 
     fun toggleLiveAttach() {
         val cur = _detail.value
-        if (cur.address.isBlank() || !isNativeCoreActive()) return
+        if (cur.address.isBlank() || cur.actionBusy || !isNativeCoreActive()) return
         if (cur.terminal?.isStatusFinished == true) return
         if (cur.attachActive) {
             stopAttach()
@@ -373,10 +376,37 @@ class TerminalsController(
         }
     }
 
+    fun toggleControl() {
+        val cur = _detail.value
+        if (cur.actionBusy || !cur.attachActive || cur.attachMode != "websocket" ||
+            cur.terminal?.isStatusFinished != false || !isNativeCoreActive()) return
+        val sessionId = detailSessionSeq
+        val observe = !cur.observe
+        _detail.update { it.copy(actionBusy = true, observe = true, error = null) }
+        scope.launch(ioDispatcher) {
+            val response = dispatch("terminals.attach.mode", buildJsonObject {
+                put("address", cur.address)
+                put("computer_id", cur.computerId)
+                put("observe", observe)
+            })
+            if (sessionId != detailSessionSeq) return@launch
+            val state = response.data?.let {
+                runCatching { CoreBridgeJson.decodeFromJsonElement<TerminalAttachStateDto>(it) }.getOrNull()
+            }
+            val confirmed = response.ok && state?.active == true && state.address == cur.address &&
+                state.computerId == cur.computerId && state.mode == "websocket" && state.observe == observe
+            _detail.update { prev ->
+                prev.copy(actionBusy = false, observe = !confirmed || observe || !prev.attachActive,
+                    error = if (confirmed) null else response.message ?: strings(R.string.terminals_mode_failed))
+            }
+            if (!confirmed && observe) stopAttach()
+        }
+    }
+
     fun stopAttach() {
         val cur = _detail.value
         stopFallbackPolling()
-        _detail.update { it.copy(attachActive = false, attachMode = "disconnected") }
+        _detail.update { it.copy(attachActive = false, observe = true, attachMode = "disconnected") }
         if (cur.address.isNotBlank() && isNativeCoreActive()) {
             stopNativeAttachAsync(cur.address)
         }
@@ -450,6 +480,7 @@ class TerminalsController(
                     prev.copy(
                         attachMode = mode,
                         attachActive = active,
+                        observe = prev.observe || mode != "websocket",
                         error = if (active) null else prev.error,
                     )
                 }
@@ -520,6 +551,7 @@ class TerminalsController(
         }
 
         val sessionId = detailSessionSeq
+        if (!cur.canControl) return
         val term = cur.terminal
         val isBlocked = term?.isStatusBlocked == true
         val turn = term?.turn ?: 0
@@ -568,7 +600,7 @@ class TerminalsController(
     fun sendKeys(keys: List<String>, displayLabel: String = keys.joinToString(" ")) {
         val cur = _detail.value
         val cleaned = keys.map { it.trim() }.filter { it.isNotEmpty() }
-        if (cur.address.isBlank() || cleaned.isEmpty() || cur.actionBusy) return
+        if (!cur.canControl || cur.address.isBlank() || cleaned.isEmpty() || cur.actionBusy) return
         if (!isNativeCoreActive()) return
 
         val sessionId = detailSessionSeq
@@ -600,7 +632,7 @@ class TerminalsController(
 
     fun interrupt() {
         val cur = _detail.value
-        if (cur.address.isBlank() || cur.actionBusy || !isNativeCoreActive()) return
+        if (!cur.canControl || cur.address.isBlank() || cur.actionBusy || !isNativeCoreActive()) return
 
         val sessionId = detailSessionSeq
         _detail.update { it.copy(actionBusy = true, error = null) }
@@ -629,7 +661,7 @@ class TerminalsController(
 
     fun kill() {
         val cur = _detail.value
-        if (cur.address.isBlank() || cur.actionBusy || !isNativeCoreActive()) return
+        if (!cur.canControl || cur.address.isBlank() || cur.actionBusy || !isNativeCoreActive()) return
 
         val sessionId = detailSessionSeq
         _detail.update { it.copy(actionBusy = true, error = null) }
@@ -881,7 +913,6 @@ class TerminalsController(
                         lineCount = decoded.lineCount.takeIf { it > 0 } ?: TerminalsLogic.countLines(decoded.text),
                         attachMode = if (prev.attachActive) prev.attachMode else decoded.attachMode,
                         attachActive = prev.attachActive || decoded.attachActive,
-                        observe = decoded.observe,
                         loading = false,
                         error = null,
                         scrollBottomSeq = if (scrollToBottom) prev.scrollBottomSeq + 1L else prev.scrollBottomSeq,
@@ -906,6 +937,7 @@ class TerminalsController(
             put("address", address)
             if (computerId.isNotBlank()) put("computer_id", computerId)
             put("lines", _detail.value.readLines)
+            put("observe", true)
         }
         val resp = dispatch("terminals.attach.start", payload)
         if (sessionId != detailSessionSeq) {
@@ -923,7 +955,7 @@ class TerminalsController(
                     prev.copy(
                         attachActive = true,
                         attachMode = decoded.mode.ifBlank { "polling" },
-                        observe = decoded.observe,
+                        observe = true,
                         error = null,
                     )
                 }
@@ -947,7 +979,7 @@ class TerminalsController(
                 val cur = _detail.value
                 if (!cur.attachActive || cur.address != address) break
                 if (cur.terminal?.isStatusFinished == true) {
-                    _detail.update { it.copy(attachActive = false, attachMode = "disconnected") }
+                    _detail.update { it.copy(attachActive = false, observe = true, attachMode = "disconnected") }
                     break
                 }
                 fetchReadSnapshotLocked(

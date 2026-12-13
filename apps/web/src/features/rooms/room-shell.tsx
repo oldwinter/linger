@@ -1,4 +1,8 @@
 import {
+  desktopTerminalTarget,
+  openTerminal,
+} from "@/features/herdr-core/terminal-navigation";
+import {
   useQuery,
   useQueryClient,
   useSuspenseQuery,
@@ -658,6 +662,15 @@ function RoomShellContent({
         }
         if (path === "/settings/about") {
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/about`);
+          return;
+        }
+        const terminal = desktopTerminalTarget(path, tenantId);
+        if (terminal) {
+          if (inert) return;
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setMobileNavigationOpen(false);
+          openTerminal(terminal);
           return;
         }
         const actionCenterTarget = parseDesktopActionCenterPath(path);

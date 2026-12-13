@@ -799,6 +799,7 @@ function MountedPanelTab({
       return (
         <Suspense fallback={<PanelLoading label={t(m.loadingTerminals)} />}>
           <HerdrCoreRoomPanel
+            accountId={accountId}
             hidden={hidden || !sidebarOpen}
             roomId={roomId}
             tenantId={tenantId}

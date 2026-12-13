@@ -43,6 +43,8 @@ const SCROLL_PIN_THRESHOLD_PX = 28;
 interface TerminalLightViewProps {
   readonly client: HerdrCoreClient;
   readonly terminal: HerdrCoreTerminal;
+  readonly canWrite: boolean;
+  readonly onToggleWrite: () => void;
   readonly onRefreshList: () => void;
 }
 
@@ -55,6 +57,8 @@ export function TerminalLightView({
   client,
   terminal,
   onRefreshList,
+  canWrite,
+  onToggleWrite,
 }: TerminalLightViewProps) {
   const t = useT();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -86,6 +90,8 @@ export function TerminalLightView({
       client.computerId,
       client.transportMode,
       terminal.address,
+      terminal.created_ms,
+      terminal.pid,
       lines,
     ],
     queryFn: ({ signal }) =>
@@ -195,7 +201,7 @@ export function TerminalLightView({
   function handleSend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = prompt.trim();
-    if (!text || !isLive || busyAction !== null) return;
+    if (!canWrite || !text || !isLive || busyAction !== null) return;
     void runAction(
       "send",
       async () => {
@@ -330,7 +336,15 @@ export function TerminalLightView({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {isLive ? (
+          <Button
+            data-voice-risk="confirm"
+            onClick={onToggleWrite}
+            size="compact"
+            tone={canWrite ? "secondary" : "primary"}
+          >
+            {canWrite ? t(m.returnObserveAction) : t(m.takeOverAction)}
+          </Button>
+          {!canWrite ? null : isLive ? (
             <>
               <input
                 aria-label={t(m.uploadFileAction)}
@@ -574,7 +588,7 @@ export function TerminalLightView({
       ) : null}
 
       {/* Quick approval key bar + prompt/reply sender */}
-      {isLive ? (
+      {canWrite && isLive ? (
         <div className="flex flex-col gap-2">
           <div
             aria-label={t(m.quickKeysLabel)}

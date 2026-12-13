@@ -23,6 +23,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
   "features/desktop-update/release-unbox-model.ts":
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
+  "features/herdr-core/terminal-project.ts":
+    "Per-account, Computer and Room terminal layout and local launch receipts, managed inside the terminal workspace.",
   "features/life-alchemy/life-alchemy-page.tsx":
     "Per-Tenant muted undercurrent experiment marker (`lingerx:life-alchemy:muted-undercurrent:*`), toggled and unmuted inline on the Life Alchemy page.",
   "features/life-alchemy/sunday-zine-storage.ts":

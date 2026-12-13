@@ -1,6 +1,20 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const herdrCoreMessages = defineMessages("herdrCore", {
+  newShell: "New shell tab (Ctrl+B, C)",
+  sideBySide: "Split left and right (Ctrl+B, %)",
+  stacked: 'Split top and bottom (Ctrl+B, ")',
+  restorePane: "Restore panes (Ctrl+B, Z)",
+  zoomPane: "Zoom pane (Ctrl+B, Z)",
+  detach: "Detach pane and keep process running",
+  project: "Project or worktree",
+  workspaceShortcuts: "Terminal shortcuts",
+  workspaceKeys:
+    'Ctrl+B then  % left/right  ·  " top/bottom  ·  O or arrows switch panes  ·  Z zoom  ·  C new tab  ·  N/P next/previous tab  ·  Ctrl+B send prefix',
+  unreachablePane:
+    "Session unavailable or identity changed. Refresh to reconnect or open a new shell.",
+  filteredPane:
+    "Session hidden by filters. Adjust the terminal list filters to reconnect.",
   workbenchTitle: "Live Terminals",
   workbenchSubtitle: "Monitor and steer live terminals and sub-agents",
   transportDirect: "Direct local bridge",
@@ -116,7 +130,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   observeModeBadge: "Observing (read-only)",
   interactiveModeBadge: "Interactive control",
   takeOverAction: "Take Over",
-  returnObserveAction: "Observe only",
+  returnObserveAction: "Release control",
   observeHint:
     "Keystrokes and resizes are locked in spectator mode. Click Take Over to interact.",
   ptyConnected: "Connected",
@@ -139,6 +153,8 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   launchCwdLabel: "Working directory",
   launchCwdRequiredTag: "Required for isolated worktree",
   launchCwdPlaceholder: "/path/to/repo",
+  bindProjectHint:
+    "Enter the absolute path to a project or worktree. Reopen Terminal to return to this workspace.",
   launchCwdHint:
     "Absolute path to a local folder or Git repository, e.g. /Users/you/code/my-repo",
   launchRecentDirectories: "Recent directories",
