@@ -16,6 +16,7 @@ import type {
   DebugHistoryInspectionRequest,
   DebugHistoryInspectionResult,
   LocalMcpRelayDescriptor,
+  LocalModelsSnapshot,
   RunnerHello,
 } from "@linger/wire-contracts/runner-gateway/types";
 import { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
@@ -892,6 +893,12 @@ export class RunnerGateway
     listener: (computerId: string) => void,
   ): () => void {
     return this.#herdrCore.onComputerDisconnected(listener);
+  }
+
+  /** Latest local model library snapshot reported by a connected Computer. */
+  localModelsSnapshot(computerId: string): LocalModelsSnapshot | undefined {
+    const connection = this.#connections.getConnection(computerId);
+    return connection?.connected ? connection.localModelsSnapshot : undefined;
   }
 
   supportsModelInvoke(

@@ -10,10 +10,7 @@ import {
   parseAgentToDaemonEnvelope,
   RUNNER_GATEWAY_FRAME_LIMITS,
 } from "@linger/wire-contracts/runner-gateway/validator";
-import {
-  LocalComputerOfflineError,
-  normalizeLocalPiModel,
-} from "./local-computer-management.js";
+import { LocalComputerOfflineError } from "./local-computer-management.js";
 import type { ModelSignal } from "./adaptive-limit.js";
 import {
   resolveQueueEndpoint,
@@ -30,7 +27,10 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
 } from "./runner-operation.js";
-import { shouldWakeLocalModel } from "./standby-policy.js";
+import {
+  isLocalPiModelOnStandby,
+  shouldWakeLocalModel,
+} from "./standby-policy.js";
 
 /** Instructions plus input, in UTF-8 bytes; leaves room in the 4 MiB frame. */
 export const MODEL_INVOKE_MAX_PROMPT_BYTES = 3 * 1024 * 1024;
@@ -506,28 +506,7 @@ export class RunnerModelInvocation {
     const snapshot = this.owners
       .connections()
       .getConnection(computerId)?.localModelsSnapshot;
-    if (!snapshot?.available) return false;
-    const normalized = request.model
-      ? normalizeLocalPiModel(request.model)
-      : "";
-    if (normalized) {
-      if (normalized === "localmodels/localmodels-agent") {
-        return (
-          snapshot.models.some((model) => Boolean(model.pi_model)) &&
-          !snapshot.models.some((model) => model.state === "loaded")
-        );
-      }
-      const target = snapshot.models.find(
-        (model) =>
-          model.pi_model !== undefined &&
-          normalizeLocalPiModel(model.pi_model) === normalized,
-      );
-      return target !== undefined && target.state !== "loaded";
-    }
-    return (
-      snapshot.models.some((model) => Boolean(model.pi_model)) &&
-      !snapshot.models.some((model) => model.state === "loaded")
-    );
+    return isLocalPiModelOnStandby(snapshot, request.model);
   }
 
   #wait(

@@ -105,7 +105,7 @@ export const createAgentMemoryFeature = (
       .catch((error: unknown) => {
         deps.logger?.log("warn", "agent_memory.turn_guard_reconcile_failed", {
           agentId,
-          error: String(error),
+          error,
         });
       })
       .finally(() => {

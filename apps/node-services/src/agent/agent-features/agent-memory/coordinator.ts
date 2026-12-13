@@ -1489,11 +1489,16 @@ export class AgentMemoryCoordinator {
   }
 
   #log(error: unknown, agentId?: string): void {
-    if (!this.#stop.signal.aborted)
-      this.options.logger.log("warn", "agent_memory.reconcile_failed", {
-        agentId,
-        error: String(error),
-      });
+    if (this.#stop.signal.aborted) return;
+    const standby =
+      error instanceof ModelCallError && error.kind === "local_model_standby";
+    this.options.logger.log(
+      standby ? "info" : "warn",
+      standby
+        ? "agent_memory.reconcile_deferred_standby"
+        : "agent_memory.reconcile_failed",
+      { agentId, error },
+    );
   }
 }
 
