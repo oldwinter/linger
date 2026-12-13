@@ -397,16 +397,14 @@ describe("UpdaterModule", () => {
         response.write(body.subarray(0, 4), () => response.socket?.destroy());
       else response.end(body);
     });
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", resolve),
-    );
-    const { port } = server.address() as AddressInfo;
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     // The feed stays https; only the host is swapped for the local server.
     vi.mocked(updateFetch).mockImplementation((url, options) =>
-      realUpdateFetch(
-        new URL(url.pathname, `http://127.0.0.1:${port}`),
-        options,
-      ),
+      realUpdateFetch(new URL(url.pathname, base), {
+        ...options,
+        allowLocal: true,
+      }),
     );
     vi.stubGlobal("fetch", () => {
       throw new Error("The updater must not use the global fetch");
@@ -3525,12 +3523,13 @@ describe("UpdaterModule ready-state re-check", () => {
         res.end(slice);
       }
     });
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", resolve),
-    );
-    const { port } = server.address() as AddressInfo;
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     vi.mocked(updateFetch).mockImplementation((url, init) =>
-      realUpdateFetch(new URL(url.pathname, `http://127.0.0.1:${port}`), init),
+      realUpdateFetch(new URL(url.pathname, base), {
+        ...init,
+        allowLocal: true,
+      }),
     );
     try {
       const { updater, downloads, bundle, host } = await setup(

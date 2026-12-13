@@ -16,7 +16,7 @@ import {
   setDesktopAirgapEnabledFlag,
 } from "./airgap-guard.js";
 import { CoreModulesController } from "./core-modules-controller.js";
-import type { DesktopConfig } from "./config.js";
+import { allowLoopbackUpdateFeed, type DesktopConfig } from "./config.js";
 import type { Logger } from "./log.js";
 import { createProxiedFetch } from "./system-proxy.js";
 import { trayMessages as m } from "./tray.messages.js";
@@ -72,6 +72,7 @@ export function createAirgapGuardedFetches(
   host: ElectronAirgapFetchHost,
 ): {
   readonly outboundFetch: typeof fetch;
+  readonly updateFetch: typeof fetch;
   readonly bundleUpdateFetch: typeof fetch;
 } {
   const outboundFetch = guardDesktopFetch(
@@ -101,18 +102,19 @@ export function createAirgapGuardedFetches(
     "update",
     "metadata",
   );
-  // BundleUpdater performs hop-by-hop redirect validation and must not use
-  // Electron's net.fetch with redirect:"manual" (which rejects/cancels 3xx).
-  const bundleUpdateFetch = guardDesktopFetch(
+  // Desktop Updater, BundleUpdater, and Changelog use Node's hardened update
+  // transport (SSRF/DNS-pinning, anti-downgrade, proxy TLS, manual 3xx).
+  const updateFetch = guardDesktopFetch(
     createUpdateTransportFetch({
       env: process.env,
       loginShellEnv: loginShell,
       resolveProxy: (url) => host.resolveProxy(url),
+      allowLocal: () => allowLoopbackUpdateFeed(process.env),
     }),
     "update",
     "metadata",
   );
-  return { outboundFetch, bundleUpdateFetch };
+  return { outboundFetch, updateFetch, bundleUpdateFetch: updateFetch };
 }
 
 export function createAirgapDisableConfirmer(

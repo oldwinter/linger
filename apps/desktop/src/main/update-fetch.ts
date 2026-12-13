@@ -11,7 +11,13 @@ import {
 } from "@linger/local-installation/service-proxy";
 
 import { withUpdatePeer } from "./network-activity.js";
-import { isRestrictedNetworkHost } from "./update-manifest.js";
+import {
+  isRestrictedNetworkHost,
+  isRestrictedResolvedIp,
+  parseIpv6Bytes,
+} from "./update-feed-policy.js";
+
+export { isRestrictedResolvedIp };
 
 // The same limit as fetch.
 const MAX_REDIRECTS = 20;
@@ -108,7 +114,8 @@ function sanitizeRequestHeaders(
 function assertAllowedUpdateUrl(
   url: URL,
   requireHttps: boolean,
-  forbidRestrictedRedirect = false,
+  forbidRestrictedHost = false,
+  isRedirect = false,
 ): void {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new Error(`Unsupported protocol ${url.protocol}`);
@@ -120,12 +127,16 @@ function assertAllowedUpdateUrl(
     throw new Error("Refusing update URL with embedded credentials");
   }
   if (
-    forbidRestrictedRedirect &&
+    forbidRestrictedHost &&
     (isRestrictedNetworkHost(url.hostname) ||
       (net.isIP(stripIpv6Brackets(url.hostname)) !== 0 &&
         isRestrictedResolvedIp(url.hostname)))
   ) {
-    throw new Error(`Refusing update redirect to restricted host`);
+    throw new Error(
+      isRedirect
+        ? "Refusing update redirect to restricted host"
+        : "Refusing update request to restricted host",
+    );
   }
 }
 
@@ -192,110 +203,6 @@ function httpsProxyTlsOptions(
     servername: "",
     checkServerIdentity: (_host, cert) => tls.checkServerIdentity(bare, cert),
   };
-}
-
-function isRestrictedIpv4Octets(
-  a: number,
-  b: number,
-  _c: number,
-  _d: number,
-): boolean {
-  // 0.0.0.0/8 (unspecified), 10.0.0.0/8 (RFC1918), 100.64.0.0/10 (CGNAT),
-  // 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / cloud metadata),
-  // 172.16.0.0/12 (RFC1918), 192.168.0.0/16 (RFC1918), 224.0.0.0/4+ (multicast/reserved).
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    a >= 224
-  );
-}
-
-/**
- * Returns true if a resolved IPv4 or IPv6 literal falls into loopback,
- * RFC1918 private, link-local (including cloud metadata 169.254.169.254),
- * CGNAT, multicast/reserved, ULA, or IPv4-mapped/compatible/NAT64 ranges.
- */
-export function isRestrictedResolvedIp(address: string): boolean {
-  const bare = stripIpv6Brackets(address.trim()).toLowerCase();
-  if (!bare) return true;
-  if (isRestrictedNetworkHost(bare)) return true;
-  if (net.isIPv4(bare)) {
-    const octets = bare.split(".").map((part) => Number(part));
-    if (octets.length !== 4) return true;
-    return isRestrictedIpv4Octets(
-      octets[0]!,
-      octets[1]!,
-      octets[2]!,
-      octets[3]!,
-    );
-  }
-  if (net.isIPv6(bare) || bare.includes(":")) {
-    const bytes = parseIpv6Bytes(bare);
-    if (!bytes) return true;
-    const isAllZeroPrefix12 = bytes.subarray(0, 12).every((v) => v === 0);
-    // Unspecified (::), loopback (::1), or deprecated IPv4-compatible (::a.b.c.d).
-    if (isAllZeroPrefix12) {
-      if (
-        bytes[12] === 0 &&
-        bytes[13] === 0 &&
-        bytes[14] === 0 &&
-        (bytes[15] === 0 || bytes[15] === 1)
-      ) {
-        return true;
-      }
-      return isRestrictedIpv4Octets(
-        bytes[12]!,
-        bytes[13]!,
-        bytes[14]!,
-        bytes[15]!,
-      );
-    }
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d, including expanded hex forms).
-    const isV4Mapped =
-      bytes.subarray(0, 10).every((v) => v === 0) &&
-      bytes[10] === 0xff &&
-      bytes[11] === 0xff;
-    if (isV4Mapped) {
-      return isRestrictedIpv4Octets(
-        bytes[12]!,
-        bytes[13]!,
-        bytes[14]!,
-        bytes[15]!,
-      );
-    }
-    // NAT64 well-known prefix (64:ff9b::/96).
-    const isNat64 =
-      bytes[0] === 0x00 &&
-      bytes[1] === 0x64 &&
-      bytes[2] === 0xff &&
-      bytes[3] === 0x9b &&
-      bytes.subarray(4, 12).every((v) => v === 0);
-    if (isNat64) {
-      return isRestrictedIpv4Octets(
-        bytes[12]!,
-        bytes[13]!,
-        bytes[14]!,
-        bytes[15]!,
-      );
-    }
-    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8).
-    const first = bytes[0]!;
-    const second = bytes[1]!;
-    if (
-      (first & 0xfe) === 0xfc ||
-      (first === 0xfe && (second & 0xc0) === 0x80) ||
-      first === 0xff
-    ) {
-      return true;
-    }
-    return false;
-  }
-  return true;
 }
 
 /**
@@ -552,44 +459,6 @@ async function resolveProxyRoutes(
 
 function abortReasonError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error("Aborted");
-}
-
-function parseIpv6Bytes(address: string): Buffer | undefined {
-  let text = stripIpv6Brackets(address).toLowerCase();
-  const zoneIndex = text.indexOf("%");
-  if (zoneIndex >= 0) text = text.slice(0, zoneIndex);
-  const lastColon = text.lastIndexOf(":");
-  if (lastColon !== -1 && text.slice(lastColon + 1).includes(".")) {
-    const v4 = text.slice(lastColon + 1).split(".");
-    if (v4.length !== 4) return undefined;
-    const octets = v4.map((part) => Number(part));
-    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return undefined;
-    }
-    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
-    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
-    text = `${text.slice(0, lastColon)}:${hi}:${lo}`;
-  }
-  const halves = text.split("::");
-  if (halves.length > 2) return undefined;
-  const left = halves[0] ? halves[0].split(":") : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
-  const missing =
-    halves.length === 2 ? 8 - (left.length + right.length) : 8 - left.length;
-  if (missing < 0 || (halves.length === 1 && missing !== 0)) return undefined;
-  const groups = [
-    ...left,
-    ...Array.from({ length: missing }, () => "0"),
-    ...right,
-  ];
-  if (groups.length !== 8) return undefined;
-  const out = Buffer.alloc(16);
-  for (let i = 0; i < 8; i += 1) {
-    const group = groups[i]!;
-    if (!/^[0-9a-f]{1,4}$/.test(group)) return undefined;
-    out.writeUInt16BE(Number.parseInt(group, 16), i * 2);
-  }
-  return out;
 }
 
 class SocketReader {
@@ -1148,9 +1017,8 @@ export async function updateFetch(
   );
   let target = url;
   let requireHttps = url.protocol === "https:";
-  const initialRestricted = isRestrictedNetworkHost(url.hostname);
-  const allowLocalUpdateUrl = options.allowLocal ?? initialRestricted;
-  assertAllowedUpdateUrl(target, requireHttps, !allowLocalUpdateUrl);
+  const allowLocalUpdateUrl = options.allowLocal === true;
+  assertAllowedUpdateUrl(target, requireHttps, !allowLocalUpdateUrl, false);
   for (let redirects = 0; ; redirects += 1) {
     if (signal?.aborted) throw abortReason(signal);
     const response = await getWithProxyFallback(
@@ -1168,7 +1036,7 @@ export async function updateFetch(
         throw new Error(`${url.pathname} redirected too many times`);
       const next = new URL(location, target);
       if (target.protocol === "https:") requireHttps = true;
-      assertAllowedUpdateUrl(next, requireHttps, !allowLocalUpdateUrl);
+      assertAllowedUpdateUrl(next, requireHttps, !allowLocalUpdateUrl, true);
       target = next;
       continue;
     }
@@ -1210,6 +1078,7 @@ export interface UpdateTransportFetchOptions {
   readonly loginShellTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly onResponse?: (info: UpdateFetchResponseInfo) => void;
+  readonly allowLocal?: boolean | (() => boolean);
 }
 
 function headerRecordFromInit(
@@ -1289,6 +1158,10 @@ export function createUpdateTransportFetch(
         : new URL(typeof input === "string" ? input : input.url);
     const env = await mergedEnv();
     const headers = headerRecordFromInit(init?.headers);
+    const allowLocal =
+      typeof options.allowLocal === "function"
+        ? options.allowLocal() === true
+        : options.allowLocal === true;
     return updateFetch(targetUrl, {
       ...(init?.signal ? { signal: init.signal } : {}),
       ...(headers ? { headers } : {}),
@@ -1298,6 +1171,7 @@ export function createUpdateTransportFetch(
         : {}),
       ...(options.resolveProxy ? { resolveProxy: options.resolveProxy } : {}),
       ...(options.onResponse ? { onResponse: options.onResponse } : {}),
+      allowLocal,
       env,
     });
   };

@@ -112,10 +112,13 @@ import {
 import type { DesktopTrayHost } from "./tray.js";
 import { buildUpdateGuardReport } from "./update-guard-report.js";
 import {
+  assertCanUpdateCustomSources,
+  isValidUpdateFeedUrlInput,
+} from "./update-feed-policy.js";
+import {
   CONFIGURED_UPDATE_CHANNELS,
   DEFAULT_FEED_URL,
   DESKTOP_RELEASE_CHANNELS,
-  isAllowedUpdateFeedUrl,
   isValidUpdateMirrorUrl,
   resolveBundleUpdateChannel,
   resolveDesktopReleaseChannel,
@@ -238,15 +241,10 @@ const updateFeedUrlPatchInput = z.union([
     .min(1)
     .max(2048)
     .refine(noControlChars, "Invalid update feed URL")
-    .refine((raw) => {
-      try {
-        return isAllowedUpdateFeedUrl(new URL(raw), {
-          allowLoopback: allowLoopbackUpdateFeed(),
-        });
-      } catch {
-        return false;
-      }
-    }, "Update feed URL must use https"),
+    .refine(
+      (raw) => isValidUpdateFeedUrlInput(raw, allowLoopbackUpdateFeed()),
+      "Update feed URL must be a public https URL",
+    ),
 ]);
 const updateMirrorUrlPatchInput = z.union([
   z.null(),
@@ -1062,6 +1060,7 @@ export class DesktopIpcModule implements Module {
     });
     handle(IPC.updateSetPreferences, async (patch) => {
       const parsed = updatePreferencesPatchInput.parse(patch);
+      await assertCanUpdateCustomSources(parsed, owns);
       const before = ctx.config.get();
       const nextPatch: Record<string, unknown> = {};
       for (const [key, value] of [
