@@ -1,6 +1,9 @@
 import {
   Menu,
+  Notification,
   Tray,
+  app,
+  clipboard,
   dialog,
   nativeImage,
   nativeTheme,
@@ -12,7 +15,12 @@ import mark16 from "../../resources/tray/mark-16.png";
 import mark32 from "../../resources/tray/mark-32.png";
 import tile16 from "../../resources/tray/tile-16.png";
 import tile32 from "../../resources/tray/tile-32.png";
-import { IPC } from "../shared/api.js";
+import {
+  DEFAULT_QUICK_NOTE_ACCELERATOR,
+  DEFAULT_QUICK_PANEL_ACCELERATOR,
+  IPC,
+  type DesktopInterfaceMode,
+} from "../shared/api.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
 import type {
   ComputerDaemonModule,
@@ -23,11 +31,18 @@ import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
 import { EnrollmentError, type EnrollmentModule } from "./enrollment.js";
+import type { GlobalShortcutModule } from "./global-shortcut.js";
 import { headlessDisplay } from "./headless.js";
 import type { HudIslandModule } from "./hud-island.js";
 import type { LanguageModule } from "./language.js";
+import { probeLinuxStatusNotifierHost } from "./linux-tray-probe.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
+import type { PinnedCardsModule } from "./pinned-cards.js";
+import type {
+  LiveTrayActivitySnapshot,
+  PocketHandoffModule,
+} from "./pocket-handoff.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
@@ -39,14 +54,24 @@ import {
   type TrayArtwork,
 } from "./tray-icon.js";
 import {
+  ABOUT_NAVIGATE_PATH,
   ACTION_CENTER_NAVIGATE_PATH,
+  ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+  NETWORK_ACTIVITY_NAVIGATE_PATH,
+  PINNED_CARDS_NAVIGATE_PATH,
+  SETTINGS_NAVIGATE_PATH,
+  TERMINAL_WORKSPACE_NAVIGATE_PATH,
+  resolveTrayCounts,
   trayMenu,
+  trayTitle,
+  trayToolTip,
   type TrayAction,
+  type TrayMenuIconName,
   type TrayMenuItem,
+  type TrayTerminalTarget,
   type TrayUpdateState,
 } from "./tray-menu.js";
-import { probeLinuxStatusNotifierHost } from "./linux-tray-probe.js";
 import { trayMessages } from "./tray.messages.js";
 import {
   cancelWaitingDesktopUpdate,
@@ -59,30 +84,65 @@ import {
 import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 
+declare const __DESKTOP_VERSION__: string | undefined;
+
 export interface TrayOptions {
   // Owned by the app lifecycle.
   readonly quit: () => void;
   // Linux-only probe for a registered StatusNotifierHost; defaults to
   // probing org.kde.StatusNotifierWatcher over the session D-Bus.
   readonly probeLinuxTray?: typeof probeLinuxStatusNotifierHost;
+  // Optional overrides for unit tests.
+  readonly writeClipboard?: (text: string) => void;
+  readonly showNotification?: (title: string, body: string) => void;
+  readonly appVersion?: string;
+  readonly now?: () => number;
 }
 
-// The unread count the SPA already sends for the badge, named in the tooltip.
+// Host methods invoked by DesktopIpcModule to push SPA state to the tray.
 export interface DesktopTrayHost {
   setUnreadCount(count: number): void;
+  setInterfaceMode?(mode: DesktopInterfaceMode | null): void;
 }
 
 const BUSY_FRAME_MS = 400;
+const MENU_SHOW_STALE_MS = 3_000;
 
 const ARTWORK: Record<number, TrayArtwork> = {
   1: { mark: Buffer.from(mark16), tile: Buffer.from(tile16) },
   2: { mark: Buffer.from(mark32), tile: Buffer.from(tile32) },
 };
 
+const SF_SYMBOL_BY_ICON: Readonly<
+  Record<Exclude<TrayMenuIconName, "computer-use">, string>
+> = {
+  "needs-you": "bell.badge",
+  running: "waveform.path.ecg",
+  "live-center": "bolt.horizontal.circle",
+  "quick-ask": "sparkles",
+  "quick-note": "square.and.pencil",
+  "quick-dispatch": "paperplane",
+  privacy: "lock.shield",
+  "privacy-alert": "exclamationmark.shield",
+  terminal: "terminal",
+  devices: "macbook.and.iphone",
+  "pinned-cards": "rectangle.on.rectangle",
+  reconnect: "arrow.clockwise",
+  "mobile-companion": "iphone",
+  about: "info.circle",
+  update: "arrow.triangle.2.circlepath",
+  settings: "gearshape",
+  logs: "doc.text",
+  "copy-logs": "doc.on.doc",
+  diagnostics: "wrench.and.screwdriver",
+  "send-diagnostics": "paperplane",
+};
+
 const icon = (
   tone: StatusTone,
   frame: number,
   computerUseActive: boolean,
+  needsYouActive: boolean,
   darkMenuBar: boolean,
 ): NativeImage => {
   const isMac = process.platform === "darwin";
@@ -98,6 +158,7 @@ const icon = (
         template: isMac,
         artwork: ARTWORK[scale]!,
         computerUseActive,
+        needsYouActive,
         darkMenuBar,
       }),
     });
@@ -117,7 +178,9 @@ const computerUseBadgeIcon = (): NativeImage => {
   return image;
 };
 
-// The system tray. The same menu opens from the title bar status.
+// The system tray. Native NSMenu on macOS with SF Symbols, badges, sublabels,
+// and dual Needs You / Running counters; smooth cross-platform degradation on
+// Windows and Linux.
 export class TrayModule implements Module, DesktopTrayHost {
   readonly name = "Tray";
   readonly dependsOn = [
@@ -141,12 +204,17 @@ export class TrayModule implements Module, DesktopTrayHost {
   #ctx: ModuleContext | undefined;
   #tray: Tray | undefined;
   #unreadCount = 0;
+  #interfaceMode: DesktopInterfaceMode | null = null;
   #lastTitle: string | undefined;
+  #lastToolTip: string | undefined;
+  #lastIconKey: string | undefined;
+  #lastMenuSignature: string | undefined;
   #lastUpdateSignature: string | undefined;
   #started = false;
   #frame = 0;
   #animation: NodeJS.Timeout | undefined;
   readonly #icons = new Map<string, NativeImage>();
+  readonly #menuIcons = new Map<string, NativeImage | null>();
   #computerUseBadge: NativeImage | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -158,10 +226,13 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#ctx = ctx;
     this.#started = false;
     this.#lastTitle = undefined;
+    this.#lastToolTip = undefined;
+    this.#lastIconKey = undefined;
+    this.#lastMenuSignature = undefined;
     this.#lastUpdateSignature = undefined;
     try {
       if (headlessDisplay()) throw new Error("No display");
-      this.#tray = new Tray(this.#icon());
+      this.#tray = new Tray(this.#icon().image);
       this.#tray.setToolTip("LingerX");
       // Windows and Linux open the window on click; macOS shows the menu.
       if (process.platform !== "darwin")
@@ -187,6 +258,18 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("bundle.update_changed", onUpdateChanged),
       ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
+      ctx.bus.on("pocket-handoff.updated", () => this.#refresh()),
+      ctx.bus.on("shortcuts.changed", () => this.#refresh()),
+      ctx.bus.on("pinned-cards.changed", () => this.#refresh()),
+      ctx.bus.on("server.changed", () => {
+        this.#interfaceMode = null;
+        this.#refresh();
+      }),
+      ctx.bus.on("interface-mode.changed", (mode) => {
+        if (this.#interfaceMode === mode) return;
+        this.#interfaceMode = mode;
+        this.#refresh();
+      }),
       () => {
         if (typeof nativeTheme.off === "function") {
           nativeTheme.off("updated", onThemeUpdated);
@@ -206,17 +289,29 @@ export class TrayModule implements Module, DesktopTrayHost {
       this.#animation = undefined;
     }
     this.#frame = 0;
+    this.#interfaceMode = null;
     this.#lastTitle = undefined;
+    this.#lastToolTip = undefined;
+    this.#lastIconKey = undefined;
+    this.#lastMenuSignature = undefined;
     this.#lastUpdateSignature = undefined;
     this.#tray?.destroy();
     this.#tray = undefined;
     this.#icons.clear();
+    this.#menuIcons.clear();
     this.#computerUseBadge = undefined;
   }
 
   setUnreadCount(count: number): void {
     this.#unreadCount = count;
     this.#applyToolTip();
+  }
+
+  setInterfaceMode(mode: DesktopInterfaceMode | null): void {
+    if (this.#interfaceMode === mode) return;
+    this.#interfaceMode = mode;
+    this.#ctx?.bus.emit("interface-mode.changed", mode);
+    if (this.#started) this.#refresh();
   }
 
   // Live check for whether a visible system tray can reopen a hidden window.
@@ -244,15 +339,33 @@ export class TrayModule implements Module, DesktopTrayHost {
     return this.#ctx!.get<StatusModule>("Status").current();
   }
 
-  // Shows the active running task count beside the macOS menu bar icon.
+  #activity(): LiveTrayActivitySnapshot | undefined {
+    const handoff = this.#optional<PocketHandoffModule>("PocketHandoff");
+    if (!handoff || typeof handoff.snapshot !== "function") return undefined;
+    return handoff.snapshot().trayActivity;
+  }
+
+  #appVersion(): string | undefined {
+    if (this.#options.appVersion) return this.#options.appVersion;
+    if (typeof __DESKTOP_VERSION__ === "string" && __DESKTOP_VERSION__) {
+      return __DESKTOP_VERSION__;
+    }
+    try {
+      const v = app?.getVersion?.();
+      return v || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Shows the compact dual Needs You / Running count beside the macOS menu bar icon.
   #applyTitle(): void {
     if (!this.#tray || process.platform !== "darwin") return;
     if (typeof this.#tray.setTitle !== "function") return;
-    const status = this.#status();
-    const title =
-      status.tone === "busy" && status.running > 0
-        ? String(status.running)
-        : "";
+    const title = trayTitle({
+      status: this.#status(),
+      activity: this.#activity(),
+    });
     if (title === this.#lastTitle) return;
     this.#lastTitle = title;
     if (title) {
@@ -262,16 +375,19 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
   }
 
-  // The status stays in the tooltip; the count is appended while there is one.
   #applyToolTip(): void {
     if (!this.#tray) return;
-    const base = this.#t(trayMessages.tooltip, {
-      status: this.#status().label,
-    });
-    const text =
-      this.#unreadCount > 0
-        ? `${base} · ${this.#t(trayMessages.unreadMentions, { count: this.#unreadCount })}`
-        : base;
+    const text = trayToolTip(
+      {
+        status: this.#status(),
+        activity: this.#activity(),
+        computerUseApps: this.#computerUseApps(),
+        unreadCount: this.#unreadCount,
+      },
+      this.#t,
+    );
+    if (text === this.#lastToolTip) return;
+    this.#lastToolTip = text;
     this.#tray.setToolTip(text);
   }
 
@@ -286,17 +402,48 @@ export class TrayModule implements Module, DesktopTrayHost {
     return this.#computerUseBadge;
   }
 
+  #menuIcon(name: TrayMenuIconName | undefined): NativeImage | undefined {
+    if (!name) return undefined;
+    if (name === "computer-use") return this.#badge();
+    if (process.platform !== "darwin") return undefined;
+    if (typeof nativeImage.createMenuSymbol !== "function") return undefined;
+    if (this.#menuIcons.has(name)) {
+      return this.#menuIcons.get(name) ?? undefined;
+    }
+    const symbol = SF_SYMBOL_BY_ICON[name];
+    let image: NativeImage | null = null;
+    try {
+      const candidate = nativeImage.createMenuSymbol(symbol);
+      if (
+        candidate &&
+        (typeof candidate.isEmpty !== "function" || !candidate.isEmpty())
+      ) {
+        image = candidate;
+      }
+    } catch {
+      image = null;
+    }
+    this.#menuIcons.set(name, image);
+    return image ?? undefined;
+  }
+
   #refresh(precomputedUpdate?: TrayUpdateState): void {
     const update = precomputedUpdate ?? this.#mergedUpdateState();
     this.#lastUpdateSignature = trayUpdateSignature(update);
-    const tone = this.#status().tone;
+    const status = this.#status();
+    const activity = this.#activity();
+    const counts = resolveTrayCounts(status, activity);
     const computerUseActive = this.#computerUseApps().length > 0;
     const animate =
-      tone === "busy" && !computerUseActive && process.platform !== "darwin";
+      (status.tone === "busy" || counts.runningCount > 0) &&
+      !computerUseActive &&
+      process.platform !== "darwin";
     if (animate && !this.#animation) {
       this.#animation = setInterval(() => {
         this.#frame = (this.#frame + 1) % 3;
-        this.#tray?.setImage(this.#icon());
+        const next = this.#icon();
+        this.#lastIconKey = next.key;
+        this.#tray?.setImage(next.image);
       }, BUSY_FRAME_MS);
       this.#animation.unref?.();
     } else if (!animate && this.#animation) {
@@ -305,31 +452,44 @@ export class TrayModule implements Module, DesktopTrayHost {
       this.#frame = 0;
     }
     if (!this.#tray) return;
-    this.#tray.setImage(this.#icon());
+    const currentIcon = this.#icon();
+    if (currentIcon.key !== this.#lastIconKey) {
+      this.#lastIconKey = currentIcon.key;
+      this.#tray.setImage(currentIcon.image);
+    }
     this.#applyTitle();
     this.#applyToolTip();
-    this.#tray.setContextMenu(this.#menu(update));
+    this.#applyContextMenu(update);
   }
 
   get #t() {
     return this.#ctx!.get<LanguageModule>("Language").t;
   }
 
-  #icon(): NativeImage {
-    const tone = this.#status().tone;
+  #icon(): { readonly key: string; readonly image: NativeImage } {
+    const status = this.#status();
+    const activity = this.#activity();
+    const counts = resolveTrayCounts(status, activity);
+    const tone: StatusTone =
+      status.tone === "online" && counts.runningCount > 0
+        ? "busy"
+        : status.tone;
     const computerUseActive = this.#computerUseApps().length > 0;
+    const needsYouActive =
+      (status.tone === "online" || status.tone === "busy") &&
+      counts.needsYouCount > 0;
     const darkMenuBar = nativeTheme.shouldUseDarkColors;
     const frame =
       tone === "busy" && !computerUseActive && process.platform !== "darwin"
         ? this.#frame
         : 0;
-    const key = `${tone}:${frame}:${computerUseActive ? 1 : 0}:${darkMenuBar ? 1 : 0}`;
+    const key = `${tone}:${frame}:${computerUseActive ? 1 : 0}:${needsYouActive ? 1 : 0}:${darkMenuBar ? 1 : 0}`;
     let image = this.#icons.get(key);
     if (!image) {
-      image = icon(tone, frame, computerUseActive, darkMenuBar);
+      image = icon(tone, frame, computerUseActive, needsYouActive, darkMenuBar);
       this.#icons.set(key, image);
     }
-    return image;
+    return { key, image };
   }
 
   #optional<T extends Module>(name: string): T | undefined {
@@ -359,44 +519,109 @@ export class TrayModule implements Module, DesktopTrayHost {
     );
   }
 
-  #menu(precomputedUpdate?: TrayUpdateState): Menu {
+  #menuItems(precomputedUpdate?: TrayUpdateState): TrayMenuItem[] {
     const power = this.#ctx!.get<PowerGuardModule>("PowerGuard");
     const hudIsland = this.#optional<HudIslandModule>("HudIsland");
+    const shortcuts =
+      this.#optional<GlobalShortcutModule>("GlobalShortcut")?.state();
+    const pinnedCards = this.#optional<PinnedCardsModule>("PinnedCards");
+    const config = this.#ctx!.config.get();
     const status = this.#status();
     const update = precomputedUpdate ?? this.#mergedUpdateState();
-    const items = trayMenu(
+    const appVersion = this.#appVersion();
+    return trayMenu(
       {
         status,
         preventSleep: power.alwaysOn(),
-        enrolled: !!this.#ctx!.config.get().computerId,
+        enrolled: !!config.computerId,
+        platform: process.platform,
+        now: this.#options.now?.() ?? Date.now(),
+        ...(appVersion ? { appVersion } : {}),
+        activity: this.#activity(),
         computerUseApps: this.#computerUseApps(),
         update,
         canSendDiagnostics:
           !!this.#ctx!.get<DiagnosticsModule>("Diagnostics").uploadUrl(),
         hudIslandVisible: hudIsland?.isEnabled() ?? false,
         hudIslandCustomPosition: hudIsland?.hasCustomPosition() ?? false,
+        autoInstallUpdatesWhenIdle: config.autoInstallUpdatesWhenIdle,
+        quickPanelAccelerator: shortcuts?.quickPanel
+          ? shortcuts.quickPanel.enabled
+            ? shortcuts.quickPanel.accelerator
+            : null
+          : DEFAULT_QUICK_PANEL_ACCELERATOR,
+        quickNoteAccelerator: shortcuts
+          ? shortcuts.enabled
+            ? shortcuts.accelerator
+            : null
+          : DEFAULT_QUICK_NOTE_ACCELERATOR,
+        pinnedCardCount: pinnedCards?.list?.()?.items?.length ?? 0,
+        interfaceMode: this.#interfaceMode,
       },
       this.#t,
     );
-    return Menu.buildFromTemplate(items.map((item) => this.#item(item)));
+  }
+
+  #applyContextMenu(precomputedUpdate?: TrayUpdateState): void {
+    if (!this.#tray) return;
+    const items = this.#menuItems(precomputedUpdate);
+    const signature = JSON.stringify(items);
+    if (signature === this.#lastMenuSignature) return;
+    this.#lastMenuSignature = signature;
+    const menu = Menu.buildFromTemplate(items.map((item) => this.#item(item)));
+    if (typeof menu?.on === "function") {
+      menu.on("menu-will-show", () => {
+        void this.#optional<PocketHandoffModule>("PocketHandoff")
+          ?.refreshIfStale?.(MENU_SHOW_STALE_MS)
+          .catch(() => undefined);
+      });
+    }
+    this.#tray.setContextMenu(menu);
   }
 
   #item(item: TrayMenuItem): MenuItemConstructorOptions {
+    const isMac = process.platform === "darwin";
     if (item.kind === "separator") return { type: "separator" };
-    if (item.kind === "label") return { label: item.label, enabled: false };
-    if (item.kind === "submenu") {
+    if (item.kind === "label") {
       return {
         label: item.label,
-        ...(item.icon === "computer-use" ? { icon: this.#badge() } : {}),
+        enabled: false,
+        ...(isMac && item.sublabel ? { sublabel: item.sublabel } : {}),
+      };
+    }
+    if (item.kind === "submenu") {
+      const iconImage = this.#menuIcon(item.icon);
+      return {
+        label: item.label,
+        ...(isMac && item.sublabel ? { sublabel: item.sublabel } : {}),
+        ...(iconImage ? { icon: iconImage } : {}),
+        ...(isMac && item.badge ? { badge: item.badge } : {}),
         submenu: item.items.map((child) => this.#item(child)),
       };
     }
+    const isToggle = item.radio === true || item.checked !== undefined;
+    // Per macOS HIG, checkbox/radio items occupy the leading state column and
+    // omit custom icons so checkmarks stay crisp and aligned.
+    const iconImage = isToggle ? undefined : this.#menuIcon(item.icon);
     return {
       label: item.label,
-      ...(item.checked === undefined
-        ? {}
-        : { type: "checkbox" as const, checked: item.checked }),
-      click: () => this.#run(item.action, item.app),
+      ...(isMac && item.sublabel ? { sublabel: item.sublabel } : {}),
+      ...(iconImage ? { icon: iconImage } : {}),
+      ...(isMac && item.badge ? { badge: item.badge } : {}),
+      ...(item.accelerator
+        ? {
+            accelerator: item.accelerator,
+            ...(isMac
+              ? { acceleratorWorksWhenHidden: false }
+              : { registerAccelerator: false }),
+          }
+        : {}),
+      ...(item.radio
+        ? { type: "radio" as const, checked: Boolean(item.checked) }
+        : item.checked !== undefined
+          ? { type: "checkbox" as const, checked: item.checked }
+          : {}),
+      click: () => this.#run(item),
     };
   }
 
@@ -424,21 +649,109 @@ export class TrayModule implements Module, DesktopTrayHost {
     windows?.show();
   }
 
-  #openActionCenter(path: string = ACTION_CENTER_NAVIGATE_PATH): void {
+  #navigateMain(targetPath: string): void {
     this.#openApp();
     const windows = this.#optional<WindowManagerModule>("WindowManager");
     if (typeof windows?.navigate === "function") {
-      windows.navigate(path);
+      windows.navigate(targetPath);
       return;
     }
     const contents = windows?.webContents?.();
     if (contents && !contents.isDestroyed?.()) {
-      contents.send(IPC.windowNavigate, path);
+      contents.send(IPC.windowNavigate, targetPath);
     }
   }
 
-  #run(action: TrayAction, app?: ComputerUseApp): void {
+  #openRoom(roomId: string | undefined): void {
+    const tenantId = this.#ctx?.config.get().tenantId;
+    if (roomId && tenantId) {
+      this.#navigateMain(
+        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}`,
+      );
+      return;
+    }
+    this.#navigateMain(ACTION_CENTER_NAVIGATE_PATH);
+  }
+
+  #openTerminal(terminal: TrayTerminalTarget | undefined): void {
+    const tenantId = this.#ctx?.config.get().tenantId;
+    if (terminal && tenantId) {
+      const query = new URLSearchParams({
+        computerId: terminal.computerId,
+        address: terminal.address,
+      });
+      this.#navigateMain(
+        `/t/${encodeURIComponent(tenantId)}/terminal?${query.toString()}`,
+      );
+      return;
+    }
+    this.#navigateMain(TERMINAL_WORKSPACE_NAVIGATE_PATH);
+  }
+
+  #setInterfaceMode(mode: DesktopInterfaceMode | undefined): void {
+    if (!mode || this.#interfaceMode === null) return;
+    const windows = this.#optional<WindowManagerModule>("WindowManager");
+    const contents = windows?.webContents?.();
+    if (!contents || contents.isDestroyed?.()) return;
+    contents.send(IPC.interfaceModeSetEvent, mode);
+    this.#interfaceMode = mode;
+    this.#refresh();
+  }
+
+  #notify(title: string, body: string): void {
+    if (this.#options.showNotification) {
+      this.#options.showNotification(title, body);
+      return;
+    }
+    try {
+      if (
+        typeof Notification?.isSupported === "function" &&
+        !Notification.isSupported()
+      ) {
+        return;
+      }
+      new Notification({ title, body }).show();
+    } catch {
+      // Notifications are optional best-effort feedback.
+    }
+  }
+
+  async #copyRecentLogs(): Promise<void> {
+    const ctx = this.#ctx;
+    if (!ctx) return;
+    try {
+      const diagnostics = ctx.get<DiagnosticsModule>("Diagnostics");
+      const text =
+        typeof diagnostics.readRecentLogs === "function"
+          ? await diagnostics.readRecentLogs()
+          : null;
+      if (!text) {
+        this.#notify(
+          this.#t(trayMessages.copyRecentLogs),
+          this.#t(trayMessages.logsCopyEmptyBody),
+        );
+        return;
+      }
+      const write =
+        this.#options.writeClipboard ??
+        ((value: string) => clipboard.writeText(value));
+      write(text);
+      this.#notify(
+        this.#t(trayMessages.logsCopiedTitle),
+        this.#t(trayMessages.logsCopiedBody),
+      );
+    } catch (error) {
+      ctx.log.warn("tray.copy_logs_failed", { error: String(error) });
+      this.#notify(
+        this.#t(trayMessages.copyRecentLogs),
+        this.#t(trayMessages.logsCopyFailedBody),
+      );
+    }
+  }
+
+  #run(item: Extract<TrayMenuItem, { readonly kind: "action" }>): void {
     const ctx = this.#ctx!;
+    const action: TrayAction = item.action;
     switch (action) {
       case "enroll":
         // A new computer goes through setup; a connected one re-enrolls.
@@ -449,13 +762,37 @@ export class TrayModule implements Module, DesktopTrayHost {
         this.#openApp();
         break;
       case "open-action-center":
-        this.#openActionCenter(ACTION_CENTER_NAVIGATE_PATH);
+        this.#navigateMain(ACTION_CENTER_NAVIGATE_PATH);
+        break;
+      case "open-action-center-needs-you":
+        this.#navigateMain(ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH);
         break;
       case "open-action-center-running":
-        this.#openActionCenter(ACTION_CENTER_RUNNING_NAVIGATE_PATH);
+        this.#navigateMain(ACTION_CENTER_RUNNING_NAVIGATE_PATH);
+        break;
+      case "open-room":
+        this.#openRoom(item.roomId);
+        break;
+      case "open-terminal":
+        this.#openTerminal(item.terminal);
+        break;
+      case "open-terminal-workspace":
+        this.#navigateMain(TERMINAL_WORKSPACE_NAVIGATE_PATH);
+        break;
+      case "open-network-activity":
+        this.#navigateMain(NETWORK_ACTIVITY_NAVIGATE_PATH);
+        break;
+      case "open-pinned-cards":
+        this.#navigateMain(PINNED_CARDS_NAVIGATE_PATH);
+        break;
+      case "close-all-pinned-cards":
+        this.#optional<PinnedCardsModule>("PinnedCards")?.closeAll();
         break;
       case "quick-panel":
         ctx.get<QuickNoteModule>("QuickNote").show("ask");
+        break;
+      case "quick-dispatch":
+        ctx.get<QuickNoteModule>("QuickNote").show("dispatch");
         break;
       case "quick-note":
         ctx.get<QuickNoteModule>("QuickNote").show("note");
@@ -474,14 +811,23 @@ export class TrayModule implements Module, DesktopTrayHost {
         power.setAlwaysOn(!power.alwaysOn());
         break;
       }
+      case "set-interface-mode":
+        this.#setInterfaceMode(item.interfaceMode);
+        break;
       case "stop-computer-use-app":
-        if (app)
+        if (item.app)
           ctx
             .get<ComputerDaemonModule>("ComputerDaemon")
-            .stopComputerUseApp(app);
+            .stopComputerUseApp(item.app);
         break;
       case "stop-all-computer-use":
         ctx.get<ComputerDaemonModule>("ComputerDaemon").stopAllComputerUse();
+        break;
+      case "open-about":
+        this.#navigateMain(ABOUT_NAVIGATE_PATH);
+        break;
+      case "open-settings":
+        this.#navigateMain(SETTINGS_NAVIGATE_PATH);
         break;
       case "install-update": {
         const updater = ctx.get<UpdaterModule>("Updater");
@@ -536,6 +882,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         );
         break;
       }
+      case "copy-recent-logs":
+        void this.#copyRecentLogs();
+        break;
       case "send-diagnostics":
         void sendWithPrompts(
           ctx.get<DiagnosticsModule>("Diagnostics").sender,

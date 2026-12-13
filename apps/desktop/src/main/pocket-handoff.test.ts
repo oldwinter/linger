@@ -105,6 +105,8 @@ interface FixtureOptions {
   }>;
   fetcher?: typeof fetch;
   pollIntervalMs?: number;
+  minRefreshGapMs?: number;
+  now?: () => number;
   hudIslandEnabled?: boolean;
   serverUrl?: string | undefined;
   tenantId?: string | undefined;
@@ -188,7 +190,8 @@ async function createFixture(options: FixtureOptions = {}) {
     readHerdrActivity: options.readHerdrActivity ?? (async () => herdrState),
     fetcher: options.fetcher ?? defaultFetcher,
     pollIntervalMs: options.pollIntervalMs ?? 0,
-    minRefreshGapMs: 0,
+    minRefreshGapMs: options.minRefreshGapMs ?? 0,
+    ...(options.now ? { now: options.now } : {}),
   });
   const host = testHost(
     [
@@ -790,7 +793,10 @@ describe("PocketHandoffModule", () => {
     await f.host.stop("quit");
   });
 
-  it("skips background polling and herdr reads while HUD is disabled and toggles polling on hud-island.changed", async () => {
+  it("continues background polling while HUD is disabled so the tray stays authoritative, and pauses on screen lock or auth backoff", async () => {
+    let inboxCalls = 0;
+    let activityCalls = 0;
+    let statusCode = 200;
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
       const url =
         typeof input === "string"
@@ -798,7 +804,28 @@ describe("PocketHandoffModule", () => {
           : input instanceof URL
             ? input.toString()
             : input.url;
-      if (url.includes("/inbox/needs-you")) return jsonResponse(emptyInbox());
+      if (url.includes("/inbox/needs-you")) {
+        inboxCalls += 1;
+        return new Response(JSON.stringify(emptyInbox()), {
+          status: statusCode,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/room-activity")) {
+        activityCalls += 1;
+        return new Response(
+          JSON.stringify({
+            running_room_ids: [],
+            failed_room_ids: [],
+            failed_rooms: [],
+            running_tasks: [],
+          }),
+          {
+            status: statusCode,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
       return jsonResponse({ items: [], page: { has_more: false } });
     });
     const readHerdrActivity = vi.fn(async () => ({
@@ -812,30 +839,29 @@ describe("PocketHandoffModule", () => {
       fetcher,
       readHerdrActivity,
       pollIntervalMs: 30,
+      minRefreshGapMs: 0,
     });
-    await new Promise((r) => setTimeout(r, 90));
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(readHerdrActivity).not.toHaveBeenCalled();
-
-    // Enabling HUD starts polling immediately.
-    f.host.ctx.config.update({
-      hudIsland: { enabled: true, anchor: "top-center" },
+    await vi.waitFor(() => {
+      expect(inboxCalls).toBeGreaterThanOrEqual(2);
+      expect(activityCalls).toBeGreaterThanOrEqual(2);
     });
-    f.bus.emit("hud-island.changed");
-    await vi.waitFor(() => expect(fetcher).toHaveBeenCalled());
     expect(readHerdrActivity).toHaveBeenCalled();
 
-    // Disabling HUD stops polling cleanly.
-    f.host.ctx.config.update({
-      hudIsland: { enabled: false, anchor: "top-center" },
-    });
-    f.bus.emit("hud-island.changed");
+    // Locking the screen stops background polling until unlock.
+    f.screenLock.emit("lock-screen");
     await new Promise((r) => setTimeout(r, 30));
-    const fetchCountAfterDisable = fetcher.mock.calls.length;
-    const herdrCountAfterDisable = readHerdrActivity.mock.calls.length;
+    const inboxAtLock = inboxCalls;
     await new Promise((r) => setTimeout(r, 90));
-    expect(fetcher.mock.calls.length).toBe(fetchCountAfterDisable);
-    expect(readHerdrActivity.mock.calls.length).toBe(herdrCountAfterDisable);
+    expect(inboxCalls).toBe(inboxAtLock);
+
+    // Unlock resumes polling, and a 401 pauses polling via auth backoff.
+    statusCode = 401;
+    f.screenLock.emit("unlock-screen");
+    await vi.waitFor(() => expect(inboxCalls).toBeGreaterThan(inboxAtLock));
+    await new Promise((r) => setTimeout(r, 30));
+    const inboxAfterAuthFail = inboxCalls;
+    await new Promise((r) => setTimeout(r, 90));
+    expect(inboxCalls).toBe(inboxAfterAuthFail);
 
     await f.host.stop("quit");
   });
@@ -1002,6 +1028,275 @@ describe("PocketHandoffModule", () => {
         progressPercent: 65,
       },
     ]);
+
+    await f.host.stop("quit");
+  });
+
+  it("aggregates deduplicated trayActivity across inbox, room-activity, herdr, another-me, and local network-activity", async () => {
+    let now = 1_700_000_000_000;
+    const inbox = {
+      ...emptyInbox(),
+      decisions: [
+        {
+          decision_id: "dec-1",
+          message_id: "msg-1",
+          room_id: "room-ops",
+          room_name: "Ops Control",
+          room_kind: "room",
+          created_at: "2026-12-13T07:00:00Z",
+          snoozed: false,
+          card: {
+            kind: "runtime_permission",
+            status: "pending",
+            version: 1,
+            title: "Run deploy script with sk-1234567890abcdef",
+            requester: { display_name: "Ops Bot" },
+            runtime_permission: {
+              kind: "shell",
+              tool: "bash",
+              title: "rm -rf /tmp/x",
+              input: "rm -rf /tmp/x",
+            },
+          },
+        },
+      ],
+      waiting_work_items: [
+        {
+          work_item: {
+            id: "wi-wait-1",
+            title: "Waiting review",
+            state: "waiting",
+          },
+          snoozed: false,
+        },
+      ],
+      herdr_terminals: [
+        {
+          id: "local/t-blocked",
+          computer_id: COMPUTER,
+          computer_name: "Mac Studio",
+          computer_online: true,
+          address: "t-blocked",
+          machine: "local",
+          turn: 3,
+          status_ms: 4_000,
+          app: "codex",
+          title: "Waiting confirmation",
+          block_reason: "Approve push?",
+          room_id: "room-dev",
+          updated_at: "2026-12-13T07:01:00Z",
+          snoozed: false,
+        },
+      ],
+      due_tracking_items: [
+        {
+          id: "trk-1",
+          kind: "reminder",
+          content: "Review PR #954 before release",
+          due_at: "2026-12-13T06:00:00Z",
+          due_text: "Today 14:00",
+          source_ref: "room-ops",
+          overdue: true,
+          created_at: "2026-12-12T06:00:00Z",
+          updated_at: "2026-12-12T06:00:00Z",
+          snoozed: false,
+        },
+        {
+          id: "trk-snoozed",
+          kind: "reminder",
+          content: "Snoozed item",
+          due_at: "2026-12-13T06:00:00Z",
+          source_ref: "room-ops",
+          overdue: false,
+          created_at: "2026-12-12T06:00:00Z",
+          updated_at: "2026-12-12T06:00:00Z",
+          snoozed: true,
+        },
+      ],
+    };
+    const roomActivity = {
+      running_room_ids: ["room-covered", "room-uncovered"],
+      failed_room_ids: ["room-failed"],
+      failed_rooms: [
+        {
+          room_id: "room-failed",
+          run_id: "run-failed",
+          status_room_id: "room-failed",
+          agent_actor_id: "agent-1",
+          agent_display_name: "Scout",
+          failed_at: "2026-12-13T07:00:00Z",
+          attempt_count: 1,
+          visibility_title: "Rate limit exceeded",
+        },
+      ],
+      running_tasks: [
+        {
+          task_id: "task-1",
+          work_item_id: "wi-1",
+          title: "Audit sidebar metrics",
+          origin_room_id: "room-covered",
+          assignee_agent_id: "agent-linger",
+          assignee_name: "Linger",
+          assignee_room_id: "room-linger",
+          started_at: "2026-12-13T06:30:00Z",
+          status: "running",
+        },
+        {
+          task_id: "task-2",
+          work_item_id: "wi-2",
+          title: "Draft release changelog",
+          origin_room_id: "room-covered",
+          assignee_agent_id: "agent-writer",
+          assignee_name: "Writer",
+          started_at: "2026-12-13T06:45:00Z",
+          status: "waiting_for_approval",
+        },
+      ],
+    };
+    const networkSnapshot = {
+      confirm: true,
+      pending: [
+        {
+          id: "net-p1",
+          at: now - 5_000,
+          source: "search",
+          kind: "query",
+          target: "example.com",
+          boundary: "internet",
+          sent: 128,
+          received: 0,
+          estimated: false,
+          state: "pending",
+        },
+      ],
+      events: [
+        {
+          id: "net-e1",
+          at: now - 10_000,
+          source: "model",
+          kind: "prompt",
+          target: "api.example.com",
+          boundary: "internet",
+          sent: 500,
+          received: 1_200,
+          estimated: false,
+          state: "complete",
+        },
+      ],
+    };
+
+    const f = await createFixture({
+      hudIslandEnabled: false,
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
+      now: () => now,
+      minRefreshGapMs: 1_000,
+      readHerdrActivity: async () => ({
+        available: true,
+        workingCount: 1,
+        blockedCount: 1,
+        primaryLabel: "codex",
+        terminals: [
+          // Duplicate of inbox blocked terminal on same local computer -> must deduplicate!
+          {
+            address: "t-blocked",
+            label: "codex",
+            status: "blocked",
+            detail: "Approve push?",
+            isRemote: false,
+          },
+          {
+            address: "t-work",
+            label: "claude",
+            status: "working",
+            detail: "Running tests",
+            isRemote: false,
+          },
+        ],
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/inbox/needs-you")) return jsonResponse(inbox);
+        if (url.includes("/room-activity")) return jsonResponse(roomActivity);
+        if (url.includes("/v0/local/network-activity"))
+          return jsonResponse(networkSnapshot);
+        if (url.includes("/another-me"))
+          return jsonResponse({ room_id: "room-linger", agent_actor_id: "a1" });
+        if (url.includes("/rooms")) {
+          return jsonResponse({
+            items: [
+              {
+                id: "room-linger",
+                kind: "direct",
+                name: "Direct",
+                direct_peer: { kind: "agent", display_name: "Linger" },
+              },
+              {
+                id: "room-uncovered",
+                kind: "room",
+                name: "Architecture Review",
+              },
+            ],
+          });
+        }
+        return jsonResponse({});
+      },
+    });
+    await f.module.refreshNow();
+
+    const tray = f.module.snapshot().trayActivity;
+    // needsYouCount = 1 decision + 1 deduplicated blocked terminal + 1 unsnoozed tracking + 1 failed room = 4
+    // (waiting_work_items is kept separate in waitingWorkItemsCount!)
+    expect(tray.needsYouCount).toBe(4);
+    expect(tray.waitingWorkItemsCount).toBe(1);
+    // runningCount = max(2 tasks + 1 uncovered room, 1 local daemon) + 1 herdr working = 4
+    expect(tray.runningCount).toBe(4);
+    expect(tray.anotherMeName).toBe("Linger");
+    expect(tray.herdrAvailable).toBe(true);
+    expect(tray.terminals).toHaveLength(2);
+    expect(tray.terminals[0]).toMatchObject({
+      address: "t-blocked",
+      status: "blocked",
+      computerId: COMPUTER,
+    });
+    expect(tray.needsYouItems.map((i) => i.kind)).toEqual([
+      "decision",
+      "terminal",
+      "tracking",
+      "failed_room",
+    ]);
+    // Secret token must be stripped from decision preview title.
+    expect(tray.needsYouItems[0]?.title).not.toContain("sk-1234567890abcdef");
+    expect(tray.runningItems.map((i) => i.kind)).toEqual([
+      "task",
+      "task",
+      "room",
+      "terminal",
+    ]);
+    expect(tray.runningItems[2]).toMatchObject({
+      kind: "room",
+      title: "Architecture Review",
+      roomId: "room-uncovered",
+    });
+    expect(tray.networkPrivacy).toEqual({
+      available: true,
+      localOnly: false,
+      pendingApprovals: 1,
+      offDeviceBytes: 1_700,
+    });
+
+    // refreshIfStale skips within threshold and refreshes once stale.
+    const syncAt = f.module.snapshot().lastInboxSyncAt!;
+    now += 1_500;
+    await f.module.refreshIfStale(3_000);
+    expect(f.module.snapshot().lastInboxSyncAt).toBe(syncAt);
+    now += 2_000;
+    await f.module.refreshIfStale(3_000);
+    expect(f.module.snapshot().lastInboxSyncAt).toBe(now);
 
     await f.host.stop("quit");
   });

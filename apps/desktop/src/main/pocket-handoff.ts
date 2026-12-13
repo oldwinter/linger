@@ -7,6 +7,7 @@ import type {
   HudNeedsYouItem,
   HudRiskTier,
 } from "../shared/hud-island.js";
+import type { ComputerDaemonModule } from "./computer-daemon.js";
 import type { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import type {
   HerdrCoreActivitySummary,
@@ -14,6 +15,52 @@ import type {
 } from "./herdr-core/types.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { StatusModule } from "./status.js";
+import {
+  applyRoomsPageToDropTargets,
+  buildLiveTrayActivity,
+  DEFAULT_AGENT_LABEL,
+  EMPTY_NETWORK_PRIVACY,
+  findUncoveredRunningRoomIds,
+  isLoopbackServerUrl,
+  mergeLiveTerminals,
+  parseDueTrackingItems,
+  parseInboxBlockedTerminals,
+  parseRoomActivitySnapshot,
+  sanitizeAvatarKey,
+  sanitizeLiveActivityLabel,
+  sanitizeTextLine,
+  sanitizeTrayText,
+  summarizeNetworkPrivacy,
+  type LiveNeedsYouDecisionPreview,
+  type LiveNeedsYouFailedRoomPreview,
+  type LiveNeedsYouPreviewItem,
+  type LiveNeedsYouTerminalPreview,
+  type LiveNeedsYouTrackingPreview,
+  type LiveNetworkPrivacySummary,
+  type LiveRunningPreviewItem,
+  type LiveRunningRoomPreview,
+  type LiveRunningTaskPreview,
+  type LiveRunningTerminalPreview,
+  type LiveTerminalPreviewItem,
+  type LiveTrayActivitySnapshot,
+} from "./live-tray-activity.js";
+
+export { sanitizeAvatarKey, sanitizeLiveActivityLabel, sanitizeTrayText };
+
+export type {
+  LiveNeedsYouDecisionPreview,
+  LiveNeedsYouFailedRoomPreview,
+  LiveNeedsYouPreviewItem,
+  LiveNeedsYouTerminalPreview,
+  LiveNeedsYouTrackingPreview,
+  LiveNetworkPrivacySummary,
+  LiveRunningPreviewItem,
+  LiveRunningRoomPreview,
+  LiveRunningTaskPreview,
+  LiveRunningTerminalPreview,
+  LiveTerminalPreviewItem,
+  LiveTrayActivitySnapshot,
+};
 
 type Schemas = components["schemas"];
 type AnotherMe = Schemas["AnotherMe"];
@@ -23,7 +70,9 @@ type DesktopHandoffStateResponse = Schemas["DesktopHandoffStateResponse"];
 type LiveActivityRiskTier = Schemas["LiveActivityRiskTier"];
 type NeedsYouInboxDecisionItem = Schemas["NeedsYouInboxDecisionItem"];
 type NeedsYouInboxResponse = Schemas["NeedsYouInboxResponse"];
+type NetworkActivitySnapshot = Schemas["NetworkActivitySnapshot"];
 type RoomPage = Schemas["RoomPage"];
+type TenantRoomActivity = Schemas["TenantRoomActivity"];
 
 export type ScreenLockEvent = "lock-screen" | "unlock-screen";
 
@@ -56,6 +105,7 @@ export interface PocketHandoffSnapshot {
   readonly herdrWorkingCount: number;
   readonly herdrBlockedCount: number;
   readonly lastInboxSyncAt?: number;
+  readonly trayActivity: LiveTrayActivitySnapshot;
 }
 
 export interface PocketHandoffOptions {
@@ -72,16 +122,13 @@ export interface PocketHandoffOptions {
   readonly now?: () => number;
 }
 
-const DEFAULT_POLL_INTERVAL_MS = 20_000;
+const DEFAULT_POLL_INTERVAL_MS = 18_000;
 const DEFAULT_MIN_REFRESH_GAP_MS = 2_500;
 const DEFAULT_LOCK_REFRESH_TIMEOUT_MS = 1_200;
 const DEFAULT_HANDOFF_TIMEOUT_MS = 1_800;
 const DEFAULT_INBOX_TIMEOUT_MS = 8_000;
 const DROP_TARGETS_TTL_MS = 60_000;
-const MAX_AGENT_LABEL_LENGTH = 32;
-const MAX_AVATAR_KEY_LENGTH = 128;
 const MAX_SUMMARY_LINE_LENGTH = 140;
-const DEFAULT_AGENT_LABEL = "Another Me";
 
 const RISK_ORDER: Readonly<Record<HudRiskTier, number>> = {
   none: 0,
@@ -98,28 +145,6 @@ const INLINE_DECISION_KINDS = new Set<string>([
   "room_creation",
   "external_access_request",
 ]);
-
-const CONTROL_CHARS_RE =
-  // eslint-disable-next-line no-control-regex
-  /[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /\bBearer\s+[A-Za-z0-9._~+/=-]+/giu,
-  /\bsk-[A-Za-z0-9_-]{8,}\b/gu,
-  /\bgh[pousr]_[A-Za-z0-9_]{8,}\b/gu,
-  /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/gu,
-  /\bAKIA[0-9A-Z]{16}\b/gu,
-  /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b/gu,
-  /\b(?:api[_-]?key|token|secret|password|passwd|cookie)\s*[:=]\s*\S+/giu,
-];
-
-const PATH_OR_URL_PATTERNS: readonly RegExp[] = [
-  /https?:\/\/\S+/giu,
-  /(?:^|(?<=\s))~\/[^\s"'`]+/gu,
-  /(?:^|(?<=\s))\/(?:Users|home|var|tmp|etc|opt|private|Applications|Library|Volumes)\/[^\s"'`]+/gu,
-  /(?:^|(?<=\s))\/[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+/gu,
-  /(?:^|(?<=\s))[A-Za-z]:\\[^\s"'`]+/gu,
-];
 
 const DESTRUCTIVE_COMMAND_RE =
   /(?:\brm\b|\brmdir\b|\bsudo\b|\bdoas\b|\bchmod\b|\bchown\b|\bmkfs\b|\bdd\s+if=|\bdiskutil\s+erase\b|\bgit\s+push\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\btruncate\s+table\b|\b(?:curl|wget|nc|netcat|ncat|socat|ssh|scp|sftp)\b|\b(?:bash|sh|zsh|dash|fish)\s+-[a-z]*c\b|\bpython3?\s+-[a-z]*c\b|\bnode\s+-[a-z]*e\b|\b(?:perl|ruby)\s+-[a-z]*e\b|\beval\b|\bkill\s+-9\b|\bpkill\b|\bkillall\b|\bshutdown\b|\breboot\b)/iu;
@@ -262,52 +287,6 @@ function hasUnsafeRuntimePermissionInput(raw: string): boolean {
   };
 
   return walk(parsed, 0);
-}
-
-/**
- * Strips secrets, URLs, raw filesystem paths, and control characters from an
- * Agent label and trims it strictly to `<= 32` characters for lock-screen
- * Live Activity payloads.
- */
-export function sanitizeLiveActivityLabel(
-  raw: string | undefined | null,
-  fallback = DEFAULT_AGENT_LABEL,
-): string {
-  const cleaned = sanitizeTextLine(raw, MAX_AGENT_LABEL_LENGTH);
-  return cleaned || fallback;
-}
-
-export function sanitizeAvatarKey(
-  raw: string | undefined | null,
-): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.replace(CONTROL_CHARS_RE, "").trim();
-  if (!trimmed || trimmed.length > MAX_AVATAR_KEY_LENGTH) return undefined;
-  if (/[/\\]|\s/u.test(trimmed)) return undefined;
-  return trimmed;
-}
-
-function sanitizeTextLine(
-  raw: string | undefined | null,
-  maxLength: number,
-): string {
-  if (typeof raw !== "string") return "";
-  let text = raw.replace(CONTROL_CHARS_RE, " ");
-  for (const pattern of SECRET_PATTERNS) {
-    text = text.replace(pattern, "");
-  }
-  for (const pattern of PATH_OR_URL_PATTERNS) {
-    text = text.replace(pattern, "");
-  }
-  text = text.replace(/\s+/gu, " ").trim();
-  if (!text) return "";
-  const chars = [...text];
-  if (chars.length <= maxLength) return text;
-  if (maxLength <= 1) return chars.slice(0, maxLength).join("");
-  return `${chars
-    .slice(0, maxLength - 1)
-    .join("")
-    .trimEnd()}…`;
 }
 
 /**
@@ -511,14 +490,24 @@ export class PocketHandoffModule implements Module {
   #refreshInFlight: Promise<void> | undefined;
   #handoffQueue: Promise<void> = Promise.resolve();
 
+  #herdrAvailable = false;
   #herdrWorkingCount = 0;
   #herdrBlockedCount = 0;
   #herdrPrimaryLabel: string | undefined;
   #herdrTerminals: readonly HerdrCoreActivityTerminal[] = [];
   #needsYouItems: HudNeedsYouItem[] = [];
+  #dueTrackingItems: LiveNeedsYouTrackingPreview[] = [];
   #inboxBlockedTerminals: HudActiveAgentItem[] = [];
   #waitingWorkItemsCount = 0;
   #inboxBlockedTerminalsCount = 0;
+  #runningTasks: readonly LiveRunningTaskPreview[] = [];
+  #runningTaskRoomCoverage: ReadonlySet<string> = new Set<string>();
+  #runningRoomIds: readonly string[] = [];
+  #failedRooms: readonly LiveNeedsYouFailedRoomPreview[] = [];
+  #roomDisplayNames = new Map<string, string>();
+  #anotherMeRoomId: string | undefined;
+  #anotherMeName: string | undefined;
+  #networkPrivacy: LiveNetworkPrivacySummary = EMPTY_NETWORK_PRIVACY;
   #dropTargets: HudDropTarget[] = [];
 
   // Session burst progress tracking for active runs.
@@ -554,7 +543,7 @@ export class PocketHandoffModule implements Module {
       this.#updateBurstProgress();
       this.#emitUpdated();
       this.#schedulePoll();
-      if (this.#isHudEnabled()) {
+      if (this.#canQueryServer()) {
         void this.#refreshIfNeeded(false);
       }
     };
@@ -568,8 +557,8 @@ export class PocketHandoffModule implements Module {
       this.#emitUpdated();
       this.#schedulePoll();
       if (
-        this.#isHudEnabled() &&
-        (status.tone === "online" || status.tone === "busy")
+        (status.tone === "online" || status.tone === "busy") &&
+        this.#canQueryServer()
       ) {
         void this.#refreshIfNeeded(false);
       }
@@ -586,8 +575,6 @@ export class PocketHandoffModule implements Module {
           if (this.#canQueryServer()) {
             void this.#refreshIfNeeded(true);
           }
-        } else {
-          this.#clearPollTimer();
         }
       }),
       ctx.bus.on("server.changed", () => {
@@ -595,9 +582,22 @@ export class PocketHandoffModule implements Module {
         this.#lastInboxSyncAt = undefined;
         this.#lastTargetsSyncAt = undefined;
         this.#dropTargets = [];
+        this.#needsYouItems = [];
+        this.#dueTrackingItems = [];
+        this.#inboxBlockedTerminals = [];
+        this.#inboxBlockedTerminalsCount = 0;
+        this.#waitingWorkItemsCount = 0;
+        this.#runningTasks = [];
+        this.#runningTaskRoomCoverage = new Set<string>();
+        this.#runningRoomIds = [];
+        this.#failedRooms = [];
+        this.#roomDisplayNames.clear();
+        this.#anotherMeRoomId = undefined;
+        this.#anotherMeName = undefined;
+        this.#networkPrivacy = EMPTY_NETWORK_PRIVACY;
         this.#emitUpdated();
         this.#schedulePoll();
-        if (this.#isHudEnabled() && this.#canQueryServer()) {
+        if (this.#canQueryServer()) {
           void this.#refreshIfNeeded(true);
         }
       }),
@@ -612,7 +612,7 @@ export class PocketHandoffModule implements Module {
 
     this.#updateBurstProgress();
     this.#schedulePoll();
-    if (this.#isHudEnabled() && this.#canQueryServer()) {
+    if (this.#canQueryServer()) {
       void this.#refreshIfNeeded(true);
     }
   }
@@ -631,10 +631,8 @@ export class PocketHandoffModule implements Module {
   }
 
   snapshot(): PocketHandoffSnapshot {
-    const blockedTerminalsCount = Math.max(
-      this.#inboxBlockedTerminalsCount,
-      this.#herdrBlockedCount,
-    );
+    const trayActivity = this.#buildTrayActivity();
+    const blockedTerminalsCount = this.#deduplicatedBlockedTerminalsCount();
     return {
       locked: this.#screenLocked,
       lockedHandoffActive: this.#lockedHandoffActive,
@@ -651,7 +649,60 @@ export class PocketHandoffModule implements Module {
       ...(this.#lastInboxSyncAt !== undefined
         ? { lastInboxSyncAt: this.#lastInboxSyncAt }
         : {}),
+      trayActivity,
     };
+  }
+
+  #buildMergedTerminals(): readonly LiveTerminalPreviewItem[] {
+    return mergeLiveTerminals({
+      computerId: this.#ctx?.config.get().computerId,
+      herdrTerminals: this.#herdrTerminals,
+      inboxBlockedTerminals: this.#inboxBlockedTerminals,
+    });
+  }
+
+  #deduplicatedBlockedTerminalsCount(): number {
+    const mergedBlocked = this.#buildMergedTerminals().filter(
+      (item) => item.status === "blocked",
+    ).length;
+    return Math.max(
+      mergedBlocked,
+      this.#inboxBlockedTerminalsCount,
+      this.#herdrBlockedCount,
+    );
+  }
+
+  #computeRunningCount(): number {
+    const uncoveredRooms = findUncoveredRunningRoomIds(
+      this.#runningRoomIds,
+      this.#runningTaskRoomCoverage,
+    ).length;
+    const teamhubRunning = this.#runningTasks.length + uncoveredRooms;
+    return (
+      Math.max(teamhubRunning, this.#runningTaskCount()) +
+      this.#herdrWorkingCount
+    );
+  }
+
+  #buildTrayActivity(): LiveTrayActivitySnapshot {
+    return buildLiveTrayActivity({
+      needsYouItems: this.#needsYouItems,
+      dueTrackingItems: this.#dueTrackingItems,
+      failedRooms: this.#failedRooms,
+      runningTasks: this.#runningTasks,
+      runningRoomIds: this.#runningRoomIds,
+      runningTaskRoomCoverage: this.#runningTaskRoomCoverage,
+      roomDisplayNames: this.#roomDisplayNames,
+      mergedTerminals: this.#buildMergedTerminals(),
+      inboxBlockedTerminalsCount: this.#inboxBlockedTerminalsCount,
+      herdrBlockedCount: this.#herdrBlockedCount,
+      herdrWorkingCount: this.#herdrWorkingCount,
+      herdrAvailable: this.#herdrAvailable,
+      localDaemonRunning: this.#runningTaskCount(),
+      waitingWorkItemsCount: this.#waitingWorkItemsCount,
+      anotherMeName: this.#anotherMeName,
+      networkPrivacy: this.#networkPrivacy,
+    });
   }
 
   #buildActiveAgents(): readonly HudActiveAgentItem[] {
@@ -710,16 +761,14 @@ export class PocketHandoffModule implements Module {
   }
 
   buildSummary(): LiveActivitySummary {
-    const runningTasks = this.#runningTaskCount();
-    const activeCount = runningTasks + this.#herdrWorkingCount;
-    const blockedTerminals = Math.max(
-      this.#inboxBlockedTerminalsCount,
-      this.#herdrBlockedCount,
-    );
+    const activeCount = this.#computeRunningCount();
+    const blockedTerminals = this.#deduplicatedBlockedTerminalsCount();
     const needsYouCount =
       this.#needsYouItems.length +
       this.#waitingWorkItemsCount +
-      blockedTerminals;
+      blockedTerminals +
+      this.#dueTrackingItems.length +
+      this.#failedRooms.length;
 
     let riskTier: LiveActivityRiskTier = "none";
     for (const item of this.#needsYouItems) {
@@ -727,7 +776,12 @@ export class PocketHandoffModule implements Module {
     }
     if (riskTier === "none" && blockedTerminals > 0) {
       riskTier = "medium";
-    } else if (riskTier === "none" && this.#waitingWorkItemsCount > 0) {
+    } else if (
+      riskTier === "none" &&
+      (this.#waitingWorkItemsCount > 0 ||
+        this.#dueTrackingItems.length > 0 ||
+        this.#failedRooms.length > 0)
+    ) {
       riskTier = "low";
     }
 
@@ -769,6 +823,17 @@ export class PocketHandoffModule implements Module {
   async refreshNow(): Promise<void> {
     this.#authBackoff = false;
     await this.#refreshIfNeeded(true);
+  }
+
+  async refreshIfStale(maxAgeMs = 3_000): Promise<void> {
+    if (!this.#canQueryServer()) return;
+    if (
+      this.#lastInboxSyncAt !== undefined &&
+      this.#now() - this.#lastInboxSyncAt < maxAgeMs
+    ) {
+      return;
+    }
+    await this.#refreshIfNeeded(false);
   }
 
   async ensureDropTargets(): Promise<readonly HudDropTarget[]> {
@@ -822,16 +887,11 @@ export class PocketHandoffModule implements Module {
   }
 
   #shouldPoll(): boolean {
-    return (
-      !this.#stopped &&
-      !this.#screenLocked &&
-      this.#isHudEnabled() &&
-      this.#canQueryServer()
-    );
+    return !this.#stopped && !this.#screenLocked && this.#canQueryServer();
   }
 
   #updateBurstProgress(): void {
-    const activeCount = this.#runningTaskCount() + this.#herdrWorkingCount;
+    const activeCount = this.#computeRunningCount();
     if (activeCount > 0) {
       if (this.#previousActiveCount === 0) {
         this.#burstCompleted = 0;
@@ -931,6 +991,7 @@ export class PocketHandoffModule implements Module {
 
     const herdr = await this.#readHerdrActivity();
     if (this.#stopped) return;
+    this.#herdrAvailable = Boolean(herdr.available);
     this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
     this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
     this.#herdrPrimaryLabel = herdr.primaryLabel;
@@ -962,100 +1023,140 @@ export class PocketHandoffModule implements Module {
       return;
     }
 
-    try {
-      const url = new URL(
-        `/v0/tenants/${encodeURIComponent(tenantId)}/inbox/needs-you`,
-        serverUrl,
-      );
-      const response = await this.#fetch(url, {
+    const encodedTenant = encodeURIComponent(tenantId);
+    const headers = { accept: "application/json", cookie };
+    const fetchJson = async (pathname: string): Promise<Response> =>
+      this.#fetch(new URL(pathname, serverUrl), {
         method: "GET",
-        headers: {
-          accept: "application/json",
-          cookie,
-        },
+        headers,
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (this.#stopped) return;
-      if (response.status === 401 || response.status === 403) {
-        this.#authenticated = false;
-        this.#authBackoff = true;
-        this.#clearPollTimer();
-        this.#emitUpdated();
-        return;
-      }
-      if (!response.ok) {
-        this.#emitUpdated();
-        return;
-      }
-      const body = (await response.json()) as Partial<NeedsYouInboxResponse>;
-      this.#authenticated = true;
-      this.#lastInboxSyncAt = this.#now();
 
-      const decisions = Array.isArray(body.decisions)
-        ? body.decisions
-            .filter(
-              (item) =>
-                item != null &&
-                typeof item === "object" &&
-                !item.snoozed &&
-                item.card?.status === "pending",
+    const isLocalServer = isLoopbackServerUrl(serverUrl);
+    const [inboxSettled, activitySettled, networkSettled, daemonNetwork] =
+      await Promise.all([
+        fetchJson(`/v0/tenants/${encodedTenant}/inbox/needs-you`).then(
+          (res) => ({ ok: true as const, res }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+        fetchJson(`/v0/tenants/${encodedTenant}/room-activity`).then(
+          (res) => ({ ok: true as const, res }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+        isLocalServer
+          ? fetchJson("/v0/local/network-activity").then(
+              (res) => ({ ok: true as const, res }),
+              (error: unknown) => ({ ok: false as const, error }),
             )
-            .map(toHudNeedsYouItem)
-        : [];
-      const waitingItems = Array.isArray(body.waiting_work_items)
-        ? body.waiting_work_items.filter((item) => !item.snoozed).length
-        : (body.counts?.waiting ?? 0);
-      const localComputerId = ctx.config.get().computerId;
-      const unsnoozedTerminals = Array.isArray(body.herdr_terminals)
-        ? body.herdr_terminals.filter((item) => !item.snoozed)
-        : [];
-      const blockedHerdr = unsnoozedTerminals.length;
-      this.#inboxBlockedTerminals = unsnoozedTerminals
-        .slice(0, 6)
-        .map((item): HudActiveAgentItem => {
-          const label = sanitizeLiveActivityLabel(
-            item.app || item.name || item.title,
-            DEFAULT_AGENT_LABEL,
-          );
-          const detail =
-            sanitizeTextLine(
-              item.block_reason || item.tail || item.title,
-              96,
-            ) || undefined;
-          const machine =
-            sanitizeLiveActivityLabel(item.machine || item.computer_name, "") ||
-            undefined;
-          const isRemote = Boolean(
-            (item.computer_id &&
-              localComputerId &&
-              item.computer_id !== localComputerId) ||
-            (item.machine && item.machine !== "local"),
-          );
-          return {
-            id: item.id,
-            label,
-            status: "blocked",
-            terminal: { computerId: item.computer_id, address: item.address },
-            ...(detail ? { detail } : {}),
-            ...(machine ? { machine } : {}),
-            isRemote,
-            ...(item.room_id ? { roomId: item.room_id } : {}),
-          };
-        });
+          : Promise.resolve(undefined),
+        isLocalServer
+          ? this.#readDaemonNetworkSnapshot()
+          : Promise.resolve(null),
+      ]);
+    if (this.#stopped) return;
 
-      this.#needsYouItems = decisions;
-      this.#waitingWorkItemsCount = Math.max(0, waitingItems);
-      this.#inboxBlockedTerminalsCount = Math.max(0, blockedHerdr);
-    } catch (error) {
+    if (
+      (inboxSettled.ok &&
+        (inboxSettled.res.status === 401 || inboxSettled.res.status === 403)) ||
+      (activitySettled.ok &&
+        (activitySettled.res.status === 401 ||
+          activitySettled.res.status === 403))
+    ) {
+      this.#authenticated = false;
+      this.#authBackoff = true;
+      this.#clearPollTimer();
+      this.#emitUpdated();
+      return;
+    }
+
+    const localComputerId = ctx.config.get().computerId;
+    let syncedAny = false;
+
+    if (inboxSettled.ok) {
+      if (inboxSettled.res.ok) {
+        try {
+          const body =
+            (await inboxSettled.res.json()) as Partial<NeedsYouInboxResponse>;
+          if (this.#stopped) return;
+          syncedAny = true;
+          this.#authenticated = true;
+
+          const decisions = Array.isArray(body.decisions)
+            ? body.decisions
+                .filter(
+                  (item) =>
+                    item != null &&
+                    typeof item === "object" &&
+                    !item.snoozed &&
+                    item.card?.status === "pending",
+                )
+                .map(toHudNeedsYouItem)
+            : [];
+          const waitingItems = Array.isArray(body.waiting_work_items)
+            ? body.waiting_work_items.filter((item) => !item.snoozed).length
+            : (body.counts?.waiting ?? 0);
+          const parsedBlocked = parseInboxBlockedTerminals(
+            body.herdr_terminals,
+            localComputerId,
+          );
+          this.#inboxBlockedTerminals = parsedBlocked.items;
+          const blockedHerdr = parsedBlocked.count;
+
+          this.#dueTrackingItems = parseDueTrackingItems(
+            body.due_tracking_items,
+          );
+
+          this.#needsYouItems = decisions;
+          this.#waitingWorkItemsCount = Math.max(0, waitingItems);
+          this.#inboxBlockedTerminalsCount = Math.max(0, blockedHerdr);
+        } catch (error) {
+          ctx.log.warn("pocket_handoff.inbox_refresh_failed", {
+            error: String(error),
+          });
+        }
+      }
+    } else {
       ctx.log.warn("pocket_handoff.inbox_refresh_failed", {
-        error: String(error),
+        error: String(inboxSettled.error),
       });
+    }
+
+    if (activitySettled.ok && activitySettled.res.ok) {
+      try {
+        const body =
+          (await activitySettled.res.json()) as Partial<TenantRoomActivity>;
+        if (this.#stopped) return;
+        syncedAny = true;
+        this.#authenticated = true;
+        const parsed = parseRoomActivitySnapshot(body, this.#roomDisplayNames);
+        this.#runningRoomIds = parsed.runningRoomIds;
+        this.#runningTasks = parsed.runningTasks;
+        this.#runningTaskRoomCoverage = parsed.runningTaskRoomCoverage;
+        this.#failedRooms = parsed.failedRooms;
+      } catch (error) {
+        ctx.log.warn("pocket_handoff.room_activity_refresh_failed", {
+          error: String(error),
+        });
+      }
+    }
+
+    if (isLocalServer) {
+      await this.#updateNetworkPrivacy(networkSettled, daemonNetwork);
+      if (this.#stopped) return;
+    } else {
+      this.#networkPrivacy = EMPTY_NETWORK_PRIVACY;
+    }
+
+    if (syncedAny) {
+      this.#lastInboxSyncAt = this.#now();
+      this.#updateBurstProgress();
     }
 
     if (
       !skipTargets &&
       !this.#stopped &&
+      syncedAny &&
       (this.#lastTargetsSyncAt === undefined ||
         this.#now() - this.#lastTargetsSyncAt > DROP_TARGETS_TTL_MS)
     ) {
@@ -1063,6 +1164,40 @@ export class PocketHandoffModule implements Module {
     }
 
     this.#emitUpdated();
+  }
+
+  async #readDaemonNetworkSnapshot(): Promise<unknown[] | null> {
+    if (!this.#ctx) return null;
+    try {
+      const daemon = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
+      if (typeof daemon.networkActivity?.snapshot !== "function") return null;
+      return await daemon.networkActivity.snapshot(false);
+    } catch {
+      return null;
+    }
+  }
+
+  async #updateNetworkPrivacy(
+    serverSettled:
+      | { readonly ok: true; readonly res: Response }
+      | { readonly ok: false; readonly error: unknown }
+      | undefined,
+    daemonEvents: unknown[] | null,
+  ): Promise<void> {
+    let serverBody: Partial<NetworkActivitySnapshot> | undefined;
+    if (serverSettled?.ok && serverSettled.res.ok) {
+      try {
+        serverBody =
+          (await serverSettled.res.json()) as Partial<NetworkActivitySnapshot>;
+      } catch {
+        serverBody = undefined;
+      }
+    }
+    this.#networkPrivacy = summarizeNetworkPrivacy(
+      serverBody,
+      daemonEvents,
+      this.#now(),
+    );
   }
 
   async #fetchDropTargets(): Promise<void> {
@@ -1081,6 +1216,7 @@ export class PocketHandoffModule implements Module {
     const headers = { accept: "application/json", cookie };
     const targets: HudDropTarget[] = [];
     const seen = new Set<string>();
+    let anotherMeRoomId: string | undefined;
 
     try {
       const anotherMeResponse = await this.#fetch(
@@ -1098,10 +1234,12 @@ export class PocketHandoffModule implements Module {
       if (anotherMeResponse.ok) {
         const anotherMe = (await anotherMeResponse.json()) as AnotherMe;
         if (anotherMe.room_id) {
+          anotherMeRoomId = anotherMe.room_id;
+          this.#anotherMeRoomId = anotherMe.room_id;
           seen.add(anotherMe.room_id);
           targets.push({
             roomId: anotherMe.room_id,
-            label: DEFAULT_AGENT_LABEL,
+            label: this.#anotherMeName || DEFAULT_AGENT_LABEL,
             isDefault: true,
           });
         }
@@ -1113,7 +1251,7 @@ export class PocketHandoffModule implements Module {
     try {
       const roomsResponse = await this.#fetch(
         new URL(
-          `/v0/tenants/${encodeURIComponent(tenantId)}/rooms?limit=20`,
+          `/v0/tenants/${encodeURIComponent(tenantId)}/rooms?limit=50`,
           serverUrl,
         ),
         {
@@ -1125,21 +1263,14 @@ export class PocketHandoffModule implements Module {
       );
       if (roomsResponse.ok) {
         const page = (await roomsResponse.json()) as Partial<RoomPage>;
-        for (const room of page.items ?? []) {
-          if (!room?.id || seen.has(room.id)) continue;
-          if (room.kind === "thread") continue;
-          seen.add(room.id);
-          const label =
-            room.direct_peer?.kind === "agent" && room.direct_peer.display_name
-              ? room.direct_peer.display_name
-              : room.name;
-          targets.push({
-            roomId: room.id,
-            label: sanitizeLiveActivityLabel(label, room.name || "Room"),
-            ...(targets.length === 0 ? { isDefault: true } : {}),
-          });
-          if (targets.length >= 12) break;
-        }
+        const resolved = applyRoomsPageToDropTargets({
+          page,
+          targets,
+          seen,
+          roomDisplayNames: this.#roomDisplayNames,
+          anotherMeRoomId: anotherMeRoomId ?? this.#anotherMeRoomId,
+        });
+        if (resolved) this.#anotherMeName = resolved;
       }
     } catch {
       // Keep any targets collected so far.
@@ -1237,7 +1368,7 @@ export class PocketHandoffModule implements Module {
       this.#authBackoff = false;
       this.#emitUpdated();
       this.#schedulePoll();
-      if (this.#isHudEnabled() && this.#canQueryServer()) {
+      if (this.#canQueryServer()) {
         void this.#refreshIfNeeded(true);
       }
     });
@@ -1325,6 +1456,7 @@ export class PocketHandoffModule implements Module {
       herdrWorkingCount: this.#herdrWorkingCount,
       herdrBlockedCount: this.#herdrBlockedCount,
       inboxBlockedTerminalsCount: this.#inboxBlockedTerminalsCount,
+      trayActivity: this.#buildTrayActivity(),
     });
   }
 

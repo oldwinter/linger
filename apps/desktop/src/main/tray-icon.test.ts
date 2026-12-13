@@ -152,6 +152,52 @@ describe("renderTrayIcon", () => {
     expect(markAt(darkRows)[3]).toBeGreaterThan(200);
   });
 
+  it("cuts a monochrome Needs You indicator dot on macOS template icons and an amber dot on non-macOS tiles", () => {
+    const macIdle = renderTrayIcon({
+      tone: "online",
+      size: 32,
+      template: true,
+      artwork: artwork(32),
+      needsYouActive: false,
+    });
+    const macNeedsYou = renderTrayIcon({
+      tone: "online",
+      size: 32,
+      template: true,
+      artwork: artwork(32),
+      needsYouActive: true,
+    });
+    expect(macNeedsYou.equals(macIdle)).toBe(false);
+
+    // Monochrome template contract holds: every RGB channel stays 0 (ink black)
+    // and the bottom-right indicator dot center (12.6 * 2 = 25) is opaque.
+    const macRows = pixels(macNeedsYou);
+    for (let y = 0; y < 32; y++)
+      for (let x = 0; x < 32; x++) {
+        const idx = y * (32 * 4 + 1) + 1 + x * 4;
+        expect(macRows[idx]! + macRows[idx + 1]! + macRows[idx + 2]!).toBe(0);
+      }
+    const dotIdx = 25 * (32 * 4 + 1) + 1 + 25 * 4;
+    expect(macRows[dotIdx + 3]).toBeGreaterThan(200);
+
+    // Non-macOS tile uses the attention amber (#F59E0B) dot when Needs You is active.
+    const tileRows = pixels(
+      renderTrayIcon({
+        tone: "online",
+        size: 32,
+        template: false,
+        artwork: artwork(32),
+        needsYouActive: true,
+      }),
+    );
+    const tileDotIdx = 26 * (32 * 4 + 1) + 1 + 26 * 4;
+    expect([
+      tileRows[tileDotIdx],
+      tileRows[tileDotIdx + 1],
+      tileRows[tileDotIdx + 2],
+    ]).toEqual([245, 158, 11]);
+  });
+
   it("renders the circular Linger purple Computer Use submenu badge icon", () => {
     for (const size of [16, 32]) {
       const png = renderComputerUseBadgeIcon(size);

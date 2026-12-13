@@ -47,6 +47,8 @@ export interface BusEvents {
   "driver-update.changed": [];
   "grants.changed": [];
   "hud-island.changed": [];
+  // Active account interface mode ("simple" | "expert") synced from the main window.
+  "interface-mode.changed": [mode: "simple" | "expert" | null];
   // The shell's language changed; menus, the tray and shell pages redraw.
   "language.changed": [language: Language];
   "local-server.busy": [busy: boolean];
