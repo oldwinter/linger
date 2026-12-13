@@ -18,6 +18,7 @@ import {
   type WorkspaceGrantView,
 } from "../shared/api.js";
 import { LANGUAGES } from "../i18n/language.js";
+import type { AgentPackagesHost } from "./agent-packages.js";
 import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
@@ -539,6 +540,7 @@ export class DesktopIpcModule implements Module {
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
   readonly #artifactFiles: ArtifactFilesHost | undefined;
+  readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
@@ -559,6 +561,7 @@ export class DesktopIpcModule implements Module {
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
     artifactFiles?: ArtifactFilesHost;
+    agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
@@ -589,6 +592,7 @@ export class DesktopIpcModule implements Module {
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
     this.#artifactFiles = options.artifactFiles;
+    this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
@@ -1344,12 +1348,32 @@ export class DesktopIpcModule implements Module {
       });
     }
 
-    const piPrewarmer = this.#piPrewarmer;
-    if (piPrewarmer) {
-      handleMainFrame(IPC.piRuntimePrewarm, (reason) => {
-        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
+    const agentPackages = this.#agentPackages;
+    if (agentPackages) {
+      handleMainFrame(IPC.agentPackageSave, (request) => {
+        const req = request as { filename?: unknown; bytes?: unknown } | null;
+        if (
+          typeof req?.filename !== "string" ||
+          !(req.bytes instanceof Uint8Array)
+        )
+          return { ok: false, code: "INVALID_REQUEST" } as const;
+        return agentPackages.savePackage({
+          filename: req.filename,
+          bytes: req.bytes,
+        });
       });
+      handleMainFrame(IPC.agentPackageReveal, (savedPath) =>
+        typeof savedPath === "string" && savedPath.trim()
+          ? agentPackages.revealSavedPackage(savedPath)
+          : ({ ok: false, code: "NOT_ALLOWED" } as const),
+      );
     }
+
+    const piPrewarmer = this.#piPrewarmer;
+    if (piPrewarmer)
+      handleMainFrame(IPC.piRuntimePrewarm, (reason) =>
+        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`),
+      );
 
     handleMainFrame(IPC.localGatewayGetInstallSpec, () =>
       getMagpieInstallSpec(),

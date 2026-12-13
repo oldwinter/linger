@@ -316,7 +316,10 @@ describe("design-system guardrails", () => {
     const guardedFiles = [
       "features/look-around/agent-look-around-section.tsx",
       "features/local-models/antigravity-accounts-card.tsx",
-      "features/agents/package/agent-package-panel.tsx",
+      "features/agents/package/agent-package-export-view.tsx",
+      "features/agents/package/agent-package-export-dialog.tsx",
+      "features/agents/package/agent-package-import-view.tsx",
+      "features/settings/data-migration-settings-page.tsx",
       "features/rooms/collaboration/live-topology-view.tsx",
     ];
     const violations: string[] = [];

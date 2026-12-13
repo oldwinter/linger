@@ -3,6 +3,7 @@ import type { ComponentType } from "react";
 export type SettingsRouteKey =
   | "layout"
   | "general"
+  | "data"
   | "my-rules-review"
   | "my-rules"
   | "skills"
@@ -33,6 +34,12 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/settings/account-settings-page"))
           .AccountSettingsPage,
+      };
+    case "data":
+      return {
+        Component: (
+          await import("@/features/settings/data-migration-settings-page")
+        ).DataMigrationSettingsPage,
       };
     case "my-rules-review":
       return {

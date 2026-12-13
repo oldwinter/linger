@@ -2,14 +2,16 @@ exportPackage:
   post:
     tags: [Agent Business API]
     operationId: exportAgentCliPackage
-    summary: Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
+    summary: Export a Sponsor-owned Agent (or full-machine bundle for Another Me) as a v2.0 archive.
     description: >-
-      Exports the calling Agent (or another Sponsor-owned General Agent) into a declarative
-      .linger-agent.zip archive with hard secret-scan blocking. Returns 422 with blocked=true
-      if any secret is detected.
+      Exports the calling Agent into a declarative Schema v2.0 .linger-agent.zip archive (or a
+      full-machine migration bundle when bundle=true and the caller is Another Me). Runs strict
+      secret scanning with optional redact_secrets=true and optional Argon2id + AES-256-GCM
+      passphrase encryption. Returns 422 with blocked=true if secrets are detected and redaction
+      is not enabled.
     security:
       - agentBearer: []
-    x-deadline-ms: 30000
+    x-deadline-ms: 60000
     requestBody:
       required: true
       content:
@@ -18,7 +20,7 @@ exportPackage:
             $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageCliExportRequest"
     responses:
       "200":
-        description: Verified declarative .linger-agent.zip archive.
+        description: Verified declarative .linger-agent.zip or encrypted backup archive.
         headers:
           Content-Disposition:
             schema:
@@ -26,8 +28,18 @@ exportPackage:
           X-Linger-Package-Sha256:
             schema:
               type: string
+          X-Linger-Package-Encrypted:
+            schema:
+              type: string
+          X-Linger-Package-Redactions-Count:
+            schema:
+              type: string
         content:
           application/zip:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
             schema:
               type: string
               format: binary
@@ -54,14 +66,16 @@ importPackage:
   post:
     tags: [Agent Business API]
     operationId: importAgentCliPackage
-    summary: Preview or import a .linger-agent.zip package for the calling Agent's Sponsor.
+    summary: Preview or import a single-Agent package, v2.0 migration bundle, or encrypted backup for the calling Agent's Sponsor.
     description: >-
-      Validates a base64-encoded .linger-agent.zip package against zip-slip, zip bombs, schema
-      version, secret-bearing fields, and embedded secrets. Supports dry_run preview and
-      confirmed General Agent creation with schedules disabled by default.
+      Validates a base64-encoded v1.0/v1.1/v2.0 single-Agent archive, v2.0 migration bundle, or
+      encrypted backup against zip-slip, zip bombs, binary asset magic bytes, schema version,
+      secret-bearing fields, and embedded secrets. Supports dry_run preview, smart runtime
+      resolution, conflict policies, Another Me merge, workspace module merge, and Post-import
+      Checklist reporting.
     security:
       - agentBearer: []
-    x-deadline-ms: 60000
+    x-deadline-ms: 90000
     requestBody:
       required: true
       content:
@@ -76,7 +90,7 @@ importPackage:
             schema:
               $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageImportResponse"
       "201":
-        description: General Agent imported from the verified package.
+        description: Agent(s) imported from the verified package.
         content:
           application/json:
             schema:
@@ -94,11 +108,13 @@ importPackage:
       "413":
         $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
       "422":
-        description: Import refused because the archive contains detected credentials.
+        description: Import refused because the archive contains detected credentials or requires a valid passphrase.
         content:
           application/json:
             schema:
-              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+              oneOf:
+                - $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+                - $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
       default:

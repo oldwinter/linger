@@ -84,6 +84,7 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   skillsAndCapabilities: "Skills & capabilities",
   skillsAndCapabilitiesHint: "View built-in defaults and toggle custom skills",
   agentActions: "Agent actions",
+  exportAgent: "Export Agent…",
   profileUnavailable: "Agent profile is unavailable.",
 
   // The avatar editor and the profile dialog.

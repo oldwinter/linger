@@ -290,6 +290,156 @@ func (e AgentNoticeFieldChangeField) Valid() bool {
 	}
 }
 
+// Defines values for AgentPackageAgentType.
+const (
+	AgentPackageAgentTypeAnotherMe AgentPackageAgentType = "anotherme"
+	AgentPackageAgentTypeGeneral   AgentPackageAgentType = "general"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageAgentType enum.
+func (e AgentPackageAgentType) Valid() bool {
+	switch e {
+	case AgentPackageAgentTypeAnotherMe:
+		return true
+	case AgentPackageAgentTypeGeneral:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageChecklistCategory.
+const (
+	AgentPackageChecklistCategoryExternalChannelReconnect AgentPackageChecklistCategory = "external_channel_reconnect"
+	AgentPackageChecklistCategoryGroupRoutine             AgentPackageChecklistCategory = "group_routine"
+	AgentPackageChecklistCategoryLookAroundEnable         AgentPackageChecklistCategory = "look_around_enable"
+	AgentPackageChecklistCategoryMCPCredentials           AgentPackageChecklistCategory = "mcp_credentials"
+	AgentPackageChecklistCategoryMCPLocalHTTP             AgentPackageChecklistCategory = "mcp_local_http"
+	AgentPackageChecklistCategoryMCPStdioReview           AgentPackageChecklistCategory = "mcp_stdio_review"
+	AgentPackageChecklistCategoryOAuthConnector           AgentPackageChecklistCategory = "oauth_connector"
+	AgentPackageChecklistCategoryRoutineEnable            AgentPackageChecklistCategory = "routine_enable"
+	AgentPackageChecklistCategoryRuntimeMapping           AgentPackageChecklistCategory = "runtime_mapping"
+	AgentPackageChecklistCategoryWebhookRecreate          AgentPackageChecklistCategory = "webhook_recreate"
+	AgentPackageChecklistCategoryWorkspaceSettingsReview  AgentPackageChecklistCategory = "workspace_settings_review"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageChecklistCategory enum.
+func (e AgentPackageChecklistCategory) Valid() bool {
+	switch e {
+	case AgentPackageChecklistCategoryExternalChannelReconnect:
+		return true
+	case AgentPackageChecklistCategoryGroupRoutine:
+		return true
+	case AgentPackageChecklistCategoryLookAroundEnable:
+		return true
+	case AgentPackageChecklistCategoryMCPCredentials:
+		return true
+	case AgentPackageChecklistCategoryMCPLocalHTTP:
+		return true
+	case AgentPackageChecklistCategoryMCPStdioReview:
+		return true
+	case AgentPackageChecklistCategoryOAuthConnector:
+		return true
+	case AgentPackageChecklistCategoryRoutineEnable:
+		return true
+	case AgentPackageChecklistCategoryRuntimeMapping:
+		return true
+	case AgentPackageChecklistCategoryWebhookRecreate:
+		return true
+	case AgentPackageChecklistCategoryWorkspaceSettingsReview:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageChecklistSeverity.
+const (
+	AgentPackageChecklistSeverityActionRequired AgentPackageChecklistSeverity = "action_required"
+	AgentPackageChecklistSeverityInfo           AgentPackageChecklistSeverity = "info"
+	AgentPackageChecklistSeverityReview         AgentPackageChecklistSeverity = "review"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageChecklistSeverity enum.
+func (e AgentPackageChecklistSeverity) Valid() bool {
+	switch e {
+	case AgentPackageChecklistSeverityActionRequired:
+		return true
+	case AgentPackageChecklistSeverityInfo:
+		return true
+	case AgentPackageChecklistSeverityReview:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageConflictPolicy.
+const (
+	AgentPackageConflictPolicyMergeIntoAnotherMe AgentPackageConflictPolicy = "merge_into_another_me"
+	AgentPackageConflictPolicyOverwrite          AgentPackageConflictPolicy = "overwrite"
+	AgentPackageConflictPolicyRename             AgentPackageConflictPolicy = "rename"
+	AgentPackageConflictPolicySkip               AgentPackageConflictPolicy = "skip"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageConflictPolicy enum.
+func (e AgentPackageConflictPolicy) Valid() bool {
+	switch e {
+	case AgentPackageConflictPolicyMergeIntoAnotherMe:
+		return true
+	case AgentPackageConflictPolicyOverwrite:
+		return true
+	case AgentPackageConflictPolicyRename:
+		return true
+	case AgentPackageConflictPolicySkip:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageImportAction.
+const (
+	AgentPackageImportActionCreated     AgentPackageImportAction = "created"
+	AgentPackageImportActionMerged      AgentPackageImportAction = "merged"
+	AgentPackageImportActionOverwritten AgentPackageImportAction = "overwritten"
+	AgentPackageImportActionSkipped     AgentPackageImportAction = "skipped"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageImportAction enum.
+func (e AgentPackageImportAction) Valid() bool {
+	switch e {
+	case AgentPackageImportActionCreated:
+		return true
+	case AgentPackageImportActionMerged:
+		return true
+	case AgentPackageImportActionOverwritten:
+		return true
+	case AgentPackageImportActionSkipped:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageMultipartBool.
+const (
+	AgentPackageMultipartBoolFalse AgentPackageMultipartBool = "false"
+	AgentPackageMultipartBoolTrue  AgentPackageMultipartBool = "true"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageMultipartBool enum.
+func (e AgentPackageMultipartBool) Valid() bool {
+	switch e {
+	case AgentPackageMultipartBoolFalse:
+		return true
+	case AgentPackageMultipartBoolTrue:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentPackagePlanItemKind.
 const (
 	AgentPackagePlanItemKindAgent     AgentPackagePlanItemKind = "agent"
@@ -359,54 +509,48 @@ func (e AgentPackagePreviewMessageRole) Valid() bool {
 	}
 }
 
-// Defines values for AgentPackagePublicImportMultipartImportMcpServers.
+// Defines values for AgentPackageRuntimeResolutionMatchKind.
 const (
-	AgentPackagePublicImportMultipartImportMcpServersFalse AgentPackagePublicImportMultipartImportMcpServers = "false"
-	AgentPackagePublicImportMultipartImportMcpServersTrue  AgentPackagePublicImportMultipartImportMcpServers = "true"
+	AgentPackageRuntimeMatchCrossHarnessFallback AgentPackageRuntimeResolutionMatchKind = "cross_harness_fallback"
+	AgentPackageRuntimeMatchDefaultAvailable     AgentPackageRuntimeResolutionMatchKind = "default_available"
+	AgentPackageRuntimeMatchExact                AgentPackageRuntimeResolutionMatchKind = "exact"
+	AgentPackageRuntimeMatchExplicit             AgentPackageRuntimeResolutionMatchKind = "explicit"
+	AgentPackageRuntimeMatchNeedsSetup           AgentPackageRuntimeResolutionMatchKind = "needs_setup"
+	AgentPackageRuntimeMatchSameHarnessFallback  AgentPackageRuntimeResolutionMatchKind = "same_harness_fallback"
 )
 
-// Valid indicates whether the value is a known member of the AgentPackagePublicImportMultipartImportMcpServers enum.
-func (e AgentPackagePublicImportMultipartImportMcpServers) Valid() bool {
+// Valid indicates whether the value is a known member of the AgentPackageRuntimeResolutionMatchKind enum.
+func (e AgentPackageRuntimeResolutionMatchKind) Valid() bool {
 	switch e {
-	case AgentPackagePublicImportMultipartImportMcpServersFalse:
+	case AgentPackageRuntimeMatchCrossHarnessFallback:
 		return true
-	case AgentPackagePublicImportMultipartImportMcpServersTrue:
+	case AgentPackageRuntimeMatchDefaultAvailable:
+		return true
+	case AgentPackageRuntimeMatchExact:
+		return true
+	case AgentPackageRuntimeMatchExplicit:
+		return true
+	case AgentPackageRuntimeMatchNeedsSetup:
+		return true
+	case AgentPackageRuntimeMatchSameHarnessFallback:
 		return true
 	default:
 		return false
 	}
 }
 
-// Defines values for AgentPackagePublicImportMultipartImportMemory.
+// Defines values for AgentPackageRuntimeResolutionStatus.
 const (
-	AgentPackagePublicImportMultipartImportMemoryFalse AgentPackagePublicImportMultipartImportMemory = "false"
-	AgentPackagePublicImportMultipartImportMemoryTrue  AgentPackagePublicImportMultipartImportMemory = "true"
+	AgentPackageRuntimeResolutionStatusNeedsSetup AgentPackageRuntimeResolutionStatus = "needs_setup"
+	AgentPackageRuntimeResolutionStatusResolved   AgentPackageRuntimeResolutionStatus = "resolved"
 )
 
-// Valid indicates whether the value is a known member of the AgentPackagePublicImportMultipartImportMemory enum.
-func (e AgentPackagePublicImportMultipartImportMemory) Valid() bool {
+// Valid indicates whether the value is a known member of the AgentPackageRuntimeResolutionStatus enum.
+func (e AgentPackageRuntimeResolutionStatus) Valid() bool {
 	switch e {
-	case AgentPackagePublicImportMultipartImportMemoryFalse:
+	case AgentPackageRuntimeResolutionStatusNeedsSetup:
 		return true
-	case AgentPackagePublicImportMultipartImportMemoryTrue:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for AgentPackagePublicImportMultipartVisibilityScope.
-const (
-	AgentPackagePublicImportMultipartVisibilityScopeSponsor AgentPackagePublicImportMultipartVisibilityScope = "sponsor"
-	AgentPackagePublicImportMultipartVisibilityScopeTenant  AgentPackagePublicImportMultipartVisibilityScope = "tenant"
-)
-
-// Valid indicates whether the value is a known member of the AgentPackagePublicImportMultipartVisibilityScope enum.
-func (e AgentPackagePublicImportMultipartVisibilityScope) Valid() bool {
-	switch e {
-	case AgentPackagePublicImportMultipartVisibilityScopeSponsor:
-		return true
-	case AgentPackagePublicImportMultipartVisibilityScopeTenant:
+	case AgentPackageRuntimeResolutionStatusResolved:
 		return true
 	default:
 		return false
@@ -425,6 +569,45 @@ func (e AgentPackageSecretFindingSeverity) Valid() bool {
 	case AgentPackageSecretFindingSeverityCritical:
 		return true
 	case AgentPackageSecretFindingSeverityHigh:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageVisibilityScope.
+const (
+	AgentPackageVisibilityScopeSponsor   AgentPackageVisibilityScope = "sponsor"
+	AgentPackageVisibilityScopeWorkspace AgentPackageVisibilityScope = "workspace"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageVisibilityScope enum.
+func (e AgentPackageVisibilityScope) Valid() bool {
+	switch e {
+	case AgentPackageVisibilityScopeSponsor:
+		return true
+	case AgentPackageVisibilityScopeWorkspace:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageWorkspaceMergePolicy.
+const (
+	AgentPackageWorkspaceMergePolicyKeepExisting AgentPackageWorkspaceMergePolicy = "keep_existing"
+	AgentPackageWorkspaceMergePolicyMerge        AgentPackageWorkspaceMergePolicy = "merge"
+	AgentPackageWorkspaceMergePolicyReplace      AgentPackageWorkspaceMergePolicy = "replace"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageWorkspaceMergePolicy enum.
+func (e AgentPackageWorkspaceMergePolicy) Valid() bool {
+	switch e {
+	case AgentPackageWorkspaceMergePolicyKeepExisting:
+		return true
+	case AgentPackageWorkspaceMergePolicyMerge:
+		return true
+	case AgentPackageWorkspaceMergePolicyReplace:
 		return true
 	default:
 		return false
@@ -2002,16 +2185,16 @@ func (e DocumentAccessTargetV2Kind) Valid() bool {
 
 // Defines values for DocumentAgentMentionRelationshipV1.
 const (
-	DocumentAgentMentionRelationshipV1OrdinaryDirect DocumentAgentMentionRelationshipV1 = "ordinary_direct"
-	DocumentAgentMentionRelationshipV1Sponsor        DocumentAgentMentionRelationshipV1 = "sponsor"
+	OrdinaryDirect DocumentAgentMentionRelationshipV1 = "ordinary_direct"
+	Sponsor        DocumentAgentMentionRelationshipV1 = "sponsor"
 )
 
 // Valid indicates whether the value is a known member of the DocumentAgentMentionRelationshipV1 enum.
 func (e DocumentAgentMentionRelationshipV1) Valid() bool {
 	switch e {
-	case DocumentAgentMentionRelationshipV1OrdinaryDirect:
+	case OrdinaryDirect:
 		return true
-	case DocumentAgentMentionRelationshipV1Sponsor:
+	case Sponsor:
 		return true
 	default:
 		return false
@@ -11971,6 +12154,9 @@ type AgentNoticeFieldChange struct {
 // AgentNoticeFieldChangeField defines model for AgentNoticeFieldChange.Field.
 type AgentNoticeFieldChangeField string
 
+// AgentPackageAgentType defines model for AgentPackageAgentType.
+type AgentPackageAgentType string
+
 // AgentPackageBlockedResponse defines model for AgentPackageBlockedResponse.
 type AgentPackageBlockedResponse struct {
 	// Blocked Always true when secret scanning refuses to emit or import a package.
@@ -11981,25 +12167,120 @@ type AgentPackageBlockedResponse struct {
 	Stripped []AgentPackageStrippedItem  `json:"stripped"`
 }
 
-// AgentPackageExportRequest defines model for AgentPackageExportRequest.
-type AgentPackageExportRequest struct {
-	// DemoPrompts Optional v1.1 starter prompts (at most 3) shown during 3-turn sandbox trials.
-	DemoPrompts *[]string `json:"demo_prompts,omitempty"`
+// AgentPackageBundleExportRequest defines model for AgentPackageBundleExportRequest.
+type AgentPackageBundleExportRequest struct {
+	// AgentIds Specific Sponsor-owned Agent Actor IDs to include in the migration bundle. Ignored when include_all_agents is true.
+	AgentIds *[]Id `json:"agent_ids,omitempty"`
 
-	// IncludeMcpServers Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true.
+	// ClientPreferences Optional client/desktop-local UI preferences JSON (theme, language, interface mode, navigation) packaged verbatim for cross-device restore (max 64 KiB).
+	ClientPreferences *map[string]interface{} `json:"client_preferences,omitempty"`
+
+	// IncludeAccountSettings Include non-secret Account profile, Voice/TTS settings, System Model Routes, Privacy Router policy/glossary, and optional client_preferences in workspace/account_settings.json. Defaults to false.
+	IncludeAccountSettings *bool `json:"include_account_settings,omitempty"`
+
+	// IncludeAllAgents Export every active Sponsor-owned Agent (including Another Me). Defaults to true when agent_ids is empty.
+	IncludeAllAgents *bool `json:"include_all_agents,omitempty"`
+
+	// IncludeLookAround Include Look Around configs (forced enabled=false). Defaults to true.
+	IncludeLookAround *bool `json:"include_look_around,omitempty"`
+
+	// IncludeMcpServers Include per-Agent and tenant-shared MCP server descriptors (credentials stripped). Defaults to true.
 	IncludeMcpServers *bool `json:"include_mcp_servers,omitempty"`
 
-	// IncludeMemory Include curated working memory (MEMORY.md) in the exported archive. Defaults to true.
+	// IncludeMemory Include full Agent working memory, summaries, and monthly journals. Defaults to true.
 	IncludeMemory *bool `json:"include_memory,omitempty"`
 
-	// IncludeSchedules Include Agent schedules in schedules.json with every schedule forced enabled=false. Defaults to true.
+	// IncludeMyRules Include My Rules (proactive guidelines) in workspace/my_rules.json. Defaults to false.
+	IncludeMyRules *bool `json:"include_my_rules,omitempty"`
+
+	// IncludePersonalProfile Include L1 Personal Profile and L1 User Memory in workspace/personal_profile.json. Defaults to false.
+	IncludePersonalProfile *bool `json:"include_personal_profile,omitempty"`
+
+	// IncludeSchedules Include scheduled and event-triggered Routines (forced enabled=false). Defaults to true.
 	IncludeSchedules *bool `json:"include_schedules,omitempty"`
 
-	// IncludeSkills Include explicitly bound Skill packages under skills/<name>/. Defaults to true.
+	// IncludeSkills Include bound Skill packages and metadata. Defaults to true.
 	IncludeSkills *bool `json:"include_skills,omitempty"`
 
-	// Tagline Optional v1.1 concise tagline displayed on blind-box preview cards.
+	// Passphrase Optional passphrase to encrypt the migration bundle with Argon2id + AES-256-GCM.
+	Passphrase *string `json:"passphrase,omitempty"`
+
+	// RedactSecrets Automatically redact detected secrets in the exported copy with [REDACTED:<rule>] instead of blocking.
+	RedactSecrets *bool `json:"redact_secrets,omitempty"`
+}
+
+// AgentPackageChecklistCategory defines model for AgentPackageChecklistCategory.
+type AgentPackageChecklistCategory string
+
+// AgentPackageChecklistItem defines model for AgentPackageChecklistItem.
+type AgentPackageChecklistItem struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id                           `json:"agent_actor_id,omitempty"`
+	AgentName    *string                       `json:"agent_name,omitempty"`
+	AgentSlug    *string                       `json:"agent_slug,omitempty"`
+	Category     AgentPackageChecklistCategory `json:"category"`
+	Detail       string                        `json:"detail"`
+	Metadata     *map[string]interface{}       `json:"metadata,omitempty"`
+	Severity     AgentPackageChecklistSeverity `json:"severity"`
+	TargetName   *string                       `json:"target_name,omitempty"`
+	Title        string                        `json:"title"`
+}
+
+// AgentPackageChecklistSeverity defines model for AgentPackageChecklistSeverity.
+type AgentPackageChecklistSeverity string
+
+// AgentPackageConflictPolicy Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned Agent name or Another Me identity.
+type AgentPackageConflictPolicy string
+
+// AgentPackageExportRequest defines model for AgentPackageExportRequest.
+type AgentPackageExportRequest struct {
+	// DemoPrompts Optional starter prompts (at most 3) shown during 3-turn sandbox trials.
+	DemoPrompts *[]string `json:"demo_prompts,omitempty"`
+
+	// IncludeLookAround Include Look Around proactive sweep settings forced enabled=false. Defaults to true.
+	IncludeLookAround *bool `json:"include_look_around,omitempty"`
+
+	// IncludeMcpServers Include non-secret MCP server descriptors (public HTTP/SSE, stdio templates, local HTTP templates, and allowed_tools). Credentials are always stripped. Defaults to true.
+	IncludeMcpServers *bool `json:"include_mcp_servers,omitempty"`
+
+	// IncludeMemory Include curated working memory (MEMORY.md, summary, journals, and retired ledger). Defaults to true.
+	IncludeMemory *bool `json:"include_memory,omitempty"`
+
+	// IncludeSchedules Include Agent routines in routines.json with every routine forced enabled=false. Defaults to true.
+	IncludeSchedules *bool `json:"include_schedules,omitempty"`
+
+	// IncludeSkills Include explicitly bound Skill packages (including allowed static binary assets and binding configs) under skills/<name>/. Defaults to true.
+	IncludeSkills *bool `json:"include_skills,omitempty"`
+
+	// Passphrase Optional personal backup passphrase. When provided, encrypts the exported archive with Argon2id + AES-256-GCM. Encrypted backups cannot enter the 3-turn sandbox preview chat.
+	Passphrase *string `json:"passphrase,omitempty"`
+
+	// RedactSecrets When true, automatically replace detected secret values in the in-memory export copy with [REDACTED:<rule>] placeholders instead of blocking with 422, without mutating the live Agent.
+	RedactSecrets *bool `json:"redact_secrets,omitempty"`
+
+	// Tagline Optional concise tagline displayed on preview cards.
 	Tagline *string `json:"tagline,omitempty"`
+}
+
+// AgentPackageImportAction defines model for AgentPackageImportAction.
+type AgentPackageImportAction string
+
+// AgentPackageImportAgentItem defines model for AgentPackageImportAgentItem.
+type AgentPackageImportAgentItem struct {
+	AgentType        AgentPackageAgentType `json:"agent_type"`
+	ConflictDetected bool                  `json:"conflict_detected"`
+
+	// EffectiveConflictPolicy Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned Agent name or Another Me identity.
+	EffectiveConflictPolicy AgentPackageConflictPolicy `json:"effective_conflict_policy"`
+
+	// ExistingActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ExistingActorId   *Id                           `json:"existing_actor_id,omitempty"`
+	ExistingAgentName *string                       `json:"existing_agent_name,omitempty"`
+	ImportedAgent     *AgentPackageImportedAgent    `json:"imported_agent,omitempty"`
+	Manifest          AgentPackageManifestSummary   `json:"manifest"`
+	Plan              AgentPackageImportPlan        `json:"plan"`
+	RuntimeResolution AgentPackageRuntimeResolution `json:"runtime_resolution"`
+	Slug              string                        `json:"slug"`
 }
 
 // AgentPackageImportPlan defines model for AgentPackageImportPlan.
@@ -12012,45 +12293,71 @@ type AgentPackageImportPlan struct {
 
 // AgentPackageImportResponse defines model for AgentPackageImportResponse.
 type AgentPackageImportResponse struct {
-	Blocked       bool                        `json:"blocked"`
-	DryRun        bool                        `json:"dry_run"`
-	Findings      []AgentPackageSecretFinding `json:"findings"`
-	ImportedAgent *AgentPackageImportedAgent  `json:"imported_agent,omitempty"`
-	Manifest      AgentPackageManifestSummary `json:"manifest"`
-	Plan          AgentPackageImportPlan      `json:"plan"`
+	Agents              *[]AgentPackageImportAgentItem     `json:"agents,omitempty"`
+	AvailableComputers  *[]AgentPackageTargetComputer      `json:"available_computers,omitempty"`
+	Blocked             bool                               `json:"blocked"`
+	DryRun              bool                               `json:"dry_run"`
+	Encrypted           *bool                              `json:"encrypted,omitempty"`
+	Findings            []AgentPackageSecretFinding        `json:"findings"`
+	ImportedAgent       *AgentPackageImportedAgent         `json:"imported_agent,omitempty"`
+	Manifest            AgentPackageManifestSummary        `json:"manifest"`
+	PackageKind         *string                            `json:"package_kind,omitempty"`
+	Plan                AgentPackageImportPlan             `json:"plan"`
+	PostImportChecklist *[]AgentPackageChecklistItem       `json:"post_import_checklist,omitempty"`
+	Redactions          *[]AgentPackageRedactionItem       `json:"redactions,omitempty"`
+	SchemaVersion       *string                            `json:"schema_version,omitempty"`
+	WorkspaceImport     *AgentPackageWorkspaceImportResult `json:"workspace_import,omitempty"`
+	WorkspacePreview    *AgentPackageWorkspacePreview      `json:"workspace_preview,omitempty"`
 }
 
 // AgentPackageImportedAgent defines model for AgentPackageImportedAgent.
 type AgentPackageImportedAgent struct {
+	Action *AgentPackageImportAction `json:"action,omitempty"`
+
 	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ActorId     Id      `json:"actor_id"`
-	AvatarKey   *string `json:"avatar_key,omitempty"`
-	Description string  `json:"description"`
+	ActorId     Id                     `json:"actor_id"`
+	AgentType   *AgentPackageAgentType `json:"agent_type,omitempty"`
+	AvatarKey   *string                `json:"avatar_key,omitempty"`
+	Description string                 `json:"description"`
 
 	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	DirectRoomId       *Id    `json:"direct_room_id,omitempty"`
+	HasAvatarImage     *bool  `json:"has_avatar_image,omitempty"`
+	LookAroundImported *bool  `json:"look_around_imported,omitempty"`
 	McpServersImported int    `json:"mcp_servers_imported"`
 	MemoryImported     bool   `json:"memory_imported"`
 	Name               string `json:"name"`
 	SchedulesImported  int    `json:"schedules_imported"`
 	SkillsImported     int    `json:"skills_imported"`
+	SkillsReused       *int   `json:"skills_reused,omitempty"`
 }
 
 // AgentPackageManifestSummary defines model for AgentPackageManifestSummary.
 type AgentPackageManifestSummary struct {
-	AvatarKey       *string   `json:"avatar_key,omitempty"`
-	DemoPrompts     *[]string `json:"demo_prompts,omitempty"`
-	Description     string    `json:"description"`
-	HasMemory       bool      `json:"has_memory"`
-	McpServersCount int       `json:"mcp_servers_count"`
-	MemoryFiles     []string  `json:"memory_files"`
-	Name            string    `json:"name"`
-	PackageKind     string    `json:"package_kind"`
-	SchedulesCount  int       `json:"schedules_count"`
-	SchemaVersion   string    `json:"schema_version"`
-	Skills          []string  `json:"skills"`
-	Tagline         *string   `json:"tagline,omitempty"`
+	AgentType         *AgentPackageAgentType        `json:"agent_type,omitempty"`
+	AvatarKey         *string                       `json:"avatar_key,omitempty"`
+	DemoPrompts       *[]string                     `json:"demo_prompts,omitempty"`
+	Description       string                        `json:"description"`
+	HasAvatarImage    *bool                         `json:"has_avatar_image,omitempty"`
+	HasLookAround     *bool                         `json:"has_look_around,omitempty"`
+	HasMemory         bool                          `json:"has_memory"`
+	HasMemorySummary  *bool                         `json:"has_memory_summary,omitempty"`
+	InheritSharedMcps *bool                         `json:"inherit_shared_mcps,omitempty"`
+	JournalMonths     *[]string                     `json:"journal_months,omitempty"`
+	McpServersCount   int                           `json:"mcp_servers_count"`
+	MemoryFiles       []string                      `json:"memory_files"`
+	Name              string                        `json:"name"`
+	PackageKind       string                        `json:"package_kind"`
+	SchedulesCount    int                           `json:"schedules_count"`
+	SchemaVersion     string                        `json:"schema_version"`
+	Skills            []string                      `json:"skills"`
+	SuggestedRuntime  *AgentPackageSuggestedRuntime `json:"suggested_runtime,omitempty"`
+	Tagline           *string                       `json:"tagline,omitempty"`
+	VisibilityScope   *AgentPackageVisibilityScope  `json:"visibility_scope,omitempty"`
 }
+
+// AgentPackageMultipartBool defines model for AgentPackageMultipartBool.
+type AgentPackageMultipartBool string
 
 // AgentPackagePlanItem defines model for AgentPackagePlanItem.
 type AgentPackagePlanItem struct {
@@ -12064,7 +12371,7 @@ type AgentPackagePlanItemKind string
 
 // AgentPackagePreviewChatRequest defines model for AgentPackagePreviewChatRequest.
 type AgentPackagePreviewChatRequest struct {
-	// ArchiveBase64 Base64-encoded .linger-agent.zip archive bytes (v1.0 or v1.1).
+	// ArchiveBase64 Base64-encoded plaintext single-Agent .linger-agent.zip archive bytes (v1.0, v1.1, or v2.0). Encrypted archives and bundles are strictly rejected.
 	ArchiveBase64 string `json:"archive_base64"`
 
 	// Messages Alternating user/assistant preview messages ending with a user turn. Server strictly enforces at most 3 user turns.
@@ -12097,45 +12404,77 @@ type AgentPackagePreviewMessageRole string
 
 // AgentPackagePublicImportMultipart defines model for AgentPackagePublicImportMultipart.
 type AgentPackagePublicImportMultipart struct {
-	// ComputerId Optional target Computer ID override for the imported General Agent.
+	// AgentOverridesJson Optional JSON array of per-Agent overrides (slug, include, name, conflict_policy, computer_id, workspace_grant_id, runtime_type, model, reasoning_effort, visibility_scope).
+	AgentOverridesJson *string `json:"agent_overrides_json,omitempty"`
+
+	// ComputerId Optional target Computer ID override for imported Agents.
 	ComputerId *string `json:"computer_id,omitempty"`
 
-	// ImportMcpServers Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
-	ImportMcpServers *AgentPackagePublicImportMultipartImportMcpServers `json:"import_mcp_servers,omitempty"`
-
-	// ImportMemory Whether to seed imported working memory when present in the archive. Defaults to true.
-	ImportMemory *AgentPackagePublicImportMultipartImportMemory `json:"import_memory,omitempty"`
+	// ConflictPolicy Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned Agent name or Another Me identity.
+	ConflictPolicy        *AgentPackageConflictPolicy `json:"conflict_policy,omitempty"`
+	ImportAccountSettings *AgentPackageMultipartBool  `json:"import_account_settings,omitempty"`
+	ImportLookAround      *AgentPackageMultipartBool  `json:"import_look_around,omitempty"`
+	ImportMcpServers      *AgentPackageMultipartBool  `json:"import_mcp_servers,omitempty"`
+	ImportMemory          *AgentPackageMultipartBool  `json:"import_memory,omitempty"`
+	ImportMyRules         *AgentPackageMultipartBool  `json:"import_my_rules,omitempty"`
+	ImportPersonalProfile *AgentPackageMultipartBool  `json:"import_personal_profile,omitempty"`
+	ImportSchedules       *AgentPackageMultipartBool  `json:"import_schedules,omitempty"`
+	ImportSkills          *AgentPackageMultipartBool  `json:"import_skills,omitempty"`
 
 	// Model Optional Runtime model ID override.
 	Model *string `json:"model,omitempty"`
 
-	// Name Optional Agent display name override.
+	// Name Optional Agent display name override for single-Agent imports.
 	Name *string `json:"name,omitempty"`
 
-	// Package Declarative .linger-agent.zip archive to preview or import.
+	// Package Declarative .linger-agent.zip archive, v2.0 migration bundle, or encrypted .linger-backup.enc archive.
 	Package openapi_types.File `json:"package"`
+
+	// Passphrase Optional decryption passphrase for an Argon2id + AES-256-GCM encrypted backup package.
+	Passphrase *string `json:"passphrase,omitempty"`
 
 	// ReasoningEffort Optional reasoning effort override.
 	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 
 	// RuntimeType Optional Local Runtime type override.
-	RuntimeType *string `json:"runtime_type,omitempty"`
-
-	// VisibilityScope Optional Agent visibility scope override. Defaults to sponsor.
-	VisibilityScope *AgentPackagePublicImportMultipartVisibilityScope `json:"visibility_scope,omitempty"`
+	RuntimeType     *string                      `json:"runtime_type,omitempty"`
+	VisibilityScope *AgentPackageVisibilityScope `json:"visibility_scope,omitempty"`
 
 	// WorkspaceGrantId Optional target workspace grant ID override.
 	WorkspaceGrantId *string `json:"workspace_grant_id,omitempty"`
+
+	// WorkspaceMergePolicy Merge strategy for workspace-level personal profile, user memory, My Rules, and global settings when the target device already has data.
+	WorkspaceMergePolicy *AgentPackageWorkspaceMergePolicy `json:"workspace_merge_policy,omitempty"`
 }
 
-// AgentPackagePublicImportMultipartImportMcpServers Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
-type AgentPackagePublicImportMultipartImportMcpServers string
+// AgentPackageRedactionItem Summary of automatic in-memory secret redactions applied during export.
+type AgentPackageRedactionItem struct {
+	Count int    `json:"count"`
+	File  string `json:"file"`
+	Line  int    `json:"line"`
+	Rule  string `json:"rule"`
+}
 
-// AgentPackagePublicImportMultipartImportMemory Whether to seed imported working memory when present in the archive. Defaults to true.
-type AgentPackagePublicImportMultipartImportMemory string
+// AgentPackageRuntimeResolution defines model for AgentPackageRuntimeResolution.
+type AgentPackageRuntimeResolution struct {
+	ComputerDisplayName *string                                `json:"computer_display_name,omitempty"`
+	ComputerId          *string                                `json:"computer_id,omitempty"`
+	MatchKind           AgentPackageRuntimeResolutionMatchKind `json:"match_kind"`
+	Model               *string                                `json:"model,omitempty"`
+	Reason              *string                                `json:"reason,omitempty"`
+	ReasoningEffort     *string                                `json:"reasoning_effort,omitempty"`
+	RuntimeType         *string                                `json:"runtime_type,omitempty"`
+	Status              AgentPackageRuntimeResolutionStatus    `json:"status"`
+	Suggested           *AgentPackageSuggestedRuntime          `json:"suggested,omitempty"`
+	WorkspaceGrantId    *string                                `json:"workspace_grant_id,omitempty"`
+	WorkspaceGrantLabel *string                                `json:"workspace_grant_label,omitempty"`
+}
 
-// AgentPackagePublicImportMultipartVisibilityScope Optional Agent visibility scope override. Defaults to sponsor.
-type AgentPackagePublicImportMultipartVisibilityScope string
+// AgentPackageRuntimeResolutionMatchKind defines model for AgentPackageRuntimeResolutionMatchKind.
+type AgentPackageRuntimeResolutionMatchKind string
+
+// AgentPackageRuntimeResolutionStatus defines model for AgentPackageRuntimeResolutionStatus.
+type AgentPackageRuntimeResolutionStatus string
 
 // AgentPackageSecretFinding Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings.
 type AgentPackageSecretFinding struct {
@@ -12143,7 +12482,10 @@ type AgentPackageSecretFinding struct {
 	File           string `json:"file"`
 	Line           int    `json:"line"`
 	MaskedLocation string `json:"masked_location"`
-	Rule           string `json:"rule"`
+
+	// RedactedSnippet Safe surrounding line excerpt with the matched secret replaced by [REDACTED].
+	RedactedSnippet *string `json:"redacted_snippet,omitempty"`
+	Rule            string  `json:"rule"`
 
 	// Severity Severity classification for a detected secret pattern or high-entropy credential.
 	Severity AgentPackageSecretFindingSeverity `json:"severity"`
@@ -12157,6 +12499,71 @@ type AgentPackageStrippedItem struct {
 	Kind   string `json:"kind"`
 	Name   string `json:"name"`
 	Reason string `json:"reason"`
+}
+
+// AgentPackageSuggestedRuntime defines model for AgentPackageSuggestedRuntime.
+type AgentPackageSuggestedRuntime struct {
+	Model           *string `json:"model,omitempty"`
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
+	RuntimeType     *string `json:"runtime_type,omitempty"`
+}
+
+// AgentPackageTargetComputer defines model for AgentPackageTargetComputer.
+type AgentPackageTargetComputer struct {
+	ComputerId      string                             `json:"computer_id"`
+	DisplayName     string                             `json:"display_name"`
+	Runtimes        []AgentPackageTargetRuntime        `json:"runtimes"`
+	Status          string                             `json:"status"`
+	WorkspaceGrants []AgentPackageTargetWorkspaceGrant `json:"workspace_grants"`
+}
+
+// AgentPackageTargetRuntime defines model for AgentPackageTargetRuntime.
+type AgentPackageTargetRuntime struct {
+	DefaultModel *string  `json:"default_model,omitempty"`
+	Models       []string `json:"models"`
+	Status       string   `json:"status"`
+	Type         string   `json:"type"`
+}
+
+// AgentPackageTargetWorkspaceGrant defines model for AgentPackageTargetWorkspaceGrant.
+type AgentPackageTargetWorkspaceGrant struct {
+	GrantId string `json:"grant_id"`
+	Label   string `json:"label"`
+	Mode    string `json:"mode"`
+}
+
+// AgentPackageVisibilityScope defines model for AgentPackageVisibilityScope.
+type AgentPackageVisibilityScope string
+
+// AgentPackageWorkspaceImportResult defines model for AgentPackageWorkspaceImportResult.
+type AgentPackageWorkspaceImportResult struct {
+	AccountProfileAction    *string                 `json:"account_profile_action,omitempty"`
+	ClientPreferences       *map[string]interface{} `json:"client_preferences,omitempty"`
+	MyRulesAction           *string                 `json:"my_rules_action,omitempty"`
+	PersonalProfileAction   *string                 `json:"personal_profile_action,omitempty"`
+	PrivacyRouterAction     *string                 `json:"privacy_router_action,omitempty"`
+	SharedMcpsImported      int                     `json:"shared_mcps_imported"`
+	SystemModelRoutesAction *string                 `json:"system_model_routes_action,omitempty"`
+	UserMemoryAction        *string                 `json:"user_memory_action,omitempty"`
+	VoiceSettingsAction     *string                 `json:"voice_settings_action,omitempty"`
+	Warnings                *[]string               `json:"warnings,omitempty"`
+}
+
+// AgentPackageWorkspaceMergePolicy Merge strategy for workspace-level personal profile, user memory, My Rules, and global settings when the target device already has data.
+type AgentPackageWorkspaceMergePolicy string
+
+// AgentPackageWorkspacePreview defines model for AgentPackageWorkspacePreview.
+type AgentPackageWorkspacePreview struct {
+	HasAccountProfile      bool `json:"has_account_profile"`
+	HasClientPreferences   bool `json:"has_client_preferences"`
+	HasMyRules             bool `json:"has_my_rules"`
+	HasPersonalProfile     bool `json:"has_personal_profile"`
+	HasPrivacyRouter       bool `json:"has_privacy_router"`
+	HasUserMemory          bool `json:"has_user_memory"`
+	HasVoiceSettings       bool `json:"has_voice_settings"`
+	MyRulesCount           int  `json:"my_rules_count"`
+	SharedMcpsCount        int  `json:"shared_mcps_count"`
+	SystemModelRoutesCount int  `json:"system_model_routes_count"`
 }
 
 // AgentProfileChangedNotice The Message author, an Agent, changed this Agent's identity through the Agent CLI. initialized means the Agent had the uninitialized prompt before. Instruction text is never included; instructions_changed only says whether it changed.
@@ -25909,8 +26316,13 @@ type ListTenantAgentsParams struct {
 
 // ImportTenantAgentPackageParams defines parameters for ImportTenantAgentPackage.
 type ImportTenantAgentPackageParams struct {
-	// DryRun Validate and preview the import plan without creating an Agent.
+	// DryRun Validate and preview the import plan without creating or mutating state.
 	DryRun *bool `form:"dry_run,omitempty" json:"dry_run,omitempty"`
+}
+
+// ImportTenantAgentPackage422JSONResponseBody defines parameters for ImportTenantAgentPackage.
+type ImportTenantAgentPackage422JSONResponseBody struct {
+	union json.RawMessage
 }
 
 // ArchiveTenantAgentParams defines parameters for ArchiveTenantAgent.
@@ -26657,6 +27069,9 @@ type ReadSharedWikiGardenJSONRequestBody = ReadSharedWikiGardenRequest
 
 // PatchAccountProfileJSONRequestBody defines body for PatchAccountProfile for application/json ContentType.
 type PatchAccountProfileJSONRequestBody = AccountProfileUpdateRequest
+
+// ExportTenantAgentBundleJSONRequestBody defines body for ExportTenantAgentBundle for application/json ContentType.
+type ExportTenantAgentBundleJSONRequestBody = AgentPackageBundleExportRequest
 
 // CreateTenantAgentJSONRequestBody defines body for CreateTenantAgent for application/json ContentType.
 type CreateTenantAgentJSONRequestBody = TenantAgentCreateRequest
@@ -31103,6 +31518,68 @@ func (t WorkItemTimelineEntry) MarshalJSON() ([]byte, error) {
 }
 
 func (t *WorkItemTimelineEntry) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentPackageBlockedResponse returns the union data inside the ImportTenantAgentPackage422JSONResponseBody as a AgentPackageBlockedResponse
+func (t ImportTenantAgentPackage422JSONResponseBody) AsAgentPackageBlockedResponse() (AgentPackageBlockedResponse, error) {
+	var body AgentPackageBlockedResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentPackageBlockedResponse overwrites any union data inside the ImportTenantAgentPackage422JSONResponseBody as the provided AgentPackageBlockedResponse
+func (t *ImportTenantAgentPackage422JSONResponseBody) FromAgentPackageBlockedResponse(v AgentPackageBlockedResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentPackageBlockedResponse performs a merge with any union data inside the ImportTenantAgentPackage422JSONResponseBody, using the provided AgentPackageBlockedResponse
+func (t *ImportTenantAgentPackage422JSONResponseBody) MergeAgentPackageBlockedResponse(v AgentPackageBlockedResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsErrorResponse returns the union data inside the ImportTenantAgentPackage422JSONResponseBody as a ErrorResponse
+func (t ImportTenantAgentPackage422JSONResponseBody) AsErrorResponse() (ErrorResponse, error) {
+	var body ErrorResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromErrorResponse overwrites any union data inside the ImportTenantAgentPackage422JSONResponseBody as the provided ErrorResponse
+func (t *ImportTenantAgentPackage422JSONResponseBody) FromErrorResponse(v ErrorResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeErrorResponse performs a merge with any union data inside the ImportTenantAgentPackage422JSONResponseBody, using the provided ErrorResponse
+func (t *ImportTenantAgentPackage422JSONResponseBody) MergeErrorResponse(v ErrorResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t ImportTenantAgentPackage422JSONResponseBody) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *ImportTenantAgentPackage422JSONResponseBody) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

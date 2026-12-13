@@ -23,6 +23,7 @@ import { lingerHome } from "@linger/local-installation/home";
 import { isValidSemver } from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
+import { createWindowAgentPackages } from "./agent-packages.js";
 import { AppMenuModule } from "./app-menu.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
@@ -1220,6 +1221,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
+      agentPackages: createWindowAgentPackages(
+        app.getPath("downloads"),
+        dialog,
+        (targetPath) => shell.showItemInFolder(targetPath),
+        () => windows.window(),
+      ),
       artifactFolders: new ArtifactFolders({
         cacheRoot: path.join(userData, "artifact-folders"),
         downloadsDir: app.getPath("downloads"),
@@ -1595,19 +1602,15 @@ async function daemonEnv(
     if (value) env[name] = value;
   }
   env.LINGER_CLI_NODE_PATH = cliNodePath || process.execPath;
-  if (appVersion && isValidSemver(appVersion)) {
+  if (appVersion && isValidSemver(appVersion))
     env.LINGER_APP_VERSION = appVersion;
-  }
   const kitFeedUrl = process.env.LINGER_LOCALMODELS_KIT_FEED_URL?.trim();
-  if (kitFeedUrl) {
-    env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
-  }
+  if (kitFeedUrl) env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
   if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
   const toolsDir = toolsDirOverride ?? computerToolsDirectory();
   if (existsSync(toolsDir)) env.LINGER_COMPUTER_TOOLS_DIR = toolsDir;
-  if (windowsRuntimeDir && existsSync(windowsRuntimeDir)) {
+  if (windowsRuntimeDir && existsSync(windowsRuntimeDir))
     env.LINGER_WINDOWS_RUNTIME_DIR = windowsRuntimeDir;
-  }
   return env;
 }
 

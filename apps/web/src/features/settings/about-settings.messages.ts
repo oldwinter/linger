@@ -143,6 +143,10 @@ export const aboutSettingsMessages = defineMessages("aboutSettings", {
   copyPath: "Copy",
   openFolder: "Open",
   openFolderFailed: "Could not open that folder.",
+  dataMigrationRowTitle: "Back up or migrate Agents & personal settings",
+  dataMigrationRowHint:
+    "Export Agents, memory, skills, and account preferences, or import a backup on a new computer.",
+  dataMigrationRowAction: "Data & Migration",
   linksHeading: "Project & Links",
   linkGitHub: "GitHub repository",
   linkGitHubHint: "Source code, architecture docs, and issue tracker.",
