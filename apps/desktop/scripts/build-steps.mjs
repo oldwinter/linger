@@ -117,6 +117,18 @@ export function desktopEsbuildConfigs({
       outfile: "dist/preload/hud-island.cjs",
       format: "cjs",
     },
+    {
+      ...common,
+      entryPoints: ["src/preload/point-chat-overlay.ts"],
+      outfile: "dist/preload/point-chat-overlay.cjs",
+      format: "cjs",
+    },
+    {
+      ...common,
+      entryPoints: ["src/preload/point-chat-card.ts"],
+      outfile: "dist/preload/point-chat-card.cjs",
+      format: "cjs",
+    },
   ];
 }
 

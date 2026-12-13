@@ -44,6 +44,7 @@ export type TrayMenuIconName =
   | "running"
   | "live-center"
   | "quick-ask"
+  | "point-chat"
   | "quick-note"
   | "quick-dispatch"
   | "privacy"
@@ -92,6 +93,7 @@ export type TrayAction =
   | "open-pinned-cards"
   | "close-all-pinned-cards"
   | "quick-panel"
+  | "point-chat"
   | "quick-dispatch"
   | "quick-note"
   | "mobile-companion"
@@ -181,6 +183,8 @@ export interface TrayMenuState {
   // Currently configured global shortcuts (null when disabled).
   readonly quickPanelAccelerator?: string | null;
   readonly quickNoteAccelerator?: string | null;
+  readonly pointChatEnabled?: boolean;
+  readonly pointChatAccelerator?: string | null;
   // Number of open desktop floating pinned-card windows.
   readonly pinnedCardCount?: number;
   // Active account interface mode synced from the main window; null when the
@@ -965,6 +969,19 @@ export const trayMenu = (
               ? { accelerator: state.quickPanelAccelerator }
               : {}),
           },
+          ...(state.pointChatEnabled || state.pointChatAccelerator !== undefined
+            ? [
+                {
+                  kind: "action" as const,
+                  action: "point-chat" as const,
+                  icon: "point-chat" as const,
+                  label: t(m.pointChat),
+                  ...(state.pointChatAccelerator
+                    ? { accelerator: state.pointChatAccelerator }
+                    : {}),
+                },
+              ]
+            : []),
           {
             kind: "action" as const,
             action: "quick-note" as const,

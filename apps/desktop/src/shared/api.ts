@@ -1,10 +1,8 @@
 // Contract between the remote SPA (through preload) and the main process.
 // The SPA detects the desktop shell with `typeof window.lingerDesktop`.
 
-import type {
-  DesktopAirgapApi,
-  DesktopCoreModulesApi,
-} from "./airgap-core-modules.js";
+import type { DesktopAirgapApi, DesktopCoreModulesApi } from "./airgap-core-modules.js";
+import type { DesktopPointChatApi } from "./point-chat.js";
 export * from "./airgap-core-modules.js";
 import type {
   DesktopDriverActionResult,
@@ -1074,6 +1072,7 @@ export interface LingerDesktopApi {
   // LingerX onboarding-lx
   readonly onboardingLx?: DesktopOnboardingLxApi;
   readonly worldRadio?: WorldRadioDesktopApi;
+  readonly pointChat?: DesktopPointChatApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
