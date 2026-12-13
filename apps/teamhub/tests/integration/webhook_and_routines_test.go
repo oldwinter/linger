@@ -308,9 +308,80 @@ func TestWebhookGatewayCRUDAuthRateLimitAndFiltering(t *testing.T) {
 	}
 	directRoom := anotherMeRoomID(t, pool, "actor_acme_alice")
 	agentCode, _, agentRaw := taskWorkerJSONRequest(t, env, http.MethodPost, "/api/agent/v1/webhooks/query", issued.AccessToken, map[string]any{"limit": 10}, taskDelegationRoomContext(directRoom))
-	if agentCode != http.StatusOK || !strings.Contains(string(agentRaw), hookID) {
+	if agentCode != http.StatusOK || !strings.Contains(string(agentRaw), "Deploy Alerts") {
 		t.Fatalf("agent list webhooks status=%d body=%s", agentCode, agentRaw)
 	}
+	if strings.Contains(string(agentRaw), hookID) || strings.Contains(string(agentRaw), "/hooks/v1/") {
+		t.Fatalf("agent list webhooks leaked real hookID or ingest_path: body=%s", agentRaw)
+	}
+	var agentList struct {
+		Items []struct {
+			ID         string `json:"id"`
+			Name       string `json:"name"`
+			IngestPath string `json:"ingest_path"`
+		} `json:"items"`
+	}
+	decode(t, agentRaw, &agentList)
+	if len(agentList.Items) != 1 || !strings.HasPrefix(agentList.Items[0].ID, "wh_") || agentList.Items[0].ID == hookID {
+		t.Fatalf("unexpected agent list items: %+v", agentList.Items)
+	}
+	agentHookHandle := agentList.Items[0].ID
+
+	// Agent handle must NOT be usable as an inbound /hooks/v1/<handle> callback path.
+	if probeCode, _ := postRawWebhook(t, env, agentHookHandle, prodPayload, map[string]string{
+		"webhook-id":        "msg_agent_handle_probe",
+		"webhook-timestamp": nowTS,
+		"webhook-signature": signStandardWebhook(rotated.Secret, "msg_agent_handle_probe", nowTS, prodPayload),
+	}); probeCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when posting inbound webhook to Agent handle, got %d", probeCode)
+	}
+
+	// Agent deliveries query works via opaque handle and never leaks raw hookID.
+	delivAgentCode, _, delivAgentRaw := taskWorkerJSONRequest(t, env, http.MethodPost, "/api/agent/v1/webhooks/deliveries", issued.AccessToken, map[string]any{
+		"webhook_id": agentHookHandle,
+		"limit":      10,
+	}, taskDelegationRoomContext(directRoom))
+	if delivAgentCode != http.StatusOK || !strings.Contains(string(delivAgentRaw), agentHookHandle) || strings.Contains(string(delivAgentRaw), hookID) {
+		t.Fatalf("agent list deliveries status=%d body=%s", delivAgentCode, delivAgentRaw)
+	}
+
+	// Agent create & rotate-secret must never expose plaintext whsec_ secrets or /hooks/v1/ paths.
+	createAgentCode, _, createAgentRaw := taskWorkerJSONRequest(t, env, http.MethodPost, "/api/agent/v1/webhooks", issued.AccessToken, map[string]any{
+		"name":    "Agent Created Hook",
+		"adapter": "github",
+	}, taskDelegationRoomContext(directRoom))
+	if createAgentCode != http.StatusCreated {
+		t.Fatalf("agent create webhook status=%d body=%s", createAgentCode, createAgentRaw)
+	}
+	if strings.Contains(string(createAgentRaw), "whsec_") || strings.Contains(string(createAgentRaw), "/hooks/v1/") {
+		t.Fatalf("agent create webhook leaked secret or ingest_path: body=%s", createAgentRaw)
+	}
+	var agentCreated struct {
+		Endpoint struct {
+			ID          string `json:"id"`
+			IngestPath  string `json:"ingest_path"`
+			SecretEpoch int64  `json:"secret_epoch"`
+		} `json:"endpoint"`
+		Secret string `json:"secret"`
+	}
+	decode(t, createAgentRaw, &agentCreated)
+	if !strings.Contains(agentCreated.Secret, "LingerX UI") || !strings.Contains(agentCreated.Endpoint.IngestPath, "LingerX UI") {
+		t.Fatalf("expected UI-only LingerX hint on agent create, got %+v", agentCreated)
+	}
+
+	rotAgentCode, _, rotAgentRaw := taskWorkerJSONRequest(t, env, http.MethodPost, "/api/agent/v1/webhooks/rotate-secret", issued.AccessToken, map[string]any{
+		"webhook_id": agentCreated.Endpoint.ID,
+	}, taskDelegationRoomContext(directRoom))
+	if rotAgentCode != http.StatusOK || strings.Contains(string(rotAgentRaw), "whsec_") || strings.Contains(string(rotAgentRaw), "/hooks/v1/") {
+		t.Fatalf("agent rotate-secret status=%d body=%s", rotAgentCode, rotAgentRaw)
+	}
+	delAgentCode, _, delAgentRaw := taskWorkerJSONRequest(t, env, http.MethodPost, "/api/agent/v1/webhooks/deletion", issued.AccessToken, map[string]any{
+		"webhook_id": agentCreated.Endpoint.ID,
+	}, taskDelegationRoomContext(directRoom))
+	if delAgentCode != http.StatusOK || !strings.Contains(string(delAgentRaw), agentCreated.Endpoint.ID) {
+		t.Fatalf("agent delete webhook status=%d body=%s", delAgentCode, delAgentRaw)
+	}
+
 	delCode, _, _ := env.request(alice, http.MethodDelete, "/v0/tenants/"+acmeTenant+"/webhooks/"+hookID, nil, "")
 	if delCode != http.StatusNoContent {
 		t.Fatalf("delete webhook status=%d", delCode)

@@ -2,10 +2,16 @@ package app
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
@@ -13,7 +19,12 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-const webhookManagementMaxBytes = 64 << 10
+const (
+	webhookManagementMaxBytes    = 64 << 10
+	agentWebhookUIOnlyHint       = "hidden — copy from the Webhook card in LingerX UI"
+	agentWebhookHandleSalt       = "simplexai/webhook-agent-handle/v1"
+	agentWebhookHandleInfoPrefix = "webhook-agent-handle"
+)
 
 // receiveInboundWebhook handles public POST /hooks/v1/:hookId deliveries.
 // It enforces the 1 MiB body limit before delegating cryptographic signature
@@ -192,14 +203,21 @@ func (a *App) createAgentWebhook(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook create request is invalid")
 		return
 	}
+	if _, err := a.agentWebhookHandleKey(auth); a.writeAgentWebhookError(c, "create agent webhook", err) {
+		return
+	}
 	created, err := a.webhooks.Create(c.Request.Context(), auth, agentWebhookCreateInput(request))
+	if a.writeAgentWebhookError(c, "create agent webhook", err) {
+		return
+	}
+	endpointModel, err := a.agentWebhookEndpointModel(auth, created.Endpoint)
 	if a.writeAgentWebhookError(c, "create agent webhook", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusCreated, teamhubapi.WebhookEndpointWithSecret{
-		Endpoint: agentWebhookEndpointModel(created.Endpoint),
-		Secret:   created.Secret,
+		Endpoint: endpointModel,
+		Secret:   agentWebhookUIOnlyHint,
 	})
 }
 
@@ -225,7 +243,11 @@ func (a *App) listAgentWebhooks(c *gin.Context) {
 	}
 	out := make([]teamhubapi.WebhookEndpoint, 0, len(items))
 	for _, item := range items {
-		out = append(out, agentWebhookEndpointModel(item))
+		model, err := a.agentWebhookEndpointModel(auth, item)
+		if a.writeAgentWebhookError(c, "list agent webhooks", err) {
+			return
+		}
+		out = append(out, model)
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubapi.WebhookEndpointList{Items: out})
@@ -241,12 +263,20 @@ func (a *App) getAgentWebhook(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook get request is invalid")
 		return
 	}
-	ep, err := a.webhooks.Get(c.Request.Context(), auth, request.WebhookId)
+	hookID, err := a.decodeAgentWebhookID(auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "get agent webhook", err) {
+		return
+	}
+	ep, err := a.webhooks.Get(c.Request.Context(), auth, hookID)
+	if a.writeAgentWebhookError(c, "get agent webhook", err) {
+		return
+	}
+	model, err := a.agentWebhookEndpointModel(auth, ep)
 	if a.writeAgentWebhookError(c, "get agent webhook", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, agentWebhookEndpointModel(ep))
+	c.JSON(http.StatusOK, model)
 }
 
 func (a *App) updateAgentWebhook(c *gin.Context) {
@@ -273,12 +303,20 @@ func (a *App) updateAgentWebhook(c *gin.Context) {
 	if a.writeAgentWebhookError(c, "update agent webhook", err) {
 		return
 	}
-	updated, err := a.webhooks.Update(c.Request.Context(), auth, request.WebhookId, input)
+	hookID, err := a.decodeAgentWebhookID(auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "update agent webhook", err) {
+		return
+	}
+	updated, err := a.webhooks.Update(c.Request.Context(), auth, hookID, input)
+	if a.writeAgentWebhookError(c, "update agent webhook", err) {
+		return
+	}
+	model, err := a.agentWebhookEndpointModel(auth, updated)
 	if a.writeAgentWebhookError(c, "update agent webhook", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, agentWebhookEndpointModel(updated))
+	c.JSON(http.StatusOK, model)
 }
 
 func (a *App) rotateAgentWebhookSecret(c *gin.Context) {
@@ -291,14 +329,22 @@ func (a *App) rotateAgentWebhookSecret(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook rotate-secret request is invalid")
 		return
 	}
-	rotated, err := a.webhooks.RotateSecret(c.Request.Context(), auth, request.WebhookId)
+	hookID, err := a.decodeAgentWebhookID(auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "rotate agent webhook secret", err) {
+		return
+	}
+	rotated, err := a.webhooks.RotateSecret(c.Request.Context(), auth, hookID)
+	if a.writeAgentWebhookError(c, "rotate agent webhook secret", err) {
+		return
+	}
+	endpointModel, err := a.agentWebhookEndpointModel(auth, rotated.Endpoint)
 	if a.writeAgentWebhookError(c, "rotate agent webhook secret", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubapi.WebhookEndpointWithSecret{
-		Endpoint: agentWebhookEndpointModel(rotated.Endpoint),
-		Secret:   rotated.Secret,
+		Endpoint: endpointModel,
+		Secret:   agentWebhookUIOnlyHint,
 	})
 }
 
@@ -312,12 +358,16 @@ func (a *App) deleteAgentWebhook(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook delete request is invalid")
 		return
 	}
-	if err := a.webhooks.Delete(c.Request.Context(), auth, request.WebhookId); a.writeAgentWebhookError(c, "delete agent webhook", err) {
+	hookID, err := a.decodeAgentWebhookID(auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "delete agent webhook", err) {
+		return
+	}
+	if err := a.webhooks.Delete(c.Request.Context(), auth, hookID); a.writeAgentWebhookError(c, "delete agent webhook", err) {
 		return
 	}
 	c.JSON(http.StatusOK, teamhubapi.AgentWebhookDeleteResponse{
 		Deleted:   true,
-		WebhookId: request.WebhookId,
+		WebhookId: strings.TrimSpace(request.WebhookId),
 	})
 }
 
@@ -331,17 +381,25 @@ func (a *App) listAgentWebhookDeliveries(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook deliveries request is invalid")
 		return
 	}
+	hookID, err := a.decodeAgentWebhookID(auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "list agent webhook deliveries", err) {
+		return
+	}
 	limit := webhook.DefaultListLimit
 	if request.Limit != nil {
 		limit = *request.Limit
 	}
-	deliveries, err := a.webhooks.ListDeliveries(c.Request.Context(), auth, request.WebhookId, limit)
+	deliveries, err := a.webhooks.ListDeliveries(c.Request.Context(), auth, hookID, limit)
 	if a.writeAgentWebhookError(c, "list agent webhook deliveries", err) {
 		return
 	}
 	out := make([]teamhubapi.WebhookDelivery, 0, len(deliveries))
 	for _, delivery := range deliveries {
-		out = append(out, agentWebhookDeliveryModel(delivery))
+		agentHookID, err := a.encodeAgentWebhookID(auth, delivery.WebhookID)
+		if a.writeAgentWebhookError(c, "list agent webhook deliveries", err) {
+			return
+		}
+		out = append(out, agentWebhookDeliveryModel(delivery, agentHookID))
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubapi.WebhookDeliveryList{Items: out})
@@ -586,13 +644,130 @@ func publicWebhookEndpointModel(ep webhook.Endpoint) httpapi.WebhookEndpoint {
 	}
 }
 
-func agentWebhookEndpointModel(ep webhook.Endpoint) teamhubapi.WebhookEndpoint {
+// agentWebhookHandleKey derives a tenant- and owner-scoped 128-bit key used to
+// bijectively map real inbound webhook IDs to opaque Agent API handles so Agent
+// callers can manage endpoints without learning or reconstructing /hooks/v1/<id>.
+func (a *App) agentWebhookHandleKey(auth webhook.Authority) ([]byte, error) {
+	ikm := a.cfg.ExternalApps.SecretEncryptionKey
+	if ikm == "" {
+		ikm = a.cfg.SigningKey
+	}
+	if ikm == "" {
+		return nil, webhook.ErrSecretStorageUnavailable
+	}
+	info := agentWebhookHandleInfoPrefix + ":" + auth.TenantID + ":" + auth.OwnerActorID
+	return hkdf.Key(sha256.New, []byte(ikm), []byte(agentWebhookHandleSalt), info, aes.BlockSize)
+}
+
+func parseWebhookIDBytes(id string) ([]byte, bool) {
+	hexPart, ok := strings.CutPrefix(strings.TrimSpace(id), "wh_")
+	if !ok || len(hexPart) < 16 || len(hexPart) > 32 || len(hexPart)%2 != 0 {
+		return nil, false
+	}
+	for i := range len(hexPart) {
+		c := hexPart[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return nil, false
+		}
+	}
+	raw, err := hex.DecodeString(hexPart)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func permuteWebhookIDBytes(key, raw []byte, encrypt bool) ([]byte, error) {
+	if len(raw) == aes.BlockSize {
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, aes.BlockSize)
+		if encrypt {
+			block.Encrypt(out, raw)
+		} else {
+			block.Decrypt(out, raw)
+		}
+		return out, nil
+	}
+	// Bijective 8-round Feistel permutation for shorter even-byte webhook IDs (8..15 bytes).
+	out := append([]byte(nil), raw...)
+	leftLen := len(out) / 2
+	left := out[:leftLen]
+	right := out[leftLen:]
+	applyRound := func(round byte) {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte{round})
+		if round%2 == 0 {
+			mac.Write(right)
+			mask := mac.Sum(nil)
+			for i := range left {
+				left[i] ^= mask[i]
+			}
+		} else {
+			mac.Write(left)
+			mask := mac.Sum(nil)
+			for i := range right {
+				right[i] ^= mask[i]
+			}
+		}
+	}
+	if encrypt {
+		for r := byte(0); r < 8; r++ {
+			applyRound(r)
+		}
+	} else {
+		for r := 7; r >= 0; r-- {
+			applyRound(byte(r))
+		}
+	}
+	return out, nil
+}
+
+func (a *App) encodeAgentWebhookID(auth webhook.Authority, realID string) (string, error) {
+	key, err := a.agentWebhookHandleKey(auth)
+	if err != nil {
+		return "", err
+	}
+	raw, ok := parseWebhookIDBytes(realID)
+	if !ok {
+		return "", webhook.ErrInvalid
+	}
+	enc, err := permuteWebhookIDBytes(key, raw, true)
+	if err != nil {
+		return "", err
+	}
+	return "wh_" + hex.EncodeToString(enc), nil
+}
+
+func (a *App) decodeAgentWebhookID(auth webhook.Authority, handle string) (string, error) {
+	key, err := a.agentWebhookHandleKey(auth)
+	if err != nil {
+		return "", err
+	}
+	raw, ok := parseWebhookIDBytes(handle)
+	if !ok {
+		return "", webhook.ErrNotFound
+	}
+	dec, err := permuteWebhookIDBytes(key, raw, false)
+	if err != nil {
+		return "", err
+	}
+	return "wh_" + hex.EncodeToString(dec), nil
+}
+
+func (a *App) agentWebhookEndpointModel(auth webhook.Authority, ep webhook.Endpoint) (teamhubapi.WebhookEndpoint, error) {
+	agentID, err := a.encodeAgentWebhookID(auth, ep.ID)
+	if err != nil {
+		return teamhubapi.WebhookEndpoint{}, err
+	}
 	return teamhubapi.WebhookEndpoint{
-		Id:               ep.ID,
+		Id:               agentID,
 		TenantId:         ep.TenantID,
 		OwnerActorId:     ep.OwnerActorID,
 		Name:             ep.Name,
-		IngestPath:       "/hooks/v1/" + ep.ID,
+		IngestPath:       agentWebhookUIOnlyHint,
 		TargetRoomId:     ep.TargetRoomID,
 		TargetAgentId:    ep.TargetAgentID,
 		Adapter:          teamhubapi.WebhookAdapter(ep.Adapter),
@@ -603,7 +778,7 @@ func agentWebhookEndpointModel(ep webhook.Endpoint) teamhubapi.WebhookEndpoint {
 		CreatedByActorId: ep.CreatedByActorID,
 		CreatedAt:        ep.CreatedAt,
 		UpdatedAt:        ep.UpdatedAt,
-	}
+	}, nil
 }
 
 func publicWebhookFiltersModel(filters webhook.FilterConfig) httpapi.WebhookFilters {
@@ -693,14 +868,14 @@ func publicWebhookDeliveryModel(d webhook.Delivery) httpapi.WebhookDelivery {
 	return model
 }
 
-func agentWebhookDeliveryModel(d webhook.Delivery) teamhubapi.WebhookDelivery {
+func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string) teamhubapi.WebhookDelivery {
 	summary := d.PayloadSummary
 	if summary == nil {
 		summary = map[string]any{}
 	}
 	model := teamhubapi.WebhookDelivery{
 		Id:             d.ID,
-		WebhookId:      d.WebhookID,
+		WebhookId:      agentWebhookID,
 		Adapter:        teamhubapi.WebhookAdapter(d.Adapter),
 		Status:         teamhubapi.WebhookDeliveryStatus(d.Status),
 		HttpStatus:     d.HTTPStatus,
