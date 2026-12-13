@@ -111,6 +111,119 @@ export function checkTearModelInventory(
   };
 }
 
+function stripTsComments(source) {
+  let out = "";
+  for (let i = 0; i < source.length; ) {
+    const ch = source[i];
+    const next = i + 1 < source.length ? source[i + 1] : "";
+    if (ch === '"' || ch === "'" || ch === "`") {
+      out += ch;
+      i += 1;
+      while (i < source.length) {
+        const cur = source[i];
+        out += cur;
+        if (cur === "\\" && i + 1 < source.length) {
+          i += 1;
+          out += source[i];
+          i += 1;
+          continue;
+        }
+        i += 1;
+        if (cur === ch) break;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (i < source.length) {
+        if (
+          source[i] === "*" &&
+          i + 1 < source.length &&
+          source[i + 1] === "/"
+        ) {
+          out += "  ";
+          i += 2;
+          break;
+        }
+        out += source[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Guard 9 (Monotonic subset ceiling): Prevents new Tear formal model failures
+ * from being silently masked with `knownBug("...")` annotations.
+ */
+export function checkTearKnownBugCeiling(
+  repoRoot = DEFAULT_REPO_ROOT,
+  baseline = JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8")),
+) {
+  const discovered = discoverTearModels(repoRoot);
+  const allowedByFile = baseline.tear_known_bug_sites ?? {};
+  const measured = {};
+  const violations = [];
+  const ratchetDownCandidates = [];
+
+  for (const relPath of discovered) {
+    const stripped = stripTsComments(
+      fs.readFileSync(path.join(repoRoot, relPath), "utf8"),
+    );
+    const bugs = [
+      ...new Set(
+        [...stripped.matchAll(/\bknownBug\s*\(\s*["'`]([^"'`]+)["'`]/g)].map(
+          (m) => m[1],
+        ),
+      ),
+    ].sort();
+    if (bugs.length > 0) {
+      measured[relPath] = bugs;
+    }
+    const allowed = new Set(allowedByFile[relPath] ?? []);
+    const unexpected = bugs.filter((bug) => !allowed.has(bug));
+    if (unexpected.length > 0) {
+      violations.push(
+        `[tear-known-bug-ceiling] ${relPath} adds unlisted knownBug() mask(s): ${unexpected.join(", ")}. Fix the underlying formal invariant failure instead of masking it with knownBug().`,
+      );
+    }
+  }
+
+  for (const [relPath, allowedList] of Object.entries(allowedByFile)) {
+    const cur = new Set(measured[relPath] ?? []);
+    const retired = allowedList.filter((bug) => !cur.has(bug));
+    if (retired.length > 0) {
+      ratchetDownCandidates.push({
+        guard: "tear-known-bug-ceiling",
+        file: relPath,
+        baseline: [...allowedList].sort(),
+        actual: [...cur].sort(),
+      });
+    }
+  }
+
+  return {
+    id: "tear-known-bug-ceiling",
+    ok: violations.length === 0,
+    measured,
+    violations,
+    ratchetDownCandidates,
+  };
+}
+
 /**
  * Normalizes single-target or multi-target `tear test --json` output into the
  * canonical formal summary JSON consumed by `evolution/collect-scorecard.mjs --formal`.

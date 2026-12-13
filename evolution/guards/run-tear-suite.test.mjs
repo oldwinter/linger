@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  checkTearKnownBugCeiling,
   checkTearModelInventory,
   discoverTearModels,
   normalizeTearJsonToFormalSummary,
@@ -95,6 +96,46 @@ describe("evolution/guards Tear recursive discovery and inventory ratchet", () =
         const res = checkTearModelInventory(dir, { tear_model_min_count: 2 });
         assert.equal(res.ok, false);
         assert.match(res.violations[0], /Discovered 1 Tear model.*below.*2/);
+      },
+    );
+  });
+
+  test("enforces monotonic ceiling on Tear knownBug() masks on live repo and synthetic fixtures", () => {
+    const live = checkTearKnownBugCeiling(REPO_ROOT);
+    assert.equal(live.ok, true, live.violations.join("\n"));
+    assert.deepEqual(
+      live.measured["apps/chrome-extension/src/connection-broker.tear.ts"],
+      ["transfer-handles-concurrent-takeover"],
+    );
+
+    withTempDir(
+      {
+        "apps/demo/masked.tear.ts": `
+import { knownBug } from "@anomaly/tear/mbt";
+// knownBug("ignored-comment-mask")
+export function check() { knownBug("brand-new-masked-race"); }
+`,
+      },
+      (dir) => {
+        const blocked = checkTearKnownBugCeiling(dir, {
+          tear_known_bug_sites: {},
+        });
+        assert.equal(blocked.ok, false);
+        assert.match(blocked.violations[0], /brand-new-masked-race/);
+      },
+    );
+
+    withTempDir(
+      {
+        "apps/demo/fixed.tear.ts": `import { assert } from "@anomaly/tear/mbt"; export const ok = true;`,
+      },
+      (dir) => {
+        const retired = checkTearKnownBugCeiling(dir, {
+          tear_known_bug_sites: { "apps/demo/fixed.tear.ts": ["old-race"] },
+        });
+        assert.equal(retired.ok, true);
+        assert.equal(retired.ratchetDownCandidates.length, 1);
+        assert.deepEqual(retired.ratchetDownCandidates[0].actual, []);
       },
     );
   });
