@@ -217,6 +217,12 @@ export function createAppRoutes(
     {
       ErrorBoundary: FullPageRouteErrorSurface,
       HydrateFallback: InitialAppLoading,
+      path: "/remote",
+      lazy: lazySecondaryRoute("remote-relay"),
+    },
+    {
+      ErrorBoundary: FullPageRouteErrorSurface,
+      HydrateFallback: InitialAppLoading,
       lazy: lazySecondaryRoute("oauth-complete"),
       path: OAUTH_COMPLETE_PATH,
     },
