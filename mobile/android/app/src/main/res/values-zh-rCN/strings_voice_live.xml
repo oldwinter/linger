@@ -95,6 +95,8 @@
     <string name="voice_pack_err_file_too_large">语音包体积超出安全下载上限。</string>
     <string name="voice_pack_err_remove_failed">无法卸载语音包，请重试。</string>
     <string name="voice_pack_err_install_failed">无法安装语音包，请重试。</string>
+    <string name="voice_pack_resume_notif_title">实时语音包已就绪</string>
+    <string name="voice_pack_resume_notif_body">点击返回 LingerX 继续实时语音通话。</string>
 
     <!-- Global in-app update banner -->
     <string name="update_banner_available">LingerX v%1$s 已发布</string>

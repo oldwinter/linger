@@ -124,6 +124,11 @@ val voicePackBaseUrl: String = providers
     .map { it.trim().trimEnd('/') }
     .getOrElse("")
 
+val voicePackMirrorUrls: String = providers
+    .gradleProperty("linger.voicePackMirrors")
+    .map { it.trim() }
+    .getOrElse("")
+
 val voicePackTargetAbi: String = providers
     .gradleProperty("linger.voicePackAbi")
     .map { it.trim() }
@@ -172,6 +177,11 @@ android {
             "String",
             "VOICE_PACK_BASE_URL",
             "\"${voicePackBaseUrl.escapeBuildConfig()}\"",
+        )
+        buildConfigField(
+            "String",
+            "VOICE_PACK_MIRROR_URLS",
+            "\"${voicePackMirrorUrls.escapeBuildConfig()}\"",
         )
         buildConfigField("boolean", "ENABLE_PUBLIC_RADIO_DIRECTORY", enablePublicRadioDirectory.toString())
 

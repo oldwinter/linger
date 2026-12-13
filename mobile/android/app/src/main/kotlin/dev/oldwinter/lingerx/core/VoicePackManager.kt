@@ -37,8 +37,10 @@ class VoicePackManager(
     private val _state = MutableStateFlow(computeInitialState())
     val state: StateFlow<VoicePackUiState> = _state.asStateFlow()
 
+    private val operationGate = VoicePackOperationGate()
+
     @Volatile
-    private var downloadJob: Job? = null
+    private var operationJob: Job? = null
 
     @Volatile
     private var stagedApkFile: File? = null
@@ -56,6 +58,7 @@ class VoicePackManager(
         VoicePackInstallBus.setListener { operation, status, message ->
             handleInstallResult(operation, status, message)
         }
+        recoverColdStartOutcome()
     }
 
     fun isReady(): Boolean = detectInstallSource() != VoicePackInstallSource.NOT_INSTALLED
@@ -76,6 +79,7 @@ class VoicePackManager(
             return null
         }
         pendingAutoResumeRoomId = null
+        VoicePackInstallReceiver.cancelResumeNotification(appContext)
         return candidate
     }
 
@@ -90,6 +94,7 @@ class VoicePackManager(
         }
 
         if (source != VoicePackInstallSource.NOT_INSTALLED) {
+            VoicePackPrefs.clearLastInstallOutcome(appContext)
             val meta = VoicePackPrefs.readInstalledMetadata(appContext)
             _state.update {
                 it.copy(
@@ -106,6 +111,16 @@ class VoicePackManager(
                 )
             }
             return
+        }
+
+        // Surface any failure/abort outcome recorded by VoicePackInstallReceiver while no
+        // in-process VoicePackManager listener was alive (e.g. after a cold process restart).
+        if (!current.isBusy && !operationGate.hasActiveOperation()) {
+            val coldOutcome = VoicePackPrefs.consumeLastInstallOutcome(appContext)
+            if (coldOutcome != null && coldOutcome.status != VoicePackInstallReceiver.STATUS_SUCCESS) {
+                handleInstallResult(coldOutcome.operation, coldOutcome.status, coldOutcome.message)
+                return
+            }
         }
 
         // If the user returned from "Install unknown apps" settings after granting permission,
@@ -166,10 +181,11 @@ class VoicePackManager(
             refreshStatus()
             return
         }
-        if (_state.value.isBusy) return
+        val token = operationGate.tryBegin(_state.value) ?: return
 
         val abi = VoicePackCatalog.selectSupportedAbi(Build.SUPPORTED_ABIS.toList())
         if (abi == null) {
+            operationGate.finish(token)
             _state.update {
                 it.copy(
                     phase = VoicePackPhase.ERROR,
@@ -180,9 +196,11 @@ class VoicePackManager(
             return
         }
 
-        val endpoints = try {
-            resolveEndpoints(abi)
+        val region = VoicePackCatalog.detectRegion()
+        val endpointCandidates = try {
+            resolveEndpointCandidates(abi, region)
         } catch (err: VoicePackException) {
+            operationGate.finish(token)
             _state.update {
                 it.copy(
                     phase = VoicePackPhase.ERROR,
@@ -193,69 +211,59 @@ class VoicePackManager(
             return
         }
 
-        downloadJob?.cancel()
-        downloadJob = scope.launch(Dispatchers.IO) {
-            try {
-                _state.update {
-                    it.copy(
-                        phase = VoicePackPhase.RESOLVING,
-                        abi = abi,
-                        sourceHost = endpoints.sourceHost,
-                        downloadedBytes = 0L,
-                        totalBytes = 0L,
-                        expectedSha256 = null,
-                        errorCode = null,
-                        errorDetail = null,
-                        pendingRoomId = pendingRoomId ?: it.pendingRoomId,
-                    )
-                }
+        val initialHost = endpointCandidates.first().sourceHost
+        _state.update {
+            it.copy(
+                phase = VoicePackPhase.RESOLVING,
+                abi = abi,
+                sourceHost = initialHost,
+                downloadedBytes = 0L,
+                totalBytes = 0L,
+                expectedSha256 = null,
+                errorCode = null,
+                errorDetail = null,
+                pendingRoomId = pendingRoomId ?: it.pendingRoomId,
+            )
+        }
 
+        operationJob?.cancel()
+        operationJob = scope.launch(Dispatchers.IO) {
+            try {
                 val installed = runCatching { ApkInstaller.installedInfo(appContext) }.getOrNull()
                 val installedVersionCode = installed?.let { packageVersionCode(it) } ?: BuildConfig.VERSION_CODE.toLong()
                 val installedCerts = ApkInstaller.signingDigests(installed)
                 val primaryCert = installedCerts.firstOrNull()
                 val userAgent = "LingerX-Mobile/${BuildConfig.VERSION_NAME} (Android/${abi})"
 
-                val manifestRaw = VoicePackDownloader.fetchText(
-                    url = endpoints.manifestUrl,
-                    allowLoopbackHttp = endpoints.allowLoopbackHttp,
-                    userAgent = userAgent,
-                )
-                val parsedManifest = runCatching {
-                    CoreBridgeJson.decodeFromString<VoicePackManifestDto>(manifestRaw)
-                }.getOrElse { err ->
-                    throw VoicePackException(
-                        VoicePackErrorCode.MANIFEST_INVALID,
-                        "Failed to parse voice pack manifest: ${err.message}",
-                        err,
-                    )
-                }
-
-                // Optional cross-check against SHA256SUMS.txt when present beside the manifest.
-                val checksumsRaw = runCatching {
-                    VoicePackDownloader.fetchText(
-                        url = endpoints.checksumsUrl,
-                        allowLoopbackHttp = endpoints.allowLoopbackHttp,
-                        userAgent = userAgent,
-                    )
-                }.getOrNull()
-
-                val validated = VoicePackCatalog.validateManifest(
-                    manifest = parsedManifest,
+                val manifestFetch = VoicePackDownloader.fetchManifestWithFailover(
+                    endpoints = endpointCandidates,
                     expectedPackageName = appContext.packageName,
                     expectedVersionCode = installedVersionCode,
                     expectedAbi = abi,
                     installedCertSha256 = primaryCert,
-                    checksumsContent = checksumsRaw,
+                    userAgent = userAgent,
+                    isCancelled = { !isActive || Thread.currentThread().isInterrupted },
+                    onAttemptEndpoint = { ep ->
+                        _state.update { st -> st.copy(phase = VoicePackPhase.RESOLVING, sourceHost = ep.sourceHost) }
+                    },
+                )
+                val validated = manifestFetch.manifest
+                val apkSources = VoicePackCatalog.resolveApkDownloadSources(
+                    winningEndpoint = manifestFetch.endpoint,
+                    manifest = validated,
+                    allEndpoints = endpointCandidates,
+                    region = region,
+                    allowLoopbackHttp = manifestFetch.endpoint.allowLoopbackHttp,
                 )
 
                 val destDir = VoicePackPrefs.cacheDir(appContext).apply { mkdirs() }
                 val destFile = File(destDir, validated.apkFilename)
-                stagedSourceHost = endpoints.sourceHost
+                stagedSourceHost = manifestFetch.endpoint.sourceHost
 
                 _state.update {
                     it.copy(
                         phase = VoicePackPhase.DOWNLOADING,
+                        sourceHost = apkSources.firstOrNull()?.sourceHost ?: manifestFetch.endpoint.sourceHost,
                         estimatedBytes = validated.apkSizeBytes,
                         totalBytes = validated.apkSizeBytes,
                         downloadedBytes = 0L,
@@ -263,14 +271,22 @@ class VoicePackManager(
                     )
                 }
 
-                VoicePackDownloader.downloadVerifiedFile(
-                    url = endpoints.assetUrl(validated.apkFilename),
+                val downloadResult = VoicePackDownloader.downloadVerifiedFileWithFailover(
+                    sources = apkSources,
                     destFile = destFile,
                     expectedSha256 = validated.apkSha256,
                     expectedSizeBytes = validated.apkSizeBytes,
-                    allowLoopbackHttp = endpoints.allowLoopbackHttp,
                     userAgent = userAgent,
                     isCancelled = { !isActive || Thread.currentThread().isInterrupted },
+                    onAttemptSource = { src ->
+                        _state.update { st ->
+                            st.copy(
+                                phase = VoicePackPhase.DOWNLOADING,
+                                sourceHost = src.sourceHost,
+                                downloadedBytes = 0L,
+                            )
+                        }
+                    },
                     onProgress = { dl, total ->
                         _state.update { st ->
                             st.copy(
@@ -281,10 +297,12 @@ class VoicePackManager(
                         }
                     },
                 )
+                stagedSourceHost = downloadResult.sourceHost
 
                 _state.update {
                     it.copy(
                         phase = VoicePackPhase.VERIFYING,
+                        sourceHost = downloadResult.sourceHost,
                         cachedApkBytes = computeCachedBytes(),
                     )
                 }
@@ -313,10 +331,11 @@ class VoicePackManager(
                 commitSplitInstall(
                     apkFile = destFile,
                     manifest = validated,
-                    sourceHost = endpoints.sourceHost,
+                    sourceHost = downloadResult.sourceHost,
                     pendingRoomId = pendingRoomId ?: _state.value.pendingRoomId,
                 )
             } catch (ce: CancellationException) {
+                VoicePackPrefs.clearStagedMetadata(appContext)
                 VoicePackPrefs.clearCacheDir(appContext)
                 stagedApkFile = null
                 stagedManifest = null
@@ -332,6 +351,7 @@ class VoicePackManager(
                 }
                 throw ce
             } catch (_: InterruptedException) {
+                VoicePackPrefs.clearStagedMetadata(appContext)
                 VoicePackPrefs.clearCacheDir(appContext)
                 stagedApkFile = null
                 stagedManifest = null
@@ -346,6 +366,7 @@ class VoicePackManager(
                     )
                 }
             } catch (err: VoicePackException) {
+                VoicePackPrefs.clearStagedMetadata(appContext)
                 VoicePackPrefs.clearCacheDir(appContext)
                 stagedApkFile = null
                 stagedManifest = null
@@ -358,6 +379,8 @@ class VoicePackManager(
                     )
                 }
             } catch (err: Throwable) {
+                VoicePackPrefs.clearStagedMetadata(appContext)
+                VoicePackPrefs.clearPendingResume(appContext)
                 VoicePackPrefs.clearCacheDir(appContext)
                 stagedApkFile = null
                 stagedManifest = null
@@ -369,6 +392,8 @@ class VoicePackManager(
                         errorDetail = err.message ?: "Unexpected voice pack error.",
                     )
                 }
+            } finally {
+                operationGate.finish(token)
             }
         }
     }
@@ -377,41 +402,103 @@ class VoicePackManager(
     fun installStagedVoicePack(pendingRoomId: String? = null) {
         val apk = stagedApkFile?.takeIf { it.isFile && it.length() > 0L }
         val manifest = stagedManifest
-        if (apk == null || manifest == null) {
-            startDownloadAndInstall(pendingRoomId = pendingRoomId)
-            return
-        }
-        if (!ApkInstaller.canRequestInstalls(appContext)) {
-            _state.update { it.copy(phase = VoicePackPhase.PERMISSION_REQUIRED) }
-            return
-        }
-        scope.launch(Dispatchers.IO) {
-            try {
-                commitSplitInstall(
-                    apkFile = apk,
-                    manifest = manifest,
-                    sourceHost = stagedSourceHost,
-                    pendingRoomId = pendingRoomId ?: _state.value.pendingRoomId,
-                )
-            } catch (err: Throwable) {
+        val (decision, token) = VoicePackInstallStateMachine.decideStagedInstall(
+            currentState = _state.value,
+            gate = operationGate,
+            isReady = isReady(),
+            hasValidStagedApk = apk != null && manifest != null,
+            hasInstallPermission = ApkInstaller.canRequestInstalls(appContext),
+        )
+        when (decision) {
+            StagedInstallAction.BLOCKED_BUSY -> return
+            StagedInstallAction.ALREADY_READY -> {
+                refreshStatus()
+                return
+            }
+            StagedInstallAction.FALLBACK_DOWNLOAD -> {
+                startDownloadAndInstall(pendingRoomId = pendingRoomId)
+                return
+            }
+            StagedInstallAction.NEED_PERMISSION -> {
+                _state.update { it.copy(phase = VoicePackPhase.PERMISSION_REQUIRED) }
+                return
+            }
+            StagedInstallAction.COMMIT_STAGED -> {
+                val activeToken = token ?: return
+                val validApk = apk ?: run {
+                    operationGate.finish(activeToken)
+                    return
+                }
+                val validManifest = manifest ?: run {
+                    operationGate.finish(activeToken)
+                    return
+                }
                 _state.update {
                     it.copy(
-                        phase = VoicePackPhase.ERROR,
-                        errorCode = VoicePackErrorCode.INSTALL_FAILED,
-                        errorDetail = err.message,
+                        phase = VoicePackPhase.INSTALLING,
+                        errorCode = null,
+                        errorDetail = null,
+                        pendingRoomId = pendingRoomId ?: it.pendingRoomId,
                     )
+                }
+                operationJob?.cancel()
+                operationJob = scope.launch(Dispatchers.IO) {
+                    try {
+                        commitSplitInstall(
+                            apkFile = validApk,
+                            manifest = validManifest,
+                            sourceHost = stagedSourceHost,
+                            pendingRoomId = pendingRoomId ?: _state.value.pendingRoomId,
+                        )
+                    } catch (ce: CancellationException) {
+                        VoicePackPrefs.clearStagedMetadata(appContext)
+                        throw ce
+                    } catch (err: Throwable) {
+                        VoicePackPrefs.clearStagedMetadata(appContext)
+                        VoicePackPrefs.clearPendingResume(appContext)
+                        _state.update {
+                            it.copy(
+                                phase = VoicePackPhase.ERROR,
+                                errorCode = VoicePackErrorCode.INSTALL_FAILED,
+                                errorDetail = err.message,
+                            )
+                        }
+                    } finally {
+                        operationGate.finish(activeToken)
+                    }
                 }
             }
         }
     }
 
     fun cancelDownload() {
-        downloadJob?.cancel()
-        downloadJob = null
+        operationJob?.cancel()
+        operationJob = null
+        operationGate.reset()
+        VoicePackPrefs.clearStagedMetadata(appContext)
         VoicePackPrefs.clearPendingResume(appContext)
         VoicePackPrefs.clearCacheDir(appContext)
+        VoicePackInstallReceiver.cancelResumeNotification(appContext)
         stagedApkFile = null
         stagedManifest = null
+        _state.update {
+            if (it.phase == VoicePackPhase.RESOLVING ||
+                it.phase == VoicePackPhase.DOWNLOADING ||
+                it.phase == VoicePackPhase.VERIFYING ||
+                it.phase == VoicePackPhase.INSTALLING
+            ) {
+                it.copy(
+                    phase = VoicePackPhase.NOT_INSTALLED,
+                    downloadedBytes = 0L,
+                    totalBytes = 0L,
+                    cachedApkBytes = 0L,
+                    errorCode = null,
+                    errorDetail = null,
+                )
+            } else {
+                it
+            }
+        }
         refreshStatus()
     }
 
@@ -428,15 +515,17 @@ class VoicePackManager(
             ApkInstaller.openUnknownSourcesSettings(appContext)
             return
         }
-        scope.launch(Dispatchers.IO) {
+        val token = operationGate.tryBegin(_state.value) ?: return
+        _state.update {
+            it.copy(
+                phase = VoicePackPhase.REMOVING,
+                errorCode = null,
+                errorDetail = null,
+            )
+        }
+        operationJob?.cancel()
+        operationJob = scope.launch(Dispatchers.IO) {
             try {
-                _state.update {
-                    it.copy(
-                        phase = VoicePackPhase.REMOVING,
-                        errorCode = null,
-                        errorDetail = null,
-                    )
-                }
                 val installer = appContext.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(
                     PackageInstaller.SessionParams.MODE_INHERIT_EXISTING,
@@ -461,6 +550,8 @@ class VoicePackManager(
                         errorDetail = err.message,
                     )
                 }
+            } finally {
+                operationGate.finish(token)
             }
         }
     }
@@ -532,6 +623,7 @@ class VoicePackManager(
     }
 
     private fun handleInstallResult(operation: String, status: Int, message: String) {
+        operationGate.reset()
         when (status) {
             PackageInstaller.STATUS_SUCCESS -> {
                 stagedApkFile = null
@@ -558,16 +650,30 @@ class VoicePackManager(
                 val errCode = if (operation == VoicePackInstallReceiver.OP_REMOVE) {
                     VoicePackErrorCode.REMOVE_FAILED
                 } else {
+                    stagedApkFile = null
+                    stagedManifest = null
                     VoicePackErrorCode.INSTALL_FAILED
                 }
                 _state.update {
                     it.copy(
                         phase = VoicePackPhase.ERROR,
+                        cachedApkBytes = computeCachedBytes(),
                         errorCode = errCode,
                         errorDetail = message.takeIf { m -> m.isNotBlank() },
                     )
                 }
             }
+        }
+    }
+
+    private fun recoverColdStartOutcome() {
+        if (isReady()) {
+            VoicePackPrefs.clearLastInstallOutcome(appContext)
+            return
+        }
+        val outcome = VoicePackPrefs.consumeLastInstallOutcome(appContext) ?: return
+        if (outcome.status != VoicePackInstallReceiver.STATUS_SUCCESS) {
+            handleInstallResult(outcome.operation, outcome.status, outcome.message)
         }
     }
 
@@ -664,21 +770,28 @@ class VoicePackManager(
         }
     }
 
-    private fun resolveEndpoints(abi: String): VoicePackEndpoints {
+    private fun resolveEndpointCandidates(
+        abi: String,
+        region: VoicePackMirrorRegion = VoicePackCatalog.detectRegion(),
+    ): List<VoicePackEndpoints> {
         val debugOverride = if (BuildConfig.DEBUG) VoicePackPrefs.readDebugBaseUrl(appContext) else null
         val customBase = debugOverride ?: BuildConfig.VOICE_PACK_BASE_URL
-        return VoicePackCatalog.resolveEndpoints(
+        val configuredMirrors = VoicePackPrefs.readMirrorBaseUrls(appContext) +
+            VoicePackCatalog.parseMirrorList(BuildConfig.VOICE_PACK_MIRROR_URLS)
+        return VoicePackCatalog.resolveEndpointCandidates(
             repo = BuildConfig.VOICE_PACK_RELEASE_REPO,
             versionName = BuildConfig.VERSION_NAME,
             abi = abi,
             customBaseUrl = customBase,
+            mirrorBaseUrls = configuredMirrors,
+            region = region,
             allowLoopbackHttp = BuildConfig.DEBUG && !debugOverride.isNullOrBlank(),
         )
     }
 
     private fun resolveSourceHost(): String = runCatching {
         val abi = VoicePackCatalog.selectSupportedAbi(Build.SUPPORTED_ABIS.toList()) ?: "arm64-v8a"
-        resolveEndpoints(abi).sourceHost
+        resolveEndpointCandidates(abi).first().sourceHost
     }.getOrDefault("github.com")
 
     private fun computeCachedBytes(): Long {

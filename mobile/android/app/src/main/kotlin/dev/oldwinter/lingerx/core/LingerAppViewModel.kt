@@ -413,6 +413,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 versionCode = BuildConfig.VERSION_CODE.toLong(),
                 onEventEnvelope = { event -> handleCoreEvent(event) },
                 onOpenExternalUrl = { url -> openExternalUrl(app, url) },
+                voiceNativeLibsBundled = BuildConfig.VOICE_NATIVE_LIBS_BUNDLED,
             )
             val cfg = StartConfigDto(
                 dataDir = dataDir,

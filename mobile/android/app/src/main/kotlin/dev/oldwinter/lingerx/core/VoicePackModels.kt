@@ -11,6 +11,7 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.TimeZone
 
 /** Canonical Android split name for the on-demand LiveKit WebRTC native voice libraries. */
 const val VOICE_PACK_SPLIT_NAME: String = "voice_pack"
@@ -55,6 +56,7 @@ data class VoicePackManifestDto(
     @SerialName("cert_sha256") val certSha256: String = "",
     @SerialName("min_page_align_bytes") val minPageAlignBytes: Int = 0,
     val libraries: List<VoicePackLibraryEntryDto> = emptyList(),
+    val mirrors: List<String> = emptyList(),
 )
 
 enum class VoicePackInstallSource {
@@ -135,6 +137,11 @@ data class VoicePackUiState(
         }
 }
 
+enum class VoicePackMirrorRegion {
+    CN,
+    GLOBAL,
+}
+
 data class VoicePackEndpoints(
     val baseUrl: String,
     val sourceHost: String,
@@ -145,15 +152,117 @@ data class VoicePackEndpoints(
     fun assetUrl(filename: String): String = "${baseUrl.trimEnd('/')}/$filename"
 }
 
+data class VoicePackApkSource(
+    val url: String,
+    val sourceHost: String,
+    val allowLoopbackHttp: Boolean = false,
+)
+
+data class VoicePackManifestFetchResult(
+    val manifest: VoicePackManifestDto,
+    val endpoint: VoicePackEndpoints,
+    val attemptedHosts: List<String>,
+)
+
+data class VoicePackDownloadResult(
+    val sha256: String,
+    val sourceHost: String,
+    val url: String,
+    val attemptedHosts: List<String>,
+)
+
+/**
+ * Thread-safe synchronous gate preventing concurrent or re-entrant Voice Pack
+ * downloads, PackageInstaller commits, and removals from overlapping before IO
+ * coroutines transition [VoicePackUiState.phase] to a busy state.
+ */
+class VoicePackOperationGate {
+    private val lock = Any()
+    private var nextToken: Long = 1L
+    private var activeToken: Long = 0L
+
+    fun tryBegin(currentState: VoicePackUiState): Long? = synchronized(lock) {
+        if (currentState.isBusy || activeToken != 0L) {
+            return null
+        }
+        val token = nextToken++
+        activeToken = token
+        token
+    }
+
+    fun isActive(token: Long): Boolean = synchronized(lock) {
+        token != 0L && activeToken == token
+    }
+
+    fun hasActiveOperation(): Boolean = synchronized(lock) {
+        activeToken != 0L
+    }
+
+    fun finish(token: Long) = synchronized(lock) {
+        if (activeToken == token) {
+            activeToken = 0L
+        }
+    }
+
+    fun reset() = synchronized(lock) {
+        activeToken = 0L
+    }
+}
+
+enum class StagedInstallAction {
+    BLOCKED_BUSY,
+    ALREADY_READY,
+    FALLBACK_DOWNLOAD,
+    NEED_PERMISSION,
+    COMMIT_STAGED,
+}
+
+/**
+ * Pure decision helper shared by [VoicePackManager.installStagedVoicePack] and
+ * unit tests so re-entrancy (`isBusy`), readiness, staged-file validity, and
+ * install-permission boundaries remain deterministic and race-free.
+ */
+object VoicePackInstallStateMachine {
+    fun decideStagedInstall(
+        currentState: VoicePackUiState,
+        gate: VoicePackOperationGate,
+        isReady: Boolean,
+        hasValidStagedApk: Boolean,
+        hasInstallPermission: Boolean,
+    ): Pair<StagedInstallAction, Long?> {
+        if (currentState.isBusy || gate.hasActiveOperation()) {
+            return StagedInstallAction.BLOCKED_BUSY to null
+        }
+        if (isReady) {
+            return StagedInstallAction.ALREADY_READY to null
+        }
+        if (!hasValidStagedApk) {
+            return StagedInstallAction.FALLBACK_DOWNLOAD to null
+        }
+        if (!hasInstallPermission) {
+            return StagedInstallAction.NEED_PERMISSION to null
+        }
+        val token = gate.tryBegin(currentState) ?: return StagedInstallAction.BLOCKED_BUSY to null
+        return StagedInstallAction.COMMIT_STAGED to token
+    }
+}
+
+fun isVoicePackTimestampFresh(
+    recordedAtEpochMs: Long,
+    nowEpochMs: Long,
+    ttlMs: Long = VOICE_PACK_RESUME_TTL_MS,
+): Boolean {
+    if (recordedAtEpochMs <= 0L) return false
+    val age = nowEpochMs - recordedAtEpochMs
+    return age in 0L..ttlMs
+}
+
 data class PendingVoiceResume(
     val roomId: String,
     val createdAtEpochMs: Long,
 ) {
-    fun isFresh(nowEpochMs: Long, ttlMs: Long = VOICE_PACK_RESUME_TTL_MS): Boolean {
-        if (roomId.isBlank()) return false
-        val age = nowEpochMs - createdAtEpochMs
-        return age in 0L..ttlMs
-    }
+    fun isFresh(nowEpochMs: Long, ttlMs: Long = VOICE_PACK_RESUME_TTL_MS): Boolean =
+        roomId.isNotBlank() && isVoicePackTimestampFresh(createdAtEpochMs, nowEpochMs, ttlMs)
 }
 
 class VoicePackException(
@@ -169,6 +278,39 @@ class VoicePackException(
 object VoicePackCatalog {
     private val SUPPORTED_ABIS = listOf("arm64-v8a", "x86_64")
 
+    /**
+     * Hosts that mirror public downloads inside mainland China, aligned with
+     * `packages/service-kit/src/index.ts` (`chinaMirrorDomains`) plus HTTPS
+     * GitHub Release acceleration proxies.
+     */
+    private val CHINA_MIRROR_DOMAINS = listOf(
+        "npmmirror.com",
+        "aliyun.com",
+        "goproxy.cn",
+        "gh-proxy.com",
+        "ghfast.top",
+        "ghproxy.net",
+        "mirror.ghproxy.com",
+    )
+
+    private val CHINA_TIMEZONE_IDS = setOf(
+        "Asia/Shanghai",
+        "Asia/Chongqing",
+        "Asia/Harbin",
+        "Asia/Urumqi",
+    )
+
+    /**
+     * Built-in HTTPS GitHub Release fallback mirror templates used only when no
+     * explicit `BuildConfig.VOICE_PACK_BASE_URL` override pins a single origin.
+     * Every artifact downloaded from any mirror still undergoes strict manifest,
+     * signing-certificate, and SHA-256 verification before installation.
+     */
+    val DEFAULT_GITHUB_MIRROR_TEMPLATES: List<String> = listOf(
+        "https://gh-proxy.com/{url}",
+        "https://ghfast.top/{url}",
+    )
+
     fun selectSupportedAbi(deviceSupportedAbis: List<String>): String? {
         for (abi in deviceSupportedAbis) {
             val clean = abi.trim().lowercase(Locale.ROOT)
@@ -179,11 +321,161 @@ object VoicePackCatalog {
         return null
     }
 
+    fun detectRegion(
+        locale: Locale = Locale.getDefault(),
+        timeZoneId: String = TimeZone.getDefault().id,
+    ): VoicePackMirrorRegion {
+        if (locale.country.equals("CN", ignoreCase = true)) {
+            return VoicePackMirrorRegion.CN
+        }
+        if (timeZoneId.trim() in CHINA_TIMEZONE_IDS) {
+            return VoicePackMirrorRegion.CN
+        }
+        return VoicePackMirrorRegion.GLOBAL
+    }
+
+    fun sourceRegion(rawUrl: String): VoicePackMirrorRegion {
+        val host = runCatching { URI(rawUrl.trim()).host.orEmpty().lowercase(Locale.ROOT) }
+            .getOrDefault("")
+        if (host.isEmpty()) return VoicePackMirrorRegion.GLOBAL
+        val isCn = CHINA_MIRROR_DOMAINS.any { domain ->
+            host == domain || host.endsWith(".$domain")
+        }
+        return if (isCn) VoicePackMirrorRegion.CN else VoicePackMirrorRegion.GLOBAL
+    }
+
     /**
-     * Resolves the release tag download base URL.
-     * - When [customBaseUrl] is configured (for enterprise mirrors or debug tests), uses it directly.
-     * - Otherwise constructs the version-pinned GitHub Releases asset URL for `v<versionName>`,
-     *   avoiding unauthenticated GitHub REST API rate limits while guaranteeing `versionCode` parity.
+     * Stable region-priority ordering matching `packages/service-kit`'s `orderByRegion`:
+     * sources serving from [region] come first while preserving listed order and dropping none.
+     */
+    fun orderByRegion(
+        region: VoicePackMirrorRegion,
+        endpoints: List<VoicePackEndpoints>,
+    ): List<VoicePackEndpoints> {
+        val preferred = endpoints.filter { sourceRegion(it.baseUrl) == region }
+        val fallback = endpoints.filter { sourceRegion(it.baseUrl) != region }
+        return preferred + fallback
+    }
+
+    fun orderUrlsByRegion(
+        region: VoicePackMirrorRegion,
+        urls: List<String>,
+    ): List<String> {
+        val preferred = urls.filter { sourceRegion(it) == region }
+        val fallback = urls.filter { sourceRegion(it) != region }
+        return preferred + fallback
+    }
+
+    fun parseMirrorList(raw: String): List<String> =
+        raw.split(',', ';', '\n', '\r')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+    /**
+     * Resolves an ordered multi-source list of release download endpoints:
+     * - When [customBaseUrl] (`BuildConfig.VOICE_PACK_BASE_URL` or debug override) is set,
+     *   it strictly keeps priority 0 and never leaks traffic to built-in public mirrors;
+     *   optional explicit [mirrorBaseUrls] still append as validated failover candidates.
+     * - Otherwise constructs the version-pinned GitHub Releases URL for `v<versionName>`,
+     *   combines it with configured [mirrorBaseUrls] and [DEFAULT_GITHUB_MIRROR_TEMPLATES],
+     *   and orders candidates by [region] (`CN` vs `GLOBAL`).
+     */
+    fun resolveEndpointCandidates(
+        repo: String,
+        versionName: String,
+        abi: String,
+        customBaseUrl: String = "",
+        mirrorBaseUrls: List<String> = emptyList(),
+        region: VoicePackMirrorRegion = VoicePackMirrorRegion.GLOBAL,
+        allowLoopbackHttp: Boolean = false,
+        includeBuiltInMirrors: Boolean = true,
+    ): List<VoicePackEndpoints> {
+        val cleanAbi = abi.trim().lowercase(Locale.ROOT)
+        val cleanRepo = repo.trim().trim('/').ifEmpty { "oldwinter/linger" }
+        val tag = normalizeReleaseTag(versionName)
+        val cleanVersion = tag.removePrefix("v")
+        val canonicalGithubBase = "https://github.com/$cleanRepo/releases/download/$tag"
+
+        fun toEndpoint(baseUrl: String): VoicePackEndpoints {
+            val trimmed = baseUrl.trim().trimEnd('/')
+            val uri = validateUrl(trimmed, allowLoopbackHttp = allowLoopbackHttp)
+            val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+            return VoicePackEndpoints(
+                baseUrl = trimmed,
+                sourceHost = host,
+                manifestUrl = "$trimmed/voice-pack-manifest-$cleanAbi.json",
+                checksumsUrl = "$trimmed/SHA256SUMS.txt",
+                allowLoopbackHttp = allowLoopbackHttp && uri.scheme.equals("http", ignoreCase = true),
+            )
+        }
+
+        fun expandMirrorSpec(spec: String): String {
+            val trimmed = spec.trim()
+            if (trimmed.startsWith("proxy:", ignoreCase = true)) {
+                val prefix = trimmed.substringAfter(':').trim().trimEnd('/')
+                return "$prefix/$canonicalGithubBase"
+            }
+            if (trimmed.contains("{url}") ||
+                trimmed.contains("{repo}") ||
+                trimmed.contains("{tag}") ||
+                trimmed.contains("{version}") ||
+                trimmed.contains("{abi}")
+            ) {
+                return trimmed
+                    .replace("{url}", canonicalGithubBase)
+                    .replace("{repo}", cleanRepo)
+                    .replace("{tag}", tag)
+                    .replace("{version}", cleanVersion)
+                    .replace("{abi}", cleanAbi)
+                    .trimEnd('/')
+            }
+            return trimmed.trimEnd('/')
+        }
+
+        val customTrimmed = customBaseUrl.trim().trimEnd('/')
+        if (customTrimmed.isNotEmpty()) {
+            val primary = toEndpoint(customTrimmed)
+            val seen = linkedSetOf(primary.baseUrl)
+            val extras = mutableListOf<VoicePackEndpoints>()
+            for (rawMirror in mirrorBaseUrls) {
+                val expanded = expandMirrorSpec(rawMirror)
+                if (expanded.isEmpty() || expanded in seen) continue
+                val ep = runCatching { toEndpoint(expanded) }.getOrNull() ?: continue
+                seen.add(ep.baseUrl)
+                extras.add(ep)
+            }
+            return listOf(primary) + orderByRegion(region, extras)
+        }
+
+        val seen = linkedSetOf<String>()
+        val candidates = mutableListOf<VoicePackEndpoints>()
+        fun addValidated(rawBase: String, failClosed: Boolean) {
+            val expanded = expandMirrorSpec(rawBase)
+            if (expanded.isEmpty() || expanded in seen) return
+            val ep = if (failClosed) {
+                toEndpoint(expanded)
+            } else {
+                runCatching { toEndpoint(expanded) }.getOrNull() ?: return
+            }
+            seen.add(ep.baseUrl)
+            candidates.add(ep)
+        }
+
+        addValidated(canonicalGithubBase, failClosed = true)
+        for (rawMirror in mirrorBaseUrls) {
+            addValidated(rawMirror, failClosed = false)
+        }
+        if (includeBuiltInMirrors) {
+            for (tpl in DEFAULT_GITHUB_MIRROR_TEMPLATES) {
+                addValidated(tpl, failClosed = false)
+            }
+        }
+        return orderByRegion(region, candidates)
+    }
+
+    /**
+     * Resolves the highest-priority release download endpoint while preserving
+     * backward compatibility for single-endpoint callers.
      */
     fun resolveEndpoints(
         repo: String,
@@ -191,22 +483,71 @@ object VoicePackCatalog {
         abi: String,
         customBaseUrl: String = "",
         allowLoopbackHttp: Boolean = false,
-    ): VoicePackEndpoints {
-        val cleanAbi = abi.trim().lowercase(Locale.ROOT)
-        val base = customBaseUrl.trim().trimEnd('/').ifEmpty {
-            val cleanRepo = repo.trim().trim('/').ifEmpty { "oldwinter/linger" }
-            val tag = normalizeReleaseTag(versionName)
-            "https://github.com/$cleanRepo/releases/download/$tag"
+        mirrorBaseUrls: List<String> = emptyList(),
+        region: VoicePackMirrorRegion = VoicePackMirrorRegion.GLOBAL,
+        includeBuiltInMirrors: Boolean = true,
+    ): VoicePackEndpoints = resolveEndpointCandidates(
+        repo = repo,
+        versionName = versionName,
+        abi = abi,
+        customBaseUrl = customBaseUrl,
+        mirrorBaseUrls = mirrorBaseUrls,
+        region = region,
+        allowLoopbackHttp = allowLoopbackHttp,
+        includeBuiltInMirrors = includeBuiltInMirrors,
+    ).first()
+
+    /**
+     * Builds the ordered APK download failover chain combining:
+     * 1. The winning endpoint that served the validated manifest,
+     * 2. Any validated `mirrors[]` declared inside the manifest (region-ordered),
+     * 3. Remaining configured/built-in fallback endpoints.
+     */
+    fun resolveApkDownloadSources(
+        winningEndpoint: VoicePackEndpoints,
+        manifest: VoicePackManifestDto,
+        allEndpoints: List<VoicePackEndpoints>,
+        region: VoicePackMirrorRegion = VoicePackMirrorRegion.GLOBAL,
+        allowLoopbackHttp: Boolean = false,
+    ): List<VoicePackApkSource> {
+        val seen = linkedSetOf<String>()
+        val result = mutableListOf<VoicePackApkSource>()
+
+        fun append(rawUrl: String, allowHttpForSource: Boolean) {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() || trimmed in seen) return
+            val uri = runCatching { validateUrl(trimmed, allowLoopbackHttp = allowHttpForSource) }.getOrNull() ?: return
+            seen.add(trimmed)
+            result.add(
+                VoicePackApkSource(
+                    url = trimmed,
+                    sourceHost = uri.host.orEmpty().lowercase(Locale.ROOT),
+                    allowLoopbackHttp = allowHttpForSource && uri.scheme.equals("http", ignoreCase = true),
+                ),
+            )
         }
-        val uri = validateUrl(base, allowLoopbackHttp = allowLoopbackHttp)
-        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
-        return VoicePackEndpoints(
-            baseUrl = base,
-            sourceHost = host,
-            manifestUrl = "$base/voice-pack-manifest-$cleanAbi.json",
-            checksumsUrl = "$base/SHA256SUMS.txt",
-            allowLoopbackHttp = allowLoopbackHttp,
-        )
+
+        append(winningEndpoint.assetUrl(manifest.apkFilename), winningEndpoint.allowLoopbackHttp)
+
+        val resolvedManifestMirrors = manifest.mirrors
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { mirror ->
+                if (mirror.endsWith(".apk", ignoreCase = true)) {
+                    mirror
+                } else {
+                    "${mirror.trimEnd('/')}/${manifest.apkFilename}"
+                }
+            }
+        for (mirrorUrl in orderUrlsByRegion(region, resolvedManifestMirrors)) {
+            append(mirrorUrl, allowLoopbackHttp)
+        }
+
+        for (ep in allEndpoints) {
+            if (ep.baseUrl == winningEndpoint.baseUrl) continue
+            append(ep.assetUrl(manifest.apkFilename), ep.allowLoopbackHttp)
+        }
+        return result
     }
 
     fun normalizeReleaseTag(versionName: String): String {
@@ -330,6 +671,7 @@ object VoicePackCatalog {
         expectedAbi: String,
         installedCertSha256: String? = null,
         checksumsContent: String? = null,
+        allowLoopbackHttp: Boolean = false,
     ): VoicePackManifestDto {
         if (manifest.schemaVersion != 1) {
             throw VoicePackException(
@@ -403,10 +745,17 @@ object VoicePackCatalog {
                 )
             }
         }
+        val validatedMirrors = manifest.mirrors
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .onEach { mirrorUrl ->
+                validateUrl(mirrorUrl, allowLoopbackHttp = allowLoopbackHttp)
+            }
         return manifest.copy(
             apkFilename = manifest.apkFilename.trim(),
             apkSha256 = expectedSha,
             certSha256 = manifestCert,
+            mirrors = validatedMirrors,
         )
     }
 
@@ -563,6 +912,154 @@ object VoicePackDownloader {
         } finally {
             conn.disconnect()
         }
+    }
+
+    fun fetchManifestWithFailover(
+        endpoints: List<VoicePackEndpoints>,
+        expectedPackageName: String,
+        expectedVersionCode: Long,
+        expectedAbi: String,
+        installedCertSha256: String? = null,
+        userAgent: String = "LingerX-Mobile",
+        parseManifest: (String) -> VoicePackManifestDto = { raw ->
+            CoreBridgeJson.decodeFromString(raw)
+        },
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+        onAttemptEndpoint: (VoicePackEndpoints) -> Unit = {},
+    ): VoicePackManifestFetchResult {
+        if (endpoints.isEmpty()) {
+            throw VoicePackException(VoicePackErrorCode.NETWORK, "No voice pack mirror endpoints configured.")
+        }
+        val attemptedHosts = mutableListOf<String>()
+        var lastError: VoicePackException? = null
+        var allNotPublished = true
+
+        for (endpoint in endpoints) {
+            if (isCancelled()) {
+                throw InterruptedException("Voice pack manifest resolution canceled")
+            }
+            attemptedHosts.add(endpoint.sourceHost)
+            onAttemptEndpoint(endpoint)
+            try {
+                val manifestRaw = fetchText(
+                    url = endpoint.manifestUrl,
+                    allowLoopbackHttp = endpoint.allowLoopbackHttp,
+                    userAgent = userAgent,
+                )
+                val parsed = runCatching { parseManifest(manifestRaw) }.getOrElse { err ->
+                    throw VoicePackException(
+                        VoicePackErrorCode.MANIFEST_INVALID,
+                        "Failed to parse voice pack manifest from ${endpoint.sourceHost}: ${err.message}",
+                        err,
+                    )
+                }
+                val checksumsRaw = runCatching {
+                    fetchText(
+                        url = endpoint.checksumsUrl,
+                        allowLoopbackHttp = endpoint.allowLoopbackHttp,
+                        userAgent = userAgent,
+                    )
+                }.getOrNull()
+                val validated = VoicePackCatalog.validateManifest(
+                    manifest = parsed,
+                    expectedPackageName = expectedPackageName,
+                    expectedVersionCode = expectedVersionCode,
+                    expectedAbi = expectedAbi,
+                    installedCertSha256 = installedCertSha256,
+                    checksumsContent = checksumsRaw,
+                    allowLoopbackHttp = endpoint.allowLoopbackHttp,
+                )
+                return VoicePackManifestFetchResult(
+                    manifest = validated,
+                    endpoint = endpoint,
+                    attemptedHosts = attemptedHosts.toList(),
+                )
+            } catch (interrupted: InterruptedException) {
+                throw interrupted
+            } catch (err: VoicePackException) {
+                if (err.code != VoicePackErrorCode.NOT_PUBLISHED) {
+                    allNotPublished = false
+                }
+                lastError = err
+            }
+        }
+
+        val finalError = lastError ?: VoicePackException(VoicePackErrorCode.NETWORK, "All voice pack mirrors failed.")
+        if (endpoints.size == 1) {
+            throw finalError
+        }
+        val code = if (allNotPublished) VoicePackErrorCode.NOT_PUBLISHED else finalError.code
+        val tried = attemptedHosts.distinct().joinToString(", ")
+        throw VoicePackException(
+            code,
+            "${finalError.message} (tried mirrors: $tried)",
+            finalError,
+        )
+    }
+
+    fun downloadVerifiedFileWithFailover(
+        sources: List<VoicePackApkSource>,
+        destFile: File,
+        expectedSha256: String,
+        expectedSizeBytes: Long,
+        userAgent: String = "LingerX-Mobile",
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+        onAttemptSource: (VoicePackApkSource) -> Unit = {},
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): VoicePackDownloadResult {
+        if (sources.isEmpty()) {
+            throw VoicePackException(VoicePackErrorCode.NETWORK, "No voice pack download sources configured.")
+        }
+        val attemptedHosts = mutableListOf<String>()
+        var lastError: VoicePackException? = null
+        var sawChecksumMismatch: VoicePackException? = null
+
+        for (source in sources) {
+            if (isCancelled()) {
+                throw InterruptedException("Voice pack download canceled")
+            }
+            attemptedHosts.add(source.sourceHost)
+            onAttemptSource(source)
+            try {
+                val actualHex = downloadVerifiedFile(
+                    url = source.url,
+                    destFile = destFile,
+                    expectedSha256 = expectedSha256,
+                    expectedSizeBytes = expectedSizeBytes,
+                    allowLoopbackHttp = source.allowLoopbackHttp,
+                    userAgent = userAgent,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
+                return VoicePackDownloadResult(
+                    sha256 = actualHex,
+                    sourceHost = source.sourceHost,
+                    url = source.url,
+                    attemptedHosts = attemptedHosts.toList(),
+                )
+            } catch (interrupted: InterruptedException) {
+                throw interrupted
+            } catch (err: VoicePackException) {
+                if (err.code == VoicePackErrorCode.CHECKSUM_MISMATCH) {
+                    sawChecksumMismatch = err
+                }
+                lastError = err
+            }
+        }
+
+        val finalError = sawChecksumMismatch ?: lastError ?: VoicePackException(
+            VoicePackErrorCode.NETWORK,
+            "Voice pack download failed across all mirrors.",
+        )
+        if (sources.size == 1) {
+            throw finalError
+        }
+        val tried = attemptedHosts.distinct().joinToString(", ")
+        throw VoicePackException(
+            finalError.code,
+            "${finalError.message} (tried mirrors: $tried)",
+            finalError,
+        )
     }
 
     private fun openValidatedConnection(

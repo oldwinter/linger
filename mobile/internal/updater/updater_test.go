@@ -1099,3 +1099,195 @@ func TestRefreshAppInfoSuppressesRedundantNotifications(t *testing.T) {
 		t.Fatalf("expected permission state change to emit notify, got %d", got)
 	}
 }
+
+func TestMatchAPKAssetForProfilePreservesOfflineFullAndFlagsFallback(t *testing.T) {
+	v061Assets := []ReleaseAsset{
+		{Name: "LingerX-0.6.1-android-arm64-offline-full.apk", DownloadURL: "https://example.com/full.apk", Size: 17500000},
+		{Name: "LingerX-0.6.1-android-arm64-voice-pack.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+		{Name: "LingerX-0.6.1-android-arm64.apk", DownloadURL: "https://example.com/slim.apk", Size: 10800000},
+	}
+
+	// Offline-full build must select offline-full APK with no downgrade warning.
+	fullRes := MatchAPKAssetForProfile(v061Assets, []string{"arm64-v8a"}, true, true)
+	if fullRes.Asset == nil || fullRes.Asset.Name != "LingerX-0.6.1-android-arm64-offline-full.apk" {
+		t.Fatalf("offline-full match = %+v, want offline-full APK", fullRes)
+	}
+	if fullRes.Variant != BuildProfileOfflineFull || fullRes.FallbackToSlim {
+		t.Fatalf("offline-full metadata = %+v, want variant=offline-full fallback=false", fullRes)
+	}
+
+	// Slim build continues selecting slim APK.
+	slimRes := MatchAPKAssetForProfile(v061Assets, []string{"arm64-v8a"}, true, false)
+	if slimRes.Asset == nil || slimRes.Asset.Name != "LingerX-0.6.1-android-arm64.apk" {
+		t.Fatalf("slim match = %+v, want slim APK", slimRes)
+	}
+	if slimRes.Variant != BuildProfileSlim || slimRes.FallbackToSlim {
+		t.Fatalf("slim metadata = %+v, want variant=slim fallback=false", slimRes)
+	}
+
+	// Offline-full build encountering a slim-only release falls back explicitly with FallbackToSlim=true.
+	slimOnlyAssets := []ReleaseAsset{
+		{Name: "LingerX-0.6.1-android-arm64-voice-pack.apk", DownloadURL: "https://example.com/vp.apk", Size: 6700000},
+		{Name: "LingerX-0.6.1-android-arm64.apk", DownloadURL: "https://example.com/slim.apk", Size: 10800000},
+	}
+	fallbackRes := MatchAPKAssetForProfile(slimOnlyAssets, []string{"arm64-v8a"}, true, true)
+	if fallbackRes.Asset == nil || fallbackRes.Asset.Name != "LingerX-0.6.1-android-arm64.apk" {
+		t.Fatalf("slim fallback match = %+v, want slim APK", fallbackRes)
+	}
+	if fallbackRes.Variant != BuildProfileSlim || !fallbackRes.FallbackToSlim {
+		t.Fatalf("slim fallback metadata = %+v, want variant=slim fallback=true", fallbackRes)
+	}
+
+	// Offline-full build on incompatible ABI must still reject under strictABI.
+	if mismatch := MatchAPKAssetForProfile(v061Assets, []string{"x86_64"}, true, true); mismatch.Asset != nil {
+		t.Fatalf("expected nil for x86_64 against arm64-only assets, got %+v", mismatch)
+	}
+}
+
+func TestManagerOfflineFullSelectionAndReleaseCacheIsolation(t *testing.T) {
+	slimBytes := bytes.Repeat([]byte("SLIM-APK-"), 512)
+	fullBytes := bytes.Repeat([]byte("FULL-APK-VOICE-"), 512)
+	slimSHA := sha256Hex(slimBytes)
+	fullSHA := sha256Hex(fullBytes)
+
+	var (
+		includeFull atomic.Bool
+		apiCalls    atomic.Int32
+	)
+	includeFull.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			apiCalls.Add(1)
+			etag := `"etag-v061-full"`
+			if !includeFull.Load() {
+				etag = `"etag-v061-slim-only"`
+			}
+			if r.Header.Get("If-None-Match") == etag {
+				w.Header().Set("ETag", etag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			assets := []map[string]any{
+				{
+					"name":                 "LingerX-0.6.1-android-arm64.apk",
+					"size":                 len(slimBytes),
+					"browser_download_url": "http://" + r.Host + "/slim.apk",
+				},
+				{
+					"name":                 "LingerX-0.6.1-android-arm64-voice-pack.apk",
+					"size":                 1024,
+					"browser_download_url": "http://" + r.Host + "/vp.apk",
+				},
+				{
+					"name":                 "SHA256SUMS.txt",
+					"size":                 256,
+					"browser_download_url": "http://" + r.Host + "/SHA256SUMS.txt",
+				},
+			}
+			if includeFull.Load() {
+				assets = append([]map[string]any{{
+					"name":                 "LingerX-0.6.1-android-arm64-offline-full.apk",
+					"size":                 len(fullBytes),
+					"browser_download_url": "http://" + r.Host + "/full.apk",
+				}}, assets...)
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.6.1",
+				"name":     "LingerX 0.6.1",
+				"html_url": "https://github.com/oldwinter/linger/releases/tag/v0.6.1",
+				"assets":   assets,
+			})
+		case "/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  LingerX-0.6.1-android-arm64.apk\n%s  LingerX-0.6.1-android-arm64-offline-full.apk\n", slimSHA, fullSHA)
+		case "/full.apk":
+			_, _ = w.Write(fullBytes)
+		case "/slim.apk":
+			_, _ = w.Write(slimBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	sharedCache := t.TempDir()
+	var savedPrefs config.UpdatePreferences
+
+	// 1. Seed disk release cache using a slim build first.
+	slimMgr := NewManager(Options{
+		Platform: &fakePlatform{
+			appInfo: AppInfo{
+				VersionName:            "0.6.0",
+				VersionCode:            1000600,
+				PrimaryABI:             "arm64-v8a",
+				SupportedABIs:          []string{"arm64-v8a"},
+				CanSelfInstall:         true,
+				VoiceNativeLibsBundled: false,
+				BuildProfile:           BuildProfileSlim,
+			},
+			canInstall: true,
+		},
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          sharedCache,
+		LoadPrefs:         func() config.UpdatePreferences { return savedPrefs },
+		SavePrefs:         func(p config.UpdatePreferences) error { savedPrefs = p; return nil },
+	})
+	defer slimMgr.Close()
+	slimSnap := slimMgr.CheckNow(context.Background())
+	if slimSnap.Release == nil || slimSnap.Release.APKAsset == nil || slimSnap.Release.APKAsset.Name != "LingerX-0.6.1-android-arm64.apk" {
+		t.Fatalf("slim check selected unexpected APK: %+v", slimSnap.Release)
+	}
+
+	// 2. An offline-full manager sharing the same cache & ETag must NOT reuse the slim cache entry;
+	// it must re-fetch and select the offline-full APK + SHA-256.
+	fullMgr := NewManager(Options{
+		Platform: &fakePlatform{
+			appInfo: AppInfo{
+				VersionName:            "0.6.0",
+				VersionCode:            1000600,
+				PrimaryABI:             "arm64-v8a",
+				SupportedABIs:          []string{"arm64-v8a"},
+				CanSelfInstall:         true,
+				VoiceNativeLibsBundled: true,
+				BuildProfile:           BuildProfileOfflineFull,
+			},
+			canInstall: true,
+		},
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          sharedCache,
+		LoadPrefs:         func() config.UpdatePreferences { return savedPrefs },
+		SavePrefs:         func(p config.UpdatePreferences) error { savedPrefs = p; return nil },
+	})
+	defer fullMgr.Close()
+	fullSnap := fullMgr.CheckNow(context.Background())
+	if fullSnap.BuildProfile != BuildProfileOfflineFull {
+		t.Fatalf("expected snapshot BuildProfile=offline-full, got %q", fullSnap.BuildProfile)
+	}
+	if fullSnap.Release == nil || fullSnap.Release.APKAsset == nil || fullSnap.Release.APKAsset.Name != "LingerX-0.6.1-android-arm64-offline-full.apk" {
+		t.Fatalf("offline-full check selected unexpected APK: %+v", fullSnap.Release)
+	}
+	if fullSnap.Release.APKVariant != BuildProfileOfflineFull || fullSnap.Release.VariantFallbackToSlim {
+		t.Fatalf("offline-full release metadata mismatch: %+v", fullSnap.Release)
+	}
+	if fullSnap.Release.ExpectedSHA256 != fullSHA {
+		t.Fatalf("expected full APK sha256 %s, got %s", fullSHA, fullSnap.Release.ExpectedSHA256)
+	}
+
+	// 3. When a release publishes only slim, offline-full surfaces VariantFallbackToSlim=true.
+	includeFull.Store(false)
+	fallbackSnap := fullMgr.CheckNow(context.Background())
+	if fallbackSnap.Release == nil || fallbackSnap.Release.APKAsset == nil || fallbackSnap.Release.APKAsset.Name != "LingerX-0.6.1-android-arm64.apk" {
+		t.Fatalf("slim fallback check selected unexpected APK: %+v", fallbackSnap.Release)
+	}
+	if !fallbackSnap.Release.VariantFallbackToSlim || fallbackSnap.Release.APKVariant != BuildProfileSlim {
+		t.Fatalf("expected VariantFallbackToSlim=true & APKVariant=slim, got %+v", fallbackSnap.Release)
+	}
+	if apiCalls.Load() < 3 {
+		t.Fatalf("expected at least 3 release API calls (slim, offline-full cache miss, fallback), got %d", apiCalls.Load())
+	}
+}

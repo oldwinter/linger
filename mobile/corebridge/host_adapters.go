@@ -281,13 +281,15 @@ func (u hostUpdaterPlatform) AppInfo(_ context.Context) (updater.AppInfo, error)
 		fallback.VersionName = updater.EffectiveBuildVersion()
 	}
 	var resp struct {
-		VersionName        string   `json:"version_name"`
-		VersionCode        int64    `json:"version_code"`
-		PrimaryABI         string   `json:"primary_abi"`
-		SupportedABIs      []string `json:"supported_abis"`
-		CanInstallPackages bool     `json:"can_install_packages"`
-		CanSelfInstall     bool     `json:"can_self_install"`
-		CacheDir           string   `json:"cache_dir"`
+		VersionName            string   `json:"version_name"`
+		VersionCode            int64    `json:"version_code"`
+		PrimaryABI             string   `json:"primary_abi"`
+		SupportedABIs          []string `json:"supported_abis"`
+		CanInstallPackages     bool     `json:"can_install_packages"`
+		CanSelfInstall         bool     `json:"can_self_install"`
+		CacheDir               string   `json:"cache_dir"`
+		VoiceNativeLibsBundled bool     `json:"voice_native_libs_bundled"`
+		BuildProfile           string   `json:"build_profile"`
 	}
 	_, err := invokeHostOp(u.host, "updater.appInfo", nil, &resp)
 	if err != nil {
@@ -313,6 +315,14 @@ func (u hostUpdaterPlatform) AppInfo(_ context.Context) (updater.AppInfo, error)
 	}
 	fallback.CanInstallPackages = resp.CanInstallPackages
 	fallback.CanSelfInstall = resp.CanSelfInstall
+	fallback.VoiceNativeLibsBundled = resp.VoiceNativeLibsBundled || updater.NormalizeBuildProfile(resp.BuildProfile) == updater.BuildProfileOfflineFull
+	if profile := updater.NormalizeBuildProfile(resp.BuildProfile); profile != "" {
+		fallback.BuildProfile = profile
+	} else if fallback.VoiceNativeLibsBundled {
+		fallback.BuildProfile = updater.BuildProfileOfflineFull
+	} else {
+		fallback.BuildProfile = updater.BuildProfileSlim
+	}
 	return fallback, nil
 }
 

@@ -3,7 +3,9 @@ package dev.oldwinter.lingerx.core
 import dev.oldwinter.lingerx.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -199,5 +201,82 @@ class SettingsModelsTest {
         controller.unpair(host)
         assertEquals(listOf("host_1"), unpairedIds)
         assertTrue(signedOut)
+    }
+
+    @Test
+    fun `HostBridge updater appInfo propagates offline-full flavor and slim fallback detection`() {
+        val fullInfo = HostBridge.buildUpdaterAppInfoData(
+            appVersion = "0.6.0",
+            versionCode = 1_000_600L,
+            supportedAbis = listOf("arm64-v8a"),
+            canInstallPackages = true,
+            cacheDir = "/tmp/cache",
+            voiceNativeLibsBundled = true,
+        )
+        assertTrue(fullInfo["voice_native_libs_bundled"]!!.jsonPrimitive.boolean)
+        assertEquals("offline-full", fullInfo["build_profile"]!!.jsonPrimitive.content)
+
+        val slimInfo = HostBridge.buildUpdaterAppInfoData(
+            appVersion = "0.6.0",
+            versionCode = 1_000_600L,
+            supportedAbis = listOf("arm64-v8a"),
+            canInstallPackages = true,
+            cacheDir = "/tmp/cache",
+            voiceNativeLibsBundled = false,
+        )
+        assertFalse(slimInfo["voice_native_libs_bundled"]!!.jsonPrimitive.boolean)
+        assertEquals("slim", slimInfo["build_profile"]!!.jsonPrimitive.content)
+
+        // Matching offline-full release for an offline-full build has zero downgrade risk.
+        val matchingFull = CoreBridgeJson.decodeFromString<UpdaterSnapshotDto>(
+            """
+            {
+              "Status": "available",
+              "CurrentVersion": "0.6.0",
+              "BuildProfile": "offline-full",
+              "CanSelfInstall": true,
+              "Release": {
+                "tag_name": "v0.6.1",
+                "version": "0.6.1",
+                "apk_asset": {"name": "LingerX-0.6.1-android-arm64-offline-full.apk"},
+                "apk_variant": "offline-full",
+                "variant_fallback_to_slim": false
+              }
+            }
+            """.trimIndent(),
+        )
+        assertFalse(matchingFull.isOfflineFullFallbackToSlim(localVoiceLibsBundled = true))
+
+        // Offline-full build falling back to slim APK flags downgrade risk explicitly.
+        val slimFallback = CoreBridgeJson.decodeFromString<UpdaterSnapshotDto>(
+            """
+            {
+              "Status": "available",
+              "CurrentVersion": "0.6.0",
+              "BuildProfile": "offline-full",
+              "CanSelfInstall": true,
+              "Release": {
+                "tag_name": "v0.6.1",
+                "version": "0.6.1",
+                "apk_asset": {"name": "LingerX-0.6.1-android-arm64.apk"},
+                "apk_variant": "slim",
+                "variant_fallback_to_slim": true
+              }
+            }
+            """.trimIndent(),
+        )
+        assertTrue(slimFallback.isOfflineFullFallbackToSlim(localVoiceLibsBundled = true))
+
+        // Even if server/legacy snapshot omits variant_fallback_to_slim, local bundled flag catches slim APK.
+        val legacySlimFallback = UpdaterSnapshotDto(
+            status = "ready_to_install",
+            canSelfInstall = true,
+            release = ReleaseInfoDto(
+                version = "0.6.1",
+                apkAsset = ReleaseAssetDto(name = "LingerX-0.6.1-android-arm64.apk"),
+            ),
+        )
+        assertTrue(legacySlimFallback.isOfflineFullFallbackToSlim(localVoiceLibsBundled = true))
+        assertFalse(legacySlimFallback.isOfflineFullFallbackToSlim(localVoiceLibsBundled = false))
     }
 }

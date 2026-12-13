@@ -16,7 +16,10 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class VoicePackManagerTest {
@@ -381,5 +384,500 @@ class VoicePackManagerTest {
         assertTrue(controller.state.value.isDemo)
         assertNotNull(controller.state.value.sessionId)
         controller.disconnect()
+    }
+
+    @Test
+    fun `resolveEndpointCandidates honors BuildConfig override priority and orders mirrors by region`() {
+        // 1. GLOBAL region keeps github.com first and appends built-in HTTPS fallback mirrors.
+        val globalCandidates = VoicePackCatalog.resolveEndpointCandidates(
+            repo = "oldwinter/linger",
+            versionName = "0.6.0",
+            abi = "arm64-v8a",
+            mirrorBaseUrls = listOf("https://cdn.npmmirror.com/linger/releases/{tag}"),
+            region = VoicePackMirrorRegion.GLOBAL,
+        )
+        assertEquals("github.com", globalCandidates.first().sourceHost)
+        assertTrue(globalCandidates.any { it.sourceHost == "cdn.npmmirror.com" })
+        assertTrue(globalCandidates.any { it.sourceHost == "gh-proxy.com" })
+        assertTrue(globalCandidates.any { it.sourceHost == "ghfast.top" })
+        assertEquals(
+            "https://cdn.npmmirror.com/linger/releases/v0.6.0/voice-pack-manifest-arm64-v8a.json",
+            globalCandidates.first { it.sourceHost == "cdn.npmmirror.com" }.manifestUrl,
+        )
+
+        // 2. CN region prioritizes mainland China mirrors first while keeping github.com as fallback.
+        val cnCandidates = VoicePackCatalog.resolveEndpointCandidates(
+            repo = "oldwinter/linger",
+            versionName = "0.6.0",
+            abi = "arm64-v8a",
+            mirrorBaseUrls = listOf("https://cdn.npmmirror.com/linger/releases/{tag}"),
+            region = VoicePackMirrorRegion.CN,
+        )
+        assertEquals("cdn.npmmirror.com", cnCandidates.first().sourceHost)
+        assertEquals("github.com", cnCandidates.last().sourceHost)
+
+        // 3. Explicit customBaseUrl (BuildConfig.VOICE_PACK_BASE_URL) always keeps priority 0,
+        //    even in CN region, and never leaks requests to built-in public proxies.
+        val customCandidates = VoicePackCatalog.resolveEndpointCandidates(
+            repo = "oldwinter/linger",
+            versionName = "0.6.0",
+            abi = "arm64-v8a",
+            customBaseUrl = "https://intranet.corp.example/voice-pack/v0.6.0/",
+            mirrorBaseUrls = listOf(
+                "https://cdn.npmmirror.com/linger/releases/{tag}",
+                "http://insecure.example.com/voice-pack",
+            ),
+            region = VoicePackMirrorRegion.CN,
+        )
+        assertEquals(listOf("intranet.corp.example", "cdn.npmmirror.com"), customCandidates.map { it.sourceHost })
+        assertFalse(customCandidates.any { it.sourceHost == "github.com" })
+        assertFalse(customCandidates.any { it.sourceHost == "gh-proxy.com" })
+        assertFalse(customCandidates.any { it.sourceHost == "insecure.example.com" })
+
+        // 4. Region detection handles CN locale & timezone vs global.
+        assertEquals(VoicePackMirrorRegion.CN, VoicePackCatalog.detectRegion(Locale.CHINA, "UTC"))
+        assertEquals(VoicePackMirrorRegion.CN, VoicePackCatalog.detectRegion(Locale.US, "Asia/Shanghai"))
+        assertEquals(VoicePackMirrorRegion.GLOBAL, VoicePackCatalog.detectRegion(Locale.US, "America/Los_Angeles"))
+    }
+
+    @Test
+    fun `validateManifest validates manifest mirrors and resolveApkDownloadSources orders failover chain`() {
+        val good = validManifest().copy(
+            mirrors = listOf(
+                "https://cdn.npmmirror.com/linger/v0.5.1/lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk",
+                "https://mirror.global.example/linger/v0.5.1",
+            ),
+        )
+        val validated = VoicePackCatalog.validateManifest(
+            manifest = good,
+            expectedPackageName = "dev.oldwinter.lingerx.mobile",
+            expectedVersionCode = 1_000_501L,
+            expectedAbi = "arm64-v8a",
+            installedCertSha256 = good.certSha256,
+        )
+        assertEquals(2, validated.mirrors.size)
+
+        // Insecure HTTP mirror in manifest fails closed.
+        try {
+            VoicePackCatalog.validateManifest(
+                manifest = good.copy(mirrors = listOf("http://evil.example.com/pack.apk")),
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1_000_501L,
+                expectedAbi = "arm64-v8a",
+            )
+            fail("Expected INSECURE_URL for non-HTTPS manifest mirror")
+        } catch (err: VoicePackException) {
+            assertEquals(VoicePackErrorCode.INSECURE_URL, err.code)
+        }
+
+        val epPrimary = VoicePackCatalog.resolveEndpoints("oldwinter/linger", "0.5.1", "arm64-v8a")
+        val epFallback = VoicePackEndpoints(
+            baseUrl = "https://gh-proxy.com/https://github.com/oldwinter/linger/releases/download/v0.5.1",
+            sourceHost = "gh-proxy.com",
+            manifestUrl = "https://gh-proxy.com/https://github.com/oldwinter/linger/releases/download/v0.5.1/voice-pack-manifest-arm64-v8a.json",
+            checksumsUrl = "https://gh-proxy.com/https://github.com/oldwinter/linger/releases/download/v0.5.1/SHA256SUMS.txt",
+        )
+        val cnSources = VoicePackCatalog.resolveApkDownloadSources(
+            winningEndpoint = epPrimary,
+            manifest = validated,
+            allEndpoints = listOf(epPrimary, epFallback),
+            region = VoicePackMirrorRegion.CN,
+        )
+        assertEquals(
+            listOf("github.com", "cdn.npmmirror.com", "mirror.global.example", "gh-proxy.com"),
+            cnSources.map { it.sourceHost },
+        )
+        assertEquals(
+            "https://mirror.global.example/linger/v0.5.1/lingerx-android-voice-pack-arm64-v8a-v0.5.1.apk",
+            cnSources[2].url,
+        )
+    }
+
+    @Test
+    fun `multi-mirror failover recovers from failed primary manifest and tampered APK mirror`() {
+        val goodPayload = ByteArray(128 * 1024) { idx -> ((idx * 17 + 9) and 0xff).toByte() }
+        val tamperedPayload = ByteArray(128 * 1024) { idx -> ((idx * 29 + 3) and 0xff).toByte() }
+        val expectedSha = VoicePackCatalog.sha256Hex(goodPayload)
+        val apkName = "lingerx-android-voice-pack-arm64-v8a-v0.6.0.apk"
+        val certSha = "b".repeat(64)
+
+        val primaryServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val secondaryServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val primaryHits = AtomicInteger(0)
+        val secondaryHits = AtomicInteger(0)
+
+        val secondaryBase = "http://127.0.0.1:${secondaryServer.localPort}"
+        val manifestJson = """
+            {
+              "schema_version": 1,
+              "split_name": "voice_pack",
+              "package_name": "dev.oldwinter.lingerx.mobile",
+              "version_name": "0.6.0",
+              "version_code": 1000600,
+              "abi": "arm64-v8a",
+              "apk_filename": "$apkName",
+              "apk_size_bytes": ${goodPayload.size},
+              "apk_sha256": "$expectedSha",
+              "cert_sha256": "$certSha",
+              "min_page_align_bytes": 16384,
+              "libraries": [],
+              "mirrors": ["$secondaryBase/$apkName"]
+            }
+        """.trimIndent()
+
+        fun startServer(srv: ServerSocket, handler: (String) -> Pair<String, ByteArray>): Thread =
+            thread(isDaemon = true) {
+                while (running.get()) {
+                    val sock = try {
+                        srv.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    sock.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                        val reqLine = reader.readLine().orEmpty()
+                        while (true) {
+                            val hdr = reader.readLine()
+                            if (hdr.isNullOrEmpty()) break
+                        }
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val (statusLine, body) = handler(path)
+                        val out = s.getOutputStream()
+                        out.write(
+                            (
+                                "HTTP/1.1 $statusLine\r\n" +
+                                    "Content-Length: ${body.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                ).toByteArray(Charsets.US_ASCII),
+                        )
+                        if (body.isNotEmpty()) out.write(body)
+                        out.flush()
+                    }
+                }
+            }
+
+        val t1 = startServer(primaryServer) { path ->
+            primaryHits.incrementAndGet()
+            when (path) {
+                "/voice-pack-manifest-arm64-v8a.json" -> "503 Service Unavailable" to ByteArray(0)
+                "/$apkName" -> "200 OK" to tamperedPayload // corrupt mirror!
+                else -> "404 Not Found" to ByteArray(0)
+            }
+        }
+        val t2 = startServer(secondaryServer) { path ->
+            secondaryHits.incrementAndGet()
+            when (path) {
+                "/voice-pack-manifest-arm64-v8a.json" -> "200 OK" to manifestJson.toByteArray(Charsets.UTF_8)
+                "/SHA256SUMS.txt" -> "200 OK" to "$expectedSha  $apkName\n".toByteArray(Charsets.UTF_8)
+                "/$apkName" -> "200 OK" to goodPayload
+                else -> "404 Not Found" to ByteArray(0)
+            }
+        }
+
+        val tmpDir = Files.createTempDirectory("voice-pack-failover-test").toFile()
+        try {
+            val primaryBase = "http://127.0.0.1:${primaryServer.localPort}"
+            val endpoints = VoicePackCatalog.resolveEndpointCandidates(
+                repo = "oldwinter/linger",
+                versionName = "0.6.0",
+                abi = "arm64-v8a",
+                customBaseUrl = primaryBase,
+                mirrorBaseUrls = listOf(secondaryBase),
+                allowLoopbackHttp = true,
+            )
+            assertEquals(2, endpoints.size)
+
+            // 1. Primary manifest returns 503 -> fails over cleanly to secondary mirror.
+            val fetchRes = VoicePackDownloader.fetchManifestWithFailover(
+                endpoints = endpoints,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1_000_600L,
+                expectedAbi = "arm64-v8a",
+                installedCertSha256 = certSha,
+            )
+            assertEquals(secondaryBase, fetchRes.endpoint.baseUrl)
+            assertEquals(2, fetchRes.attemptedHosts.size)
+            assertEquals(expectedSha, fetchRes.manifest.apkSha256)
+
+            // 2. Primary APK mirror serves tampered bytes (SHA-256 mismatch) -> deletes .part
+            //    and fails over to secondary mirror which passes strict SHA-256 verification.
+            val destFile = File(tmpDir, apkName)
+            val dlSources = listOf(
+                VoicePackApkSource("$primaryBase/$apkName", "127.0.0.1", allowLoopbackHttp = true),
+                VoicePackApkSource("$secondaryBase/$apkName", "127.0.0.1", allowLoopbackHttp = true),
+            )
+            val dlRes = VoicePackDownloader.downloadVerifiedFileWithFailover(
+                sources = dlSources,
+                destFile = destFile,
+                expectedSha256 = expectedSha,
+                expectedSizeBytes = goodPayload.size.toLong(),
+            )
+            assertEquals(expectedSha, dlRes.sha256)
+            assertEquals("$secondaryBase/$apkName", dlRes.url)
+            assertEquals(2, dlRes.attemptedHosts.size)
+            assertTrue(destFile.isFile)
+            assertEquals(goodPayload.size.toLong(), destFile.length())
+            assertFalse(File(tmpDir, "$apkName.part").exists())
+
+            // 3. Cancellation immediately halts failover without dialing any mirror.
+            val hitsBeforeCancel = primaryHits.get() + secondaryHits.get()
+            try {
+                VoicePackDownloader.downloadVerifiedFileWithFailover(
+                    sources = dlSources,
+                    destFile = File(tmpDir, "canceled.apk"),
+                    expectedSha256 = expectedSha,
+                    expectedSizeBytes = goodPayload.size.toLong(),
+                    isCancelled = { true },
+                )
+                fail("Expected InterruptedException on pre-canceled failover")
+            } catch (_: InterruptedException) {
+                // expected
+            }
+            assertEquals(hitsBeforeCancel, primaryHits.get() + secondaryHits.get())
+        } finally {
+            running.set(false)
+            runCatching { primaryServer.close() }
+            runCatching { secondaryServer.close() }
+            t1.join(1_000L)
+            t2.join(1_000L)
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `installStagedVoicePack state machine blocks concurrent re-entrancy and busy phases`() {
+        val gate = VoicePackOperationGate()
+        val readyToInstallState = VoicePackUiState(
+            phase = VoicePackPhase.READY_TO_INSTALL,
+            installSource = VoicePackInstallSource.NOT_INSTALLED,
+        )
+
+        // 1. Concurrent rapid taps race on installStagedVoicePack -> exactly 1 acquires commit token.
+        val threads = 8
+        val startLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(threads)
+        val commits = AtomicInteger(0)
+        val blocked = AtomicInteger(0)
+        val wonToken = java.util.concurrent.atomic.AtomicLong(0L)
+
+        repeat(threads) {
+            thread {
+                startLatch.await()
+                val (action, token) = VoicePackInstallStateMachine.decideStagedInstall(
+                    currentState = readyToInstallState,
+                    gate = gate,
+                    isReady = false,
+                    hasValidStagedApk = true,
+                    hasInstallPermission = true,
+                )
+                when (action) {
+                    StagedInstallAction.COMMIT_STAGED -> {
+                        commits.incrementAndGet()
+                        if (token != null) wonToken.set(token)
+                    }
+                    StagedInstallAction.BLOCKED_BUSY -> blocked.incrementAndGet()
+                    else -> fail("Unexpected staged install action: $action")
+                }
+                doneLatch.countDown()
+            }
+        }
+        startLatch.countDown()
+        doneLatch.await()
+
+        assertEquals(1, commits.get())
+        assertEquals(threads - 1, blocked.get())
+        assertTrue(wonToken.get() > 0L)
+        assertTrue(gate.hasActiveOperation())
+
+        // 2. Finishing the coroutine token while phase is still INSTALLING (OS PackageInstaller prompt open)
+        //    must STILL block re-entrant calls via isBusy.
+        gate.finish(wonToken.get())
+        assertFalse(gate.hasActiveOperation())
+        val busyPhases = listOf(
+            VoicePackPhase.RESOLVING,
+            VoicePackPhase.DOWNLOADING,
+            VoicePackPhase.VERIFYING,
+            VoicePackPhase.INSTALLING,
+            VoicePackPhase.REMOVING,
+        )
+        for (busyPhase in busyPhases) {
+            val (action, token) = VoicePackInstallStateMachine.decideStagedInstall(
+                currentState = readyToInstallState.copy(phase = busyPhase),
+                gate = gate,
+                isReady = false,
+                hasValidStagedApk = true,
+                hasInstallPermission = true,
+            )
+            assertEquals("Phase $busyPhase must block re-entrancy", StagedInstallAction.BLOCKED_BUSY, action)
+            assertNull(token)
+        }
+
+        // 3. After returning to READY_TO_INSTALL (e.g., user dismissed prompt), retry succeeds.
+        val (retryAction, retryToken) = VoicePackInstallStateMachine.decideStagedInstall(
+            currentState = readyToInstallState,
+            gate = gate,
+            isReady = false,
+            hasValidStagedApk = true,
+            hasInstallPermission = true,
+        )
+        assertEquals(StagedInstallAction.COMMIT_STAGED, retryAction)
+        assertNotNull(retryToken)
+        gate.reset()
+
+        // 4. Non-busy boundary checks: already ready, missing staged file, missing permission.
+        assertEquals(
+            StagedInstallAction.ALREADY_READY,
+            VoicePackInstallStateMachine.decideStagedInstall(
+                readyToInstallState, gate, isReady = true, hasValidStagedApk = true, hasInstallPermission = true,
+            ).first,
+        )
+        assertEquals(
+            StagedInstallAction.FALLBACK_DOWNLOAD,
+            VoicePackInstallStateMachine.decideStagedInstall(
+                readyToInstallState, gate, isReady = false, hasValidStagedApk = false, hasInstallPermission = true,
+            ).first,
+        )
+        assertEquals(
+            StagedInstallAction.NEED_PERMISSION,
+            VoicePackInstallStateMachine.decideStagedInstall(
+                readyToInstallState, gate, isReady = false, hasValidStagedApk = true, hasInstallPermission = false,
+            ).first,
+        )
+    }
+
+    @Test
+    fun `VoicePackInstallReceiver plan handles Android 10-16 BAL cold restart, cleanup, and error recovery`() {
+        // 1. Cold restart on Android 14 (API 34) with fresh pending resume and notifications enabled:
+        //    posts BAL-safe high-priority notification instead of relying on blocked startActivity.
+        val balSuccess = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_INSTALL,
+            status = VoicePackInstallReceiver.STATUS_SUCCESS,
+            statusMessage = "",
+            hasConfirmIntent = false,
+            hasPendingResume = true,
+            isPendingResumeFresh = true,
+            hasActiveInProcessListener = false,
+            sdkInt = 34,
+            notificationsEnabled = true,
+        )
+        assertTrue(balSuccess.promoteStagedToInstalled)
+        assertTrue(balSuccess.clearCacheDir)
+        assertTrue(balSuccess.clearLastOutcome)
+        assertFalse(balSuccess.clearPendingResume)
+        assertTrue(balSuccess.postResumeNotification)
+        assertFalse(balSuccess.attemptDirectActivityLaunch)
+        assertFalse(balSuccess.persistOutcomeForColdStart)
+
+        // 2. Cold restart with expired pending resume cleans up stale resume marker & notification.
+        val staleResume = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_INSTALL,
+            status = VoicePackInstallReceiver.STATUS_SUCCESS,
+            statusMessage = "",
+            hasConfirmIntent = false,
+            hasPendingResume = true,
+            isPendingResumeFresh = false,
+            hasActiveInProcessListener = false,
+            sdkInt = 35,
+            notificationsEnabled = true,
+        )
+        assertTrue(staleResume.promoteStagedToInstalled)
+        assertTrue(staleResume.clearPendingResume)
+        assertTrue(staleResume.cancelResumeNotification)
+        assertFalse(staleResume.postResumeNotification)
+        assertFalse(staleResume.attemptDirectActivityLaunch)
+
+        // 3. Cold restart on Android 9 (API 28, pre-BAL) still allows direct activity launch.
+        val preBalSuccess = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_INSTALL,
+            status = VoicePackInstallReceiver.STATUS_SUCCESS,
+            statusMessage = "",
+            hasConfirmIntent = false,
+            hasPendingResume = true,
+            isPendingResumeFresh = true,
+            hasActiveInProcessListener = false,
+            sdkInt = 28,
+            notificationsEnabled = true,
+        )
+        assertFalse(preBalSuccess.postResumeNotification)
+        assertTrue(preBalSuccess.attemptDirectActivityLaunch)
+
+        // 4. STATUS_PENDING_USER_ACTION with missing confirmIntent fails closed and persists cold outcome.
+        val missingConfirm = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_INSTALL,
+            status = VoicePackInstallReceiver.STATUS_PENDING_USER_ACTION,
+            statusMessage = "",
+            hasConfirmIntent = false,
+            hasPendingResume = true,
+            isPendingResumeFresh = true,
+            hasActiveInProcessListener = false,
+            sdkInt = 34,
+            notificationsEnabled = true,
+        )
+        assertFalse(missingConfirm.launchConfirmIntent)
+        assertTrue(missingConfirm.clearStagedMetadata)
+        assertTrue(missingConfirm.clearPendingResume)
+        assertTrue(missingConfirm.persistOutcomeForColdStart)
+        assertEquals(VoicePackInstallReceiver.STATUS_FAILURE, missingConfirm.effectiveStatus)
+
+        // 5. STATUS_FAILURE_ABORTED on cold restart clears staged metadata & pending resume,
+        //    preserves cached APK for instant retry, and persists outcome for cold recovery.
+        val aborted = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_INSTALL,
+            status = VoicePackInstallReceiver.STATUS_FAILURE_ABORTED,
+            statusMessage = "User canceled",
+            hasConfirmIntent = false,
+            hasPendingResume = true,
+            isPendingResumeFresh = true,
+            hasActiveInProcessListener = false,
+            sdkInt = 34,
+            notificationsEnabled = true,
+        )
+        assertTrue(aborted.clearStagedMetadata)
+        assertTrue(aborted.clearPendingResume)
+        assertFalse(aborted.clearCacheDir)
+        assertTrue(aborted.persistOutcomeForColdStart)
+
+        // 6. STATUS_FAILURE on cold restart clears corrupt cache dir and persists outcome.
+        val failed = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_INSTALL,
+            status = VoicePackInstallReceiver.STATUS_FAILURE,
+            statusMessage = "INSTALL_FAILED_VERIFICATION_FAILURE",
+            hasConfirmIntent = false,
+            hasPendingResume = true,
+            isPendingResumeFresh = true,
+            hasActiveInProcessListener = false,
+            sdkInt = 34,
+            notificationsEnabled = true,
+        )
+        assertTrue(failed.clearStagedMetadata)
+        assertTrue(failed.clearPendingResume)
+        assertTrue(failed.clearCacheDir)
+        assertTrue(failed.persistOutcomeForColdStart)
+
+        // 7. OP_REMOVE success clears installed + staged + pending + cache + outcome + notification.
+        val removed = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_REMOVE,
+            status = VoicePackInstallReceiver.STATUS_SUCCESS,
+            statusMessage = "",
+            hasConfirmIntent = false,
+            hasPendingResume = false,
+            isPendingResumeFresh = false,
+            hasActiveInProcessListener = true,
+            sdkInt = 34,
+            notificationsEnabled = true,
+        )
+        assertTrue(removed.clearInstalledMetadata)
+        assertTrue(removed.clearStagedMetadata)
+        assertTrue(removed.clearPendingResume)
+        assertTrue(removed.clearCacheDir)
+        assertTrue(removed.clearLastOutcome)
+        assertTrue(removed.cancelResumeNotification)
+
+        // 8. PersistedInstallOutcome TTL boundary check.
+        val now = 1_700_000_000_000L
+        assertTrue(PersistedInstallOutcome(VoicePackInstallReceiver.OP_INSTALL, 1, "err", now - 5_000L).isWithinTtl(now))
+        assertFalse(PersistedInstallOutcome(VoicePackInstallReceiver.OP_INSTALL, 1, "err", now - VOICE_PACK_RESUME_TTL_MS - 1L).isWithinTtl(now))
+        assertFalse(PersistedInstallOutcome(VoicePackInstallReceiver.OP_INSTALL, 1, "err", 0L).isWithinTtl(now))
     }
 }
