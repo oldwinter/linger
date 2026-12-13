@@ -72,8 +72,13 @@ interface PerAgentDraft {
 function normalizePreviewAgents(
   response: AgentPackageImportResponse,
 ): AgentPackageImportAgentItem[] {
-  if (Array.isArray(response.agents) && response.agents.length > 0) {
-    return response.agents;
+  if (Array.isArray(response.agents)) {
+    if (
+      response.agents.length > 0 ||
+      response.package_kind === "linger-agent-bundle"
+    ) {
+      return response.agents;
+    }
   }
   return [
     {
@@ -320,7 +325,9 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
 
   const hasAnyNeedsSetupAgent = includedAgents.some((item) => {
     const draft = agentDrafts[item.slug];
-    if (draft?.conflictPolicy === "skip") return false;
+    const effectivePolicy =
+      draft?.conflictPolicy ?? item.effective_conflict_policy;
+    if (effectivePolicy === "skip") return false;
     if (draft?.useCustomRuntime) {
       return !(
         draft.runtime.computerId &&
@@ -336,6 +343,18 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         globalRuntimeOverride.runtimeType &&
         globalRuntimeOverride.model
       );
+    }
+    const renamedAwayFromExisting =
+      Boolean(draft?.name.trim()) &&
+      draft!.name.trim().toLowerCase() !==
+        (item.existing_agent_name || item.manifest.name).trim().toLowerCase();
+    if (
+      item.conflict_detected &&
+      !renamedAwayFromExisting &&
+      (effectivePolicy === "merge_into_another_me" ||
+        effectivePolicy === "overwrite")
+    ) {
+      return false;
     }
     return item.runtime_resolution.status !== "resolved";
   });
@@ -379,7 +398,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     Boolean(preview) &&
     !preview?.encrypted &&
     preview?.package_kind !== "linger-agent-bundle" &&
-    previewAgents.length <= 1;
+    previewAgents.length === 1;
 
   async function handleConfirmImport() {
     if (!file || !preview || !canConfirmImport) return;
@@ -419,10 +438,10 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       const singleDraft = singleAgent
         ? agentDrafts[singleAgent.slug]
         : undefined;
-      const effectiveGlobalRuntime = useGlobalRuntimeOverride
-        ? globalRuntimeOverride
-        : singleDraft?.useCustomRuntime
-          ? singleDraft.runtime
+      const effectiveGlobalRuntime = singleDraft?.useCustomRuntime
+        ? singleDraft.runtime
+        : useGlobalRuntimeOverride
+          ? globalRuntimeOverride
           : undefined;
 
       const outcome = await importAgentPackage(client, tenantId, {
@@ -787,8 +806,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
             </div>
           ) : null}
 
-          {/* Global Inline Target Computer & Runtime Override (when computers exist) */}
-          {availableComputers.length > 0 ? (
+          {/* Global Inline Target Computer & Runtime Override (when computers and agents exist) */}
+          {availableComputers.length > 0 && previewAgents.length > 0 ? (
             <SettingsSection
               actions={
                 <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
@@ -823,304 +842,315 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           ) : null}
 
           {/* Per-Agent Preview Cards */}
-          <SettingsSection title={t(m.agentsPreviewHeading)}>
-            <div className="space-y-3">
-              {previewAgents.map((item) => {
-                const draft = agentDrafts[item.slug] ?? {
-                  include: true,
-                  name: "",
-                  conflictPolicy: item.effective_conflict_policy,
-                  useCustomRuntime: false,
-                  runtime: {},
-                };
-                const resolution = item.runtime_resolution;
-                const activeRuntimeSummary = draft.useCustomRuntime
-                  ? formatRuntimeSummary({
-                      computerName: availableComputers.find(
-                        (c) => c.computer_id === draft.runtime.computerId,
-                      )?.display_name,
-                      runtimeType: draft.runtime.runtimeType,
-                      model: draft.runtime.model,
-                      effort: draft.runtime.reasoningEffort,
-                    })
-                  : useGlobalRuntimeOverride
+          {previewAgents.length > 0 ? (
+            <SettingsSection title={t(m.agentsPreviewHeading)}>
+              <div className="space-y-3">
+                {previewAgents.map((item) => {
+                  const draft = agentDrafts[item.slug] ?? {
+                    include: true,
+                    name: "",
+                    conflictPolicy: item.effective_conflict_policy,
+                    useCustomRuntime: false,
+                    runtime: {},
+                  };
+                  const resolution = item.runtime_resolution;
+                  const activeRuntimeSummary = draft.useCustomRuntime
                     ? formatRuntimeSummary({
                         computerName: availableComputers.find(
-                          (c) =>
-                            c.computer_id === globalRuntimeOverride.computerId,
+                          (c) => c.computer_id === draft.runtime.computerId,
                         )?.display_name,
-                        runtimeType: globalRuntimeOverride.runtimeType,
-                        model: globalRuntimeOverride.model,
-                        effort: globalRuntimeOverride.reasoningEffort,
+                        runtimeType: draft.runtime.runtimeType,
+                        model: draft.runtime.model,
+                        effort: draft.runtime.reasoningEffort,
                       })
-                    : formatRuntimeSummary({
-                        computerName: resolution.computer_display_name,
-                        runtimeType: resolution.runtime_type,
-                        model: resolution.model,
-                        effort: resolution.reasoning_effort,
-                      });
-                const suggestedSummary = resolution.suggested
-                  ? formatRuntimeSummary({
-                      runtimeType: resolution.suggested.runtime_type,
-                      model: resolution.suggested.model,
-                      effort: resolution.suggested.reasoning_effort,
-                    })
-                  : "";
-                const effectiveMatchKind: AgentPackageRuntimeResolutionMatchKind =
-                  draft.useCustomRuntime || useGlobalRuntimeOverride
-                    ? "explicit"
-                    : resolution.match_kind;
+                    : useGlobalRuntimeOverride
+                      ? formatRuntimeSummary({
+                          computerName: availableComputers.find(
+                            (c) =>
+                              c.computer_id ===
+                              globalRuntimeOverride.computerId,
+                          )?.display_name,
+                          runtimeType: globalRuntimeOverride.runtimeType,
+                          model: globalRuntimeOverride.model,
+                          effort: globalRuntimeOverride.reasoningEffort,
+                        })
+                      : formatRuntimeSummary({
+                          computerName: resolution.computer_display_name,
+                          runtimeType: resolution.runtime_type,
+                          model: resolution.model,
+                          effort: resolution.reasoning_effort,
+                        });
+                  const suggestedSummary = resolution.suggested
+                    ? formatRuntimeSummary({
+                        runtimeType: resolution.suggested.runtime_type,
+                        model: resolution.suggested.model,
+                        effort: resolution.suggested.reasoning_effort,
+                      })
+                    : "";
+                  const effectiveMatchKind: AgentPackageRuntimeResolutionMatchKind =
+                    draft.useCustomRuntime || useGlobalRuntimeOverride
+                      ? "explicit"
+                      : resolution.match_kind;
 
-                const conflictOptions: readonly (readonly [
-                  AgentPackageConflictPolicy,
-                  Message<string>,
-                ])[] =
-                  item.agent_type === "anotherme"
-                    ? [
-                        [
-                          "merge_into_another_me",
-                          m.conflictPolicyMergeAnotherMe,
-                        ],
-                        ["skip", m.conflictPolicySkip],
-                      ]
-                    : [
-                        ["rename", m.conflictPolicyRename],
-                        ["overwrite", m.conflictPolicyOverwrite],
-                        ["skip", m.conflictPolicySkip],
-                      ];
+                  const conflictOptions: readonly (readonly [
+                    AgentPackageConflictPolicy,
+                    Message<string>,
+                  ])[] =
+                    item.agent_type === "anotherme"
+                      ? [
+                          [
+                            "merge_into_another_me",
+                            m.conflictPolicyMergeAnotherMe,
+                          ],
+                          ["skip", m.conflictPolicySkip],
+                        ]
+                      : [
+                          ["rename", m.conflictPolicyRename],
+                          ["overwrite", m.conflictPolicyOverwrite],
+                          ["skip", m.conflictPolicySkip],
+                        ];
 
-                return (
-                  <div
-                    className={cn(
-                      "space-y-3 rounded-2xl bg-card p-4 shadow-outline transition-opacity",
-                      !draft.include && "opacity-60",
-                    )}
-                    data-testid={`import-agent-card-${item.slug}`}
-                    key={item.slug}
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="flex min-w-0 flex-1 items-start gap-3">
-                        {isMultiAgentBundle ? (
-                          <input
-                            aria-label={item.manifest.name}
-                            checked={draft.include}
-                            className="mt-1 size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            onChange={(event) =>
-                              updateAgentDraft(item.slug, (current) => ({
-                                ...current,
-                                include: event.target.checked,
-                              }))
-                            }
-                            type="checkbox"
-                          />
-                        ) : null}
-                        <ActorAvatar
-                          actorId={`import:${item.slug}`}
-                          avatarKey={item.manifest.avatar_key}
-                          kind="agent"
-                          name={item.manifest.name}
-                          showTitle={false}
-                          size="sm"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <p className="truncate text-sm font-semibold text-foreground">
-                              {item.manifest.name}
-                            </p>
-                            {item.agent_type === "anotherme" ? (
-                              <span className={PACKAGE_ANOTHER_ME_BADGE_CLASS}>
-                                {t(m.anotherMeBadge)}
-                              </span>
-                            ) : null}
-                            {item.conflict_detected ? (
-                              <span
-                                className="rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-warning-text)"
-                                data-testid={`import-conflict-badge-${item.slug}`}
-                              >
-                                {t(m.conflictDetectedBadge)}
-                              </span>
-                            ) : null}
-                          </div>
-                          {item.manifest.tagline ||
-                          item.manifest.description ? (
-                            <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                              {item.manifest.tagline ||
-                                item.manifest.description}
-                            </p>
-                          ) : null}
-                          <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-                            {item.manifest.has_avatar_image ? (
-                              <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
-                                {t(m.agentSummaryAvatar)}
-                              </span>
-                            ) : null}
-                            {item.manifest.has_memory ? (
-                              <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
-                                {(item.manifest.journal_months?.length ?? 0) > 0
-                                  ? t(m.agentSummaryMemoryJournal, {
-                                      months:
-                                        item.manifest.journal_months!.length,
-                                    })
-                                  : t(m.agentSummaryMemory)}
-                              </span>
-                            ) : null}
-                            {item.manifest.skills.length > 0 ? (
-                              <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
-                                {t(m.skillsCountBadge, {
-                                  count: item.manifest.skills.length,
-                                })}
-                              </span>
-                            ) : null}
-                            {item.manifest.schedules_count > 0 ? (
-                              <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
-                                {t(m.routinesCountBadge, {
-                                  count: item.manifest.schedules_count,
-                                })}
-                              </span>
-                            ) : null}
-                            {item.manifest.has_look_around ? (
-                              <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
-                                {t(m.agentSummaryLookAround)}
-                              </span>
-                            ) : null}
-                            {item.manifest.mcp_servers_count > 0 ? (
-                              <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
-                                {t(m.agentSummaryMcps, {
-                                  count: item.manifest.mcp_servers_count,
-                                })}
-                              </span>
-                            ) : null}
-                          </div>
-                        </div>
-                      </div>
-                      <RuntimeMatchBadge matchKind={effectiveMatchKind} />
-                    </div>
-
-                    {/* Runtime mapping summary */}
-                    <div className="space-y-1 rounded-xl border border-border/75 bg-muted/25 px-3 py-2 text-[11px]">
-                      {suggestedSummary ? (
-                        <p className="font-mono text-muted-foreground [overflow-wrap:anywhere]">
-                          {t(m.runtimeSuggestedFrom, {
-                            summary: suggestedSummary,
-                          })}
-                        </p>
-                      ) : null}
-                      {activeRuntimeSummary ? (
-                        <p className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                          {t(m.runtimeMappedTo, {
-                            summary: activeRuntimeSummary,
-                          })}
-                        </p>
-                      ) : null}
-                      {!draft.useCustomRuntime &&
-                      !useGlobalRuntimeOverride &&
-                      resolution.reason ? (
-                        <p className="text-muted-foreground [overflow-wrap:anywhere]">
-                          {resolution.reason}
-                        </p>
-                      ) : null}
-                    </div>
-
-                    {/* Conflict Policy + Name Override Row */}
-                    {draft.include ? (
-                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                        <div className="space-y-1 text-xs">
-                          <span className="block font-medium text-foreground">
-                            {t(m.conflictPolicyLabel)}
-                            {item.existing_agent_name ? (
-                              <span className="ml-1.5 font-normal text-muted-foreground">
-                                (
-                                {t(m.conflictExistingHint, {
-                                  name: item.existing_agent_name,
-                                })}
-                                )
-                              </span>
-                            ) : null}
-                          </span>
-                          <Select
-                            aria-label={`${item.manifest.name} ${t(m.conflictPolicyLabel)}`}
-                            className={PACKAGE_SELECT_FIELD_CLASS}
-                            onValueChange={(value) =>
-                              updateAgentDraft(item.slug, (current) => ({
-                                ...current,
-                                conflictPolicy:
-                                  value as AgentPackageConflictPolicy,
-                              }))
-                            }
-                            value={draft.conflictPolicy}
-                            variant="field"
-                          >
-                            {conflictOptions.map(([policyValue, labelMsg]) => (
-                              <SelectItem key={policyValue} value={policyValue}>
-                                {t(labelMsg)}
-                              </SelectItem>
-                            ))}
-                          </Select>
-                        </div>
-
-                        {item.agent_type !== "anotherme" &&
-                        draft.conflictPolicy !== "skip" ? (
-                          <label className="block space-y-1 text-xs">
-                            <span className="font-medium text-foreground">
-                              {t(m.nameOverrideLabel)}
-                            </span>
+                  return (
+                    <div
+                      className={cn(
+                        "space-y-3 rounded-2xl bg-card p-4 shadow-outline transition-opacity",
+                        !draft.include && "opacity-60",
+                      )}
+                      data-testid={`import-agent-card-${item.slug}`}
+                      key={item.slug}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="flex min-w-0 flex-1 items-start gap-3">
+                          {isMultiAgentBundle ? (
                             <input
-                              className={PACKAGE_FIELD_INPUT_CLASS}
-                              maxLength={120}
+                              aria-label={item.manifest.name}
+                              checked={draft.include}
+                              className="mt-1 size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                               onChange={(event) =>
                                 updateAgentDraft(item.slug, (current) => ({
                                   ...current,
-                                  name: event.target.value,
+                                  include: event.target.checked,
                                 }))
                               }
-                              placeholder={t(m.nameOverridePlaceholder)}
-                              type="text"
-                              value={draft.name}
+                              type="checkbox"
                             />
-                          </label>
-                        ) : null}
+                          ) : null}
+                          <ActorAvatar
+                            actorId={`import:${item.slug}`}
+                            avatarKey={item.manifest.avatar_key}
+                            kind="agent"
+                            name={item.manifest.name}
+                            showTitle={false}
+                            size="sm"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="truncate text-sm font-semibold text-foreground">
+                                {item.manifest.name}
+                              </p>
+                              {item.agent_type === "anotherme" ? (
+                                <span
+                                  className={PACKAGE_ANOTHER_ME_BADGE_CLASS}
+                                >
+                                  {t(m.anotherMeBadge)}
+                                </span>
+                              ) : null}
+                              {item.conflict_detected ? (
+                                <span
+                                  className="rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-warning-text)"
+                                  data-testid={`import-conflict-badge-${item.slug}`}
+                                >
+                                  {t(m.conflictDetectedBadge)}
+                                </span>
+                              ) : null}
+                            </div>
+                            {item.manifest.tagline ||
+                            item.manifest.description ? (
+                              <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                                {item.manifest.tagline ||
+                                  item.manifest.description}
+                              </p>
+                            ) : null}
+                            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                              {item.manifest.has_avatar_image ? (
+                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
+                                  {t(m.agentSummaryAvatar)}
+                                </span>
+                              ) : null}
+                              {item.manifest.has_memory ? (
+                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
+                                  {(item.manifest.journal_months?.length ?? 0) >
+                                  0
+                                    ? t(m.agentSummaryMemoryJournal, {
+                                        months:
+                                          item.manifest.journal_months!.length,
+                                      })
+                                    : t(m.agentSummaryMemory)}
+                                </span>
+                              ) : null}
+                              {item.manifest.skills.length > 0 ? (
+                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
+                                  {t(m.skillsCountBadge, {
+                                    count: item.manifest.skills.length,
+                                  })}
+                                </span>
+                              ) : null}
+                              {item.manifest.schedules_count > 0 ? (
+                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
+                                  {t(m.routinesCountBadge, {
+                                    count: item.manifest.schedules_count,
+                                  })}
+                                </span>
+                              ) : null}
+                              {item.manifest.has_look_around ? (
+                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
+                                  {t(m.agentSummaryLookAround)}
+                                </span>
+                              ) : null}
+                              {item.manifest.mcp_servers_count > 0 ? (
+                                <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
+                                  {t(m.agentSummaryMcps, {
+                                    count: item.manifest.mcp_servers_count,
+                                  })}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                        <RuntimeMatchBadge matchKind={effectiveMatchKind} />
                       </div>
-                    ) : null}
 
-                    {/* Optional Per-Agent Custom Runtime Override */}
-                    {draft.include &&
-                    draft.conflictPolicy !== "skip" &&
-                    availableComputers.length > 0 ? (
-                      <div className="space-y-2 border-t border-border/60 pt-2.5">
-                        <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                          <input
-                            checked={draft.useCustomRuntime}
-                            className="size-3.5 cursor-pointer rounded border-border accent-primary"
-                            onChange={(event) =>
-                              updateAgentDraft(item.slug, (current) => ({
-                                ...current,
-                                useCustomRuntime: event.target.checked,
-                              }))
-                            }
-                            type="checkbox"
-                          />
-                          <span>{t(m.customizeRuntimeToggle)}</span>
-                        </label>
-                        {draft.useCustomRuntime ? (
-                          <InlineRuntimeSelector
-                            computers={availableComputers}
-                            onChange={(nextRuntime) =>
-                              updateAgentDraft(item.slug, (current) => ({
-                                ...current,
-                                runtime: nextRuntime,
-                              }))
-                            }
-                            prefix={item.slug}
-                            value={draft.runtime}
-                          />
+                      {/* Runtime mapping summary */}
+                      <div className="space-y-1 rounded-xl border border-border/75 bg-muted/25 px-3 py-2 text-[11px]">
+                        {suggestedSummary ? (
+                          <p className="font-mono text-muted-foreground [overflow-wrap:anywhere]">
+                            {t(m.runtimeSuggestedFrom, {
+                              summary: suggestedSummary,
+                            })}
+                          </p>
+                        ) : null}
+                        {activeRuntimeSummary ? (
+                          <p className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
+                            {t(m.runtimeMappedTo, {
+                              summary: activeRuntimeSummary,
+                            })}
+                          </p>
+                        ) : null}
+                        {!draft.useCustomRuntime &&
+                        !useGlobalRuntimeOverride &&
+                        resolution.reason ? (
+                          <p className="text-muted-foreground [overflow-wrap:anywhere]">
+                            {resolution.reason}
+                          </p>
                         ) : null}
                       </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          </SettingsSection>
+
+                      {/* Conflict Policy + Name Override Row */}
+                      {draft.include ? (
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <div className="space-y-1 text-xs">
+                            <span className="block font-medium text-foreground">
+                              {t(m.conflictPolicyLabel)}
+                              {item.existing_agent_name ? (
+                                <span className="ml-1.5 font-normal text-muted-foreground">
+                                  (
+                                  {t(m.conflictExistingHint, {
+                                    name: item.existing_agent_name,
+                                  })}
+                                  )
+                                </span>
+                              ) : null}
+                            </span>
+                            <Select
+                              aria-label={`${item.manifest.name} ${t(m.conflictPolicyLabel)}`}
+                              className={PACKAGE_SELECT_FIELD_CLASS}
+                              onValueChange={(value) =>
+                                updateAgentDraft(item.slug, (current) => ({
+                                  ...current,
+                                  conflictPolicy:
+                                    value as AgentPackageConflictPolicy,
+                                }))
+                              }
+                              value={draft.conflictPolicy}
+                              variant="field"
+                            >
+                              {conflictOptions.map(
+                                ([policyValue, labelMsg]) => (
+                                  <SelectItem
+                                    key={policyValue}
+                                    value={policyValue}
+                                  >
+                                    {t(labelMsg)}
+                                  </SelectItem>
+                                ),
+                              )}
+                            </Select>
+                          </div>
+
+                          {item.agent_type !== "anotherme" &&
+                          draft.conflictPolicy !== "skip" ? (
+                            <label className="block space-y-1 text-xs">
+                              <span className="font-medium text-foreground">
+                                {t(m.nameOverrideLabel)}
+                              </span>
+                              <input
+                                className={PACKAGE_FIELD_INPUT_CLASS}
+                                maxLength={120}
+                                onChange={(event) =>
+                                  updateAgentDraft(item.slug, (current) => ({
+                                    ...current,
+                                    name: event.target.value,
+                                  }))
+                                }
+                                placeholder={t(m.nameOverridePlaceholder)}
+                                type="text"
+                                value={draft.name}
+                              />
+                            </label>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {/* Optional Per-Agent Custom Runtime Override */}
+                      {draft.include &&
+                      draft.conflictPolicy !== "skip" &&
+                      availableComputers.length > 0 ? (
+                        <div className="space-y-2 border-t border-border/60 pt-2.5">
+                          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                            <input
+                              checked={draft.useCustomRuntime}
+                              className="size-3.5 cursor-pointer rounded border-border accent-primary"
+                              onChange={(event) =>
+                                updateAgentDraft(item.slug, (current) => ({
+                                  ...current,
+                                  useCustomRuntime: event.target.checked,
+                                }))
+                              }
+                              type="checkbox"
+                            />
+                            <span>{t(m.customizeRuntimeToggle)}</span>
+                          </label>
+                          {draft.useCustomRuntime ? (
+                            <InlineRuntimeSelector
+                              computers={availableComputers}
+                              onChange={(nextRuntime) =>
+                                updateAgentDraft(item.slug, (current) => ({
+                                  ...current,
+                                  runtime: nextRuntime,
+                                }))
+                              }
+                              prefix={item.slug}
+                              value={draft.runtime}
+                            />
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </SettingsSection>
+          ) : null}
 
           {/* 3-Turn Sandbox Trial Card (plaintext single-Agent only) */}
           {canTrySandbox ? (
@@ -1328,42 +1358,44 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           ) : null}
 
           {/* Data Modules to Restore */}
-          <SettingsSection title={t(m.importModulesHeading)}>
-            <SettingsCard divided={false}>
-              <div className="grid grid-cols-1 gap-2 p-4 text-xs sm:grid-cols-2">
-                {(
-                  [
-                    [importMemory, setImportMemory, m.importMemoryOption],
-                    [importSkills, setImportSkills, m.importSkillsOption],
+          {previewAgents.length > 0 ? (
+            <SettingsSection title={t(m.importModulesHeading)}>
+              <SettingsCard divided={false}>
+                <div className="grid grid-cols-1 gap-2 p-4 text-xs sm:grid-cols-2">
+                  {(
                     [
-                      importSchedules,
-                      setImportSchedules,
-                      m.importSchedulesOption,
-                    ],
-                    [
-                      importLookAround,
-                      setImportLookAround,
-                      m.importLookAroundOption,
-                    ],
-                    [importMcp, setImportMcp, m.importMcpOption],
-                  ] as const
-                ).map(([checked, setter, labelMsg]) => (
-                  <label
-                    className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/70 bg-background/60 px-3 py-2.5 text-foreground transition-colors hover:border-border-hover hover:bg-muted/30"
-                    key={labelMsg.id}
-                  >
-                    <input
-                      checked={checked}
-                      className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded border-border accent-primary"
-                      onChange={(event) => setter(event.target.checked)}
-                      type="checkbox"
-                    />
-                    <span className="leading-snug">{t(labelMsg)}</span>
-                  </label>
-                ))}
-              </div>
-            </SettingsCard>
-          </SettingsSection>
+                      [importMemory, setImportMemory, m.importMemoryOption],
+                      [importSkills, setImportSkills, m.importSkillsOption],
+                      [
+                        importSchedules,
+                        setImportSchedules,
+                        m.importSchedulesOption,
+                      ],
+                      [
+                        importLookAround,
+                        setImportLookAround,
+                        m.importLookAroundOption,
+                      ],
+                      [importMcp, setImportMcp, m.importMcpOption],
+                    ] as const
+                  ).map(([checked, setter, labelMsg]) => (
+                    <label
+                      className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/70 bg-background/60 px-3 py-2.5 text-foreground transition-colors hover:border-border-hover hover:bg-muted/30"
+                      key={labelMsg.id}
+                    >
+                      <input
+                        checked={checked}
+                        className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded border-border accent-primary"
+                        onChange={(event) => setter(event.target.checked)}
+                        type="checkbox"
+                      />
+                      <span className="leading-snug">{t(labelMsg)}</span>
+                    </label>
+                  ))}
+                </div>
+              </SettingsCard>
+            </SettingsSection>
+          ) : null}
 
           {/* Stripped Items & Safety Warnings */}
           {preview.plan.stripped.length > 0 ||

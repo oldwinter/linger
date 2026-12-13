@@ -29,6 +29,7 @@ SELECT EXISTS (
         AND (
           registration.visibility_scope='workspace' OR
           registration.created_by_actor_id=caller.id OR
+          (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
           EXISTS (
             SELECT 1
             FROM active_room_members caller_membership
@@ -52,6 +53,7 @@ SELECT EXISTS (
             AND (
               registration.visibility_scope='workspace' OR
               registration.created_by_actor_id=caller.id OR
+              (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
               EXISTS (
                 SELECT 1
                 FROM active_room_members caller_membership
@@ -1065,6 +1067,7 @@ WHERE registration.tenant_id=$2::text
       AND (
         registration.visibility_scope='workspace' OR
         registration.created_by_actor_id=caller.id OR
+        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -1631,6 +1634,7 @@ WHERE registration.tenant_id=$2::text
       AND (
         registration.visibility_scope='workspace' OR
         registration.created_by_actor_id=caller.id OR
+        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -1817,6 +1821,124 @@ func (q *Queries) ListTenantAgentsForAccount(ctx context.Context, arg ListTenant
 		return nil, err
 	}
 	return items, nil
+}
+
+const overwriteImportedAgentRegistrationProfile = `-- name: OverwriteImportedAgentRegistrationProfile :execrows
+UPDATE agent_registrations
+SET description=$1::text,
+    instructions=$2::text,
+    visibility_scope=$3::text,
+    inherit_shared_mcps=$4::boolean,
+    configuration_revision=configuration_revision+1,
+    updated_at=clock_timestamp()
+WHERE actor_id=$5::text
+  AND tenant_id=$6::text
+  AND status='active'
+  AND agent_type<>'anotherme'
+`
+
+type OverwriteImportedAgentRegistrationProfileParams struct {
+	Description       string `json:"description"`
+	Instructions      string `json:"instructions"`
+	VisibilityScope   string `json:"visibility_scope"`
+	InheritSharedMcps bool   `json:"inherit_shared_mcps"`
+	ActorID           string `json:"actor_id"`
+	TenantID          string `json:"tenant_id"`
+}
+
+// Overwrites an active General Agent's profile fields during package import
+// while preserving its existing Runtime placement (used when no target Runtime
+// is available or selected).
+func (q *Queries) OverwriteImportedAgentRegistrationProfile(ctx context.Context, arg OverwriteImportedAgentRegistrationProfileParams) (int64, error) {
+	result, err := q.db.Exec(ctx, overwriteImportedAgentRegistrationProfile,
+		arg.Description,
+		arg.Instructions,
+		arg.VisibilityScope,
+		arg.InheritSharedMcps,
+		arg.ActorID,
+		arg.TenantID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const overwriteImportedAgentRegistrationWithRuntime = `-- name: OverwriteImportedAgentRegistrationWithRuntime :execrows
+UPDATE agent_registrations
+SET description=$1::text,
+    instructions=$2::text,
+    visibility_scope=$3::text,
+    inherit_shared_mcps=$4::boolean,
+    assignment_revision=assignment_revision+CASE WHEN
+        computer_id IS DISTINCT FROM $5::text
+        OR local_runtime_type IS DISTINCT FROM $6::text
+        OR workspace_grant_id IS DISTINCT FROM $7::text
+        THEN 1 ELSE 0 END,
+    runtime_configuration_revision=CASE WHEN
+        computer_id IS DISTINCT FROM $5::text
+        OR local_runtime_type IS DISTINCT FROM $6::text
+        OR workspace_grant_id IS DISTINCT FROM $7::text
+        OR runtime_model IS DISTINCT FROM $8::text
+        OR runtime_reasoning_effort IS DISTINCT FROM $9::text
+        OR follows_another_me_runtime IS DISTINCT FROM $10::boolean
+        THEN configuration_revision+1
+        ELSE runtime_configuration_revision END,
+    computer_id=$5::text,
+    workspace_grant_id=$7::text,
+    local_runtime_type=$6::text,
+    runtime_model=$8::text,
+    runtime_reasoning_effort=$9::text,
+    follows_another_me_runtime=$10::boolean,
+    configuration_revision=configuration_revision+1,
+    pending_runtime_type=NULL,
+    pending_runtime_model=NULL,
+    pending_runtime_reasoning_effort=NULL,
+    updated_at=clock_timestamp()
+WHERE actor_id=$11::text
+  AND tenant_id=$12::text
+  AND status='active'
+  AND agent_type<>'anotherme'
+`
+
+type OverwriteImportedAgentRegistrationWithRuntimeParams struct {
+	Description             string      `json:"description"`
+	Instructions            string      `json:"instructions"`
+	VisibilityScope         string      `json:"visibility_scope"`
+	InheritSharedMcps       bool        `json:"inherit_shared_mcps"`
+	ComputerID              string      `json:"computer_id"`
+	LocalRuntimeType        string      `json:"local_runtime_type"`
+	WorkspaceGrantID        string      `json:"workspace_grant_id"`
+	RuntimeModel            string      `json:"runtime_model"`
+	RuntimeReasoningEffort  pgtype.Text `json:"runtime_reasoning_effort"`
+	FollowsAnotherMeRuntime bool        `json:"follows_another_me_runtime"`
+	ActorID                 string      `json:"actor_id"`
+	TenantID                string      `json:"tenant_id"`
+}
+
+// Overwrites an active General Agent's profile and target Runtime placement
+// during package import. Advances assignment_revision when the Computer, local
+// Runtime, or workspace grant changes, advances runtime_configuration_revision
+// when any runtime setting changes, and clears superseded deferred switches.
+func (q *Queries) OverwriteImportedAgentRegistrationWithRuntime(ctx context.Context, arg OverwriteImportedAgentRegistrationWithRuntimeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, overwriteImportedAgentRegistrationWithRuntime,
+		arg.Description,
+		arg.Instructions,
+		arg.VisibilityScope,
+		arg.InheritSharedMcps,
+		arg.ComputerID,
+		arg.LocalRuntimeType,
+		arg.WorkspaceGrantID,
+		arg.RuntimeModel,
+		arg.RuntimeReasoningEffort,
+		arg.FollowsAnotherMeRuntime,
+		arg.ActorID,
+		arg.TenantID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const resetAgentRegistrationAvatar = `-- name: ResetAgentRegistrationAvatar :exec

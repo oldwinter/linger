@@ -87,3 +87,115 @@ func TestMatchSuggestedAndFallbackRuntimePrefersInheritedOverGenericPriority(t *
 		t.Fatalf("no-fallback cross-harness got (%q, %q, %q, %v), want pi", mRT, mModel, mKind, matched)
 	}
 }
+
+func TestImportRuntimeGateExemptsOfflineMergeAndOverwrite(t *testing.T) {
+	cases := []struct {
+		name         string
+		rtErr        error
+		conflict     bool
+		policy       string
+		explicitOver bool
+		wantReject   bool
+	}{
+		{
+			name:       "resolved runtime always allowed",
+			rtErr:      nil,
+			conflict:   false,
+			policy:     ConflictPolicyRename,
+			wantReject: false,
+		},
+		{
+			name:       "offline merge_into_another_me on conflict allowed without explicit override",
+			rtErr:      ErrRuntimeRequired,
+			conflict:   true,
+			policy:     ConflictPolicyMergeIntoAnotherMe,
+			wantReject: false,
+		},
+		{
+			name:       "offline overwrite on conflict allowed without explicit override",
+			rtErr:      ErrRuntimeRequired,
+			conflict:   true,
+			policy:     ConflictPolicyOverwrite,
+			wantReject: false,
+		},
+		{
+			name:         "explicit invalid runtime override still fails even on overwrite conflict",
+			rtErr:        ErrRuntimeRequired,
+			conflict:     true,
+			policy:       ConflictPolicyOverwrite,
+			explicitOver: true,
+			wantReject:   true,
+		},
+		{
+			name:       "offline rename on conflict still rejected",
+			rtErr:      ErrRuntimeRequired,
+			conflict:   true,
+			policy:     ConflictPolicyRename,
+			wantReject: true,
+		},
+		{
+			name:       "offline non-conflict merge_into_another_me still rejected",
+			rtErr:      ErrRuntimeRequired,
+			conflict:   false,
+			policy:     ConflictPolicyMergeIntoAnotherMe,
+			wantReject: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shouldRejectUnresolvedImportRuntime(tc.rtErr, tc.conflict, tc.policy, tc.explicitOver)
+			if got != tc.wantReject {
+				t.Fatalf("shouldRejectUnresolvedImportRuntime() = %v, want %v", got, tc.wantReject)
+			}
+		})
+	}
+}
+
+func TestBuildOverwriteRuntimeUpdateAndPlacementValidation(t *testing.T) {
+	cfg, err := buildValidatedRuntimeConfig("comp_new", "grant_new", "codex", "openai/gpt-5.4", "high")
+	if err != nil {
+		t.Fatalf("buildValidatedRuntimeConfig: %v", err)
+	}
+	parsed := ParsedPackage{
+		Manifest: Manifest{
+			Agent: ManifestAgent{
+				FollowsAnotherMeRuntime: true,
+			},
+		},
+	}
+
+	// Explicit override detaches follows_another_me_runtime and preserves all target runtime fields.
+	upd, ok := buildOverwriteRuntimeUpdate(cfg, RuntimeResolution{Status: "resolved", MatchKind: "explicit"}, parsed, true)
+	if !ok {
+		t.Fatal("expected buildOverwriteRuntimeUpdate to apply resolved explicit override")
+	}
+	if upd.computerID != "comp_new" || upd.workspaceGrantID != "grant_new" || upd.localRuntimeType != "codex" ||
+		upd.runtimeModel != "openai/gpt-5.4" || !upd.reasoningEffort.Valid || upd.reasoningEffort.String != "high" ||
+		upd.followsAnotherMeRuntime {
+		t.Fatalf("unexpected explicit overwrite update: %+v", upd)
+	}
+
+	// Non-explicit resolved mapping keeps manifest's follows_another_me_runtime flag.
+	updAuto, ok := buildOverwriteRuntimeUpdate(cfg, RuntimeResolution{Status: "resolved", MatchKind: "cross_harness_fallback"}, parsed, false)
+	if !ok || !updAuto.followsAnotherMeRuntime {
+		t.Fatalf("expected non-explicit overwrite update to preserve follows_another_me_runtime, got ok=%v upd=%+v", ok, updAuto)
+	}
+
+	// Unresolved runtime (needs_setup) skips runtime overwrite cleanly.
+	if _, ok := buildOverwriteRuntimeUpdate(httpapi.AgentRuntimeConfig{}, RuntimeResolution{Status: "needs_setup"}, parsed, false); ok {
+		t.Fatal("expected needs_setup resolution to skip runtime overwrite")
+	}
+
+	// Writable workspace grant JSON validation strictly requires mode=workspace-write.
+	rawGrants := []byte(`[{"grant_id":"grant_ro","mode":"read-only"},{"grant_id":"grant_rw","mode":"workspace-write"}]`)
+	if !hasWritableWorkspaceGrantJSON(rawGrants, "grant_rw") {
+		t.Fatal("expected workspace-write grant to validate")
+	}
+	if hasWritableWorkspaceGrantJSON(rawGrants, "grant_ro") {
+		t.Fatal("expected read-only grant to be rejected")
+	}
+	if hasWritableWorkspaceGrantJSON(rawGrants, "grant_missing") {
+		t.Fatal("expected missing grant to be rejected")
+	}
+}

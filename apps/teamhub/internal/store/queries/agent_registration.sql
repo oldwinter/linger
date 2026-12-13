@@ -165,6 +165,7 @@ SELECT EXISTS (
         AND (
           registration.visibility_scope='workspace' OR
           registration.created_by_actor_id=caller.id OR
+          (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
           EXISTS (
             SELECT 1
             FROM active_room_members caller_membership
@@ -188,6 +189,7 @@ SELECT EXISTS (
             AND (
               registration.visibility_scope='workspace' OR
               registration.created_by_actor_id=caller.id OR
+              (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
               EXISTS (
                 SELECT 1
                 FROM active_room_members caller_membership
@@ -306,6 +308,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
       AND (
         registration.visibility_scope='workspace' OR
         registration.created_by_actor_id=caller.id OR
+        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -474,6 +477,62 @@ SET description=sqlc.arg(description)::text,runtime_model=sqlc.arg(runtime_model
 WHERE actor_id=sqlc.arg(actor_id)::text AND tenant_id=sqlc.arg(tenant_id)::text AND status='active'
   AND configuration_revision=sqlc.arg(expected_revision)::bigint;
 
+-- name: OverwriteImportedAgentRegistrationProfile :execrows
+-- Overwrites an active General Agent's profile fields during package import
+-- while preserving its existing Runtime placement (used when no target Runtime
+-- is available or selected).
+UPDATE agent_registrations
+SET description=sqlc.arg(description)::text,
+    instructions=sqlc.arg(instructions)::text,
+    visibility_scope=sqlc.arg(visibility_scope)::text,
+    inherit_shared_mcps=sqlc.arg(inherit_shared_mcps)::boolean,
+    configuration_revision=configuration_revision+1,
+    updated_at=clock_timestamp()
+WHERE actor_id=sqlc.arg(actor_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND status='active'
+  AND agent_type<>'anotherme';
+
+-- name: OverwriteImportedAgentRegistrationWithRuntime :execrows
+-- Overwrites an active General Agent's profile and target Runtime placement
+-- during package import. Advances assignment_revision when the Computer, local
+-- Runtime, or workspace grant changes, advances runtime_configuration_revision
+-- when any runtime setting changes, and clears superseded deferred switches.
+UPDATE agent_registrations
+SET description=sqlc.arg(description)::text,
+    instructions=sqlc.arg(instructions)::text,
+    visibility_scope=sqlc.arg(visibility_scope)::text,
+    inherit_shared_mcps=sqlc.arg(inherit_shared_mcps)::boolean,
+    assignment_revision=assignment_revision+CASE WHEN
+        computer_id IS DISTINCT FROM sqlc.arg(computer_id)::text
+        OR local_runtime_type IS DISTINCT FROM sqlc.arg(local_runtime_type)::text
+        OR workspace_grant_id IS DISTINCT FROM sqlc.arg(workspace_grant_id)::text
+        THEN 1 ELSE 0 END,
+    runtime_configuration_revision=CASE WHEN
+        computer_id IS DISTINCT FROM sqlc.arg(computer_id)::text
+        OR local_runtime_type IS DISTINCT FROM sqlc.arg(local_runtime_type)::text
+        OR workspace_grant_id IS DISTINCT FROM sqlc.arg(workspace_grant_id)::text
+        OR runtime_model IS DISTINCT FROM sqlc.arg(runtime_model)::text
+        OR runtime_reasoning_effort IS DISTINCT FROM sqlc.narg(runtime_reasoning_effort)::text
+        OR follows_another_me_runtime IS DISTINCT FROM sqlc.arg(follows_another_me_runtime)::boolean
+        THEN configuration_revision+1
+        ELSE runtime_configuration_revision END,
+    computer_id=sqlc.arg(computer_id)::text,
+    workspace_grant_id=sqlc.arg(workspace_grant_id)::text,
+    local_runtime_type=sqlc.arg(local_runtime_type)::text,
+    runtime_model=sqlc.arg(runtime_model)::text,
+    runtime_reasoning_effort=sqlc.narg(runtime_reasoning_effort)::text,
+    follows_another_me_runtime=sqlc.arg(follows_another_me_runtime)::boolean,
+    configuration_revision=configuration_revision+1,
+    pending_runtime_type=NULL,
+    pending_runtime_model=NULL,
+    pending_runtime_reasoning_effort=NULL,
+    updated_at=clock_timestamp()
+WHERE actor_id=sqlc.arg(actor_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND status='active'
+  AND agent_type<>'anotherme';
+
 -- name: SetAgentPendingRuntimeSwitch :execrows
 UPDATE agent_registrations
 SET pending_runtime_type=sqlc.arg(pending_runtime_type)::text,
@@ -590,6 +649,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
       AND (
         registration.visibility_scope='workspace' OR
         registration.created_by_actor_id=caller.id OR
+        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership

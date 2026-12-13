@@ -2,10 +2,14 @@ package agentpackage
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -566,4 +570,100 @@ func nonEmptyOrDefault(s, fallback string) string {
 		return strings.TrimSpace(s)
 	}
 	return fallback
+}
+
+func hasAnyExplicitRuntimeOverride(computerID, workspaceGrantID, runtimeType, model, reasoningEffort string) bool {
+	return strings.TrimSpace(computerID) != "" ||
+		strings.TrimSpace(workspaceGrantID) != "" ||
+		strings.TrimSpace(runtimeType) != "" ||
+		strings.TrimSpace(model) != "" ||
+		strings.TrimSpace(reasoningEffort) != ""
+}
+
+func shouldRejectUnresolvedImportRuntime(rtErr error, conflictDetected bool, effPolicy string, hasExplicitOverride bool) bool {
+	if rtErr == nil {
+		return false
+	}
+	if hasExplicitOverride {
+		return true
+	}
+	return !(conflictDetected && (effPolicy == ConflictPolicyMergeIntoAnotherMe || effPolicy == ConflictPolicyOverwrite))
+}
+
+type overwriteRuntimeUpdate struct {
+	computerID              string
+	workspaceGrantID        string
+	localRuntimeType        string
+	runtimeModel            string
+	reasoningEffort         pgtype.Text
+	followsAnotherMeRuntime bool
+}
+
+func buildOverwriteRuntimeUpdate(
+	runtimeCfg httpapi.AgentRuntimeConfig,
+	runtimeRes RuntimeResolution,
+	parsed ParsedPackage,
+	hasExplicitOverride bool,
+) (overwriteRuntimeUpdate, bool) {
+	if runtimeRes.Status != "resolved" || !agentregistry.ValidAgentRuntimeConfig(runtimeCfg) || runtimeCfg.Placement == nil {
+		return overwriteRuntimeUpdate{}, false
+	}
+	compID := strings.TrimSpace(*runtimeCfg.Placement.ComputerId)
+	grantID := strings.TrimSpace(*runtimeCfg.Placement.WorkspaceGrantId)
+	rtType := strings.TrimSpace(string(*runtimeCfg.Placement.RuntimeType))
+	model := strings.TrimSpace(runtimeCfg.Model)
+	if compID == "" || grantID == "" || rtType == "" || model == "" {
+		return overwriteRuntimeUpdate{}, false
+	}
+	var effort pgtype.Text
+	if runtimeCfg.ReasoningEffort != nil && strings.TrimSpace(*runtimeCfg.ReasoningEffort) != "" {
+		effort = pgtype.Text{String: strings.TrimSpace(*runtimeCfg.ReasoningEffort), Valid: true}
+	}
+	followsAnotherMe := parsed.Manifest.Agent.FollowsAnotherMeRuntime
+	if hasExplicitOverride {
+		followsAnotherMe = false
+	}
+	return overwriteRuntimeUpdate{
+		computerID:              compID,
+		workspaceGrantID:        grantID,
+		localRuntimeType:        rtType,
+		runtimeModel:            model,
+		reasoningEffort:         effort,
+		followsAnotherMeRuntime: followsAnotherMe,
+	}, true
+}
+
+func hasWritableWorkspaceGrantJSON(raw []byte, grantID string) bool {
+	var grants []struct {
+		GrantID string `json:"grant_id"`
+		Mode    string `json:"mode"`
+	}
+	if strings.TrimSpace(grantID) == "" || json.Unmarshal(raw, &grants) != nil {
+		return false
+	}
+	for _, grant := range grants {
+		if grant.GrantID == grantID && grant.Mode == string(httpapi.WorkspaceWrite) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) validateOwnedWritablePlacement(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, sponsorActorID, computerID, workspaceGrantID string,
+) error {
+	target, err := queries.GetAgentRuntimeLocalComputer(ctx, computerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return agentregistry.ErrAgentPlacementTargetUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	if target.Status == "removed" || target.OwnerTenantID != tenantID || target.OwnerActorID != sponsorActorID ||
+		!hasWritableWorkspaceGrantJSON(target.WorkspaceGrants, workspaceGrantID) {
+		return agentregistry.ErrAgentPlacementTargetUnavailable
+	}
+	return nil
 }
