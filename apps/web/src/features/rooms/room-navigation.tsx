@@ -45,7 +45,6 @@ import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
-import { UpstreamAttributionRailItem } from "@/components/upstream-attribution";
 import {
   useRoomListWidth,
   useSecondarySidebarCollapsed,
@@ -1647,12 +1646,6 @@ export function RoomNavigation({
             </Suspense>
           ) : null}
           <div className="primary-navigation-footer flex shrink-0 flex-col gap-2.5">
-            <UpstreamAttributionRailItem
-              expanded={railExpanded}
-              inert={inert}
-              onSelect={onCloseMobile}
-              to={`${tenantPrefix}/settings/about`}
-            />
             {typeof accountMenu === "function"
               ? accountMenu({ expanded: railExpanded })
               : accountMenu}
