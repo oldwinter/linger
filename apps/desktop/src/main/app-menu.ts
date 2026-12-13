@@ -37,6 +37,7 @@ import type { WindowManagerModule } from "./window-manager.js";
 
 export interface AppMenuActions {
   readonly openAbout?: () => void;
+  readonly openEvolutionAtlas?: () => void;
   readonly openSettings?: () => void;
   readonly openActionCenter?: () => void;
   readonly showMainWindow?: () => void;
@@ -177,6 +178,15 @@ export function buildMacAppMenuTemplate({
   quickNoteAccelerator = DEFAULT_QUICK_NOTE_ACCELERATOR,
 }: MacAppMenuOptions): MenuItemConstructorOptions[] {
   const helpSubmenu: MenuItemConstructorOptions[] = [
+    ...(actions.openEvolutionAtlas
+      ? [
+          {
+            label: t(am.evolutionAtlas),
+            click: () => actions.openEvolutionAtlas?.(),
+          },
+          { type: "separator" as const },
+        ]
+      : []),
     {
       label: t(tm.showLogs),
       click: () => actions.showLogs(),
@@ -205,6 +215,14 @@ export function buildMacAppMenuTemplate({
               click: () => actions.openAbout?.(),
             }
           : { role: "about", label: t(am.about) },
+        ...(actions.openEvolutionAtlas
+          ? [
+              {
+                label: t(am.evolutionAtlas),
+                click: () => actions.openEvolutionAtlas?.(),
+              },
+            ]
+          : []),
         { type: "separator" },
         {
           label: t(am.settings),
@@ -447,6 +465,10 @@ export class AppMenuModule implements Module {
     this.#navigate("/settings/about");
   }
 
+  #openEvolutionAtlas(): void {
+    this.#navigate("/evolution");
+  }
+
   #openSettings(): void {
     this.#navigate("/settings");
   }
@@ -490,6 +512,7 @@ export class AppMenuModule implements Module {
         : DEFAULT_QUICK_NOTE_ACCELERATOR,
       actions: {
         openAbout: () => this.#openAbout(),
+        openEvolutionAtlas: () => this.#openEvolutionAtlas(),
         openSettings: () => this.#openSettings(),
         openActionCenter: () => this.#openActionCenter(),
         showMainWindow: () => this.#showMainWindow(),

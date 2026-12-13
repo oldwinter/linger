@@ -29,6 +29,7 @@ import type {
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
+import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -644,6 +645,7 @@ export function AboutSettingsPage() {
 
           {hasDesktopUpdateBridge ? (
             <div className="flex flex-wrap items-center gap-2">
+              <AboutEvolutionAtlasButton />
               {updateState?.kind === "available" &&
               updateState.downloadPending ? (
                 <Button
@@ -783,7 +785,9 @@ export function AboutSettingsPage() {
                 </Button>
               ) : null}
             </div>
-          ) : null}
+          ) : (
+            <AboutEvolutionAtlasButton />
+          )}
         </div>
 
         {hasDesktopUpdateBridge ? (

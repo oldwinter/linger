@@ -1366,26 +1366,23 @@ export class DesktopIpcModule implements Module {
     const agentPackages = this.#agentPackages;
     if (agentPackages) {
       handleMainFrame(IPC.agentPackageSave, (request) => {
+        const req = request as { bytes?: unknown; filename?: unknown } | null;
         if (
-          !request ||
-          typeof request !== "object" ||
-          typeof (request as { filename?: unknown }).filename !== "string" ||
-          !((request as { bytes?: unknown }).bytes instanceof Uint8Array)
+          !req ||
+          typeof req !== "object" ||
+          typeof req.filename !== "string" ||
+          !(req.bytes instanceof Uint8Array)
         ) {
           return { ok: false, code: "INVALID_REQUEST" } as const;
         }
-        const { bytes, filename } = request as {
-          filename: string;
-          bytes: Uint8Array;
-        };
-        return agentPackages.savePackage({ filename, bytes });
+        const { bytes, filename } = req;
+        return agentPackages.savePackage({ bytes, filename });
       });
-      handleMainFrame(IPC.agentPackageReveal, (savedPath) => {
-        if (typeof savedPath !== "string" || !savedPath.trim()) {
-          return { ok: false, code: "NOT_ALLOWED" } as const;
-        }
-        return agentPackages.revealSavedPackage(savedPath);
-      });
+      handleMainFrame(IPC.agentPackageReveal, (savedPath) =>
+        typeof savedPath === "string" && savedPath.trim()
+          ? agentPackages.revealSavedPackage(savedPath)
+          : ({ ok: false, code: "NOT_ALLOWED" } as const),
+      );
     }
 
     const piPrewarmer = this.#piPrewarmer;

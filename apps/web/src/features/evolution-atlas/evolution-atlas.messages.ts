@@ -1,0 +1,519 @@
+import { defineMessages, type Message } from "@/i18n/messages";
+
+export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
+  pageTitle: "Evolution Atlas",
+  pageSubtitle: "From fork genesis to local-first autonomy",
+  backButton: "Back",
+  searchPlaceholder: "Filter milestones, versions, or PRs…",
+  searchAriaLabel: "Filter evolution milestones",
+  clearFilters: "Reset",
+  filterAllLineages: "All lineages",
+  filterRecentDelta: "Recent pulse",
+  filterHorizon: "Horizon",
+  keyboardLegend: "Arrows navigate · 1-6 lineage · Enter try · / search",
+  awakenedProgress: "{awakened} / {total} awakened",
+  awakenedShort: "{awakened}/{total}",
+  emptyFilterTitle: "No milestones match this filter",
+  emptyFilterDescription:
+    "Clear your search or lineage selection to view the full evolutionary map.",
+
+  // Genesis Telemetry Strip
+  genesisOriginLabel: "Fork genesis",
+  genesisUpstreamLabel: "Upstream baseline",
+  genesisUpstreamSyncs: "{count} upstream syncs",
+  genesisStatDays: "{count}d",
+  genesisStatDaysLabel: "Evolution span",
+  genesisStatCommits: "{count}",
+  genesisStatCommitsLabel: "Fork commits",
+  genesisStatReleases: "{count}",
+  genesisStatReleasesLabel: "Releases",
+  genesisStatSyncs: "{count}",
+  genesisStatSyncsLabel: "Upstream syncs",
+  genesisNowLabel: "NOW",
+  genesisHorizonLabel: "Horizon",
+
+  // Status & Tier Badges
+  statusReleased: "Released",
+  statusOnMain: "On main",
+  statusHorizon: "Open PR · Upcoming",
+  tierCore: "Core",
+  tierExpert: "Expert",
+  tierLabs: "Labs",
+  tierDesktop: "Desktop",
+  prominenceAnchor: "Inflection point",
+  recentDeltaBadge: "New in {version}",
+  horizonDisclaimer:
+    "Previewing open pull requests not yet merged to main. Boundaries stay dashed until landed.",
+
+  // Inspector
+  inspectorEmpty: "Select any node on the map to inspect its evolution.",
+  inspectorBeforeLabel: "Before · Upstream or prior state",
+  inspectorAfterLabel: "After · LingerX evolution",
+  inspectorLineageChain: "Evolutionary lineage",
+  inspectorAncestors: "Evolved from",
+  inspectorDescendants: "Led to",
+  inspectorProvenance: "Verified provenance",
+  inspectorPlatforms: "Platforms",
+  platformWeb: "Web",
+  platformDesktop: "Desktop",
+  platformAndroid: "Android",
+  awakenedAuto: "Awakened through your activity",
+  awakenedManual: "Marked explored",
+  awakenedLabs: "Active in Labs",
+  awakenedUnexplored: "Not yet explored",
+  markExplored: "Mark explored",
+  unmarkExplored: "Mark unexplored",
+  closeInspector: "Close specimen details",
+
+  // Action CTAs
+  actionOpenFeature: "Try it now",
+  actionOpenTerminal: "Open terminal workspace",
+  actionOpenActionCenter: "Open Live Center",
+  actionOpenCommandPalette: "Open Command Palette",
+  actionEnableAndTryLab: "Enable in Labs & try",
+  actionOpenLabsInSimple: "Manage in Labs settings",
+  actionSimpleLabNote:
+    "Experimental features stay hidden in Simple mode. Open Labs settings or switch to Expert preview to try it.",
+  actionDesktopOpenSettings: "Configure shortcut",
+  actionDesktopOnlyWebNote:
+    "Desktop exclusive ({shortcut}). Open LingerX Desktop to trigger it directly.",
+  actionViewPrOnGitHub: "Inspect PR #{number} on GitHub",
+  actionOpenReferencePr: "View implementation PR #{number}",
+  actionHorizonNote:
+    "This capability is currently under review and has not landed on main yet.",
+
+  // Epochs
+  epochGenesisTitle: "Genesis & Sovereignty",
+  epochGenesisSubtitle:
+    "Breaking free from a passive assistant: proactive mandates, independent identity, formal proofs, and built-in terminals.",
+  epochSiliconTitle: "Local Silicon & Mobilization",
+  epochSiliconSubtitle:
+    "Co-designing for 24 GB consumer hardware, specialist Agent rosters, zero-secret connectors, and self-evolution ratchets.",
+  epochAirlockTitle: "Airlock, Mesh & Living Knowledge",
+  epochAirlockSubtitle:
+    "Privacy Airlock boundaries, multi-computer Tailscale Mesh, native Android Hybrid v2, and Obsidian-synced living wikis.",
+  epochCraftTitle: "Clarity, Governance & Craft",
+  epochCraftSubtitle:
+    "Pruning complexity, Orca work governance, end-to-end token discipline, Graphite craft, Simple/Expert modes, and Labs.",
+  epochHorizonTitle: "Evolution Horizon",
+  epochHorizonSubtitle:
+    "Ready-to-land pull requests pushing toward My Helpers, modular capability packs, and portable full-machine migration.",
+
+  // Lineages
+  lineageSovereigntyTitle: "Sovereignty",
+  lineageSovereigntyTagline: "Silicon, privacy airlock, and traffic clarity",
+  lineageCraftTitle: "Desktop Craft",
+  lineageCraftTagline: "Symbiosis, Graphite theme, and zero-downtime shell",
+  lineageOrchestrationTitle: "Orchestration",
+  lineageOrchestrationTagline: "Rules, inbox, work items, skills, and helpers",
+  lineageWorkbenchTitle: "Workbench",
+  lineageWorkbenchTagline: "Resumable terminals, worktrees, and CLI parity",
+  lineageKnowledgeTitle: "Knowledge",
+  lineageKnowledgeTagline: "Wiki diffing, Personal Pulse, and token thrift",
+  lineageHorizonTitle: "Cross-Device",
+  lineageHorizonTagline: "Android v2, Labs portal, and self-evolution loops",
+
+  // =========================================================================
+  // 34 VERIFIED EVOLUTION NODES (Title / Summary / Before / After)
+  // =========================================================================
+  node_herdr_my_rules_title: "Herdr Bridge & My Rules",
+  node_herdr_my_rules_summary:
+    "The first LingerX-exclusive commit: gave Another Me structured proactive mandates and a guarded terminal bridge.",
+  node_herdr_my_rules_before:
+    "Proactive wake decisions lived as opaque prompts without user-editable rules or terminal guardrails.",
+  node_herdr_my_rules_after:
+    "First-class My Rules mandates and a guarded Herdr bridge let Another Me act within explicit boundaries.",
+
+  node_lingerx_rebrand_title: "LingerX Identity & Isolation",
+  node_lingerx_rebrand_summary:
+    "Established LingerX as a fully isolated side-by-side client with its own bundle ID, deep-link scheme, and signed release pipeline.",
+  node_lingerx_rebrand_before:
+    "Running a fork risked colliding with upstream install paths, data directories, and updater keys.",
+  node_lingerx_rebrand_after:
+    "Dedicated LingerX.app, lingerx:// deep links, ~/.lingerx storage, and Ed25519-signed releases coexist cleanly.",
+
+  node_mobile_companion_genesis_title: "Mobile Companion & LAN Gateway",
+  node_mobile_companion_genesis_summary:
+    "Built the Desktop LAN Companion Gateway and first mobile client with bidirectional LiveKit WebRTC voice.",
+  node_mobile_companion_genesis_before:
+    "Your personal Agent remained tethered exclusively to a desktop browser window.",
+  node_mobile_companion_genesis_after:
+    "Desktop pairs directly with phones over an encrypted gateway, unlocking mobile chat and live voice.",
+
+  node_formal_tla_foundation_title: "TLA+ Formal Verification",
+  node_formal_tla_foundation_summary:
+    "Modeled document durability and cross-process Runner lifecycles in TLA+, catching four real concurrency bugs.",
+  node_formal_tla_foundation_before:
+    "Distributed races across reconnects and body flushes surfaced only as rare production glitches.",
+  node_formal_tla_foundation_after:
+    "Machine-checked TLA+ state spaces enforce invariants before concurrency changes ever merge.",
+
+  node_magpie_cockpit_title: "Magpie Cockpit Monitor",
+  node_magpie_cockpit_summary:
+    "Added a real-time hardware and local LLM inference telemetry cockpit inside System Monitor.",
+  node_magpie_cockpit_before:
+    "Local memory pressure, GPU utilization, and inference throughput stayed invisible behind background processes.",
+  node_magpie_cockpit_after:
+    "Live hardware gauges and inference readouts make local compute performance immediately legible.",
+
+  node_town_dark_cmdk_title: "Town Dark & Command Palette",
+  node_town_dark_cmdk_summary:
+    "Delivered four-phase UI polish, first Town Dark theme, mid-run Live Steer, and Cmd+K instant navigation.",
+  node_town_dark_cmdk_before:
+    "Navigation relied on mouse clicks across nested views with light-only surfaces and no mid-run steering.",
+  node_town_dark_cmdk_after:
+    "Keyboard-first Cmd+K search, calm dark surfaces, and Live Steer give rapid command over every Room.",
+
+  node_herdr_terminal_workbench_title: "Herdr-Core Terminal Workbench",
+  node_herdr_terminal_workbench_summary:
+    "Integrated a lazy-loaded xterm.js binary PTY terminal drawer across Web, Desktop socket bridge, and Mobile.",
+  node_herdr_terminal_workbench_before:
+    "Checking an Agent's blocked CLI command meant hunting through external OS terminal windows.",
+  node_herdr_terminal_workbench_after:
+    "Attach directly to live Agent PTY sessions inside LingerX with structured block alerts routed to Another Me.",
+
+  node_mcp_byor_pool_title: "Zero-Secret MCP & Quota Pool",
+  node_mcp_byor_pool_summary:
+    "Introduced a zero-secret MCP proxy, BYOR ACP runtimes, and multi-subscription account pooling with auto-resume.",
+  node_mcp_byor_pool_before:
+    "Hitting a single subscription rate limit stalled tasks, while MCP credentials sat exposed to tool processes.",
+  node_mcp_byor_pool_after:
+    "Secrets stay behind the proxy while pooled accounts rotate and automatically resume tasks after cooldown.",
+
+  node_omlx_silicon_24gb_title: "24 GB Silicon Co-Design & oMLX",
+  node_omlx_silicon_24gb_summary:
+    "Added a pluggable oMLX backend, Pi harness co-optimization, and a unified 24 GB multimodal memory arbiter.",
+  node_omlx_silicon_24gb_before:
+    "Running local LLMs alongside voice and image models on consumer Macs frequently triggered OOM crashes.",
+  node_omlx_silicon_24gb_after:
+    "A unified MemoryArbiter budgets LLM weights, KV cache, TTS, and local media smoothly inside 24 GB unified memory.",
+
+  node_hud_island_handoff_title: "Dynamic Island HUD & Pocket Handoff",
+  node_hud_island_handoff_summary:
+    "Brought a 5-state desktop Dynamic Island HUD and lock-screen Pocket Handoff straight to your phone.",
+  node_hud_island_handoff_before:
+    "Walking away from your desk broke awareness of long-running Agent work and pending approvals.",
+  node_hud_island_handoff_after:
+    "An ambient desktop pill tracks live runs and hands status straight to mobile Live Activities on screen lock.",
+
+  node_needs_you_inbox_title: "Needs You & Waiting Inbox",
+  node_needs_you_inbox_summary:
+    "Unified approvals, blocked runs, and delegated waiting items into one calm orchestration Action Center.",
+  node_needs_you_inbox_before:
+    "Human-in-the-loop approvals were scattered across individual Room timelines and easily missed.",
+  node_needs_you_inbox_after:
+    "Press Cmd+. anywhere to clear every pending decision and monitor active background work in one pass.",
+
+  node_specialist_mobilization_title:
+    "Specialist Mobilization & Agent Packages",
+  node_specialist_mobilization_summary:
+    "Enabled general Agents to coordinate Rooms, live team.md topology, and secret-stripped .linger-agent.zip packages.",
+  node_specialist_mobilization_before:
+    "Custom Agents were isolated single-Room setups that could not be safely shared or orchestrated as a roster.",
+  node_specialist_mobilization_after:
+    "Export clean portable Agent packages, preview them in a 3-turn sandbox, and coordinate multi-Agent handoffs.",
+
+  node_worktree_diff_webhooks_title: "Worktree Diff & Inbound Webhooks",
+  node_worktree_diff_webhooks_summary:
+    "Added isolated git worktree workers with a diff step-in workbench plus GitHub and Linear inbound webhooks.",
+  node_worktree_diff_webhooks_before:
+    "Code Agents edited the main checkout directly and required manual polling for external repo events.",
+  node_worktree_diff_webhooks_after:
+    "Tasks execute in clean git worktrees with inline diff review, triggered automatically by inbound webhooks.",
+
+  node_living_wiki_diff_title: "Living Wiki & Evolution Diff",
+  node_living_wiki_diff_summary:
+    "Upgraded personal Wiki with human fact annotations, hybrid semantic search, and an evolution diff timeline.",
+  node_living_wiki_diff_before:
+    "Nightly memory updates overwrote Wiki pages without transparent history or human fact locks.",
+  node_living_wiki_diff_after:
+    "Inspect every nightly revision side by side, lock human-verified facts, and search across semantic links.",
+
+  node_live_studio_bot_fm_title: "Live Studio & Bot FM Briefings",
+  node_live_studio_bot_fm_summary:
+    "Created a 7-state micro-office with 10-second overnight timelapse export and local TTS Bot FM commute briefings.",
+  node_live_studio_bot_fm_before:
+    "Overnight multi-Agent activity could only be pieced together by reading long chronological logs.",
+  node_live_studio_bot_fm_after:
+    "Watch an overnight timelapse in Live Studio or listen to a barge-in local audio briefing via Bot FM.",
+
+  node_self_evolution_ratchet_title: "Self-Evolution Ratchet & Watchdog",
+  node_self_evolution_ratchet_summary:
+    "Built LingerX's 4-pillar fitness scorecard, Keep/Revert ratchet, structured intake bus, and Quota Watchdog.",
+  node_self_evolution_ratchet_before:
+    "Autonomous self-improvement risked silent regressions, Goodharting metrics, and stalled overnight runs.",
+  node_self_evolution_ratchet_after:
+    "Locked evaluators, hard-invariant vetoes, and transactional quota recovery keep continuous evolution safe.",
+
+  node_privacy_airlock_magpie_title: "Privacy Airlock & Magpie Gateway",
+  node_privacy_airlock_magpie_summary:
+    "Added dual PII classifiers, Mode A smart hybrid cloud escalation, savings ledger, and local /jury verdicts.",
+  node_privacy_airlock_magpie_before:
+    "Choosing between total local privacy and cloud frontier intelligence was an all-or-nothing toggle.",
+  node_privacy_airlock_magpie_after:
+    "Sensitive prompts stay local or get inspected through Privacy Airlock while tracking real cloud dollars saved.",
+
+  node_tailscale_mesh_antigravity_title: "Tailscale Mesh & Antigravity Vault",
+  node_tailscale_mesh_antigravity_summary:
+    "Enabled Hub-and-Spoke multi-computer Tailscale networking alongside native Antigravity account vault switching.",
+  node_tailscale_mesh_antigravity_before:
+    "Multiple machines acted as disconnected silos and switching Antigravity accounts meant manual re-auth.",
+  node_tailscale_mesh_antigravity_after:
+    "Link Mac, Linux, and Windows hosts into one mesh and switch bucketed Antigravity accounts in one click.",
+
+  node_seamless_updates_about_title: "Zero-Downtime Updates & Settings › About",
+  node_seamless_updates_about_summary:
+    "Decoupled the daemon over Unix sockets for idle auto-installs, Stable/Daily/Latest channels, and 1-click rollback.",
+  node_seamless_updates_about_before:
+    "Desktop updates abruptly killed running Agent tasks with no channel choice or built-in rollback path.",
+  node_seamless_updates_about_after:
+    "Updates wait for natural idle, auto-resume interrupted work, and offer verified 1-click Time Machine rollback.",
+
+  node_custom_rail_town_polish_title: "Customizable Rail & Town Unification",
+  node_custom_rail_town_polish_summary:
+    "Made the left navigation rail draggable and customizable, unifying secondary sidebars across a 4-wave UX overhaul.",
+  node_custom_rail_town_polish_before:
+    "Fixed rail slots crowded secondary surfaces and inconsistent spacing diluted visual calm.",
+  node_custom_rail_town_polish_after:
+    "Reorder or tuck rail destinations freely inside a cohesive Town layout system.",
+
+  node_side_chat_btw_title: "Concurrent Side Chat & /btw Cabin",
+  node_side_chat_btw_summary:
+    "Added parallel Side Chats inside Direct Rooms plus stealth /btw side inquiries without interrupting main runs.",
+  node_side_chat_btw_before:
+    "Asking a quick follow-up while an Agent was busy queued behind the active task or polluted its thread.",
+  node_side_chat_btw_after:
+    "Spin up clean parallel side threads or fire a quiet /btw query while the main work continues uninterrupted.",
+
+  node_cli_parity_tierc_title: "CLI Parity & Tier C Decision Cards",
+  node_cli_parity_tierc_summary:
+    "Shipped offline CLI capability discovery, privacy/model CLI parity, and 3-layer isolated Tier C confirmation cards.",
+  node_cli_parity_tierc_before:
+    "High-risk CLI actions lacked standardized 2-step arming and parity between Web and headless automation.",
+  node_cli_parity_tierc_after:
+    "Agents and operators share one typed CLI surface with 10-minute expiring 2-step confirmations for sensitive commands.",
+
+  node_wiki_obsidian_garden_title: "Obsidian Sync & Public Garden",
+  node_wiki_obsidian_garden_summary:
+    "Delivered bidirectional Git/Obsidian Wiki sync, sanitized Public Garden bundles, and nightly heterogeneous Wiki lint.",
+  node_wiki_obsidian_garden_before:
+    "Knowledge gathered by Another Me was locked inside TeamHub without external vault sync or safe publishing.",
+  node_wiki_obsidian_garden_after:
+    "Mirror your living Wiki straight into Obsidian, publish allowlisted snapshots, and audit provenance chips inline.",
+
+  node_personal_pulse_workspace_title:
+    "Personal Pulse (Moments · Ideas · Goals)",
+  node_personal_pulse_workspace_summary:
+    "Launched a local-first workspace for daily Moments, Sparks/Ideas, and Goals bidirectionally linked to Tasks.",
+  node_personal_pulse_workspace_before:
+    "Fleeting sparks and longer-term personal goals had no structured home beside operational Room chats.",
+  node_personal_pulse_workspace_after:
+    "Capture sparks effortlessly, review distilled Moments, and track Goals wired directly into executable Work Items.",
+
+  node_android_hybrid_v2_title: "Android Hybrid v2 (Jetpack Compose)",
+  node_android_hybrid_v2_summary:
+    "Rewrote the Android client on shared Go corebridge + native Jetpack Compose with Town Paper design and foldable support.",
+  node_android_hybrid_v2_before:
+    "The early prototype UI lagged behind Desktop visuals and lacked native gesture ergonomics or foldable adaptation.",
+  node_android_hybrid_v2_after:
+    "Full Town Paper × Tactile Android polish with 81 music avatars, offline CameraX QR pairing, and Markdown editing.",
+
+  node_harness2_rsi_title: "Harness2 Dual-Recursion RSI",
+  node_harness2_rsi_summary:
+    "Added redacted trajectory export across TeamHub and runtimes with automated failure clustering and dual-level RSI.",
+  node_harness2_rsi_before:
+    "Diagnosing recurring Agent failure patterns across harnesses required manual log archeology.",
+  node_harness2_rsi_after:
+    "Redacted execution traces feed a systematic Propose-Probe-Compose loop backed by a domain experience library.",
+
+  node_network_activity_telemetry_title: "Network Activity & Full Telemetry",
+  node_network_activity_telemetry_summary:
+    "Exposed live 5-class outbound traffic inspection, built-in search confirmation, usage buckets, and run latency waterfalls.",
+  node_network_activity_telemetry_before:
+    "Users could not inspect exact outbound network bytes per turn or diagnose slow runs across local and cloud hops.",
+  node_network_activity_telemetry_after:
+    "Watch live bidirectional traffic pulses with 60-second freeze snapshots, context occupancy meters, and 5-minute sparklines.",
+
+  node_raycast_quick_panel_graphite_title: "Graphite Craft, Quick Panel & Tray",
+  node_raycast_quick_panel_graphite_summary:
+    "Refined dark mode into matte graphite + coral accents, redesigned Quick Panel, Dynamic Island Activity Hub, and macOS tray.",
+  node_raycast_quick_panel_graphite_before:
+    "Floating desktop utilities felt visually distinct from the main app and dark mode lacked crisp surface hierarchy.",
+  node_raycast_quick_panel_graphite_after:
+    "Quick Panel, Dynamic Island HUD, and menu bar tray share one Raycast-grade Graphite & coral precision craft.",
+
+  node_simple_expert_modes_title: "Simple & Expert Modes",
+  node_simple_expert_modes_summary:
+    "Introduced calm Simple chat mode with in-place Expert workspace preview across Web, Desktop, and Android.",
+  node_simple_expert_modes_before:
+    "Every newcomer faced the full multi-panel engineering cockpit on day one.",
+  node_simple_expert_modes_after:
+    "Start in a distraction-free chat surface and step into Expert mode smoothly as your workflow grows.",
+
+  node_shell_survive_harnesses_title:
+    "Update-Surviving Harnesses & Slim Builds",
+  node_shell_survive_harnesses_summary:
+    "Kept active Agent harnesses alive across Desktop Shell upgrades, shrunk Android APK by 53.9%, and added a signed web installer.",
+  node_shell_survive_harnesses_before:
+    "Shell updates interrupted live coding sessions and full offline installers carried heavy unused toolchains.",
+  node_shell_survive_harnesses_after:
+    "Active codex/agy/pi/claude harnesses keep running seamlessly across upgrades while builds ship leaner and faster.",
+
+  node_orca_work_items_title: "Orca Task Sidebar & Work Governance",
+  node_orca_work_items_summary:
+    "Added Orca-style Agent task sidebars, parent-child Work Items, deliverable close guards, 72h watchdog, and task worktrees.",
+  node_orca_work_items_before:
+    "Complex multi-step initiatives lacked hierarchy, close verification, or automatic stall escalation.",
+  node_orca_work_items_after:
+    "Structured deliverables, 72-hour waiting watchdogs, and isolated per-task worktrees close the execution loop.",
+
+  node_skills_hub_routines_title: "Skills Hub, Global Routines & Room Deck",
+  node_skills_hub_routines_summary:
+    "Launched Skills management hub + /skill composer pills, global Routines panel, Live Center at slot 2, and 3-style Room Deck.",
+  node_skills_hub_routines_before:
+    "Skills and scheduled Routines were buried inside individual Rooms, and discovery surfaces felt flat.",
+  node_skills_hub_routines_after:
+    "Manage every Skill and Routine tenant-wide, invoke /skill inline, and browse Rooms with a tactile 3-style Deck.",
+
+  node_resumable_project_terminals_title: "Resumable Terminals & watch-pr",
+  node_resumable_project_terminals_summary:
+    "Turned project terminals into a persistent resumable workspace paired with a composite watch-pr CI repair state machine.",
+  node_resumable_project_terminals_before:
+    "Reloading lost terminal workspace state and watching failing PR checks required manual loops.",
+  node_resumable_project_terminals_after:
+    "Project terminal tabs survive reloads with local receipts while watch-pr automatically converges failing checks.",
+
+  node_token_efficiency_forget_title: "Token Efficiency & Unified Forget",
+  node_token_efficiency_forget_summary:
+    "Shipped zero-cost fingerprint Look Around, Stage-1 triage, zero-tool memory tidy-up, 14-day anti-resurrection, and Wiki proposals.",
+  node_token_efficiency_forget_before:
+    "Background sweeps burned cloud tokens on unchanged state and forgotten memories could resurface overnight.",
+  node_token_efficiency_forget_after:
+    "Zero-token fingerprint skips, unified cross-layer Forget, and multi-Agent Wiki write proposals keep memory sharp and frugal.",
+
+  node_labs_opt_in_portal_title: "Experimental Features (Labs) & Living UI",
+  node_labs_opt_in_portal_summary:
+    "Consolidated 7 experimental features into cross-platform opt-in Labs toggles after pruning 61K lines of legacy experiments.",
+  node_labs_opt_in_portal_before:
+    "Bold experiments like Living UI, Tear-off cards, and Instant Replay either cluttered default chrome or had no clean off switch.",
+  node_labs_opt_in_portal_after:
+    "Opt in deliberately from Settings › Experimental features with instant rollback and zero noise in Simple mode.",
+
+  // Horizon (Open PRs)
+  node_horizon_my_helpers_title: "My Helpers Experience (Web & Desktop)",
+  node_horizon_my_helpers_summary:
+    "Completes the cross-device My Helpers journey (One-off goal, Ongoing help, Ask anytime, Archived) atop landed core #969 & Android #968.",
+  node_horizon_my_helpers_before:
+    "Creating and organizing personal assistants exposed engineering terms like Rooms, Agents, and Routines.",
+  node_horizon_my_helpers_after:
+    "A calm, human-centered Helpers workspace lets anyone delegate goals without configuring low-level primitives.",
+
+  node_horizon_ondemand_packs_title:
+    "Modular Capability Packs & Voice Split APK",
+  node_horizon_ondemand_packs_summary:
+    "Splits voice, computer-use, and Windows shell into signed on-demand packs (slim vs offline-full) plus Android Split APK.",
+  node_horizon_ondemand_packs_before:
+    "Every download bundled every optional media and automation runtime upfront regardless of need.",
+  node_horizon_ondemand_packs_after:
+    "Start with a lightweight slim install and fetch signed capability packs on demand with full Network Activity audit.",
+
+  node_horizon_agent_migration_title: "Agent Package v2 & Machine Migration",
+  node_horizon_agent_migration_summary:
+    "Introduces Agent Export/Import v2.0, full-machine migration bundles, and a unified Data & Migration center.",
+  node_horizon_agent_migration_before:
+    "Moving a richly trained LingerX workspace to a new Mac or PC required stitching together manual backups.",
+  node_horizon_agent_migration_after:
+    "Export and restore your entire Agent roster, rules, and local state cleanly in one guided migration flow.",
+});
+
+export type EvolutionAtlasMessageMap = typeof evolutionAtlasMessages;
+export type EvolutionAtlasMessageKey = keyof EvolutionAtlasMessageMap;
+
+export function epochTitleMessage(epochId: string) {
+  switch (epochId) {
+    case "genesis":
+      return evolutionAtlasMessages.epochGenesisTitle;
+    case "silicon":
+      return evolutionAtlasMessages.epochSiliconTitle;
+    case "airlock":
+      return evolutionAtlasMessages.epochAirlockTitle;
+    case "craft":
+      return evolutionAtlasMessages.epochCraftTitle;
+    default:
+      return evolutionAtlasMessages.epochHorizonTitle;
+  }
+}
+
+export function epochSubtitleMessage(epochId: string) {
+  switch (epochId) {
+    case "genesis":
+      return evolutionAtlasMessages.epochGenesisSubtitle;
+    case "silicon":
+      return evolutionAtlasMessages.epochSiliconSubtitle;
+    case "airlock":
+      return evolutionAtlasMessages.epochAirlockSubtitle;
+    case "craft":
+      return evolutionAtlasMessages.epochCraftSubtitle;
+    default:
+      return evolutionAtlasMessages.epochHorizonSubtitle;
+  }
+}
+
+export function lineageTitleMessage(lineageId: string) {
+  switch (lineageId) {
+    case "sovereignty":
+      return evolutionAtlasMessages.lineageSovereigntyTitle;
+    case "craft":
+      return evolutionAtlasMessages.lineageCraftTitle;
+    case "orchestration":
+      return evolutionAtlasMessages.lineageOrchestrationTitle;
+    case "workbench":
+      return evolutionAtlasMessages.lineageWorkbenchTitle;
+    case "knowledge":
+      return evolutionAtlasMessages.lineageKnowledgeTitle;
+    default:
+      return evolutionAtlasMessages.lineageHorizonTitle;
+  }
+}
+
+export function lineageTaglineMessage(lineageId: string) {
+  switch (lineageId) {
+    case "sovereignty":
+      return evolutionAtlasMessages.lineageSovereigntyTagline;
+    case "craft":
+      return evolutionAtlasMessages.lineageCraftTagline;
+    case "orchestration":
+      return evolutionAtlasMessages.lineageOrchestrationTagline;
+    case "workbench":
+      return evolutionAtlasMessages.lineageWorkbenchTagline;
+    case "knowledge":
+      return evolutionAtlasMessages.lineageKnowledgeTagline;
+    default:
+      return evolutionAtlasMessages.lineageHorizonTagline;
+  }
+}
+
+function nodeKeyPrefix(nodeId: string): string {
+  return `node_${nodeId.replaceAll("-", "_")}`;
+}
+
+export interface NodeMessageGroup {
+  readonly title: Message<string>;
+  readonly summary: Message<string>;
+  readonly before: Message<string>;
+  readonly after: Message<string>;
+}
+
+export function getNodeMessages(nodeId: string): NodeMessageGroup {
+  const prefix = nodeKeyPrefix(nodeId);
+  const map = evolutionAtlasMessages as unknown as Record<
+    string,
+    Message<string>
+  >;
+  return {
+    title: map[`${prefix}_title`]!,
+    summary: map[`${prefix}_summary`]!,
+    before: map[`${prefix}_before`]!,
+    after: map[`${prefix}_after`]!,
+  };
+}

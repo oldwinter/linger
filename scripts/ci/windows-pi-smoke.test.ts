@@ -6,6 +6,8 @@ import { assertNoFreshHarnessPi, probePi } from "./desktop-smoke-helpers.mjs";
 import {
   probeBundledGitBash,
   probeBundledPowerShell,
+  readPackagedProfile,
+  resolveWindowsSmokeShells,
 } from "./windows-pi-smoke.mjs";
 
 const tempDirs: string[] = [];
@@ -197,4 +199,56 @@ it("rejects non-GNU Git Bash banners or mangled arguments", async () => {
   await expect(probeBundledGitBash(mangled)).rejects.toThrow(
     "argument mismatch",
   );
+});
+
+it("resolves slim Windows packages without bundled shells and falls back to host Git Bash", async () => {
+  const resources = await privateCwd();
+  const installerDir = join(resources, "app", "dist", "installer");
+  await mkdir(installerDir, { recursive: true });
+  await writeFile(
+    join(installerDir, "distribution.json"),
+    JSON.stringify({ packageProfile: "slim" }),
+  );
+  const hostBash = join(resources, "host-bash.exe");
+  await writeFile(hostBash, "MZ");
+
+  expect(await readPackagedProfile(resources)).toBe("slim");
+  const resolved = await resolveWindowsSmokeShells(resources, {
+    hostGitBashCandidates: [join(resources, "missing.exe"), hostBash],
+  });
+  expect(resolved).toEqual({
+    profile: "slim",
+    bundledPwsh: undefined,
+    bundledGitBash: undefined,
+    gitBashExecutable: hostBash,
+  });
+
+  await mkdir(join(resources, "runtime", "pwsh"), { recursive: true });
+  await writeFile(join(resources, "runtime", "pwsh", "pwsh.exe"), "MZ");
+  await expect(
+    resolveWindowsSmokeShells(resources, { hostGitBashCandidates: [hostBash] }),
+  ).rejects.toThrow("Slim Windows package must not bundle PowerShell");
+});
+
+it("requires bundled PowerShell and Git Bash for offline-full Windows packages", async () => {
+  const resources = await privateCwd();
+  expect(await readPackagedProfile(resources)).toBe("offline-full");
+  await expect(resolveWindowsSmokeShells(resources)).rejects.toThrow();
+
+  await mkdir(join(resources, "runtime", "pwsh"), { recursive: true });
+  await mkdir(join(resources, "runtime", "git-bash", "bin"), {
+    recursive: true,
+  });
+  const pwsh = join(resources, "runtime", "pwsh", "pwsh.exe");
+  const bash = join(resources, "runtime", "git-bash", "bin", "bash.exe");
+  await writeFile(pwsh, "MZ");
+  await writeFile(bash, "MZ");
+
+  const resolved = await resolveWindowsSmokeShells(resources);
+  expect(resolved).toEqual({
+    profile: "offline-full",
+    bundledPwsh: pwsh,
+    bundledGitBash: bash,
+    gitBashExecutable: bash,
+  });
 });

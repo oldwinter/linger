@@ -4,7 +4,7 @@ This document defines the optional, backward-compatible `components[]` extension
 
 ## Backward Compatibility Guarantee
 
-- **Legacy Schema 2 (`manifest.json` without `components[]`)**: The bootstrapper selects `packages["<target>-archive"]` (preferred on Windows) or `packages["<target>"]` and installs the full core package into `installDir`.
+- **Legacy Schema 2 (`manifest.json` without `components[]`)**: The bootstrapper prefers Wave 2A solid archives (`packages["<target>-zst"]`, such as `darwin-arm64-zst` / `linux-x64-zst`), then `packages["<target>-archive"]` on Windows, falling back to `packages["<target>"]`, and installs the core package into `installDir`.
 - **Legacy Schema 3 (`app-manifest.json` without `components[]`)**: The bootstrapper synthesizes a required Simple Mode core plan from `shell.packages[target]` (when present) and the target's `bundles` (`web`, `backend`, `node-native-deps`), extracting seamlessly with zero manifest changes required.
 - **Modular Manifest (`components[]` present)**: When a release manifest includes a non-empty `components[]` array, the bootstrapper presents Simple Mode Core by default and lets users opt into Expert Mode extensions (`--mode expert` or `--components ...`).
 

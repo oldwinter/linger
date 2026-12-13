@@ -1,8 +1,9 @@
 // Bundles main (ESM) and the sandboxed preloads (CJS) into dist/, and builds
 // the Go daemon that runs agents. Workspace packages are bundled from source.
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,6 +19,7 @@ import { stageDesktopComputerTools } from "./scripts/stage-computer-tools.mjs";
 import { buildTeamhub, TEAMHUB_TARGETS } from "./scripts/build-teamhub.mjs";
 import {
   buildRuntime,
+  resolvePackageProfile,
   RUNTIME_TARGETS,
 } from "./scripts/build-native-runtime.mjs";
 import { writeShellSeedManifest } from "./scripts/build-shell-seed-manifest.mjs";
@@ -27,6 +29,10 @@ const { version: pkgVersion } = JSON.parse(
   await readFile(path.join(desktopDir, "package.json"), "utf8"),
 );
 const version = process.env.DESKTOP_VERSION?.trim() || pkgVersion;
+const packageProfile = resolvePackageProfile(
+  process.env.LINGER_PACKAGE_PROFILE,
+  "offline-full",
+);
 // The platforms this build is for: this machine unless
 // LINGER_DESKTOP_DAEMON_TARGETS lists targets, comma-separated (packaging
 // builds the one it ships).
@@ -172,14 +178,26 @@ const buildNativeOutputs = async () => {
       })(),
       (async () => {
         for (const target of runtimeTargets) {
-          const manifest = await buildRuntime(
-            target,
-            archive,
-            undefined,
-            shippedOptions,
-          );
+          const voicePackOutput =
+            packageProfile === "slim"
+              ? path.join(
+                  desktopDir,
+                  "dist",
+                  "optional-packs-staging",
+                  target,
+                  "voice",
+                )
+              : undefined;
+          const manifest = await buildRuntime(target, archive, undefined, {
+            ...shippedOptions,
+            profile: packageProfile,
+            ...(voicePackOutput ? { voicePackOutput } : {}),
+          });
+          if (voicePackOutput) {
+            await stageVoiceToolsForPack(target, voicePackOutput);
+          }
           console.log(
-            `Native runtime for ${target} from ${manifest.sourceCommit.slice(0, 12)}: ${manifest.layout === "directory" ? "a folder" : `${manifest.archive.bytes} bytes`}`,
+            `Native runtime for ${target} (${packageProfile}) from ${manifest.sourceCommit.slice(0, 12)}: ${manifest.layout === "directory" ? "a folder" : `${manifest.archive.bytes} bytes`}`,
           );
         }
       })(),
@@ -189,13 +207,45 @@ const buildNativeOutputs = async () => {
   }
 };
 
+async function stageVoiceToolsForPack(target, voicePackOutput) {
+  const distFile = path.join(desktopDir, "distribution", `${target}.json`);
+  if (!existsSync(distFile)) return;
+  const distMeta = JSON.parse(await readFile(distFile, "utf8"));
+  const voiceTools = Array.isArray(distMeta.voiceTools)
+    ? distMeta.voiceTools
+    : [];
+  const nativeDir =
+    process.env.LINGER_NATIVE_POSTGRES_DIR ||
+    path.join(homedir(), ".cache", "linger-desktop");
+  for (const source of voiceTools) {
+    if (typeof source?.file !== "string") continue;
+    const baseName = path.basename(source.file);
+    const from = path.join(nativeDir, baseName);
+    const bytes = await readFile(from).catch(() => null);
+    if (!bytes) {
+      throw new Error(
+        `slim voice pack for ${target} requires ${baseName} in LINGER_NATIVE_POSTGRES_DIR (${nativeDir})`,
+      );
+    }
+    if (
+      bytes.length !== source.bytes ||
+      createHash("sha256").update(bytes).digest("hex") !== source.sha256
+    ) {
+      throw new Error(`${from} does not match ${distFile}`);
+    }
+    const destDir = path.join(voicePackOutput, "voice-tools");
+    await mkdir(destDir, { recursive: true });
+    await cp(from, path.join(destDir, baseName));
+  }
+}
+
 // The Go Local Computer daemon (dist/computer/<platform>-<arch>/) for each
 // target, and the browser and computer-control tools it loads
 // (dist/computer-tools/<platform>-<arch>/). Without the tools the daemon runs
 // but offers Agents no browser or computer use.
 const buildDaemonAndTools = async () => {
   await buildDaemon(daemonTargets);
-  await stageDesktopComputerTools(daemonTargets);
+  await stageDesktopComputerTools(daemonTargets, { profile: packageProfile });
 };
 
 const buildShellSeed = async () => {

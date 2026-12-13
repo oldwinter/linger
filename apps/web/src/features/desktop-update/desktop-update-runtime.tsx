@@ -513,6 +513,14 @@ export function DesktopUpdateRuntime() {
     [handleGiftAcknowledge],
   );
 
+  const handleOpenEvolutionAtlas = useCallback(() => {
+    const pathname =
+      typeof window !== "undefined" ? window.location.pathname : "";
+    const match = pathname.match(/^\/t\/([^/]+)/u);
+    if (!match?.[1]) return;
+    handleGiftTryHighlight(`/t/${match[1]}/evolution`);
+  }, [handleGiftTryHighlight]);
+
   const targetVersion = useMemo(() => {
     if (
       state &&
@@ -797,6 +805,7 @@ export function DesktopUpdateRuntime() {
             mode={giftCardReplay ? "modal" : "popover"}
             onAcknowledge={handleGiftAcknowledge}
             onCollapse={handleGiftCollapse}
+            onOpenEvolutionAtlas={handleOpenEvolutionAtlas}
             onTryHighlight={handleGiftTryHighlight}
             topHighlight={rankedUnbox.topHighlight}
             upgradedFrom={

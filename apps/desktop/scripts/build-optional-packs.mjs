@@ -278,6 +278,10 @@ export async function buildOptionalPacks({
   version,
   format = "tar.zst",
   outputDir = path.join(desktopDir, "dist/optional-packs", target),
+  manifestDir,
+  releaseAssets = false,
+  appName = "LingerX",
+  tagPrefix = "v",
   mirrorBases = [],
   packDirs = {},
   corePayloadDir,
@@ -287,7 +291,9 @@ export async function buildOptionalPacks({
     version ||
     JSON.parse(await readFile(path.join(desktopDir, "package.json"), "utf8"))
       .version;
-  await rm(outputDir, { recursive: true, force: true });
+  if (!releaseAssets) {
+    await rm(outputDir, { recursive: true, force: true });
+  }
   await mkdir(outputDir, { recursive: true });
 
   const components = [];
@@ -295,7 +301,9 @@ export async function buildOptionalPacks({
   const applicable = packsForTarget(target);
 
   if (resolvedProfile === "slim") {
-    const bundlesDir = path.join(outputDir, "bundles", "optional-packs");
+    const bundlesDir = releaseAssets
+      ? outputDir
+      : path.join(outputDir, "bundles", "optional-packs");
     await mkdir(bundlesDir, { recursive: true });
     for (const meta of applicable) {
       const sourceDir = packDirs[meta.id];
@@ -310,11 +318,15 @@ export async function buildOptionalPacks({
         format,
       );
       const shortHash = packed.sha256.slice(0, 12);
-      const fileName = `${meta.id}-${target}-${shortHash}.${format}`;
+      const fileName = releaseAssets
+        ? `${appName}-${pkgVersion}-optional-${meta.id}-${target}.${format}`
+        : `${meta.id}-${target}-${shortHash}.${format}`;
       const finalArchive = path.join(bundlesDir, fileName);
       await cp(tmpArchive, finalArchive);
       await rm(tmpArchive, { force: true });
-      const relativeUrl = `bundles/optional-packs/${fileName}`;
+      const relativeUrl = releaseAssets
+        ? `download/${tagPrefix}${pkgVersion}/${fileName}`
+        : `bundles/optional-packs/${fileName}`;
       const mirrors = formatMirrors(mirrorBases, relativeUrl);
       const componentEntry = {
         id: meta.id,
@@ -377,11 +389,6 @@ export async function buildOptionalPacks({
     version: pkgVersion,
     components,
   };
-  await writeFile(
-    path.join(outputDir, "components-fragment.json"),
-    `${JSON.stringify(fragment, null, 2)}\n`,
-  );
-
   const manifest = {
     schema: 1,
     profile: resolvedProfile,
@@ -395,10 +402,18 @@ export async function buildOptionalPacks({
     packs,
     ...(coreStats ? { corePayload: coreStats } : {}),
   };
-  await writeFile(
-    path.join(outputDir, "optional-packs-manifest.json"),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-  );
+  const metaOutDir = manifestDir ?? (releaseAssets ? null : outputDir);
+  if (metaOutDir) {
+    await mkdir(metaOutDir, { recursive: true });
+    await writeFile(
+      path.join(metaOutDir, "components-fragment.json"),
+      `${JSON.stringify(fragment, null, 2)}\n`,
+    );
+    await writeFile(
+      path.join(metaOutDir, "optional-packs-manifest.json"),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+    );
+  }
   return manifest;
 }
 
@@ -566,6 +581,10 @@ function parseCliArgs(argv) {
     else if (arg === "--target") opts.target = next();
     else if (arg === "--format") opts.format = next();
     else if (arg === "--output") opts.outputDir = path.resolve(next());
+    else if (arg === "--manifest-dir") opts.manifestDir = path.resolve(next());
+    else if (arg === "--release-assets") opts.releaseAssets = true;
+    else if (arg === "--app-name") opts.appName = next();
+    else if (arg === "--tag-prefix") opts.tagPrefix = next();
     else if (arg === "--version") opts.version = next();
     else if (arg === "--mirror-base") opts.mirrorBases.push(next());
     else if (arg === "--voice-dir") opts.packDirs.voice = path.resolve(next());
@@ -701,6 +720,10 @@ async function runCli() {
       format,
       version: opts.version,
       outputDir,
+      manifestDir: opts.manifestDir,
+      releaseAssets: Boolean(opts.releaseAssets),
+      ...(opts.appName ? { appName: opts.appName } : {}),
+      ...(opts.tagPrefix ? { tagPrefix: opts.tagPrefix } : {}),
       mirrorBases: opts.mirrorBases,
       packDirs,
       corePayloadDir,

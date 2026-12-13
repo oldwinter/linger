@@ -232,7 +232,15 @@ def stage_app(arch, version, electron_version, workdir, cache):
     target = f"darwin-{arch}"
 
     def ignore(directory, names):
-        ignored = set(shutil.ignore_patterns("*.map", "computer", "computer-tools")(directory, names))
+        ignored = set(
+            shutil.ignore_patterns(
+                "*.map",
+                "computer",
+                "computer-tools",
+                "optional-packs",
+                "optional-packs-staging",
+            )(directory, names)
+        )
         # The other arch's Native services.
         if os.path.basename(directory) == "native":
             ignored |= {name for name in names if name.startswith(("runtime-", "teamhub-"))
@@ -571,10 +579,14 @@ class Signing:
             refresh(native, target, shared_node=os.path.join(app, TOOLS_NODE))
         resources = os.path.join(app, RESOURCES)
         staged = os.path.join(computer_tools.STAGED, target, computer_tools.TOOLS)
+        kept = []
         for relative in CUA_VENDOR_SIGNED:
-            shutil.copy2(os.path.join(staged, relative),
-                         os.path.join(resources, computer_tools.TOOLS, relative))
-        computer_tools.refresh_signed(resources, kept=CUA_VENDOR_SIGNED)
+            source = os.path.join(staged, relative)
+            destination = os.path.join(resources, computer_tools.TOOLS, relative)
+            if os.path.isfile(source) and os.path.isfile(destination):
+                shutil.copy2(source, destination)
+                kept.append(relative)
+        computer_tools.refresh_signed(resources, kept=kept)
         run(*self.app_args(app, shallow=True))
         computer_tools.check(resources, target)
 
@@ -895,6 +907,9 @@ def main():
     parser.add_argument("--self-signed-password", help="file holding the self-signed .p12 password")
     parser.add_argument("--dmg-format", choices=["auto", "ulmo", "udbz"], default="auto",
                         help="DMG compression format (auto uses hdiutil ULMO on macOS, dmgtool UDBZ on Linux)")
+    parser.add_argument("--profile", choices=["slim", "offline-full"],
+                        default=(os.environ.get("LINGER_PACKAGE_PROFILE", "").strip() or "offline-full"),
+                        help="Wave 2B package profile (slim or offline-full)")
     parser.add_argument("--convert-dmg-ulmo", metavar="INPUT_DMG",
                         help="recompress an existing DMG to LZMA ULMO via macOS hdiutil, then sign/notarize it")
     parser.add_argument("--output-dmg", metavar="OUTPUT_DMG",
