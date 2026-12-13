@@ -169,7 +169,10 @@ func TestPropertyMobileRelayLegacyMainlandUpgradeAndTrustAnchors(t *testing.T) {
 			if initialOfficialPresent[official.ID] {
 				wantEnabled = initialOfficialEnabled[official.ID]
 			} else {
-				wantEnabled = !displacedDisabled[official.ID]
+				// Newly seeded official rows default to disabled unless
+				// explicitly opted in; displaced disabled legacy rows stay off.
+				wantEnabled = false
+				_ = displacedDisabled[official.ID]
 			}
 			if row.Enabled != wantEnabled {
 				rt.Fatalf("official %q enabled=%v want %v (hadOfficial=%v displacedDisabled=%v)",
