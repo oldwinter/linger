@@ -373,9 +373,7 @@ func (m ModelInvoker) Invoke(ctx context.Context, request ModelInvokeRequest) Mo
 	if err != nil || !ok || installed.ExecutablePath == "" {
 		return ModelInvokeResult{Outcome: ModelInvokeRuntimeUnavailable, Reason: "Runtime is not installed"}
 	}
-	result := m.invoke(ctx, request, installed)
-	result.RuntimeVersion = installed.Version
-	return result
+	return invokeWithAirgapGuard(ctx, m, request, installed)
 }
 
 func (m ModelInvoker) invoke(ctx context.Context, request ModelInvokeRequest, installed ModelInvokeRuntime) ModelInvokeResult {

@@ -2,6 +2,11 @@
 // The SPA detects the desktop shell with `typeof window.lingerDesktop`.
 
 import type {
+  DesktopAirgapApi,
+  DesktopCoreModulesApi,
+} from "./airgap-core-modules.js";
+export * from "./airgap-core-modules.js";
+import type {
   DesktopDriverActionResult,
   DesktopDriverCapabilities,
   DesktopDriverInstallRequest,
@@ -973,6 +978,10 @@ export interface LingerDesktopApi {
   readonly mobileCompanion?: DesktopMobileCompanionApi;
   // Tailscale Hub-and-Spoke multi-device mesh hosting and remote Hub joining.
   readonly tailscaleMesh?: DesktopTailscaleMeshApi;
+  // Pure Local Air-Gapped Mode control and live enforcement status.
+  readonly airgap?: DesktopAirgapApi;
+  // Built-in Core Modules runtime lifecycle control.
+  readonly coreModules?: DesktopCoreModulesApi;
   // The tray's Save Diagnostics…: writes the bundle and shows it in its
   // folder. Older apps lack it, so the page shows no entry for it there.
   readonly diagnostics: {
@@ -1483,4 +1492,11 @@ export const IPC = {
   worldRadioCommandEvent: "world-radio.command.event",
   worldRadioPowerEvent: "world-radio.power.event",
   worldRadioNotifyRecall: "world-radio.notify-recall",
+  airgapState: "desktop.airgap.state",
+  airgapSet: "desktop.airgap.set",
+  airgapStateEvent: "desktop.airgap.state.event",
+  coreModulesState: "desktop.core-modules.state",
+  coreModulesSet: "desktop.core-modules.set",
+  coreModulesReset: "desktop.core-modules.reset",
+  coreModulesStateEvent: "desktop.core-modules.state.event",
 } as const;

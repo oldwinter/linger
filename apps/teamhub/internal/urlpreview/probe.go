@@ -12,7 +12,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // Framing is what a probe learned about framing a page.
@@ -59,6 +61,7 @@ type settings struct {
 	proxy   func(*http.Request) (*url.URL, error)
 	allowed func(netip.Addr) bool
 	names   resolver
+	ledger  *networkactivity.Ledger
 	// anyPort lets tests reach local servers on their random ports.
 	anyPort bool
 }
@@ -80,7 +83,12 @@ type Prober struct {
 // New returns a Prober that honors the environment's HTTP(S)_PROXY and
 // NO_PROXY.
 func New() *Prober {
-	return newProber(settings{proxy: http.ProxyFromEnvironment, allowed: publicAddress, names: net.DefaultResolver})
+	return NewWithLedger(nil)
+}
+
+// NewWithLedger returns a Prober that records Air-Gapped blocks to ledger.
+func NewWithLedger(ledger *networkactivity.Ledger) *Prober {
+	return newProber(settings{proxy: http.ProxyFromEnvironment, allowed: publicAddress, names: net.DefaultResolver, ledger: ledger})
 }
 
 func newProber(s settings) *Prober {
@@ -101,6 +109,9 @@ func newProber(s settings) *Prober {
 	// disallowed, then dial the verified IP literal through guarded so DNS
 	// rebinding and mixed public/private records cannot bypass SSRF checks.
 	directDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if airgap.Enabled() {
+			return nil, airgap.ErrBlocked
+		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, errNotProbed
@@ -171,7 +182,10 @@ func newProber(s settings) *Prober {
 		slots:    make(chan struct{}, maxConcurrentProbes),
 		direct:   &http.Client{Transport: transport(nil, directDial), CheckRedirect: lastResponse},
 		proxied: &http.Client{
-			Transport:     transport(strictProxy, (&net.Dialer{Timeout: probeTimeout}).DialContext),
+			Transport: transport(
+				strictProxy,
+				airgap.WrapDialContext((&net.Dialer{Timeout: probeTimeout}).DialContext, s.ledger, "preview", "url_preview"),
+			),
 			CheckRedirect: lastResponse,
 		},
 	}
@@ -181,6 +195,12 @@ func newProber(s settings) *Prober {
 // served over pageScheme ("http" or "https"; empty when unknown). It fails
 // only for an invalid URL; a page it did not read is Unknown.
 func (p *Prober) Probe(ctx context.Context, rawURL, pageScheme string) (Framing, error) {
+	if airgap.Enabled() {
+		if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+			airgap.RecordBlocked(p.ledger, networkactivity.Scope{}, "preview", "url_preview", parsed.Hostname())
+		}
+		return Unknown, nil
+	}
 	target, err := parsePage(rawURL)
 	if err != nil {
 		return "", err

@@ -5058,6 +5058,10 @@ paths:
     $ref: '../paths/teamhub-public-url-preview.yaml#/framing'
   /v0/local/network-activity:
     $ref: '../paths/teamhub-public-network-activity.yaml#/activity'
+  /v0/local/airgap:
+    $ref: '../paths/teamhub-public-airgap.yaml#/airgap'
+  /v0/local/runtime-modules:
+    $ref: '../paths/teamhub-public-airgap.yaml#/runtimeModules'
   /v0/web-search/backends:
     $ref: '../paths/teamhub-public-web-search.yaml#/backends'
   /v0/web-search/backends/{backend}/key:

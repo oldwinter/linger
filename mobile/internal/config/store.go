@@ -57,36 +57,37 @@ const (
 
 // HostProfile describes one saved Desktop Companion, Direct TeamHub, or Noise_XK Relay host.
 type HostProfile struct {
-	ID              string              `json:"id"`
-	Name            string              `json:"name"`
-	Mode            HostMode            `json:"mode"`
-	PrimaryURL      string              `json:"primary_url"`
-	TailscaleURL    string              `json:"tailscale_url,omitempty"`
-	RelayURL        string              `json:"relay_url,omitempty"`
-	RelayURLs       []string            `json:"relay_urls,omitempty"`
-	RelaySPKIPins   map[string][]string `json:"relay_spki_pins,omitempty"`
-	LANNoiseURLs    []string            `json:"lan_noise_urls,omitempty"`
-	HostPublicKey   string              `json:"host_public_key,omitempty"`
-	RelayHostID     string              `json:"relay_host_id,omitempty"`
-	PhoneID         string              `json:"phone_id,omitempty"`
-	PreferredRoute  string              `json:"preferred_route,omitempty"`
-	PushServiceURL  string              `json:"push_service_url,omitempty"`
-	PushEnabled     bool                `json:"push_enabled,omitempty"`
-	PushReplies     *bool               `json:"push_replies,omitempty"`
-	PushDecisions   *bool               `json:"push_decisions,omitempty"`
-	PushWhenActive  bool                `json:"push_when_active,omitempty"`
-	TLS             bool                `json:"tls"`
-	TLSFingerprint  string              `json:"tls_fingerprint,omitempty"`
-	AllowPlainHTTP  bool                `json:"allow_plain_http,omitempty"`
-	DeviceID        string              `json:"device_id,omitempty"`
-	TenantID        string              `json:"tenant_id,omitempty"`
-	SessionMode     string              `json:"session_mode,omitempty"`
-	DesktopVersion  string              `json:"desktop_version,omitempty"`
-	AccountID       string              `json:"account_id,omitempty"`
-	AccountEmail    string              `json:"account_email,omitempty"`
-	AddedAt         time.Time           `json:"added_at"`
-	LastConnectedAt time.Time           `json:"last_connected_at,omitempty"`
-	LastRTTMs       int                 `json:"last_rtt_ms,omitempty"`
+	ID                    string              `json:"id"`
+	Name                  string              `json:"name"`
+	Mode                  HostMode            `json:"mode"`
+	PrimaryURL            string              `json:"primary_url"`
+	TailscaleURL          string              `json:"tailscale_url,omitempty"`
+	RelayURL              string              `json:"relay_url,omitempty"`
+	RelayURLs             []string            `json:"relay_urls,omitempty"`
+	RelaySPKIPins         map[string][]string `json:"relay_spki_pins,omitempty"`
+	RelayStaticPublicKeys map[string]string   `json:"relay_static_public_keys,omitempty"`
+	LANNoiseURLs          []string            `json:"lan_noise_urls,omitempty"`
+	HostPublicKey         string              `json:"host_public_key,omitempty"`
+	RelayHostID           string              `json:"relay_host_id,omitempty"`
+	PhoneID               string              `json:"phone_id,omitempty"`
+	PreferredRoute        string              `json:"preferred_route,omitempty"`
+	PushServiceURL        string              `json:"push_service_url,omitempty"`
+	PushEnabled           bool                `json:"push_enabled,omitempty"`
+	PushReplies           *bool               `json:"push_replies,omitempty"`
+	PushDecisions         *bool               `json:"push_decisions,omitempty"`
+	PushWhenActive        bool                `json:"push_when_active,omitempty"`
+	TLS                   bool                `json:"tls"`
+	TLSFingerprint        string              `json:"tls_fingerprint,omitempty"`
+	AllowPlainHTTP        bool                `json:"allow_plain_http,omitempty"`
+	DeviceID              string              `json:"device_id,omitempty"`
+	TenantID              string              `json:"tenant_id,omitempty"`
+	SessionMode           string              `json:"session_mode,omitempty"`
+	DesktopVersion        string              `json:"desktop_version,omitempty"`
+	AccountID             string              `json:"account_id,omitempty"`
+	AccountEmail          string              `json:"account_email,omitempty"`
+	AddedAt               time.Time           `json:"added_at"`
+	LastConnectedAt       time.Time           `json:"last_connected_at,omitempty"`
+	LastRTTMs             int                 `json:"last_rtt_ms,omitempty"`
 }
 
 // HasRelayConfig reports whether this host has a pinned computer static public
@@ -493,11 +494,39 @@ func (s *Store) Load() {
 	s.roomOrgs = orgs
 }
 
+func cloneHostProfile(h HostProfile) HostProfile {
+	if len(h.RelayURLs) > 0 {
+		h.RelayURLs = append([]string(nil), h.RelayURLs...)
+	}
+	if len(h.LANNoiseURLs) > 0 {
+		h.LANNoiseURLs = append([]string(nil), h.LANNoiseURLs...)
+	}
+	if len(h.RelaySPKIPins) > 0 {
+		pins := make(map[string][]string, len(h.RelaySPKIPins))
+		for k, v := range h.RelaySPKIPins {
+			pins[k] = append([]string(nil), v...)
+		}
+		h.RelaySPKIPins = pins
+	}
+	if len(h.RelayStaticPublicKeys) > 0 {
+		keys := make(map[string]string, len(h.RelayStaticPublicKeys))
+		for k, v := range h.RelayStaticPublicKeys {
+			keys[k] = v
+		}
+		h.RelayStaticPublicKeys = keys
+	}
+	return h
+}
+
 // Hosts returns a copy of all saved host profiles.
 func (s *Store) Hosts() []HostProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return slices.Clone(s.hosts)
+	out := make([]HostProfile, len(s.hosts))
+	for i, h := range s.hosts {
+		out[i] = cloneHostProfile(h)
+	}
+	return out
 }
 
 // Host returns a saved host profile by ID.
@@ -506,7 +535,7 @@ func (s *Store) Host(id string) (HostProfile, bool) {
 	defer s.mu.RUnlock()
 	for _, h := range s.hosts {
 		if h.ID == id {
-			return h, true
+			return cloneHostProfile(h), true
 		}
 	}
 	return HostProfile{}, false
@@ -521,7 +550,7 @@ func (s *Store) ActiveHost() (HostProfile, bool) {
 	}
 	for _, h := range s.hosts {
 		if h.ID == s.app.ActiveHostID {
-			return h, true
+			return cloneHostProfile(h), true
 		}
 	}
 	return HostProfile{}, false
@@ -739,6 +768,33 @@ func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string
 					continue
 				}
 				s.hosts[i].RelaySPKIPins[key] = append([]string(nil), pins...)
+			}
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// UpdateHostRelayStaticPublicKeys merges per-relay Ed25519 static identity
+// public keys advertised by a pairing URI or Noise_XK welcome payload onto a
+// saved host profile.
+func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]string) (bool, error) {
+	if len(relayKeys) == 0 {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			if s.hosts[i].RelayStaticPublicKeys == nil {
+				s.hosts[i].RelayStaticPublicKeys = map[string]string{}
+			}
+			for key, staticKey := range relayKeys {
+				trimmed := strings.TrimSpace(staticKey)
+				if key == "" || trimmed == "" {
+					continue
+				}
+				s.hosts[i].RelayStaticPublicKeys[key] = trimmed
 			}
 			return true, s.prefs.Set(prefsHostsKey, s.hosts)
 		}

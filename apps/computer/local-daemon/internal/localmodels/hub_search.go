@@ -387,11 +387,11 @@ func newHubSearchClient(req CustomHubSearchRequest, targets []string, timeout ti
 	} else {
 		transport.DialContext = publicHubDialContext(timeout)
 	}
-	return &http.Client{
+	return guardLocalModelsPublicClient(&http.Client{
 		Transport:     transport,
 		Timeout:       timeout,
 		CheckRedirect: hubCheckRedirect,
-	}
+	}, transport, !loopbackOnly, "model", "model_download")
 }
 
 func hubCheckRedirect(req *http.Request, via []*http.Request) error {

@@ -1,0 +1,684 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  createTestTeamHubRuntime,
+  type TestTeamHubRuntime,
+} from "@/test/teamhub-test-runtime";
+
+import type {
+  CompanionSnapshotSummary,
+  CompanionStatus,
+  CompanionSyncConflict,
+  DesktopCompanionBridge,
+} from "./companion-queries";
+import { CompanionSettingsPage } from "./companion-settings-page";
+
+const TEST_MNEMONIC = Array.from(
+  { length: 24 },
+  (_, index) => `word${String(index + 1)}`,
+).join(" ");
+
+function baseStatus(overrides: Partial<CompanionStatus> = {}): CompanionStatus {
+  return {
+    air_gapped: false,
+    air_gapped_by_env: false,
+    authenticated: true,
+    configured: true,
+    custom_entitlement_public_key: "",
+    device_id: "dev_mac_1",
+    device_name: "Studio Mac",
+    endpoint_url: "https://companion.example.com",
+    entitlement: {
+      expires_at: "2027-06-01T00:00:00Z",
+      features: ["e2ee_sync", "cloud_snapshots", "hosted_garden"],
+      key_id: "ed25519-k1",
+      local_features_free: true,
+      plan: "companion_pro",
+      quotas: {
+        max_devices: 5,
+        max_gardens: 3,
+        snapshot_retention_days: 90,
+        sync_storage_bytes: 10 * 1024 ** 3,
+      },
+      state: "active",
+    },
+    gardens: [
+      {
+        bundle_sha256: "b".repeat(64),
+        custom_domain: "notes.example.com",
+        custom_domain_status: "pending",
+        page_count: 12,
+        public_url: "https://garden.companion.example/my-notes",
+        published_at: "2026-12-10T10:00:00Z",
+        slug: "my-notes",
+        status: "published",
+        title: "My Notes",
+        updated_at: "2026-12-12T10:00:00Z",
+        verification_token: "linger-verify=abc123",
+      },
+    ],
+    last_head_commit_id: "commit_001",
+    last_server_seq: 42,
+    last_sync_error: "",
+    last_synced_at: "2026-12-13T08:00:00Z",
+    mode: "official",
+    open_conflict_count: 1,
+    relay: {
+      air_gapped: false,
+      connected: true,
+      enabled: true,
+      lan_addresses: ["192.168.1.24:9090"],
+      relay_url: "wss://relay.companion.example/v1/relay",
+      spki_pins: ["sha256/pin1", "sha256/pin2"],
+      static_public_key: "ed25519pub_1234567890abcdef1234567890",
+      tailscale_addresses: ["100.88.12.34:9090"],
+    },
+    relay_enabled: true,
+    sync_enabled: true,
+    vault_id: "vault_alpha_1234567890",
+    vault_unlocked: true,
+    ...overrides,
+  };
+}
+
+function sampleConflict(): CompanionSyncConflict {
+  return {
+    conflict_path: "wiki/arch.conflict-dev2.md",
+    created_at: "2026-12-13T07:00:00Z",
+    id: "conflict_1",
+    local_commit_id: "c_local",
+    local_content: "# Architecture\n\nLocal line\n",
+    remote_commit_id: "c_remote",
+    remote_content: "# Architecture\n\nRemote line\n",
+    remote_device_id: "iphone_16",
+    source_path: "wiki/arch.md",
+    status: "open",
+  };
+}
+
+function sampleSnapshot(): CompanionSnapshotSummary {
+  return {
+    commit_id: "commit_001",
+    created_at: "2026-12-13T06:00:00Z",
+    device_id: "dev_mac_1",
+    file_count: 18,
+    id: "snap_cloud_1",
+    kind: "sync",
+    server_seq: 41,
+    source: "cloud",
+    summary: "Morning checkpoint",
+    total_bytes: 512_000,
+  };
+}
+
+function mockCompanionServer(
+  runtime: TestTeamHubRuntime,
+  options: {
+    conflicts?: CompanionSyncConflict[];
+    phones?: Array<{
+      confirmation_code: string;
+      connected: boolean;
+      id: string;
+      last_seen_at: string;
+      name: string;
+      platform: "ios" | "android";
+      status: "approved" | "pending";
+    }>;
+    snapshots?: CompanionSnapshotSummary[];
+    status: CompanionStatus;
+  },
+) {
+  let currentStatus = options.status;
+  let conflicts = options.conflicts ?? [sampleConflict()];
+  const snapshots = options.snapshots ?? [sampleSnapshot()];
+  let phones = options.phones ?? [
+    {
+      confirmation_code: "123456",
+      connected: true,
+      id: "phone_1",
+      last_seen_at: "2026-12-13T08:00:00Z",
+      name: "iPhone 16 Pro",
+      platform: "ios",
+      status: "approved",
+    },
+  ];
+
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/companion/status",
+    () => currentStatus,
+  );
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/companion/conflicts",
+    () => ({ items: conflicts }),
+  );
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/companion/snapshots",
+    () => ({ items: snapshots }),
+  );
+  runtime.server.on("GET", "/v0/me/phones", () => ({ items: phones }));
+  runtime.server.on("GET", "/v0/local/network-activity", () => ({
+    confirm: false,
+    events: [
+      {
+        at: Date.now(),
+        boundary: "internet",
+        estimated: false,
+        id: "ev_relay_1",
+        kind: "data",
+        received: 2048,
+        sent: 1024,
+        source: "relay",
+        state: "complete",
+        target: "203.0.113.9",
+      },
+    ],
+    pending: [],
+  }));
+
+  return {
+    setConflicts(next: CompanionSyncConflict[]) {
+      conflicts = next;
+    },
+    setPhones(next: typeof phones) {
+      phones = next;
+    },
+    setStatus(next: CompanionStatus) {
+      currentStatus = next;
+    },
+  };
+}
+
+function renderCompanionPage(
+  runtime: TestTeamHubRuntime,
+  options: { simple?: boolean } = {},
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const interfaceValue =
+    options.simple !== undefined
+      ? ({ simple: options.simple } as Parameters<
+          typeof InterfaceContext.Provider
+        >[0]["value"])
+      : null;
+
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <InterfaceContext value={interfaceValue}>
+          <MemoryRouter initialEntries={["/t/tenant_1/settings/companion"]}>
+            <Routes>
+              <Route
+                element={<CompanionSettingsPage />}
+                path="/t/:tenantId/settings/companion"
+              />
+            </Routes>
+          </MemoryRouter>
+        </InterfaceContext>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+});
+
+describe("CompanionSettingsPage", () => {
+  it("renders all 4 Companion sections, 3-tier routing topology, free core promise, and Expert panels", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, { status: baseStatus() });
+
+    renderCompanionPage(runtime, { simple: false });
+
+    expect(await screen.findByTestId("companion-airgap-bar")).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Companion" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "E2EE Sync & Vault" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        level: 2,
+        name: "Remote Access & Routing",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Hosted Public Gardens" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        level: 2,
+        name: "Plan, Quotas & Self-Hosted",
+      }),
+    ).toBeVisible();
+
+    // 3-tier transparent routing topology: LAN -> Tailscale -> E2EE Relay
+    const topology = screen.getByTestId("companion-routing-topology");
+    expect(within(topology).getByText("1. LAN Direct")).toBeVisible();
+    expect(within(topology).getByText("192.168.1.24:9090")).toBeVisible();
+    expect(within(topology).getByText("2. Tailscale Mesh")).toBeVisible();
+    expect(within(topology).getByText("100.88.12.34:9090")).toBeVisible();
+    expect(within(topology).getByText("3. E2EE Relay")).toBeVisible();
+
+    // Permanent free commitment copy
+    expect(
+      screen.getByText("Local core & self-hosting are permanently free"),
+    ).toBeVisible();
+    expect(screen.getByText(/LAN Direct and Tailscale access/i)).toBeVisible();
+
+    // Expert sections present
+    expect(screen.getByText("Lossless sync conflicts")).toBeVisible();
+    expect(screen.getByText("Cloud Time Machine")).toBeVisible();
+    expect(
+      screen.getByText("Custom domain & DNS TXT verification"),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Offline LGRENT1 entitlement inspector"),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Redeem voucher or install offline token"),
+    ).toBeVisible();
+  });
+
+  it("converges cleanly in Simple mode with 4 restrained status cards and zero billing dialogs or Expert controls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, { status: baseStatus() });
+
+    renderCompanionPage(runtime, { simple: true });
+
+    await screen.findByTestId("companion-airgap-bar");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // All 4 status sections remain visible
+    expect(
+      screen.getByRole("heading", { level: 2, name: "E2EE Sync & Vault" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        level: 2,
+        name: "Remote Access & Routing",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Hosted Public Gardens" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        level: 2,
+        name: "Plan, Quotas & Self-Hosted",
+      }),
+    ).toBeVisible();
+
+    // Expert-only sections stay hidden in Simple mode
+    expect(screen.queryByText("Cloud Time Machine")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Custom domain & DNS TXT verification"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Offline LGRENT1 entitlement inspector"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Companion endpoint & self-hosted server"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("enforces Air-Gapped 0 B hard-block disabled states and env-locked protection bar", async () => {
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, {
+      status: baseStatus({
+        air_gapped: true,
+        air_gapped_by_env: true,
+        relay: {
+          air_gapped: true,
+          connected: false,
+          enabled: false,
+          lan_addresses: ["192.168.1.24:9090"],
+          relay_url: "",
+          spki_pins: [],
+          static_public_key: "",
+          tailscale_addresses: [],
+        },
+      }),
+    });
+
+    renderCompanionPage(runtime, { simple: false });
+
+    await screen.findByText("Air-Gapped mode active · 0 B outbound");
+    expect(
+      screen.getByText("Enforced by environment policy on this host."),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("switch", { name: "Toggle Air-Gapped 0 B protection" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "E2EE Sync" })).toBeDisabled();
+    expect(
+      screen.getByRole("switch", { name: "Companion E2EE Relay" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Sync now" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Publish hosted Garden" }),
+    ).toBeDisabled();
+    // Free local static export stays enabled even when Air-Gapped!
+    expect(
+      screen.getByRole("button", { name: "Export local bundle (Free)" }),
+    ).toBeEnabled();
+  });
+
+  it("generates 24-word Recovery Kit, saves via Desktop 0o600 IPC, and unlocks an existing vault", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const state = mockCompanionServer(runtime, {
+      status: baseStatus({ vault_id: "", vault_unlocked: false }),
+    });
+
+    const saveRecoveryKit = vi.fn().mockResolvedValue({
+      filename: "lingerx-recovery-kit.txt",
+      ok: true,
+      path: "/Users/test/.linger/recovery-kit.txt",
+      sizeBytes: 512,
+    });
+    const desktopMock: DesktopCompanionBridge = {
+      clearVaultKey: vi.fn().mockResolvedValue({
+        clearedEntitlement: false,
+        clearedVaultKey: true,
+        ok: true,
+      }),
+      getSettings: vi.fn().mockResolvedValue({
+        airGapped: false,
+        companionAutoSync: true,
+        effectiveAutoSync: true,
+        encryptionAvailable: true,
+        hasCachedEntitlement: true,
+        hasCachedVaultKey: true,
+      }),
+      hasCachedVaultKey: vi.fn().mockResolvedValue(true),
+      loadVaultKey: vi.fn(),
+      saveRecoveryKit,
+      storeVaultKey: vi.fn(),
+      updateSettings: vi.fn(),
+    };
+    defineGlobalProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: { companion: desktopMock },
+      writable: true,
+    });
+
+    const seenActions: string[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/recovery-phrase",
+      async ({ request }) => {
+        const body = (await request.json()) as {
+          action: string;
+          mnemonic?: string;
+        };
+        seenActions.push(body.action);
+        state.setStatus(
+          baseStatus({ vault_id: "vault_new", vault_unlocked: true }),
+        );
+        return {
+          mnemonic: body.action === "generate" ? TEST_MNEMONIC : undefined,
+          unlocked: true,
+          vault_id: "vault_new",
+          verify_tag: "vtag_1234",
+        };
+      },
+    );
+
+    renderCompanionPage(runtime, { simple: false });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Initialize E2EE Vault" }),
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: "24-word E2EE Recovery Kit",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Generate 24-word phrase" }),
+    );
+
+    const wordsList = await within(dialog).findByTestId(
+      "companion-recovery-words",
+    );
+    expect(within(wordsList).getAllByRole("listitem")).toHaveLength(24);
+    expect(within(wordsList).getByText("word1")).toBeVisible();
+
+    // Save Recovery Kit via Desktop safeStorage/0o600 IPC
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Save Recovery Kit (0o600)" }),
+    );
+    await waitFor(() => expect(saveRecoveryKit).toHaveBeenCalledOnce());
+    expect(
+      await within(dialog).findByText(
+        /Saved Recovery Kit with 0o600 permissions to \/Users\/test\/\.linger\/recovery-kit\.txt/,
+      ),
+    ).toBeVisible();
+
+    // Switch to unlock tab and submit 24-word phrase
+    fireEvent.click(
+      within(dialog).getByRole("tab", { name: "Unlock existing vault" }),
+    );
+    fireEvent.change(within(dialog).getByLabelText("24-word recovery phrase"), {
+      target: { value: TEST_MNEMONIC },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Unlock vault" }),
+    );
+    expect(
+      await within(dialog).findByText("E2EE Vault unlocked on this device."),
+    ).toBeVisible();
+    expect(seenActions).toEqual(["generate", "unlock"]);
+  });
+
+  it("resolves lossless sync conflicts, rolls back snapshots with safety checkpoint, and handles sync 422", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const state = mockCompanionServer(runtime, { status: baseStatus() });
+
+    const resolveSpy = vi.fn(() => {
+      state.setConflicts([]);
+      state.setStatus(baseStatus({ open_conflict_count: 0 }));
+      return { ...sampleConflict(), status: "resolved_remote" as const };
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/conflicts/{conflictId}/resolve",
+      resolveSpy,
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/snapshots/{snapshotId}/rollback",
+      () => ({
+        new_commit_id: "commit_002",
+        pre_rollback_snapshot_id: "snap_safety_99",
+        restored_files: 18,
+        restored_snapshot_id: "snap_cloud_1",
+        rolled_back_at: "2026-12-13T09:00:00Z",
+      }),
+    );
+
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/companion/sync", () => {
+      return new Response(
+        JSON.stringify({
+          code: "COMPANION_SECRET_SCAN_BLOCKED",
+          findings: [
+            {
+              column: 8,
+              file: "wiki/notes.md",
+              line: 5,
+              masked_location: "wiki/notes.md:5:8 [redacted 32 chars]",
+              rule: "github_token",
+              severity: "critical",
+            },
+          ],
+          message: "Sync blocked due to secret scan.",
+        }),
+        { headers: { "content-type": "application/json" }, status: 422 },
+      );
+    });
+
+    renderCompanionPage(runtime, { simple: false });
+
+    // 1. Trigger Sync -> HTTP 422 secret-scan blocked card
+    fireEvent.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(
+      await screen.findByText("Sync blocked: potential credentials detected"),
+    ).toBeVisible();
+    expect(
+      screen.getByText("wiki/notes.md:5:8 [redacted 32 chars]"),
+    ).toBeVisible();
+
+    // 2. Open conflict diff dialog and resolve using conflict copy
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Compare & resolve" }),
+    );
+    const conflictDialog = screen.getByRole("dialog", {
+      name: "Resolve lossless sync conflict",
+    });
+    expect(within(conflictDialog).getByText("wiki/arch.md")).toBeVisible();
+    fireEvent.click(
+      within(conflictDialog).getByRole("button", { name: "Use conflict copy" }),
+    );
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledOnce());
+
+    // 3. Roll back Cloud Time Machine snapshot via confirmation modal
+    fireEvent.click(await screen.findByRole("button", { name: "Roll back" }));
+    const rollbackDialog = screen.getByRole("dialog", {
+      name: "Roll back to this snapshot?",
+    });
+    fireEvent.click(
+      within(rollbackDialog).getByRole("button", {
+        name: "Create safety snapshot & roll back",
+      }),
+    );
+    expect(
+      await screen.findByText(
+        "Restored 18 files. Safety snapshot saved as snap_safety_99.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("handles Public Garden publish/unpublish/DNS verification, paired device revoke, and entitlement voucher redemption", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const state = mockCompanionServer(runtime, { status: baseStatus() });
+
+    const unpublishSpy = vi.fn(() => {
+      state.setStatus(baseStatus({ gardens: [] }));
+      return new Response(null, { status: 204 });
+    });
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/companion/gardens/{slug}",
+      unpublishSpy,
+    );
+
+    const publishSpy = vi.fn(() => ({
+      bundle_sha256: "c".repeat(64),
+      csp_policy: "default-src 'none'",
+      files: [],
+      local_only: false,
+      page_count: 14,
+      public_url: "https://garden.companion.example/my-notes",
+      published_at: "2026-12-13T10:00:00Z",
+      slug: "my-notes",
+      title: "My Notes",
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/gardens/publish",
+      publishSpy,
+    );
+
+    const domainSpy = vi.fn(() => ({
+      cname_target: "gardens.companion.example",
+      domain: "notes.example.com",
+      slug: "my-notes",
+      status: "verified" as const,
+      verification_token: "linger-verify=abc123",
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/gardens/{slug}/custom-domain",
+      domainSpy,
+    );
+
+    const revokePhoneSpy = vi.fn(() => {
+      state.setPhones([]);
+      return new Response(null, { status: 204 });
+    });
+    runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", revokePhoneSpy);
+
+    const redeemSpy = vi.fn(() => ({
+      features: ["e2ee_sync", "hosted_garden"],
+      local_features_free: true,
+      plan: "companion_pro" as const,
+      quotas: {
+        max_devices: 10,
+        max_gardens: 5,
+        snapshot_retention_days: 180,
+        sync_storage_bytes: 20 * 1024 ** 3,
+      },
+      state: "active" as const,
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/companion/entitlement/redeem",
+      redeemSpy,
+    );
+
+    renderCompanionPage(runtime, { simple: false });
+
+    // 1. Republish hosted garden
+    fireEvent.click(await screen.findByRole("button", { name: "Republish" }));
+    await waitFor(() => expect(publishSpy).toHaveBeenCalledOnce());
+    expect(
+      await screen.findByText("Published hosted Public Garden (14 pages)."),
+    ).toBeVisible();
+
+    // 2. Verify custom domain DNS
+    fireEvent.click(screen.getByRole("button", { name: "Verify DNS" }));
+    await waitFor(() => expect(domainSpy).toHaveBeenCalledOnce());
+    expect(await screen.findByText("gardens.companion.example")).toBeVisible();
+
+    // 3. Two-step unpublish hosted garden
+    fireEvent.click(screen.getByRole("button", { name: "Unpublish" }));
+    expect(unpublishSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm unpublish" }));
+    await waitFor(() => expect(unpublishSpy).toHaveBeenCalledOnce());
+
+    // 4. Two-step revoke paired phone
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(revokePhoneSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm revoke" }));
+    await waitFor(() => expect(revokePhoneSpy).toHaveBeenCalledOnce());
+
+    // 5. Redeem voucher code
+    fireEvent.change(screen.getByLabelText("Voucher code"), {
+      target: { value: "LGRX-2026-PRO1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Redeem code" }));
+    await waitFor(() => expect(redeemSpy).toHaveBeenCalledOnce());
+    expect(
+      await screen.findByText("Entitlement verified and saved locally."),
+    ).toBeVisible();
+  });
+});

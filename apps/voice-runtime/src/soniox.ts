@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
 
+import { isVoiceAirgapBlockedUrl, watchVoiceCloudSocket } from "./airgap.js";
 import {
   type ASREvent,
   type ASRProvider,
@@ -185,6 +186,12 @@ export class SonioxASRStream implements ASRStream {
     signal: AbortSignal,
   ): Promise<SonioxASRStream> {
     const url = config.webSocketUrl ?? sonioxRealtimeWebSocketUrl;
+    if (isVoiceAirgapBlockedUrl(url)) {
+      throw new VoiceFailure(
+        "airgap_blocked",
+        "Air-Gapped Mode is active: cloud speech transcription is blocked",
+      );
+    }
     const socket = new WebSocket(url, {
       signal,
       handshakeTimeout: 5_000,
@@ -192,6 +199,7 @@ export class SonioxASRStream implements ASRStream {
       headers: { Authorization: `Bearer ${config.apiKey}` },
       agent: providerAgent(url, config.proxy),
     });
+    watchVoiceCloudSocket(socket, url);
     const stream = new SonioxASRStream(
       socket,
       config.dictation === true,

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oldwinter/linger/mobile/internal/companion"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 )
 
@@ -138,6 +139,13 @@ func (c *Client) GetCompanionStatus(ctx context.Context) (CompanionStatus, error
 	var out CompanionStatus
 	err := c.DoJSON(ctx, http.MethodGet, "/companion/v1/status", nil, &out)
 	return out, err
+}
+
+// GetCompanionCloudStatus fetches the read-only LingerX Companion sync, cloud
+// snapshot count, host relay, and entitlement summary from TeamHub
+// (GET /v0/tenants/:tenantId/companion/status and best-effort /snapshots).
+func (c *Client) GetCompanionCloudStatus(ctx context.Context, tenantID string) (companion.ReadOnlySummary, error) {
+	return companion.FetchReadOnlySummary(ctx, c.DoJSON, tenantID)
 }
 
 // RotateCompanionToken rotates the device bearer token via POST /companion/v1/token/rotate.

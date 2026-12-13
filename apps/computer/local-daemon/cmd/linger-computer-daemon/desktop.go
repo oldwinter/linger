@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -105,7 +106,9 @@ type desktopLine struct {
 	Reason                string                        `json:"reason"`
 	BundleID              string                        `json:"bundle_id"`
 	PID                   int                           `json:"pid"`
-	Enabled               bool                          `json:"enabled"`
+	Enabled               *bool                         `json:"enabled,omitempty"`
+	Module                string                        `json:"module,omitempty"`
+	Source                string                        `json:"source,omitempty"`
 }
 
 // desktopChannel is the stdio channel to the Desktop app that runs this
@@ -129,6 +132,8 @@ type desktopChannel struct {
 	onDrainEnterSnapshot     func(reason string) (bool, int, int)
 	onDrainExit              func()
 	onInterruptForUpdate     func(reason string)
+	onAirgapSet              func(enabled bool, source string) error
+	onModuleSet              func(module string, enabled bool) error
 	onSetWorldRadioAirGapped func(enabled bool)
 }
 
@@ -251,7 +256,7 @@ func (c *desktopChannel) receive(line desktopLine) {
 		}
 	case "world_radio.set_air_gapped":
 		cb := c.onSetWorldRadioAirGapped
-		enabled := line.Enabled
+		enabled := line.Enabled != nil && *line.Enabled
 		reqID := line.ID
 		c.mu.Unlock()
 		if cb != nil {
@@ -268,6 +273,14 @@ func (c *desktopChannel) receive(line desktopLine) {
 				Enabled: enabled,
 			})
 		}
+	case "airgap.set":
+		cb := c.onAirgapSet
+		c.mu.Unlock()
+		_ = c.encode(handleAirgapLine(line, cb))
+	case "module.set":
+		cb := c.onModuleSet
+		c.mu.Unlock()
+		_ = c.encode(handleModuleLine(line, cb))
 	default:
 		c.mu.Unlock()
 	}
@@ -527,10 +540,72 @@ func applyToolInstallationProviderEnv(base map[string]string, installation *loca
 func networkSnapshot(line desktopLine) any {
 	if line.Type == "network.clear" {
 		networkactivity.Device.Clear("")
+		airgap.ResetBlockedCount()
 	}
 	return struct {
 		Type   string                  `json:"type"`
 		ID     string                  `json:"id"`
 		Events []networkactivity.Event `json:"events"`
 	}{"network.snapshot", line.ID, networkactivity.Device.Snapshot("")}
+}
+
+func handleAirgapLine(line desktopLine, cb func(enabled bool, source string) error) any {
+	enabled := line.Enabled != nil && *line.Enabled
+	source := line.Source
+	if source == "" {
+		source = "desktop"
+	}
+	var err error
+	if cb != nil {
+		err = cb(enabled, source)
+	} else {
+		_, err = airgap.SetEnabled(enabled, source, false)
+	}
+	state := airgap.Snapshot()
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	return struct {
+		Type         string `json:"type"`
+		ID           string `json:"id"`
+		OK           bool   `json:"ok"`
+		Enabled      bool   `json:"enabled"`
+		BlockedCount int64  `json:"blocked_count"`
+		Error        string `json:"error,omitempty"`
+	}{
+		Type:         "airgap.ack",
+		ID:           line.ID,
+		OK:           err == nil,
+		Enabled:      state.Enabled,
+		BlockedCount: state.BlockedCount,
+		Error:        errText,
+	}
+}
+
+func handleModuleLine(line desktopLine, cb func(module string, enabled bool) error) any {
+	enabled := line.Enabled == nil || *line.Enabled
+	var err error
+	if cb != nil {
+		err = cb(line.Module, enabled)
+	}
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	return struct {
+		Type    string `json:"type"`
+		ID      string `json:"id"`
+		OK      bool   `json:"ok"`
+		Module  string `json:"module"`
+		Enabled bool   `json:"enabled"`
+		Error   string `json:"error,omitempty"`
+	}{
+		Type:    "module.ack",
+		ID:      line.ID,
+		OK:      err == nil,
+		Module:  line.Module,
+		Enabled: enabled,
+		Error:   errText,
+	}
 }

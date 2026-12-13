@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,51 @@ const (
 	RouteRelay     = "relay"
 )
 
+// Route transition event kinds reported by Transport.OnRouteEvent and
+// RouteDiagnostics.LastTransition.
+const (
+	RouteTransitionInitial   = "initial"
+	RouteTransitionDowngrade = "downgrade"
+	RouteTransitionUpgrade   = "upgrade"
+	RouteTransitionSwitch    = "switch"
+)
+
+// RouteEvent describes one transparent 3-tier route transition (initial
+// connection, automatic downgrade/failover, TryLANUpgrade recovery, or switch).
+type RouteEvent struct {
+	Kind                  string    `json:"kind"`
+	FromTier              string    `json:"from_tier,omitempty"`
+	ToTier                string    `json:"to_tier"`
+	FromEndpoint          string    `json:"from_endpoint,omitempty"`
+	ToEndpoint            string    `json:"to_endpoint"`
+	RelayHost             string    `json:"relay_host,omitempty"`
+	RTTMs                 int64     `json:"rtt_ms"`
+	StaticPublicKeyPinned bool      `json:"static_public_key_pinned"`
+	SPKIPinned            bool      `json:"spki_pinned"`
+	Reason                string    `json:"reason,omitempty"`
+	Timestamp             time.Time `json:"timestamp"`
+}
+
+// RouteDiagnostics is an immutable snapshot of the active 3-tier Noise_XK
+// transport tier, live RTT, Relay host, cryptographic pinning flags, and last
+// route transition event.
+type RouteDiagnostics struct {
+	ActiveTier            string      `json:"active_tier,omitempty"`
+	ActiveEndpoint        string      `json:"active_endpoint,omitempty"`
+	PreferredRoute        string      `json:"preferred_route"`
+	RelayHost             string      `json:"relay_host,omitempty"`
+	RelayStaticPublicKey  string      `json:"relay_static_public_key,omitempty"`
+	StaticPublicKeyPinned bool        `json:"static_public_key_pinned"`
+	SPKIPinned            bool        `json:"spki_pinned"`
+	SPKIPinCount          int         `json:"spki_pin_count"`
+	EndToEndEncrypted     bool        `json:"e2e_encrypted"`
+	RTTMs                 int64       `json:"rtt_ms"`
+	LastTransition        *RouteEvent `json:"last_transition,omitempty"`
+	UpgradeCount          int         `json:"upgrade_count"`
+	DowngradeCount        int         `json:"downgrade_count"`
+	UpdatedAt             time.Time   `json:"updated_at,omitempty"`
+}
+
 // CandidateEndpoint pairs a route tier ("lan", "tailscale", or "relay") with a
 // WebSocket/HTTP endpoint URL.
 type CandidateEndpoint struct {
@@ -28,7 +74,7 @@ type CandidateEndpoint struct {
 }
 
 // TransportConfig configures a reconnecting Noise_XK Transport across direct
-// LAN/Tailscale gateway sockets and apps/relay nodes.
+// LAN/Tailscale gateway sockets and apps/relay / Companion Cloud Relay nodes.
 type TransportConfig struct {
 	HostPublicKey      []byte
 	PhoneKey           KeyPair
@@ -37,14 +83,19 @@ type TransportConfig struct {
 	RelayEndpoints     []string
 	// RelaySPKIPins maps Relay endpoint URLs to accepted leaf certificate DER
 	// SubjectPublicKeyInfo SHA-256 digests (primary + backup for rotation).
-	RelaySPKIPins     map[string][]string
-	PreferredRoute    string
-	DialTimeout       time.Duration
-	KeepaliveInterval time.Duration
-	Dialer            *websocket.Dialer
-	OnRouteChanged    func(tier, endpoint string)
-	OnWelcome         func(WelcomePayload)
-	OnApproved        func()
+	RelaySPKIPins map[string][]string
+	// RelayStaticPublicKeys maps Relay endpoint URLs to pinned 32-byte Ed25519
+	// static identity public keys (unpadded base64url, base64, or hex).
+	RelayStaticPublicKeys map[string]string
+	PreferredRoute        string
+	DialTimeout           time.Duration
+	KeepaliveInterval     time.Duration
+	Dialer                *websocket.Dialer
+	OnRouteChanged        func(tier, endpoint string)
+	OnRouteEvent          func(RouteEvent)
+	OnRTTUpdated          func(time.Duration)
+	OnWelcome             func(WelcomePayload)
+	OnApproved            func()
 }
 
 // Transport maintains a live Noise_XK Session and automatically dials or fails
@@ -57,6 +108,8 @@ type Transport struct {
 	keepaliveInterval time.Duration
 	dialer            *websocket.Dialer
 	onRouteChanged    func(tier, endpoint string)
+	onRouteEvent      func(RouteEvent)
+	onRTTUpdated      func(time.Duration)
 	onWelcome         func(WelcomePayload)
 	onApproved        func()
 	closeCtx          context.Context
@@ -64,16 +117,22 @@ type Transport struct {
 
 	dialMu sync.Mutex
 
-	mu                 sync.RWMutex
-	lanEndpoints       []string
-	tailscaleEndpoints []string
-	relayEndpoints     []string
-	relaySPKIPins      map[string][]string
-	preferredRoute     string
-	session            *Session
-	activeTier         string
-	activeEndpoint     string
-	closed             bool
+	mu                    sync.RWMutex
+	lanEndpoints          []string
+	tailscaleEndpoints    []string
+	relayEndpoints        []string
+	relaySPKIPins         map[string][]string
+	relayStaticPublicKeys map[string]string
+	preferredRoute        string
+	session               *Session
+	activeTier            string
+	activeEndpoint        string
+	lastRTT               time.Duration
+	lastTransition        *RouteEvent
+	upgradeCount          int
+	downgradeCount        int
+	updatedAt             time.Time
+	closed                bool
 }
 
 // NewTransport creates a lazy Noise_XK Transport; no socket is opened until
@@ -96,27 +155,43 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		}
 		relayPins[key] = append([]string(nil), pins...)
 	}
+	relayStaticKeys := make(map[string]string, len(cfg.RelayStaticPublicKeys))
+	for rawURL, rawStaticKey := range cfg.RelayStaticPublicKeys {
+		key := NormalizeRelayEndpointKey(rawURL)
+		trimmed := strings.TrimSpace(rawStaticKey)
+		if key == "" || trimmed == "" {
+			continue
+		}
+		decoded, err := ParseKey(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid relay static public key for %q: %w", rawURL, err)
+		}
+		relayStaticKeys[key] = EncodeKey(decoded)
+	}
 	dialTimeout := cfg.DialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = 8 * time.Second
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Transport{
-		hostPublicKey:      append([]byte(nil), cfg.HostPublicKey...),
-		phoneKey:           KeyPair{Private: append([]byte(nil), cfg.PhoneKey.Private...), Public: append([]byte(nil), cfg.PhoneKey.Public...)},
-		dialTimeout:        dialTimeout,
-		keepaliveInterval:  cfg.KeepaliveInterval,
-		dialer:             cfg.Dialer,
-		onRouteChanged:     cfg.OnRouteChanged,
-		onWelcome:          cfg.OnWelcome,
-		onApproved:         cfg.OnApproved,
-		closeCtx:           closeCtx,
-		closeCancel:        closeCancel,
-		lanEndpoints:       dedupeStrings(cfg.LANEndpoints),
-		tailscaleEndpoints: dedupeStrings(cfg.TailscaleEndpoints),
-		relayEndpoints:     dedupeStrings(cfg.RelayEndpoints),
-		relaySPKIPins:      relayPins,
-		preferredRoute:     NormalizePreferredRoute(cfg.PreferredRoute),
+		hostPublicKey:         append([]byte(nil), cfg.HostPublicKey...),
+		phoneKey:              KeyPair{Private: append([]byte(nil), cfg.PhoneKey.Private...), Public: append([]byte(nil), cfg.PhoneKey.Public...)},
+		dialTimeout:           dialTimeout,
+		keepaliveInterval:     cfg.KeepaliveInterval,
+		dialer:                cfg.Dialer,
+		onRouteChanged:        cfg.OnRouteChanged,
+		onRouteEvent:          cfg.OnRouteEvent,
+		onRTTUpdated:          cfg.OnRTTUpdated,
+		onWelcome:             cfg.OnWelcome,
+		onApproved:            cfg.OnApproved,
+		closeCtx:              closeCtx,
+		closeCancel:           closeCancel,
+		lanEndpoints:          dedupeStrings(cfg.LANEndpoints),
+		tailscaleEndpoints:    dedupeStrings(cfg.TailscaleEndpoints),
+		relayEndpoints:        dedupeStrings(cfg.RelayEndpoints),
+		relaySPKIPins:         relayPins,
+		relayStaticPublicKeys: relayStaticKeys,
+		preferredRoute:        NormalizePreferredRoute(cfg.PreferredRoute),
 	}, nil
 }
 
@@ -145,6 +220,81 @@ func (t *Transport) ActiveRoute() (tier, endpoint string) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.activeTier, t.activeEndpoint
+}
+
+// RTT returns the most recently measured round-trip latency of the active
+// Noise_XK session (from handshake or control ping/pong).
+func (t *Transport) RTT() time.Duration {
+	t.mu.RLock()
+	sess := t.session
+	last := t.lastRTT
+	t.mu.RUnlock()
+	if sess != nil && sess.Err() == nil {
+		if srtt := sess.RTT(); srtt > 0 {
+			return srtt
+		}
+	}
+	return last
+}
+
+// Diagnostics returns a thread-safe snapshot of the current 3-tier route, live
+// RTT, Relay host, static key / SPKI pinning status, and transition counters.
+func (t *Transport) Diagnostics() RouteDiagnostics {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.diagnosticsLocked()
+}
+
+func (t *Transport) diagnosticsLocked() RouteDiagnostics {
+	rtt := t.lastRTT
+	if t.session != nil && t.session.Err() == nil {
+		if srtt := t.session.RTT(); srtt > 0 {
+			rtt = srtt
+		}
+	}
+	diag := RouteDiagnostics{
+		ActiveTier:        t.activeTier,
+		ActiveEndpoint:    t.activeEndpoint,
+		PreferredRoute:    t.preferredRoute,
+		EndToEndEncrypted: t.activeTier != "" && t.session != nil && t.session.Err() == nil,
+		RTTMs:             rtt.Milliseconds(),
+		UpgradeCount:      t.upgradeCount,
+		DowngradeCount:    t.downgradeCount,
+		UpdatedAt:         t.updatedAt,
+	}
+	if t.activeTier == RouteRelay && t.activeEndpoint != "" {
+		diag.RelayHost = ExtractEndpointHost(t.activeEndpoint)
+		key := NormalizeRelayEndpointKey(t.activeEndpoint)
+		if key != "" {
+			if sk := t.relayStaticPublicKeys[key]; sk != "" {
+				diag.RelayStaticPublicKey = sk
+				diag.StaticPublicKeyPinned = true
+			}
+			if pins := t.relaySPKIPins[key]; len(pins) > 0 {
+				diag.SPKIPinned = true
+				diag.SPKIPinCount = len(pins)
+			}
+		}
+	}
+	if t.lastTransition != nil {
+		ev := *t.lastTransition
+		diag.LastTransition = &ev
+	}
+	return diag
+}
+
+// ExtractEndpointHost extracts the host[:port] authority from a WebSocket or
+// HTTP(S) endpoint URL for transparent route diagnostics.
+func ExtractEndpointHost(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	return strings.ToLower(parsed.Host)
 }
 
 // PendingCode returns the 6-digit confirmation code if the active session is
@@ -218,6 +368,54 @@ func (t *Transport) spkiPinsFor(endpointURL string) []string {
 	return out
 }
 
+// SPKIPinsFor returns a defensive copy of the pinned leaf SPKI SHA-256 digests
+// configured for endpointURL.
+func (t *Transport) SPKIPinsFor(endpointURL string) []string {
+	return t.spkiPinsFor(endpointURL)
+}
+
+// SetRelayStaticPublicKey updates the pinned 32-byte Ed25519 static identity
+// public key for a Relay endpoint URL. Passing an empty key clears the pin.
+func (t *Transport) SetRelayStaticPublicKey(endpointURL, staticPublicKey string) error {
+	key := NormalizeRelayEndpointKey(endpointURL)
+	if key == "" {
+		return errors.New("relaytransport: relay endpoint URL is empty")
+	}
+	trimmed := strings.TrimSpace(staticPublicKey)
+	var canonical string
+	if trimmed != "" {
+		decoded, err := ParseKey(trimmed)
+		if err != nil {
+			return fmt.Errorf("relaytransport: invalid relay static public key: %w", err)
+		}
+		canonical = EncodeKey(decoded)
+	}
+	t.mu.Lock()
+	if t.relayStaticPublicKeys == nil {
+		t.relayStaticPublicKeys = map[string]string{}
+	}
+	if canonical == "" {
+		delete(t.relayStaticPublicKeys, key)
+	} else {
+		t.relayStaticPublicKeys[key] = canonical
+	}
+	t.mu.Unlock()
+	return nil
+}
+
+// StaticPublicKeyFor returns the canonical base64url static identity public
+// key pinned for endpointURL, or empty if unpinned.
+func (t *Transport) StaticPublicKeyFor(endpointURL string) string {
+	key := NormalizeRelayEndpointKey(endpointURL)
+	if key == "" {
+		return ""
+	}
+	t.mu.RLock()
+	val := t.relayStaticPublicKeys[key]
+	t.mu.RUnlock()
+	return val
+}
+
 // UpdateEndpoints replaces the configured LAN, Tailscale, and Relay candidate
 // lists. Empty slices keep the existing slice unchanged.
 func (t *Transport) UpdateEndpoints(lan, tailscale, relays []string) {
@@ -278,7 +476,7 @@ func (t *Transport) Pair(ctx context.Context, invite, deviceName, platform strin
 		Name:     strings.TrimSpace(deviceName),
 		Platform: NormalizePlatform(platform),
 	}
-	sess, err := t.dialCandidates(ctx, hello, true, nil)
+	sess, err := t.dialCandidates(ctx, hello, true, nil, "pair")
 	if err != nil {
 		return nil, WelcomePayload{}, err
 	}
@@ -291,17 +489,135 @@ func (t *Transport) EnsureConnected(ctx context.Context) (*Session, error) {
 	if sess := t.Session(); sess != nil {
 		return sess, nil
 	}
-	return t.dialCandidates(ctx, HelloPayload{Type: "resume"}, false, nil)
+	return t.dialCandidates(ctx, HelloPayload{Type: "resume"}, false, nil, "connect")
 }
 
 // ProbeAndSelect forces a fresh probe in preferred tier order (useful when
 // switching networks or checking if LAN became reachable again).
 func (t *Transport) ProbeAndSelect(ctx context.Context) (tier, endpoint string, err error) {
-	sess, err := t.dialCandidates(ctx, HelloPayload{Type: "resume"}, true, nil)
+	sess, err := t.dialCandidates(ctx, HelloPayload{Type: "resume"}, true, nil, "probe")
 	if err != nil {
 		return "", "", err
 	}
 	return sess.RouteLabel(), sess.Endpoint(), nil
+}
+
+// TryLANUpgrade probes configured Tier-1 LAN endpoints when the transport is
+// running in Auto mode on a non-LAN tier (Tailscale or E2EE Relay). If a LAN
+// endpoint succeeds, it atomically upgrades the active session and emits a
+// RouteTransitionUpgrade event; if LAN is still unreachable, the live
+// Tailscale/Relay session remains untouched.
+func (t *Transport) TryLANUpgrade(ctx context.Context) (bool, RouteDiagnostics, error) {
+	t.dialMu.Lock()
+	defer t.dialMu.Unlock()
+
+	t.mu.RLock()
+	closed := t.closed
+	pref := t.preferredRoute
+	activeTier := t.activeTier
+	lan := append([]string(nil), t.lanEndpoints...)
+	var phoneKey KeyPair
+	if !closed {
+		phoneKey = KeyPair{
+			Private: append([]byte(nil), t.phoneKey.Private...),
+			Public:  append([]byte(nil), t.phoneKey.Public...),
+		}
+	}
+	diag := t.diagnosticsLocked()
+	t.mu.RUnlock()
+
+	if closed {
+		return false, diag, ErrSessionClosed
+	}
+	defer phoneKey.Zero()
+	if pref != RouteAuto || activeTier == RouteLAN || len(lan) == 0 {
+		return false, diag, nil
+	}
+
+	timeout := t.dialTimeout
+	if timeout > 2500*time.Millisecond {
+		timeout = 2500 * time.Millisecond
+	}
+
+	var lastErr error
+	for _, ep := range lan {
+		if t.isClosed() {
+			return false, t.Diagnostics(), ErrSessionClosed
+		}
+		if ctx.Err() != nil {
+			return false, t.Diagnostics(), context.Cause(ctx)
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		stopClose := context.AfterFunc(t.closeCtx, cancel)
+		sess, err := t.dialOne(attemptCtx, ep, RouteLAN, phoneKey, HelloPayload{Type: "resume"}, nil, timeout)
+		stopClose()
+		cancel()
+		if err == nil {
+			if !t.installSessionWithReason(sess, RouteLAN, ep, "try_lan_upgrade", false) {
+				return false, t.Diagnostics(), ErrSessionClosed
+			}
+			return true, t.Diagnostics(), nil
+		}
+		lastErr = err
+		var refused *RefusedError
+		if errors.As(err, &refused) {
+			return false, t.Diagnostics(), err
+		}
+	}
+	return false, t.Diagnostics(), lastErr
+}
+
+func (t *Transport) dialOne(
+	ctx context.Context,
+	endpointURL string,
+	tier string,
+	phoneKey KeyPair,
+	hello HelloPayload,
+	pins []string,
+	timeout time.Duration,
+) (*Session, error) {
+	var sessRef *Session
+	var sessMu sync.Mutex
+	sess, err := Dial(ctx, DialConfig{
+		EndpointURL:       endpointURL,
+		HostPublicKey:     t.hostPublicKey,
+		PhoneKey:          phoneKey,
+		Hello:             hello,
+		Dialer:            t.dialer,
+		SPKIPins:          pins,
+		HandshakeTimeout:  timeout,
+		KeepaliveInterval: t.keepaliveInterval,
+		RouteLabel:        tier,
+		OnApproved:        t.onApproved,
+		OnRTTUpdated: func(rtt time.Duration) {
+			sessMu.Lock()
+			s := sessRef
+			sessMu.Unlock()
+			t.handleSessionRTT(s, rtt)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	sessMu.Lock()
+	sessRef = sess
+	sessMu.Unlock()
+	return sess, nil
+}
+
+func (t *Transport) handleSessionRTT(sess *Session, rtt time.Duration) {
+	t.mu.Lock()
+	if t.closed || (sess != nil && t.session != sess) {
+		t.mu.Unlock()
+		return
+	}
+	t.lastRTT = rtt
+	t.updatedAt = time.Now().UTC()
+	cb := t.onRTTUpdated
+	t.mu.Unlock()
+	if cb != nil {
+		cb(rtt)
+	}
 }
 
 func (t *Transport) isClosed() bool {
@@ -311,7 +627,7 @@ func (t *Transport) isClosed() bool {
 	return closed
 }
 
-func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forceNew bool, replace *Session) (*Session, error) {
+func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forceNew bool, replace *Session, reason string) (*Session, error) {
 	t.dialMu.Lock()
 	defer t.dialMu.Unlock()
 
@@ -339,7 +655,10 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		return nil, errors.New("no Noise_XK or relay endpoints configured")
 	}
 
-	var lastErr error
+	var (
+		lastErr              error
+		hadHigherTierFailure bool
+	)
 	for _, cand := range candidates {
 		if t.isClosed() {
 			return nil, ErrSessionClosed
@@ -364,22 +683,15 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		if cand.Tier == RouteRelay {
 			pins = t.spkiPinsFor(cand.URL)
 		}
-		sess, err := Dial(attemptCtx, DialConfig{
-			EndpointURL:       cand.URL,
-			HostPublicKey:     t.hostPublicKey,
-			PhoneKey:          phoneKey,
-			Hello:             hello,
-			Dialer:            t.dialer,
-			SPKIPins:          pins,
-			HandshakeTimeout:  timeout,
-			KeepaliveInterval: t.keepaliveInterval,
-			RouteLabel:        cand.Tier,
-			OnApproved:        t.onApproved,
-		})
+		sess, err := t.dialOne(attemptCtx, cand.URL, cand.Tier, phoneKey, hello, pins, timeout)
 		stopClose()
 		cancel()
 		if err == nil {
-			if !t.installSession(sess, cand.Tier, cand.URL) {
+			installReason := reason
+			if hadHigherTierFailure {
+				installReason = "auto_failover"
+			}
+			if !t.installSessionWithReason(sess, cand.Tier, cand.URL, installReason, hadHigherTierFailure) {
 				return nil, ErrSessionClosed
 			}
 			return sess, nil
@@ -388,6 +700,9 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			return nil, ErrSessionClosed
 		}
 		lastErr = err
+		if cand.Tier == RouteLAN || cand.Tier == RouteTailscale {
+			hadHigherTierFailure = true
+		}
 		// A cryptographic refusal from the computer itself (e.g. PHONE_REMOVED,
 		// INVITE_INVALID) applies identically on every route; fail fast.
 		var refused *RefusedError
@@ -401,8 +716,26 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 	return nil, fmt.Errorf("all Noise_XK routes failed: %w", lastErr)
 }
 
+func routeTierRank(tier string) int {
+	switch tier {
+	case RouteLAN:
+		return 1
+	case RouteTailscale:
+		return 2
+	case RouteRelay:
+		return 3
+	default:
+		return 99
+	}
+}
+
 func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
+	return t.installSessionWithReason(sess, tier, endpoint, "", false)
+}
+
+func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reason string, hadHigherTierFailure bool) bool {
 	welcome := sess.Welcome()
+	now := time.Now().UTC()
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -410,9 +743,15 @@ func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
 		return false
 	}
 	old := t.session
+	prevTier := t.activeTier
+	prevEndpoint := t.activeEndpoint
 	t.session = sess
 	t.activeTier = tier
 	t.activeEndpoint = endpoint
+	if srtt := sess.RTT(); srtt > 0 {
+		t.lastRTT = srtt
+	}
+	t.updatedAt = now
 	// Merge newly advertised LAN and Relay URLs from the host while keeping
 	// user-configured relay URLs intact.
 	if len(welcome.LAN) > 0 {
@@ -428,25 +767,74 @@ func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
 	for _, r := range welcome.Relays {
 		if strings.TrimSpace(r.URL) != "" {
 			advertisedRelays = append(advertisedRelays, r.URL)
+			key := NormalizeRelayEndpointKey(r.URL)
 			if len(r.SPKIPins) > 0 {
-				if _, err := parseSPKIPins(r.SPKIPins); err == nil {
-					if key := NormalizeRelayEndpointKey(r.URL); key != "" {
-						if t.relaySPKIPins == nil {
-							t.relaySPKIPins = map[string][]string{}
-						}
-						t.relaySPKIPins[key] = append([]string(nil), r.SPKIPins...)
+				if _, err := parseSPKIPins(r.SPKIPins); err == nil && key != "" {
+					if t.relaySPKIPins == nil {
+						t.relaySPKIPins = map[string][]string{}
 					}
+					t.relaySPKIPins[key] = append([]string(nil), r.SPKIPins...)
 				}
 			}
 		}
 	}
+	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, welcome.Relays)
 	if strings.TrimSpace(welcome.Relay) != "" {
 		advertisedRelays = append(advertisedRelays, welcome.Relay)
 	}
 	if len(advertisedRelays) > 0 {
 		t.relayEndpoints = dedupeStrings(append(t.relayEndpoints, advertisedRelays...))
 	}
+
+	kind := RouteTransitionInitial
+	switch {
+	case prevTier == "":
+		if hadHigherTierFailure && routeTierRank(tier) > routeTierRank(RouteLAN) {
+			kind = RouteTransitionDowngrade
+			t.downgradeCount++
+		} else {
+			kind = RouteTransitionInitial
+		}
+	case routeTierRank(tier) < routeTierRank(prevTier):
+		kind = RouteTransitionUpgrade
+		t.upgradeCount++
+	case routeTierRank(tier) > routeTierRank(prevTier):
+		kind = RouteTransitionDowngrade
+		t.downgradeCount++
+	default:
+		kind = RouteTransitionSwitch
+	}
+
+	var relayHost string
+	var staticPinned, spkiPinned bool
+	if tier == RouteRelay {
+		relayHost = ExtractEndpointHost(endpoint)
+		if key := NormalizeRelayEndpointKey(endpoint); key != "" {
+			staticPinned = t.relayStaticPublicKeys[key] != ""
+			spkiPinned = len(t.relaySPKIPins[key]) > 0
+		}
+	}
+	ev := RouteEvent{
+		Kind:                  kind,
+		FromTier:              prevTier,
+		ToTier:                tier,
+		FromEndpoint:          prevEndpoint,
+		ToEndpoint:            endpoint,
+		RelayHost:             relayHost,
+		RTTMs:                 t.lastRTT.Milliseconds(),
+		StaticPublicKeyPinned: staticPinned,
+		SPKIPinned:            spkiPinned,
+		Reason:                reason,
+		Timestamp:             now,
+	}
+	shouldEmitEvent := prevTier != tier || prevEndpoint != endpoint || reason == "try_lan_upgrade" || t.lastTransition == nil
+	if shouldEmitEvent {
+		evCopy := ev
+		t.lastTransition = &evCopy
+	}
+
 	routeCb := t.onRouteChanged
+	eventCb := t.onRouteEvent
 	welcomeCb := t.onWelcome
 	t.mu.Unlock()
 
@@ -455,6 +843,9 @@ func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
 	}
 	if routeCb != nil {
 		routeCb(tier, endpoint)
+	}
+	if eventCb != nil && shouldEmitEvent {
+		eventCb(ev)
 	}
 	if welcomeCb != nil {
 		welcomeCb(welcome)
@@ -497,7 +888,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req = req.Clone(req.Context())
 		req.Body = freshBody
 	}
-	reconnected, dialErr := t.dialCandidates(req.Context(), HelloPayload{Type: "resume"}, false, sess)
+	reconnected, dialErr := t.dialCandidates(req.Context(), HelloPayload{Type: "resume"}, false, sess, "reconnect")
 	if dialErr != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -590,4 +981,25 @@ func isTailscaleEndpointURL(raw string) bool {
 		second = second*10 + int(ch-'0')
 	}
 	return second >= 64 && second <= 127
+}
+
+// MergeRelayStaticPublicKeys parses and canonicalizes every valid non-empty
+// static_public_key from relays and merges them into dst keyed by normalized relay URL.
+func MergeRelayStaticPublicKeys(dst map[string]string, relays []RelayEndpoint) map[string]string {
+	for _, ep := range relays {
+		key := NormalizeRelayEndpointKey(ep.URL)
+		rawPub := strings.TrimSpace(ep.StaticPublicKey)
+		if key == "" || rawPub == "" {
+			continue
+		}
+		decoded, err := ParseKey(rawPub)
+		if err != nil {
+			continue
+		}
+		if dst == nil {
+			dst = map[string]string{}
+		}
+		dst[key] = EncodeKey(decoded)
+	}
+	return dst
 }

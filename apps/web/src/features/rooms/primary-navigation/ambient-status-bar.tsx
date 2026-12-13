@@ -14,6 +14,7 @@ import {
   ContextRingGauge,
   contextOccupancyTone,
 } from "@/components/ui/telemetry-viz";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { appNames } from "@/features/local-computer/computer-readiness";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { antigravityAccountsQueryOptions } from "@/features/local-models/antigravity-accounts-queries";
@@ -210,7 +211,9 @@ export function AmbientStatusBar({
       }),
     [accountId, tenantId],
   );
-  const showingAwayRecap = awayRecapVisible(recap, awayRecapDismissedAt);
+  const roomDeckEnabled = useCoreModuleEnabled("room-deck");
+  const showingAwayRecap =
+    roomDeckEnabled && awayRecapVisible(recap, awayRecapDismissedAt);
   const catchUpCount = useMemo(() => beginCatchUp(rooms).rooms.length, [rooms]);
   const storedCatchUp = accountId
     ? readCatchUpWalk(accountId, tenantId)
@@ -220,7 +223,7 @@ export function AmbientStatusBar({
       ? storedCatchUp.rooms.length - storedCatchUp.index
       : 0;
   const catchUpLink =
-    catchUpCount > 0 || remainingCatchUpCount > 0
+    roomDeckEnabled && (catchUpCount > 0 || remainingCatchUpCount > 0)
       ? {
           ariaLabel:
             catchUpCount > 0

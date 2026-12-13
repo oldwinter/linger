@@ -85,6 +85,7 @@ import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.ModeHost
 import dev.oldwinter.lingerx.core.openHelpers
 import dev.oldwinter.lingerx.core.openWorldRadio
+import dev.oldwinter.lingerx.ui.RenderCompanionConnectDestination
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
@@ -96,7 +97,6 @@ import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
 import dev.oldwinter.lingerx.ui.components.toActions
 import dev.oldwinter.lingerx.ui.screens.BiometricLockScreen
 import dev.oldwinter.lingerx.ui.screens.BriefingScreen
-import dev.oldwinter.lingerx.ui.screens.ConnectScreen
 import dev.oldwinter.lingerx.ui.screens.DocumentReaderScreen
 import dev.oldwinter.lingerx.ui.screens.HelpersRouteHost
 import dev.oldwinter.lingerx.ui.screens.HelpersTwoPaneHost
@@ -1327,45 +1327,13 @@ private fun RenderConnectDestination(
     isDark: Boolean,
     cameraGranted: Boolean,
     onRequestCameraPermission: () -> Unit,
-) {
-    ConnectScreen(
-        discovered = state.discovered,
-        themePref = state.core.prefs.theme,
-        languagePref = state.core.prefs.language,
-        isDark = isDark,
-        busy = state.busy,
-        errorMessage = state.bannerError,
-        relayPendingCode = state.core.relayPendingCode,
-        canNavigateBack = state.connectReturnRoute != null,
-        pinProbe = state.pinProbe,
-        pinProbeBusy = state.pinProbeBusy,
-        cameraPermissionGranted = cameraGranted,
-        isActiveDestination = state.route is AppRoute.Connect,
-        onNavigateBack = { viewModel.navigateBack() },
-        onClearError = { viewModel.clearBannerError() },
-        onCancelRelayPairing = { viewModel.cancelRelayPairing() },
-        onPairHost = { viewModel.enableDemoAndEnter() },
-        onPairWithPin = { url, pin, confirmedFp, allowHttp ->
-            viewModel.pairWithPin(url, pin, confirmedFp, allowHttp)
-        },
-        onProbePin = { url, allowHttp -> viewModel.probePin(url, allowHttp) },
-        onClearPinProbe = { viewModel.clearPinProbe() },
-        onPairWithUri = { uri, allowHttp ->
-            viewModel.pairWithUri(uri, allowHttp)
-        },
-        onPairWithRelayUri = { uri -> viewModel.pairWithUri(uri, relay = true) },
-        onDirectLogin = { url, email, pass, allowHttp ->
-            viewModel.loginDirect(url, email, pass, allowHttp)
-        },
-        onSelectTheme = { viewModel.setThemePreference(it) },
-        onSelectLanguage = { viewModel.setLanguagePreference(it) },
-        onEnterDemo = { viewModel.enableDemoAndEnter() },
-        onRequestCameraPermission = onRequestCameraPermission,
-        onDecodeQrFrame = { width, height, luma ->
-            viewModel.decodeQrFrame(width, height, luma)
-        },
-    )
-}
+) = RenderCompanionConnectDestination(
+    state = state,
+    viewModel = viewModel,
+    isDark = isDark,
+    cameraGranted = cameraGranted,
+    onRequestCameraPermission = onRequestCameraPermission,
+)
 
 @Composable
 private fun RenderRoomsDestination(

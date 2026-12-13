@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -35,9 +36,10 @@ type CloudClient struct {
 // relay) and enforced by allow.
 func NewCloudClient(base http.RoundTripper, ledger *networkactivity.Ledger, allow func(context.Context, networkactivity.Event) bool) *CloudClient {
 	makeClient := func(source, kind string) *http.Client {
+		guarded := airgap.WrapTransport(base, ledger, source, kind)
 		return &http.Client{
 			Timeout:   defaultCloudHTTPTimeout,
-			Transport: networkactivity.GuardedServerTransport(base, ledger, source, kind, allow),
+			Transport: networkactivity.GuardedServerTransport(guarded, ledger, source, kind, allow),
 		}
 	}
 	return &CloudClient{
@@ -485,7 +487,10 @@ func (c *CloudClient) doJSON(ctx context.Context, client *http.Client, method, t
 }
 
 func mapTransportError(err error) error {
-	if errors.Is(err, networkactivity.ErrBlocked) || errors.Is(err, networkactivity.ErrDenied) {
+	if errors.Is(err, networkactivity.ErrBlocked) ||
+		errors.Is(err, networkactivity.ErrDenied) ||
+		errors.Is(err, networkactivity.ErrBlockedByAirgap) ||
+		errors.Is(err, airgap.ErrBlocked) {
 		return fmt.Errorf("%w: %w", ErrAirGapped, err)
 	}
 	return err

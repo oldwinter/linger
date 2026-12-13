@@ -199,6 +199,7 @@ type computerUseController interface {
 	ActiveComputerUseApps() []localtools.ComputerUseApp
 	StopComputerUseApp(bundleID string, pid int)
 	StopAllComputerUse()
+	SetComputerAutomationEnabled(enabled bool)
 }
 
 type Daemon struct {
@@ -971,6 +972,14 @@ func (d *Daemon) StopComputerUseApp(bundleID string, pid int) {
 func (d *Daemon) StopAllComputerUse() {
 	if controller, ok := d.localTools.(computerUseController); ok {
 		controller.StopAllComputerUse()
+	}
+}
+
+// SetComputerAutomationEnabled gates future Computer Use tool registration and
+// stops active sessions and embedded cua-driver when disabled.
+func (d *Daemon) SetComputerAutomationEnabled(enabled bool) {
+	if controller, ok := d.localTools.(computerUseController); ok {
+		controller.SetComputerAutomationEnabled(enabled)
 	}
 }
 

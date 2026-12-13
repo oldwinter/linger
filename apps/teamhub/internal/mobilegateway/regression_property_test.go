@@ -1075,7 +1075,7 @@ func TestPropertyRelaySPKIPinningAndTLS(t *testing.T) {
 		host := rapid.StringMatching(`[a-z0-9-]{1,12}\.example\.com`).Draw(rt, "host")
 		endpoint := scheme + host + "/v1/host"
 		publicOnly := rapid.Bool().Draw(rt, "public_only")
-		dialer, err := relayDialerForLink(publicOnly, rawPins, endpoint)
+		dialer, err := relayDialerForLink(publicOnly, rawPins, endpoint, nil)
 		isWSS := strings.HasPrefix(strings.ToLower(endpoint), "wss://")
 		if nPins > 0 && !isWSS {
 			if !errors.Is(err, ErrRelayPlaintextPinned) {

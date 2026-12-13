@@ -21,6 +21,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Resized sidebar widths, per-Tenant layout state.",
   "features/auth/desktop-local-account.ts":
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
+  "features/core-modules/core-modules-store.ts":
+    "Account-scoped built-in Core Modules switches (`linger.core-modules.v1:*`), owned by Settings -> Core Modules; clearing browser caches must not re-enable explicitly turned-off modules.",
   "features/desktop-update/release-unbox-model.ts":
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
   "features/evolution-atlas/evolution-atlas-storage.ts":

@@ -82,6 +82,7 @@ type Service struct {
 	insertJobTx            func(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.InsertOpts) error
 	statusWriteMaxAttempts int
 	statusWriteRetryDelay  time.Duration
+	paused                 func() bool
 }
 
 // New constructs a Look Around Service backed by PostgreSQL.
@@ -99,6 +100,28 @@ func New(pool *pgxpool.Pool, workItems WorkItemTxCreator, runner SweepRunner, lo
 		statusWriteMaxAttempts: recordRunStatusMaxAttempts,
 		statusWriteRetryDelay:  recordRunStatusRetryBase,
 	}
+}
+
+// SetPaused configures an optional runtime pause predicate (for example when
+// the routines-proactive Core Module is disabled locally) without deleting any
+// Look Around configuration rows.
+func (s *Service) SetPaused(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.paused = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) isPaused() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	fn := s.paused
+	s.mu.RUnlock()
+	return fn != nil && fn()
 }
 
 // SetRunner attaches or replaces the sweep dispatch runner hook.
@@ -1429,7 +1452,7 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 // short transaction, executes the configured SweepRunner outside the database
 // transaction, and persists the final status with bounded retries.
 func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID string) error {
-	if !s.hasDB() {
+	if !s.hasDB() || s.isPaused() {
 		return nil
 	}
 	runner := s.getRunner()

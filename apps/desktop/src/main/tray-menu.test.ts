@@ -212,6 +212,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "New Note",
       "Dynamic Island HUD",
       "Privacy & Network",
+      "Air-Gapped Mode",
       "Terminal Workspace",
       "Pair Phone…",
       "Devices & Tools",

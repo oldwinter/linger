@@ -1,0 +1,93 @@
+components:
+  schemas:
+    AirgapEnforcementStatus:
+      type: string
+      enum: [active, inactive, unreachable]
+    AirgapEnforcementMap:
+      type: object
+      additionalProperties: false
+      required: [teamhub, node_services]
+      properties:
+        teamhub:
+          $ref: "#/components/schemas/AirgapEnforcementStatus"
+        node_services:
+          $ref: "#/components/schemas/AirgapEnforcementStatus"
+        daemon:
+          $ref: "#/components/schemas/AirgapEnforcementStatus"
+        desktop:
+          $ref: "#/components/schemas/AirgapEnforcementStatus"
+    AirgapHonestBoundary:
+      type: object
+      additionalProperties: false
+      required: [enforced, not_enforced]
+      properties:
+        enforced:
+          type: array
+          items:
+            type: string
+        not_enforced:
+          type: array
+          items:
+            type: string
+    AirgapStatus:
+      type: object
+      additionalProperties: false
+      required: [enabled, blocked_count, enforcement, honest_boundary]
+      properties:
+        enabled:
+          type: boolean
+        updated_at:
+          type: string
+        source:
+          type: string
+        blocked_count:
+          type: integer
+          format: int64
+        enforcement:
+          $ref: "#/components/schemas/AirgapEnforcementMap"
+        honest_boundary:
+          $ref: "#/components/schemas/AirgapHonestBoundary"
+    AirgapToggleRequest:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+        source:
+          type: string
+          enum:
+            [
+              ui,
+              topbar,
+              network-panel,
+              command-palette,
+              desktop,
+              desktop-reconnect,
+              renderer,
+              tray,
+              cli,
+              deeplink,
+              runtime,
+            ]
+    LocalRuntimeModulesState:
+      type: object
+      additionalProperties: false
+      required: [disabled_ids]
+      properties:
+        disabled_ids:
+          type: array
+          items:
+            type: string
+            maxLength: 64
+    LocalRuntimeModulesUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [disabled_ids]
+      properties:
+        disabled_ids:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            maxLength: 64

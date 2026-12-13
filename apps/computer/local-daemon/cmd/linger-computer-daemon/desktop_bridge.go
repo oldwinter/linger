@@ -119,6 +119,8 @@ type desktopBridge struct {
 	onDrainEnterSnapshot     func(reason string) (bool, int, int)
 	onDrainExit              func()
 	onInterruptForUpdate     func(reason string)
+	onAirgapSet              func(enabled bool, source string) error
+	onModuleSet              func(module string, enabled bool) error
 	onSetWorldRadioAirGapped func(enabled bool)
 	statusSource             desktopStatusSource
 	shutdown                 func(reason string)
@@ -591,7 +593,7 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		return false
 	case "world_radio.set_air_gapped":
 		cb := b.onSetWorldRadioAirGapped
-		enabled := line.Enabled
+		enabled := line.Enabled != nil && *line.Enabled
 		reqID := line.ID
 		b.mu.Unlock()
 		if cb != nil {
@@ -608,6 +610,12 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 				Enabled: enabled,
 			})
 		}
+		return false
+	case "airgap.set":
+		b.handleAirgapSetLine(client, line)
+		return false
+	case "module.set":
+		b.handleModuleSetLine(client, line)
 		return false
 	default:
 		b.mu.Unlock()

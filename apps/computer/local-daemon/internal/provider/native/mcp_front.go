@@ -16,6 +16,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const loopbackHeaderTimeout = 5 * time.Second
@@ -106,12 +109,12 @@ func newMCPFront() (*mcpFront, error) {
 	front := &mcpFront{
 		address: listener.Addr().String(),
 		prefix:  "/mcp/" + token + "/",
-		transport: &http.Transport{
+		transport: airgap.GuardTransportInPlace(&http.Transport{
 			Proxy:               nil,
 			DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxIdleConnsPerHost: 4,
 			IdleConnTimeout:     30 * time.Second,
-		},
+		}, &networkactivity.Device, "mcp", "tool"),
 	}
 	front.proxy = &httputil.ReverseProxy{
 		Rewrite:       front.rewriteRequest,

@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -179,6 +180,12 @@ func (a *App) networkActivity(c *gin.Context) {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid or expired network decision")
 			return
 		}
+		if string(input.Action) == "clear" {
+			a.activity.ledger.Clear("")
+			networkactivity.Device.Clear("")
+			airgap.ResetBlockedCount()
+			a.clearNodeServicesAirgapEvents(c.Request.Context())
+		}
 		c.Status(http.StatusNoContent)
 		return
 	}
@@ -192,5 +199,30 @@ func (a *App) networkActivity(c *gin.Context) {
 		return kept
 	}
 	pending, confirm := a.activity.snapshot(owner)
-	c.JSON(http.StatusOK, gin.H{"events": filter(a.activity.ledger.Snapshot(owner)), "pending": filter(pending), "confirm": confirm})
+	events := filter(a.activity.ledger.Snapshot(owner))
+	seen := make(map[string]struct{}, len(events))
+	for _, e := range events {
+		seen[e.ID] = struct{}{}
+	}
+	appendBlocked := func(source []networkactivity.Event) {
+		for _, e := range source {
+			if e.Reason != networkactivity.ReasonBlockedByAirgap || !visible(e.Room) {
+				continue
+			}
+			if _, dup := seen[e.ID]; dup {
+				continue
+			}
+			seen[e.ID] = struct{}{}
+			events = append(events, e)
+		}
+	}
+	// Include unscoped process-level blocked_by_airgap records (from both the
+	// App ledger and package-global Device ledger used by standalone helpers)
+	// plus Node Services blocked events on this local computer.
+	appendBlocked(a.activity.ledger.Snapshot(""))
+	appendBlocked(networkactivity.Device.Snapshot(""))
+	if _, _, nodeEvents := a.syncNodeServicesAirgap(c.Request.Context(), http.MethodGet, nil); len(nodeEvents) > 0 {
+		events = append(events, filter(nodeEvents)...)
+	}
+	c.JSON(http.StatusOK, gin.H{"events": events, "pending": filter(pending), "confirm": confirm})
 }

@@ -83,6 +83,7 @@ export type SearchTarget =
         | "cycle-theme"
         | "new-room"
         | "open-action-center"
+        | "toggle-airgap"
         | "toggle-sidebar"
         | "world-radio-roam"
         | "world-radio-toggle";

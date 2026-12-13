@@ -34,6 +34,7 @@ import {
   registerDeferredUpgradeIpc,
   runRollbackToPreviousVersion,
 } from "./desktop-ipc-deferred.js";
+import { registerAirgapAndCoreModulesIpc } from "./desktop-ipc-airgap.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import {
@@ -1511,6 +1512,7 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),
+      ...registerAirgapAndCoreModulesIpc(ctx, handleMainFrame, sendToWindow),
       ...forwardOptional(
         globalShortcut,
         "shortcuts.changed",
