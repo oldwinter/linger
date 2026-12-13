@@ -813,6 +813,7 @@ func crewDiagnosisSystemPrompt() string {
 		"Default handoff_mode to \"ask_user_first\" so the user confirms before passing materials between helpers. Whenever handoff_to_actor_id is set (for ask_user_first, on_demand, or direct_report), it MUST be a different active helper from target_actor_id (never self-handoff); omit handoff_to_actor_id when that role is the final receiver or has no next helper. If proposing \"direct_report\" with a handoff_to_actor_id, the recipient MUST be either the scenario's entry_agent_actor_id or assigned a role in the same scenario, and explicitly name the recipient and bounded deliverable scope in impact_scope.",
 		"Preserve single-helper direct Q&A for one-off questions and never reassign running tasks.",
 		"Use plain, warm, newcomer-friendly wording. Never use engineering jargon like PARA, Git, worktree, repository, or internal schema terms.",
+		"For needs_input, write clarifying_question as a single direct question under 90 characters. Ask what the person wants help with. Put any explanation only in summary.",
 	}, "\n")
 }
 

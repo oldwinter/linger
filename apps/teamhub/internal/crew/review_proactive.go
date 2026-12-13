@@ -177,14 +177,13 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	}); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
-	now := s.clockNow()
 
 	// Atomically allocate a monotonic per-owner snapshot token and capture owner state,
-	// evidence, open proposals, and crew state inside one short transaction committed
-	// BEFORE model invocation. Holding the crew_owner_states row lock across snapshot
-	// extraction guarantees token order strictly covers the evidence snapshot boundary
-	// across single and multi-instance pools, while short-circuits roll back with zero
-	// writes and inference always runs completely outside DB transactions.
+	// snapshot wall-clock time, evidence, open proposals, and crew state inside one short
+	// transaction committed BEFORE model invocation. Computing now from AllocateCrewDiagnosisToken's
+	// DB wall clock after row-lock acquisition aligns evidence windows with token order across
+	// concurrent hosts without letting a future sequence timestamp expire valid evidence, while
+	// short-circuits roll back with zero writes and inference always runs outside DB transactions.
 	snapTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
@@ -198,6 +197,7 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 	if err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
+	now := s.snapshotNow(proToken.DbNow)
 	ownerState := ownerStateFromAllocatedToken(proToken)
 	if !ownerState.ProactiveEnabled {
 		return internalapi.ProactiveCrewCheckResponse{Action: internalapi.ProactiveCrewCheckDisabled}, nil

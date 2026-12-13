@@ -21,11 +21,12 @@ import (
 // Service orchestrates private Another Me crew diagnosis, dry-run simulation,
 // human-confirmed apply/undo, proactive checks, runtime routing, and review comparisons.
 type Service struct {
-	pool      *pgxpool.Pool
-	workItems *workitem.Service
-	diagnoser Diagnoser
-	logger    *slog.Logger
-	now       func() time.Time
+	pool        *pgxpool.Pool
+	workItems   *workitem.Service
+	diagnoser   Diagnoser
+	logger      *slog.Logger
+	now         func() time.Time
+	customClock bool
 }
 
 // New builds a Crew Service backed by PostgreSQL, Work Items, and a Diagnoser.
@@ -46,6 +47,7 @@ func New(pool *pgxpool.Pool, workItems *workitem.Service, diagnoser Diagnoser, l
 func (s *Service) SetClock(fn func() time.Time) {
 	if fn != nil {
 		s.now = fn
+		s.customClock = true
 	}
 }
 
@@ -54,6 +56,22 @@ func (s *Service) clockNow() time.Time {
 		return s.now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+// snapshotNow returns the authoritative wall-clock timestamp aligned to a committed
+// sequence allocation. In production it uses PostgreSQL's clock_timestamp() returned
+// atomically by AllocateCrewDiagnosisToken so concurrent hosts share one cluster wall
+// clock without letting a post-restore monotonic updated_at expire valid evidence.
+// When a test installs a deterministic clock via SetClock, it reads that clock after
+// allocation so test clock semantics remain exact.
+func (s *Service) snapshotNow(dbNow pgtype.Timestamptz) time.Time {
+	if s != nil && s.customClock && s.now != nil {
+		return s.now().UTC()
+	}
+	if dbNow.Valid {
+		return dbNow.Time.UTC()
+	}
+	return s.clockNow()
 }
 
 // GetOverviewForOwner returns the authoritative private crew overview for (tenantID, ownerActorID).
@@ -274,7 +292,7 @@ func (s *Service) DiagnoseForOwner(
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-	now := s.clockNow()
+	now := s.snapshotNow(tokenRow.DbNow)
 	evidence, err := ExtractEvidence(ctx, startQueries, tenantID, ownerActorID, windowDays, now)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err

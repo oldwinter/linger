@@ -23,6 +23,7 @@ WHERE tenant_id = $1::text
 RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
           preferred_templates, declined_matter_keys, last_evaluated_evidence_fingerprint,
           last_proactive_checked_at, updated_at AS allocated_at,
+          clock_timestamp()::timestamptz AS db_now,
           (extract(epoch FROM updated_at) * 1000000)::bigint AS token
 `
 
@@ -42,6 +43,7 @@ type AllocateCrewDiagnosisTokenRow struct {
 	LastEvaluatedEvidenceFingerprint string             `json:"last_evaluated_evidence_fingerprint"`
 	LastProactiveCheckedAt           pgtype.Timestamptz `json:"last_proactive_checked_at"`
 	AllocatedAt                      pgtype.Timestamptz `json:"allocated_at"`
+	DbNow                            pgtype.Timestamptz `json:"db_now"`
 	Token                            int64              `json:"token"`
 }
 
@@ -59,6 +61,7 @@ func (q *Queries) AllocateCrewDiagnosisToken(ctx context.Context, arg AllocateCr
 		&i.LastEvaluatedEvidenceFingerprint,
 		&i.LastProactiveCheckedAt,
 		&i.AllocatedAt,
+		&i.DbNow,
 		&i.Token,
 	)
 	return i, err

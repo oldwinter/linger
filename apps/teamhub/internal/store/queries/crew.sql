@@ -548,6 +548,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 RETURNING tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
           preferred_templates, declined_matter_keys, last_evaluated_evidence_fingerprint,
           last_proactive_checked_at, updated_at AS allocated_at,
+          clock_timestamp()::timestamptz AS db_now,
           (extract(epoch FROM updated_at) * 1000000)::bigint AS token;
 
 -- name: ListLegacyManualSuggestionIDs :many

@@ -1320,3 +1320,67 @@ func TestCrewDiagnosisInputAndSchema_CompactBoundsPreserveSemanticsAndMultiOp(t 
 		t.Fatalf("direct_report without handoff_to_actor_id must still fail closed with ErrInvalidModelOutput, got %v", err)
 	}
 }
+
+func TestServiceSnapshotNow_DBTimebaseAndSetClockPrecedence(t *testing.T) {
+	t.Parallel()
+
+	svc := New(nil, nil, nil, nil)
+	dbTime := time.Date(2026, 12, 14, 1, 0, 0, 0, time.UTC)
+	if got := svc.snapshotNow(pgtype.Timestamptz{Time: dbTime, Valid: true}); !got.Equal(dbTime) {
+		t.Fatalf("expected default snapshotNow to use DB clock %v, got %v", dbTime, got)
+	}
+	if got := svc.snapshotNow(pgtype.Timestamptz{}); got.IsZero() {
+		t.Fatal("expected fallback clockNow when dbNow is invalid")
+	}
+
+	mockTime := time.Date(2027, 1, 10, 12, 0, 0, 0, time.UTC)
+	svc.SetClock(func() time.Time { return mockTime })
+	if got := svc.snapshotNow(pgtype.Timestamptz{Time: dbTime, Valid: true}); !got.Equal(mockTime) {
+		t.Fatalf("expected SetClock override %v to take precedence over dbNow %v, got %v", mockTime, dbTime, got)
+	}
+}
+
+func TestCrewDiagnosisSystemPrompt_ColdStartClarifyingQuestionGuidanceAndUnchangedSchema(t *testing.T) {
+	t.Parallel()
+
+	const expectedLine = "For needs_input, write clarifying_question as a single direct question under 90 characters. Ask what the person wants help with. Put any explanation only in summary."
+	prompt := crewDiagnosisSystemPrompt()
+	if !strings.HasSuffix(prompt, "\n"+expectedLine) {
+		t.Fatalf("expected crewDiagnosisSystemPrompt to end with verified clarifying_question guidance line")
+	}
+
+	input := DiagnosisInput{
+		TemplateLens: httpapi.CrewTemplateLensLifeWheel,
+		FocusAreas:   []httpapi.CrewLifeWheelArea{httpapi.CrewLifeWheelAreaFamily},
+		Evidence: EvidenceBundle{
+			ActiveHelpers: map[string]HelperRecord{
+				"actor_a": {ActorID: "actor_a", DisplayName: "Alpha", Status: "active"},
+			},
+		},
+	}
+	schema := crewDiagnosisOutputSchema(input)
+	props, _ := schema["properties"].(map[string]any)
+	cq, _ := props["clarifying_question"].(map[string]any)
+	if cq["minLength"] != 8 || cq["maxLength"] != 180 {
+		t.Fatalf("expected clarifying_question schema bounds to remain unchanged (8..180), got %+v", cq)
+	}
+
+	raw := `{
+		"verdict": "needs_input",
+		"recommended_template": "life_wheel",
+		"matter_key": "crew_organization",
+		"headline": "Family helpers are ready once you share a goal",
+		"summary": "There is no usage history yet, so share what family task you want help organizing.",
+		"clarifying_question": "What family-focused help do you want me to organize or adjust?",
+		"facts": [],
+		"bottlenecks": [],
+		"operations": []
+	}`
+	draft, err := ParseAndValidateDiagnosisDraft([]byte(raw), input, "test-model")
+	if err != nil {
+		t.Fatalf("expected concise needs_input draft to pass validation, got %v", err)
+	}
+	if draft.Verdict != httpapi.CrewVerdictNeedsInput || len(draft.ClarifyingQuestion) != 62 {
+		t.Fatalf("unexpected validated draft: %+v", draft)
+	}
+}
