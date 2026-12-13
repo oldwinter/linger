@@ -29,7 +29,7 @@ export function UpstreamLingerMark({
   );
 }
 
-/** Single-line inline upstream attribution for compact hero headers. */
+/** Compact upstream attribution for hero headers without dangling inline separators. */
 export function UpstreamAttributionInline({
   className,
 }: {
@@ -37,20 +37,19 @@ export function UpstreamAttributionInline({
 }) {
   const t = useT();
   return (
-    <p
+    <div
       className={cn(
-        "flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground",
+        "flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground",
         className,
       )}
       data-upstream-attribution="inline"
     >
-      <UpstreamLingerMark className="size-4 rounded-sm" decorative />
-      <span className="font-medium text-foreground/85">
-        {t(m.poweredByLinger)}
+      <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
+        <UpstreamLingerMark className="size-4 rounded-sm" decorative />
+        <span>{t(m.poweredByLinger)}</span>
       </span>
-      <span aria-hidden="true">&middot;</span>
       <span>{UPSTREAM_LINGER_COPYRIGHT}</span>
-    </p>
+    </div>
   );
 }
 

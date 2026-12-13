@@ -2,8 +2,9 @@ import { useSyncExternalStore } from "react";
 
 export const THEME_STORAGE_KEY = "linger.theme";
 
-export type ThemePreference = "system" | "light" | "dark";
+export type ThemePreference = "system" | "light" | "dark" | "black";
 export type ResolvedTheme = "light" | "dark";
+type DesktopThemePreference = "system" | "light" | "dark";
 
 export interface ThemeState {
   readonly preference: ThemePreference;
@@ -17,7 +18,8 @@ const NEXT_THEME_PREFERENCE: Readonly<
   Record<ThemePreference, ThemePreference>
 > = {
   system: "dark",
-  dark: "light",
+  dark: "black",
+  black: "light",
   light: "system",
 };
 
@@ -26,7 +28,12 @@ let currentState: ThemeState = readEnvironmentState();
 let cleanupRuntimeListeners: (() => void) | undefined;
 
 function isThemePreference(value: unknown): value is ThemePreference {
-  return value === "system" || value === "light" || value === "dark";
+  return (
+    value === "system" ||
+    value === "light" ||
+    value === "dark" ||
+    value === "black"
+  );
 }
 
 function readStoredPreference(): ThemePreference {
@@ -49,7 +56,8 @@ function readSystemTheme(): ResolvedTheme {
 }
 
 function resolveTheme(preference: ThemePreference): ResolvedTheme {
-  return preference === "system" ? readSystemTheme() : preference;
+  if (preference === "system") return readSystemTheme();
+  return preference === "light" ? "light" : "dark";
 }
 
 function readEnvironmentState(): ThemeState {
@@ -62,17 +70,27 @@ function syncThemeToDesktop(preference: ThemePreference): void {
   const setter = (
     window as {
       lingerDesktop?: {
-        theme?: { set?: (value: ThemePreference) => Promise<void> };
+        theme?: { set?: (value: DesktopThemePreference) => Promise<void> };
       };
     }
   ).lingerDesktop?.theme?.set;
   if (typeof setter !== "function") return;
-  void setter(preference).catch(() => {});
+  const desktopPreference: DesktopThemePreference =
+    preference === "black" ? "dark" : preference;
+  void setter(desktopPreference).catch(() => {});
 }
 
-function applyResolvedTheme(resolved: ResolvedTheme): void {
+function applyThemeToDocument(
+  preference: ThemePreference,
+  resolved: ResolvedTheme,
+): void {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.theme = resolved;
+  if (preference === "black") {
+    document.documentElement.dataset.themeVariant = "black";
+  } else {
+    delete document.documentElement.dataset.themeVariant;
+  }
   document.documentElement.style.colorScheme = resolved;
 }
 
@@ -85,7 +103,7 @@ function commitState(
   if (changed) {
     currentState = next;
   }
-  applyResolvedTheme(currentState.resolved);
+  applyThemeToDocument(currentState.preference, currentState.resolved);
   if (options?.syncDesktop || preferenceChanged) {
     syncThemeToDesktop(currentState.preference);
   }
@@ -200,5 +218,8 @@ export function resetThemeForTest(): void {
   cleanupRuntimeListeners?.();
   cleanupRuntimeListeners = undefined;
   currentState = { preference: "system", resolved: readSystemTheme() };
+  if (typeof document !== "undefined") {
+    delete document.documentElement.dataset.themeVariant;
+  }
   for (const listener of listeners) listener();
 }

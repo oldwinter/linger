@@ -386,3 +386,33 @@
   --app-activity-fab-shadow: var(--town-shadow-sm);
   --app-activity-fab-shadow-hover: var(--town-shadow-md);
 }
+
+/* Pure Black (OLED) surface overrides layered on top of Town Dark. */
+:root[data-theme="dark"][data-theme-variant="black"] {
+  --town-background: 0 0% 0%;
+  --town-foreground: 0 0% 94%;
+  --town-card: 0 0% 6.5%;
+  --town-popover: 0 0% 11%;
+  --town-primary: 0 0% 94%;
+  --town-primary-foreground: 0 0% 5%;
+  --town-secondary: 0 0% 15%;
+  --town-secondary-foreground: 0 0% 85%;
+  --town-muted: 0 0% 13%;
+  --town-muted-foreground: 0 0% 68%;
+  --town-accent: 0 0% 15%;
+  --town-accent-foreground: 0 0% 94%;
+  --town-border: 0 0% 17%;
+  --town-border-hover: 0 0% 28%;
+  --town-border-heavy: 0 0% 80%;
+  --town-input: 0 0% 22%;
+  --town-input-hover: 0 0% 35%;
+  --town-sidebar: 0 0% 3.5%;
+  --town-sidebar-foreground: 0 0% 94%;
+  --town-sidebar-muted: 0 0% 13%;
+  --town-sidebar-border: 0 0% 16%;
+  --town-shadow-outline: 0 0 0 1px hsl(0 0% 100% / 0.1);
+  --app-overlay: hsl(0 0% 0% / 0.6);
+  --app-placeholder: hsl(var(--town-foreground) / 0.55);
+  --app-field-surface: hsl(var(--town-sidebar));
+  --chat-own-bubble-bg: hsl(var(--town-border-hover) / 0.75);
+}

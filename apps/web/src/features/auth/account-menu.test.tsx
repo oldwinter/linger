@@ -256,6 +256,15 @@ describe("AccountMenu v4 popover", () => {
     fireEvent.click(darkOption);
     expect(darkOption).toHaveAttribute("aria-checked", "true");
     expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
+
+    const blackOption = within(appearance).getByRole("radio", {
+      name: "Black",
+    });
+    fireEvent.click(blackOption);
+    expect(blackOption).toHaveAttribute("aria-checked", "true");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBe("black");
 
     const lightOption = within(appearance).getByRole("radio", {
       name: "Light",
@@ -263,6 +272,7 @@ describe("AccountMenu v4 popover", () => {
     fireEvent.click(lightOption);
     expect(lightOption).toHaveAttribute("aria-checked", "true");
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
   });
 
   it("widens the account menu and keeps theme icons non-shrinking so labels fit", async () => {
@@ -279,6 +289,7 @@ describe("AccountMenu v4 popover", () => {
       "System",
       "Light",
       "Dark",
+      "Black",
     ]);
     for (const radio of radios) {
       expect(radio).toHaveClass("min-w-0");

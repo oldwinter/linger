@@ -248,8 +248,14 @@ describe("AboutSettingsPage", () => {
     fireEvent.click(within(logsRow!).getByRole("button", { name: "Open" }));
     await waitFor(() => expect(revealPath).toHaveBeenCalledWith("logs"));
 
-    // Restart app button invokes about.restartApp().
-    fireEvent.click(screen.getByRole("button", { name: "Restart app" }));
+    // Restart app button sits in the dedicated hero action bar with secondary styling and invokes about.restartApp().
+    const heroActions = screen.getByTestId("about-hero-actions");
+    const restartBtn = within(heroActions).getByRole("button", {
+      name: "Restart app",
+    });
+    expect(restartBtn).toHaveClass("sm:ml-auto");
+    expect(restartBtn).toHaveClass("border");
+    fireEvent.click(restartBtn);
     await waitFor(() => expect(restartApp).toHaveBeenCalledOnce());
   });
 

@@ -261,9 +261,11 @@ describe("Modified Apache 2.0 Section 1(b) license & logo attribution guard", ()
       </QueryClientProvider>,
     );
 
-    expect(
-      container.querySelector('[data-upstream-attribution="inline"]'),
-    ).toHaveTextContent(UPSTREAM_LINGER_COPYRIGHT);
+    const inlineAttribution = container.querySelector(
+      '[data-upstream-attribution="inline"]',
+    );
+    expect(inlineAttribution).toHaveTextContent(UPSTREAM_LINGER_COPYRIGHT);
+    expect(inlineAttribution?.textContent).not.toContain("\u00b7");
 
     const card = container.querySelector(
       '[data-upstream-attribution="about-card"]',

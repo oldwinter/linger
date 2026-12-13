@@ -14,6 +14,11 @@ import {
   resetMeetingCoachEnabledForTest,
   setMeetingCoachEnabled,
 } from "./meeting-coach-toggle";
+import {
+  EXPERIMENTAL_FEATURES_STORAGE_PREFIX,
+  setExperimentalFeatureEnabled,
+} from "@/features/labs/experimental-features-store";
+import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -42,6 +47,7 @@ afterEach(() => {
   resetLanguageForTest();
   setMeetingCoachEnabled(false);
   resetMeetingCoachEnabledForTest();
+  setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", false);
   vi.restoreAllMocks();
 });
 
@@ -323,8 +329,11 @@ describe("VoiceCompanionPage", () => {
       "/t/tenant-a/settings/voice",
     );
 
-    // Ensure browser Web Storage was never read or written during render.
-    expect(getItemSpy).not.toHaveBeenCalled();
+    // Ensure briefing/coach data never reads or writes browser Web Storage during render
+    // (only the read-only Labs feature gate may inspect its own prefix).
+    for (const [key] of getItemSpy.mock.calls) {
+      expect(key.startsWith(EXPERIMENTAL_FEATURES_STORAGE_PREFIX)).toBe(true);
+    }
     expect(setItemSpy).not.toHaveBeenCalled();
 
     // Toggling Meeting Coach inline surfaces the Live Meeting Coach sidebar and lets cards be pinned/muted.
@@ -1276,6 +1285,101 @@ describe("VoiceCompanionPage", () => {
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("gates the World Radio 3D globe tab on /briefing strictly behind Labs and renders it cleanly on click", async () => {
+    const stubFetch = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          error: { code: "NOT_FOUND", message: "Offline in test" },
+        }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const client = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: stubFetch,
+    });
+
+    // When Labs is OFF, World Radio tab stays hidden and ?tab=world-radio does not leak.
+    const offView = render(
+      <QueryClientProvider client={createQueryClient()}>
+        <ExperimentalFeaturesProvider accountId="acc_radio_gate">
+          <MemoryRouter
+            initialEntries={["/t/tenant-a/briefing?tab=world-radio"]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <BriefingRoutePage
+                    client={client}
+                    scope="briefing-world-radio-off"
+                  />
+                }
+                path="/t/:tenantId/briefing"
+              />
+            </Routes>
+          </MemoryRouter>
+        </ExperimentalFeaturesProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("tab", { name: "Commute Briefing" });
+    expect(screen.queryByRole("tab", { name: "World Radio" })).toBeNull();
+    expect(screen.queryByTestId("world-radio-stage")).toBeNull();
+    offView.unmount();
+
+    // When Labs voice-companion-bot-fm is ON, the World Radio tab appears and opens the 3D globe stage.
+    setExperimentalFeatureEnabled(
+      "acc_radio_gate",
+      "voice-companion-bot-fm",
+      true,
+    );
+    try {
+      await setLanguage("zh-CN");
+      const runtime = createTestTeamHubRuntime();
+      render(
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ExperimentalFeaturesProvider accountId="acc_radio_gate">
+              <MemoryRouter initialEntries={["/t/tenant-a/briefing"]}>
+                <Routes>
+                  <Route
+                    element={
+                      <BriefingRoutePage
+                        client={client}
+                        scope="briefing-world-radio-on"
+                      />
+                    }
+                    path="/t/:tenantId/briefing"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </ExperimentalFeaturesProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const radioTab = await screen.findByRole("tab", {
+        name: zhCN.voiceCompanion.tabWorldRadio,
+      });
+      expect(radioTab).toBeVisible();
+      fireEvent.click(radioTab);
+
+      expect(await screen.findByTestId("world-radio-stage")).toBeVisible();
+      expect(screen.getByTestId("world-radio-stage-globe")).toBeInTheDocument();
+      expect(screen.getByTestId("world-radio-open-fullscreen")).toHaveAttribute(
+        "href",
+        "/t/tenant-a/radio",
+      );
+      // Embedded stage renders as <section> so BriefingRoutePage keeps a single <main> landmark.
+      expect(document.querySelectorAll("main")).toHaveLength(1);
+    } finally {
+      setExperimentalFeatureEnabled(
+        "acc_radio_gate",
+        "voice-companion-bot-fm",
+        false,
+      );
     }
   });
 });

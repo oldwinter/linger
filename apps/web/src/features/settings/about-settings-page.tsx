@@ -598,7 +598,13 @@ export function AboutSettingsPage() {
 
       {/* Version & Live Update Hero */}
       <section className="rounded-2xl border border-border bg-background p-6">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div
+          className={cn(
+            "flex flex-col gap-4",
+            !hasDesktopUpdateBridge &&
+              "sm:flex-row sm:items-start sm:justify-between",
+          )}
+        >
           <div className="flex min-w-0 items-start gap-3.5">
             <img
               alt=""
@@ -644,7 +650,10 @@ export function AboutSettingsPage() {
           </div>
 
           {hasDesktopUpdateBridge ? (
-            <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-4"
+              data-testid="about-hero-actions"
+            >
               <AboutEvolutionAtlasButton />
               {updateState?.kind === "available" &&
               updateState.downloadPending ? (
@@ -766,7 +775,7 @@ export function AboutSettingsPage() {
                   openDesktopUpdatePanel();
                 }}
                 size="compact"
-                tone="ghost"
+                tone="secondary"
               >
                 <Icon icon={SparklesIcon} size={14} />
                 <span>{t(m.whatsNew)}</span>
@@ -774,12 +783,13 @@ export function AboutSettingsPage() {
 
               {aboutInfo?.canRestartApp ? (
                 <Button
+                  className="sm:ml-auto"
                   data-voice-risk="confirm"
                   disabled={restarting}
                   loading={restarting}
                   onClick={() => void handleRestartApp()}
                   size="compact"
-                  tone="ghost"
+                  tone="secondary"
                 >
                   {restarting ? t(m.restartingApp) : t(m.restartApp)}
                 </Button>

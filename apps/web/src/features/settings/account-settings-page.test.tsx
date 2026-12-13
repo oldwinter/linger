@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { THEME_STORAGE_KEY } from "@/app/theme";
+import { resetThemeForTest, THEME_STORAGE_KEY } from "@/app/theme";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AccountSettingsPage } from "./account-settings-page";
@@ -37,14 +39,21 @@ function renderAccountSettings() {
   );
 }
 
+afterEach(() => {
+  localStorage.removeItem(THEME_STORAGE_KEY);
+  resetThemeForTest();
+  resetLanguageForTest();
+});
+
 describe("AccountSettingsPage appearance", () => {
-  it("switches between System, Light, and Dark and persists to localStorage", async () => {
+  it("switches between System, Light, Dark, and Black and persists to localStorage", async () => {
     renderAccountSettings();
 
     const group = await screen.findByRole("radiogroup", { name: "Appearance" });
     const systemRadio = within(group).getByRole("radio", { name: "System" });
     const lightRadio = within(group).getByRole("radio", { name: "Light" });
     const darkRadio = within(group).getByRole("radio", { name: "Dark" });
+    const blackRadio = within(group).getByRole("radio", { name: "Black" });
 
     expect(systemRadio).toHaveAttribute("aria-checked", "true");
 
@@ -52,16 +61,42 @@ describe("AccountSettingsPage appearance", () => {
     expect(darkRadio).toHaveAttribute("aria-checked", "true");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
     expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
+    expect(document.documentElement.style.colorScheme).toBe("dark");
+
+    fireEvent.click(blackRadio);
+    expect(blackRadio).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("black");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBe("black");
     expect(document.documentElement.style.colorScheme).toBe("dark");
 
     fireEvent.click(lightRadio);
     expect(lightRadio).toHaveAttribute("aria-checked", "true");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
 
     fireEvent.click(systemRadio);
     expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("system");
+  });
+
+  it("localizes all four Appearance options including Black in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    renderAccountSettings();
+
+    const group = await screen.findByRole("radiogroup", {
+      name: zhCN.theme.appearance,
+    });
+    const blackRadio = within(group).getByRole("radio", {
+      name: zhCN.theme.black,
+    });
+    expect(blackRadio).toBeVisible();
+    fireEvent.click(blackRadio);
+    expect(blackRadio).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("black");
+    expect(document.documentElement.dataset.themeVariant).toBe("black");
   });
 
   it("handles missing account name/email and missing identity actors without crashing", async () => {

@@ -7,7 +7,7 @@ export const localVaultsMessages = defineMessages("localVaults", {
   mountVaultButton: "Mount Obsidian Vault / Folder",
   mountingVault: "Mounting...",
   mountDesktopHint:
-    "Open LingerX Desktop to pick a local folder, or run `linger vault mount ~/Obsidian/Vault` in your terminal.",
+    "Open LingerX Desktop to pick a local folder, or run linger vault mount ~/Obsidian/Vault in your terminal.",
   emptyTitle: "No local vaults mounted yet",
   emptyDescription:
     "Point LingerX directly at your Obsidian Vault or Markdown directory. Index files stay strictly in LingerX private cache with zero files written to your vault.",
@@ -67,9 +67,9 @@ export const localVaultsMessages = defineMessages("localVaults", {
     "Launch LingerX, query your Obsidian vaults offline, or ask Helpers straight from your terminal or external notes.",
   cliInstalledBadge: "CLI installed",
   cliNotInstalledBadge: "CLI not installed",
-  cliInstallButton: "Install `linger` CLI to PATH",
+  cliInstallButton: "Install linger CLI to PATH",
   cliInstallingButton: "Installing...",
-  cliPathHint: "Add to your shell profile if `linger` is not yet in PATH:",
+  cliPathHint: "Add to your shell profile if linger is not yet in PATH:",
   cliExamplesTitle: "Quick commands",
   deepLinkPrefillTitle: "Prefilled from external linger:// link",
   deepLinkPrefillBadge: "Prefill only",

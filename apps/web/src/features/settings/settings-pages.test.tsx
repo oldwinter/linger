@@ -31,6 +31,8 @@ import {
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   secondarySidebarCollapsedKey,
@@ -646,6 +648,26 @@ describe("Browser preferences", () => {
     ).toBeDisabled();
   });
 
+  it("translates every browser preference label in zh-CN including room discovery stage preferences", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const runtime = await testRuntime();
+      renderSettings(runtime);
+
+      const section = await screen.findByRole("region", {
+        name: zhCN.accountSettings.thisBrowser,
+      });
+      const labels = within(section)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent);
+
+      expect(labels).toContain(zhCN.accountSettings.prefRoomDeckPreferences);
+      expect(labels).not.toContain("Room discovery stage style and audio");
+    } finally {
+      resetLanguageForTest();
+    }
+  });
+
   it("asks before clearing and then removes every stored preference", async () => {
     seedBrowserPreferences();
     const runtime = await testRuntime();
@@ -978,6 +1000,7 @@ describe("Account API keys", () => {
     const systemRadio = within(group).getByRole("radio", { name: "System" });
     const lightRadio = within(group).getByRole("radio", { name: "Light" });
     const darkRadio = within(group).getByRole("radio", { name: "Dark" });
+    const blackRadio = within(group).getByRole("radio", { name: "Black" });
 
     expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(systemRadio).toHaveAttribute("tabindex", "0");
@@ -985,6 +1008,8 @@ describe("Account API keys", () => {
     expect(lightRadio).toHaveAttribute("tabindex", "-1");
     expect(darkRadio).toHaveAttribute("aria-checked", "false");
     expect(darkRadio).toHaveAttribute("tabindex", "-1");
+    expect(blackRadio).toHaveAttribute("aria-checked", "false");
+    expect(blackRadio).toHaveAttribute("tabindex", "-1");
 
     systemRadio.focus();
     fireEvent.keyDown(systemRadio, { key: "ArrowRight" });
@@ -999,24 +1024,29 @@ describe("Account API keys", () => {
     expect(darkRadio).toHaveFocus();
 
     fireEvent.keyDown(darkRadio, { key: "ArrowRight" });
+    expect(blackRadio).toHaveAttribute("aria-checked", "true");
+    expect(blackRadio).toHaveAttribute("tabindex", "0");
+    expect(blackRadio).toHaveFocus();
+
+    fireEvent.keyDown(blackRadio, { key: "ArrowRight" });
     expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(systemRadio).toHaveFocus();
 
     fireEvent.keyDown(systemRadio, { key: "ArrowUp" });
+    expect(blackRadio).toHaveAttribute("aria-checked", "true");
+    expect(blackRadio).toHaveFocus();
+
+    fireEvent.keyDown(blackRadio, { key: "ArrowLeft" });
     expect(darkRadio).toHaveAttribute("aria-checked", "true");
     expect(darkRadio).toHaveFocus();
 
-    fireEvent.keyDown(darkRadio, { key: "ArrowLeft" });
-    expect(lightRadio).toHaveAttribute("aria-checked", "true");
-    expect(lightRadio).toHaveFocus();
-
-    fireEvent.keyDown(lightRadio, { key: "Home" });
+    fireEvent.keyDown(darkRadio, { key: "Home" });
     expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(systemRadio).toHaveFocus();
 
     fireEvent.keyDown(systemRadio, { key: "End" });
-    expect(darkRadio).toHaveAttribute("aria-checked", "true");
-    expect(darkRadio).toHaveFocus();
+    expect(blackRadio).toHaveAttribute("aria-checked", "true");
+    expect(blackRadio).toHaveFocus();
   });
 });
 

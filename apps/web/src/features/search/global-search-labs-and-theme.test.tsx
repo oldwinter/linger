@@ -76,6 +76,9 @@ describe("Global search Labs gating and Black theme copy", () => {
       }),
     ).toBeNull();
     expect(
+      within(defaultQuickNav).queryByRole("option", { name: "World Radio" }),
+    ).toBeNull();
+    expect(
       within(defaultQuickNav).queryByRole("option", { name: "Live Studio" }),
     ).toBeNull();
     defaultRender.unmount();
@@ -87,9 +90,12 @@ describe("Global search Labs gating and Black theme copy", () => {
     const expertQuickNav = screen.getByRole("region", {
       name: "Quick navigation",
     });
-    expect(within(expertQuickNav).getAllByRole("option")).toHaveLength(12);
+    expect(within(expertQuickNav).getAllByRole("option")).toHaveLength(13);
     expect(
       within(expertQuickNav).getByRole("option", { name: "Bot FM & Briefing" }),
+    ).toBeVisible();
+    expect(
+      within(expertQuickNav).getByRole("option", { name: "World Radio" }),
     ).toBeVisible();
     expect(
       within(expertQuickNav).getByRole("option", { name: "Live Studio" }),
@@ -105,6 +111,9 @@ describe("Global search Labs gating and Black theme copy", () => {
       within(simpleQuickNav).queryByRole("option", {
         name: "Bot FM & Briefing",
       }),
+    ).toBeNull();
+    expect(
+      within(simpleQuickNav).queryByRole("option", { name: "World Radio" }),
     ).toBeNull();
     expect(
       within(simpleQuickNav).queryByRole("option", { name: "Live Studio" }),

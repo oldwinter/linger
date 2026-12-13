@@ -94,7 +94,7 @@ describe("theme", () => {
     expect(document.documentElement.style.colorScheme).toBe("light");
   });
 
-  it("persists explicit light and dark preferences and ignores OS changes when overridden", () => {
+  it("persists explicit light, dark, and black preferences and ignores OS changes when overridden", () => {
     const scheme = mockColorScheme(false);
     initTheme();
 
@@ -103,33 +103,67 @@ describe("theme", () => {
     expect(getThemePreference()).toBe("dark");
     expect(getResolvedTheme()).toBe("dark");
     expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
 
     scheme.setDark(false);
     expect(getResolvedTheme()).toBe("dark");
+
+    setThemePreference("black");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("black");
+    expect(getThemePreference()).toBe("black");
+    expect(getResolvedTheme()).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBe("black");
+    expect(document.documentElement.style.colorScheme).toBe("dark");
+
+    scheme.setDark(false);
+    expect(getResolvedTheme()).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBe("black");
 
     setThemePreference("light");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
     expect(getResolvedTheme()).toBe("light");
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
 
     scheme.setDark(true);
     expect(getResolvedTheme()).toBe("light");
   });
 
-  it("cycles system -> dark -> light -> system directly and via linger:cycle-theme", () => {
+  it("cycles system -> dark -> black -> light -> system directly and via linger:cycle-theme", () => {
     mockColorScheme(false);
     initTheme();
 
     expect(cycleThemePreference()).toBe("dark");
     expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
+
+    window.dispatchEvent(new Event("linger:cycle-theme"));
+    expect(getThemePreference()).toBe("black");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBe("black");
 
     window.dispatchEvent(new Event("linger:cycle-theme"));
     expect(getThemePreference()).toBe("light");
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
 
     window.dispatchEvent(new Event("linger:cycle-theme"));
     expect(getThemePreference()).toBe("system");
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.dataset.themeVariant).toBeUndefined();
+  });
+
+  it("restores persisted black theme on init without losing the black surface variant", () => {
+    mockColorScheme(false);
+    localStorage.setItem(THEME_STORAGE_KEY, "black");
+    initTheme();
+
+    expect(getThemePreference()).toBe("black");
+    expect(getResolvedTheme()).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.themeVariant).toBe("black");
+    expect(document.documentElement.style.colorScheme).toBe("dark");
   });
 
   it("falls back to system for invalid stored values and reacts to cross-tab storage updates", () => {
@@ -187,6 +221,9 @@ describe("theme", () => {
       expect(setDesktopTheme).toHaveBeenLastCalledWith("system");
 
       setThemePreference("dark");
+      expect(setDesktopTheme).toHaveBeenLastCalledWith("dark");
+
+      setThemePreference("black");
       expect(setDesktopTheme).toHaveBeenLastCalledWith("dark");
 
       setThemePreference("light");
