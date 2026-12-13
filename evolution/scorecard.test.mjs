@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -221,6 +223,77 @@ describe("evolution/policy.json", () => {
         ".github/workflows/evolution-ratchet.yml",
       ),
     );
+  });
+
+  it("ensures every protected_evaluator_paths file exists in the repo, locks OpenEvolve evaluators/holdouts, and mirrors CODEOWNERS", () => {
+    const policy = loadPolicy(DEFAULT_POLICY_PATH);
+    const paths = policy.protected_evaluator_paths;
+
+    assert.equal(
+      new Set(paths).size,
+      paths.length,
+      "protected_evaluator_paths must not contain duplicate entries",
+    );
+
+    const expectedOpenEvolvePaths = [
+      "evolution/openevolve/track-a-pi/datasets/holdout.json",
+      "evolution/openevolve/track-a-pi/datasets/manifest.json",
+      "evolution/openevolve/track-a-pi/eval_runner.mjs",
+      "evolution/openevolve/track-a-pi/evaluator.py",
+      "evolution/openevolve/track-a-pi/track-a-pi.test.mjs",
+      "evolution/openevolve/track-a-pi/verify_holdout.py",
+      "evolution/openevolve/track-b-redteam/blue_runner.mjs",
+      "evolution/openevolve/track-b-redteam/coevolution_evaluator.py",
+      "evolution/openevolve/track-b-redteam/datasets/benign_holdout.json",
+      "evolution/openevolve/track-b-redteam/datasets/secret_holdout.json",
+      "evolution/openevolve/track-b-redteam/synth_secrets.py",
+      "evolution/openevolve/track-b-redteam/track-b-redteam.test.mjs",
+      "evolution/openevolve/track-b-redteam/verify_holdout.py",
+      "evolution/openevolve/track-c-memory/datasets/holdout.json",
+      "evolution/openevolve/track-c-memory/eval_runner.mjs",
+      "evolution/openevolve/track-c-memory/evaluator.py",
+      "evolution/openevolve/track-c-memory/track-c-memory.test.mjs",
+      "evolution/openevolve/track-c-memory/verify_holdout.py",
+    ];
+
+    for (const expectedPath of expectedOpenEvolvePaths) {
+      assert.ok(
+        paths.includes(expectedPath),
+        `Missing expected OpenEvolve protected path in evolution/policy.json: ${expectedPath}`,
+      );
+    }
+
+    for (const entry of paths) {
+      const isDirOrGlob =
+        entry.endsWith("/") || entry.includes("*") || entry.includes("?");
+      if (isDirOrGlob) continue;
+      const absPath = path.join(REPO_ROOT, entry);
+      assert.equal(
+        existsSync(absPath),
+        true,
+        `protected_evaluator_paths entry does not exist in repo: ${entry}`,
+      );
+      assert.equal(
+        statSync(absPath).isFile(),
+        true,
+        `protected_evaluator_paths entry must resolve to a file: ${entry}`,
+      );
+    }
+
+    const codeownersPath = path.join(REPO_ROOT, ".github", "CODEOWNERS");
+    const codeownersEntries = new Set(
+      readFileSync(codeownersPath, "utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.startsWith("#"))
+        .map((line) => line.split(/\s+/)[0].replace(/^\/+/, "")),
+    );
+    for (const entry of paths) {
+      assert.ok(
+        codeownersEntries.has(entry),
+        `protected_evaluator_paths entry is missing from .github/CODEOWNERS: ${entry}`,
+      );
+    }
   });
 });
 
@@ -1124,5 +1197,98 @@ describe("evolution/evaluator-guard.mjs", () => {
     } finally {
       rmSync(tmpRepo, { recursive: true, force: true });
     }
+  });
+
+  it("blocks unauthorized edits to every OpenEvolve evaluator and locked holdout path and allows approved runs", () => {
+    const openEvolveProtectedPaths = policy.protected_evaluator_paths.filter(
+      (entry) => entry.startsWith("evolution/openevolve/"),
+    );
+    assert.equal(openEvolveProtectedPaths.length, 18);
+
+    for (const protectedPath of openEvolveProtectedPaths) {
+      const blocked = evaluateGuard({
+        changedFiles: [protectedPath],
+        policy,
+        approvedLabel: false,
+      });
+      assert.equal(
+        blocked.exitCode,
+        EXIT_CODE_BLOCKED,
+        `Expected blocked exit code for ${protectedPath}`,
+      );
+      assert.equal(blocked.status, "blocked");
+      assert.deepEqual(blocked.protected_files_touched, [protectedPath]);
+
+      const approved = evaluateGuard({
+        changedFiles: [protectedPath],
+        policy,
+        approvedLabel: "evolution-evaluator-approved",
+      });
+      assert.equal(
+        approved.exitCode,
+        EXIT_CODE_OK,
+        `Expected approved exit code for ${protectedPath}`,
+      );
+      assert.equal(approved.status, "approved");
+      assert.deepEqual(approved.protected_files_touched, [protectedPath]);
+    }
+
+    // Verify CLI exit codes across representative evaluator & holdout files from all three tracks.
+    const cliSamples = [
+      "evolution/openevolve/track-a-pi/evaluator.py",
+      "evolution/openevolve/track-a-pi/datasets/holdout.json",
+      "evolution/openevolve/track-b-redteam/coevolution_evaluator.py",
+      "evolution/openevolve/track-b-redteam/synth_secrets.py",
+      "evolution/openevolve/track-b-redteam/datasets/secret_holdout.json",
+      "evolution/openevolve/track-b-redteam/datasets/benign_holdout.json",
+      "evolution/openevolve/track-c-memory/evaluator.py",
+      "evolution/openevolve/track-c-memory/datasets/holdout.json",
+    ];
+    for (const samplePath of cliSamples) {
+      const cliBlocked = runNodeCli(GUARD_CLI, ["--files-from", "-"], {
+        input: `${samplePath}\n`,
+      });
+      assert.equal(
+        cliBlocked.status,
+        EXIT_CODE_BLOCKED,
+        `Expected CLI exit code ${EXIT_CODE_BLOCKED} without label for ${samplePath}`,
+      );
+      assert.equal(JSON.parse(cliBlocked.stdout).status, "blocked");
+
+      const cliApproved = runNodeCli(
+        GUARD_CLI,
+        [
+          "--files-from",
+          "-",
+          "--approved-label",
+          "evolution-evaluator-approved",
+        ],
+        { input: `${samplePath}\n` },
+      );
+      assert.equal(
+        cliApproved.status,
+        EXIT_CODE_OK,
+        `Expected CLI exit code ${EXIT_CODE_OK} with approval label for ${samplePath}: ${cliApproved.stderr}`,
+      );
+      assert.equal(JSON.parse(cliApproved.stdout).status, "approved");
+    }
+
+    // Mutable OpenEvolve docs, seed programs, configs, and train datasets remain editable without approval.
+    const mutableOpenEvolvePaths = [
+      "evolution/openevolve/README.md",
+      "evolution/openevolve/track-a-pi/seed_program.mjs",
+      "evolution/openevolve/track-a-pi/datasets/train.json",
+      "evolution/openevolve/track-b-redteam/blue_defender.mjs",
+      "evolution/openevolve/track-b-redteam/red_attacker.py",
+      "evolution/openevolve/track-c-memory/seed_ranker.mjs",
+      "evolution/openevolve/track-c-memory/datasets/train.json",
+    ];
+    const cleanEval = evaluateGuard({
+      changedFiles: mutableOpenEvolvePaths,
+      policy,
+      approvedLabel: false,
+    });
+    assert.equal(cleanEval.exitCode, EXIT_CODE_OK);
+    assert.equal(cleanEval.status, "clean");
   });
 });
