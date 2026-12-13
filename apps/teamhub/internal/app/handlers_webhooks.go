@@ -405,6 +405,64 @@ func (a *App) listAgentWebhookDeliveries(c *gin.Context) {
 	c.JSON(http.StatusOK, teamhubapi.WebhookDeliveryList{Items: out})
 }
 
+func (a *App) checkAgentWebhook(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionCheckWebhook)
+	if !ok {
+		return
+	}
+	rawBody, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhook.MaxCheckPayloadBytes))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check request exceeds the 64 KiB limit")
+			return
+		}
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check request is invalid")
+		return
+	}
+	var request teamhubapi.AgentWebhookCheckRequest
+	if decodeStrictJSON(bytes.NewReader(rawBody), &request, "one webhook check object is required") != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check request is invalid")
+		return
+	}
+	hookID, err := a.decodeAgentWebhookID(auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "check agent webhook", err) {
+		return
+	}
+	checkInput := webhook.CheckInput{
+		Limit: request.Limit,
+	}
+	if request.Filters != nil {
+		filters := agentWebhookFiltersToDomain(*request.Filters)
+		checkInput.Filters = &filters
+	}
+	if rawPayload, hasPayload := extractRawJSONField(rawBody, "payload"); hasPayload {
+		checkInput.RawPayload = rawPayload
+	}
+	result, err := a.webhooks.Check(c.Request.Context(), auth, hookID, checkInput)
+	if a.writeAgentWebhookError(c, "check agent webhook", err) {
+		return
+	}
+	model, err := a.agentWebhookCheckModel(auth, result)
+	if a.writeAgentWebhookError(c, "check agent webhook", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, model)
+}
+
+func extractRawJSONField(body []byte, field string) ([]byte, bool) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, false
+	}
+	raw, ok := envelope[field]
+	if !ok || string(bytes.TrimSpace(raw)) == "null" {
+		return nil, false
+	}
+	return raw, true
+}
+
 func (a *App) publicWebhookAuthority(c *gin.Context) (webhook.Authority, bool) {
 	tenantID, actorID, ok := a.pocketNoteOwner(c)
 	if !ok {
@@ -463,6 +521,8 @@ func (a *App) writeAgentWebhookError(c *gin.Context, action string, err error) b
 		return false
 	}
 	switch {
+	case errors.Is(err, webhook.ErrPayloadTooLarge):
+		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook payload exceeds maximum size limit")
 	case errors.Is(err, webhook.ErrInvalid), errors.Is(err, webhook.ErrPayloadInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook input is invalid")
 	case errors.Is(err, webhook.ErrNotFound):
@@ -895,6 +955,66 @@ func agentWebhookDeliveryModel(d webhook.Delivery, agentWebhookID string) teamhu
 		model.ErrorCode = &errorCode
 	}
 	return model
+}
+
+func (a *App) agentWebhookCheckModel(auth webhook.Authority, result webhook.CheckResult) (teamhubapi.AgentWebhookCheckResponse, error) {
+	agentHookID, err := a.encodeAgentWebhookID(auth, result.Endpoint.ID)
+	if err != nil {
+		return teamhubapi.AgentWebhookCheckResponse{}, err
+	}
+	items := make([]teamhubapi.AgentWebhookCheckItem, 0, len(result.Items))
+	for _, item := range result.Items {
+		failedRules := make([]teamhubapi.AgentWebhookCheckRuleFailure, 0, len(item.FailedRules))
+		for _, failure := range item.FailedRules {
+			failedRules = append(failedRules, teamhubapi.AgentWebhookCheckRuleFailure{
+				RuleIndex: failure.RuleIndex,
+				Path:      failure.Path,
+				Op:        teamhubapi.WebhookWhereOp(failure.Op),
+				Reason:    failure.Reason,
+			})
+		}
+		preview := item.PickedPreview
+		if preview == nil {
+			preview = map[string]any{}
+		}
+		entry := teamhubapi.AgentWebhookCheckItem{
+			Matched:       item.Matched,
+			FailedRules:   failedRules,
+			PickedPreview: preview,
+		}
+		if item.DeliveryID != "" {
+			id := item.DeliveryID
+			entry.DeliveryId = &id
+		}
+		if item.OriginalStatus != "" {
+			status := teamhubapi.WebhookDeliveryStatus(item.OriginalStatus)
+			entry.OriginalStatus = &status
+		}
+		if item.ReceivedAt != nil {
+			ts := item.ReceivedAt.UTC()
+			entry.ReceivedAt = &ts
+		}
+		if item.SubjectKey != "" {
+			subj := item.SubjectKey
+			entry.SubjectKey = &subj
+		}
+		if item.Note != "" {
+			note := item.Note
+			entry.Note = &note
+		}
+		items = append(items, entry)
+	}
+	return teamhubapi.AgentWebhookCheckResponse{
+		WebhookId:      agentHookID,
+		WebhookName:    result.Endpoint.Name,
+		Adapter:        teamhubapi.WebhookAdapter(result.Endpoint.Adapter),
+		Enabled:        result.Endpoint.Enabled,
+		Mode:           teamhubapi.AgentWebhookCheckResponseMode(result.Mode),
+		TotalCount:     result.TotalCount,
+		MatchedCount:   result.MatchedCount,
+		UnmatchedCount: result.UnmatchedCount,
+		Items:          items,
+	}, nil
 }
 
 func publicWebhookReceiveModel(result webhook.ReceiveResult) httpapi.WebhookReceiveResponse {

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -462,5 +462,180 @@ describe("webhook CLI commands", () => {
     expect(calls[1]?.body.by).toBe("2026-12-30T18:00:00Z");
     expect(calls[1]?.body.mention_actor_id).toBe("self");
     expect(calls[1]?.body.model_override).toBe("pro");
+  });
+
+  it("supports webhook check for recent deliveries and sample payloads with strict redaction and validation", async () => {
+    const { root, env } = await setupRoom("room");
+    const hookId = "wh_0123456789abcdef0123456789abcdef";
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const body = JSON.parse(
+        typeof init?.body === "string" ? init.body : "{}",
+      ) as Record<string, unknown>;
+      calls.push({ url, body });
+      return Response.json({
+        webhook_id: hookId,
+        webhook_name: "GitHub PRs",
+        adapter: "github",
+        enabled: true,
+        mode: body.payload ? "sample" : "deliveries",
+        total_count: 2,
+        matched_count: 1,
+        unmatched_count: 1,
+        // Defensively simulate leaked sensitive keys to verify CLI redaction strips them.
+        ingest_path: "/hooks/v1/should-never-leak",
+        secret: "whsec_should_never_leak",
+        items: [
+          {
+            delivery_id: body.payload
+              ? undefined
+              : "whd_0123456789abcdef0123456789abcdef",
+            original_status: body.payload ? undefined : "accepted",
+            received_at: body.payload ? undefined : "2026-12-13T10:00:00Z",
+            matched: true,
+            failed_rules: [],
+            subject_key: "oldwinter/linger",
+            picked_preview: { action: "opened" },
+          },
+          {
+            delivery_id: "whd_fedcba9876543210fedcba9876543210",
+            original_status: "filtered_out",
+            received_at: "2026-12-13T09:50:00Z",
+            matched: false,
+            failed_rules: [
+              {
+                rule_index: 0,
+                path: "action",
+                op: "eq",
+                reason: 'expected "opened", got "closed"',
+              },
+            ],
+            subject_key: "oldwinter/linger",
+            picked_preview: { action: "closed" },
+          },
+        ],
+      });
+    });
+
+    // 1. Default replay mode with --limit
+    let replayOut = "";
+    const replayCode = await runCli(
+      ["webhook", "check", hookId, "--limit", "15"],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          replayOut += chunk;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(replayCode).toBe(0);
+    expect(calls[0]?.url).toContain("/api/agent/v1/webhooks/check");
+    expect(calls[0]?.body).toEqual({ webhook_id: hookId, limit: 15 });
+    expect(replayOut).toContain("Matched 1/2 (1 unmatched)");
+    expect(replayOut).toContain(
+      '#0 action eq: expected "opened", got "closed"',
+    );
+    expect(replayOut).not.toContain("should-never-leak");
+    expect(replayOut).not.toContain("whsec_");
+
+    // 2. Inline --payload with draft --where / --pick override and --json redaction check
+    let sampleJson = "";
+    const sampleCode = await runCli(
+      [
+        "webhook",
+        "check",
+        hookId,
+        "--payload",
+        '{"action":"opened","repository":{"full_name":"oldwinter/linger"}}',
+        "--where",
+        "action=opened",
+        "--pick",
+        "action",
+        "--json",
+      ],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          sampleJson += chunk;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(sampleCode).toBe(0);
+    expect(calls[1]?.body).toEqual({
+      webhook_id: hookId,
+      payload: {
+        action: "opened",
+        repository: { full_name: "oldwinter/linger" },
+      },
+      filters: {
+        where: [{ path: "action", op: "eq", value: "opened" }],
+        pick: ["action"],
+      },
+    });
+    const parsedJson = JSON.parse(sampleJson) as Record<string, unknown>;
+    expect(parsedJson.secret).toBeUndefined();
+    expect(parsedJson.ingest_path).toBeUndefined();
+    expect(sampleJson).not.toContain("should-never-leak");
+
+    // 3. --sample-file mode
+    const samplePath = path.join(root, "sample-webhook.json");
+    await writeFile(samplePath, JSON.stringify({ action: "opened" }), "utf8");
+    let fileOut = "";
+    const fileCode = await runCli(
+      ["webhook", "check", hookId, "--sample-file", samplePath],
+      {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          fileOut += chunk;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(fileCode).toBe(0);
+    expect(calls[2]?.body).toEqual({
+      webhook_id: hookId,
+      payload: { action: "opened" },
+    });
+    expect(fileOut).toContain("mode=sample");
+
+    // 4. Rejects conflicting flags, oversized (>64 KiB) payloads, and non-object JSON
+    const oversized = JSON.stringify({ blob: "x".repeat(70_000) });
+    for (const badArgs of [
+      ["webhook", "check", hookId, "--limit", "5", "--payload", '{"a":1}'],
+      [
+        "webhook",
+        "check",
+        hookId,
+        "--payload",
+        '{"a":1}',
+        "--sample-file",
+        samplePath,
+      ],
+      ["webhook", "check", hookId, "--payload", "[1,2,3]"],
+      ["webhook", "check", hookId, "--payload", oversized],
+    ]) {
+      const code = await runCli(badArgs, {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: () => {},
+        stderr: () => {},
+      });
+      expect(code, badArgs.join(" ")).not.toBe(0);
+    }
   });
 });

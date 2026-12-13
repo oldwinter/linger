@@ -252,16 +252,55 @@ describe("Phase 1A cloud prompt efficiency and prefix cache invariants", () => {
     expect(minimal).toContain("multi-step browsing/scraping/forms");
     expect(minimal).toContain("1-step browser checks inline");
 
-    // Zero net prompt bloat relative to Phase 1A compact/minimal prefix budgets
-    // (old OWN_BROWSER was 189 chars -> new guidance is 171 chars, -18 chars net).
+    // Keep compact prefix tightly bounded (Phase 1A baseline 14,038 chars plus
+    // ~320 chars for the Automation/Webhook/Look-Around decision tree).
     const compactBrowserLine = bundle.prefixes.meta.compact
       .split("\n")
       .find((line) => line.startsWith("- Browser work:"));
     expect(compactBrowserLine).toBeDefined();
     expect(compactBrowserLine!.length).toBeLessThanOrEqual(189);
-    expect(bundle.prefixes.meta.compact.length).toBeLessThan(14_038);
+    const compactAutomationLine = bundle.prefixes.meta.compact
+      .split("\n")
+      .find((line) => line.startsWith("- Automations ("));
+    expect(compactAutomationLine).toBeDefined();
+    expect(compactAutomationLine!.length).toBeLessThanOrEqual(700);
+    expect(bundle.prefixes.meta.compact.length).toBeLessThan(14_400);
     expect(bundle.prefixes.meta.minimal.length).toBeLessThan(
       bundle.prefixes.meta.compact.length,
     );
+  });
+
+  it("promotes teamhub automation with autonomous creation decision guidance across all tiers", () => {
+    const bundle = renderStaticPrefixBundle({
+      connectedApps: true,
+      permissionReview: true,
+    });
+
+    for (const tier of ["full", "compact"] as const) {
+      const prefix = bundle.prefixes.meta[tier];
+      expect(prefix, tier).not.toContain("delete it and create a new one");
+      expect(prefix, tier).toContain("teamhub automation");
+      expect(prefix, tier).toContain("routine");
+      expect(prefix, tier).toContain("trigger-options");
+      expect(prefix, tier).toContain("update <id>");
+      expect(prefix, tier).toContain("watch-pr");
+      expect(prefix, tier).toContain("watch-pr stop");
+      expect(prefix, tier).toContain("webhook create|list|deliveries|check");
+      expect(prefix, tier).toContain("LingerX UI");
+      expect(prefix, tier).toContain("agent look-around get|set|run");
+      expect(prefix, tier).toContain("--in 30m");
+      expect(prefix, tier).toContain("--at <RFC3339>");
+      expect(prefix, tier).toContain("--cron");
+      expect(prefix, tier).toContain("--precheck");
+      expect(prefix, tier).toContain("--model");
+      expect(prefix, tier).toContain("--wait-source github|linear|webhook");
+    }
+
+    const minimal = bundle.prefixes.meta.minimal;
+    expect(minimal).not.toContain("delete it and create a new one");
+    expect(minimal).toContain("automation (routine), webhook");
+    expect(minimal).toContain("teamhub capabilities search");
+    expect(minimal).toContain("automation trigger-options/update");
+    expect(minimal).toContain("webhook check");
   });
 });

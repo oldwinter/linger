@@ -33,6 +33,7 @@ const (
 	ActionRotateWebhook     = "rotate_webhook_secret"
 	ActionDeleteWebhook     = "delete_webhook"
 	ActionWebhookDeliveries = "list_webhook_deliveries"
+	ActionCheckWebhook      = "check_webhook"
 )
 
 const (
@@ -471,6 +472,109 @@ func (s *Service) ListDeliveries(ctx context.Context, auth Authority, hookID str
 		out = append(out, deliveryFromStore(row))
 	}
 	return out, nil
+}
+
+// Check performs a read-only dry-run of a webhook endpoint's declarative
+// where/pick/subject_from rules against either a caller-supplied sample JSON
+// payload or the endpoint's recent retained deliveries.
+func (s *Service) Check(ctx context.Context, auth Authority, hookID string, input CheckInput) (CheckResult, error) {
+	ep, err := s.Get(ctx, auth, hookID)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	filters := ep.Filters
+	if input.Filters != nil {
+		normalized, normErr := NormalizeFilterConfig(*input.Filters)
+		if normErr != nil {
+			return CheckResult{}, normErr
+		}
+		filters = normalized
+	}
+
+	if len(input.RawPayload) > 0 || input.Payload != nil {
+		var raw []byte
+		if len(input.RawPayload) > 0 {
+			raw = input.RawPayload
+		} else {
+			encoded, marshalErr := json.Marshal(input.Payload)
+			if marshalErr != nil {
+				return CheckResult{}, ErrPayloadInvalid
+			}
+			raw = encoded
+		}
+		doc, decErr := DecodeCheckPayload(raw)
+		if decErr != nil {
+			return CheckResult{}, decErr
+		}
+		matched, failures, subject, preview := EvaluateFilterCheck(doc, filters)
+		matchedCount := 0
+		if matched {
+			matchedCount = 1
+		}
+		return CheckResult{
+			Endpoint:       ep,
+			Mode:           "sample",
+			TotalCount:     1,
+			MatchedCount:   matchedCount,
+			UnmatchedCount: 1 - matchedCount,
+			Items: []CheckItem{{
+				Matched:       matched,
+				FailedRules:   failures,
+				SubjectKey:    subject,
+				PickedPreview: preview,
+			}},
+		}, nil
+	}
+
+	limit := DefaultCheckLimit
+	if input.Limit != nil {
+		if *input.Limit < 1 || *input.Limit > MaxListLimit {
+			return CheckResult{}, ErrInvalid
+		}
+		limit = *input.Limit
+	}
+	deliveries, err := s.ListDeliveries(ctx, auth, ep.ID, limit)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	items := make([]CheckItem, 0, len(deliveries))
+	matchedCount := 0
+	for _, delivery := range deliveries {
+		receivedAt := delivery.ReceivedAt.UTC()
+		doc := ExpandPickedSummary(delivery.PayloadSummary)
+		matched, failures, subject, preview := EvaluateFilterCheck(doc, filters)
+		note := ""
+		if len(delivery.PayloadSummary) == 0 {
+			switch delivery.Status {
+			case "signature_failed", "disabled", "rate_limited", "payload_invalid":
+				note = "delivery was rejected before payload parsing (" + delivery.Status + ")"
+			}
+		}
+		if subject == "" && delivery.SubjectKey != "" && filters.SubjectFrom == "" {
+			subject = delivery.SubjectKey
+		}
+		if matched {
+			matchedCount++
+		}
+		items = append(items, CheckItem{
+			DeliveryID:     delivery.ID,
+			OriginalStatus: delivery.Status,
+			ReceivedAt:     &receivedAt,
+			Matched:        matched,
+			FailedRules:    failures,
+			SubjectKey:     subject,
+			PickedPreview:  preview,
+			Note:           note,
+		})
+	}
+	return CheckResult{
+		Endpoint:       ep,
+		Mode:           "deliveries",
+		TotalCount:     len(items),
+		MatchedCount:   matchedCount,
+		UnmatchedCount: len(items) - matchedCount,
+		Items:          items,
+	}, nil
 }
 
 // Receive processes one public inbound webhook HTTP request: checks size,

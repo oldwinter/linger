@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -148,5 +149,67 @@ func TestAgentWebhookHandleFailsClosedWithoutServerKey(t *testing.T) {
 	}
 	if _, err := a.decodeAgentWebhookID(auth, "wh_0123456789abcdef0123456789abcdef"); !errors.Is(err, webhook.ErrSecretStorageUnavailable) {
 		t.Fatalf("decode without key err=%v want ErrSecretStorageUnavailable", err)
+	}
+}
+
+func TestAgentWebhookCheckModelUsesOpaqueHandleAndOmitsSecrets(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.Config{
+			SigningKey: "test-signing-key-seed-for-webhook-check",
+		},
+	}
+	auth := webhook.Authority{TenantID: "tenant_1", OwnerActorID: "actor_human"}
+	realID := "wh_0123456789abcdef0123456789abcdef"
+	now := time.Now().UTC()
+	model, err := a.agentWebhookCheckModel(auth, webhook.CheckResult{
+		Endpoint: webhook.Endpoint{
+			ID:      realID,
+			Name:    "PR Alerts",
+			Adapter: webhook.AdapterGitHub,
+			Enabled: true,
+		},
+		Mode:           "deliveries",
+		TotalCount:     2,
+		MatchedCount:   1,
+		UnmatchedCount: 1,
+		Items: []webhook.CheckItem{
+			{
+				DeliveryID:     "whd_1",
+				OriginalStatus: "accepted",
+				ReceivedAt:     &now,
+				Matched:        true,
+				FailedRules:    []webhook.WhereRuleFailure{},
+				SubjectKey:     "oldwinter/linger#42",
+				PickedPreview:  map[string]any{"action": "opened"},
+			},
+			{
+				DeliveryID:     "whd_2",
+				OriginalStatus: "filtered_out",
+				ReceivedAt:     &now,
+				Matched:        false,
+				FailedRules: []webhook.WhereRuleFailure{
+					{RuleIndex: 0, Path: "action", Op: "eq", Reason: "value did not equal expected rule value"},
+				},
+				PickedPreview: map[string]any{"action": "closed"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("agentWebhookCheckModel: %v", err)
+	}
+	if model.WebhookId == realID {
+		t.Fatalf("check model leaked raw webhook ID %q", realID)
+	}
+	encoded, err := json.Marshal(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(encoded)
+	for _, forbidden := range []string{realID, "ingest_path", "/hooks/v1/", "secret"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("webhook check JSON leaked forbidden token %q: %s", forbidden, raw)
+		}
 	}
 }

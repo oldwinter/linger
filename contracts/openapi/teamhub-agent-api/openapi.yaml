@@ -1063,6 +1063,66 @@ paths:
           $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
         default:
           $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/routines/get:
+    post:
+      tags: [Agent Business API]
+      operationId: getAgentRoutine
+      summary: Read one Routine in the current room or a Sponsor-owned specialist Agent's Direct Room
+      security:
+        - agentBearer: []
+      x-deadline-ms: 5000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentGetRoutineRequest"
+      responses:
+        "200":
+          description: The matching Routine with full configuration and recent trigger metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentRoutineResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/routines/trigger-options:
+    get:
+      tags: [Agent Business API]
+      operationId: getAgentRoutineTriggerOptions
+      summary: Discover available automation cadences, app listeners, once_wait event sources, and redacted inbound webhooks
+      security:
+        - agentBearer: []
+      x-deadline-ms: 5000
+      responses:
+        "200":
+          description: Available automation trigger options for the current room and owner.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentRoutineTriggerOptionsResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
   /api/agent/v1/agents/templates:
     post:
       tags: [Agent Business API]
@@ -1545,6 +1605,8 @@ paths:
     $ref: "../paths/agent-webhooks.yaml#/delete"
   /api/agent/v1/webhooks/deliveries:
     $ref: "../paths/agent-webhooks.yaml#/deliveries"
+  /api/agent/v1/webhooks/check:
+    $ref: "../paths/agent-webhooks.yaml#/check"
   /api/agent/v1/computer/browser-connection:
     $ref: "../paths/agent-browser-connection.yaml#/request"
   /api/agent/v1/computer/permissions/status:

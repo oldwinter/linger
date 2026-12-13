@@ -166,39 +166,155 @@ func LookupPath(doc map[string]any, path string) (any, bool) {
 // MatchWhere reports whether doc satisfies every rule in rules (logical AND).
 func MatchWhere(doc map[string]any, rules []WhereRule) bool {
 	for _, rule := range rules {
-		val, found := LookupPath(doc, rule.Path)
-		switch rule.Op {
-		case "exists":
-			if !found || val == nil {
-				return false
-			}
-		case "not_exists":
-			if found && val != nil {
-				return false
-			}
-		case "eq":
-			if !found || !scalarEqual(val, rule.Value) {
-				return false
-			}
-		case "neq":
-			if found && scalarEqual(val, rule.Value) {
-				return false
-			}
-		case "in":
-			if !found || !slices.ContainsFunc(rule.Values, func(candidate any) bool {
-				return scalarEqual(val, candidate)
-			}) {
-				return false
-			}
-		case "contains":
-			if !found || !valueContains(val, rule.Value) {
-				return false
-			}
-		default:
+		if ok, _ := evalWhereRule(doc, rule); !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// EvaluateWhere evaluates every rule in rules against doc using the exact same
+// semantics as MatchWhere and returns the full list of failing rules with safe,
+// concise explanations.
+func EvaluateWhere(doc map[string]any, rules []WhereRule) (bool, []WhereRuleFailure) {
+	failures := make([]WhereRuleFailure, 0)
+	for index, rule := range rules {
+		if ok, reason := evalWhereRule(doc, rule); !ok {
+			failures = append(failures, WhereRuleFailure{
+				RuleIndex: index,
+				Path:      rule.Path,
+				Op:        rule.Op,
+				Reason:    reason,
+			})
+		}
+	}
+	return len(failures) == 0, failures
+}
+
+func evalWhereRule(doc map[string]any, rule WhereRule) (bool, string) {
+	val, found := LookupPath(doc, rule.Path)
+	switch rule.Op {
+	case "exists":
+		if !found {
+			return false, "path not found"
+		}
+		if val == nil {
+			return false, "value is null"
+		}
+		return true, ""
+	case "not_exists":
+		if found && val != nil {
+			return false, "path exists with non-null value"
+		}
+		return true, ""
+	case "eq":
+		if !found {
+			return false, "path not found"
+		}
+		if !scalarEqual(val, rule.Value) {
+			return false, "value did not equal expected rule value"
+		}
+		return true, ""
+	case "neq":
+		if found && scalarEqual(val, rule.Value) {
+			return false, "value matched excluded rule value"
+		}
+		return true, ""
+	case "in":
+		if !found {
+			return false, "path not found"
+		}
+		if !slices.ContainsFunc(rule.Values, func(candidate any) bool {
+			return scalarEqual(val, candidate)
+		}) {
+			return false, "value not in allowed set"
+		}
+		return true, ""
+	case "contains":
+		if !found {
+			return false, "path not found"
+		}
+		if !valueContains(val, rule.Value) {
+			return false, "value did not contain expected substring or element"
+		}
+		return true, ""
+	default:
+		return false, "unsupported operator"
+	}
+}
+
+// DecodeCheckPayload decodes a dry-run sample JSON object after enforcing the
+// strict size cap and JSON nesting depth guard.
+func DecodeCheckPayload(raw []byte) (map[string]any, error) {
+	if len(raw) > MaxCheckPayloadBytes {
+		return nil, ErrPayloadTooLarge
+	}
+	return decodeWebhookObject(raw)
+}
+
+// ExpandPickedSummary reconstructs nested object paths from flattened dot-path
+// keys produced by ApplyPick so stored delivery payload_summary maps can be
+// replayed faithfully through LookupPath, EvaluateWhere, ApplyPick, and
+// ExtractSubject.
+func ExpandPickedSummary(summary map[string]any) map[string]any {
+	if len(summary) == 0 {
+		return map[string]any{}
+	}
+	expanded := make(map[string]any, len(summary))
+	for k, v := range summary {
+		if !strings.Contains(k, ".") {
+			expanded[k] = v
+		}
+	}
+	for k, v := range summary {
+		if !strings.Contains(k, ".") {
+			continue
+		}
+		segments := strings.Split(k, ".")
+		if len(segments) > maxPathDepth {
+			continue
+		}
+		valid := true
+		for _, seg := range segments {
+			if !pathSegmentPattern.MatchString(seg) {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		cursor := expanded
+		for i := 0; i < len(segments)-1; i++ {
+			seg := segments[i]
+			existing, ok := cursor[seg]
+			if ok {
+				nested, isMap := existing.(map[string]any)
+				if !isMap {
+					cursor = nil
+					break
+				}
+				cursor = nested
+				continue
+			}
+			child := make(map[string]any)
+			cursor[seg] = child
+			cursor = child
+		}
+		if cursor != nil {
+			cursor[segments[len(segments)-1]] = v
+		}
+	}
+	return expanded
+}
+
+// EvaluateFilterCheck dry-runs filters against doc using the real where, pick,
+// and subject_from evaluation engine without side effects.
+func EvaluateFilterCheck(doc map[string]any, filters FilterConfig) (bool, []WhereRuleFailure, string, map[string]any) {
+	matched, failures := EvaluateWhere(doc, filters.Where)
+	subject := ExtractSubject(doc, filters.SubjectFrom)
+	preview := ApplyPick(doc, filters.Pick)
+	return matched, failures, subject, preview
 }
 
 // ApplyPick projects doc to the requested dot-separated paths when paths is

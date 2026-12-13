@@ -216,7 +216,9 @@ func RunAloneMessage(confirm string) string {
 }
 
 // teamhubCommand returns the longest allowed command path the words start
-// with, or nil.
+// with, or nil. When the matched command has conditional judge_flags (such as
+// --precheck on automation/routine create/update), any matching argument token
+// returns nil so the invocation falls through to the permission reviewer.
 func teamhubCommand(words []string, commands []TeamHubCommand) *TeamHubCommand {
 	if len(words) > 1 && isMutatingTeamHubHerdrCorePath(words[1:]) {
 		return nil
@@ -228,10 +230,31 @@ func teamhubCommand(words []string, commands []TeamHubCommand) *TeamHubCommand {
 			match = &commands[index]
 		}
 	}
-	if match != nil && isMutatingTeamHubHerdrCorePath(match.Path) {
+	if match == nil {
+		return nil
+	}
+	if isMutatingTeamHubHerdrCorePath(match.Path) {
+		return nil
+	}
+	if teamhubArgsHaveJudgedFlag(words[1+len(match.Path):], effectiveTeamHubJudgeFlags(match.Path, match.JudgeFlags)) {
 		return nil
 	}
 	return match
+}
+
+func teamhubArgsHaveJudgedFlag(args, judgeFlags []string) bool {
+	if len(judgeFlags) == 0 || len(args) == 0 {
+		return false
+	}
+	for _, arg := range args {
+		lower := strings.ToLower(arg)
+		for _, flag := range judgeFlags {
+			if lower == flag || strings.HasPrefix(lower, flag+"=") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type shellStep struct {

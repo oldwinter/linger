@@ -36,6 +36,8 @@ const (
 	MaxNameRunes            = 120
 	DefaultListLimit        = 50
 	MaxListLimit            = 100
+	DefaultCheckLimit       = 20
+	MaxCheckPayloadBytes    = 64 << 10
 	MaxPayloadSummaryBytes  = 8192
 	DedupeWindow            = 24 * time.Hour
 )
@@ -63,6 +65,18 @@ func ValidAdapter(adapter Adapter) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// AllAdapters returns the six supported inbound webhook adapters in canonical order.
+func AllAdapters() []Adapter {
+	return []Adapter{
+		AdapterStandard,
+		AdapterGitHub,
+		AdapterSentry,
+		AdapterLinear,
+		AdapterPagerDuty,
+		AdapterStripe,
 	}
 }
 
@@ -168,4 +182,42 @@ type ReceiveResult struct {
 	TriggeredRoutineID string   `json:"triggered_routine_id,omitempty"`
 	MessageID          string   `json:"message_id,omitempty"`
 	Duplicate          bool     `json:"duplicate,omitempty"`
+}
+
+// WhereRuleFailure explains why a single declarative where rule did not match.
+type WhereRuleFailure struct {
+	RuleIndex int    `json:"rule_index"`
+	Path      string `json:"path"`
+	Op        string `json:"op"`
+	Reason    string `json:"reason"`
+}
+
+// CheckInput configures a read-only dry-run filter check for one webhook endpoint.
+type CheckInput struct {
+	Limit      *int
+	RawPayload []byte
+	Payload    map[string]any
+	Filters    *FilterConfig
+}
+
+// CheckItem records the dry-run evaluation of one stored delivery or sample payload.
+type CheckItem struct {
+	DeliveryID     string             `json:"delivery_id,omitempty"`
+	OriginalStatus string             `json:"original_status,omitempty"`
+	ReceivedAt     *time.Time         `json:"received_at,omitempty"`
+	Matched        bool               `json:"matched"`
+	FailedRules    []WhereRuleFailure `json:"failed_rules"`
+	SubjectKey     string             `json:"subject_key,omitempty"`
+	PickedPreview  map[string]any     `json:"picked_preview"`
+	Note           string             `json:"note,omitempty"`
+}
+
+// CheckResult summarizes a read-only dry-run filter check without secrets or callback URLs.
+type CheckResult struct {
+	Endpoint       Endpoint    `json:"endpoint"`
+	Mode           string      `json:"mode"`
+	TotalCount     int         `json:"total_count"`
+	MatchedCount   int         `json:"matched_count"`
+	UnmatchedCount int         `json:"unmatched_count"`
+	Items          []CheckItem `json:"items"`
 }

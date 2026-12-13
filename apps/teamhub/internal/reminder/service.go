@@ -154,6 +154,21 @@ func (s *Service) List(ctx context.Context, authority Authority, cursor string, 
 	return s.listRoomReminders(ctx, store.New(s.pool), authority.TenantID, authority.RoomID, cursor, limit)
 }
 
+// Get returns one Routine living in authority.RoomID.
+func (s *Service) Get(ctx context.Context, authority Authority, routineID string) (Reminder, error) {
+	routineID = strings.TrimSpace(routineID)
+	if routineID == "" {
+		return Reminder{}, ErrInvalid
+	}
+	record, err := store.New(s.pool).GetRoomReminder(ctx, store.GetRoomReminderParams{
+		ID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
+	})
+	if err != nil {
+		return Reminder{}, notFound(err)
+	}
+	return reminderFromRecord(record), nil
+}
+
 // ListForTenantHuman returns Routines across every non-deleted Room in tenantID
 // where accountID currently participates as a Human member.
 func (s *Service) ListForTenantHuman(ctx context.Context, accountID, tenantID string, filter TenantListFilter) (Page, error) {

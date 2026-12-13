@@ -341,6 +341,300 @@ func (s *Service) ListForTargetAgent(
 	return s.listRoomReminders(ctx, queries, auth.TenantID, direct.ID, cursor, limit)
 }
 
+// GetForTargetAgent reads one Routine living in the target specialist Agent's
+// Direct Room with the shared Sponsor, enforcing the same Sponsor boundary as
+// ListForTargetAgent.
+func (s *Service) GetForTargetAgent(
+	ctx context.Context,
+	auth agentauth.Authorization,
+	targetAgentActorID, routineID string,
+) (Reminder, error) {
+	targetAgentActorID, err := validateCrossAgentContext(auth, targetAgentActorID)
+	if err != nil {
+		return Reminder{}, err
+	}
+	routineID = strings.TrimSpace(routineID)
+	if routineID == "" {
+		return Reminder{}, ErrInvalid
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Reminder{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if err := agentcredential.RevalidateInTx(ctx, tx, *auth.Principal); err != nil {
+		if errors.Is(err, agentcredential.ErrInvalid) {
+			return Reminder{}, ErrNotFound
+		}
+		return Reminder{}, err
+	}
+	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
+	if err != nil {
+		return Reminder{}, err
+	}
+	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
+		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && direct.DeletionStartedAt.Valid) {
+		return Reminder{}, ErrNotFound
+	}
+	if err != nil {
+		return Reminder{}, err
+	}
+	record, err := queries.GetRoomReminder(ctx, store.GetRoomReminderParams{
+		ID: routineID, TenantID: auth.TenantID, RoomID: direct.ID,
+	})
+	if err != nil {
+		return Reminder{}, notFound(err)
+	}
+	return reminderFromRecord(record), nil
+}
+
+// UpsertWatchPRForTargetAgent provisions or replaces a composite watch-pr
+// Routine in the target specialist Agent's Direct Room with the shared Sponsor,
+// enforcing the same strict Sponsor boundary as CreateForTargetAgent.
+func (s *Service) UpsertWatchPRForTargetAgent(
+	ctx context.Context,
+	auth agentauth.Authorization,
+	targetAgentActorID, key string,
+	requestHash []byte,
+	input WatchPRUpsertInput,
+) (Result, error) {
+	targetAgentActorID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
+	if err != nil {
+		return Result{}, err
+	}
+	if input.MentionActorID == nil || strings.TrimSpace(*input.MentionActorID) == "" || strings.TrimSpace(*input.MentionActorID) == "self" {
+		target := targetAgentActorID
+		input.MentionActorID = &target
+	} else if strings.TrimSpace(*input.MentionActorID) != targetAgentActorID {
+		return Result{}, ErrMentionInvalid
+	} else {
+		target := targetAgentActorID
+		input.MentionActorID = &target
+	}
+	normalized, err := s.normalizeWatchPRUpsertInput(input)
+	if err != nil {
+		return Result{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, targetAgentActorID); err != nil {
+		return Result{}, err
+	}
+	if err := agentcredential.RevalidateInTx(ctx, tx, *auth.Principal); err != nil {
+		if errors.Is(err, agentcredential.ErrInvalid) {
+			return Result{}, ErrNotFound
+		}
+		return Result{}, err
+	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
+		return Result{}, err
+	}
+
+	replayKey := idempotency.AgentKey(auth.AgentActorID, "watchPR:target:"+targetAgentActorID+":"+normalized.state.PRSubject, key)
+	if err := idempotency.Lock(ctx, tx, replayKey); err != nil {
+		return Result{}, err
+	}
+	stored, replayed, err := idempotency.Lookup(ctx, tx, replayKey, requestHash)
+	if errors.Is(err, idempotency.ErrConflict) {
+		return Result{}, ErrIdempotencyConflict
+	}
+	if err != nil {
+		return Result{}, err
+	}
+
+	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
+	if err != nil {
+		return Result{}, err
+	}
+	if replayed {
+		return replayOf(stored, tx.Commit(ctx))
+	}
+
+	direct, err := roomcreation.OpenOrCreateDirectRoom(ctx, queries, roomcreation.DirectSpec{
+		TenantID: auth.TenantID,
+		Human:    resolved.sponsor,
+		Agent:    resolved.targetActor,
+		Name:     resolved.targetActor.DisplayName,
+	})
+	if errors.Is(err, roomcreation.ErrDirectRoomDeleting) {
+		return Result{}, ErrConflict
+	}
+	if errors.Is(err, roomcreation.ErrInvalid) || errors.Is(err, roomcreation.ErrAgentUnavailable) || errors.Is(err, roomcreation.ErrAgentSponsorRequired) {
+		return Result{}, ErrForbidden
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	if err := agentruntimestate.EnsurePerRoomMetaContexts(ctx, queries, resolved.targetActor.ID); err != nil {
+		return Result{}, err
+	}
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+direct.Room.ID); err != nil {
+		return Result{}, err
+	}
+	if _, err := queries.LockActiveRoomForMutation(ctx, direct.Room.ID); err != nil {
+		return Result{}, notFound(err)
+	}
+
+	targetAuthority := Authority{
+		TenantID:  auth.TenantID,
+		RoomID:    direct.Room.ID,
+		ActorID:   auth.AgentActorID,
+		Principal: auth.Principal,
+	}
+	result, err := s.upsertWatchPRTx(ctx, tx, queries, targetAuthority, normalized)
+	if err != nil {
+		return Result{}, err
+	}
+	body, err := json.Marshal(result.Value)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := idempotency.Save(ctx, tx, replayKey, requestHash, idempotency.Record{
+		ResourceID: result.Value.ID, Status: result.Status, Body: body,
+	}); err != nil {
+		return Result{}, err
+	}
+	return result, tx.Commit(ctx)
+}
+
+// StopWatchPRForTargetAgent cancels active composite watch-pr Routines in the
+// target specialist Agent's Direct Room with the shared Sponsor, enforcing the
+// same Sponsor boundary as UpdateForTargetAgent. It never creates a Direct Room
+// if none exists yet.
+func (s *Service) StopWatchPRForTargetAgent(
+	ctx context.Context,
+	auth agentauth.Authorization,
+	targetAgentActorID, key string,
+	requestHash []byte,
+	input WatchPRStopInput,
+) (WatchPRStopResult, error) {
+	targetAgentActorID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+	prSubject, err := NormalizePRSubject(input.PR)
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+	var mention *string
+	if input.MentionActorID != nil {
+		trimmed := strings.TrimSpace(*input.MentionActorID)
+		if trimmed == "self" {
+			target := targetAgentActorID
+			mention = &target
+		} else if trimmed != "" {
+			mention = &trimmed
+		}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, targetAgentActorID); err != nil {
+		return WatchPRStopResult{}, err
+	}
+	if err := agentcredential.RevalidateInTx(ctx, tx, *auth.Principal); err != nil {
+		if errors.Is(err, agentcredential.ErrInvalid) {
+			return WatchPRStopResult{}, ErrNotFound
+		}
+		return WatchPRStopResult{}, err
+	}
+	if err := rejectCrossAgentExternalNonOwnerInTx(ctx, queries, auth); err != nil {
+		return WatchPRStopResult{}, err
+	}
+
+	replayKey := idempotency.AgentKey(auth.AgentActorID, "stopWatchPR:target:"+targetAgentActorID+":"+prSubject, key)
+	if err := idempotency.Lock(ctx, tx, replayKey); err != nil {
+		return WatchPRStopResult{}, err
+	}
+	stored, replayed, err := idempotency.Lookup(ctx, tx, replayKey, requestHash)
+	if errors.Is(err, idempotency.ErrConflict) {
+		return WatchPRStopResult{}, ErrIdempotencyConflict
+	}
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+
+	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+	if replayed {
+		res, err := replayOf(stored, tx.Commit(ctx))
+		if err != nil {
+			return WatchPRStopResult{}, err
+		}
+		return watchPRStopResultFromReminderResult(prSubject, res), nil
+	}
+
+	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
+		TenantID: auth.TenantID, HumanActorID: resolved.sponsor.ID, AgentActorID: resolved.targetActor.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && direct.DeletionStartedAt.Valid) {
+		empty := Result{Status: http.StatusOK}
+		body, marshalErr := json.Marshal(empty.Value)
+		if marshalErr != nil {
+			return WatchPRStopResult{}, marshalErr
+		}
+		if err := idempotency.Save(ctx, tx, replayKey, requestHash, idempotency.Record{
+			ResourceID: "", Status: empty.Status, Body: body,
+		}); err != nil {
+			return WatchPRStopResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return WatchPRStopResult{}, err
+		}
+		return watchPRStopResultFromReminderResult(prSubject, empty), nil
+	}
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+direct.ID); err != nil {
+		return WatchPRStopResult{}, err
+	}
+	if _, err := queries.LockActiveRoomForMutation(ctx, direct.ID); err != nil {
+		return WatchPRStopResult{}, notFound(err)
+	}
+
+	targetAuthority := Authority{
+		TenantID:  auth.TenantID,
+		RoomID:    direct.ID,
+		ActorID:   auth.AgentActorID,
+		Principal: auth.Principal,
+	}
+	res, err := s.stopWatchPRTx(ctx, queries, targetAuthority, prSubject, mention)
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+	body, err := json.Marshal(res.Value)
+	if err != nil {
+		return WatchPRStopResult{}, err
+	}
+	if err := idempotency.Save(ctx, tx, replayKey, requestHash, idempotency.Record{
+		ResourceID: res.Value.ID, Status: res.Status, Body: body,
+	}); err != nil {
+		return WatchPRStopResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return WatchPRStopResult{}, err
+	}
+	return watchPRStopResultFromReminderResult(prSubject, res), nil
+}
+
 // UpdateForTargetAgent patches, pauses, or enables a Routine living in the
 // target specialist Agent's Direct Room with the shared Sponsor.
 func (s *Service) UpdateForTargetAgent(

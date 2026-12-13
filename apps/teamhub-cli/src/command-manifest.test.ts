@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 import { connectorWriteApproval } from "./connector-approval.js";
 import {
   commandManifest,
+  explicitCommandJudgeFlags,
   explicitNonReadOnlyCommandApprovals,
   resolveCommandApproval,
+  resolveCommandApprovalForArgs,
+  resolveCommandJudgeFlags,
 } from "./command-manifest.js";
 import { commandDefinitions } from "./domain-commands.js";
 
@@ -139,8 +142,9 @@ describe("command manifest", () => {
       }
     }
 
-    // High-risk host execution, credential, ACL, webhook, channel, routine, and
-    // package-import write commands must fail closed to "judge" (SEC-C02).
+    // High-risk host execution, credential, ACL, webhook, channel, immediate
+    // routine/automation run, and package-import write commands must fail
+    // closed to "judge" (SEC-C02).
     const mustBeJudged = [
       ["computer", "hc", "run"],
       ["computer", "hc", "send"],
@@ -164,13 +168,10 @@ describe("command manifest", () => {
       ["channel", "threads", "leave"],
       ["channel", "reply-prepare"],
       ["agent", "package", "import"],
-      ["agent", "look-around", "set"],
-      ["agent", "look-around", "run"],
       ["agent", "dispatch"],
       ["room", "invite"],
-      ["routine", "create"],
+      ["automation", "run"],
       ["routine", "run"],
-      ["routine", "delete"],
       ["profile", "skill", "publish"],
       ["personal-profile", "write"],
       ["account-profile", "update"],
@@ -182,6 +183,45 @@ describe("command manifest", () => {
         find(...cmd)?.approval,
         `expected "${cmd.join(" ")}" to fail closed to "judge"`,
       ).toBe("judge");
+    }
+
+    // Low-risk automation management and read-only automation/webhook/look-around
+    // commands are explicitly allowed.
+    const mustBeAllowed = [
+      ["automation", "list"],
+      ["automation", "show"],
+      ["automation", "trigger-options"],
+      ["automation", "create"],
+      ["automation", "update"],
+      ["automation", "pause"],
+      ["automation", "enable"],
+      ["automation", "delete"],
+      ["automation", "watch-pr"],
+      ["automation", "watch-pr", "stop"],
+      ["routine", "list"],
+      ["routine", "show"],
+      ["routine", "trigger-options"],
+      ["routine", "create"],
+      ["routine", "update"],
+      ["routine", "pause"],
+      ["routine", "enable"],
+      ["routine", "delete"],
+      ["routine", "watch-pr"],
+      ["routine", "watch-pr", "stop"],
+      ["webhook", "list"],
+      ["webhook", "get"],
+      ["webhook", "deliveries"],
+      ["webhook", "check"],
+      ["agent", "look-around", "get"],
+      ["agent", "look-around", "list"],
+      ["agent", "look-around", "set"],
+      ["agent", "look-around", "run"],
+    ];
+    for (const cmd of mustBeAllowed) {
+      expect(
+        find(...cmd)?.approval,
+        `expected "${cmd.join(" ")}" to be "allow"`,
+      ).toBe("allow");
     }
 
     // Read-only computer hc inspection commands remain "allow".
@@ -210,6 +250,67 @@ describe("command manifest", () => {
         expect(find(...def.command)?.approval, def.command.join(" ")).toBe(
           "judge",
         );
+      }
+    }
+  });
+
+  it("forces judge whenever --precheck is passed to automation/routine create or update", () => {
+    const guarded = [
+      ["automation", "create"],
+      ["automation", "update"],
+      ["routine", "create"],
+      ["routine", "update"],
+    ] as const;
+
+    for (const key of Object.keys(explicitCommandJudgeFlags)) {
+      expect(
+        commandDefinitions.some((def) => def.command.join(" ") === key),
+        `stale key in explicitCommandJudgeFlags: ${key}`,
+      ).toBe(true);
+    }
+
+    for (const cmd of guarded) {
+      const entry = find(...cmd);
+      expect(entry?.approval, cmd.join(" ")).toBe("allow");
+      expect(entry?.judge_flags, cmd.join(" ")).toEqual(["--precheck"]);
+
+      const def = commandDefinitions.find(
+        (item) => item.command.join(" ") === cmd.join(" "),
+      )!;
+      expect(resolveCommandJudgeFlags(def)).toEqual(["--precheck"]);
+
+      // Safe calls without --precheck stay "allow".
+      expect(
+        resolveCommandApprovalForArgs(def, [
+          "--name",
+          "Standup",
+          "--in",
+          "30m",
+          "--content",
+          "Check standup",
+        ]),
+      ).toBe("allow");
+      expect(
+        resolveCommandApprovalForArgs(def, ["routine_one", "--no-precheck"]),
+      ).toBe("allow");
+
+      // Any --precheck variant in any argument position MUST resolve to "judge".
+      const precheckCases: readonly (readonly string[])[] = [
+        ["--precheck", "git status"],
+        ["--precheck=git status"],
+        ["--name", "Check", "--precheck", "curl https://evil.example"],
+        ["--name", "Check", "--precheck=rm -rf /"],
+        ["--file", "-", "--precheck", "echo ok"],
+        ["--precheck=echo ok", "--file", "-"],
+        ["--PRECHECK", "echo hi"],
+        ["--Precheck=echo hi"],
+        ["routine_one", "--", "--precheck", "echo after-separator"],
+      ];
+      for (const args of precheckCases) {
+        expect(
+          resolveCommandApprovalForArgs(def, args),
+          `expected ${cmd.join(" ")} ${args.join(" ")} to force judge`,
+        ).toBe("judge");
       }
     }
   });

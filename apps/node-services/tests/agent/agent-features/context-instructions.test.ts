@@ -230,7 +230,7 @@ describe("execution Context instructions", () => {
         expect(withoutApps).toContain("<tool-approval-protocol>");
       }
       if (scene.contextKind === "meta") {
-        expect(withoutApps).toContain("- Routines:");
+        expect(withoutApps).toContain("- Automations (");
       }
     },
   );
@@ -572,7 +572,7 @@ describe("static prompt prefix stability", () => {
       expect(specialistDirect).toContain("teamhub task create --agent-id");
       expect(specialistDirect).toContain("teamhub agent dispatch");
       expect(specialistDirect).toContain(
-        "teamhub routine create --target-agent-id",
+        "teamhub automation create --target-agent-id",
       );
       expect(specialistDirect).toContain("teamhub agent look-around");
       expect(specialistDirect).toContain(
@@ -767,7 +767,7 @@ describe("16K minimal instruction tier", () => {
     expect(specialistDirect).toContain("teamhub agent dispatch --help");
     expect(specialistDirect).toContain("teamhub task create --agent-id");
     expect(specialistDirect).toContain(
-      "teamhub routine create --target-agent-id",
+      "teamhub automation create --target-agent-id",
     );
     expect(specialistDirect).toContain("teamhub agent look-around --help");
     expect(specialistDirect).not.toContain("collaborate");

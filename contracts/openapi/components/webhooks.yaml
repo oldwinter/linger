@@ -352,3 +352,102 @@ components:
           const: true
         webhook_id:
           $ref: "#/components/schemas/WebhookId"
+    AgentWebhookCheckRequest:
+      type: object
+      additionalProperties: false
+      required: [webhook_id]
+      properties:
+        webhook_id:
+          $ref: "#/components/schemas/WebhookId"
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Number of recent retained deliveries to dry-run (default 20). Ignored when payload is provided.
+        payload:
+          type: object
+          additionalProperties: true
+          description: Optional single sample JSON object to dry-run instead of replaying recent deliveries.
+        filters:
+          $ref: "#/components/schemas/WebhookFilters"
+          description: Optional filter rules override to dry-run; defaults to the endpoint's saved filters.
+    AgentWebhookCheckRuleFailure:
+      type: object
+      additionalProperties: false
+      required: [rule_index, path, op, reason]
+      properties:
+        rule_index:
+          type: integer
+          minimum: 0
+        path:
+          type: string
+        op:
+          $ref: "#/components/schemas/WebhookWhereOp"
+        reason:
+          type: string
+          maxLength: 256
+    AgentWebhookCheckItem:
+      type: object
+      additionalProperties: false
+      required: [matched, failed_rules, picked_preview]
+      properties:
+        delivery_id:
+          $ref: "#/components/schemas/WebhookDeliveryId"
+        original_status:
+          $ref: "#/components/schemas/WebhookDeliveryStatus"
+        received_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        matched:
+          type: boolean
+        failed_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWebhookCheckRuleFailure"
+        subject_key:
+          type: string
+          maxLength: 512
+        picked_preview:
+          type: object
+          additionalProperties: true
+        note:
+          type: string
+          maxLength: 256
+    AgentWebhookCheckResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - webhook_id
+        - webhook_name
+        - adapter
+        - enabled
+        - mode
+        - total_count
+        - matched_count
+        - unmatched_count
+        - items
+      properties:
+        webhook_id:
+          $ref: "#/components/schemas/WebhookId"
+          description: Opaque Agent API handle for this webhook endpoint; never the raw inbound hook ID.
+        webhook_name:
+          type: string
+        adapter:
+          $ref: "#/components/schemas/WebhookAdapter"
+        enabled:
+          type: boolean
+        mode:
+          type: string
+          enum: [deliveries, sample]
+        total_count:
+          type: integer
+          minimum: 0
+        matched_count:
+          type: integer
+          minimum: 0
+        unmatched_count:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWebhookCheckItem"

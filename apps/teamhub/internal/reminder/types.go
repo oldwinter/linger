@@ -12,9 +12,10 @@ import (
 const (
 	maxNameRunes   = 120
 	maxPromptRunes = 50000
-	// maxRemindersPerRoom bounds a Room's Routines: recurring ones while they
+	// MaxRemindersPerRoom bounds a Room's Routines: recurring ones while they
 	// exist and one-shot ones until they fire.
-	maxRemindersPerRoom = 100
+	MaxRemindersPerRoom = 100
+	maxRemindersPerRoom = MaxRemindersPerRoom
 	defaultListLimit    = 50
 	maxListLimit        = 100
 )

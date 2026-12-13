@@ -134,7 +134,12 @@ const cronScheduleSchema = z
     "Repeat on a standard 5-field cron schedule evaluated in timezone (defaults to UTC).",
   );
 
-const waitEventSourceSchema = z.enum(["github", "linear", "webhook"]);
+const waitEventSourceSchema = z.enum([
+  "github",
+  "linear",
+  "webhook",
+  "quota_reset",
+]);
 
 const onceWaitScheduleSchema = z
   .object({
@@ -168,8 +173,9 @@ const onceWaitScheduleSchema = z
     run_at: z
       .string()
       .datetime({ offset: true })
+      .optional()
       .describe(
-        "Future deadline in RFC 3339 with offset; fires at deadline if no matching event arrives first.",
+        "Optional future deadline in RFC 3339 with offset; when omitted, TeamHub applies the default TTL (30 days).",
       ),
     timezone: timezoneSchema.optional(),
   })
@@ -288,6 +294,9 @@ export const routineSchema = z
   .object({
     id: teamHubIdSchema.describe("Stable Routine id."),
     room_id: teamHubIdSchema.optional().describe("Room holding this Routine."),
+    created_by_actor_id: teamHubIdSchema
+      .optional()
+      .describe("Actor who created this Routine."),
     name: z.string().min(1).max(120).describe("Routine name."),
     instruction: z
       .string()

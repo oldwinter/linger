@@ -1996,6 +1996,9 @@ components:
         room_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Room where this Routine lives, including the resolved Direct Room when provisioned via target_agent_id.
+        created_by_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Actor who created this Routine.
         name:
           type: string
           minLength: 1
@@ -2267,6 +2270,12 @@ components:
         mention_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Agent actor woken on PR events; defaults to self.
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), TeamHub provisions the PR watch in that Specialist Agent's Direct
+            Room with the Sponsor and wakes that Specialist Agent.
         model_override:
           type: string
           minLength: 1
@@ -2313,6 +2322,11 @@ components:
           maxLength: 512
         mention_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), stops the PR watch in that Specialist Agent's Direct Room with the Sponsor.
     AgentStopWatchPrRoutineResponse:
       type: object
       additionalProperties: false
@@ -2330,3 +2344,209 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         routine:
           $ref: "#/components/schemas/AgentRoutine"
+    AgentGetRoutineRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - routine_id
+      properties:
+        routine_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), reads the Routine from that Specialist Agent's Direct Room with the Sponsor.
+    AgentRoutineCadenceOption:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - description
+        - cli_flags
+        - requires_timezone
+      properties:
+        kind:
+          type: string
+          enum:
+            - daily
+            - weekly
+            - every_n_minutes
+            - cron
+            - once
+            - once_wait
+            - watch_pr
+        description:
+          type: string
+        cli_flags:
+          type: array
+          items:
+            type: string
+        requires_timezone:
+          type: boolean
+    AgentRoutineTriggerLimits:
+      type: object
+      additionalProperties: false
+      required:
+        - min_interval_minutes
+        - max_interval_minutes
+        - interval_step_minutes
+        - max_routines_per_room
+        - once_wait_default_ttl_seconds
+        - watch_pr_default_ttl_seconds
+        - watch_pr_max_ttl_seconds
+        - watch_pr_default_max_attempts
+        - watch_pr_max_attempts
+      properties:
+        min_interval_minutes:
+          type: integer
+          minimum: 1
+        max_interval_minutes:
+          type: integer
+          minimum: 1
+        interval_step_minutes:
+          type: integer
+          minimum: 1
+        max_routines_per_room:
+          type: integer
+          minimum: 1
+        once_wait_default_ttl_seconds:
+          type: integer
+          minimum: 1
+        watch_pr_default_ttl_seconds:
+          type: integer
+          minimum: 1
+        watch_pr_max_ttl_seconds:
+          type: integer
+          minimum: 1
+        watch_pr_default_max_attempts:
+          type: integer
+          minimum: 1
+        watch_pr_max_attempts:
+          type: integer
+          minimum: 1
+    AgentRoutineAppListenerOption:
+      type: object
+      additionalProperties: false
+      required:
+        - app
+        - connected
+        - active_listener_count
+        - listener_enabled
+      properties:
+        app:
+          type: string
+          enum:
+            - gmail
+            - outlook
+            - google_calendar
+            - outlook_calendar
+            - slack
+            - feishu_mail
+        connected:
+          type: boolean
+        active_listener_count:
+          type: integer
+          minimum: 0
+        listener_enabled:
+          type: boolean
+    AgentRoutineOnceWaitEventKindOption:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - description
+      properties:
+        kind:
+          type: string
+        description:
+          type: string
+    AgentRoutineOnceWaitSourceOption:
+      type: object
+      additionalProperties: false
+      required:
+        - source
+        - description
+        - key_format
+        - watch_pr_supported
+        - event_kinds
+      properties:
+        source:
+          type: string
+          enum:
+            - github
+            - linear
+            - webhook
+            - quota_reset
+        description:
+          type: string
+        key_format:
+          type: string
+        watch_pr_supported:
+          type: boolean
+        event_kinds:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRoutineOnceWaitEventKindOption"
+    AgentRoutineWebhookSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - adapter
+        - enabled
+      properties:
+        id:
+          $ref: "./webhooks.yaml#/components/schemas/WebhookId"
+          description: Opaque Agent API handle for this webhook endpoint; never the raw inbound hook ID.
+        name:
+          type: string
+        adapter:
+          $ref: "./webhooks.yaml#/components/schemas/WebhookAdapter"
+        enabled:
+          type: boolean
+    AgentRoutineWebhookOptions:
+      type: object
+      additionalProperties: false
+      required:
+        - supported_adapters
+        - endpoints
+      properties:
+        supported_adapters:
+          type: array
+          items:
+            $ref: "./webhooks.yaml#/components/schemas/WebhookAdapter"
+        endpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRoutineWebhookSummary"
+    AgentRoutineTriggerOptionsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - room_id
+        - cadences
+        - limits
+        - app_listeners
+        - once_wait_sources
+        - webhooks
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        cadences:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRoutineCadenceOption"
+        limits:
+          $ref: "#/components/schemas/AgentRoutineTriggerLimits"
+        app_listeners:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRoutineAppListenerOption"
+        once_wait_sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRoutineOnceWaitSourceOption"
+        webhooks:
+          $ref: "#/components/schemas/AgentRoutineWebhookOptions"

@@ -265,20 +265,27 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
+	"get_routine_trigger_options": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
 	"watch_pr_routine": {
-		Tier:                    ActionTierB,
+		Tier:                    ActionTierLegacy,
 		ReadOnlySweepAllowed:    false,
 		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     false,
+		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
 	"stop_watch_pr_routine": {
-		Tier:                    ActionTierB,
+		Tier:                    ActionTierLegacy,
 		ReadOnlySweepAllowed:    false,
 		TaskContextAllowed:      false,
 		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     false,
+		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
 
@@ -568,6 +575,13 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: true,
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
+	},
+	"check_webhook": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
 	},
 
 	// Look Around (pre-Wave-0 legacy).

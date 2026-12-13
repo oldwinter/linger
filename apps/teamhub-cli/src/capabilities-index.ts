@@ -335,6 +335,17 @@ export function searchCapabilities(
 
     if (score <= 0) continue;
 
+    // Prefer primary commands (e.g. `automation ...`) over compatibility
+    // aliases (e.g. `routine ...`) unless the caller explicitly queries the
+    // alias domain or restricts --domain to it.
+    if (
+      entry.definition.compatibilityAlias &&
+      domainFilter !== entry.domain.toLowerCase() &&
+      !normalizedQuery.includes(entry.domain.toLowerCase())
+    ) {
+      score = Math.max(1, Math.round(score * 0.65));
+    }
+
     scored.push({
       command: entry.key,
       domain: entry.domain,

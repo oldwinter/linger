@@ -8,6 +8,7 @@ import {
   assertPositionals,
   jsonSource,
   option,
+  parseJsonValue,
   values,
 } from "./command-input.js";
 import { displayText } from "./display-text.js";
@@ -803,6 +804,239 @@ const webhookDelete: CommandDefinition = {
   render: (result) => `Deleted webhook ${line(result.webhook_id)}`,
 };
 
+const MAX_CHECK_PAYLOAD_BYTES = 64 * 1024;
+
+function redactWebhookCheckResult(result: Json): Json {
+  const cleaned: Json = { ...result };
+  delete cleaned.secret;
+  delete cleaned.ingest_path;
+  for (const key of WEBHOOK_REDACTED_URL_KEYS) {
+    delete cleaned[key];
+  }
+  return cleaned;
+}
+
+const webhookCheck: CommandDefinition = {
+  command: ["webhook", "check"],
+  toolName: "check_webhook",
+  operationId: false,
+  tier: "A",
+  readOnly: true,
+  unavailableInTask: webhookUnavailableInTask,
+  discoveryTags: [
+    "webhook",
+    "check",
+    "test",
+    "dry-run",
+    "filter",
+    "replay",
+    "deliveries",
+    "automation",
+  ],
+  discoveryAliases: [
+    "check webhook",
+    "test webhook filters",
+    "dry-run webhook",
+    "replay webhook deliveries",
+  ],
+  description:
+    "Dry-run a webhook endpoint's filters against recent retained deliveries or a sample JSON payload without dispatching wakes.",
+  usage: [
+    "teamhub webhook check <hook-id> [--limit 1-100] [filter flags]",
+    "teamhub webhook check <hook-id> (--payload <json> | --sample-file <path|->) [filter flags]",
+  ],
+  arguments: ["<hook-id>  Webhook endpoint ID (wh_...)."],
+  options: {
+    "--limit": flag(
+      "Number of recent deliveries to replay (1-100, default 20; mutually exclusive with --payload/--sample-file).",
+    ),
+    "--payload": flag(
+      "Inline JSON object sample payload to dry-run (at most 64 KiB; mutually exclusive with --sample-file and --limit).",
+    ),
+    "--sample-file": flag(
+      "Read sample JSON object payload from a local file or - for stdin (at most 64 KiB; mutually exclusive with --payload and --limit).",
+    ),
+    ...filterOptions,
+  },
+  examples: [
+    "teamhub webhook check wh_0123456789abcdef0123456789abcdef --limit 20",
+    'teamhub webhook check wh_0123456789abcdef0123456789abcdef --payload \'{"action":"opened","pull_request":{"number":42}}\'',
+    "teamhub webhook check wh_0123456789abcdef0123456789abcdef --sample-file ./sample.json --where action=opened --pick pull_request.number",
+  ],
+  inputSchema: {
+    type: "object",
+    properties: {
+      webhook_id: { type: "string", pattern: "^wh_[a-f0-9]{16,32}$" },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+      payload: { type: "object", additionalProperties: true },
+      filters: webhookFiltersSchema,
+    },
+    required: ["webhook_id"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      webhook_id: { type: "string" },
+      webhook_name: { type: "string" },
+      adapter: { enum: [...webhookAdapters] },
+      enabled: { type: "boolean" },
+      mode: { enum: ["deliveries", "sample"] },
+      total_count: { type: "integer", minimum: 0 },
+      matched_count: { type: "integer", minimum: 0 },
+      unmatched_count: { type: "integer", minimum: 0 },
+      items: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            delivery_id: { type: "string" },
+            original_status: { type: "string" },
+            received_at: { type: "string" },
+            matched: { type: "boolean" },
+            failed_rules: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  rule_index: { type: "integer" },
+                  path: { type: "string" },
+                  op: { type: "string" },
+                  reason: { type: "string" },
+                },
+                required: ["rule_index", "path", "op", "reason"],
+              },
+            },
+            subject_key: { type: "string" },
+            picked_preview: { type: "object", additionalProperties: true },
+            note: { type: "string" },
+          },
+          required: ["matched", "failed_rules", "picked_preview"],
+        },
+      },
+    },
+    required: [
+      "webhook_id",
+      "webhook_name",
+      "adapter",
+      "enabled",
+      "mode",
+      "total_count",
+      "matched_count",
+      "unmatched_count",
+      "items",
+    ],
+  },
+  normalize: async (args, reader) => {
+    assertPositionals(args, 1);
+    const webhookId = parseHookId(args.positionals[0]);
+    const rawLimit = option(args, "--limit");
+    const rawPayload = option(args, "--payload");
+    const sampleFile = option(args, "--sample-file");
+    if (rawPayload !== undefined && sampleFile !== undefined) {
+      throw conflictingFlags(["--payload", "--sample-file"]);
+    }
+    if (
+      rawLimit !== undefined &&
+      (rawPayload !== undefined || sampleFile !== undefined)
+    ) {
+      throw conflictingFlags([
+        "--limit",
+        rawPayload !== undefined ? "--payload" : "--sample-file",
+      ]);
+    }
+    const limit = parseIntegerFlag(rawLimit, "--limit", 1, 100);
+    let payload: Json | undefined;
+    if (rawPayload !== undefined || sampleFile !== undefined) {
+      const flagName = rawPayload !== undefined ? "--payload" : "--sample-file";
+      const text =
+        rawPayload !== undefined
+          ? rawPayload
+          : await reader.text(sampleFile!, "--sample-file");
+      const bytes = Buffer.byteLength(text, "utf8");
+      if (bytes > MAX_CHECK_PAYLOAD_BYTES) {
+        throw invalidFlag(
+          flagName,
+          "out_of_range",
+          `must be at most ${MAX_CHECK_PAYLOAD_BYTES} bytes (64 KiB); got ${bytes} bytes.`,
+        );
+      }
+      const parsed = parseJsonValue(
+        text,
+        flagName,
+        rawPayload !== undefined ? "--sample-file" : undefined,
+      );
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed)
+      ) {
+        throw invalidFlag(flagName, "invalid_type", "expected a JSON object.");
+      }
+      payload = parsed as Json;
+    }
+    const filters = await parseFilters(args, reader);
+    return {
+      input: {
+        webhook_id: webhookId,
+        ...optional("limit", limit),
+        ...optional("payload", payload),
+        ...optional("filters", filters),
+      },
+    };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks/check", {
+        body: input as never,
+      }),
+    ),
+  project: (result) => redactWebhookCheckResult(result),
+  render: (result) => {
+    const items = (result.items as Json[] | undefined) ?? [];
+    const lines = [
+      `Webhook check: ${line(result.webhook_name)} (${line(result.webhook_id)}) [${line(result.adapter)}, enabled=${String(result.enabled)}, mode=${line(result.mode)}]`,
+      `Matched ${String(result.matched_count)}/${String(result.total_count)} (${String(result.unmatched_count)} unmatched)`,
+    ];
+    if (!items.length) {
+      lines.push("No retained deliveries to check.");
+      return lines.join("\n");
+    }
+    lines.push("");
+    for (const item of items) {
+      const statusTag = item.matched === true ? "MATCH" : "NO MATCH";
+      const idPart = item.delivery_id ? line(item.delivery_id) : "sample";
+      const metaParts = [
+        item.original_status ? `was=${line(item.original_status)}` : "",
+        item.received_at ? line(item.received_at) : "",
+      ].filter(Boolean);
+      lines.push(
+        `[${statusTag}] ${idPart}${metaParts.length ? ` (${metaParts.join(", ")})` : ""}`,
+      );
+      if (item.subject_key) {
+        lines.push(`  subject_key: ${line(item.subject_key)}`);
+      }
+      const failedRules = (item.failed_rules as Json[] | undefined) ?? [];
+      if (failedRules.length > 0) {
+        lines.push("  failed_rules:");
+        for (const rule of failedRules) {
+          lines.push(
+            `    #${String(rule.rule_index)} ${line(rule.path)} ${line(rule.op)}: ${line(rule.reason)}`,
+          );
+        }
+      }
+      const preview = item.picked_preview as Json | undefined;
+      if (preview && Object.keys(preview).length > 0) {
+        lines.push(`  picked_preview: ${JSON.stringify(preview)}`);
+      }
+      if (item.note) {
+        lines.push(`  note: ${line(item.note)}`);
+      }
+    }
+    return lines.join("\n");
+  },
+};
+
 export const webhookCommandDefinitions: readonly CommandDefinition[] = [
   webhookCreate,
   webhookList,
@@ -810,5 +1044,6 @@ export const webhookCommandDefinitions: readonly CommandDefinition[] = [
   webhookUpdate,
   webhookRotateSecret,
   webhookDeliveries,
+  webhookCheck,
   webhookDelete,
 ];

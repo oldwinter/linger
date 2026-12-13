@@ -883,6 +883,40 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/routines/get": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read one Routine in the current room or a Sponsor-owned specialist Agent's Direct Room */
+    post: operations["getAgentRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/routines/trigger-options": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Discover available automation cadences, app listeners, once_wait event sources, and redacted inbound webhooks */
+    get: operations["getAgentRoutineTriggerOptions"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/agents/templates": {
     parameters: {
       query?: never;
@@ -1316,6 +1350,26 @@ export interface paths {
     put?: never;
     /** List recent deliveries for an owned inbound webhook endpoint. */
     post: operations["listAgentWebhookDeliveries"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/webhooks/check": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Dry-run a webhook endpoint's declarative filter rules against recent deliveries or a sample payload.
+     * @description Evaluates the real webhook where/pick/subject_from filter engine without side effects or exposing callback URLs or signing secrets.
+     */
+    post: operations["checkAgentWebhook"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4321,6 +4375,8 @@ export interface components {
       id: components["schemas"]["Id"];
       /** @description Room where this Routine lives, including the resolved Direct Room when provisioned via target_agent_id. */
       room_id?: components["schemas"]["Id"];
+      /** @description Actor who created this Routine. */
+      created_by_actor_id?: components["schemas"]["Id"];
       name: string;
       instruction: string;
       /** @description Agent actor woken when the Routine fires. Absent when the message is plain text. */
@@ -4404,6 +4460,8 @@ export interface components {
       instruction?: string;
       /** @description Agent actor woken on PR events; defaults to self. */
       mention_actor_id?: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), TeamHub provisions the PR watch in that Specialist Agent's Direct Room with the Sponsor and wakes that Specialist Agent. */
+      target_agent_id?: components["schemas"]["Id"];
       model_override?: string;
       /** @description Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by. */
       for_duration?: string;
@@ -4423,12 +4481,101 @@ export interface components {
       invocation_id: components["schemas"]["AgentInvocationId"];
       pr: string;
       mention_actor_id?: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), stops the PR watch in that Specialist Agent's Direct Room with the Sponsor. */
+      target_agent_id?: components["schemas"]["Id"];
     };
     AgentStopWatchPrRoutineResponse: {
       stopped: boolean;
       pr_subject: string;
       routine_id?: components["schemas"]["Id"];
       routine?: components["schemas"]["AgentRoutine"];
+    };
+    AgentGetRoutineRequest: {
+      routine_id: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), reads the Routine from that Specialist Agent's Direct Room with the Sponsor. */
+      target_agent_id?: components["schemas"]["Id"];
+    };
+    AgentRoutineCadenceOption: {
+      /** @enum {string} */
+      kind:
+        | "daily"
+        | "weekly"
+        | "every_n_minutes"
+        | "cron"
+        | "once"
+        | "once_wait"
+        | "watch_pr";
+      description: string;
+      cli_flags: string[];
+      requires_timezone: boolean;
+    };
+    AgentRoutineTriggerLimits: {
+      min_interval_minutes: number;
+      max_interval_minutes: number;
+      interval_step_minutes: number;
+      max_routines_per_room: number;
+      once_wait_default_ttl_seconds: number;
+      watch_pr_default_ttl_seconds: number;
+      watch_pr_max_ttl_seconds: number;
+      watch_pr_default_max_attempts: number;
+      watch_pr_max_attempts: number;
+    };
+    AgentRoutineAppListenerOption: {
+      /** @enum {string} */
+      app:
+        | "gmail"
+        | "outlook"
+        | "google_calendar"
+        | "outlook_calendar"
+        | "slack"
+        | "feishu_mail";
+      connected: boolean;
+      active_listener_count: number;
+      listener_enabled: boolean;
+    };
+    AgentRoutineOnceWaitEventKindOption: {
+      kind: string;
+      description: string;
+    };
+    AgentRoutineOnceWaitSourceOption: {
+      /** @enum {string} */
+      source: "github" | "linear" | "webhook" | "quota_reset";
+      description: string;
+      key_format: string;
+      watch_pr_supported: boolean;
+      event_kinds: components["schemas"]["AgentRoutineOnceWaitEventKindOption"][];
+    };
+    /**
+     * @description Signature verification and payload adapter for an inbound webhook endpoint.
+     * @enum {string}
+     */
+    WebhookAdapter:
+      | "standard"
+      | "github"
+      | "sentry"
+      | "linear"
+      | "pagerduty"
+      | "stripe";
+    /** @description Stable inbound webhook endpoint identifier. */
+    WebhookId: string;
+    AgentRoutineWebhookSummary: {
+      /** @description Opaque Agent API handle for this webhook endpoint; never the raw inbound hook ID. */
+      id: components["schemas"]["WebhookId"];
+      name: string;
+      adapter: components["schemas"]["WebhookAdapter"];
+      enabled: boolean;
+    };
+    AgentRoutineWebhookOptions: {
+      supported_adapters: components["schemas"]["WebhookAdapter"][];
+      endpoints: components["schemas"]["AgentRoutineWebhookSummary"][];
+    };
+    AgentRoutineTriggerOptionsResponse: {
+      room_id: components["schemas"]["Id"];
+      cadences: components["schemas"]["AgentRoutineCadenceOption"][];
+      limits: components["schemas"]["AgentRoutineTriggerLimits"];
+      app_listeners: components["schemas"]["AgentRoutineAppListenerOption"][];
+      once_wait_sources: components["schemas"]["AgentRoutineOnceWaitSourceOption"][];
+      webhooks: components["schemas"]["AgentRoutineWebhookOptions"];
     };
     /**
      * @description Functional domain grouping for a built-in Agent template package.
@@ -4882,17 +5029,6 @@ export interface components {
       interaction_id?: string;
     };
     /**
-     * @description Signature verification and payload adapter for an inbound webhook endpoint.
-     * @enum {string}
-     */
-    WebhookAdapter:
-      | "standard"
-      | "github"
-      | "sentry"
-      | "linear"
-      | "pagerduty"
-      | "stripe";
-    /**
      * @description Comparison operator evaluated on a dot-separated JSON payload path.
      * @enum {string}
      */
@@ -4923,8 +5059,6 @@ export interface components {
       rate_limit_per_hour?: number;
       enabled?: boolean;
     };
-    /** @description Stable inbound webhook endpoint identifier. */
-    WebhookId: string;
     WebhookEndpoint: {
       id: components["schemas"]["WebhookId"];
       tenant_id: components["schemas"]["Id"];
@@ -5010,6 +5144,48 @@ export interface components {
     };
     WebhookDeliveryList: {
       items: components["schemas"]["WebhookDelivery"][];
+    };
+    AgentWebhookCheckRequest: {
+      webhook_id: components["schemas"]["WebhookId"];
+      /** @description Number of recent retained deliveries to dry-run (default 20). Ignored when payload is provided. */
+      limit?: number;
+      /** @description Optional single sample JSON object to dry-run instead of replaying recent deliveries. */
+      payload?: {
+        [key: string]: unknown;
+      };
+      /** @description Optional filter rules override to dry-run; defaults to the endpoint's saved filters. */
+      filters?: components["schemas"]["WebhookFilters"];
+    };
+    AgentWebhookCheckRuleFailure: {
+      rule_index: number;
+      path: string;
+      op: components["schemas"]["WebhookWhereOp"];
+      reason: string;
+    };
+    AgentWebhookCheckItem: {
+      delivery_id?: components["schemas"]["WebhookDeliveryId"];
+      original_status?: components["schemas"]["WebhookDeliveryStatus"];
+      received_at?: components["schemas"]["Timestamp"];
+      matched: boolean;
+      failed_rules: components["schemas"]["AgentWebhookCheckRuleFailure"][];
+      subject_key?: string;
+      picked_preview: {
+        [key: string]: unknown;
+      };
+      note?: string;
+    };
+    AgentWebhookCheckResponse: {
+      /** @description Opaque Agent API handle for this webhook endpoint; never the raw inbound hook ID. */
+      webhook_id: components["schemas"]["WebhookId"];
+      webhook_name: string;
+      adapter: components["schemas"]["WebhookAdapter"];
+      enabled: boolean;
+      /** @enum {string} */
+      mode: "deliveries" | "sample";
+      total_count: number;
+      matched_count: number;
+      unmatched_count: number;
+      items: components["schemas"]["AgentWebhookCheckItem"][];
     };
     /**
      * @description The app macOS grants the permission to. linger is the Linger desktop app, which owns shell commands such as screencapture; computer_use is CuaDriver, which owns the computer-use tools.
@@ -8316,6 +8492,62 @@ export interface operations {
       default: components["responses"]["InternalError"];
     };
   };
+  getAgentRoutine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentGetRoutineRequest"];
+      };
+    };
+    responses: {
+      /** @description The matching Routine with full configuration and recent trigger metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoutineResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentRoutineTriggerOptions: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Available automation trigger options for the current room and owner. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoutineTriggerOptionsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
   listAgentTemplates: {
     parameters: {
       query?: never;
@@ -9060,6 +9292,36 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  checkAgentWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWebhookCheckRequest"];
+      };
+    };
+    responses: {
+      /** @description Dry-run match summary, failed rule reasons, extracted subjects, and picked previews. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWebhookCheckResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
       default: components["responses"]["InternalError"];
     };
   };

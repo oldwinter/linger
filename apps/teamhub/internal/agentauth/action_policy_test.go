@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 135 {
-		t.Fatalf("expected 135 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr) in policy table, got %d", len(all))
+	if len(all) != 137 {
+		t.Fatalf("expected 137 actions (92 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr + 2 automation/webhook P0) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("bind_external_thread"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.ExternalChannelWrite {
 		t.Fatalf("unexpected bind_external_thread policy: ok=%v policy=%+v", ok, policy)
@@ -35,9 +35,15 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		}
 	}
 	for _, watchAction := range []string{"watch_pr_routine", "stop_watch_pr_routine"} {
-		if policy, ok := LookupActionPolicy(watchAction); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+		if policy, ok := LookupActionPolicy(watchAction); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 			t.Fatalf("unexpected %s policy: ok=%v policy=%+v", watchAction, ok, policy)
 		}
+	}
+	if policy, ok := LookupActionPolicy("get_routine_trigger_options"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
+		t.Fatalf("unexpected get_routine_trigger_options policy: ok=%v policy=%+v", ok, policy)
+	}
+	if policy, ok := LookupActionPolicy("check_webhook"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed {
+		t.Fatalf("unexpected check_webhook policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("forget_memory"); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected forget_memory policy: ok=%v policy=%+v", ok, policy)
@@ -577,5 +583,91 @@ func TestStage1LegacyRunBindingProtectsTierBAndTierC(t *testing.T) {
 	}
 	if err := enforceActionPolicy(ctx, explicitTargetTierA, "privacy.status", sensitiveTierA); !errors.Is(err, ErrExternalNonOwnerForbidden) {
 		t.Fatalf("expected ErrExternalNonOwnerForbidden after taint load, got %v", err)
+	}
+}
+
+func TestWatchPRGeneralAgentUnblockedWithStrictIsolationBoundaries(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	anotherMe := Authorization{
+		Principal:  &agentcredential.Principal{AgentType: "anotherme", SponsorActorID: "actor_owner"},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	general := Authorization{
+		Principal:  &agentcredential.Principal{AgentType: "general", SponsorActorID: "actor_owner"},
+		Target:     Target{Kind: "room", ID: "room_1"},
+		RoomID:     "room_1",
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	taskCtx := general
+	taskCtx.ParticipantTaskID = "task_1"
+	taskCtx.Target = Target{Kind: "task", ID: "task_1"}
+
+	tainted := general
+	tainted.ExternalAttribution = ExternalAttribution{
+		ExternalNonOwner: true,
+		AskerDisplayName: "External Caller",
+	}
+
+	sweep := general
+	sweep.PolicyMode = agentcredential.PolicyModeReadOnlySweep
+
+	for _, action := range []string{"watch_pr_routine", "stop_watch_pr_routine"} {
+		policy, ok := LookupActionPolicy(action)
+		if !ok {
+			t.Fatalf("missing policy for %q", action)
+		}
+		if err := enforceActionPolicy(ctx, anotherMe, action, policy); err != nil {
+			t.Fatalf("%s: AnotherMe should be allowed, got %v", action, err)
+		}
+		if err := enforceActionPolicy(ctx, general, action, policy); err != nil {
+			t.Fatalf("%s: General Agent should be allowed, got %v", action, err)
+		}
+		if err := enforceActionPolicy(ctx, taskCtx, action, policy); !errors.Is(err, ErrTaskContextForbidden) {
+			t.Fatalf("%s: Task Context err=%v, want ErrTaskContextForbidden", action, err)
+		}
+		if err := enforceActionPolicy(ctx, tainted, action, policy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+			t.Fatalf("%s: external non-Owner err=%v, want ErrExternalNonOwnerForbidden", action, err)
+		}
+		if err := enforceActionPolicy(ctx, sweep, action, policy); !errors.Is(err, ErrReadOnlySweepForbidden) {
+			t.Fatalf("%s: read_only_sweep err=%v, want ErrReadOnlySweepForbidden", action, err)
+		}
+	}
+
+	// trigger-options allows AnotherMe, General, Task, and read_only_sweep, but blocks external non-Owner.
+	triggerPolicy, _ := LookupActionPolicy("get_routine_trigger_options")
+	for name, auth := range map[string]Authorization{
+		"anotherme": anotherMe,
+		"general":   general,
+		"task":      taskCtx,
+		"sweep":     sweep,
+	} {
+		if err := enforceActionPolicy(ctx, auth, "get_routine_trigger_options", triggerPolicy); err != nil {
+			t.Fatalf("get_routine_trigger_options (%s): unexpected err=%v", name, err)
+		}
+	}
+	if err := enforceActionPolicy(ctx, tainted, "get_routine_trigger_options", triggerPolicy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("get_routine_trigger_options (tainted): err=%v, want ErrExternalNonOwnerForbidden", err)
+	}
+
+	// check_webhook allows AnotherMe, General, and read_only_sweep, but blocks Task Context and external non-Owner.
+	checkPolicy, _ := LookupActionPolicy("check_webhook")
+	for name, auth := range map[string]Authorization{
+		"anotherme": anotherMe,
+		"general":   general,
+		"sweep":     sweep,
+	} {
+		if err := enforceActionPolicy(ctx, auth, "check_webhook", checkPolicy); err != nil {
+			t.Fatalf("check_webhook (%s): unexpected err=%v", name, err)
+		}
+	}
+	if err := enforceActionPolicy(ctx, taskCtx, "check_webhook", checkPolicy); !errors.Is(err, ErrTaskContextForbidden) {
+		t.Fatalf("check_webhook (task): err=%v, want ErrTaskContextForbidden", err)
+	}
+	if err := enforceActionPolicy(ctx, tainted, "check_webhook", checkPolicy); !errors.Is(err, ErrExternalNonOwnerForbidden) {
+		t.Fatalf("check_webhook (tainted): err=%v, want ErrExternalNonOwnerForbidden", err)
 	}
 }

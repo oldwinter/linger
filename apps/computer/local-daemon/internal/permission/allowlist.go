@@ -130,7 +130,10 @@ func LocalWriteTool(tool, input string) bool {
 // CLI build. It is host metadata, not a CLI command.
 const TeamHubCommandManifestFile = "teamhub-commands.json"
 
-var commandPart = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+var (
+	commandPart      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	judgeFlagPattern = regexp.MustCompile(`^--[a-z0-9][a-z0-9-]*$`)
+)
 
 // TeamHubCommand is a TeamHub CLI command path that runs without review.
 type TeamHubCommand struct {
@@ -138,6 +141,51 @@ type TeamHubCommand struct {
 	// Confirm marks a command whose write waits for the sponsor's TeamHub
 	// confirmation card when it needs approval.
 	Confirm bool
+	// JudgeFlags lists CLI flags (such as "--precheck") whose presence in an
+	// invocation forces the command through the permission reviewer instead of
+	// running from the local allowlist.
+	JudgeFlags []string
+}
+
+// defaultTeamHubJudgeFlags provides defense-in-depth against stale or tampered
+// manifests so automation/routine create/update invocations carrying --precheck
+// are always routed to the permission reviewer.
+func defaultTeamHubJudgeFlags(path []string) []string {
+	if len(path) == 2 && (path[0] == "automation" || path[0] == "routine") &&
+		(path[1] == "create" || path[1] == "update") {
+		return []string{"--precheck"}
+	}
+	return nil
+}
+
+func effectiveTeamHubJudgeFlags(path, declared []string) []string {
+	defaults := defaultTeamHubJudgeFlags(path)
+	if len(defaults) == 0 && len(declared) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(defaults)+len(declared))
+	out := make([]string, 0, len(defaults)+len(declared))
+	for _, flag := range defaults {
+		if _, ok := seen[flag]; !ok {
+			seen[flag] = struct{}{}
+			out = append(out, flag)
+		}
+	}
+	for _, flag := range declared {
+		normalized := strings.ToLower(strings.TrimSpace(flag))
+		if normalized == "" {
+			continue
+		}
+		if _, ok := seen[normalized]; !ok {
+			seen[normalized] = struct{}{}
+			out = append(out, normalized)
+		}
+	}
+	return out
+}
+
+func (c TeamHubCommand) hasJudgeFlags() bool {
+	return len(effectiveTeamHubJudgeFlags(c.Path, c.JudgeFlags)) > 0
 }
 
 // TeamHubAllowedCommands returns the TeamHub CLI command paths that run
@@ -161,8 +209,9 @@ func TeamHubAllowedCommands(cliDirectory string) ([]TeamHubCommand, error) {
 	var manifest struct {
 		SchemaVersion int `json:"schema_version"`
 		Commands      []struct {
-			Command  []string `json:"command"`
-			Approval string   `json:"approval"`
+			Command    []string `json:"command"`
+			Approval   string   `json:"approval"`
+			JudgeFlags []string `json:"judge_flags,omitempty"`
 		} `json:"commands"`
 	}
 	if err := json.Unmarshal(raw, &manifest); err != nil {
@@ -181,12 +230,21 @@ func TeamHubAllowedCommands(cliDirectory string) ([]TeamHubCommand, error) {
 				return nil, errors.New("TeamHub command manifest has an invalid command")
 			}
 		}
+		for _, flag := range entry.JudgeFlags {
+			if !judgeFlagPattern.MatchString(flag) {
+				return nil, errors.New("TeamHub command manifest has an invalid judge_flags entry")
+			}
+		}
 		switch entry.Approval {
 		case "allow", "confirm":
 			if isMutatingTeamHubHerdrCorePath(entry.Command) {
 				continue
 			}
-			allowed = append(allowed, TeamHubCommand{Path: entry.Command, Confirm: entry.Approval == "confirm"})
+			allowed = append(allowed, TeamHubCommand{
+				Path:       entry.Command,
+				Confirm:    entry.Approval == "confirm",
+				JudgeFlags: effectiveTeamHubJudgeFlags(entry.Command, entry.JudgeFlags),
+			})
 		case "judge":
 		default:
 			return nil, errors.New("TeamHub command manifest has an unknown approval")

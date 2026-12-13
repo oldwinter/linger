@@ -201,3 +201,37 @@ deliveries:
         $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+check:
+  post:
+    operationId: checkAgentWebhook
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Dry-run a webhook endpoint's declarative filter rules against recent deliveries or a sample payload.
+    description: >-
+      Evaluates the real webhook where/pick/subject_from filter engine without side effects or
+      exposing callback URLs or signing secrets.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookCheckRequest"
+    responses:
+      "200":
+        description: Dry-run match summary, failed rule reasons, extracted subjects, and picked previews.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookCheckResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
