@@ -289,6 +289,7 @@ func run(args []string) (resultErr error) {
 	// A load or unload changes Pi's model list: the library asks for a
 	// full Runtime discovery.
 	runtimeRefresh := make(chan struct{}, 1)
+	runtimeRefreshTarget := make(chan string, 8)
 	var localDaemon *daemon.Daemon
 	var controller *controlController
 	var localModelsTool *localmodels.Tool
@@ -892,6 +893,15 @@ func run(args []string) (resultErr error) {
 		AntigravityHome:     antigravityHome,
 		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
 		OnModelUnavailable:  inventory.reject,
+		OnRuntimeAuthFailure: func(runtimeType string) {
+			if runtimeType == "" {
+				return
+			}
+			select {
+			case runtimeRefreshTarget <- runtimeType:
+			default:
+			}
+		},
 		ModelInvokeUnready: func(runtimeType string) bool {
 			return runtimeType == "pi" && piCatalog.LibraryOnly()
 		},
@@ -1149,8 +1159,9 @@ func run(args []string) (resultErr error) {
 			ResolveDiscovery:      currentDiscoveryOptions,
 			TerminalEnvironment:   terminalCache,
 			Shape:                 shapeDiscovered,
-			RefreshInterval:       15 * time.Second,
-			FullRefreshEveryTicks: 4,
+			RefreshInterval:       runtimeMonitorRefreshInterval,
+			FullRefreshEveryTicks: runtimeMonitorFullRefreshEveryTicks,
+			ReadyRefreshInterval:  runtimeMonitorReadyRefreshInterval,
 			RefreshAllowed: func() bool {
 				return runtimeRefreshAllowed(localDaemon.GatewayState())
 			},
@@ -1160,7 +1171,8 @@ func run(args []string) (resultErr error) {
 			RuntimeBusy: func() bool {
 				return localDaemon.ActiveOperationCount() > 0
 			},
-			Refresh: runtimeRefresh,
+			Refresh:        runtimeRefresh,
+			RefreshRuntime: runtimeRefreshTarget,
 			OnCredentialsChanged: func(runtimeType string) {
 				if runtimeType != "antigravity" {
 					return
@@ -1618,6 +1630,12 @@ func reconcileStartupLocalModelsConfig(
 		}
 	}
 }
+
+const (
+	runtimeMonitorRefreshInterval       = 15 * time.Second
+	runtimeMonitorFullRefreshEveryTicks = 4
+	runtimeMonitorReadyRefreshInterval  = 15 * time.Minute
+)
 
 // runtimeRefreshAllowed stops periodic CLI probes once the daemon is parked in
 // a terminal Gateway state and will not reconnect until restarted.

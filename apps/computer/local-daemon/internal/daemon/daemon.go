@@ -76,6 +76,10 @@ type Options struct {
 	// OnModelUnavailable learns that the Runtime login refused a model, so
 	// the Computer can stop offering it.
 	OnModelUnavailable func(runtimeType, modelID string)
+	// OnRuntimeAuthFailure notifies the caller when a live non-BYOK operation
+	// fails with authentication_required so the diagnostic monitor can re-probe
+	// that Runtime immediately without waiting for the next healthy refresh cycle.
+	OnRuntimeAuthFailure func(runtimeType string)
 	// ModelInvokeUnready reports whether runtimeType lists models but has
 	// none loaded to answer a model call that names none.
 	ModelInvokeUnready func(runtimeType string) bool
@@ -212,17 +216,18 @@ type Daemon struct {
 	gatewayOrigin string
 	worktrees     *worktree.Manager
 	// feishuMail runs TeamHub's Feishu Mail calls through the owner's lark-cli.
-	feishuMail          *localtools.FeishuMail
-	browserConnections  BrowserConnections
-	computerPermissions ComputerPermissions
-	owners              []ComputerOwner
-	cliCredentials      *clicredential.Store
-	windowsGitBash      *bool
-	teamhubCLIBin       string
-	onModelUnavailable  func(runtimeType, modelID string)
-	modelInvokeUnready  func(runtimeType string) bool
-	openMCPProxies      func(context.Context, json.RawMessage, mcpproxy.OperationIdentity) (*mcpproxy.Set, error)
-	connectionEpoch     uint64
+	feishuMail           *localtools.FeishuMail
+	browserConnections   BrowserConnections
+	computerPermissions  ComputerPermissions
+	owners               []ComputerOwner
+	cliCredentials       *clicredential.Store
+	windowsGitBash       *bool
+	teamhubCLIBin        string
+	onModelUnavailable   func(runtimeType, modelID string)
+	onRuntimeAuthFailure func(runtimeType string)
+	modelInvokeUnready   func(runtimeType string) bool
+	openMCPProxies       func(context.Context, json.RawMessage, mcpproxy.OperationIdentity) (*mcpproxy.Set, error)
+	connectionEpoch      uint64
 	// contentURL is the current connection's context_content_url, read by
 	// dispatch workers that bring a Context to its View.
 	contentURL atomic.Pointer[string]
@@ -624,6 +629,7 @@ func New(options Options) (*Daemon, error) {
 		teamhubCLIBin:            options.TeamHubCLIBin,
 		openMCPProxies:           mcpproxy.Open,
 		onModelUnavailable:       options.OnModelUnavailable,
+		onRuntimeAuthFailure:     options.OnRuntimeAuthFailure,
 		herdrPanes:               options.HerdrPanes,
 		herdrCore:                options.HerdrCore,
 		herdrCoreStreamTarget:    resolveHerdrCoreStreamTarget(options.HerdrCoreStream, options.ControlPlane),

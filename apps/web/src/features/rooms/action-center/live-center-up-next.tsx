@@ -1,0 +1,382 @@
+import {
+  Cancel01Icon,
+  PlayIcon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
+import {
+  QueryClientContext,
+  useMutation,
+  useQueries,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useContext, useMemo, useState } from "react";
+
+import { Icon } from "@/components/ui/icon";
+import {
+  agentLookAroundConfigQueryKey,
+  agentLookAroundSuggestionsQueryKey,
+} from "@/features/look-around/agent-look-around-section";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { ActorAvatar } from "../members/actor-avatar";
+import { actionCenterMessages as m } from "./action-center.messages";
+import type { LiveCenterAgentOption } from "./live-center-model";
+import {
+  dismissLookAroundSuggestion,
+  LIVE_CENTER_SUGGESTION_MUTED_BTN,
+  LIVE_CENTER_SUGGESTION_START_BTN,
+  promoteLookAroundSuggestion,
+  sidebarMessages as tm,
+} from "./live-center-ui";
+
+const MAX_SUGGESTION_AGENTS = 10;
+const MAX_COMPACT_SUGGESTIONS = 4;
+
+interface AggregatedSuggestion {
+  readonly agentActorId: string;
+  readonly agentName: string;
+  readonly id: string;
+  readonly summary?: string;
+  readonly title: string;
+}
+
+/**
+ * Cross-agent Up Next (Look Around) proactive suggestions stream.
+ * Surfaces open suggestions across Agents with 1-click Start (promote to Work
+ * Item and open inline) and Dismiss (30-day blacklist), plus a calm Look Now
+ * trigger when at least one Agent has Look Around enabled.
+ */
+export interface LiveCenterUpNextSectionProps {
+  agentActorId: string | null;
+  agentOptions: readonly LiveCenterAgentOption[];
+  compact?: boolean;
+  onPromoted?: (workItemId: string) => void;
+  query: string;
+  tenantId: string;
+}
+
+export function LiveCenterUpNextSection(props: LiveCenterUpNextSectionProps) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useContext(QueryClientContext);
+  if (
+    !runtime ||
+    !queryClient ||
+    typeof runtime.client.api?.GET !== "function" ||
+    !props.tenantId
+  ) {
+    return null;
+  }
+  return <LiveCenterUpNextSectionConnected {...props} />;
+}
+
+function LiveCenterUpNextSectionConnected({
+  agentActorId,
+  agentOptions,
+  compact = false,
+  onPromoted,
+  query,
+  tenantId,
+}: LiveCenterUpNextSectionProps) {
+  const { t } = useTranslation();
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [lookingNow, setLookingNow] = useState(false);
+
+  const canFetch = Boolean(
+    runtime && typeof runtime.client.api?.GET === "function" && tenantId,
+  );
+
+  const targetAgents = useMemo(() => {
+    const filtered = agentActorId
+      ? agentOptions.filter((agent) => agent.actorId === agentActorId)
+      : agentOptions;
+    return filtered.slice(0, MAX_SUGGESTION_AGENTS);
+  }, [agentActorId, agentOptions]);
+
+  const configQueries = useQueries({
+    queries: targetAgents.map((agent) => ({
+      enabled: canFetch,
+      queryFn: () =>
+        teamHubData(
+          runtime!.client.api.GET(
+            "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+            {
+              params: { path: { agentId: agent.actorId, tenantId } },
+            },
+          ),
+        ),
+      queryKey: agentLookAroundConfigQueryKey(tenantId, agent.actorId),
+      retry: false,
+      staleTime: 60_000,
+    })),
+  });
+
+  const suggestionQueries = useQueries({
+    queries: targetAgents.map((agent) => ({
+      enabled: canFetch,
+      queryFn: () =>
+        teamHubData(
+          runtime!.client.api.GET(
+            "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+            {
+              params: {
+                path: { agentId: agent.actorId, tenantId },
+                query: { status: "open" },
+              },
+            },
+          ),
+        ),
+      queryKey: agentLookAroundSuggestionsQueryKey(
+        tenantId,
+        agent.actorId,
+        "open",
+      ),
+      retry: false,
+      staleTime: 60_000,
+    })),
+  });
+
+  const promoteSuggestion = useMutation({
+    mutationFn: async (entry: AggregatedSuggestion) => {
+      if (!runtime) return null;
+      const key = `${entry.agentActorId}:${entry.id}`;
+      setBusyKey(key);
+      return promoteLookAroundSuggestion(runtime.client, {
+        agentId: entry.agentActorId,
+        suggestionId: entry.id,
+        tenantId,
+      });
+    },
+    onSettled: () => setBusyKey(null),
+    onSuccess: async (result, entry) => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: [
+            "agent-look-around-suggestions",
+            tenantId,
+            entry.agentActorId,
+          ],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "work-items"],
+        }),
+      ]);
+      if (result?.work_item_id) {
+        onPromoted?.(result.work_item_id);
+      }
+    },
+  });
+
+  const dismissSuggestion = useMutation({
+    mutationFn: async (entry: AggregatedSuggestion) => {
+      if (!runtime) return null;
+      const key = `${entry.agentActorId}:${entry.id}`;
+      setBusyKey(key);
+      return dismissLookAroundSuggestion(runtime.client, {
+        agentId: entry.agentActorId,
+        suggestionId: entry.id,
+        tenantId,
+      });
+    },
+    onSettled: () => setBusyKey(null),
+    onSuccess: async (_result, entry) => {
+      await queryClient.invalidateQueries({
+        queryKey: [
+          "agent-look-around-suggestions",
+          tenantId,
+          entry.agentActorId,
+        ],
+      });
+    },
+  });
+
+  const enabledAgentIds = useMemo(() => {
+    const ids: string[] = [];
+    for (let index = 0; index < targetAgents.length; index += 1) {
+      if (configQueries[index]?.data?.enabled) {
+        ids.push(targetAgents[index]!.actorId);
+      }
+    }
+    return ids;
+  }, [configQueries, targetAgents]);
+
+  const anyLooking =
+    lookingNow ||
+    configQueries.some(
+      (result) =>
+        result.data?.last_status === "running" ||
+        result.data?.last_status === "queued",
+    );
+
+  const handleLookNow = async () => {
+    if (!runtime || enabledAgentIds.length === 0 || anyLooking) return;
+    setLookingNow(true);
+    try {
+      await Promise.allSettled(
+        enabledAgentIds.slice(0, 4).map((id) =>
+          teamHubData(
+            runtime.client.api.POST(
+              "/v0/tenants/{tenantId}/agents/{agentId}/look-around/run",
+              {
+                params: { path: { agentId: id, tenantId } },
+              },
+            ),
+          ),
+        ),
+      );
+      await Promise.all(
+        enabledAgentIds.flatMap((id) => [
+          queryClient.invalidateQueries({
+            queryKey: agentLookAroundConfigQueryKey(tenantId, id),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ["agent-look-around-suggestions", tenantId, id],
+          }),
+        ]),
+      );
+    } finally {
+      setLookingNow(false);
+    }
+  };
+
+  const suggestions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list: AggregatedSuggestion[] = [];
+    for (let index = 0; index < targetAgents.length; index += 1) {
+      const agent = targetAgents[index]!;
+      const items = suggestionQueries[index]?.data?.items ?? [];
+      for (const item of items) {
+        if (item.status !== "open") continue;
+        if (q) {
+          const hay = [item.title, item.summary, agent.displayName]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        list.push({
+          agentActorId: agent.actorId,
+          agentName: agent.displayName,
+          id: item.id,
+          summary: item.summary ?? undefined,
+          title: item.title,
+        });
+      }
+    }
+    return list;
+  }, [query, suggestionQueries, targetAgents]);
+
+  const visibleSuggestions = compact
+    ? suggestions.slice(0, MAX_COMPACT_SUGGESTIONS)
+    : suggestions;
+
+  if (compact && visibleSuggestions.length === 0 && !anyLooking) {
+    return null;
+  }
+
+  return (
+    <section
+      aria-label={t(tm.upNextHeading)}
+      className="flex flex-col gap-1.5"
+      data-testid="live-center-up-next-section"
+    >
+      <div className="flex h-7 items-center justify-between gap-2 px-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <h3 className="truncate text-xs font-medium text-muted-foreground">
+            {t(tm.upNextHeading)}
+          </h3>
+          {suggestions.length > 0 ? (
+            <span className="text-[11px] tabular-nums text-muted-foreground/80">
+              {suggestions.length}
+            </span>
+          ) : null}
+        </div>
+        {enabledAgentIds.length > 0 ? (
+          <button
+            className={cn(LIVE_CENTER_SUGGESTION_MUTED_BTN, "px-1.5")}
+            disabled={anyLooking}
+            onClick={() => void handleLookNow()}
+            type="button"
+          >
+            <Icon
+              className={cn(anyLooking && "motion-safe:animate-spin")}
+              icon={RefreshIcon}
+              size={11}
+            />
+            <span>{t(anyLooking ? tm.upNextLooking : tm.upNextLookNow)}</span>
+          </button>
+        ) : null}
+      </div>
+
+      {visibleSuggestions.length === 0 ? (
+        <p className="px-2 py-2 text-xs leading-5 text-muted-foreground">
+          {anyLooking ? t(tm.upNextLooking) : t(m.upNextEmpty)}
+        </p>
+      ) : (
+        <div className="flex flex-col gap-1.5" role="list">
+          {visibleSuggestions.map((entry) => {
+            const key = `${entry.agentActorId}:${entry.id}`;
+            const isBusy = busyKey === key;
+            return (
+              <div
+                className="flex flex-col gap-2 rounded-xl border border-border/75 bg-card/70 px-2.5 py-2.5 transition-colors hover:border-border-hover hover:bg-accent/40"
+                data-testid={`live-center-suggestion-${entry.id}`}
+                key={key}
+                role="listitem"
+              >
+                <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <ActorAvatar
+                    actorId={entry.agentActorId}
+                    kind="agent"
+                    name={entry.agentName}
+                    showTitle={false}
+                    size="micro"
+                  />
+                  <span className="truncate font-medium text-foreground/80">
+                    {entry.agentName}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[13px] leading-5 font-medium text-foreground">
+                    {entry.title}
+                  </p>
+                  {entry.summary ? (
+                    <p className="mt-0.5 line-clamp-2 text-xs leading-4 text-muted-foreground">
+                      {entry.summary}
+                    </p>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    className={LIVE_CENTER_SUGGESTION_START_BTN}
+                    disabled={isBusy}
+                    onClick={() => promoteSuggestion.mutate(entry)}
+                    type="button"
+                  >
+                    <Icon icon={PlayIcon} size={10} />
+                    <span>{t(tm.upNextStart)}</span>
+                  </button>
+                  <button
+                    aria-label={`${t(tm.upNextDismiss)} ${entry.title}`}
+                    className={LIVE_CENTER_SUGGESTION_MUTED_BTN}
+                    data-voice-close="true"
+                    disabled={isBusy}
+                    onClick={() => dismissSuggestion.mutate(entry)}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={11} />
+                    <span>{t(tm.upNextDismiss)}</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
