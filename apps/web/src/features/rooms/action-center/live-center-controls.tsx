@@ -1,0 +1,523 @@
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  ComputerTerminal01Icon,
+  Pulse01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import type { Dispatch, RefObject, SetStateAction } from "react";
+import { Link } from "react-router";
+
+import { Icon } from "@/components/ui/icon";
+import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import type { Message } from "@/i18n/messages";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { ActorAvatar } from "../members/actor-avatar";
+import type { AgentSidebarStatusFilter } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
+import { formatTaskElapsed, type RecentlyCompletedTask } from "../working-now";
+import { roomDisplayName } from "./action-center-room-avatar";
+import { actionCenterMessages as m } from "./action-center.messages";
+import {
+  DEFAULT_LIVE_CENTER_FILTER,
+  type LiveCenterAgentOption,
+  type LiveCenterEntryKindFilter,
+  type LiveCenterFilterState,
+} from "./live-center-model";
+import {
+  AgentTaskStatusIcon,
+  LIVE_CENTER_FILTER_ITEM_BTN,
+  LIVE_CENTER_SWITCH_BTN,
+  LIVE_CENTER_SWITCH_THUMB,
+  LIVE_CENTER_SWITCH_TRACK,
+  liveCenterRoomChatPath,
+  sidebarMessages as tm,
+} from "./live-center-ui";
+
+export const FILTER_STATUS_OPTIONS: readonly {
+  id: AgentSidebarStatusFilter;
+  label: Message<string>;
+}[] = [
+  { id: "all", label: tm.filterAll },
+  { id: "needs_you", label: tm.groupNeedsYou },
+  { id: "in_progress", label: tm.groupInProgress },
+  { id: "waiting", label: tm.groupWaiting },
+  { id: "planned", label: tm.groupPlanned },
+  { id: "closed", label: tm.groupClosed },
+];
+
+export const FILTER_KIND_OPTIONS: readonly {
+  id: LiveCenterEntryKindFilter;
+  label: Message<string>;
+}[] = [
+  { id: "all", label: m.filterTypeAll },
+  { id: "work_items", label: m.filterTypeWorkItems },
+  { id: "decisions", label: m.filterTypeDecisions },
+  { id: "runs", label: m.filterTypeRuns },
+  { id: "terminals", label: m.filterTypeTerminals },
+];
+
+export function LiveCenterFilterPopover({
+  agentOptions,
+  counts,
+  filter,
+  filterActive,
+  popoverRef,
+  setFilter,
+}: {
+  agentOptions: readonly LiveCenterAgentOption[];
+  counts: {
+    closed: number;
+    inProgress: number;
+    needsYou: number;
+    planned: number;
+    totalOpen: number;
+    waiting: number;
+  };
+  filter: LiveCenterFilterState;
+  filterActive: boolean;
+  popoverRef: RefObject<HTMLDivElement | null>;
+  setFilter: Dispatch<SetStateAction<LiveCenterFilterState>>;
+}) {
+  const { t } = useTranslation();
+
+  const statusCount = (id: AgentSidebarStatusFilter) => {
+    switch (id) {
+      case "all":
+        return counts.totalOpen + counts.closed;
+      case "needs_you":
+        return counts.needsYou;
+      case "in_progress":
+        return counts.inProgress;
+      case "waiting":
+        return counts.waiting;
+      case "planned":
+        return counts.planned;
+      case "closed":
+        return counts.closed;
+    }
+  };
+
+  return (
+    <div
+      aria-label={t(m.filterButton)}
+      className="workspace-scrollbar absolute top-full right-0 z-50 mt-1.5 max-h-[70vh] w-64 overflow-y-auto rounded-xl border border-border bg-popover p-2.5 shadow-lg"
+      data-testid="live-center-filter-popover"
+      ref={popoverRef}
+      role="dialog"
+    >
+      <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
+        {t(tm.filterStatusHeading)}
+      </p>
+      <div className="flex flex-col gap-0.5">
+        {FILTER_STATUS_OPTIONS.map((option) => {
+          const selected = filter.status === option.id;
+          return (
+            <button
+              aria-pressed={selected}
+              className={cn(
+                LIVE_CENTER_FILTER_ITEM_BTN,
+                selected
+                  ? "bg-accent font-medium text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              key={option.id}
+              onClick={() =>
+                setFilter((current) => ({ ...current, status: option.id }))
+              }
+              type="button"
+            >
+              <span className="flex items-center gap-2">
+                {option.id !== "all" ? (
+                  <AgentTaskStatusIcon group={option.id} />
+                ) : (
+                  <span aria-hidden="true" className="inline-block size-3" />
+                )}
+                <span>{t(option.label)}</span>
+              </span>
+              <span className="text-[11px] tabular-nums text-muted-foreground">
+                {statusCount(option.id)}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {agentOptions.length > 0 ? (
+        <>
+          <div className="my-2 border-t border-border/70" />
+          <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
+            {t(m.filterAgentHeading)}
+          </p>
+          <div className="flex flex-col gap-0.5">
+            <button
+              aria-pressed={filter.agentActorId === null}
+              className={cn(
+                LIVE_CENTER_FILTER_ITEM_BTN,
+                filter.agentActorId === null
+                  ? "bg-accent font-medium text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              onClick={() =>
+                setFilter((current) => ({ ...current, agentActorId: null }))
+              }
+              type="button"
+            >
+              <span>{t(m.filterAllAgents)}</span>
+            </button>
+            {agentOptions.map((agent) => {
+              const selected = filter.agentActorId === agent.actorId;
+              return (
+                <button
+                  aria-pressed={selected}
+                  className={cn(
+                    LIVE_CENTER_FILTER_ITEM_BTN,
+                    selected
+                      ? "bg-accent font-medium text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  key={agent.actorId}
+                  onClick={() =>
+                    setFilter((current) => ({
+                      ...current,
+                      agentActorId: agent.actorId,
+                    }))
+                  }
+                  type="button"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <ActorAvatar
+                      actorId={agent.actorId}
+                      kind="agent"
+                      name={agent.displayName}
+                      showTitle={false}
+                      size="micro"
+                    />
+                    <span className="truncate">{agent.displayName}</span>
+                  </span>
+                  {agent.count > 0 ? (
+                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                      {agent.count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      ) : null}
+
+      <div className="my-2 border-t border-border/70" />
+      <p className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
+        {t(m.filterTypeHeading)}
+      </p>
+      <div className="flex flex-wrap gap-1 px-0.5">
+        {FILTER_KIND_OPTIONS.map((option) => {
+          const selected = filter.kind === option.id;
+          return (
+            <button
+              aria-pressed={selected}
+              className={cn(
+                "rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+                selected
+                  ? "border-foreground/30 bg-accent text-foreground"
+                  : "border-border bg-card text-muted-foreground hover:text-foreground",
+              )}
+              key={option.id}
+              onClick={() =>
+                setFilter((current) => ({ ...current, kind: option.id }))
+              }
+              type="button"
+            >
+              {t(option.label)}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="my-2 border-t border-border/70" />
+      <div className="flex flex-col gap-1">
+        <FilterSwitchRow
+          checked={filter.showSnoozed}
+          label={t(tm.filterShowSnoozed)}
+          onToggle={() =>
+            setFilter((current) => ({
+              ...current,
+              showSnoozed: !current.showSnoozed,
+              snoozedOnly: !current.showSnoozed ? current.snoozedOnly : false,
+            }))
+          }
+        />
+        <FilterSwitchRow
+          checked={filter.snoozedOnly}
+          label={t(m.filterSnoozedOnly)}
+          onToggle={() =>
+            setFilter((current) => ({
+              ...current,
+              showSnoozed: !current.snoozedOnly ? true : current.showSnoozed,
+              snoozedOnly: !current.snoozedOnly,
+            }))
+          }
+        />
+      </div>
+
+      {filterActive ? (
+        <button
+          className={cn(
+            "mt-2 flex h-7 w-full items-center justify-center rounded-md border",
+            "border-border text-xs font-medium text-muted-foreground",
+            "transition-colors hover:bg-accent hover:text-foreground",
+          )}
+          onClick={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
+          type="button"
+        >
+          {t(tm.filterClearAll)}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function FilterSwitchRow({
+  checked,
+  label,
+  onToggle,
+}: {
+  checked: boolean;
+  label: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      aria-checked={checked}
+      className={LIVE_CENTER_SWITCH_BTN}
+      onClick={onToggle}
+      role="switch"
+      type="button"
+    >
+      <span>{label}</span>
+      <span
+        aria-hidden="true"
+        className={cn(
+          LIVE_CENTER_SWITCH_TRACK,
+          checked ? "bg-foreground/85" : "bg-muted-foreground/30",
+        )}
+      >
+        <span
+          className={cn(
+            LIVE_CENTER_SWITCH_THUMB,
+            checked ? "translate-x-3.5" : "translate-x-0.5",
+          )}
+        />
+      </span>
+    </button>
+  );
+}
+
+export function LiveCenterRecentlyCompletedSection({
+  expanded,
+  items,
+  now,
+  onInspectWorkItem,
+  onNavigate,
+  onToggle,
+  roomsById,
+  tenantId,
+}: {
+  expanded: boolean;
+  items: readonly RecentlyCompletedTask[];
+  now: number;
+  onInspectWorkItem?: (workItemId: string) => void;
+  onNavigate: () => void;
+  onToggle: () => void;
+  roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
+  tenantId: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <section
+      aria-label={t(m.recentlyCompletedTitle)}
+      className="flex flex-col gap-1.5"
+      data-testid="live-center-recently-completed"
+    >
+      <button
+        aria-expanded={expanded}
+        className="flex h-7 w-full items-center justify-between gap-2 rounded-sm px-1.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        onClick={onToggle}
+        type="button"
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <Icon
+            className="shrink-0 text-app-success"
+            icon={Tick02Icon}
+            size={12}
+          />
+          <span className="truncate">{t(m.recentlyCompletedTitle)}</span>
+          <span className="text-[11px] tabular-nums text-muted-foreground/80">
+            {items.length}
+          </span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+          <span>{t(m.recentlyCompletedHint)}</span>
+          <Icon
+            icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
+            size={12}
+          />
+        </span>
+      </button>
+
+      {expanded ? (
+        <ul className="space-y-1.5">
+          {items.map((item) => {
+            const originRoom = roomsById.get(item.originRoomId);
+            const originRoomName = originRoom
+              ? roomDisplayName(originRoom)
+              : undefined;
+            const elapsed = formatTaskElapsed(
+              new Date(item.completedAt).toISOString(),
+              now,
+            );
+            const completedLabel = elapsed
+              ? t(m.recentlyCompletedAgo, { duration: elapsed })
+              : t(m.recentlyCompletedJustNow);
+            return (
+              <li
+                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-app-surface-soft/40 px-2.5 py-2"
+                key={item.taskId}
+              >
+                <div className="min-w-0 flex-1">
+                  {item.workItemId && onInspectWorkItem ? (
+                    <button
+                      className="max-w-full truncate text-left text-xs font-medium text-foreground hover:underline"
+                      onClick={() => onInspectWorkItem(item.workItemId)}
+                      type="button"
+                    >
+                      {item.title}
+                    </button>
+                  ) : (
+                    <p className="truncate text-xs font-medium text-foreground">
+                      {item.title}
+                    </p>
+                  )}
+                  <p className="truncate text-[11px] text-muted-foreground">
+                    {[item.assigneeName, originRoomName, completedLabel]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                </div>
+                <Link
+                  aria-label={t(m.openChatAria, {
+                    name: originRoomName ?? item.originRoomId,
+                  })}
+                  className="inline-flex h-7 shrink-0 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={onNavigate}
+                  to={liveCenterRoomChatPath(tenantId, item.originRoomId)}
+                >
+                  {t(m.openRoom)}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </section>
+  );
+}
+
+export function LiveCenterLoadingSkeleton() {
+  const { t } = useTranslation();
+  return (
+    <div
+      aria-busy="true"
+      aria-label={t(m.loadingInbox)}
+      className="flex flex-col gap-2 py-2"
+      data-testid="live-center-loading"
+      role="status"
+    >
+      <div className="h-4 w-24 rounded bg-muted motion-safe:animate-pulse" />
+      <div className="h-14 rounded-xl border border-border/60 bg-app-surface-soft/50 motion-safe:animate-pulse" />
+      <div className="h-10 rounded-lg bg-muted/60 motion-safe:animate-pulse" />
+      <div className="h-10 w-5/6 rounded-lg bg-muted/50 motion-safe:animate-pulse" />
+    </div>
+  );
+}
+
+export function LiveCenterErrorState({
+  onRetry,
+  retrying,
+}: {
+  onRetry: () => void;
+  retrying: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div
+      className="flex flex-col items-center justify-center rounded-xl border border-border/80 bg-app-surface-soft/50 px-4 py-8 text-center"
+      role="alert"
+    >
+      <div className="flex size-9 items-center justify-center rounded-full bg-card text-muted-foreground">
+        <Icon icon={ComputerTerminal01Icon} size={16} />
+      </div>
+      <p className="mt-2.5 text-sm font-medium text-foreground">
+        {t(m.loadFailedTitle)}
+      </p>
+      <p className="mt-1 max-w-64 text-xs leading-5 text-muted-foreground">
+        {t(m.loadFailedDescription)}
+      </p>
+      <button
+        className="mt-3 inline-flex h-8 items-center rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+        disabled={retrying}
+        onClick={onRetry}
+        type="button"
+      >
+        {retrying ? t(m.retrying) : t(commonMessages.retry)}
+      </button>
+    </div>
+  );
+}
+
+export function LiveCenterEmptyState({
+  actionLabel,
+  description,
+  onAction,
+  onClearFilter,
+  title,
+}: {
+  actionLabel?: string;
+  description: string;
+  onAction?: () => void;
+  onClearFilter?: () => void;
+  title: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/80 bg-app-surface-soft/35 px-4 py-8 text-center">
+      <div className="flex size-9 items-center justify-center rounded-full bg-app-surface-soft text-muted-foreground">
+        <Icon icon={Pulse01Icon} size={16} />
+      </div>
+      <p className="mt-2.5 text-sm font-medium text-foreground">{title}</p>
+      <p className="mt-1 max-w-64 text-xs leading-5 text-muted-foreground">
+        {description}
+      </p>
+      {onClearFilter ? (
+        <button
+          className="mt-3 inline-flex h-7 items-center rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          onClick={onClearFilter}
+          type="button"
+        >
+          {t(tm.filterClearAll)}
+        </button>
+      ) : actionLabel && onAction ? (
+        <button
+          className="mt-3 inline-flex h-7 items-center rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          onClick={onAction}
+          type="button"
+        >
+          {actionLabel}
+        </button>
+      ) : null}
+    </div>
+  );
+}
