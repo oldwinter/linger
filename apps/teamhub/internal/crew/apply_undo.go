@@ -423,7 +423,7 @@ func lockAndVerifyHelpersInTx(
 ) error {
 	requireActive := make(map[string]struct{})
 	allowArchived := make(map[string]struct{})
-	touchedScenarios := make(map[string]struct{})
+	touchedScenarios := collectTouchedScenarioKeySet(resolved)
 	for _, r := range resolved {
 		op := r.Operation
 		if op.TargetActorId != nil && *op.TargetActorId != "" {
@@ -443,12 +443,6 @@ func lockAndVerifyHelpersInTx(
 		}
 		if op.Payload.HandoffToActorId != nil && *op.Payload.HandoffToActorId != "" {
 			requireActive[*op.Payload.HandoffToActorId] = struct{}{}
-		}
-		switch op.Kind {
-		case httpapi.CrewOpUpsertScenario, httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
-			if sk := derefStr(op.Payload.ScenarioKey); sk != "" {
-				touchedScenarios[sk] = struct{}{}
-			}
 		}
 	}
 	for _, sc := range simulatedScenarios {
@@ -508,17 +502,13 @@ func lockAndVerifyHelpersInTx(
 
 func collectTouchedKeys(resolved []ResolvedOperation) ([]string, []string) {
 	groupKeys := make(map[string]struct{})
-	scenarioKeys := make(map[string]struct{})
+	scenarioKeys := collectTouchedScenarioKeySet(resolved)
 	for _, r := range resolved {
 		op := r.Operation
 		switch op.Kind {
 		case httpapi.CrewOpUpsertGroup, httpapi.CrewOpAssignGroupMember, httpapi.CrewOpRemoveGroupMember:
 			if gk := derefStr(op.Payload.GroupKey); gk != "" {
 				groupKeys[gk] = struct{}{}
-			}
-		case httpapi.CrewOpUpsertScenario, httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
-			if sk := derefStr(op.Payload.ScenarioKey); sk != "" {
-				scenarioKeys[sk] = struct{}{}
 			}
 		}
 	}
@@ -852,7 +842,10 @@ func executeResolvedOperationsTx(
 			if ht := derefStr(p.HandoffToActorId); ht != "" {
 				handoffTo = pgtype.Text{String: ht, Valid: true}
 			}
-			if handoffMode == string(httpapi.CrewHandoffDirectReport) && (!handoffTo.Valid || handoffTo.String == "" || handoffTo.String == actorID) {
+			if handoffTo.Valid && handoffTo.String == actorID {
+				return fmt.Errorf("%w: handoff_to_actor_id must differ from target_actor_id (self-handoff is not allowed)", ErrInvalid)
+			}
+			if handoffMode == string(httpapi.CrewHandoffDirectReport) && (!handoffTo.Valid || handoffTo.String == "") {
 				return fmt.Errorf("%w: direct_report requires a valid distinct handoff_to_actor_id", ErrInvalid)
 			}
 			if err := queries.UpsertCrewScenarioRole(ctx, store.UpsertCrewScenarioRoleParams{
@@ -948,12 +941,18 @@ func detectUndoConflictTx(
 
 	// Refuse to soft-delete any group still referenced by an active scenario unless this same
 	// undo also deletes or detaches that scenario.
+	deletedGroupIDs := make(map[string]struct{})
+	restoredGroupIDs := make(map[string]struct{})
 	for _, gk := range groupKeys {
 		afterG := expectedAfter.Groups[gk]
 		beforeG := beforeSnap.Groups[gk]
+		if beforeG.Exists && beforeG.ID != "" {
+			restoredGroupIDs[beforeG.ID] = struct{}{}
+		}
 		if !afterG.Exists || beforeG.Exists || afterG.ID == "" {
 			continue
 		}
+		deletedGroupIDs[afterG.ID] = struct{}{}
 		refScenarios, refErr := queries.ListActiveCrewScenariosByGroupID(ctx, store.ListActiveCrewScenariosByGroupIDParams{
 			TenantID: tenantID, OwnerActorID: ownerActorID, GroupID: afterG.ID,
 		})
@@ -969,6 +968,73 @@ func detectUndoConflictTx(
 				ConflictDetail: fmt.Sprintf("group %q is still referenced by active scenario %q", gk, ref.ScenarioKey),
 				BlockedReason:  "later_changes_conflict",
 			}, nil
+		}
+	}
+
+	// Refuse to restore an active scenario pointing to a group_id that would be deleted or
+	// missing after this undo (strictly matching tenant, owner, and exact group ID so a
+	// newly recreated group with the same group_key cannot substitute for a deleted row).
+	// Also refuse restoring any scenario with a direct_report role whose recipient is not
+	// a participant (entry or named role) in the restored scenario.
+	for _, sk := range scenarioKeys {
+		bSc := beforeSnap.Scenarios[sk]
+		if !bSc.Exists {
+			continue
+		}
+		if targetGroupID := derefStr(bSc.GroupID); targetGroupID != "" {
+			if _, deletingNow := deletedGroupIDs[targetGroupID]; deletingNow {
+				return undoCheckResult{
+					ConflictDetail: fmt.Sprintf("undo would restore scenario %q referencing group %q deleted by this undo", sk, targetGroupID),
+					BlockedReason:  "later_changes_conflict",
+				}, nil
+			}
+			if _, restoredNow := restoredGroupIDs[targetGroupID]; !restoredNow {
+				gRow, gErr := queries.GetCrewGroupByID(ctx, store.GetCrewGroupByIDParams{
+					ID: targetGroupID, TenantID: tenantID, OwnerActorID: ownerActorID,
+				})
+				if errors.Is(gErr, pgx.ErrNoRows) || (gErr == nil && gRow.DeletedAt.Valid) {
+					return undoCheckResult{
+						ConflictDetail: fmt.Sprintf("undo would restore scenario %q to removed group %q", sk, targetGroupID),
+						BlockedReason:  "later_changes_conflict",
+					}, nil
+				}
+				if gErr != nil {
+					return undoCheckResult{}, gErr
+				}
+			}
+		}
+		roleActors := make(map[string]struct{}, len(bSc.Roles)+1)
+		if bSc.EntryAgentActorID != "" {
+			roleActors[bSc.EntryAgentActorID] = struct{}{}
+		}
+		for _, r := range bSc.Roles {
+			if r.ActorID != "" {
+				roleActors[r.ActorID] = struct{}{}
+			}
+		}
+		for _, r := range bSc.Roles {
+			ht := derefStr(r.HandoffToActorID)
+			if ht != "" && ht == r.ActorID {
+				return undoCheckResult{
+					ConflictDetail: fmt.Sprintf("undo would leave scenario %q with self-handoff role", sk),
+					BlockedReason:  "later_changes_conflict",
+				}, nil
+			}
+			if r.HandoffMode != string(httpapi.CrewHandoffDirectReport) {
+				continue
+			}
+			if ht == "" {
+				return undoCheckResult{
+					ConflictDetail: fmt.Sprintf("undo would leave scenario %q with invalid direct_report recipient", sk),
+					BlockedReason:  "later_changes_conflict",
+				}, nil
+			}
+			if _, ok := roleActors[ht]; !ok {
+				return undoCheckResult{
+					ConflictDetail: fmt.Sprintf("undo would leave scenario %q direct_report targeting non-participant %q", sk, ht),
+					BlockedReason:  "later_changes_conflict",
+				}, nil
+			}
 		}
 	}
 

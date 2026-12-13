@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -130,35 +131,73 @@ func TestAnotherMeCrewMigration00998(t *testing.T) {
 		t.Fatalf("expected fresh DB version %d (>= 998), got %d", maxVersion, ver)
 	}
 
-	// 3. Synthetic future forward migration (00999) on an isolated in-memory overlay must upgrade
-	//    cleanly past 00998 without backfilling 00997 or modifying repository files.
-	futureURL := newEmptyDatabase(t, "another_me_crew_future_00999")
-	futureDB := openMigrationTestDatabase(t, futureURL)
-	overlayFS := overlayMigrationFS{
-		base: os.DirFS(teamHubMigrationDirectory(t)),
-		extra: fstest.MapFS{
-			"00999_future_crew_followup_noop.sql": &fstest.MapFile{
-				Data: []byte("-- +goose Up\nSELECT 1;\n\n-- +goose Down\nSELECT 1;\n"),
+	// 3. Dynamic future forward migration (maxVersion + 1) on an isolated in-memory overlay must
+	//    upgrade cleanly past the current directory maximum without colliding when 00999/01000 land.
+	verifyDynamicFutureUpgrade := func(label string, baseFS fs.FS, expectedMinBase int64) {
+		t.Helper()
+		baseProbeURL := newEmptyDatabase(t, "another_me_crew_"+label+"_base")
+		baseProbeDB := openMigrationTestDatabase(t, baseProbeURL)
+		baseProvider, err := goose.NewProvider(goose.DialectPostgres, baseProbeDB, baseFS)
+		if err != nil {
+			t.Fatalf("%s base provider: %v", label, err)
+		}
+		var baseMax int64
+		for _, src := range baseProvider.ListSources() {
+			if src.Version > baseMax {
+				baseMax = src.Version
+			}
+		}
+		if baseMax < expectedMinBase {
+			t.Fatalf("%s expected baseMax >= %d, got %d", label, expectedMinBase, baseMax)
+		}
+		nextVer := baseMax + 1
+		nextName := fmt.Sprintf("%05d_future_crew_followup_noop.sql", nextVer)
+		futureURL := newEmptyDatabase(t, fmt.Sprintf("another_me_crew_%s_%d", label, nextVer))
+		futureDB := openMigrationTestDatabase(t, futureURL)
+		overlayFS := overlayMigrationFS{
+			base: baseFS,
+			extra: fstest.MapFS{
+				nextName: &fstest.MapFile{
+					Data: []byte("-- +goose Up\nSELECT 1;\n\n-- +goose Down\nSELECT 1;\n"),
+				},
 			},
-		},
+		}
+		futureProvider, err := goose.NewProvider(goose.DialectPostgres, futureDB, overlayFS)
+		if err != nil {
+			t.Fatalf("%s future overlay provider: %v", label, err)
+		}
+		if _, err := futureProvider.UpTo(ctx, baseMax); err != nil {
+			t.Fatalf("%s UpTo %d: %v", label, baseMax, err)
+		}
+		if _, err := futureProvider.Up(ctx); err != nil {
+			t.Fatalf("%s Up past %d: %v", label, baseMax, err)
+		}
+		futureVer, err := futureProvider.GetDBVersion(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if futureVer != nextVer {
+			t.Fatalf("%s expected future overlay DB version %d, got %d", label, nextVer, futureVer)
+		}
 	}
-	futureProvider, err := goose.NewProvider(goose.DialectPostgres, futureDB, overlayFS)
-	if err != nil {
-		t.Fatalf("future overlay provider: %v", err)
+
+	realMigrationsFS := os.DirFS(teamHubMigrationDirectory(t))
+	verifyDynamicFutureUpgrade("real_dir", realMigrationsFS, maxVersion)
+
+	// 4. Prove the dynamic migration test stays conflict-free even after 00999 and 01000 exist.
+	simExtra := fstest.MapFS{}
+	existingVersions := make(map[int64]struct{})
+	for _, src := range freshProvider.ListSources() {
+		existingVersions[src.Version] = struct{}{}
 	}
-	if _, err := futureProvider.UpTo(ctx, 998); err != nil {
-		t.Fatalf("future overlay UpTo 998: %v", err)
+	for _, v := range []int64{999, 1000} {
+		if _, already := existingVersions[v]; !already {
+			simExtra[fmt.Sprintf("%05d_simulated_future_noop.sql", v)] = &fstest.MapFile{
+				Data: []byte("-- +goose Up\nSELECT 1;\n\n-- +goose Down\nSELECT 1;\n"),
+			}
+		}
 	}
-	if _, err := futureProvider.Up(ctx); err != nil {
-		t.Fatalf("future overlay Up past 00998: %v", err)
-	}
-	futureVer, err := futureProvider.GetDBVersion(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if futureVer < 999 {
-		t.Fatalf("expected future overlay DB version >= 999, got %d", futureVer)
-	}
+	verifyDynamicFutureUpgrade("with_999_1000", overlayMigrationFS{base: realMigrationsFS, extra: simExtra}, 1000)
 }
 
 type overlayMigrationFS struct {

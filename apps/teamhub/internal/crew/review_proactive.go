@@ -273,7 +273,7 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}
 	expiresAt := now.Add(DefaultSuggestionTTLHours * time.Hour)
-	if _, err := queries.InsertCrewSuggestion(ctx, store.InsertCrewSuggestionParams{
+	if _, err := s.persistSuggestionTx(ctx, store.InsertCrewSuggestionParams{
 		ID:                  sugID,
 		TenantID:            tenantID,
 		OwnerActorID:        ownerActorID,
@@ -289,11 +289,6 @@ func (s *Service) CheckProactiveCrew(ctx context.Context, agentManagementID, roo
 		ModelUsed:           draft.ModelUsed,
 		PayloadJson:         payloadJSON,
 		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	}); err != nil {
-		return internalapi.ProactiveCrewCheckResponse{}, err
-	}
-	if err := queries.SupersedeOpenCrewSuggestions(ctx, store.SupersedeOpenCrewSuggestionsParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID, KeepID: sugID,
 	}); err != nil {
 		return internalapi.ProactiveCrewCheckResponse{}, err
 	}

@@ -291,6 +291,9 @@ func appendWorkItemEvidence(
 			if !list[i].occurredAt.Equal(list[j].occurredAt) {
 				return list[i].occurredAt.Before(list[j].occurredAt)
 			}
+			if list[i].kind != list[j].kind {
+				return list[i].kind == "assignment_removed"
+			}
 			return list[i].id < list[j].id
 		})
 		actsByWI[wiID] = list
@@ -331,45 +334,83 @@ func appendWorkItemEvidence(
 		if len(wiActs) == 0 {
 			continue
 		}
-		// Identify initial helper(s) already assigned before the first transfer activity.
-		addedAtFirst := make(map[string]time.Time)
+		// Track real exit-and-takeover transfers only; staggered co-assignment where earlier
+		// helpers remain assigned is parallel collaboration, not a reassignment or handoff.
+		firstActKind := make(map[string]string, len(wiActs))
 		for _, act := range wiActs {
-			if act.kind == "assignment_added" {
-				if _, seen := addedAtFirst[act.actorID]; !seen {
-					addedAtFirst[act.actorID] = act.occurredAt
-				}
+			if _, seen := firstActKind[act.actorID]; !seen {
+				firstActKind[act.actorID] = act.kind
 			}
 		}
-		prevHelper := ""
-		var prevAt time.Time
-		for _, initialID := range wi.AssigneeActorIds {
-			if _, wasAddedLater := addedAtFirst[initialID]; !wasAddedLater {
-				prevHelper = initialID
-				prevAt = wi.CreatedAt.Time.UTC()
-				break
+		active := make(map[string]time.Time)
+		for _, curID := range wi.AssigneeActorIds {
+			if firstActKind[curID] != "assignment_added" {
+				active[curID] = wi.CreatedAt.Time.UTC()
 			}
 		}
+		for actorID, kind := range firstActKind {
+			if kind == "assignment_removed" {
+				active[actorID] = wi.CreatedAt.Time.UTC()
+			}
+		}
+
+		type departedHelper struct {
+			actorID    string
+			occurredAt time.Time
+		}
+		var pendingDeparted []departedHelper
 		reassignedHelpers := make([]string, 0, len(wiActs)+1)
-		if prevHelper != "" {
-			reassignedHelpers = append(reassignedHelpers, prevHelper)
-		}
 		transfersRecorded := 0
 		for _, act := range wiActs {
 			switch act.kind {
 			case "assignment_removed":
-				prevHelper = act.actorID
-				prevAt = act.occurredAt
-				reassignedHelpers = append(reassignedHelpers, act.actorID)
-			case "assignment_added":
-				if prevHelper != "" && prevHelper != act.actorID && !act.occurredAt.Equal(prevAt) {
-					pairKey := prevHelper + "->" + act.actorID
+				removedJoinedAt, wasActive := active[act.actorID]
+				delete(active, act.actorID)
+				if !wasActive {
+					removedJoinedAt = wi.CreatedAt.Time.UTC()
+				}
+				// Add-then-remove takeover: if a distinct helper joined after the departed helper
+				// and remains active, record the handoff transfer (departed -> newest takeover).
+				takeoverID := ""
+				var takeoverAt time.Time
+				for candidateID, joinedAt := range active {
+					if candidateID == act.actorID {
+						continue
+					}
+					if joinedAt.After(removedJoinedAt) &&
+						(takeoverID == "" || joinedAt.After(takeoverAt) || (joinedAt.Equal(takeoverAt) && candidateID < takeoverID)) {
+						takeoverID = candidateID
+						takeoverAt = joinedAt
+					}
+				}
+				if takeoverID != "" {
+					pairKey := act.actorID + "->" + takeoverID
 					pairHandoffs[pairKey]++
 					baseline.ManualHandoffCount++
 					transfersRecorded++
+					reassignedHelpers = append(reassignedHelpers, act.actorID, takeoverID)
+				} else {
+					pendingDeparted = append(pendingDeparted, departedHelper{actorID: act.actorID, occurredAt: act.occurredAt})
 				}
-				prevHelper = act.actorID
-				prevAt = act.occurredAt
-				reassignedHelpers = append(reassignedHelpers, act.actorID)
+			case "assignment_added":
+				// Remove-then-add takeover: consume the most recent distinct departure awaiting replacement.
+				matchedIdx := -1
+				for idx := len(pendingDeparted) - 1; idx >= 0; idx-- {
+					if pendingDeparted[idx].actorID != act.actorID {
+						matchedIdx = idx
+						break
+					}
+				}
+				if matchedIdx >= 0 {
+					fromID := pendingDeparted[matchedIdx].actorID
+					pendingDeparted = append(pendingDeparted[:matchedIdx], pendingDeparted[matchedIdx+1:]...)
+					pairKey := fromID + "->" + act.actorID
+					pairHandoffs[pairKey]++
+					baseline.ManualHandoffCount++
+					transfersRecorded++
+					reassignedHelpers = append(reassignedHelpers, fromID, act.actorID)
+				}
+				active[act.actorID] = act.occurredAt
 			}
 		}
 		if assigned := uniqueStrings(reassignedHelpers); transfersRecorded > 0 && len(assigned) >= 2 {

@@ -18,6 +18,9 @@ import (
 
 const (
 	defaultDiagnosisTimeout = 90 * time.Second
+	// maxDiagnosisValidationRetries bounds model self-repair to a single follow-up call
+	// on strict validation failure while preserving identical evidence and privacy scope.
+	maxDiagnosisValidationRetries = 1
 	// DirectReportBoundedContentScope is the server-enforced disclosure scope attached to every direct_report role.
 	DirectReportBoundedContentScope = "Only this scenario's deliverable (no extra memory or permissions)"
 )
@@ -92,26 +95,74 @@ func (d *ModelDiagnoser) Diagnose(ctx context.Context, input DiagnosisInput) (Di
 	if strings.TrimSpace(input.FocusPrompt) != "" {
 		key += ":" + shortDigest(input.FocusPrompt)
 	}
-	raw, modelUsed, err := d.models.Structured(ctx, roomagent.ModelCallRequest{
-		Kind: roomagent.KindInsight,
-		Key:  key,
-		Owner: roomagent.ModelCallOwner{
-			TenantID:     input.TenantID,
-			OwnerActorID: input.OwnerActorID,
-		},
-		Effort:       roomagent.EffortLow,
-		Instructions: crewDiagnosisSystemPrompt(),
-		Input:        promptInput,
-		Timeout:      d.timeout,
-	}, "anotherme_crew_diagnosis", crewDiagnosisOutputSchema(input))
-	if err != nil {
-		return DiagnosisDraft{}, mapModelCallError(err)
+	baseInstructions := crewDiagnosisSystemPrompt()
+	schema := crewDiagnosisOutputSchema(input)
+	instructions := baseInstructions
+	attemptKey := key
+	var lastErr error
+	for attempt := 0; attempt <= maxDiagnosisValidationRetries; attempt++ {
+		raw, modelUsed, err := d.models.Structured(ctx, roomagent.ModelCallRequest{
+			Kind: roomagent.KindInsight,
+			Key:  attemptKey,
+			Owner: roomagent.ModelCallOwner{
+				TenantID:     input.TenantID,
+				OwnerActorID: input.OwnerActorID,
+			},
+			Effort:       roomagent.EffortLow,
+			Instructions: instructions,
+			Input:        promptInput,
+			Timeout:      d.timeout,
+		}, "anotherme_crew_diagnosis", schema)
+		if err != nil {
+			return DiagnosisDraft{}, mapModelCallError(err)
+		}
+		draft, err := ParseAndValidateDiagnosisDraft(raw, input, modelUsed)
+		if err == nil {
+			return draft, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrInvalidModelOutput) || attempt >= maxDiagnosisValidationRetries || ctx.Err() != nil {
+			return DiagnosisDraft{}, err
+		}
+		minimalRepair := shouldUseMinimalRepairSchema(err)
+		if minimalRepair {
+			schema = crewDiagnosisOutputSchemaWithMode(input, true)
+		}
+		attemptKey = fmt.Sprintf("%s:repair%d", key, attempt+1)
+		instructions = baseInstructions + "\n\n" + buildDiagnosisRepairDirective(err, minimalRepair)
 	}
-	draft, err := ParseAndValidateDiagnosisDraft(raw, input, modelUsed)
-	if err != nil {
-		return DiagnosisDraft{}, err
+	return DiagnosisDraft{}, lastErr
+}
+
+func shouldUseMinimalRepairSchema(validationErr error) bool {
+	if validationErr == nil {
+		return false
 	}
-	return draft, nil
+	msg := strings.ToLower(validationErr.Error())
+	return strings.Contains(msg, "duplicate ") ||
+		strings.Contains(msg, "non-existent group") ||
+		strings.Contains(msg, "non-existent scenario") ||
+		strings.Contains(msg, "self-handoff") ||
+		strings.Contains(msg, "must differ from")
+}
+
+func buildDiagnosisRepairDirective(validationErr error, minimalSingleOp bool) string {
+	reason := strings.TrimSpace(strings.TrimPrefix(validationErr.Error(), ErrInvalidModelOutput.Error()+": "))
+	reason = clipRunes(reason, 240)
+	if minimalSingleOp {
+		return strings.Join([]string{
+			"REPAIR PREVIOUS INVALID OUTPUT:",
+			"Your previous JSON draft was rejected by strict server validation: " + reason + ".",
+			"Return a fresh, minimal, strictly valid JSON draft matching the narrowed schema.",
+			"Emit AT MOST ONE self-contained operation using operation_id \"op_1\": either ONE standalone upsert_scenario (without inventing any new group_key) or ONE upsert_group with initial member_actor_ids, citing exact evidence_id and active actor_id values from <crew_diagnosis_evidence>. Describe ONLY what that single operation actually changes (entry helper or group membership); do not claim automatic or direct handoffs when no role handoff operation is included.",
+		}, "\n")
+	}
+	return strings.Join([]string{
+		"REPAIR PREVIOUS INVALID OUTPUT:",
+		"Your previous JSON draft was rejected by strict server validation: " + reason + ".",
+		"Return a fresh, minimal, strictly valid JSON draft matching the schema.",
+		"Fix checklist: (1) assign distinct short operation_id values such as \"op_1\", \"op_2\", \"op_3\" with zero duplicates; (2) emit at most ONE upsert_group per group_key, ONE upsert_scenario per scenario_key, ONE member op per (group_key, target_actor_id), and ONE role op per (scenario_key, target_actor_id); (3) include an upsert_group for any new group_key not in current_groups and an upsert_scenario for any new scenario_key not in current_scenarios; (4) whenever handoff_to_actor_id is set on set_scenario_role (for any handoff_mode), it must differ from target_actor_id—omit handoff_to_actor_id when that helper is the final receiver; (5) emit only minimal necessary operations (typically 1 to 4) citing exact evidence_id and active actor_id values from <crew_diagnosis_evidence>.",
+	}, "\n")
 }
 
 func mapModelCallError(err error) error {
@@ -258,6 +309,10 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 		}
 	}
 	normalizeGroupMemberOperationOverlap(draft.Operations)
+	if err := validateDraftOperationDependencies(draft.Operations, input.Groups, input.Scenarios, allOwnerHelpers); err != nil {
+		return err
+	}
+	syncEntryOnlyScenarioSummaries(draft.Operations, existingScenarios, allOwnerHelpers)
 	if draft.OutOfScopeFollowups == nil {
 		draft.OutOfScopeFollowups = []httpapi.CrewOutOfScopeFollowup{}
 	}
@@ -266,6 +321,126 @@ func validateDiagnosisDraft(draft *DiagnosisDraft, input DiagnosisInput) error {
 		draft.OutOfScopeFollowups[i].Summary = clipRunes(draft.OutOfScopeFollowups[i].Summary, 240)
 	}
 	return nil
+}
+
+// validateDraftOperationDependencies ensures every full proposal accepted by diagnosis
+// satisfies the exact parent-existence dependencies required at dry-run and apply time,
+// without silently rewriting, merging, or auto-inserting operations.
+func validateDraftOperationDependencies(
+	ops []httpapi.CrewProposedOperation,
+	currentGroups []httpapi.CrewGroup,
+	currentScenarios []httpapi.CrewScenario,
+	helpers map[string]HelperRecord,
+) error {
+	if err := validateUniqueOperationTargets(ops, ErrInvalidModelOutput); err != nil {
+		return err
+	}
+	resolved := make([]ResolvedOperation, 0, len(ops))
+	proposedGroups := make(map[string]struct{})
+	for _, op := range ops {
+		resolved = append(resolved, ResolvedOperation{Operation: op})
+		if op.Kind == httpapi.CrewOpUpsertGroup {
+			if gk := derefStr(op.Payload.GroupKey); gk != "" {
+				proposedGroups[gk] = struct{}{}
+			}
+		}
+	}
+	draftSug := httpapi.CrewSuggestion{Operations: ops}
+	if err := validateSelectedOperationDependencies(draftSug, resolved, currentGroups, currentScenarios); err != nil {
+		msg := strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": ")
+		return fmt.Errorf("%w: %s", ErrInvalidModelOutput, msg)
+	}
+	existingGroups := make(map[string]struct{}, len(currentGroups))
+	for _, g := range currentGroups {
+		existingGroups[g.GroupKey] = struct{}{}
+	}
+	for _, op := range ops {
+		if op.Kind != httpapi.CrewOpUpsertScenario {
+			continue
+		}
+		gk := derefStr(op.Payload.GroupKey)
+		if gk == "" {
+			continue
+		}
+		_, exists := existingGroups[gk]
+		_, proposed := proposedGroups[gk]
+		if !exists && !proposed {
+			return fmt.Errorf("%w: operation %q links scenario to non-existent group %q without a matching upsert_group", ErrInvalidModelOutput, op.OperationId, gk)
+		}
+	}
+	// Verify every direct_report recipient in the full simulated scenario is an eligible
+	// scenario participant (entry helper or named role) so confirmed proposals are executable.
+	allIDs := make([]string, 0, len(ops))
+	for _, op := range ops {
+		allIDs = append(allIDs, op.OperationId)
+	}
+	orderedResolved, err := ResolveSelectedOperations(draftSug, allIDs, nil, helpers)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrInvalidModelOutput, err.Error())
+	}
+	touchedScenarios := collectTouchedScenarioKeySet(orderedResolved)
+	if len(touchedScenarios) > 0 {
+		_, simScenarios := SimulateCrewState(currentGroups, currentScenarios, orderedResolved, helpers)
+		for _, sc := range simScenarios {
+			if _, touched := touchedScenarios[sc.ScenarioKey]; !touched {
+				continue
+			}
+			for _, role := range sc.Roles {
+				if err := validateScenarioRoleHandoff(sc, role, derefStr(role.HandoffToActorId), ErrInvalidModelOutput); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// syncEntryOnlyScenarioSummaries replaces free-form model prose on entry-only upsert_scenario
+// operations (scenarios with zero existing or proposed roles) with structured server-derived
+// descriptions of actual scope so unedited previews never over-promise automatic handoffs.
+func syncEntryOnlyScenarioSummaries(
+	ops []httpapi.CrewProposedOperation,
+	existingScenarios map[string]httpapi.CrewScenario,
+	helpers map[string]HelperRecord,
+) {
+	scenariosWithProposedRoles := make(map[string]struct{})
+	for _, op := range ops {
+		if op.Kind == httpapi.CrewOpSetScenarioRole {
+			if sk := derefStr(op.Payload.ScenarioKey); sk != "" {
+				scenariosWithProposedRoles[sk] = struct{}{}
+			}
+		}
+	}
+	for i := range ops {
+		op := &ops[i]
+		if op.Kind != httpapi.CrewOpUpsertScenario {
+			continue
+		}
+		sk := derefStr(op.Payload.ScenarioKey)
+		if _, hasProposed := scenariosWithProposedRoles[sk]; hasProposed {
+			continue
+		}
+		if ex, ok := existingScenarios[sk]; ok && len(ex.Roles) > 0 {
+			continue
+		}
+		entryID := derefStr(op.Payload.EntryAgentActorId)
+		entryName := helperDisplayName(entryID, helpers)
+		if entryName == "" {
+			entryName = entryID
+		}
+		scName := derefStr(op.Payload.ScenarioName)
+		if scName == "" {
+			scName = sk
+		}
+		op.AfterSummary = clipRunes(
+			fmt.Sprintf("Set %s as the entry helper for new %q tasks (no role handoff rules configured).", entryName, scName),
+			240,
+		)
+		op.ImpactScope = clipRunes(
+			fmt.Sprintf("Sets only the entry helper (%s) for new %q tasks; no automatic or direct handoffs, and existing tasks stay unchanged.", entryName, scName),
+			240,
+		)
+	}
 }
 
 func validateProposedOperation(
@@ -380,7 +555,7 @@ func validateProposedOperation(
 	if err := validateOperationRequiredPayload(op); err != nil {
 		return err
 	}
-	if err := validateDirectReportRecipient(*op, ErrInvalidModelOutput); err != nil {
+	if err := validateHandoffRecipient(*op, ErrInvalidModelOutput); err != nil {
 		return err
 	}
 	// Populate server-computed structured disclosure and bounded prose for direct_report roles.
@@ -426,17 +601,16 @@ func validateRemovableScenarioRole(
 	return fmt.Errorf("%w: helper %q does not hold a role in scenario %q", ErrInvalidModelOutput, actorID, scenarioKey)
 }
 
-func validateDirectReportRecipient(op httpapi.CrewProposedOperation, baseErr error) error {
-	if op.Payload.HandoffMode == nil || *op.Payload.HandoffMode != httpapi.CrewHandoffDirectReport {
-		return nil
-	}
+func validateHandoffRecipient(op httpapi.CrewProposedOperation, baseErr error) error {
 	recipientID := derefStr(op.Payload.HandoffToActorId)
-	if recipientID == "" {
-		return fmt.Errorf("%w: direct_report handoff_mode requires a valid handoff_to_actor_id", baseErr)
-	}
 	senderID := derefStr(op.TargetActorId)
-	if senderID != "" && recipientID == senderID {
-		return fmt.Errorf("%w: direct_report recipient must differ from sender helper", baseErr)
+	if recipientID != "" && senderID != "" && recipientID == senderID {
+		return fmt.Errorf("%w: handoff_to_actor_id must differ from target_actor_id (self-handoff is not allowed)", baseErr)
+	}
+	if op.Payload.HandoffMode != nil && *op.Payload.HandoffMode == httpapi.CrewHandoffDirectReport {
+		if recipientID == "" {
+			return fmt.Errorf("%w: direct_report handoff_mode requires a valid handoff_to_actor_id", baseErr)
+		}
 	}
 	return nil
 }
@@ -602,17 +776,22 @@ func crewDiagnosisSystemPrompt() string {
 		"Never assign archived_helper_ids or invent new helpers. Prefer reorganizing existing active helpers. To clean up an archived helper still attached to an existing group or scenario, use remove_group_member or remove_scenario_role (or replace entry/handoff targets with active helpers).",
 		"Choose verdict carefully: return \"needs_input\" with ONE brief, friendly clarifying_question and empty operations when evidence_items is empty and user_focus_prompt is empty; return \"no_change_needed\" with empty operations when current helpers already work smoothly with no recurring bottleneck; return \"propose\" with concrete, applicable operations when evidence_items shows recurring friction (such as repeated manual handoffs or reassignments) or the user provided a concrete user_focus_prompt.",
 		"Use actionable operation kinds with all required fields: upsert_group (payload: group_key, group_name, template_kind, purpose_slot, optional member_actor_ids), assign_group_member (top-level target_actor_id + payload.group_key), upsert_scenario (payload: scenario_key, scenario_name, template_kind, entry_agent_actor_id, optional group_key), and set_scenario_role (top-level target_actor_id + payload: scenario_key, role_kind, responsibility, handoff_mode, optional handoff_to_actor_id). Use remove_group_member or remove_scenario_role ONLY to remove an existing entry in current_groups or current_scenarios.",
-		"Do not duplicate group memberships across operations: either include initial helpers in upsert_group.payload.member_actor_ids OR add a helper with a separate assign_group_member operation, never both for the same group and helper.",
+		"Operation IDs, uniqueness, and parent dependencies: assign a distinct, short operation_id to EVERY operation (for example \"op_1\", \"op_2\", \"op_3\", \"op_4\"); NEVER reuse an operation_id across two operations. Emit AT MOST ONE upsert_group per group_key, AT MOST ONE upsert_scenario per scenario_key, AT MOST ONE member operation per (group_key, target_actor_id), and AT MOST ONE role operation per (scenario_key, target_actor_id). assign_group_member NEVER creates a group and set_scenario_role NEVER creates a scenario: whenever you target a group_key not already in current_groups, include an upsert_group with that exact group_key; whenever you target a scenario_key not already in current_scenarios, include an upsert_scenario with that exact scenario_key (a scenario may also stand alone with no group_key).",
+		"Keep proposals minimal and concise (typically 1 to 4 operations): put initial members of a new group in upsert_group.payload.member_actor_ids instead of emitting redundant assign_group_member operations for the same group and helper, and write one short sentence each for before_summary, after_summary, and impact_scope.",
 		"Write a clear, natural-language headline (a short readable sentence, never punctuation-only) and concise summary.",
 		"Crew operations may ONLY organize groups, group memberships, scenarios, and scenario-local roles. Never claim to create group chats, merge memory, change global helper prompts, alter permissions, create/enable routines, or archive helpers; put any separate archive/create/handoff ideas in out_of_scope_followups with requires_separate_confirmation=true.",
 		"Respect recent_feedback and suppressed_matters: if the user previously gave revert_preferred or dismissed a pattern, do not repeat that same rejected pattern.",
-		"Default handoff_mode to \"ask_user_first\" so the user confirms before passing materials between helpers. If proposing \"direct_report\" with a handoff_to_actor_id, explicitly name the recipient and bounded deliverable scope in impact_scope.",
+		"Default handoff_mode to \"ask_user_first\" so the user confirms before passing materials between helpers. Whenever handoff_to_actor_id is set (for ask_user_first, on_demand, or direct_report), it MUST be a different active helper from target_actor_id (never self-handoff); omit handoff_to_actor_id when that role is the final receiver or has no next helper. If proposing \"direct_report\" with a handoff_to_actor_id, the recipient MUST be either the scenario's entry_agent_actor_id or assigned a role in the same scenario, and explicitly name the recipient and bounded deliverable scope in impact_scope.",
 		"Preserve single-helper direct Q&A for one-off questions and never reassign running tasks.",
 		"Use plain, warm, newcomer-friendly wording. Never use engineering jargon like PARA, Git, worktree, repository, or internal schema terms.",
 	}, "\n")
 }
 
 func crewDiagnosisOutputSchema(input DiagnosisInput) map[string]any {
+	return crewDiagnosisOutputSchemaWithMode(input, false)
+}
+
+func crewDiagnosisOutputSchemaWithMode(input DiagnosisInput, minimalSingleOp bool) map[string]any {
 	strArray := func(maxItems int) map[string]any {
 		return map[string]any{
 			"type":     "array",
@@ -680,7 +859,10 @@ func crewDiagnosisOutputSchema(input DiagnosisInput) map[string]any {
 		"verdict", "recommended_template", "matter_key", "headline", "summary",
 		"facts", "bottlenecks", "operations",
 	}
-	factsMax, bottlenecksMax, opsMax := 12, 8, 20
+	factsMax, bottlenecksMax, opsMax := 12, 8, 12
+	if minimalSingleOp {
+		opsMax = 1
+	}
 	if isEmptyColdStart {
 		factsMax, bottlenecksMax, opsMax = 0, 0, 0
 		if len(input.Groups) == 0 && len(input.Scenarios) == 0 {
@@ -696,7 +878,7 @@ func crewDiagnosisOutputSchema(input DiagnosisInput) map[string]any {
 		operationsItemSchema = map[string]any{"type": "object", "additionalProperties": false}
 	} else {
 		operationsItemSchema = map[string]any{
-			"anyOf": crewOperationSchemaVariants(input, actorStr, actorArray, evidenceArray, hasUsageEvidence, focusAreaEnum),
+			"anyOf": crewOperationSchemaVariants(input, actorStr, actorArray, evidenceArray, hasUsageEvidence, focusAreaEnum, minimalSingleOp),
 		}
 	}
 
@@ -799,6 +981,7 @@ func crewOperationSchemaVariants(
 	evidenceArray func(int, bool) map[string]any,
 	hasUsageEvidence bool,
 	focusAreaEnum []string,
+	minimalSingleOp bool,
 ) []map[string]any {
 	templateEnum := []string{"by_purpose", "expert_panel", "life_assistant", "life_wheel", "mixed"}
 	purposeSlotEnum := []string{"one_time_goal", "ongoing_help", "on_demand_qa", "finished_shelf", "scenario_entry"}
@@ -819,7 +1002,7 @@ func crewOperationSchemaVariants(
 			"before_summary", "after_summary", "impact_scope", "payload", "evidence_ids", "selectable",
 		}
 		props := map[string]any{
-			"operation_id":   map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
+			"operation_id":   map[string]any{"type": "string", "minLength": 1, "maxLength": 40},
 			"kind":           map[string]any{"type": "string", "enum": []string{kind}},
 			"template_lens":  map[string]any{"type": "string", "enum": templateEnum},
 			"target_kind":    map[string]any{"type": "string", "enum": targetKinds},
@@ -857,51 +1040,6 @@ func crewOperationSchemaVariants(
 		}
 	}
 
-	variants := []map[string]any{
-		makeVariant("upsert_group", []string{"group"}, nil, []string{"group_key", "group_name", "template_kind", "purpose_slot"}, map[string]any{
-			"group_key":        keyStr,
-			"group_name":       keyStr,
-			"template_kind":    map[string]any{"type": "string", "enum": templateEnum},
-			"purpose_slot":     map[string]any{"type": "string", "enum": purposeSlotEnum},
-			"member_actor_ids": actorArray(20),
-		}),
-		makeVariant("assign_group_member", []string{"helper", "group"}, actorStr(), []string{"group_key"}, map[string]any{
-			"group_key":     keyStr,
-			"group_name":    keyStr,
-			"template_kind": map[string]any{"type": "string", "enum": templateEnum},
-			"purpose_slot":  map[string]any{"type": "string", "enum": purposeSlotEnum},
-		}),
-		makeVariant("upsert_scenario", []string{"scenario"}, nil, []string{"scenario_key", "scenario_name", "template_kind", "entry_agent_actor_id"}, map[string]any{
-			"scenario_key":         keyStr,
-			"scenario_name":        keyStr,
-			"template_kind":        map[string]any{"type": "string", "enum": templateEnum},
-			"entry_agent_actor_id": actorStr(),
-			"group_key":            keyStr,
-		}),
-		makeVariant("set_scenario_role", []string{"helper", "scenario"}, actorStr(), []string{"scenario_key", "role_kind", "responsibility", "handoff_mode"}, map[string]any{
-			"scenario_key":         keyStr,
-			"scenario_name":        keyStr,
-			"template_kind":        map[string]any{"type": "string", "enum": templateEnum},
-			"group_key":            keyStr,
-			"entry_agent_actor_id": actorStr(),
-			"role_kind":            map[string]any{"type": "string", "enum": roleKindEnum},
-			"responsibility":       map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-			"handoff_to_actor_id":  actorStr(),
-			"handoff_mode":         map[string]any{"type": "string", "enum": nonDirectHandoffModeEnum},
-		}),
-		makeVariant("set_scenario_role", []string{"helper", "scenario"}, actorStr(), []string{"scenario_key", "role_kind", "responsibility", "handoff_mode", "handoff_to_actor_id"}, map[string]any{
-			"scenario_key":         keyStr,
-			"scenario_name":        keyStr,
-			"template_kind":        map[string]any{"type": "string", "enum": templateEnum},
-			"group_key":            keyStr,
-			"entry_agent_actor_id": actorStr(),
-			"role_kind":            map[string]any{"type": "string", "enum": roleKindEnum},
-			"responsibility":       map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
-			"handoff_to_actor_id":  actorStr(),
-			"handoff_mode":         map[string]any{"type": "string", "enum": []string{"direct_report"}},
-		}),
-	}
-
 	editableGroupKeys := make([]string, 0, len(input.Groups))
 	removableGroupActors := map[string]struct{}{}
 	for _, g := range input.Groups {
@@ -913,14 +1051,71 @@ func crewOperationSchemaVariants(
 			removableGroupActors[mid] = struct{}{}
 		}
 	}
+	sort.Strings(editableGroupKeys)
+
+	if minimalSingleOp {
+		scenarioPayload := map[string]any{
+			"scenario_key":         keyStr,
+			"scenario_name":        keyStr,
+			"template_kind":        map[string]any{"type": "string", "enum": templateEnum},
+			"entry_agent_actor_id": actorStr(),
+		}
+		if len(editableGroupKeys) > 0 {
+			scenarioPayload["group_key"] = map[string]any{"type": "string", "enum": editableGroupKeys}
+		}
+		return []map[string]any{
+			makeVariant("upsert_scenario", []string{"scenario"}, nil, []string{"scenario_key", "scenario_name", "template_kind", "entry_agent_actor_id"}, scenarioPayload),
+			makeVariant("upsert_group", []string{"group"}, nil, []string{"group_key", "group_name", "template_kind", "purpose_slot"}, map[string]any{
+				"group_key":        keyStr,
+				"group_name":       keyStr,
+				"template_kind":    map[string]any{"type": "string", "enum": templateEnum},
+				"purpose_slot":     map[string]any{"type": "string", "enum": purposeSlotEnum},
+				"member_actor_ids": actorArray(20),
+			}),
+		}
+	}
+
+	variants := []map[string]any{
+		makeVariant("upsert_group", []string{"group"}, nil, []string{"group_key", "group_name", "template_kind", "purpose_slot"}, map[string]any{
+			"group_key":        keyStr,
+			"group_name":       keyStr,
+			"template_kind":    map[string]any{"type": "string", "enum": templateEnum},
+			"purpose_slot":     map[string]any{"type": "string", "enum": purposeSlotEnum},
+			"member_actor_ids": actorArray(20),
+		}),
+		makeVariant("assign_group_member", []string{"helper"}, actorStr(), []string{"group_key"}, map[string]any{
+			"group_key": keyStr,
+		}),
+		makeVariant("upsert_scenario", []string{"scenario"}, nil, []string{"scenario_key", "scenario_name", "template_kind", "entry_agent_actor_id"}, map[string]any{
+			"scenario_key":         keyStr,
+			"scenario_name":        keyStr,
+			"template_kind":        map[string]any{"type": "string", "enum": templateEnum},
+			"entry_agent_actor_id": actorStr(),
+			"group_key":            keyStr,
+		}),
+		makeVariant("set_scenario_role", []string{"helper"}, actorStr(), []string{"scenario_key", "role_kind", "responsibility", "handoff_mode"}, map[string]any{
+			"scenario_key":        keyStr,
+			"role_kind":           map[string]any{"type": "string", "enum": roleKindEnum},
+			"responsibility":      map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
+			"handoff_to_actor_id": actorStr(),
+			"handoff_mode":        map[string]any{"type": "string", "enum": nonDirectHandoffModeEnum},
+		}),
+		makeVariant("set_scenario_role", []string{"helper"}, actorStr(), []string{"scenario_key", "role_kind", "responsibility", "handoff_mode", "handoff_to_actor_id"}, map[string]any{
+			"scenario_key":        keyStr,
+			"role_kind":           map[string]any{"type": "string", "enum": roleKindEnum},
+			"responsibility":      map[string]any{"type": "string", "minLength": 2, "maxLength": 240},
+			"handoff_to_actor_id": actorStr(),
+			"handoff_mode":        map[string]any{"type": "string", "enum": []string{"direct_report"}},
+		}),
+	}
+
 	if len(editableGroupKeys) > 0 && len(removableGroupActors) > 0 {
-		sort.Strings(editableGroupKeys)
 		removableIDs := make([]string, 0, len(removableGroupActors))
 		for id := range removableGroupActors {
 			removableIDs = append(removableIDs, id)
 		}
 		sort.Strings(removableIDs)
-		variants = append(variants, makeVariant("remove_group_member", []string{"helper", "group"}, map[string]any{"type": "string", "enum": removableIDs}, []string{"group_key"}, map[string]any{
+		variants = append(variants, makeVariant("remove_group_member", []string{"helper"}, map[string]any{"type": "string", "enum": removableIDs}, []string{"group_key"}, map[string]any{
 			"group_key": map[string]any{"type": "string", "enum": editableGroupKeys},
 		}))
 	}
@@ -943,7 +1138,7 @@ func crewOperationSchemaVariants(
 			removableIDs = append(removableIDs, id)
 		}
 		sort.Strings(removableIDs)
-		variants = append(variants, makeVariant("remove_scenario_role", []string{"helper", "scenario"}, map[string]any{"type": "string", "enum": removableIDs}, []string{"scenario_key"}, map[string]any{
+		variants = append(variants, makeVariant("remove_scenario_role", []string{"helper"}, map[string]any{"type": "string", "enum": removableIDs}, []string{"scenario_key"}, map[string]any{
 			"scenario_key": map[string]any{"type": "string", "enum": editableScenarioKeys},
 		}))
 	}

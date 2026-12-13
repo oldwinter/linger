@@ -285,14 +285,7 @@ func (s *Service) DiagnoseForOwner(
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	txQueries := store.New(tx)
-
-	sugRow, err := txQueries.InsertCrewSuggestion(ctx, store.InsertCrewSuggestionParams{
+	sugRow, err := s.persistSuggestionTx(ctx, store.InsertCrewSuggestionParams{
 		ID:                  sugID,
 		TenantID:            tenantID,
 		OwnerActorID:        ownerActorID,
@@ -312,14 +305,6 @@ func (s *Service) DiagnoseForOwner(
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
 	}
-	if err := txQueries.SupersedeOpenCrewSuggestions(ctx, store.SupersedeOpenCrewSuggestionsParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID, KeepID: sugID,
-	}); err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
 
 	allHelpers := mergeHelperMaps(evidence.ActiveHelpers, evidence.ArchivedHelpers)
 	model, err := decodeSuggestionRow(sugRow, ownerState.StateVersion, allHelpers, now)
@@ -335,6 +320,31 @@ func (s *Service) DiagnoseForOwner(
 		resp.ModelUsed = &m
 	}
 	return resp, nil
+}
+
+func (s *Service) persistSuggestionTx(
+	ctx context.Context,
+	params store.InsertCrewSuggestionParams,
+) (store.CrewSuggestion, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return store.CrewSuggestion{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	txQueries := store.New(tx)
+	sugRow, err := txQueries.InsertCrewSuggestion(ctx, params)
+	if err != nil {
+		return store.CrewSuggestion{}, err
+	}
+	if err := txQueries.SupersedeOpenCrewSuggestions(ctx, store.SupersedeOpenCrewSuggestionsParams{
+		TenantID: params.TenantID, OwnerActorID: params.OwnerActorID, KeepID: params.ID,
+	}); err != nil {
+		return store.CrewSuggestion{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.CrewSuggestion{}, err
+	}
+	return sugRow, nil
 }
 
 // DryRunForOwner rehearses a sample request against current vs previewed selected operations

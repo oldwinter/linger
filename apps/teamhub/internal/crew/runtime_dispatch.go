@@ -84,17 +84,28 @@ func ResolveScenarioPlanInTx(
 		return ScenarioExecutionPlan{}, err
 	}
 
-	// Verify entry agent and every active role helper are still active Sponsor-owned General Agents.
+	// Verify entry agent and every active role helper are still active Sponsor-owned General Agents,
+	// and every direct_report recipient is a participant (entry or named role) of this scenario.
+	participants := map[string]struct{}{scRow.EntryAgentActorID: {}}
+	for _, r := range roleRows {
+		participants[r.AgentActorID] = struct{}{}
+	}
 	checkIDs := map[string]struct{}{scRow.EntryAgentActorID: {}}
 	for _, r := range roleRows {
 		checkIDs[r.AgentActorID] = struct{}{}
+		if r.HandoffToActorID.Valid && strings.TrimSpace(r.HandoffToActorID.String) != "" {
+			if r.HandoffToActorID.String == r.AgentActorID {
+				return ScenarioExecutionPlan{}, fmt.Errorf("%w: handoff_to_actor_id must differ from role helper", ErrInvalid)
+			}
+			checkIDs[r.HandoffToActorID.String] = struct{}{}
+		}
 		if r.HandoffMode == string(httpapi.CrewHandoffDirectReport) {
-			if !r.HandoffToActorID.Valid || strings.TrimSpace(r.HandoffToActorID.String) == "" || r.HandoffToActorID.String == r.AgentActorID {
+			if !r.HandoffToActorID.Valid || strings.TrimSpace(r.HandoffToActorID.String) == "" {
 				return ScenarioExecutionPlan{}, fmt.Errorf("%w: direct_report role requires a valid distinct recipient", ErrInvalid)
 			}
-		}
-		if r.HandoffToActorID.Valid && r.HandoffToActorID.String != "" {
-			checkIDs[r.HandoffToActorID.String] = struct{}{}
+			if _, ok := participants[r.HandoffToActorID.String]; !ok {
+				return ScenarioExecutionPlan{}, fmt.Errorf("%w: direct_report recipient must be the scenario entry helper or hold a role in scenario %q", ErrInvalid, scRow.ScenarioKey)
+			}
 		}
 	}
 	sortedIDs := make([]string, 0, len(checkIDs))

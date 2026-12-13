@@ -128,8 +128,9 @@ func TestDispatchRejectsSelfLiteralInAllModes(t *testing.T) {
 
 func TestComposeCrewBriefPreservesFullMultibyteTextAndFailsClosedOnOverflow(t *testing.T) {
 	prefix := "[Crew Scenario \"Release\" (version 2)]\n- Entry coordinator: actor_a\n"
-	tail := "收尾标记-✓-END"
-	body := strings.Repeat("汉", 20000-len([]rune(tail))) + tail
+	// Use Go Unicode escapes for 3-byte CJK, 3-byte symbol, and 4-byte emoji runes so the repo stays ASCII-only while testing real multibyte UTF-8.
+	tail := "\u6536\u5c3e\u6807\u8bb0-\u2713-\U0001f680-END"
+	body := strings.Repeat("\u6c49", 20000-len([]rune(tail))) + tail
 
 	combined, err := composeCrewBrief(prefix, body, maxCombinedCrewBriefRunes)
 	if err != nil {

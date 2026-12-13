@@ -90,6 +90,18 @@ func seedWorkItemWithReassignment(
 	if reassignedToActorID != "" {
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO work_item_activities (id, work_item_id, tenant_id, kind, actor_id, target_actor_id, occurred_at)
+			VALUES ($1, $2, $3, 'assignment_removed', 'actor_acme_alice', $4, NOW() - INTERVAL '1 day' - INTERVAL '1 minute')
+		`, "wia_rm_"+id, id, acmeTenant, assigneeActorID); err != nil {
+			t.Fatalf("seed remove activity %s: %v", id, err)
+		}
+		if _, err := pool.Exec(ctx, `
+			DELETE FROM work_item_assignments
+			WHERE work_item_id = $1 AND tenant_id = $2 AND actor_id = $3
+		`, id, acmeTenant, assigneeActorID); err != nil {
+			t.Fatalf("remove initial assignment %s: %v", id, err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO work_item_activities (id, work_item_id, tenant_id, kind, actor_id, target_actor_id, occurred_at)
 			VALUES ($1, $2, $3, 'assignment_added', 'actor_acme_alice', $4, NOW() - INTERVAL '1 day')
 		`, "wia_"+id, id, acmeTenant, reassignedToActorID); err != nil {
 			t.Fatalf("seed activity %s: %v", id, err)

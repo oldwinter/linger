@@ -72,7 +72,7 @@ func ResolveSelectedOperations(
 		if err := verifyOperationHelpers(op, helpers); err != nil {
 			return nil, err
 		}
-		if err := validateDirectReportRecipient(op, ErrInvalid); err != nil {
+		if err := validateHandoffRecipient(op, ErrInvalid); err != nil {
 			return nil, err
 		}
 		if suggestion.FocusAreas != nil && len(*suggestion.FocusAreas) > 0 {
@@ -92,25 +92,26 @@ func ResolveSelectedOperations(
 			return nil, fmt.Errorf("%w: override targets unselected operation %q", ErrInvalid, ovID)
 		}
 	}
-	// When a selected upsert_scenario owns scenario_key S, do not let a separate set_scenario_role
-	// for S clobber its entry_agent_actor_id unless the user explicitly overrode that role op.
-	selectedUpsertScenarios := make(map[string]struct{})
-	for _, item := range resolved {
-		if item.Operation.Kind == httpapi.CrewOpUpsertScenario {
-			if sk := derefStr(item.Operation.Payload.ScenarioKey); sk != "" {
-				selectedUpsertScenarios[sk] = struct{}{}
-			}
-		}
+	// Reject conflicting/duplicate selected operations targeting the same logical entity
+	// (e.g. two upsert_scenario ops for the same scenario_key in a historical suggestion, or
+	// overrides colliding two role ops onto one helper) instead of silently overwriting or merging.
+	selectedOps := make([]httpapi.CrewProposedOperation, len(resolved))
+	for i, item := range resolved {
+		selectedOps[i] = item.Operation
 	}
+	if err := validateUniqueOperationTargets(selectedOps, ErrInvalid); err != nil {
+		return nil, err
+	}
+	// Scenario-level entry_agent_actor_id and group_key belong exclusively to upsert_scenario.
+	// Selecting only set_scenario_role must never implicitly change an existing scenario's
+	// entry helper or group from raw model payload; only an explicit user EntryAgentActorId
+	// override on that role operation may update the entry helper.
 	for i := range resolved {
 		op := &resolved[i].Operation
 		if op.Kind != httpapi.CrewOpSetScenarioRole {
 			continue
 		}
-		sk := derefStr(op.Payload.ScenarioKey)
-		if _, hasUpsert := selectedUpsertScenarios[sk]; !hasUpsert {
-			continue
-		}
+		op.Payload.GroupKey = nil
 		ov, hasOv := overrideByID[op.OperationId]
 		if !hasOv || ov.EntryAgentActorId == nil {
 			op.Payload.EntryAgentActorId = nil
@@ -336,6 +337,62 @@ func normalizeGroupMemberOperationOverlap(ops []httpapi.CrewProposedOperation) {
 	}
 }
 
+// validateUniqueOperationTargets rejects duplicate or conflicting operations targeting
+// the same logical entity within one proposal or one selected execution batch, preventing
+// a later duplicate from silently overwriting an earlier operation or explicit user override.
+// Distinct groups, distinct scenarios, and distinct helpers on the same group/scenario remain valid.
+func validateUniqueOperationTargets(ops []httpapi.CrewProposedOperation, baseErr error) error {
+	upsertGroups := make(map[string]string)
+	upsertScenarios := make(map[string]string)
+	groupMembers := make(map[string]string)
+	scenarioRoles := make(map[string]string)
+	for _, op := range ops {
+		switch op.Kind {
+		case httpapi.CrewOpUpsertGroup:
+			gk := derefStr(op.Payload.GroupKey)
+			if gk == "" {
+				continue
+			}
+			if prev, dup := upsertGroups[gk]; dup {
+				return fmt.Errorf("%w: duplicate upsert_group for group %q (operations %q and %q)", baseErr, gk, prev, op.OperationId)
+			}
+			upsertGroups[gk] = op.OperationId
+		case httpapi.CrewOpUpsertScenario:
+			sk := derefStr(op.Payload.ScenarioKey)
+			if sk == "" {
+				continue
+			}
+			if prev, dup := upsertScenarios[sk]; dup {
+				return fmt.Errorf("%w: duplicate upsert_scenario for scenario %q (operations %q and %q)", baseErr, sk, prev, op.OperationId)
+			}
+			upsertScenarios[sk] = op.OperationId
+		case httpapi.CrewOpAssignGroupMember, httpapi.CrewOpRemoveGroupMember:
+			gk := derefStr(op.Payload.GroupKey)
+			actorID := derefStr(op.TargetActorId)
+			if gk == "" || actorID == "" {
+				continue
+			}
+			pair := gk + "\x00" + actorID
+			if prev, dup := groupMembers[pair]; dup {
+				return fmt.Errorf("%w: duplicate or conflicting group member operation for group %q and helper %q (operations %q and %q)", baseErr, gk, actorID, prev, op.OperationId)
+			}
+			groupMembers[pair] = op.OperationId
+		case httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
+			sk := derefStr(op.Payload.ScenarioKey)
+			actorID := derefStr(op.TargetActorId)
+			if sk == "" || actorID == "" {
+				continue
+			}
+			pair := sk + "\x00" + actorID
+			if prev, dup := scenarioRoles[pair]; dup {
+				return fmt.Errorf("%w: duplicate or conflicting scenario role operation for scenario %q and helper %q (operations %q and %q)", baseErr, sk, actorID, prev, op.OperationId)
+			}
+			scenarioRoles[pair] = op.OperationId
+		}
+	}
+	return nil
+}
+
 // validateSelectedOperationDependencies ensures child operations (assign/remove group member
 // or set/remove scenario role) never implicitly create an unchecked parent group or scenario.
 // Shared identically between DryRun and Apply so rehearsal, receipt, and persistence always agree.
@@ -409,23 +466,74 @@ func validateSelectedOperationDependencies(
 	return nil
 }
 
+func isScenarioOperationKind(kind httpapi.CrewOperationKind) bool {
+	return kind == httpapi.CrewOpUpsertScenario ||
+		kind == httpapi.CrewOpSetScenarioRole ||
+		kind == httpapi.CrewOpRemoveScenarioRole
+}
+
+func collectTouchedScenarioKeySet(resolved []ResolvedOperation) map[string]struct{} {
+	touched := make(map[string]struct{})
+	for _, item := range resolved {
+		if !isScenarioOperationKind(item.Operation.Kind) {
+			continue
+		}
+		if sk := derefStr(item.Operation.Payload.ScenarioKey); sk != "" {
+			touched[sk] = struct{}{}
+		}
+	}
+	return touched
+}
+
+func scenarioHasParticipant(sc httpapi.CrewScenario, actorID string) bool {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		return false
+	}
+	if sc.EntryAgentActorId == actorID {
+		return true
+	}
+	for _, role := range sc.Roles {
+		if role.ActorId == actorID {
+			return true
+		}
+	}
+	return false
+}
+
+func validateScenarioRoleHandoff(sc httpapi.CrewScenario, role httpapi.CrewScenarioRole, recipientLabel string, baseErr error) error {
+	recipientID := derefStr(role.HandoffToActorId)
+	if recipientID != "" && recipientID == role.ActorId {
+		return fmt.Errorf("%w: handoff_to_actor_id on scenario %q must differ from role helper", baseErr, sc.ScenarioKey)
+	}
+	if role.HandoffMode != httpapi.CrewHandoffDirectReport {
+		return nil
+	}
+	if recipientID == "" {
+		return fmt.Errorf("%w: direct_report role on scenario %q requires a valid distinct recipient", baseErr, sc.ScenarioKey)
+	}
+	if !scenarioHasParticipant(sc, recipientID) {
+		if recipientLabel == "" {
+			recipientLabel = recipientID
+		}
+		return fmt.Errorf(
+			"%w: direct_report recipient %q must be the scenario entry helper or hold a role in scenario %q",
+			baseErr, recipientLabel, sc.ScenarioKey,
+		)
+	}
+	return nil
+}
+
 // validateTouchedScenariosActive ensures every scenario modified by the selected operations
-// ends with active entry, role, and handoff recipient helpers (preventing broken scenarios
-// that retain archived helpers after partial edits).
+// ends with active entry, role, and handoff recipient helpers, and that every direct_report
+// recipient belongs to the final scenario (entry or named role) so confirmed handoffs remain
+// executable without widening permissions.
 func validateTouchedScenariosActive(
 	resolved []ResolvedOperation,
 	simulatedScenarios []httpapi.CrewScenario,
 	helpers map[string]HelperRecord,
 ) error {
-	touched := make(map[string]struct{})
-	for _, item := range resolved {
-		switch item.Operation.Kind {
-		case httpapi.CrewOpUpsertScenario, httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
-			if sk := derefStr(item.Operation.Payload.ScenarioKey); sk != "" {
-				touched[sk] = struct{}{}
-			}
-		}
-	}
+	touched := collectTouchedScenarioKeySet(resolved)
 	if len(touched) == 0 {
 		return nil
 	}
@@ -440,15 +548,14 @@ func validateTouchedScenariosActive(
 			if err := requireActiveHelper(role.ActorId, helpers); err != nil {
 				return err
 			}
-			if role.HandoffToActorId != nil && strings.TrimSpace(*role.HandoffToActorId) != "" {
-				if err := requireActiveHelper(*role.HandoffToActorId, helpers); err != nil {
+			recipientID := derefStr(role.HandoffToActorId)
+			if recipientID != "" {
+				if err := requireActiveHelper(recipientID, helpers); err != nil {
 					return err
 				}
 			}
-			if role.HandoffMode == httpapi.CrewHandoffDirectReport {
-				if role.HandoffToActorId == nil || strings.TrimSpace(*role.HandoffToActorId) == "" || *role.HandoffToActorId == role.ActorId {
-					return fmt.Errorf("%w: direct_report role on scenario %q requires a valid distinct recipient", ErrInvalid, sc.ScenarioKey)
-				}
+			if err := validateScenarioRoleHandoff(sc, role, helperDisplayName(recipientID, helpers), ErrInvalid); err != nil {
+				return err
 			}
 		}
 	}

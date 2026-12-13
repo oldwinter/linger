@@ -157,6 +157,20 @@ func TestParseAndValidateDiagnosisDraft_RejectsFabricatedEvidenceAndArchivedHelp
 func TestParseAndValidateDiagnosisDraft_DirectReportEnforcesRecipientAndScopeDisclosure(t *testing.T) {
 	t.Parallel()
 	input := testDiagnosisInput()
+	input.Scenarios = []httpapi.CrewScenario{{
+		Id:                "cscn_existing_release",
+		ScenarioKey:       "release_review",
+		Name:              "Release Review",
+		TemplateKind:      httpapi.CrewEffectiveTemplateExpertPanel,
+		EntryAgentActorId: "actor_writer",
+		Roles: []httpapi.CrewScenarioRole{{
+			ActorId:        "actor_checker",
+			DisplayName:    "Checker",
+			RoleKind:       httpapi.CrewRoleReviewer,
+			Responsibility: "Check release drafts",
+			HandoffMode:    httpapi.CrewHandoffAskUserFirst,
+		}},
+	}}
 
 	directReportDraft := map[string]any{
 		"verdict":              "propose",
@@ -1215,12 +1229,24 @@ func TestCrewReviewUnit_B2_B3_B5_N1_Invariants(t *testing.T) {
 		t.Fatalf("filterCrewStateForPreview must exclude untagged groups under focus_areas, got %+v", fg)
 	}
 
-	// B5: Structured DirectReportDisclosure survives 240-char text, distinguishes same-name helpers, updates on override, clears on ask_user_first.
-	resDirect, err := ResolveSelectedOperations(sugB2, []string{"op_sc", "op_role"}, []httpapi.CrewOperationOverride{
+	// B5: Structured DirectReportDisclosure survives 240-char text, distinguishes same-name helpers,
+	// enforces recipient participation in the final scenario, updates on override, and clears on ask_user_first.
+	resDirectNoRole, err := ResolveSelectedOperations(sugB2, []string{"op_sc", "op_role"}, []httpapi.CrewOperationOverride{
 		{OperationId: "op_role", HandoffToActorId: &beta2},
 	}, helpers)
 	if err != nil {
 		t.Fatalf("ResolveSelectedOperations direct_report override: %v", err)
+	}
+	_, simDirectNoRole := SimulateCrewState(nil, nil, resDirectNoRole, helpers)
+	if err := validateTouchedScenariosActive(resDirectNoRole, simDirectNoRole, helpers); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("direct_report targeting unroled non-entry helper beta2 must fail validation, got %v", err)
+	}
+	resDirect, err := ResolveSelectedOperations(sugB2, []string{"op_sc", "op_role"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_sc", EntryAgentActorId: &beta2},
+		{OperationId: "op_role", HandoffToActorId: &beta2},
+	}, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations direct_report with entry beta2: %v", err)
 	}
 	if resDirect[1].Operation.DirectReportDisclosure == nil ||
 		resDirect[1].Operation.DirectReportDisclosure.SenderActorId != alpha ||
@@ -1229,6 +1255,9 @@ func TestCrewReviewUnit_B2_B3_B5_N1_Invariants(t *testing.T) {
 		t.Fatalf("expected exact structured direct_report_disclosure for beta2, got %+v", resDirect[1].Operation.DirectReportDisclosure)
 	}
 	_, simDirectScns := SimulateCrewState(nil, nil, resDirect, helpers)
+	if err := validateTouchedScenariosActive(resDirect, simDirectScns, helpers); err != nil {
+		t.Fatalf("direct_report targeting scenario entry beta2 must validate, got %v", err)
+	}
 	preview := BuildRoutePreview(nil, simDirectScns, sk, helpers)
 	foundStepDisclosure := false
 	for _, st := range preview.Steps {
