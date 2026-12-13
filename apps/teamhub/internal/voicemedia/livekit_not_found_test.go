@@ -77,20 +77,30 @@ func TestLiveKitTwirpNotFoundReachesTwirpError(t *testing.T) {
 }
 
 func TestLiveKitErrorDetailsNotFoundIsDecoded(t *testing.T) {
-	encoded := encodeGRPCStatusProto(5, "gone") // gRPC codes.NotFound = 5
-	provider := liveKitErrorServer(t, http.StatusNotFound, map[string]any{
-		"code": "unknown", "msg": "gone",
-		"meta": map[string]string{"error_details": base64.StdEncoding.EncodeToString(encoded)},
-	})
-	_, err := provider.client.ListParticipants(t.Context(), &liveKitListParticipantsRequest{Room: "voice-room"})
-	var twirpErr *liveKitTwirpError
-	if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeNotFound {
-		t.Fatalf("raw LiveKit client error = %#v", err)
+	encoded := encodeGRPCStatusProto(5, "room gone") // gRPC codes.NotFound = 5
+	for _, tc := range []struct {
+		name    string
+		details string
+	}{
+		{name: "padded std base64", details: base64.StdEncoding.EncodeToString(encoded)},
+		{name: "unpadded raw std base64", details: base64.RawStdEncoding.EncodeToString(encoded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := liveKitErrorServer(t, http.StatusNotFound, map[string]any{
+				"code": "unknown", "msg": "room gone",
+				"meta": map[string]string{"error_details": tc.details},
+			})
+			_, err := provider.client.ListParticipants(t.Context(), &liveKitListParticipantsRequest{Room: "voice-room"})
+			var twirpErr *liveKitTwirpError
+			if !errors.As(err, &twirpErr) || twirpErr.Code != twirpCodeNotFound {
+				t.Fatalf("raw LiveKit client error = %#v", err)
+			}
+			if !isLiveKitNotFound(err) {
+				t.Fatalf("gRPC NotFound error_details (%s) was not recognized: %v", tc.name, err)
+			}
+			assertLiveKitNotFoundBehavior(t, provider)
+		})
 	}
-	if !isLiveKitNotFound(err) {
-		t.Fatalf("gRPC NotFound error_details was not recognized: %v", err)
-	}
-	assertLiveKitNotFoundBehavior(t, provider)
 }
 
 func TestLiveKitNotFoundIgnoresMessageText(t *testing.T) {

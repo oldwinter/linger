@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +42,7 @@ const (
 	liveKitTwirpTimeoutHeader = "X-Twirp-Timeout-Ms"
 	liveKitErrorDetailsKey    = "error_details"
 	liveKitMaxResponseBytes   = 4 << 20
+	liveKitDefaultHTTPTimeout = 30 * time.Second
 )
 
 type liveKitTwirpError struct {
@@ -65,25 +68,85 @@ type liveKitTwirpClient struct {
 	now        func() time.Time
 }
 
-func newLiveKitTwirpClient(apiURL, apiKey, apiSecret string) *liveKitTwirpClient {
-	transport := http.DefaultTransport
+func cloneDefaultHTTPTransport() http.RoundTripper {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = base.Clone()
+		return base.Clone()
 	}
+	return http.DefaultTransport
+}
+
+func disallowLiveKitRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func hardenLiveKitHTTPClient(in *http.Client) *http.Client {
+	if in == nil {
+		return &http.Client{
+			Transport:     http.DefaultTransport,
+			Timeout:       liveKitDefaultHTTPTimeout,
+			CheckRedirect: disallowLiveKitRedirects,
+		}
+	}
+	out := *in
+	out.CheckRedirect = disallowLiveKitRedirects
+	if out.Timeout <= 0 {
+		out.Timeout = liveKitDefaultHTTPTimeout
+	}
+	return &out
+}
+
+func newLiveKitTwirpClient(apiURL, apiKey, apiSecret string) *liveKitTwirpClient {
 	return &liveKitTwirpClient{
-		baseURL:    strings.TrimRight(liveKitToHTTPURL(apiURL), "/"),
-		apiKey:     apiKey,
-		apiSecret:  apiSecret,
-		httpClient: &http.Client{Transport: transport},
-		now:        time.Now,
+		baseURL:   strings.TrimRight(liveKitToHTTPURL(apiURL), "/"),
+		apiKey:    apiKey,
+		apiSecret: apiSecret,
+		httpClient: hardenLiveKitHTTPClient(&http.Client{
+			Transport: cloneDefaultHTTPTransport(),
+		}),
+		now: time.Now,
 	}
 }
 
 func liveKitToHTTPURL(raw string) string {
-	if strings.HasPrefix(raw, "ws") {
-		return strings.Replace(raw, "ws", "http", 1)
+	trimmed := strings.TrimSpace(raw)
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
 	}
-	return raw
+	switch strings.ToLower(parsed.Scheme) {
+	case "ws":
+		parsed.Scheme = "http"
+		return parsed.String()
+	case "wss":
+		parsed.Scheme = "https"
+		return parsed.String()
+	case "http":
+		parsed.Scheme = "http"
+		return parsed.String()
+	case "https":
+		parsed.Scheme = "https"
+		return parsed.String()
+	default:
+		return trimmed
+	}
+}
+
+func isAcceptedLiveKitSuccessContentType(rawHeader string, emptyBody bool) bool {
+	mediaType, _, err := mime.ParseMediaType(rawHeader)
+	if err != nil {
+		return false
+	}
+	switch mediaType {
+	case "application/json", "application/twirp+json":
+		return true
+	case "application/protobuf":
+		// Accept empty Twirp protobuf responses (zero-byte Empty messages) for
+		// compatibility with legacy protobuf test stubs while rejecting non-empty
+		// binary or non-JSON responses.
+		return emptyBody
+	default:
+		return false
+	}
 }
 
 func (c *liveKitTwirpClient) doRPC(ctx context.Context, path string, grant liveKitVideoGrant, reqBody, respBody any) error {
@@ -112,7 +175,7 @@ func (c *liveKitTwirpClient) doRPC(ctx context.Context, path string, grant liveK
 			req.Header.Set(liveKitTwirpTimeoutHeader, strconv.FormatInt(remaining.Milliseconds(), 10))
 		}
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := hardenLiveKitHTTPClient(c.httpClient).Do(req)
 	if err != nil {
 		return err
 	}
@@ -128,19 +191,45 @@ func (c *liveKitTwirpClient) doRPC(ctx context.Context, path string, grant liveK
 	if resp.StatusCode != http.StatusOK {
 		return parseLiveKitTwirpError(resp.StatusCode, resp.Header.Get("Content-Type"), body)
 	}
-	if respBody == nil || len(bytes.TrimSpace(body)) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	contentType := resp.Header.Get("Content-Type")
+	if !isAcceptedLiveKitSuccessContentType(contentType, len(trimmed) == 0) {
+		return &liveKitTwirpError{
+			Code:       twirpCodeInternal,
+			Msg:        fmt.Sprintf("unexpected Content-Type %q from LiveKit", contentType),
+			HTTPStatus: resp.StatusCode,
+		}
+	}
+	if len(trimmed) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(body, respBody); err != nil {
+	if respBody == nil {
+		if !json.Valid(trimmed) {
+			return &liveKitTwirpError{
+				Code:       twirpCodeInternal,
+				Msg:        "decode LiveKit response: invalid JSON payload",
+				HTTPStatus: resp.StatusCode,
+			}
+		}
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, respBody); err != nil {
 		return fmt.Errorf("decode LiveKit response: %w", err)
 	}
 	return nil
 }
 
 func parseLiveKitTwirpError(httpStatus int, contentType string, body []byte) error {
-	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	if httpStatus >= http.StatusMultipleChoices && httpStatus < http.StatusBadRequest {
+		return &liveKitTwirpError{
+			Code:       twirpCodeInternal,
+			Msg:        fmt.Sprintf("unexpected HTTP %d redirect from LiveKit", httpStatus),
+			HTTPStatus: httpStatus,
+		}
+	}
+	mediaType, _, _ := mime.ParseMediaType(contentType)
 	trimmed := bytes.TrimSpace(body)
-	if mediaType == "application/json" || (len(trimmed) > 0 && trimmed[0] == '{') {
+	if mediaType == "application/json" || mediaType == "application/twirp+json" || (len(trimmed) > 0 && trimmed[0] == '{') {
 		var envelope struct {
 			Code string            `json:"code"`
 			Msg  string            `json:"msg"`
@@ -208,6 +297,9 @@ func isValidTwirpErrorCode(code string) bool {
 // bad_route rather than not_found so a misconfigured URL is not mistaken for an
 // absent Room.
 func twirpCodeFromHTTPStatus(status int) string {
+	if status >= http.StatusMultipleChoices && status < http.StatusBadRequest {
+		return twirpCodeInternal
+	}
 	switch status {
 	case http.StatusBadRequest:
 		return twirpCodeInternal
@@ -226,10 +318,21 @@ func twirpCodeFromHTTPStatus(status int) string {
 	}
 }
 
+func decodeBase64Flexible(encoded string) ([]byte, error) {
+	trimmed := strings.TrimSpace(encoded)
+	if trimmed == "" {
+		return nil, errors.New("empty base64 payload")
+	}
+	if strings.Contains(trimmed, "=") {
+		return base64.StdEncoding.DecodeString(trimmed)
+	}
+	return base64.RawStdEncoding.DecodeString(trimmed)
+}
+
 // decodeGRPCStatusCodeFromDetails extracts field 1 (code) from a base64-encoded
 // protobuf google.rpc.Status carried in LiveKit's Twirp error_details metadata.
 func decodeGRPCStatusCodeFromDetails(encoded string) (string, bool) {
-	raw, err := base64.StdEncoding.DecodeString(encoded)
+	raw, err := decodeBase64Flexible(encoded)
 	if err != nil {
 		return "", false
 	}
