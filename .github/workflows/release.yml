@@ -286,11 +286,11 @@ jobs:
           python3 apps/desktop/packaging/mac/package.py \
             --convert-dmg-ulmo "$RUNNER_TEMP/dmg-in/macos-arm64-dmg-udbz.dmg" \
             --output-dmg "$RUNNER_TEMP/dmg-out/LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
-            "${sign_args[@]}"
+            ${sign_args[@]+"${sign_args[@]}"}
           python3 apps/desktop/packaging/mac/package.py \
             --convert-dmg-ulmo "$RUNNER_TEMP/dmg-in/macos-arm64-offline-full-dmg-udbz.dmg" \
             --output-dmg "$RUNNER_TEMP/dmg-out/LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" \
-            "${sign_args[@]}"
+            ${sign_args[@]+"${sign_args[@]}"}
           cd "$RUNNER_TEMP/dmg-out"
           shasum -a 256 \
             "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
