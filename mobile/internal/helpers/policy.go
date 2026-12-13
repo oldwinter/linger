@@ -204,11 +204,19 @@ func BuildCompletionHandoff(
 		if permittedTargetIDs != nil && !permittedTargetIDs[cand.ID] {
 			continue
 		}
+		updatedAt := ""
+		if !cand.UpdatedAt.IsZero() {
+			updatedAt = cand.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
+		}
 		targets = append(targets, HandoffTarget{
-			HelperID:  cand.ID,
-			Name:      cand.Name,
-			Kind:      cand.Kind,
-			Permitted: true,
+			HelperID:    cand.ID,
+			Name:        cand.Name,
+			Kind:        cand.Kind,
+			Description: strings.TrimSpace(cand.Description),
+			Rule:        strings.TrimSpace(cand.Rule),
+			Summary:     strings.TrimSpace(cand.LatestSummary),
+			UpdatedAt:   updatedAt,
+			Permitted:   true,
 		})
 	}
 

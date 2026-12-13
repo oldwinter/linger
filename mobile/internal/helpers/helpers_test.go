@@ -139,7 +139,7 @@ func TestCompletionHandoffDefaultsUncheckedAndFiltersPermittedActiveTargets(t *t
 	}
 	all := []Helper{
 		source,
-		{ID: "h_ref_ok", Name: "Home Notes", Kind: KindReference},
+		{ID: "h_ref_ok", Name: "Home Notes", Kind: KindReference, Description: "Warranties and receipts", UpdatedAt: now},
 		{ID: "h_ref_denied", Name: "Private Vault", Kind: KindReference},
 		{ID: "h_ref_arch", Name: "Old Notes", Kind: KindReference, ArchivedAt: &now},
 	}
@@ -157,14 +157,18 @@ func TestCompletionHandoffDefaultsUncheckedAndFiltersPermittedActiveTargets(t *t
 			t.Fatalf("handoff candidate %q must default unchecked", it.ID)
 		}
 	}
-	if len(preview.Targets) != 1 || preview.Targets[0].HelperID != "h_ref_ok" {
-		t.Fatalf("expected only active permitted target h_ref_ok, got %+v", preview.Targets)
+	if len(preview.Targets) != 1 || preview.Targets[0].HelperID != "h_ref_ok" || preview.Targets[0].Description != "Warranties and receipts" || preview.Targets[0].UpdatedAt == "" {
+		t.Fatalf("expected only active permitted target h_ref_ok with user-facing metadata, got %+v", preview.Targets)
 	}
 
 	// Selecting nothing succeeds without target.
 	items, target, err := ValidateHandoffSelection(preview, nil, "")
 	if err != nil || len(items) != 0 || target != nil {
 		t.Fatalf("empty selection should skip handoff cleanly: items=%v target=%v err=%v", items, target, err)
+	}
+	// Selecting items without explicitly choosing a target fails closed.
+	if _, _, err := ValidateHandoffSelection(preview, []string{preview.Items[0].ID}, ""); !errors.Is(err, ErrHandoffTargetNotPermitted) {
+		t.Fatalf("expected ErrHandoffTargetNotPermitted when target is empty, got %v", err)
 	}
 	// Selecting an unpermitted or archived target fails closed.
 	if _, _, err := ValidateHandoffSelection(preview, []string{preview.Items[0].ID}, "h_ref_denied"); !errors.Is(err, ErrHandoffTargetNotPermitted) {

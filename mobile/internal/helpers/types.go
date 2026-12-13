@@ -220,10 +220,14 @@ type HandoffCandidateItem struct {
 
 // HandoffTarget identifies a permitted active helper that can receive handed-off items.
 type HandoffTarget struct {
-	HelperID  string `json:"helper_id"`
-	Name      string `json:"name"`
-	Kind      Kind   `json:"kind"`
-	Permitted bool   `json:"permitted"`
+	HelperID    string `json:"helper_id"`
+	Name        string `json:"name"`
+	Kind        Kind   `json:"kind"`
+	Description string `json:"description,omitempty"`
+	Rule        string `json:"rule,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+	Permitted   bool   `json:"permitted"`
 }
 
 // CompletionHandoffPreview previews a goal completion and opt-in handoff choices.

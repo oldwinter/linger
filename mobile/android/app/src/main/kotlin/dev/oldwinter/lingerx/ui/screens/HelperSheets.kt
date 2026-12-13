@@ -42,6 +42,7 @@ import dev.oldwinter.lingerx.core.HelperCompletionPreviewDto
 import dev.oldwinter.lingerx.core.HelperDto
 import dev.oldwinter.lingerx.core.HelperKind
 import dev.oldwinter.lingerx.core.HelperRecommendationDto
+import dev.oldwinter.lingerx.core.HelpersOrganizer
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -383,6 +384,7 @@ fun CompleteGoalSheet(
     helper: HelperDto,
     preview: HelperCompletionPreviewDto,
     busy: Boolean,
+    hostName: String = "",
     errorMessage: String? = null,
     onRefreshPreview: () -> Unit = {},
     onConfirm: (summary: String, targetHelperId: String?, selectedItemIds: List<String>, idempotencyKey: String) -> Unit,
@@ -390,11 +392,21 @@ fun CompleteGoalSheet(
 ) {
     val colors = TownTheme.colors
     var summary by remember(preview.goalId) { mutableStateOf("") }
-    // Strict opt-in invariant: every candidate starts UNCHECKED by default!
+    // Strict opt-in invariants: every candidate starts UNCHECKED and NO recipient is pre-selected.
     var selectedIds by remember(preview.goalId, preview.previewToken) { mutableStateOf<Set<String>>(emptySet()) }
-    var targetHelperId by remember(preview.goalId, preview.previewToken) {
-        mutableStateOf(preview.targets.firstOrNull { it.permitted }?.helperId)
+    var targetHelperId by remember(preview.goalId) { mutableStateOf<String?>(null) }
+    var targetUnavailable by remember(preview.goalId) { mutableStateOf(false) }
+    val permittedTargets = remember(preview.targets) { preview.targets.filter { it.permitted } }
+    val activeTarget = HelpersOrganizer.resolveSelectedHandoffTarget(targetHelperId, permittedTargets)
+
+    // Never silently switch recipients if the previously selected helper became unavailable.
+    LaunchedEffect(preview.previewToken, permittedTargets) {
+        if (targetHelperId != null && activeTarget == null) {
+            targetHelperId = null
+            targetUnavailable = true
+        }
     }
+
     // Stable attempt key across retries of the exact same selection/target so retrying a
     // partial handoff failure never duplicates goal completion or handoff entries.
     val attemptKey = remember(preview.goalId, preview.previewToken, targetHelperId, selectedIds) {
@@ -494,7 +506,13 @@ fun CompleteGoalSheet(
                         style = TownTheme.typography.eyebrow,
                         color = colors.inkMuted,
                     )
-                    val permittedTargets = preview.targets.filter { it.permitted }
+                    if (targetUnavailable) {
+                        TownNoticeBanner(
+                            message = stringResource(R.string.helpers_complete_target_unavailable),
+                            isError = false,
+                            isWarning = true,
+                        )
+                    }
                     if (permittedTargets.isEmpty()) {
                         Text(
                             text = stringResource(R.string.helpers_complete_no_targets),
@@ -504,11 +522,12 @@ fun CompleteGoalSheet(
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             permittedTargets.forEach { target ->
-                                val isSel = targetHelperId == target.helperId
+                                val isSel = activeTarget?.helperId == target.helperId
+                                val targetSubtitle = HelpersOrganizer.handoffTargetSubtitle(target, permittedTargets, hostName)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 44.dp)
+                                        .heightIn(min = 48.dp)
                                         .clip(TownTheme.shapes.control)
                                         .background(if (isSel) colors.selectedRow else colors.surface)
                                         .border(
@@ -516,16 +535,45 @@ fun CompleteGoalSheet(
                                             color = if (isSel) colors.ink else colors.borderHairline,
                                             shape = TownTheme.shapes.control,
                                         )
-                                        .clickable(role = Role.RadioButton) { targetHelperId = target.helperId }
+                                        .clickable(role = Role.RadioButton) {
+                                            targetHelperId = target.helperId
+                                            targetUnavailable = false
+                                        }
                                         .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Text(
-                                        text = target.name,
-                                        style = TownTheme.typography.rowTitle,
-                                        color = colors.ink,
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .border(
+                                                width = if (isSel) 5.dp else 1.5.dp,
+                                                color = if (isSel) colors.ink else colors.borderStrong,
+                                                shape = CircleShape,
+                                            ),
                                     )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = target.name,
+                                            style = TownTheme.typography.rowTitle,
+                                            color = colors.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (targetSubtitle.isNotBlank()) {
+                                            Text(
+                                                text = targetSubtitle,
+                                                style = TownTheme.typography.meta,
+                                                color = colors.inkMuted,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                     TownBadge(label = helperKindLabel(HelperKind.fromWire(target.kind)))
                                 }
                             }
@@ -534,11 +582,22 @@ fun CompleteGoalSheet(
                 }
             }
 
-            val handoffReady = selectedIds.isEmpty() || !targetHelperId.isNullOrBlank()
-            val confirmLabel = if (selectedIds.isNotEmpty()) {
-                stringResource(R.string.helpers_complete_confirm_with_handoff, selectedIds.size)
-            } else {
-                stringResource(R.string.helpers_complete_confirm)
+            val handoffReady = HelpersOrganizer.canConfirmGoalCompletion(selectedIds, targetHelperId, permittedTargets)
+            if (selectedIds.isNotEmpty()) {
+                TownNoticeBanner(
+                    message = if (activeTarget != null) {
+                        stringResource(R.string.helpers_complete_confirm_summary, selectedIds.size, activeTarget.name)
+                    } else {
+                        stringResource(R.string.helpers_complete_pick_target_prompt, selectedIds.size)
+                    },
+                    isError = false,
+                    isWarning = activeTarget == null,
+                )
+            }
+            val confirmLabel = when {
+                selectedIds.isEmpty() -> stringResource(R.string.helpers_complete_confirm)
+                activeTarget == null -> stringResource(R.string.helpers_complete_select_target_action)
+                else -> stringResource(R.string.helpers_complete_confirm_with_handoff_target, selectedIds.size, activeTarget.name)
             }
 
             Row(
@@ -558,7 +617,7 @@ fun CompleteGoalSheet(
                     onClick = {
                         onConfirm(
                             summary,
-                            if (selectedIds.isNotEmpty()) targetHelperId else null,
+                            if (selectedIds.isNotEmpty()) activeTarget?.helperId else null,
                             selectedIds.toList(),
                             attemptKey,
                         )

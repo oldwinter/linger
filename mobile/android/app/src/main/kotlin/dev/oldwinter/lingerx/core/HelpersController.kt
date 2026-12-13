@@ -398,6 +398,12 @@ class HelpersController(
         onCompleted: () -> Unit = {},
     ) {
         val cleanIds = selectedItemIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isNotEmpty() && handoffTargetHelperId.isNullOrBlank()) {
+            val err = strings(R.string.helpers_complete_pick_target_prompt).format(cleanIds.size)
+            _state.update { it.copy(error = err) }
+            showToast(err, true)
+            return
+        }
         val effectiveKey = idempotencyKey?.trim().orEmpty().ifBlank {
             "mob_done_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         }

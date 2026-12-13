@@ -84,6 +84,7 @@ fun HelperDetailScreen(
     onOpenHelper: (helperId: String) -> Unit,
     onShowToast: (String) -> Unit,
     modifier: Modifier = Modifier,
+    hostName: String = "",
     showBackButton: Boolean = true,
 ) {
     val ui by controller.state.collectAsState()
@@ -800,6 +801,7 @@ fun HelperDetailScreen(
             helper = helper,
             preview = preview,
             busy = ui.busyAction == "complete_goal",
+            hostName = hostName,
             errorMessage = ui.error,
             onRefreshPreview = { controller.loadCompletionPreview(helper.id, preview.goalId) },
             onConfirm = { summary, targetId, selectedIds, attemptKey ->

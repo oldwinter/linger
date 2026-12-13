@@ -93,6 +93,7 @@ fun HelpersRouteHost(
         is AppRoute.HelperDetail -> HelperDetailScreen(
             helperId = route.helperId,
             controller = viewModel.helpers,
+            hostName = state.core.activeHost?.name.orEmpty(),
             onBack = { viewModel.navigateBack() },
             onOpenRoom = { roomId, focusMsgId -> viewModel.openRoom(roomId, focusMessageId = focusMsgId) },
             onOpenHelper = { nextId -> viewModel.openHelperDetail(nextId, fromArchived = false) },

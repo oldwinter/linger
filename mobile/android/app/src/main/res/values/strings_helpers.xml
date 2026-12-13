@@ -133,8 +133,13 @@
     <string name="helpers_complete_handoff_hint">Select only the specific items you want to pass to another active helper you have access to.</string>
     <string name="helpers_complete_target_label">Send selected items to</string>
     <string name="helpers_complete_no_targets">No other active helpers available for handoff.</string>
+    <string name="helpers_complete_pick_target_prompt">Select an active recipient helper above before handing off %1$d item(s).</string>
+    <string name="helpers_complete_target_unavailable">The previously selected recipient is no longer available. Choose another active helper before handing off.</string>
+    <string name="helpers_complete_confirm_summary">Will hand off %1$d item(s) to %2$s.</string>
+    <string name="helpers_complete_select_target_action">Select recipient</string>
     <string name="helpers_complete_confirm">Complete goal</string>
     <string name="helpers_complete_confirm_with_handoff">Complete &amp; hand off (%1$d)</string>
+    <string name="helpers_complete_confirm_with_handoff_target">Hand off %1$d to %2$s</string>
     <string name="helpers_complete_done_toast">Goal completed</string>
     <string name="helpers_complete_handoff_done_toast">Goal completed and %1$d item(s) handed off</string>
 

@@ -316,4 +316,73 @@ class HelpersModelsAndControllerTest {
         assertNull(controller.state.value.completionPreview)
         assertNull(controller.state.value.error)
     }
+
+    @Test
+    fun handoffRequiresExplicitAvailableRecipientAndDisambiguatesDuplicateNamesWithoutInternalIds() = runBlocking {
+        val t1 = HelperHandoffTargetDto(
+            helperId = "actor_first_111",
+            name = "Home Guide",
+            kind = "reference",
+            description = "Kitchen appliances",
+            updatedAt = "2026-12-13T08:10:00Z",
+            permitted = true,
+        )
+        val t2 = HelperHandoffTargetDto(
+            helperId = "actor_second_222",
+            name = "Home Guide",
+            kind = "reference",
+            description = "Heating and plumbing",
+            updatedAt = "2026-12-13T08:40:00Z",
+            permitted = true,
+        )
+        val targets = listOf(t1, t2)
+
+        // Zero items selected -> completion allowed without recipient.
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(emptySet(), null, targets))
+        // Any item selected with NO recipient chosen -> blocked!
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), null, targets))
+        assertNull(HelpersOrganizer.resolveSelectedHandoffTarget(null, targets))
+        // Explicit non-first recipient chosen -> allowed!
+        assertEquals(t2, HelpersOrganizer.resolveSelectedHandoffTarget(t2.helperId, targets))
+        assertTrue(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), t2.helperId, targets))
+        // If previously chosen recipient becomes unavailable -> MUST return null, NEVER silently fall back to t1!
+        assertNull(HelpersOrganizer.resolveSelectedHandoffTarget(t2.helperId, listOf(t1)))
+        assertFalse(HelpersOrganizer.canConfirmGoalCompletion(setOf("note_1"), t2.helperId, listOf(t1)))
+
+        // Duplicate names are disambiguated by user-facing description/host/time without exposing internal IDs.
+        val sub1 = HelpersOrganizer.handoffTargetSubtitle(t1, targets, hostName = "Studio Mac")
+        val sub2 = HelpersOrganizer.handoffTargetSubtitle(t2, targets, hostName = "Studio Mac")
+        assertTrue(sub1.contains("Kitchen appliances") && sub1.contains("Studio Mac"))
+        assertTrue(sub2.contains("Heating and plumbing") && sub2.contains("Studio Mac"))
+        assertFalse(sub1.contains("actor_first_111"))
+        assertFalse(sub2.contains("actor_second_222"))
+        assertTrue(sub1 != sub2)
+
+        // Controller defense-in-depth: refuses to dispatch when items are selected but recipient is missing.
+        val dispatcher = Dispatchers.Unconfined
+        val testScope = CoroutineScope(SupervisorJob() + dispatcher)
+        var dispatchCount = 0
+        val controller = HelpersController(
+            scope = testScope,
+            currentState = { LingerUiState(nativeCoreActive = true) },
+            refreshScopes = {},
+            showToast = { _, _ -> },
+            strings = { "PICK_RECIPIENT_%d" },
+            dispatch = { _, _ ->
+                dispatchCount++
+                ActionResponseDto(ok = true)
+            },
+            ioDispatcher = dispatcher,
+            callbackDispatcher = dispatcher,
+        )
+        controller.completeGoal(
+            helperId = "h_src",
+            goalId = "g_1",
+            resolutionSummary = "",
+            handoffTargetHelperId = null,
+            selectedItemIds = listOf("note_1"),
+        )
+        assertEquals(0, dispatchCount)
+        assertEquals("PICK_RECIPIENT_1", controller.state.value.error)
+    }
 }

@@ -194,6 +194,10 @@ data class HelperHandoffTargetDto(
     @SerialName("helper_id") val helperId: String = "",
     val name: String = "",
     val kind: String = "goal",
+    val description: String = "",
+    val rule: String = "",
+    val summary: String = "",
+    @SerialName("updated_at") val updatedAt: String = "",
     val permitted: Boolean = true,
 )
 
@@ -283,4 +287,60 @@ object HelpersOrganizer {
             items = preview.items.map { it.copy(selected = false) },
             targets = preview.targets.filter { it.permitted },
         )
+
+    /**
+     * Resolves an explicitly chosen handoff target only if it is still permitted and present.
+     * Never silently falls back to the first target when null or when a target becomes unavailable.
+     */
+    fun resolveSelectedHandoffTarget(
+        selectedTargetId: String?,
+        targets: List<HelperHandoffTargetDto>,
+    ): HelperHandoffTargetDto? {
+        val id = selectedTargetId?.trim().orEmpty()
+        if (id.isEmpty()) return null
+        return targets.firstOrNull { it.permitted && it.helperId == id }
+    }
+
+    /**
+     * Zero-selection goal completion is always allowed; once any candidate item is selected,
+     * the user must explicitly choose an available permitted target helper.
+     */
+    fun canConfirmGoalCompletion(
+        selectedItemIds: Set<String>,
+        selectedTargetId: String?,
+        targets: List<HelperHandoffTargetDto>,
+    ): Boolean = selectedItemIds.isEmpty() || resolveSelectedHandoffTarget(selectedTargetId, targets) != null
+
+    /**
+     * Produces a user-facing distinguishing subtitle for a handoff target without ever
+     * exposing internal actor/helper IDs. Uses visible description/summary/rule and adds
+     * readable time/device context when duplicate names exist.
+     */
+    fun handoffTargetSubtitle(
+        target: HelperHandoffTargetDto,
+        allTargets: List<HelperHandoffTargetDto>,
+        hostName: String = "",
+    ): String {
+        val normName = target.name.trim().lowercase()
+        val hasDuplicateName = allTargets.count { it.name.trim().lowercase() == normName } > 1
+        val detail = target.description.trim()
+            .ifBlank { target.summary.trim() }
+            .ifBlank { target.rule.trim() }
+        if (!hasDuplicateName) return detail
+        val timeLabel = formatReadableTimestamp(target.updatedAt)
+        val parts = buildList {
+            if (detail.isNotBlank()) add(detail)
+            if (hostName.isNotBlank()) add(hostName.trim())
+            if (timeLabel.isNotBlank()) add(timeLabel)
+        }
+        return parts.joinToString(" · ")
+    }
+
+    private fun formatReadableTimestamp(iso: String): String {
+        val raw = iso.trim()
+        if (raw.length < 16) return ""
+        val datePart = raw.substring(5, 10)
+        val timePart = raw.substring(11, 16)
+        return "$datePart $timePart"
+    }
 }
