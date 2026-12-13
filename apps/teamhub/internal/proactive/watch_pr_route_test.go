@@ -80,6 +80,46 @@ func TestNormalizeWatchPREventMappings(t *testing.T) {
 			wantSHA:  "5555555",
 		},
 		{
+			name: "check_run_completed_success_maps_to_non_terminal_ci_finished",
+			event: Event{
+				Source: SourceGitHub,
+				Kind:   "check_run",
+				GitHub: &GitHubRef{Owner: "oldwinter", Repo: "linger", Number: 42, Action: "completed", Conclusion: "success", HeadSHA: "5555556"},
+			},
+			wantKind: "ci_finished",
+			wantSHA:  "5555556",
+		},
+		{
+			name: "check_run_completed_skipped_maps_to_ci_finished_not_ci_passed",
+			event: Event{
+				Source: SourceGitHub,
+				Kind:   "check_run",
+				GitHub: &GitHubRef{Owner: "oldwinter", Repo: "linger", Number: 42, Action: "completed", Conclusion: "skipped", HeadSHA: "5555557"},
+			},
+			wantKind: "ci_finished",
+			wantSHA:  "5555557",
+		},
+		{
+			name: "check_suite_completed_neutral_maps_to_ci_finished_not_ci_passed",
+			event: Event{
+				Source: SourceGitHub,
+				Kind:   "check_suite",
+				GitHub: &GitHubRef{Owner: "oldwinter", Repo: "linger", Number: 42, Action: "completed", Conclusion: "neutral", HeadSHA: "5555558"},
+			},
+			wantKind: "ci_finished",
+			wantSHA:  "5555558",
+		},
+		{
+			name: "workflow_run_completed_skipped_maps_to_ci_finished_not_ci_passed",
+			event: Event{
+				Source: SourceGitHub,
+				Kind:   "workflow_run",
+				GitHub: &GitHubRef{Owner: "oldwinter", Repo: "linger", Number: 42, Action: "completed", Conclusion: "skipped", HeadSHA: "5555559"},
+			},
+			wantKind: "ci_finished",
+			wantSHA:  "5555559",
+		},
+		{
 			name: "check_suite_completed_success_maps_to_ci_passed",
 			event: Event{
 				Source: SourceGitHub,

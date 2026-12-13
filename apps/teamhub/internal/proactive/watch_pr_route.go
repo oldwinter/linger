@@ -29,6 +29,11 @@ func NormalizeWatchPREvent(event Event, key SubscriptionKey) *reminder.WatchPREv
 	if event.GitHub != nil {
 		watchEv.HeadSHA = strings.ToLower(strings.TrimSpace(event.GitHub.HeadSHA))
 		watchEv.CommentBody = strings.TrimSpace(event.GitHub.CommentBody)
+		watchEv.CheckConclusion = strings.ToLower(strings.TrimSpace(event.GitHub.Conclusion))
+		watchEv.SourceEventType = strings.ToLower(strings.TrimSpace(event.GitHub.EventType))
+		if watchEv.SourceEventType == "" {
+			watchEv.SourceEventType = strings.ToLower(strings.TrimSpace(event.Kind))
+		}
 		if watchEv.ReviewState == "" {
 			watchEv.ReviewState = strings.ToLower(strings.TrimSpace(event.GitHub.ReviewState))
 		}
@@ -98,8 +103,15 @@ func resolveWatchPRKindAndState(event Event) (kind, reviewState string, hasConfl
 		switch conclusion {
 		case "failure", "timed_out", "action_required", "startup_failure", "stale":
 			return "ci_failed", "", hasConflict
-		case "success", "neutral", "skipped":
+		case "success":
+			// A single check_run passing does not prove the full PR check suite passed.
+			if rawKind == "check_run" {
+				return "ci_finished", "", hasConflict
+			}
 			return "ci_passed", "", hasConflict
+		case "neutral", "skipped":
+			// Skipped or neutral checks are non-conclusive and must never declare ready_to_merge.
+			return "ci_finished", "", hasConflict
 		default:
 			if action == "completed" || conclusion != "" {
 				return "ci_finished", "", hasConflict
