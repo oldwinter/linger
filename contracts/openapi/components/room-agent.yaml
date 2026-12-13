@@ -212,6 +212,20 @@ components:
         usage:
           $ref: "./room-run-control.yaml#/components/schemas/RoomRunUsageSummary"
           description: Compact token and compaction usage recorded on this Run when available.
+        recovery_origin:
+          $ref: "./restart-resume.yaml#/components/schemas/RoomRunRecoveryOrigin"
+          description: Present on a Run spawned by L2 restart-resume recovery.
+        resumed_from_run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Source interrupted Run ID when this Run was spawned by L2 recovery.
+        resume_available:
+          type: boolean
+          description: True on a failed interrupted Run when manual one-click Resume is available.
+        recovery_suppression_reason:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Structured suppression reason when automatic recovery did not run for this interrupted Run.
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:

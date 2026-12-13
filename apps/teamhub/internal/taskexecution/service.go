@@ -30,10 +30,11 @@ import (
 // Service owns managed Task execution state transitions, worker leases, and
 // quota-recovery sweeps backed by PostgreSQL.
 type Service struct {
-	pool               *pgxpool.Pool
-	mu                 sync.RWMutex
-	quotaWaitScheduler QuotaWaitScheduler
-	logger             *slog.Logger
+	pool                  *pgxpool.Pool
+	mu                    sync.RWMutex
+	quotaWaitScheduler    QuotaWaitScheduler
+	interruptRecoveryGate InterruptRecoveryGate
+	logger                *slog.Logger
 }
 
 // New constructs a Task execution service backed by pool.
@@ -55,6 +56,27 @@ func (s *Service) log() *slog.Logger {
 		return s.logger
 	}
 	return slog.Default()
+}
+
+// SetInterruptRecoveryGate configures the shared L2 restart-resume gate that
+// enforces per-Tenant enabled/staleness settings, manual-quit suppression,
+// priority yield, and concurrency/stagger budgets across Delegated Tasks.
+func (s *Service) SetInterruptRecoveryGate(gate InterruptRecoveryGate) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.interruptRecoveryGate = gate
+	s.mu.Unlock()
+}
+
+func (s *Service) getInterruptRecoveryGate() InterruptRecoveryGate {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.interruptRecoveryGate
 }
 
 func (s *Service) CreateManagedGeneration(ctx context.Context, input CreateManagedGenerationInput) (CreateManagedGenerationResult, error) {

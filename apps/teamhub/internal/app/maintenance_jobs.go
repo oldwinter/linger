@@ -8,6 +8,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/restartresume"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
@@ -47,6 +48,9 @@ const (
 	// interruptWatchdogSweepInterval recovers Tasks interrupted by LingerX
 	// updates, service restarts, or Local Computer disconnects once online.
 	interruptWatchdogSweepInterval = taskexecution.DefaultInterruptWatchdogInterval
+	// restartResumeSweepInterval drives the River safety-net sweep for L2
+	// Room Meta and Document restart-resume recovery and 24h CTA expiry.
+	restartResumeSweepInterval = restartresume.DefaultSweepInterval
 	// waitingWatchdogSweepInterval surfaces Work Items stranded in waiting
 	// state past 72 hours with no active wake trigger.
 	waitingWatchdogSweepInterval = workitem.DefaultWaitingWatchdogInterval
@@ -99,6 +103,7 @@ type (
 	personalPulseGoalHealthSweepArgs struct{}
 	quotaWatchdogSweepArgs           struct{}
 	interruptWatchdogSweepArgs       struct{}
+	restartResumeSweepArgs           struct{}
 	waitingWatchdogSweepArgs         struct{}
 )
 
@@ -154,6 +159,9 @@ func (quotaWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenance
 
 func (interruptWatchdogSweepArgs) Kind() string                 { return "maintenance.interrupt_watchdog_sweep" }
 func (interruptWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+
+func (restartResumeSweepArgs) Kind() string                 { return "maintenance.restart_resume_sweep" }
+func (restartResumeSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
 
 func (waitingWatchdogSweepArgs) Kind() string                 { return "maintenance.waiting_watchdog_sweep" }
 func (waitingWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
@@ -278,6 +286,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		_, err := a.taskExecutions.SweepInterruptedTasks(ctx)
 		return err
 	})
+	addSweepWorker[restartResumeSweepArgs](workers, func(ctx context.Context) error {
+		if a.restartResume == nil {
+			return nil
+		}
+		_, err := a.restartResume.Sweep(ctx)
+		return err
+	})
 	addSweepWorker[waitingWatchdogSweepArgs](workers, func(ctx context.Context) error {
 		if a.waitingWatchdog == nil {
 			return nil
@@ -294,6 +309,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		sweepSchedule[scheduleRepairArgs](scheduleRepairInterval),
 		sweepSchedule[quotaWatchdogSweepArgs](quotaWatchdogSweepInterval),
 		sweepSchedule[interruptWatchdogSweepArgs](interruptWatchdogSweepInterval),
+		sweepSchedule[restartResumeSweepArgs](restartResumeSweepInterval),
 		sweepSchedule[waitingWatchdogSweepArgs](waitingWatchdogSweepInterval),
 		sweepSchedule[lookAroundSweepArgs](lookAroundSweepInterval),
 		sweepSchedule[personalPulseGoalHealthSweepArgs](personalPulseGoalHealthSweepInterval),

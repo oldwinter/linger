@@ -31,6 +31,7 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 	if !validEpoch(epoch) {
 		return EpochStart{}, ErrInvalid
 	}
+	var interruptedEvents []InterruptedRunEvent
 	result, err := executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (EpochStart, error) {
 		// Deleting the previous epoch waits for every write that still holds it.
 		if err := queries.ReplaceAgentServiceEpoch(ctx); err != nil {
@@ -54,6 +55,16 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 			if err != nil {
 				return EpochStart{}, err
 			}
+			preTimestamps := make(map[string]store.ListPreTerminateRunTimestampsRow, len(runIDs))
+			if len(runIDs) > 0 {
+				tsRows, tsErr := queries.ListPreTerminateRunTimestamps(ctx, runIDs)
+				if tsErr != nil {
+					return EpochStart{}, tsErr
+				}
+				for _, tsRow := range tsRows {
+					preTimestamps[tsRow.RunID] = tsRow
+				}
+			}
 			interrupted, err := TerminateLocalRuns(ctx, queries, runIDs, interruptedTerminal)
 			if err != nil {
 				return EpochStart{}, err
@@ -68,6 +79,26 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 						return EpochStart{}, err
 					}
 					result.InterruptedRunIDs = append(result.InterruptedRunIDs, run.RunID)
+					ev := InterruptedRunEvent{
+						RunID:      run.RunID,
+						ContextKey: run.ContextKey,
+						Terminal:   append(json.RawMessage(nil), interruptedTerminal...),
+					}
+					if ts, ok := preTimestamps[run.RunID]; ok {
+						if ts.UpdatedAt.Valid {
+							u := ts.UpdatedAt.Time.UTC()
+							ev.PreTerminateUpdatedAt = &u
+						}
+						if ts.StartedAt.Valid {
+							st := ts.StartedAt.Time.UTC()
+							ev.StartedAt = &st
+						}
+						if ts.CreatedAt.Valid {
+							cr := ts.CreatedAt.Time.UTC()
+							ev.CreatedAt = &cr
+						}
+					}
+					interruptedEvents = append(interruptedEvents, ev)
 				}
 			}
 			if err := settleSteersOfInterruptedRuns(ctx, queries, contextKey); err != nil {
@@ -84,6 +115,7 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 	if err == nil {
 		slog.InfoContext(ctx, "agent_service.epoch_started", "epoch", epoch,
 			"interrupted_runs", len(result.InterruptedRunIDs), "waiting_contexts", len(result.WaitingContextKeys))
+		s.notifyRunsInterrupted(ctx, interruptedEvents, true)
 		s.notifyAgentWorkReconcile(ctx)
 	}
 	return result, err

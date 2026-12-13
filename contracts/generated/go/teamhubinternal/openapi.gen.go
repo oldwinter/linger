@@ -155,6 +155,48 @@ func (e AgentLocalRunStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentLocalRunRecoveryContextInterruptedCause.
+const (
+	AgentLocalRunRecoveryContextInterruptedCauseHostRestart        AgentLocalRunRecoveryContextInterruptedCause = "host_restart"
+	AgentLocalRunRecoveryContextInterruptedCauseManualResume       AgentLocalRunRecoveryContextInterruptedCause = "manual_resume"
+	AgentLocalRunRecoveryContextInterruptedCauseProcessInterrupted AgentLocalRunRecoveryContextInterruptedCause = "process_interrupted"
+	AgentLocalRunRecoveryContextInterruptedCauseUpdateInstall      AgentLocalRunRecoveryContextInterruptedCause = "update_install"
+)
+
+// Valid indicates whether the value is a known member of the AgentLocalRunRecoveryContextInterruptedCause enum.
+func (e AgentLocalRunRecoveryContextInterruptedCause) Valid() bool {
+	switch e {
+	case AgentLocalRunRecoveryContextInterruptedCauseHostRestart:
+		return true
+	case AgentLocalRunRecoveryContextInterruptedCauseManualResume:
+		return true
+	case AgentLocalRunRecoveryContextInterruptedCauseProcessInterrupted:
+		return true
+	case AgentLocalRunRecoveryContextInterruptedCauseUpdateInstall:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLocalRunRecoveryContextOrigin.
+const (
+	AgentLocalRunRecoveryContextOriginAutoRestart  AgentLocalRunRecoveryContextOrigin = "auto_restart"
+	AgentLocalRunRecoveryContextOriginManualResume AgentLocalRunRecoveryContextOrigin = "manual_resume"
+)
+
+// Valid indicates whether the value is a known member of the AgentLocalRunRecoveryContextOrigin enum.
+func (e AgentLocalRunRecoveryContextOrigin) Valid() bool {
+	switch e {
+	case AgentLocalRunRecoveryContextOriginAutoRestart:
+		return true
+	case AgentLocalRunRecoveryContextOriginManualResume:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentMcpTransport.
 const (
 	AgentMcpTransportSse            AgentMcpTransport = "sse"
@@ -3807,6 +3849,22 @@ type AgentLocalRunRecentMessages struct {
 	NextCursor *string                      `json:"next_cursor,omitempty"`
 }
 
+// AgentLocalRunRecoveryContext Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery.
+type AgentLocalRunRecoveryContext struct {
+	AttemptNumber    int                                          `json:"attempt_number"`
+	InterruptedCause AgentLocalRunRecoveryContextInterruptedCause `json:"interrupted_cause"`
+	MaxAttempts      int                                          `json:"max_attempts"`
+	Origin           AgentLocalRunRecoveryContextOrigin           `json:"origin"`
+	RootRunId        string                                       `json:"root_run_id"`
+	SourceRunId      string                                       `json:"source_run_id"`
+}
+
+// AgentLocalRunRecoveryContextInterruptedCause defines model for AgentLocalRunRecoveryContext.InterruptedCause.
+type AgentLocalRunRecoveryContextInterruptedCause string
+
+// AgentLocalRunRecoveryContextOrigin defines model for AgentLocalRunRecoveryContext.Origin.
+type AgentLocalRunRecoveryContextOrigin string
+
 // AgentLocalRunReplyStatus defines model for AgentLocalRunReplyStatus.
 type AgentLocalRunReplyStatus struct {
 	// Replied Whether TeamHub persisted a visible reply from this Local Run: a conversation Message or decision card attributed to the Run, a queued presentation sequence attributed to the Run, or an unattributed conversation Message, presentation sequence, or emoji Reaction written by the Context's Agent in the Room or its Threads since the Run started.
@@ -4718,7 +4776,10 @@ type ClaimedAgentLocalRun struct {
 
 	// RecentMessages Bounded slice of recent product messages preceding a Run's first input, returned only when the Context currently has no persisted Runtime Session and continues earlier work.
 	RecentMessages *AgentLocalRunRecentMessages `json:"recent_messages,omitempty"`
-	RunId          string                       `json:"run_id"`
+
+	// RecoveryContext Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery.
+	RecoveryContext *AgentLocalRunRecoveryContext `json:"recovery_context,omitempty"`
+	RunId           string                        `json:"run_id"`
 }
 
 // ClearAgentRuntimeSessionRequest defines model for ClearAgentRuntimeSessionRequest.

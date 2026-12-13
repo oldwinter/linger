@@ -760,4 +760,66 @@ describe("createQuitGuard", () => {
       "stop_host:quit",
     ]);
   });
+
+  it("runs reportShutdownCause before stopHost on manual quit and leaves L1 detachDaemonForUpdate untouched", async () => {
+    const manualOrder: string[] = [];
+    const exitManual = vi.fn();
+    const manualGuard = createQuitGuard({
+      isBusy: () => false,
+      isAutomaticQuit: () => false,
+      confirmBusyQuit: async () => true,
+      prepareQuit: () => "quit",
+      reportShutdownCause: async (ctx) => {
+        manualOrder.push(`cause:${ctx.stopReason}`);
+      },
+      stopHost: async (reason) => {
+        manualOrder.push(`stop_host:${reason}`);
+      },
+      requestAppQuit: vi.fn(),
+      relaunchIfNeeded: vi.fn(),
+      exitApp: exitManual,
+    });
+
+    manualGuard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await flush();
+
+    expect(manualOrder).toEqual(["cause:quit", "stop_host:quit"]);
+    expect(exitManual).toHaveBeenCalledOnce();
+
+    // L1 update path: detachDaemonForUpdate still runs before stopHost even if
+    // reportShutdownCause is wired and throws/no-ops.
+    const l1Order: string[] = [];
+    const onShutdownError = vi.fn();
+    const exitL1 = vi.fn();
+    const l1Guard = createQuitGuard({
+      isBusy: () => true,
+      isAutomaticQuit: () => true,
+      confirmBusyQuit: async () => false,
+      prepareQuit: () => "update",
+      reportShutdownCause: async (ctx) => {
+        l1Order.push(`cause:${ctx.stopReason}`);
+      },
+      detachDaemonForUpdate: async () => {
+        l1Order.push("detach_daemon");
+      },
+      stopHost: async (reason) => {
+        l1Order.push(`stop_host:${reason}`);
+      },
+      requestAppQuit: vi.fn(),
+      relaunchIfNeeded: vi.fn(),
+      exitApp: exitL1,
+      onShutdownError,
+    });
+
+    l1Guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await flush();
+
+    expect(l1Order).toEqual([
+      "cause:update",
+      "detach_daemon",
+      "stop_host:update",
+    ]);
+    expect(onShutdownError).not.toHaveBeenCalled();
+    expect(exitL1).toHaveBeenCalledOnce();
+  });
 });

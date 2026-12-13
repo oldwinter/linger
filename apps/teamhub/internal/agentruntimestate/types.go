@@ -229,6 +229,31 @@ type ClaimedLocalRun struct {
 	// ModelOverride carries an optional per-Run model override from a fired
 	// Routine, read atomically when this Local Run was claimed.
 	ModelOverride string `json:"model_override,omitempty"`
+	// RecoveryContext carries structured L2 restart-resume metadata when this
+	// Run was created to recover an interrupted earlier Run.
+	RecoveryContext *RunRecoveryContext `json:"recovery_context,omitempty"`
+}
+
+// RunRecoveryContext describes the structured L2 restart-resume metadata
+// delivered to Node Services when claiming a recovery Run.
+type RunRecoveryContext struct {
+	Origin           string `json:"origin"`
+	InterruptedCause string `json:"interrupted_cause"`
+	AttemptNumber    int    `json:"attempt_number"`
+	MaxAttempts      int    `json:"max_attempts"`
+	RootRunID        string `json:"root_run_id"`
+	SourceRunID      string `json:"source_run_id"`
+}
+
+// InterruptedRunEvent carries the pre-termination timestamps of a Run that
+// transitioned to failed so L2 recovery can measure true staleness.
+type InterruptedRunEvent struct {
+	RunID                 string
+	ContextKey            string
+	Terminal              json.RawMessage
+	PreTerminateUpdatedAt *time.Time
+	StartedAt             *time.Time
+	CreatedAt             *time.Time
 }
 
 // RecentMessage is one bounded product message preceding a fresh Run's first input.

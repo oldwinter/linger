@@ -1,0 +1,162 @@
+package restartresume
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+// GetSettings returns the Tenant's persisted restart-resume settings, or
+// owner-approved defaults when no row has been saved yet.
+func (s *Service) GetSettings(ctx context.Context, tenantID string) (Settings, error) {
+	trimmed := strings.TrimSpace(tenantID)
+	if s == nil || s.pool == nil || trimmed == "" {
+		return Settings{}, ErrInvalid
+	}
+	return s.getSettingsWithQueries(ctx, store.New(s.pool), trimmed)
+}
+
+func (s *Service) getSettingsWithQueries(ctx context.Context, queries *store.Queries, tenantID string) (Settings, error) {
+	row, err := queries.GetRestartResumeSettings(ctx, tenantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		now := time.Now().UTC()
+		if dbNow, dbErr := queries.RestartResumeDatabaseNow(ctx); dbErr == nil && dbNow.Valid {
+			now = dbNow.Time.UTC()
+		}
+		return DefaultSettings(tenantID, now), nil
+	}
+	if err != nil {
+		return Settings{}, err
+	}
+	return settingsFromRow(row), nil
+}
+
+// UpdateSettings validates and persists partial settings updates for tenantID.
+func (s *Service) UpdateSettings(ctx context.Context, tenantID string, update SettingsUpdate) (Settings, error) {
+	trimmed := strings.TrimSpace(tenantID)
+	if s == nil || s.pool == nil || trimmed == "" {
+		return Settings{}, ErrInvalid
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Settings{}, err
+	}
+	defer tx.Rollback(ctx)
+	queries := store.New(tx)
+	current, err := s.getSettingsWithQueries(ctx, queries, trimmed)
+	if err != nil {
+		return Settings{}, err
+	}
+	next := current
+	if update.Enabled != nil {
+		next.Enabled = *update.Enabled
+	}
+	if update.StalenessWindowMinutes != nil {
+		next.StalenessWindowMinutes = *update.StalenessWindowMinutes
+	}
+	if update.MaxAutoAttempts != nil {
+		next.MaxAutoAttempts = *update.MaxAutoAttempts
+	}
+	if update.MaxConcurrentResumes != nil {
+		next.MaxConcurrentResumes = *update.MaxConcurrentResumes
+	}
+	if update.ResumeAfterManualQuit != nil {
+		next.ResumeAfterManualQuit = *update.ResumeAfterManualQuit
+	}
+	if err := validateSettings(next); err != nil {
+		return Settings{}, err
+	}
+	saved, err := queries.UpsertRestartResumeSettings(ctx, store.UpsertRestartResumeSettingsParams{
+		TenantID:               trimmed,
+		Enabled:                next.Enabled,
+		StalenessWindowMinutes: next.StalenessWindowMinutes,
+		MaxAutoAttempts:        next.MaxAutoAttempts,
+		MaxConcurrentResumes:   next.MaxConcurrentResumes,
+		ResumeAfterManualQuit:  next.ResumeAfterManualQuit,
+	})
+	if err != nil {
+		return Settings{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Settings{}, err
+	}
+	return settingsFromRow(saved), nil
+}
+
+// RecordShutdownHint persists a structured Desktop shutdown cause marker before
+// local host teardown so the next StartEpoch or FinishLocalRun classifies
+// interrupted work accurately without prose parsing.
+func (s *Service) RecordShutdownHint(ctx context.Context, tenantID, computerID, cause string) (ShutdownHint, error) {
+	trimmedTenant := strings.TrimSpace(tenantID)
+	trimmedComputer := strings.TrimSpace(computerID)
+	trimmedCause := strings.TrimSpace(cause)
+	if s == nil || s.pool == nil || trimmedTenant == "" || len(trimmedComputer) > 64 {
+		return ShutdownHint{}, ErrInvalid
+	}
+	var ttl time.Duration
+	switch trimmedCause {
+	case ShutdownHintManualQuit:
+		ttl = ManualQuitHintTTL
+	case ShutdownHintCleanRestartUpdate, ShutdownHintForceSwitchUpdate:
+		ttl = UpdateRestartHintTTL
+	default:
+		return ShutdownHint{}, ErrInvalid
+	}
+	queries := store.New(s.pool)
+	now, err := queries.RestartResumeDatabaseNow(ctx)
+	if err != nil || !now.Valid {
+		if err != nil {
+			return ShutdownHint{}, err
+		}
+		now = pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+	}
+	row, err := queries.InsertRestartResumeShutdownHint(ctx, store.InsertRestartResumeShutdownHintParams{
+		ID:         ids.Prefixed("rshint-"),
+		TenantID:   trimmedTenant,
+		ComputerID: trimmedComputer,
+		Cause:      trimmedCause,
+		ExpiresAt:  pgtype.Timestamptz{Time: now.Time.UTC().Add(ttl), Valid: true},
+	})
+	if err != nil {
+		return ShutdownHint{}, err
+	}
+	return ShutdownHint{
+		ID:         row.ID,
+		TenantID:   row.TenantID,
+		ComputerID: row.ComputerID,
+		Cause:      row.Cause,
+		ReportedAt: row.ReportedAt.Time.UTC(),
+		ExpiresAt:  row.ExpiresAt.Time.UTC(),
+	}, nil
+}
+
+func validateSettings(cfg Settings) error {
+	if cfg.StalenessWindowMinutes < MinStalenessWindowMinutes || cfg.StalenessWindowMinutes > MaxStalenessWindowMinutes {
+		return ErrInvalid
+	}
+	if cfg.MaxAutoAttempts < MinMaxAutoAttempts || cfg.MaxAutoAttempts > MaxMaxAutoAttempts {
+		return ErrInvalid
+	}
+	if cfg.MaxConcurrentResumes < MinMaxConcurrentResumes || cfg.MaxConcurrentResumes > MaxMaxConcurrentResumes {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func settingsFromRow(row store.RestartResumeSetting) Settings {
+	return Settings{
+		TenantID:               row.TenantID,
+		Enabled:                row.Enabled,
+		StalenessWindowMinutes: row.StalenessWindowMinutes,
+		MaxAutoAttempts:        row.MaxAutoAttempts,
+		MaxConcurrentResumes:   row.MaxConcurrentResumes,
+		ResumeAfterManualQuit:  row.ResumeAfterManualQuit,
+		UpdatedAt:              row.UpdatedAt.Time.UTC(),
+	}
+}
